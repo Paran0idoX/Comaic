@@ -62,6 +62,7 @@ import {
   type VisualAssetRole,
   type VisualEntityType,
 } from '@/api/visualSettings'
+import { isTerminalJobStatus } from '@/api/jobs'
 import { formatLocalNowTime } from '@/utils/datetime'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import { useProjectContextStore } from '@/stores/projectContext'
@@ -743,11 +744,18 @@ const refreshExternalBatchOnFocus = () => {
   void pollExternalBatch()
 }
 
+let consistencyRunBaseline: ConsistencyEvaluationTask | null = null
+
+const setConsistencyTask = (next: ConsistencyEvaluationTask | null) => {
+  consistencyRunBaseline = next
+  consistencyTask.value = next
+}
+
 const clearConsistencyState = () => {
   consistencyLoadToken += 1
   consistencyJob.stop()
   consistencyReadiness.value = null
-  consistencyTask.value = null
+  setConsistencyTask(null)
 }
 
 const consistencyJob = useJob(
@@ -756,9 +764,23 @@ const consistencyJob = useJob(
   {
     enabled: consistencyRunning,
     reducer: reduceConsistencyEvaluationEvent,
-    initialState: () => createConsistencyEvaluationRunState(consistencyTask.value),
+    initialState: () =>
+      createConsistencyEvaluationRunState(
+        consistencyRunBaseline && consistencyRunBaseline.id === consistencyTask.value?.id
+          ? consistencyRunBaseline
+          : null,
+      ),
     onEvent: (event, _job, runState) => {
       if (!consistencyTask.value) return
+      if (event.type === 'status' && isTerminalJobStatus(event.data.status)) {
+        // 后端先推终态 status 再在后续帧推 done；等待 done 到达后再切换终态并回读轨道，
+        // 防止提前关闭 consistencyRunning 导致 EventSource 在 done 前断开。
+        consistencyTask.value = {
+          ...consistencyTask.value,
+          progress: { ...consistencyTask.value.progress, ...runState.progress },
+        }
+        return
+      }
       if (event.type === 'progress' || event.type === 'status' || event.type === 'error') {
         consistencyTask.value = applyConsistencyRunToTask(consistencyTask.value, runState)
       }
@@ -773,7 +795,7 @@ const consistencyJob = useJob(
         const refreshed = await getConsistencyEvaluation(targetId)
         if (!viewMounted || token !== consistencyLoadToken) return
         if (consistencyTask.value?.id === targetId) {
-          consistencyTask.value = refreshed
+          setConsistencyTask(refreshed)
         }
       } catch (error) {
         if (viewMounted && token === consistencyLoadToken && consistencyTask.value?.id === targetId) {
@@ -799,7 +821,7 @@ const loadConsistencyState = async () => {
   if (batchId === null || scriptTaskId === null) {
     consistencyJob.stop()
     consistencyReadiness.value = null
-    consistencyTask.value = null
+    setConsistencyTask(null)
     return
   }
   consistencyLoading.value = true
@@ -815,14 +837,15 @@ const loadConsistencyState = async () => {
     ])
     if (token !== consistencyLoadToken) return
     consistencyReadiness.value = readiness
-    consistencyTask.value =
+    setConsistencyTask(
       taskItems.find((item) => item.id === queryId(route.query.evaluation_task_id)) ?? [...taskItems].sort(
         (left, right) => Date.parse(right.created_at) - Date.parse(left.created_at),
-      )[0] ?? null
+      )[0] ?? null,
+    )
   } catch (error) {
     if (token === consistencyLoadToken) {
       consistencyReadiness.value = null
-      consistencyTask.value = null
+      setConsistencyTask(null)
       ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.load')))
     }
   } finally {
@@ -1042,7 +1065,7 @@ const evaluateConsistency = async () => {
         projectId, jobId: job?.id, scriptTaskId: task.script_task_id, batchId, evaluationTaskId: task.id, updatedAt: task.updated_at })
       return
     }
-    consistencyTask.value = task
+    setConsistencyTask(task)
     if (job !== null) {
       consistencyJob.attach(job)
     }
@@ -1064,7 +1087,7 @@ const suspendConsistencyEvaluation = async () => {
     if (updatedJob && updatedJob.status === 'suspended') {
       const refreshed = await getConsistencyEvaluation(task.id)
       if (viewMounted && token === consistencyLoadToken && consistencyTask.value?.id === task.id) {
-        consistencyTask.value = refreshed
+        setConsistencyTask(refreshed)
       }
     }
     if (viewMounted) {

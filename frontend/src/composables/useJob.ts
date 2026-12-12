@@ -68,13 +68,22 @@ export function useJob<State = JobStreamEvent[]>(
     const type = resolvedTargetType.value
     const id = resolvedTargetId.value
     if (id === null) return null
+    const latest = jobsStore.getLatestJobForTarget(type, id)
     if (attachedJobId.value !== null) {
       const explicit = jobsStore.getJobRecord(attachedJobId.value)?.job ?? null
       if (explicit && explicit.target_type === type && explicit.target_id === id) {
+        // 同目标出现新的活跃任务或更高 id 的续跑任务时，不能被旧附着句柄遮蔽。
+        if (
+          latest &&
+          latest.id !== explicit.id &&
+          (isActiveJobStatus(latest.status) || (!isActiveJobStatus(explicit.status) && latest.id > explicit.id))
+        ) {
+          return latest
+        }
         return explicit
       }
     }
-    return jobsStore.getLatestJobForTarget(type, id)
+    return latest
   })
 
   const record = computed<JobRecord | null>(() =>
@@ -107,21 +116,45 @@ export function useJob<State = JobStreamEvent[]>(
       unsubscribeCurrent()
       unsubscribeCurrent = null
     }
+    const targetKey = `${targetJob.target_type}:${targetJob.target_id}`
     subscribedJobId = targetJob.id
-    subscribedTargetKey = `${targetJob.target_type}:${targetJob.target_id}`
-    unsubscribeCurrent = jobsStore.subscribe(targetJob.id, {
+    subscribedTargetKey = targetKey
+    discoveredTargetKey = targetKey
+
+    let released = false
+    let unsubscribe: (() => void) | null = null
+    const release = () => {
+      if (released) return
+      released = true
+      if (subscribedJobId === targetJob.id) {
+        subscribedJobId = null
+        subscribedTargetKey = null
+        unsubscribeCurrent = null
+      }
+      unsubscribe?.()
+      unsubscribe = null
+    }
+    unsubscribeCurrent = release
+    unsubscribe = jobsStore.subscribe(targetJob.id, {
       onEvent: (event, currentJob) => {
+        if (released || subscribedJobId !== targetJob.id) return
         const nextState = state.value
         options.onEvent?.(event, currentJob, nextState)
         if (event.type === 'done' && doneNotifiedJobId !== event.data.id) {
           doneNotifiedJobId = event.data.id
+          release()
           options.onDone?.(event.data, nextState)
         }
       },
       onError: (error, currentJob) => {
+        if (released || subscribedJobId !== targetJob.id) return
         options.onError?.(error, currentJob)
       },
     })
+    if (released) {
+      unsubscribe()
+      unsubscribe = null
+    }
   }
 
   const discover = async (activeOnly = false): Promise<BackgroundJob | null> => {
@@ -163,9 +196,13 @@ export function useJob<State = JobStreamEvent[]>(
 
   const attach = (nextJob: BackgroundJob) => {
     const upserted = jobsStore.upsertJob(nextJob)
+    if (subscribedJobId !== null && subscribedJobId !== upserted.job.id) {
+      stop()
+    }
     attachedJobId.value = upserted.job.id
     doneNotifiedJobId = null
     if (
+      isEnabled.value &&
       resolvedTargetType.value === upserted.job.target_type &&
       resolvedTargetId.value === upserted.job.target_id &&
       !upserted.doneReceived
@@ -320,55 +357,67 @@ export function useTargetJobWatchers<State>(
     let runState = reduceJobEvents(options.initialState(targetId), record.events, options.reducer)
     states.set(targetId, runState)
 
-    if (record.doneReceived || isTerminalJobStatus(record.job.status)) {
-      if (record.doneReceived) {
+    if (record.doneReceived) {
+      activeHandles.delete(targetId)
+      options.onDone?.(targetId, record.job, runState)
+      return
+    }
+
+    let released = false
+    let unsubscribe: (() => void) | null = null
+    const release = () => {
+      if (released) return
+      released = true
+      const currentHandle = activeHandles.get(targetId)
+      if (currentHandle && currentHandle.token === token) {
+        currentHandle.token = -1
         activeHandles.delete(targetId)
-        options.onDone?.(targetId, record.job, runState)
-        return
       }
+      unsubscribe?.()
+      unsubscribe = null
     }
 
     handle.jobId = record.job.id
-    handle.stop = jobsStore.subscribe(record.job.id, {
+    handle.stop = release
+    unsubscribe = jobsStore.subscribe(record.job.id, {
       onEvent: (event, currentJob) => {
         const currentHandle = activeHandles.get(targetId)
-        if (!currentHandle || currentHandle.token !== token) return
+        if (released || !currentHandle || currentHandle.token !== token) return
         runState = options.reducer(runState, event)
         states.set(targetId, runState)
         options.onEvent?.(targetId, event, runState, currentJob)
         if (event.type === 'done') {
-          activeHandles.delete(targetId)
+          release()
           options.onDone?.(targetId, event.data, runState)
         }
       },
       onError: (error) => {
         const currentHandle = activeHandles.get(targetId)
-        if (!currentHandle || currentHandle.token !== token) return
-        activeHandles.delete(targetId)
+        if (released || !currentHandle || currentHandle.token !== token) return
+        release()
         options.onError?.(targetId, error)
       },
     })
+    if (released) {
+      unsubscribe()
+      unsubscribe = null
+    }
   }
 
   const watchTarget = (targetId: number, explicitJob?: BackgroundJob | null) => {
+    const resolvedExplicit = explicitJob ?? jobsStore.getActiveJobForTarget(targetType, targetId)
     const existing = activeHandles.get(targetId)
     if (existing) {
-      if (explicitJob && existing.jobId === explicitJob.id) return
-      if (!explicitJob) return
+      if (resolvedExplicit && existing.jobId === resolvedExplicit.id) return
+      if (!resolvedExplicit) return
       stop(targetId)
     }
 
     const token = ++sequence
-    activeHandles.set(targetId, { jobId: explicitJob?.id ?? null, stop: () => {}, token })
+    activeHandles.set(targetId, { jobId: resolvedExplicit?.id ?? null, stop: () => {}, token })
 
-    if (explicitJob) {
-      attachSubscription(targetId, explicitJob, token)
-      return
-    }
-
-    const cached = jobsStore.getActiveJobForTarget(targetType, targetId)
-    if (cached) {
-      attachSubscription(targetId, cached, token)
+    if (resolvedExplicit) {
+      attachSubscription(targetId, resolvedExplicit, token)
       return
     }
 

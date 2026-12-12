@@ -50,6 +50,8 @@ type SubscriptionEntry = {
   lastSeq: number
   doneReceived: boolean
   generation: number
+  /** 在首次 refreshJob 完成前已收到的事件暂存于此，建档时按序并入避免丢事件。 */
+  pendingEvents: JobStreamEvent[]
 }
 
 const MAX_RECONNECT_DELAY_MS = 10_000
@@ -97,6 +99,7 @@ export const useJobsStore = defineStore('jobs', () => {
         lastSeq: existing?.lastSeq ?? 0,
         doneReceived: existing?.doneReceived ?? false,
         generation: 0,
+        pendingEvents: [],
       }
       subscriptions.set(jobId, entry)
     }
@@ -127,6 +130,62 @@ export const useJobsStore = defineStore('jobs', () => {
     }
   }
 
+  const applyStreamEventToRecord = (record: JobRecord, event: JobStreamEvent) => {
+    if (event.type === 'done') return
+    record.lastSeq = Math.max(record.lastSeq, event.seq)
+    record.streamError = null
+    record.events = [...record.events, event]
+
+    if (event.type === 'status') {
+      const incomingTerminal = isTerminalJobStatus(event.data.status)
+      const existingTerminal = isTerminalJobStatus(record.job.status)
+      const nextStatus =
+        existingTerminal && !incomingTerminal
+          ? record.job.status
+          : record.job.status === 'running' && event.data.status === 'queued'
+            ? 'running'
+            : event.data.status
+      record.job = {
+        ...record.job,
+        status: nextStatus,
+        attempt: Math.max(record.job.attempt, event.data.attempt ?? record.job.attempt),
+        error_code:
+          nextStatus === 'running'
+            ? null
+            : event.data.error_code !== undefined
+              ? event.data.error_code
+              : record.job.error_code,
+        error_params:
+          nextStatus === 'running'
+            ? {}
+            : event.data.error_params !== undefined
+              ? { ...event.data.error_params }
+              : record.job.error_params,
+        updated_at: new Date().toISOString(),
+      }
+      const resultProgress = extractProgress(event.data.result?.progress)
+      if (resultProgress) {
+        record.lastProgress = resultProgress
+      }
+    } else if (event.type === 'progress') {
+      record.lastProgress = event.data
+      if (record.job.status === 'queued') {
+        record.job = {
+          ...record.job,
+          status: 'running',
+          updated_at: new Date().toISOString(),
+        }
+      }
+    } else if (event.type === 'error') {
+      record.job = {
+        ...record.job,
+        error_code: event.data.error_code,
+        error_params: { ...event.data.error_params },
+        updated_at: new Date().toISOString(),
+      }
+    }
+  }
+
   const upsertJob = (job: BackgroundJob): JobRecord => {
     const existing = records.value[job.id]
     if (!existing) {
@@ -142,13 +201,49 @@ export const useJobsStore = defineStore('jobs', () => {
         doneReceived: entry?.doneReceived ?? terminal,
       }
       records.value[job.id] = record
-      return records.value[job.id]!
+      const reactiveRecord = records.value[job.id]!
+      if (entry && entry.pendingEvents.length > 0) {
+        const drained = entry.pendingEvents.splice(0, entry.pendingEvents.length)
+        if (terminal) {
+          reactiveRecord.events = [...drained]
+          for (const buffered of drained) {
+            reactiveRecord.lastSeq = Math.max(reactiveRecord.lastSeq, buffered.seq)
+            if (buffered.type === 'progress') {
+              reactiveRecord.lastProgress = buffered.data
+            } else if (buffered.type === 'status') {
+              const resultProgress = extractProgress(buffered.data.result?.progress)
+              if (resultProgress) reactiveRecord.lastProgress = resultProgress
+            }
+          }
+        } else {
+          for (const buffered of drained) {
+            applyStreamEventToRecord(reactiveRecord, buffered)
+          }
+        }
+      }
+      return reactiveRecord
     }
-    // 同一 jobId 一旦进入终态不可回退为活跃态，防止晚到的旧列表响应覆盖终态。
+    // 同一 jobId 一旦进入终态不可回退为活跃态，且 running/cancel_requested/attempt 均单调不回退。
     if (isTerminalJobStatus(existing.job.status) && isActiveJobStatus(job.status)) {
       return existing
     }
-    existing.job = { ...job, error_params: { ...job.error_params } }
+    const preventQueueRegression = existing.job.status === 'running' && job.status === 'queued'
+    const nextStatus = preventQueueRegression ? 'running' : job.status
+    const existingMs = Date.parse(existing.job.updated_at)
+    const incomingMs = Date.parse(job.updated_at)
+    const keepExistingTimestamp =
+      preventQueueRegression &&
+      Number.isFinite(existingMs) &&
+      (!Number.isFinite(incomingMs) || existingMs > incomingMs)
+    existing.job = {
+      ...job,
+      status: nextStatus,
+      cancel_requested: existing.job.cancel_requested || job.cancel_requested,
+      attempt: Math.max(existing.job.attempt, job.attempt),
+      started_at: job.started_at ?? existing.job.started_at,
+      updated_at: keepExistingTimestamp ? existing.job.updated_at : job.updated_at,
+      error_params: { ...job.error_params },
+    }
     return existing
   }
 
@@ -253,7 +348,18 @@ export const useJobsStore = defineStore('jobs', () => {
         return current !== undefined && isActiveJobStatus(current.job.status)
       })
       if (disappearedIds.length > 0) {
-        await Promise.allSettled(disappearedIds.map((id) => refreshJob(id)))
+        const refreshed = await Promise.allSettled(disappearedIds.map((id) => refreshJob(id)))
+        refreshed.forEach((outcome, index) => {
+          const jobId = disappearedIds[index]!
+          // 已删除项目的 Job 返回 404 且无活跃订阅时清理本地残留，防止顶栏一直显示幽灵运行态。
+          if (
+            outcome.status === 'fulfilled' &&
+            outcome.value === null &&
+            (subscriptions.get(jobId)?.refCount ?? 0) === 0
+          ) {
+            delete records.value[jobId]
+          }
+        })
       }
       return items
     })().finally(() => {
@@ -320,50 +426,10 @@ export const useJobsStore = defineStore('jobs', () => {
     }
 
     if (record) {
-      record.lastSeq = entry.lastSeq
-      record.streamError = null
       record.connectionState = 'open'
-      record.events = [...record.events, event]
-
-      if (event.type === 'status') {
-        const nextJob: BackgroundJob = {
-          ...record.job,
-          status: event.data.status,
-          attempt: event.data.attempt ?? record.job.attempt,
-          error_code:
-            event.data.status === 'running'
-              ? null
-              : event.data.error_code !== undefined
-                ? event.data.error_code
-                : record.job.error_code,
-          error_params:
-            event.data.status === 'running'
-              ? {}
-              : event.data.error_params !== undefined
-                ? { ...event.data.error_params }
-                : record.job.error_params,
-          updated_at: new Date().toISOString(),
-        }
-        record.job = nextJob
-        const resultProgress = extractProgress(event.data.result?.progress)
-        if (resultProgress) {
-          record.lastProgress = resultProgress
-        }
-      } else if (event.type === 'progress') {
-        record.lastProgress = event.data
-        record.job = {
-          ...record.job,
-          status: record.job.status === 'queued' ? 'running' : record.job.status,
-          updated_at: new Date().toISOString(),
-        }
-      } else if (event.type === 'error') {
-        record.job = {
-          ...record.job,
-          error_code: event.data.error_code,
-          error_params: { ...event.data.error_params },
-          updated_at: new Date().toISOString(),
-        }
-      }
+      applyStreamEventToRecord(record, event)
+    } else {
+      entry.pendingEvents.push(event)
     }
 
     notifyEvent(jobId, entry, event)

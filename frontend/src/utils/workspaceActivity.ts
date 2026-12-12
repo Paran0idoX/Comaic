@@ -195,8 +195,13 @@ export const deriveActivityFromJob = (
   const jobUpdatedMs = Date.parse(job.updated_at)
   const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : Number.NaN
   const jobIsActive = job.status === 'queued' || job.status === 'running'
+  const existingIsActive = existing !== undefined && (existing.status === 'pending' || existing.status === 'running')
+  const sameJob = existing?.jobId !== undefined && existing.jobId === job.id
+  // 后台 Job 已进入终态时，不得被同任务或客户端时钟偏移导致的旧活跃快照回退为 running/pending。
   const existingIsNewer =
     !jobIsActive &&
+    !sameJob &&
+    !existingIsActive &&
     existing !== undefined &&
     Number.isFinite(existingUpdatedMs) &&
     (!Number.isFinite(jobUpdatedMs) || existingUpdatedMs > jobUpdatedMs)

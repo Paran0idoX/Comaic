@@ -65,7 +65,8 @@ export const createReferenceGenerationRunState = (
     errorParams: {},
     lastRun: null,
     runUpdates: [],
-    done: status === 'succeeded' || status === 'failed' || status === 'suspended',
+    // 仅在归约到本轮事件流的 done 帧后置为 true，避免续跑初态继承旧终态而跳过新 done。
+    done: false,
     lastSeq: 0,
   }
 }
@@ -219,8 +220,10 @@ export const applyReferenceRunToTask = (
         }
       : task.progress,
     error_code:
-      nextStatus === 'running' || nextStatus === 'pending'
+      nextStatus === 'running' || nextStatus === 'pending' || nextStatus === 'succeeded'
         ? null
-        : state.errorCode ?? task.error_code,
+        : state.done
+          ? state.errorCode
+          : state.errorCode ?? task.error_code,
   }
 }

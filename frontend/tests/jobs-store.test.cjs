@@ -552,3 +552,195 @@ test('stores/jobs deduplicates concurrent fetchActiveJobs calls and resolves sus
     env.cleanup()
   }
 })
+
+test('stores/jobs buffers events before initial refreshJob, guards monotonic fields and drops 404 disappeared jobs', async () => {
+  let resolveInitial
+  let deferred901 = false
+  let env
+  env = createJobTestEnv({
+    listJobs: async () => [],
+    getJob: async (id) => {
+      if (id === 901 && !deferred901) {
+        deferred901 = true
+        return new Promise((resolve) => {
+          resolveInitial = resolve
+        })
+      }
+      if (id === 901) {
+        return makeJob({ id: 901, status: 'succeeded' })
+      }
+      throw new env.ApiError('Not found', { status: 404, code: 'job.not_found' })
+    },
+  })
+  try {
+    // 1) 在 refreshJob 返回前收到的 SSE 事件暂存并在建档时完整回放
+    const unsub = env.store.subscribe(901)
+    env.instances[0].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    env.instances[0].emitEvent('progress', { task_id: 41, progress: { completed: 1, total: 2 } }, 2)
+    resolveInitial(makeJob({ id: 901, status: 'queued', attempt: 0 }))
+    await flush()
+    const record = env.store.getJobRecord(901)
+    assert.equal(record.events.length, 2)
+    assert.equal(record.lastSeq, 2)
+    assert.equal(record.job.status, 'running')
+    assert.equal(record.job.attempt, 1)
+    assert.deepEqual(record.lastProgress, { task_id: 41, progress: { completed: 1, total: 2 } })
+    unsub()
+
+    // 2) 晚到的旧快照不得把 running/cancel_requested/attempt 回退
+    env.store.upsertJob(makeJob({ id: 901, status: 'running', attempt: 1, cancel_requested: true }))
+    env.store.upsertJob(makeJob({ id: 901, status: 'queued', attempt: 0, cancel_requested: false }))
+    assert.equal(env.store.getJobRecord(901).job.status, 'running')
+    assert.equal(env.store.getJobRecord(901).job.attempt, 1)
+    assert.equal(env.store.getJobRecord(901).job.cancel_requested, true)
+
+    // 3) 消失的活跃任务在 refreshJob 返回 404 且无订阅者时自动移除
+    env.store.upsertJob(makeJob({ id: 902, status: 'running' }))
+    await env.store.fetchActiveJobs()
+    assert.equal(env.store.getJobRecord(902), null)
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('useTargetJobWatchers closes EventSource on onError/done and switches to newer active job without leaks', async () => {
+  const env = createJobTestEnv()
+  const scope = vue.effectScope()
+  try {
+    const errors = []
+    const doneIds = []
+    const watchers = scope.run(() =>
+      env.useTargetJobWatchers('reference_generation_task', {
+        reducer: env.refRun.reduceReferenceGenerationEvent,
+        initialState: () => env.refRun.createReferenceGenerationRunState(),
+        onDone: (_targetId, job) => doneIds.push(job?.id ?? null),
+        onError: (_targetId, err) => errors.push(err),
+      }),
+    )
+
+    // 1) 非法 JSON 触发 onError 时立即释放订阅并关闭 EventSource，避免泄露
+    watchers.watch(41, makeJob({ id: 601, target_id: 41, status: 'running' }))
+    assert.equal(env.instances.length, 1)
+    env.instances[0].emitEvent('progress', '{broken-json', 1)
+    assert.equal(errors.length, 1)
+    assert.equal(env.instances[0].closed, true)
+
+    // 2) done 后自动归零引用计数；同目标出现新活跃 Job 时 watch(targetId) 切换到新 Job
+    const job602 = makeJob({ id: 602, target_id: 41, status: 'running' })
+    watchers.watch(41, job602)
+    assert.equal(env.instances.length, 2)
+    const job603 = makeJob({ id: 603, target_id: 41, status: 'running' })
+    env.store.upsertJob(job603)
+    watchers.watch(41)
+    assert.equal(env.instances[1].closed, true, '切换到新活跃 Job 时关闭旧流')
+    assert.equal(env.instances.length, 3)
+    assert.equal(env.instances[2].url, '/api/jobs/603/events')
+
+    env.instances[2].emitEvent('done', { ...job603, status: 'succeeded' }, 1)
+    assert.deepEqual(doneIds, [603])
+    assert.equal(env.instances[2].closed, true)
+  } finally {
+    scope.stop()
+    env.cleanup()
+  }
+})
+
+test('useJob switches from stale terminal attachedJobId to newer active job and respects enabled on attach', async () => {
+  const env = createJobTestEnv()
+  const scope = vue.effectScope()
+  try {
+    const targetId = vue.ref(55)
+    const enabled = vue.ref(false)
+    const handle = scope.run(() =>
+      env.useJob('consistency_evaluation_task', targetId, {
+        enabled,
+        autoDiscover: false,
+      }),
+    )
+
+    // enabled=false 时 attach 不打开多余 EventSource
+    const oldJob = makeJob({
+      id: 701,
+      kind: 'consistency_evaluation',
+      lane: 'eval',
+      target_type: 'consistency_evaluation_task',
+      target_id: 55,
+      status: 'suspended',
+    })
+    handle.attach(oldJob)
+    await flush()
+    assert.equal(env.instances.length, 0)
+
+    // 同目标出现新活跃 Job 时不能被旧终态 attachedJobId 遮蔽
+    const newJob = makeJob({
+      id: 702,
+      kind: 'consistency_evaluation',
+      lane: 'eval',
+      target_type: 'consistency_evaluation_task',
+      target_id: 55,
+      status: 'running',
+    })
+    env.store.upsertJob(newJob)
+    assert.equal(handle.job.value?.id, 702)
+
+    enabled.value = true
+    await flush()
+    assert.equal(env.instances.length, 1)
+    assert.equal(env.instances[0].url, '/api/jobs/702/events')
+  } finally {
+    scope.stop()
+    env.cleanup()
+  }
+})
+
+test('reducers fold done after stale terminal initialState and clear old error_code on succeeded/clean suspended', () => {
+  const loader = createSrcLoader()
+  const refRun = loader.load('runs/referenceGeneration.ts')
+  const evalRun = loader.load('runs/consistencyEvaluation.ts')
+
+  const staleRef = { id: 41, status: 'failed', progress: { completed: 0, failed: 1, total: 1 }, error_code: 'reference_generation.partial_failure' }
+  let refState = refRun.createReferenceGenerationRunState(staleRef)
+  refState = refRun.reduceReferenceGenerationEvent(refState, {
+    type: 'done',
+    seq: 1,
+    data: makeJob({ target_id: 41, status: 'succeeded', error_code: null }),
+  })
+  assert.equal(refState.done, true)
+  assert.equal(refState.status, 'succeeded')
+  const mergedRef = refRun.applyReferenceRunToTask(staleRef, refState)
+  assert.equal(mergedRef.status, 'succeeded')
+  assert.equal(mergedRef.error_code, null)
+
+  const staleEval = { id: 55, status: 'failed', progress: { phase: 'failed' }, error_code: 'consistency.evaluation_failed' }
+  let evalState = evalRun.createConsistencyEvaluationRunState(staleEval)
+  evalState = evalRun.reduceConsistencyEvaluationEvent(evalState, {
+    type: 'done',
+    seq: 1,
+    data: makeJob({
+      kind: 'consistency_evaluation',
+      target_type: 'consistency_evaluation_task',
+      target_id: 55,
+      status: 'suspended',
+      error_code: null,
+    }),
+  })
+  assert.equal(evalState.done, true)
+  const mergedEval = evalRun.applyConsistencyRunToTask(staleEval, evalState)
+  assert.equal(mergedEval.status, 'suspended')
+  assert.equal(mergedEval.error_code, null)
+
+  // 中断导致的 suspended 仍保留 job.interrupted 错误码
+  let interruptedEval = evalRun.createConsistencyEvaluationRunState({ ...staleEval, status: 'running', error_code: null })
+  interruptedEval = evalRun.reduceConsistencyEvaluationEvent(interruptedEval, {
+    type: 'done',
+    seq: 1,
+    data: makeJob({
+      kind: 'consistency_evaluation',
+      target_type: 'consistency_evaluation_task',
+      target_id: 55,
+      status: 'suspended',
+      error_code: 'job.interrupted',
+    }),
+  })
+  assert.equal(evalRun.applyConsistencyRunToTask(staleEval, interruptedEval).error_code, 'job.interrupted')
+})

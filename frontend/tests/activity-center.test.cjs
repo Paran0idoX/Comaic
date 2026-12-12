@@ -216,3 +216,62 @@ test('activityCenter derives live activities from stores/jobs even with empty lo
   store.clearFinished()
   assert.equal(store.activities.value.length, 0)
 })
+
+test('clearFinished during in-flight refreshActivities does not resurrect cleared activities and terminal job beats clock-skewed active snapshot', async () => {
+  const skewed = helpers.deriveActivityFromJob(
+    {
+      id: 401,
+      kind: 'reference_generation',
+      lane: 'render',
+      project_id: 1,
+      target_type: 'reference_generation_task',
+      target_id: 88,
+      status: 'succeeded',
+      cancel_requested: false,
+      error_code: null,
+      error_params: {},
+      attempt: 1,
+      started_at: '2026-10-01T00:00:00Z',
+      finished_at: '2026-10-01T00:00:05Z',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:05Z',
+    },
+    null,
+    activity({ id: 'reference-image-88', referenceTaskId: 88, jobId: 401, status: 'running', updatedAt: '2026-10-01T00:00:10Z' }),
+  )
+  assert.equal(skewed.status, 'succeeded')
+  assert.equal(skewed.progress, 100)
+
+  let resolveRef
+  const doneJob = {
+    id: 401,
+    kind: 'reference_generation',
+    lane: 'render',
+    project_id: 1,
+    target_type: 'reference_generation_task',
+    target_id: 88,
+    status: 'succeeded',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: '2026-10-01T00:00:05Z',
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:05Z',
+  }
+  const store = storeWith(
+    {
+      listJobs: async () => [],
+      getReferenceTask: () => new Promise((resolve) => { resolveRef = resolve }),
+    },
+    [activity({ id: 'reference-image-88', referenceTaskId: 88, jobId: 401, status: 'succeeded', progress: 100 })],
+    [doneJob],
+  )
+  const refreshing = store.refreshActivities()
+  store.clearFinished()
+  assert.equal(store.activities.value.length, 0)
+  resolveRef({ id: 88, project_id: 1, status: 'succeeded', progress: { completed: 2, total: 2 }, updated_at: '2026-10-01T00:01:00Z' })
+  await refreshing
+  assert.equal(store.activities.value.length, 0)
+})

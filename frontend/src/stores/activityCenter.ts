@@ -293,9 +293,17 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       const [activeJobs, results] = await Promise.all([jobsSync, detailSync])
       const updatedById = new Map<string, WorkspaceActivity>()
 
+      const dismissedSet = new Set(dismissedJobIds.value)
       snapshots.forEach((snapshot, index) => {
         const currentStored = storedActivities.value.find((item) => item.id === snapshot.id)
         const originalStored = initialStored.get(snapshot.id)
+        // 刷新期间用户主动清除或删除的活动、以及已忽略的 jobId 不得被慢响应复活。
+        if (snapshot.jobId !== undefined && dismissedSet.has(snapshot.jobId)) {
+          return
+        }
+        if (originalStored && !currentStored) {
+          return
+        }
         // 查询期间页面可能收到更新的流式事件，不用旧查询覆盖该快照。
         if (
           currentStored &&
@@ -330,6 +338,7 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       )
       const newlyDiscovered = activeJobs
         .map((job) => {
+          if (dismissedSet.has(job.id)) return null
           const id = activityIdForJob(job)
           const kind = activityKindForJobKind(job.kind)
           if (!id || !kind || refreshedIds.has(id) || refreshedTargetKeys.has(jobTargetKey(kind, job.target_id))) {
@@ -342,8 +351,13 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
         const hydrated = await Promise.allSettled(
           newlyDiscovered.map((item) => refreshSingleActivity(item, batches, compilations)),
         )
+        const latestDismissed = new Set(dismissedJobIds.value)
         for (const outcome of hydrated) {
-          if (outcome.status === 'fulfilled' && outcome.value) {
+          if (
+            outcome.status === 'fulfilled' &&
+            outcome.value &&
+            (outcome.value.jobId === undefined || !latestDismissed.has(outcome.value.jobId))
+          ) {
             upsertActivity(outcome.value)
           }
         }

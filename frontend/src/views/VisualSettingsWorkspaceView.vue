@@ -621,7 +621,9 @@ const syncReferenceActivity = (task: ReferenceTask, scriptTaskId: number | null)
     label: `${task.character_name || task.subject_name} · ${task.candidate_count} × ${task.selected_roles?.length || 2}`,
     status: normalizeActivityStatus(task.status), progress: referenceProgressPercentage(task),
     route: router.resolve({ path: '/visual-settings', query }).fullPath,
-    projectId: task.project_id, scriptTaskId: contextTaskId ?? undefined,
+    projectId: task.project_id,
+    jobId: jobsStore.getLatestJobForTarget('reference_generation_task', task.id)?.id,
+    scriptTaskId: contextTaskId ?? undefined,
     characterId, referenceTaskId: task.id,
     updatedAt: task.updated_at,
   })

@@ -1370,9 +1370,90 @@ test('刷新评测页面后自动发现运行中一致性评测 Job 并续接进
     assert.equal(h.state.consistencyTask.value.progress.phase, 'vistorybench')
 
     h.eventSources[0].emitEvent('error', { error_code: 'consistency.evaluation_failed', error_params: {} }, 2)
-    h.eventSources[0].emitEvent('done', { ...activeJob, status: 'failed', error_code: 'consistency.evaluation_failed' }, 2)
+    h.eventSources[0].emitEvent('status', { status: 'failed', error_code: 'consistency.evaluation_failed', error_params: {} }, 3)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, false, '终态 status 与 done 分帧到达时不得提前断连')
+    h.eventSources[0].emitEvent('done', { ...activeJob, status: 'failed', error_code: 'consistency.evaluation_failed' }, 3)
     await h.flush()
     assert.equal(h.state.consistencyTask.value.status, 'failed')
     assert.equal(h.state.consistencyTask.value.error_code, 'consistency.evaluation_failed')
+  } finally { h.close() }
+})
+
+test('一致性评测在终态 status 与 done 分帧到达时保持订阅并完整回读轨道指标', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'consistency' })
+  const baseTask = {
+    id: 503,
+    batch_task_id: 111,
+    script_task_id: 11,
+    status: 'pending',
+    source_hash: 'hash-3',
+    thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
+    metric_version: 'v1',
+    progress: {},
+    error_code: null,
+    error_message: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    tracks: [],
+  }
+  const job = {
+    id: 7503,
+    kind: 'consistency_evaluation',
+    lane: 'eval',
+    project_id: 1,
+    target_type: 'consistency_evaluation_task',
+    target_id: 503,
+    status: 'queued',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  const finishedTask = {
+    ...baseTask,
+    status: 'succeeded',
+    progress: { phase: 'complete', completed: 1, total: 1 },
+    tracks: [{ id: 9, evaluation_task_id: 503, candidate_index: 1, status: 'passed', passed: true, image_ids: { 110: 900 }, metrics: { cids_cross: 0.91 }, details: {}, error_code: null, error_message: null, adopted_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }],
+  }
+  let getCalls = 0
+  h.consistencyApi.getConsistencyReadiness = async () => ({
+    ready: true, batch_task_id: 111, metric_version: 'v1', errors: [], warnings: [],
+    runtime: null, track_count: 1, incomplete_tracks: [], source_hash: 'hash-3', reference_baseline: null,
+  })
+  h.consistencyApi.listConsistencyEvaluations = async () => []
+  h.consistencyApi.createConsistencyEvaluation = async () => {
+    h.jobList.unshift(job)
+    return { job, task: baseTask }
+  }
+  h.consistencyApi.getConsistencyEvaluation = async () => {
+    getCalls += 1
+    return finishedTask
+  }
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.evaluateConsistency(); await h.flush()
+    h.eventSources[0].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    h.eventSources[0].emitEvent('progress', { task_id: 503, phase: 'vistorybench', completed: 0, total: 1 }, 2)
+    await h.flush()
+
+    // 模拟真实 FastAPI：先发终态 status，跨事件循环后再发 done
+    h.eventSources[0].emitEvent('status', { status: 'succeeded', result: { task_id: 503, progress: { phase: 'complete', completed: 1, total: 1 } } }, 3)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, false, '收到终态 status 后应继续等待 done 帧')
+    assert.equal(h.state.consistencyRunning.value, true)
+
+    h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 3)
+    await h.flush()
+    assert.equal(getCalls, 1)
+    assert.equal(h.state.consistencyTask.value.status, 'succeeded')
+    assert.equal(h.state.consistencyTask.value.tracks.length, 1)
+    assert.equal(h.state.consistencyTask.value.tracks[0].metrics.cids_cross, 0.91)
+    assert.equal(h.eventSources[0].closed, true)
   } finally { h.close() }
 })

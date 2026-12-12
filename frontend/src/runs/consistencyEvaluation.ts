@@ -73,7 +73,8 @@ export const createConsistencyEvaluationRunState = (
     progress,
     errorCode: task?.error_code ?? null,
     errorParams: {},
-    done: taskStatus === 'succeeded' || taskStatus === 'failed' || taskStatus === 'suspended',
+    // 仅在归约到本轮事件流的 done 帧后置为 true，避免重跑初态继承旧终态而跳过新 done。
+    done: false,
     lastSeq: 0,
   }
 }
@@ -230,8 +231,13 @@ export const applyConsistencyRunToTask = (
     status: nextStatus,
     progress: { ...task.progress, ...state.progress },
     error_code:
-      nextStatus === 'pending' || nextStatus === 'waiting_resource' || nextStatus === 'running'
+      nextStatus === 'pending' ||
+      nextStatus === 'waiting_resource' ||
+      nextStatus === 'running' ||
+      nextStatus === 'succeeded'
         ? null
-        : state.errorCode ?? task.error_code,
+        : state.done
+          ? state.errorCode
+          : state.errorCode ?? task.error_code,
   }
 }
