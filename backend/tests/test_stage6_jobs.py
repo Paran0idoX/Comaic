@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import timedelta
+import http.client
+import importlib.util
 import json
 from pathlib import Path
 import threading
@@ -175,7 +179,17 @@ def _build_stage6_app(
     store_ref = store
     monkeypatch.setattr(ImageGenerationService, "__init__", _patched_init)
 
-    app = FastAPI()
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_runtime:
+            runtime.start()
+        try:
+            yield
+        finally:
+            if start_runtime:
+                runtime.stop()
+
+    app = FastAPI(lifespan=lifespan)
     app.include_router(jobs_router)
     app.include_router(image_specs_router)
     app.include_router(image_generation_router)
@@ -190,15 +204,6 @@ def _build_stage6_app(
     app.dependency_overrides[get_session] = _override_db
     app.dependency_overrides[get_session_factory] = lambda: factory
     app.dependency_overrides[get_job_runtime] = lambda: runtime
-
-    if start_runtime:
-        @app.on_event("startup")
-        def _startup() -> None:
-            runtime.start()
-
-        @app.on_event("shutdown")
-        def _shutdown() -> None:
-            runtime.stop()
 
     return app, runtime, client
 
@@ -784,3 +789,368 @@ async def test_image_generation_lease_fencing_rejects_stale_worker_writes(
             assert runs[0].status == GenerationRunStatus.RUNNING
     finally:
         engine.dispose()
+
+
+def test_image_spec_compile_concurrent_submissions_only_one_wins_no_orphan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """4 线程并发对同一 script_task 提交编译：仅 1 个成功建 Job，其余返回 409 且零孤儿编译记录。"""
+
+    monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", FakeShotPlannerAgent)
+    engine, factory, _store = _create_file_db(tmp_path, "spec-concurrent-submit.sqlite3")
+    try:
+        with factory() as session:
+            task, _pages = _seed_project(session)
+            ImageSpecService(ImageSpecRepository(session)).ensure_default_presets()
+            task_id = task.id
+
+        barrier = threading.Barrier(4)
+
+        def _submit(_idx: int):
+            with factory() as local_session:
+                service = ImageSpecService(ImageSpecRepository(local_session))
+                barrier.wait()
+                try:
+                    comp, job = service.submit_compile_task(
+                        task_id=task_id,
+                        shot_planner_preset_id=None,
+                        negative_prompt_preset_id=None,
+                        concurrency=2,
+                    )
+                    return (comp.id, job.id)
+                except Exception as exc:
+                    return exc
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(_submit, range(4)))
+
+        winners = [item for item in results if isinstance(item, tuple)]
+        errors = [item for item in results if isinstance(item, Exception)]
+        assert len(winners) == 1
+        assert len(errors) == 3
+        for err in errors:
+            assert getattr(err, "code", None) == "job.already_active"
+            assert getattr(err, "status_code", None) == 409
+
+        with factory() as verify_session:
+            comps = verify_session.scalars(select(ImageSpecCompilation)).all()
+            assert [c.id for c in comps] == [winners[0][0]]
+    finally:
+        engine.dispose()
+
+
+def test_image_generation_continue_rejects_already_succeeded_batch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """已完成批次不得被 /batches/{id}/continue 或 /script-tasks/{id}/continue 重置为 pending/suspended。"""
+
+    monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", BatchShotPlanner)
+    engine, factory, store = _create_file_db(tmp_path, "gen-continue-succeeded.sqlite3")
+    try:
+        with factory() as session:
+            task_id, _page_ids, preset_id = _seed_generation_assets_and_preset(session, store)
+            spec_service = ImageSpecService(ImageSpecRepository(session))
+            _comp, spec_job = spec_service.submit_compile_task(
+                task_id=task_id,
+                shot_planner_preset_id=None,
+                negative_prompt_preset_id=None,
+                concurrency=2,
+            )
+            asyncio.run(
+                run_submitted_job(session, spec_job.id, ImageSpecCompileHandler(), store=store)
+            )
+
+        app, _runtime, client = _build_stage6_app(
+            factory, store, monkeypatch, start_runtime=False
+        )
+        with TestClient(app) as http:
+            gen_resp = http.post(
+                f"/api/image-generation/script-tasks/{task_id}/generate",
+                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+            )
+            assert gen_resp.status_code == 202
+            batch_id = gen_resp.json()["task"]["id"]
+            job_id = gen_resp.json()["job"]["id"]
+            with factory() as session:
+                final_job, _ = asyncio.run(
+                    run_submitted_job(
+                        session,
+                        job_id,
+                        make_image_generation_handler(client),
+                        store=store,
+                    )
+                )
+                assert final_job.status == JobStatus.SUCCEEDED
+
+            cont_batch = http.post(
+                f"/api/image-generation/batches/{batch_id}/continue",
+                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+            )
+            assert cont_batch.status_code == 409
+            assert cont_batch.json()["detail"]["code"] == "image_generation.no_batch_to_continue"
+
+            cont_task = http.post(
+                f"/api/image-generation/script-tasks/{task_id}/continue",
+                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+            )
+            assert cont_task.status_code == 409
+            assert cont_task.json()["detail"]["code"] == "image_generation.no_batch_to_continue"
+
+            # 原批次保持 SUCCEEDED，且未留下任何新的活跃 Job。
+            assert (
+                http.get(f"/api/image-generation/batches/{batch_id}").json()["status"]
+                == GenerationTaskStatus.SUCCEEDED.value
+            )
+            assert (
+                http.get(f"/api/jobs?target_type=generation_task&target_id={batch_id}&active=true").json()["items"]
+                == []
+            )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_image_generation_multicandidate_recovery_guard_and_cancel_during_probe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """单页多候选：候选 1 已成功、候选 2 失联仍在队列时拒绝续跑不覆盖状态；探测期取消即时生效，完成后无重复提交恢复。"""
+
+    monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", BatchShotPlanner)
+    engine, factory, store = _create_file_db(tmp_path, "gen-multicandidate.sqlite3")
+    try:
+        with factory() as session:
+            task_id, page_ids, preset_id = _seed_generation_assets_and_preset(session, store)
+            spec_service = ImageSpecService(ImageSpecRepository(session))
+            _comp, spec_job = spec_service.submit_compile_task(
+                task_id=task_id,
+                shot_planner_preset_id=None,
+                negative_prompt_preset_id=None,
+                concurrency=1,
+            )
+            await run_submitted_job(session, spec_job.id, ImageSpecCompileHandler(), store=store)
+
+        client = FakeComfyClient()
+        second_entered = asyncio.Event()
+        wait_calls = 0
+        original_wait = ComfyUIBackend.wait
+
+        async def hang_on_second_candidate(backend, submission, **kwargs):
+            nonlocal wait_calls
+            wait_calls += 1
+            if wait_calls == 2:
+                second_entered.set()
+                await asyncio.Event().wait()
+            return await original_wait(backend, submission, **kwargs)
+
+        monkeypatch.setattr(ComfyUIBackend, "wait", hang_on_second_candidate)
+
+        with factory() as session:
+            service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
+            batch, job1 = service.submit_generate_for_page(
+                page_id=page_ids[0],
+                tool_preset_id=preset_id,
+                candidates_per_page=2,
+            )
+            batch_id = batch.id
+            job1_id = job1.id
+
+        with factory() as run_session:
+            runner = asyncio.create_task(
+                run_submitted_job(
+                    run_session,
+                    job1_id,
+                    make_image_generation_handler(client),
+                    store=store,
+                )
+            )
+            await asyncio.wait_for(second_entered.wait(), timeout=3.0)
+            runner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await runner
+
+        monkeypatch.setattr(ComfyUIBackend, "wait", original_wait)
+        with factory() as reconcile_session:
+            repo = JobRepository(reconcile_session)
+            current = repo.get_job(job1_id)
+            assert current is not None
+            current.lease_expires_at = utc_now() - timedelta(seconds=5)
+            token = str(current.run_token or "")
+            reconcile_session.commit()
+            handler = make_image_generation_handler(client)
+            assert (
+                repo.reconcile_expired_job(
+                    job1_id,
+                    expected_run_token=token,
+                    now=utc_now(),
+                    on_interrupted=lambda s, j: handler.reconcile_interrupted(s, j),
+                )
+                is not None
+            )
+            runs = reconcile_session.scalars(select(GenerationRun).order_by(GenerationRun.id)).all()
+            assert len(runs) == 2
+            assert runs[0].status == GenerationRunStatus.SUCCEEDED
+            assert runs[1].status == GenerationRunStatus.RUNNING
+            run2_external_id = runs[1].external_request_id
+            assert run2_external_id is not None
+
+        # 1) 探测期间已取消时直接退出，不再调用 get_queue。
+        probe_calls = 0
+
+        def counting_queue():
+            nonlocal probe_calls
+            probe_calls += 1
+            return {"queue_running": [[0, run2_external_id, {}, {}]], "queue_pending": []}
+
+        monkeypatch.setattr(client, "get_queue", counting_queue)
+        with factory() as session:
+            service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
+            _b, cancel_cont_job = service.submit_continue_for_batch(
+                batch_task_id=batch_id,
+                tool_preset_id=preset_id,
+                candidates_per_page=2,
+            )
+            cancel_token = asyncio.Event()
+            cancel_token.set()
+            cancelled_job, _ = await run_submitted_job(
+                session,
+                cancel_cont_job.id,
+                make_image_generation_handler(client),
+                store=store,
+                cancel_token=cancel_token,
+            )
+            assert cancelled_job.status == JobStatus.SUSPENDED
+            assert probe_calls == 0
+
+        # 2) 候选 2 仍在 ComfyUI 队列中：拒绝续跑、保留批次 SUSPENDED、不重复提交。
+        with factory() as session:
+            service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
+            _b, busy_job_in = service.submit_continue_for_batch(
+                batch_task_id=batch_id,
+                tool_preset_id=preset_id,
+                candidates_per_page=2,
+            )
+            busy_job, _ = await run_submitted_job(
+                session,
+                busy_job_in.id,
+                make_image_generation_handler(client),
+                store=store,
+            )
+            assert busy_job.status == JobStatus.FAILED
+            assert busy_job.error_code == "image_generation.batch_busy"
+            session.expire_all()
+            assert session.get(GenerationTask, batch_id).status == GenerationTaskStatus.SUSPENDED
+            assert len(client.queued) == 2
+
+        # 3) ComfyUI 队列清空后，续跑直接复用候选 2 历史产物，不重复提交候选 1 或候选 2。
+        monkeypatch.setattr(client, "get_queue", lambda: {"queue_running": [], "queue_pending": []})
+        with factory() as session:
+            service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
+            _b, resume_job_in = service.submit_continue_for_batch(
+                batch_task_id=batch_id,
+                tool_preset_id=preset_id,
+                candidates_per_page=2,
+            )
+            resume_job, _ = await run_submitted_job(
+                session,
+                resume_job_in.id,
+                make_image_generation_handler(client),
+                store=store,
+            )
+            assert resume_job.status == JobStatus.SUCCEEDED
+            session.expire_all()
+            assert session.get(GenerationTask, batch_id).status == GenerationTaskStatus.SUCCEEDED
+            assert len(client.queued) == 2
+            images = session.scalars(select(ComicImage).where(ComicImage.page_id == page_ids[0])).all()
+            assert len(images) == 2
+    finally:
+        engine.dispose()
+
+
+def test_mock_workspace_api_stage6_http_and_sse_contract() -> None:
+    """实测 frontend/tests/mock_workspace_api.py 的 Stage 6 202/SSE/重放/暂停/page_ids/409 契约。"""
+
+    mock_path = Path(__file__).resolve().parents[2] / "frontend" / "tests" / "mock_workspace_api.py"
+    spec = importlib.util.spec_from_file_location("mock_workspace_api_stage6_test", mock_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    server = module.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+    server.prompt_delay = 0
+    server.job_delay = 0.0
+    server.fail_prop_once = False
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _req(method: str, path: str, body: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            req_headers = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                req_headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            return resp.status, raw
+        finally:
+            conn.close()
+
+    try:
+        # 1) ImageSpec 编译 202 + 单条查询 + SSE 重放。
+        status_code, raw = _req("POST", "/api/image-specs/script-tasks/101/compile", {"concurrency": 2})
+        assert status_code == 202
+        compile_data = json.loads(raw)
+        comp_id = compile_data["task"]["id"]
+        compile_job_id = compile_data["job"]["id"]
+        st_get, raw_get = _req("GET", f"/api/image-specs/compilations/{comp_id}")
+        assert st_get == 200
+        assert json.loads(raw_get)["id"] == comp_id
+
+        st_sse, sse_text = _req("GET", f"/api/jobs/{compile_job_id}/events")
+        assert st_sse == 200
+        events = _parse_sse(sse_text)
+        assert events[-1]["event"] == "done"
+
+        # 2) 漫画出图按 page_ids 与 candidates_per_page=2 生成。
+        st_gen, raw_gen = _req(
+            "POST",
+            "/api/image-generation/script-tasks/101/generate",
+            {"tool_preset_id": 1, "page_ids": [1001], "candidates_per_page": 2},
+        )
+        assert st_gen == 202
+        gen_data = json.loads(raw_gen)
+        assert gen_data["task"]["batch_size"] == 2
+        gen_events = _parse_sse(_req("GET", f"/api/jobs/{gen_data['job']['id']}/events")[1])
+        image_events = [ev for ev in gen_events if ev["event"] == "progress" and ev["data"].get("stage") == "image"]
+        assert len(image_events) == 2
+        assert all(ev["data"]["page_id"] == 1001 for ev in image_events)
+        assert gen_events[-1]["event"] == "done"
+
+        # 已完成批次续跑必须返回 409。
+        st_cont_done, raw_cont_done = _req(
+            "POST",
+            f"/api/image-generation/batches/{gen_data['task']['id']}/continue",
+            {"tool_preset_id": 1, "candidates_per_page": 2},
+        )
+        assert st_cont_done == 409
+        assert json.loads(raw_cont_done)["detail"]["code"] == "image_generation.no_batch_to_continue"
+
+        # 3) 延迟模式下测试编译重复 409 与暂停释放。
+        server.job_delay = 0.4
+        st_c1, raw_c1 = _req("POST", "/api/image-specs/script-tasks/101/compile", {"concurrency": 2})
+        assert st_c1 == 202
+        delayed_job_id = json.loads(raw_c1)["job"]["id"]
+        st_c2, raw_c2 = _req("POST", "/api/image-specs/script-tasks/101/compile", {"concurrency": 2})
+        assert st_c2 == 409
+        assert json.loads(raw_c2)["detail"]["code"] == "job.already_active"
+        # 不同 script_task 不应被 101 阻塞。
+        st_c_other, _ = _req("POST", "/api/image-specs/script-tasks/202/compile", {"concurrency": 2})
+        assert st_c_other == 202
+        st_sus, _ = _req("POST", f"/api/jobs/{delayed_job_id}/suspend")
+        assert st_sus == 200
+    finally:
+        server.shutdown()
+        server.server_close()

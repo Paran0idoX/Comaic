@@ -1596,3 +1596,154 @@ test('一致性评测在终态 status 与 done 分帧到达时保持订阅并完
     assert.equal(h.eventSources[0].closed, true)
   } finally { h.close() }
 })
+
+test('出图提交与流式进行期间触发窗口获焦不会中断订阅或吞掉新批次', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'results' })
+  const submitGate = deferred()
+  const originalGenerate = h.imageApi.generateImagesForTask
+  let listBatchCalls = 0
+  const originalListBatches = h.imageApi.listGenerationBatches
+  h.imageApi.listGenerationBatches = async (taskId) => {
+    listBatchCalls += 1
+    return originalListBatches(taskId)
+  }
+  h.imageApi.generateImagesForTask = async (taskId, payload) => {
+    await submitGate.promise
+    return originalGenerate(taskId, payload)
+  }
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    const callsBeforeSubmit = listBatchCalls
+    const pendingSubmit = h.state.generateBatch()
+    await h.flush()
+    // POST 尚未返回时触发 window focus：不得刷掉 batchLoadToken 或触发额外 loadBatches。
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(listBatchCalls, callsBeforeSubmit)
+
+    submitGate.resolve()
+    await pendingSubmit; await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    const activeBatchId = h.state.selectedBatch.value.id
+    assert.equal(h.state.generationBatchActive.value, true)
+
+    // 活跃 SSE 订阅期间再次获焦：不得覆盖实时状态或重建拉取。
+    const callsWhileRunning = listBatchCalls
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(listBatchCalls, callsWhileRunning)
+    assert.equal(h.state.selectedBatch.value.id, activeBatchId)
+    assert.equal(h.eventSources[0].closed, false)
+  } finally { h.close() }
+})
+
+test('恢复保护拒绝且单条回读失败时批次仍退回原可续跑状态，page_done 时间线文案非空', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'results' })
+  h.translations['imageGeneration.events.progressText'] = '完成 {completed}/{total}，成功 {succeeded}，失败 {failed}'
+  try {
+    h.batches[0].status = 'suspended'
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.continueBatch(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    h.imageApi.getGenerationBatch = async () => { throw new Error('network down') }
+    h.imageApi.listGenerationBatches = async () => [{ ...h.batches[0], status: 'suspended' }]
+    es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    es.emitEvent('progress', { stage: 'page_done', task_id: 111, script_task_id: 11, page_id: 110, page_no: 1, completed: 1, succeeded: 1, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 2)
+    await h.flush()
+    const pageDoneEntry = h.state.progressEvents.value.find((item) => item.content.includes('1/2'))
+    assert.ok(pageDoneEntry, 'page_done 时间线应包含可读进度描述')
+
+    es.emitEvent('error', { error_code: 'image_generation.batch_busy', error_params: {} }, 3)
+    es.emitEvent('status', { status: 'failed', error_code: 'image_generation.batch_busy', error_params: {} }, 4)
+    es.emitEvent('done', { ...job, status: 'failed', error_code: 'image_generation.batch_busy', error_params: {} }, 4)
+    await h.flush()
+    assert.equal(h.state.selectedBatch.value.status, 'suspended')
+    assert.equal(h.state.generationBatchActive.value, false)
+  } finally { h.close() }
+})
+
+test('准备页 onDone 刷新期间切项目不串写错误提示或标签页，且排队长按暂停不重复弹窗', async () => {
+  const h = harness('spec', { tab: 'compile' })
+  const slowListSpecs = deferred()
+  let slowOnce = true
+  const originalListSpecs = h.specApi.listImageSpecs
+  h.specApi.listImageSpecs = async (taskId) => {
+    if (slowOnce && taskId === 11 && h.jobList.length > 0) {
+      slowOnce = false
+      await slowListSpecs.promise
+    }
+    return originalListSpecs(taskId)
+  }
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.compile(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    const batch = h.compilationItems.find((item) => item.id === job.target_id)
+    Object.assign(batch, { status: 'succeeded', completed_pages: 1, completed_specs: 3 })
+    es.emitEvent('status', { status: 'succeeded' }, 1)
+    es.emitEvent('done', { ...job, status: 'succeeded' }, 1)
+    await h.flush()
+
+    // 在 onDone 仍等待 listImageSpecs 时切换到项目 2：旧编译完成不得切新项目 tab 或弹出成功提示。
+    h.selectedProjectId.value = 2
+    await h.flush()
+    slowListSpecs.resolve()
+    await h.flush()
+    assert.equal(h.state.activeSpecTab.value, 'compile')
+    assert.deepEqual(h.notifications, [])
+
+    // 切回项目 1，测试 queued 立即暂停与 SSE done 并发到达时不重复弹出 suspended 提示，且窗口获焦可发现新运行任务。
+    h.selectedProjectId.value = 1
+    await h.flush()
+    const queuedComp = {
+      id: 199, task_id: 11, source_hash: 'h', status: 'pending',
+      total_pages: 2, completed_pages: 0, total_specs: 6, completed_specs: 0,
+      failed_pages: [], error_code: null, error_message: null,
+      created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
+    }
+    const queuedJob = h.makeJobRecord({
+      id: 8999, kind: 'image_spec_compile', lane: 'llm', project_id: 1,
+      target_type: 'image_spec_compilation', target_id: 199, status: 'queued',
+    })
+    h.compilationItems.unshift(queuedComp)
+    h.jobList.unshift(queuedJob)
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(h.state.latestSpecCompilation.value.id, 199)
+    assert.equal(h.state.canCompile.value, false)
+
+    const queuedEs = h.eventSources.at(-1)
+    h.jobsApi.suspendJob = async () => {
+      queuedJob.status = 'suspended'
+      queuedJob.cancel_requested = true
+      queuedComp.status = 'suspended'
+      queuedEs.emitEvent('status', { status: 'suspended' }, 1)
+      queuedEs.emitEvent('done', { ...queuedJob }, 1)
+      return { ...queuedJob }
+    }
+    await h.state.suspendCompile(); await h.flush()
+    assert.equal(h.notifications.filter((n) => n.message === 'imageSpecs.messages.suspended').length, 1)
+  } finally { h.close() }
+})
+
+test('准备页有其他运行中编译时禁用编译按钮，且失败记录无 failed_pages 时仍展示 error_code 译文', async () => {
+  const h = harness('spec', { compilation_id: '111', tab: 'compile' })
+  h.translations['backendErrors.image_spec.compilation_interrupted'] = '生图准备编译已中断'
+  try {
+    h.compilationItems.unshift({
+      id: 113, task_id: 11, source_hash: 'h', status: 'running',
+      total_pages: 2, completed_pages: 0, total_specs: 6, completed_specs: 0,
+      failed_pages: [], error_code: null, error_message: null,
+      created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
+    })
+    await h.lifecycle.mounted(); await h.flush()
+    assert.equal(h.state.latestSpecCompilation.value.id, 111)
+    assert.equal(h.state.canCompile.value, false)
+
+    h.compilationItems[0].status = 'suspended'
+    h.compilationItems[0].error_code = 'image_spec.compilation_interrupted'
+    h.route.query = { ...h.route.query, compilation_id: '113' }
+    await h.state.loadTask(); await h.flush()
+    assert.equal(h.state.latestSpecCompilation.value.id, 113)
+    assert.equal(h.state.latestCompilationErrorMessage.value, '生图准备编译已中断')
+  } finally { h.close() }
+})

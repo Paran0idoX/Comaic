@@ -126,6 +126,11 @@ export const taskProgressPercent = (progress: Record<string, unknown> | null | u
     progress.progress && typeof progress.progress === 'object' && !Array.isArray(progress.progress)
       ? (progress.progress as Record<string, unknown>)
       : progress
+  const totalCandidates = Number(nested.total_candidates ?? 0)
+  const completedCandidates = Number(nested.completed_candidates ?? 0)
+  if (totalCandidates > 0 && Number.isFinite(completedCandidates)) {
+    return Math.max(0, Math.min(100, Math.round((completedCandidates / totalCandidates) * 100)))
+  }
   const total = Number(nested.total ?? nested.total_tracks ?? 0)
   const completed = Number(nested.completed ?? nested.completed_tracks ?? 0)
   const failed = Number(nested.failed ?? 0)
@@ -187,6 +192,12 @@ export const defaultRouteForJob = (
   return `/scripts?${params}`
 }
 
+const IMAGE_GENERATION_RECOVERY_GUARD_CODES = [
+  'image_generation.batch_busy',
+  'image_generation.batch_recovery_unavailable',
+  'image_generation.batch_recovery_unsupported',
+]
+
 /** 将 BackgroundJob 与可选的本地元数据快照合并为任务中心展示项。 */
 export const deriveActivityFromJob = (
   job: BackgroundJob,
@@ -197,11 +208,21 @@ export const deriveActivityFromJob = (
   const canonicalId = activityIdForJob(job)
   if (!kind || !canonicalId) return null
 
-  const jobStatus = normalizeActivityStatus(job.status)
   const jobUpdatedMs = Date.parse(job.updated_at)
   const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : Number.NaN
   const jobIsActive = job.status === 'queued' || job.status === 'running'
   const existingIsActive = existing !== undefined && (existing.status === 'pending' || existing.status === 'running')
+  const isRecoveryGuardFailure =
+    job.kind === 'image_generation' &&
+    job.status === 'failed' &&
+    typeof job.error_code === 'string' &&
+    IMAGE_GENERATION_RECOVERY_GUARD_CODES.includes(job.error_code)
+  // 漫画续跑命中恢复保护时，批次本身保留原可续跑态（通常为 suspended），不得把任务中心伪装成失败。
+  const jobStatus: ActivityStatus = isRecoveryGuardFailure
+    ? existing && !existingIsActive
+      ? existing.status
+      : 'suspended'
+    : normalizeActivityStatus(job.status)
   const sameJob = existing?.jobId !== undefined && existing.jobId === job.id
   // 后台 Job 已进入终态时，不得被同任务或客户端时钟偏移导致的旧活跃快照回退为 running/pending。
   const existingIsNewer =

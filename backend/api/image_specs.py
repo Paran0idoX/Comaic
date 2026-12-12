@@ -178,7 +178,7 @@ def compile_task(
         result = ImageSpecCompilationJobResponse(
             job=job_to_response(job),
             task=ImageSpecCompilationResponse.model_validate(
-                service._image_spec_compilation_payload(compilation)
+                service.compilation_payload(compilation)
             ),
         )
     except Exception as exc:

@@ -155,7 +155,11 @@ let pageLoadToken = 0
 let batchLoadToken = 0
 let viewMounted = true
 let restoringProject = false
+let generationFinalizing = false
+let lastNotifiedTerminalJobId: number | null = null
 let generationRunBaseline: GenerationTask | null = null
+const recoveryFallbackStatuses = new Map<number, GenerationTask['status']>()
+const timelineTimestamps = new Map<string, string>()
 const progressDrawerOpen = ref(false)
 const taskLocationUnavailable = ref(false)
 const batchLocationUnavailable = ref(false)
@@ -537,7 +541,7 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
       count: String(payload.poll_count ?? '-'),
     })
   }
-  if (event === 'progress') {
+  if (event === 'progress' || event === 'page_done') {
     return t('imageGeneration.events.progressText', {
       completed: String(payload.completed ?? '-'),
       total: String(payload.total ?? '-'),
@@ -630,7 +634,15 @@ const generationJob = useJob(
         return
       }
       if (event.type === 'progress' || event.type === 'status' || event.type === 'error') {
-        const updated = applyImageGenerationRunToBatch(current, runState)
+        const isRecoveryGuard =
+          event.type === 'error' && GENERATION_RECOVERY_GUARD_CODES.has(event.data.error_code)
+        if (isRecoveryGuard) {
+          // 恢复保护错误由紧随其后的 done 帧统一恢复原批次状态并警告，不触发中途状态与活动覆写。
+          return
+        }
+        const updated = applyImageGenerationRunToBatch(current, runState, {
+          fallbackStatus: recoveryFallbackStatuses.get(targetId),
+        })
         replaceBatch(updated)
         if (
           viewMounted &&
@@ -642,48 +654,65 @@ const generationJob = useJob(
         ) {
           upsertImagePayload(event.data.image as Record<string, unknown>)
         }
-        const isRecoveryGuard =
-          event.type === 'error' && GENERATION_RECOVERY_GUARD_CODES.has(event.data.error_code)
-        if (!isRecoveryGuard) {
-          syncGenerationActivity(updated, pages.value.length, job.id)
-        }
+        syncGenerationActivity(updated, pages.value.length, job.id)
       }
     },
     onDone: async (doneJob, runState) => {
       const targetId = doneJob.target_id
       const token = batchLoadToken
-      const current = batches.value.find((item) => item.id === targetId)
-      if (current) {
-        replaceBatch(applyImageGenerationRunToBatch(current, runState))
-      }
-      let refreshed: GenerationTask | null = null
+      const projectId = selectedProjectId.value
+      const scriptTaskId = selectedTaskId.value
+      const fallbackStatus = recoveryFallbackStatuses.get(targetId)
+      generationFinalizing = true
       try {
-        refreshed = await getGenerationBatch(targetId)
-        syncGenerationActivity(refreshed, pages.value.length, doneJob.id)
-      } catch {
-        // 回读失败时保留已归约的终态，随后由常规刷新补齐。
-      }
-      if (!viewMounted || token !== batchLoadToken || selectedBatchId.value !== targetId) return
-      if (refreshed !== null) {
-        replaceBatch(refreshed, { updateBaseline: true })
-      }
-      await Promise.all([loadPages({ silent: true }), loadBatches()])
-      const errorCode = doneJob.error_code ?? runState.errorCode
-      if (doneJob.status === 'failed' && errorCode && GENERATION_RECOVERY_GUARD_CODES.has(errorCode)) {
-        const key = `backendErrors.${errorCode}`
-        const translated = t(key)
-        ElMessage.warning(translated !== key ? translated : t('imageGeneration.errors.continueFailed'))
-        return
-      }
-      if (doneJob.status === 'suspended' || refreshed?.status === 'suspended') {
-        ElMessage.warning(t('imageGeneration.messages.suspended'))
-        return
-      }
-      activeGenerationTab.value = 'results'
-      if (doneJob.status === 'failed' || refreshed?.status === 'failed' || runState.failedPages > 0) {
-        ElMessage.warning(t('imageGeneration.messages.generatedWithFailures'))
-      } else {
-        ElMessage.success(t('imageGeneration.messages.generated'))
+        const current = batches.value.find((item) => item.id === targetId)
+        if (current) {
+          replaceBatch(
+            applyImageGenerationRunToBatch(current, runState, { fallbackStatus }),
+          )
+        }
+        let refreshed: GenerationTask | null = null
+        try {
+          refreshed = await getGenerationBatch(targetId)
+          syncGenerationActivity(refreshed, pages.value.length, doneJob.id)
+        } catch {
+          // 回读失败时保留已归约的终态，随后由常规刷新补齐。
+        }
+        recoveryFallbackStatuses.delete(targetId)
+        if (!viewMounted || token !== batchLoadToken || selectedBatchId.value !== targetId) return
+        if (refreshed !== null) {
+          replaceBatch(refreshed, { updateBaseline: true })
+        }
+        await Promise.all([loadPages({ silent: true }), loadBatches()])
+        if (
+          !viewMounted ||
+          projectId !== selectedProjectId.value ||
+          scriptTaskId !== selectedTaskId.value ||
+          selectedBatchId.value !== targetId
+        ) {
+          return
+        }
+        if (lastNotifiedTerminalJobId === doneJob.id) return
+        lastNotifiedTerminalJobId = doneJob.id
+        const errorCode = doneJob.error_code ?? runState.errorCode
+        if (doneJob.status === 'failed' && errorCode && GENERATION_RECOVERY_GUARD_CODES.has(errorCode)) {
+          const key = `backendErrors.${errorCode}`
+          const translated = t(key)
+          ElMessage.warning(translated !== key ? translated : t('imageGeneration.errors.continueFailed'))
+          return
+        }
+        if (doneJob.status === 'suspended' || refreshed?.status === 'suspended') {
+          ElMessage.warning(t('imageGeneration.messages.suspended'))
+          return
+        }
+        activeGenerationTab.value = 'results'
+        if (doneJob.status === 'failed' || refreshed?.status === 'failed' || runState.failedPages > 0) {
+          ElMessage.warning(t('imageGeneration.messages.generatedWithFailures'))
+        } else {
+          ElMessage.success(t('imageGeneration.messages.generated'))
+        }
+      } finally {
+        generationFinalizing = false
       }
     },
     onError: (error) => {
@@ -696,8 +725,14 @@ const generationJob = useJob(
 
 const progressEvents = computed<ProgressEvent[]>(() => {
   const entries = generationJob.state.value.timeline
-  const timestamp = nowLabel()
+  const jobKey = generationJob.job.value?.id ?? 0
   return [...entries].reverse().map((entry, idx) => {
+    const stampKey = `${jobKey}:${entry.seq}:${entry.kind}`
+    let timestamp = timelineTimestamps.get(stampKey)
+    if (timestamp === undefined) {
+      timestamp = nowLabel()
+      timelineTimestamps.set(stampKey, timestamp)
+    }
     const titleKey = `imageGeneration.events.${
       entry.kind === 'done' && generationHasFailures(entry.payload) ? 'doneWithFailures' : entry.kind
     }`
@@ -798,7 +833,21 @@ const loadPages = async ({ silent = false, isCurrent = () => true }: { silent?: 
 }
 
 const refreshOnFocus = () => {
-  if (!viewMounted || selectedProjectId.value === null || selectedTaskId.value === null) return
+  if (
+    !viewMounted ||
+    selectedProjectId.value === null ||
+    selectedTaskId.value === null ||
+    submittingAction.value !== null ||
+    generationFinalizing
+  ) {
+    return
+  }
+  if (generationBatchActive.value) {
+    if (generationJob.connectionState.value === 'idle') {
+      void generationJob.discover(false)
+    }
+    return
+  }
   void loadBatches()
 }
 
@@ -1051,6 +1100,7 @@ const continueBatch = async () => {
     return
   }
   if (batch.script_task_id === null) return
+  recoveryFallbackStatuses.set(batch.id, batch.status)
   const payload = continuationPayload(batch)
   await submitGenerationJob('continue', batch.project_id, batch.script_task_id, () =>
     continueImagesForBatch(batch.id, payload),
@@ -1189,7 +1239,10 @@ const suspendGeneration = async () => {
       syncGenerationActivity(refreshed, pages.value.length, updatedJob.id)
       if (viewMounted && token === batchLoadToken && selectedBatchId.value === batch.id) {
         replaceBatch(refreshed, { updateBaseline: true })
-        ElMessage.info(t('imageGeneration.messages.suspended'))
+        if (lastNotifiedTerminalJobId !== updatedJob.id) {
+          lastNotifiedTerminalJobId = updatedJob.id
+          ElMessage.info(t('imageGeneration.messages.suspended'))
+        }
       }
       return
     }
@@ -1430,6 +1483,8 @@ watch(selectedProjectId, () => {
   ++batchLoadToken
   generationJob.stop()
   generationRunBaseline = null
+  recoveryFallbackStatuses.clear()
+  timelineTimestamps.clear()
   tasks.value = []
   pages.value = []
   batches.value = []
@@ -1451,6 +1506,8 @@ watch(selectedTaskId, () => {
   ++batchLoadToken
   generationJob.stop()
   generationRunBaseline = null
+  recoveryFallbackStatuses.clear()
+  timelineTimestamps.clear()
   pages.value = []
   batches.value = []
   selectedBatchId.value = queryId(route.query.script_task_id) === selectedTaskId.value ? queryId(route.query.batch_id) : null

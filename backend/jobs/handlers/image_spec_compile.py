@@ -170,6 +170,8 @@ class ImageSpecCompileHandler:
                     error_params=dict(error.params),
                 )
 
+        ctx.raise_if_cancelled()
+
         semaphore = asyncio.Semaphore(concurrency)
 
         async def _plan_one(

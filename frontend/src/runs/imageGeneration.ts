@@ -373,6 +373,7 @@ export const reduceImageGenerationEvent = (
 export const applyImageGenerationRunToBatch = (
   batch: GenerationTask,
   state: ImageGenerationRunState,
+  options: { fallbackStatus?: GenerationTask['status'] } = {},
 ): GenerationTask => {
   if (state.batchTaskId !== null && state.batchTaskId !== batch.id) return batch
   const nextStatus =
@@ -381,7 +382,15 @@ export const applyImageGenerationRunToBatch = (
     state.status === 'failed' &&
     state.errorCode !== null &&
     GENERATION_RECOVERY_GUARD_CODES.has(state.errorCode)
-  const resolvedStatus = isRecoveryGuard ? batch.status : nextStatus
+  const fallbackStatus =
+    options.fallbackStatus && !['pending', 'running'].includes(options.fallbackStatus)
+      ? options.fallbackStatus
+      : 'suspended'
+  const resolvedStatus = isRecoveryGuard
+    ? ['pending', 'running'].includes(batch.status)
+      ? fallbackStatus
+      : batch.status
+    : nextStatus
   const completedCandidates = Math.max(
     batch.progress?.completed_candidates ?? 0,
     state.completedCandidates,

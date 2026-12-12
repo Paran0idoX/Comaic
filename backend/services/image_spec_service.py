@@ -773,6 +773,12 @@ class ImageSpecService:
             return "image_spec.shot_plan_invalid"
         return "image_spec.compilation_failed"
 
+    @classmethod
+    def compilation_payload(cls, item: ImageSpecCompilation) -> dict[str, Any]:
+        """序列化单条编译记录为 API 响应结构。"""
+
+        return cls._image_spec_compilation_payload(item)
+
     @staticmethod
     def _image_spec_compilation_payload(item: ImageSpecCompilation) -> dict[str, Any]:
         return {

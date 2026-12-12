@@ -205,4 +205,14 @@ test('imageGeneration reducer builds replayable timeline, tracks live images, an
   assert.deepEqual(guardState.timeline.map((item) => item.kind), ['busy'])
   const protectedBatch = genRun.applyImageGenerationRunToBatch(suspendedBatch, guardState)
   assert.equal(protectedBatch.status, 'suspended')
+
+  // 续跑期间批次本地已切到 running/pending 时命中恢复保护，不得卡死在 running，须回落到原可续跑态。
+  const runningBatch = { ...suspendedBatch, status: 'running', progress: { ...suspendedBatch.progress, active_runs: 1 } }
+  const recoveredToSuspended = genRun.applyImageGenerationRunToBatch(runningBatch, guardState)
+  assert.equal(recoveredToSuspended.status, 'suspended')
+  assert.equal(recoveredToSuspended.progress.active_runs, 0)
+
+  const recoveredToFailed = genRun.applyImageGenerationRunToBatch(runningBatch, guardState, { fallbackStatus: 'failed' })
+  assert.equal(recoveredToFailed.status, 'failed')
+  assert.equal(recoveredToFailed.progress.active_runs, 0)
 })

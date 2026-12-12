@@ -145,8 +145,11 @@ class ImageGenerationHandler:
                         detached_preset=detached_preset,
                         default_comfy_client=default_comfy_client,
                         store=ctx.store,
+                        cancel_token=ctx.cancel_token,
                     )
                 )
+            except JobCancelledError:
+                raise
             except AppError as exc:
                 return JobRunOutcome(
                     status=JobStatus.FAILED,

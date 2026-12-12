@@ -376,3 +376,54 @@ test('activityCenter hydrates cold-discovered image_spec_compile and image_gener
   assert.equal(helpers.hasExactActivityLocation(genItem), true)
   assert.match(genItem.route, /script_task_id=11&batch_id=401/)
 })
+
+test('deriveActivityFromJob preserves suspended status on image_generation recovery guard failures and computes candidate progress', () => {
+  assert.equal(
+    helpers.taskProgressPercent({ completed: 0, total: 2, completed_candidates: 1, total_candidates: 4 }),
+    25,
+  )
+  const guardJob = {
+    id: 777,
+    kind: 'image_generation',
+    lane: 'render',
+    project_id: 1,
+    target_type: 'generation_task',
+    target_id: 401,
+    status: 'failed',
+    cancel_requested: false,
+    error_code: 'image_generation.batch_busy',
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: '2026-10-01T00:00:05Z',
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:05Z',
+  }
+  const storedSuspended = {
+    id: 'image-generation-401',
+    kind: 'imageGeneration',
+    label: '#401',
+    status: 'suspended',
+    progress: 50,
+    route: '/image-generation?project_id=1&script_task_id=11&batch_id=401&tab=results',
+    projectId: 1,
+    jobId: 777,
+    scriptTaskId: 11,
+    batchId: 401,
+    updatedAt: '2026-10-01T00:00:04Z',
+  }
+  const derivedSuspended = helpers.deriveActivityFromJob(guardJob, null, storedSuspended)
+  assert.equal(derivedSuspended.status, 'suspended')
+
+  const derivedFromRunning = helpers.deriveActivityFromJob(guardJob, null, {
+    ...storedSuspended,
+    status: 'running',
+  })
+  assert.equal(derivedFromRunning.status, 'suspended')
+
+  const derivedFailed = helpers.deriveActivityFromJob(guardJob, null, {
+    ...storedSuspended,
+    status: 'failed',
+  })
+  assert.equal(derivedFailed.status, 'failed')
+})

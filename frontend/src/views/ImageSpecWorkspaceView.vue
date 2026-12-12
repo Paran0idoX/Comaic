@@ -68,6 +68,8 @@ const targetUnavailable = computed(() => taskLocationUnavailable.value || compil
 let projectLoadToken = 0
 let taskLoadToken = 0
 let viewMounted = true
+let compileFinalizing = false
+let lastNotifiedTerminalJobId: number | null = null
 let compileRunBaseline: ImageSpecCompilation | null = null
 type CompilationFailure = { code: string | null; message: string; completedSpecs: number; failedPages: number[] }
 const sortedFailedPageNumbers = (items: ReadonlyArray<{ page_no: unknown }>) =>
@@ -134,10 +136,23 @@ const promptTypeOrder: ImagePromptType[] = ['tag', 'natural_language', 'hybrid']
 const latestSpecCompilation = computed(() =>
   compilationLocationUnavailable.value ? null : specCompilations.value.find((item) => item.id === selectedCompilationId.value) ?? specCompilations.value[0] ?? null,
 )
+const activeTaskCompilation = computed(() =>
+  specCompilations.value.find((item) => ['pending', 'running'].includes(item.status)) ?? null,
+)
 const compilationActive = computed(() =>
   ['pending', 'running'].includes(latestSpecCompilation.value?.status ?? ''),
 )
 const compiling = computed(() => compileSubmitting.value || compilationActive.value)
+const latestCompilationErrorMessage = computed(() => {
+  const comp = latestSpecCompilation.value
+  if (!comp) return ''
+  if (comp.error_code) {
+    const key = `backendErrors.${comp.error_code}`
+    const translated = t(key)
+    if (translated !== key) return translated
+  }
+  return comp.error_message || ''
+})
 
 const syncCompileBaseline = (items: ImageSpecCompilation[], compilationId: number | null) => {
   const current = items.find((item) => item.id === compilationId) ?? items[0] ?? null
@@ -203,66 +218,81 @@ const compileJob = useJob(
     onDone: async (doneJob, runState) => {
       const targetId = doneJob.target_id
       const token = taskLoadToken
-      const current = specCompilations.value.find((item) => item.id === targetId)
-      if (current) {
-        replaceCompilation(applyImageSpecCompileRunToCompilation(current, runState))
-      }
-      let refreshed: ImageSpecCompilation | null = null
+      compileFinalizing = true
       try {
-        refreshed = await getImageSpecCompilation(targetId)
-        syncCompilationActivity(refreshed, doneJob.project_id ?? selectedProjectId.value, doneJob.id)
-      } catch (error) {
-        if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === targetId) {
-          ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+        const current = specCompilations.value.find((item) => item.id === targetId)
+        if (current) {
+          replaceCompilation(applyImageSpecCompileRunToCompilation(current, runState))
         }
-      }
-      if (!viewMounted || token !== taskLoadToken) return
-      const finalComp = refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
-      if (finalComp === null || finalComp.task_id !== selectedTaskId.value) return
-      replaceCompilation(finalComp, { updateBaseline: true })
-      try {
-        const [specItems, compilationItems] = await Promise.all([
-          listImageSpecs(finalComp.task_id),
-          listImageSpecCompilations(finalComp.task_id),
-        ])
-        if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.task_id) {
-          specs.value = specItems
-          specCompilations.value = compilationItems
-          syncCompileBaseline(compilationItems, selectedCompilationId.value)
+        let refreshed: ImageSpecCompilation | null = null
+        try {
+          refreshed = await getImageSpecCompilation(targetId)
+          syncCompilationActivity(refreshed, doneJob.project_id ?? selectedProjectId.value, doneJob.id)
+        } catch (error) {
+          if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === targetId) {
+            ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+          }
         }
-      } catch (error) {
-        if (viewMounted && token === taskLoadToken) {
-          ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+        if (!viewMounted || token !== taskLoadToken) return
+        const finalComp = refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
+        if (finalComp === null || finalComp.task_id !== selectedTaskId.value) return
+        replaceCompilation(finalComp, { updateBaseline: true })
+        try {
+          const [specItems, compilationItems] = await Promise.all([
+            listImageSpecs(finalComp.task_id),
+            listImageSpecCompilations(finalComp.task_id),
+          ])
+          if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.task_id) {
+            specs.value = specItems
+            specCompilations.value = compilationItems
+            syncCompileBaseline(compilationItems, selectedCompilationId.value)
+          }
+        } catch (error) {
+          if (viewMounted && token === taskLoadToken) {
+            ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+          }
         }
-      }
-      if (doneJob.status === 'suspended' || finalComp.status === 'suspended') {
+        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.task_id) return
+        if (doneJob.status === 'suspended' || finalComp.status === 'suspended') {
+          compileFailure.value = null
+          if (lastNotifiedTerminalJobId !== doneJob.id) {
+            lastNotifiedTerminalJobId = doneJob.id
+            ElMessage.info(t('imageSpecs.messages.suspended'))
+          }
+          return
+        }
+        const hasFailures =
+          doneJob.status === 'failed' ||
+          finalComp.status === 'failed' ||
+          finalComp.failed_pages.length > 0
+        if (hasFailures) {
+          const code = finalComp.error_code ?? doneJob.error_code ?? runState.errorCode ?? null
+          compileFailure.value = {
+            code,
+            message: finalComp.error_message ?? t('imageSpecs.errors.compile'),
+            completedSpecs: Math.max(finalComp.completed_specs, runState.completedSpecs),
+            failedPages: sortedFailedPageNumbers(finalComp.failed_pages),
+          }
+          if (lastNotifiedTerminalJobId !== doneJob.id) {
+            lastNotifiedTerminalJobId = doneJob.id
+            if (finalComp.completed_specs > 0) {
+              ElMessage.warning(t('imageSpecs.messages.compiledWithFailures'))
+            } else {
+              ElMessage.error(compileFailureMessage.value)
+            }
+          }
+          return
+        }
         compileFailure.value = null
-        ElMessage.info(t('imageSpecs.messages.suspended'))
-        return
-      }
-      const hasFailures =
-        doneJob.status === 'failed' ||
-        finalComp.status === 'failed' ||
-        finalComp.failed_pages.length > 0
-      if (hasFailures) {
-        const code = finalComp.error_code ?? doneJob.error_code ?? runState.errorCode ?? null
-        compileFailure.value = {
-          code,
-          message: finalComp.error_message ?? t('imageSpecs.errors.compile'),
-          completedSpecs: Math.max(finalComp.completed_specs, runState.completedSpecs),
-          failedPages: sortedFailedPageNumbers(finalComp.failed_pages),
+        activeSpecTab.value = 'results'
+        configurationOpen.value = false
+        if (lastNotifiedTerminalJobId !== doneJob.id) {
+          lastNotifiedTerminalJobId = doneJob.id
+          ElMessage.success(t('imageSpecs.messages.compiled'))
         }
-        if (finalComp.completed_specs > 0) {
-          ElMessage.warning(t('imageSpecs.messages.compiledWithFailures'))
-        } else {
-          ElMessage.error(compileFailureMessage.value)
-        }
-        return
+      } finally {
+        compileFinalizing = false
       }
-      compileFailure.value = null
-      activeSpecTab.value = 'results'
-      configurationOpen.value = false
-      ElMessage.success(t('imageSpecs.messages.compiled'))
     },
     onError: (error) => {
       if (viewMounted && compilationActive.value) {
@@ -314,7 +344,9 @@ const presetsReady = computed(() =>
   shotPresets.value.some((item) => item.id === shotPresetId.value) &&
   negativePresets.value.some((item) => item.id === negativePresetId.value),
 )
-const canCompile = computed(() => selectedTask.value !== null && presetsReady.value && !compiling.value)
+const canCompile = computed(
+  () => selectedTask.value !== null && presetsReady.value && !compiling.value && activeTaskCompilation.value === null,
+)
 const selectedTask = computed(
   () => tasks.value.find((item) => item.id === selectedTaskId.value) ?? null,
 )
@@ -458,7 +490,7 @@ const loadProject = async () => {
   }
 }
 
-const loadTask = async () => {
+const loadTask = async (options: { preferActive?: boolean } = {}) => {
   const taskId = selectedTaskId.value
   const projectId = selectedProjectId.value
   const token = ++taskLoadToken
@@ -483,12 +515,18 @@ const loadTask = async () => {
     specs.value = specItems
     specCompilations.value = compilationItems
     const requested = queryId(route.query.compilation_id)
-    compilationLocationUnavailable.value = requested !== null && !compilationItems.some((item) => item.id === requested)
-    selectedCompilationId.value = compilationLocationUnavailable.value
-      ? null
-      : compilationItems.some((item) => item.id === requested)
-        ? requested
-        : compilationItems[0]?.id ?? null
+    const activeItem = options.preferActive
+      ? compilationItems.find((item) => ['pending', 'running'].includes(item.status)) ?? null
+      : null
+    compilationLocationUnavailable.value =
+      activeItem === null && requested !== null && !compilationItems.some((item) => item.id === requested)
+    selectedCompilationId.value = activeItem
+      ? activeItem.id
+      : compilationLocationUnavailable.value
+        ? null
+        : compilationItems.some((item) => item.id === requested)
+          ? requested
+          : compilationItems[0]?.id ?? null
     syncCompileBaseline(compilationItems, selectedCompilationId.value)
     if (compilationLocationUnavailable.value) specs.value = []
     configurationOpen.value = latestSpecCompilation.value?.status !== 'succeeded'
@@ -564,11 +602,14 @@ const suspendCompile = async () => {
       syncCompilationActivity(refreshed, projectId, updatedJob.id)
       if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === compilation.id) {
         replaceCompilation(refreshed, { updateBaseline: true })
+        if (lastNotifiedTerminalJobId !== updatedJob.id) {
+          lastNotifiedTerminalJobId = updatedJob.id
+          ElMessage.info(t('imageSpecs.messages.suspended'))
+        }
       }
-      if (viewMounted) ElMessage.info(t('imageSpecs.messages.suspended'))
       return
     }
-    if (viewMounted) ElMessage.info(t('imageSpecs.messages.suspendRequested'))
+    if (viewMounted && token === taskLoadToken) ElMessage.info(t('imageSpecs.messages.suspendRequested'))
   } catch (error) {
     if (viewMounted) {
       ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.suspend')))
@@ -755,6 +796,25 @@ watch(specPageSearch, () => {
 })
 watch(() => route.query, applyRouteContext, { deep: true })
 
+const refreshOnFocus = () => {
+  if (
+    !viewMounted ||
+    selectedProjectId.value === null ||
+    selectedTaskId.value === null ||
+    compileSubmitting.value ||
+    compileFinalizing
+  ) {
+    return
+  }
+  if (compilationActive.value) {
+    if (compileJob.connectionState.value === 'idle') {
+      void compileJob.discover(false)
+    }
+    return
+  }
+  void loadTask({ preferActive: true })
+}
+
 onMounted(async () => {
   try {
     const previousProjectId = selectedProjectId.value
@@ -768,6 +828,7 @@ onMounted(async () => {
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   }
+  if (typeof window !== 'undefined') window.addEventListener('focus', refreshOnFocus)
 })
 
 watch(
@@ -785,6 +846,7 @@ watch(
 
 onBeforeUnmount(() => {
   viewMounted = false
+  if (typeof window !== 'undefined') window.removeEventListener('focus', refreshOnFocus)
   stopCompileClock()
   compileJob.stop()
   ++projectLoadToken
@@ -800,7 +862,7 @@ onBeforeUnmount(() => {
       <el-select v-model="selectedTaskId" class="context-task-select" :placeholder="t('imageSpecs.task')" :aria-label="t('imageSpecs.task')" filterable>
         <el-option v-for="item in tasks" :key="item.id" :label="`#${item.id} · ${item.total_pages}p`" :value="item.id" />
       </el-select>
-      <el-button :icon="Refresh" @click="loadTask">{{ t('imageSpecs.refresh') }}</el-button>
+      <el-button :icon="Refresh" @click="() => loadTask({ preferActive: true })">{{ t('imageSpecs.refresh') }}</el-button>
       <el-button :icon="Setting" @click="activeSpecTab = 'presets'">
         {{ t('imageSpecs.presets.manage') }}
       </el-button>
@@ -924,6 +986,12 @@ onBeforeUnmount(() => {
         </p>
         <el-progress
           :percentage="latestSpecCompilation.total_specs ? Math.round(latestSpecCompilation.completed_specs * 100 / latestSpecCompilation.total_specs) : 0"
+        />
+        <el-alert
+          v-if="latestCompilationErrorMessage"
+          :type="latestSpecCompilation.status === 'suspended' ? 'warning' : 'error'"
+          :closable="false"
+          :title="latestCompilationErrorMessage"
         />
         <el-alert
           v-if="latestSpecCompilation.failed_pages.length"

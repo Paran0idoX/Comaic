@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
+from backend.jobs.context import JobCancelledError
 from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository
 from backend.models.comic import (
@@ -342,6 +343,12 @@ class ImageGenerationService:
                 status_code=404,
                 debug_message=f"Generation batch not found: {batch_task_id}",
             )
+        if batch_task.status == GenerationTaskStatus.SUCCEEDED:
+            raise AppError(
+                code="image_generation.no_batch_to_continue",
+                status_code=409,
+                debug_message=f"Generation batch {batch_task_id} has already succeeded.",
+            )
         if batch_task.tool_preset_id != tool_preset_id:
             mismatch = "tool_preset_id"
         elif batch_task.seed_strategy != seed_strategy:
@@ -445,6 +452,16 @@ class ImageGenerationService:
                         status_code=404,
                         debug_message=f"Generation batch not found: {batch_task_id}",
                     )
+                if current_batch.status == GenerationTaskStatus.SUCCEEDED:
+                    self.repository.rollback()
+                    raise AppError(
+                        code="image_generation.no_batch_to_continue",
+                        status_code=409,
+                        debug_message=f"Generation batch {batch_task_id} has already succeeded.",
+                    )
+                if current_batch.status.value != previous_status:
+                    # 抢占 active_key 后以锁内最新状态为准，防止并发前序任务刚落终态导致 previous_status 过时。
+                    job.params = {**(job.params or {}), "previous_status": current_batch.status.value}
                 if new_snapshot is not None and not current_batch.input_snapshot:
                     self.repository.save_generation_task_snapshot(
                         current_batch,
@@ -814,6 +831,7 @@ class ImageGenerationService:
         detached_preset: ImageGenerationToolPreset,
         default_comfy_client: ComfyUIClient,
         store: ObjectStore,
+        cancel_token: asyncio.Event | None = None,
     ) -> tuple[
         dict[tuple[int, int], tuple[dict[str, Any], ComfyUIBackend, RendererSubmission]],
         list[int],
@@ -824,6 +842,8 @@ class ImageGenerationService:
         confirmed_failed_run_ids: list[int] = []
 
         for run in unresolved_runs:
+            if cancel_token is not None and cancel_token.is_set():
+                raise JobCancelledError("Image generation recovery inspection was cancelled")
             if run["provider"] != ImageGenerationProvider.COMFYUI:
                 raise AppError("image_generation.batch_recovery_unsupported", status_code=409)
             applied = deepcopy(run["applied_spec"] or {})

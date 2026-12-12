@@ -488,6 +488,7 @@ def create_image_spec_compile_mock_task(task_id, *, job_delay=0.0):
             **STAMP,
         )
         COMPILATIONS.insert(0, comp)
+        comp_snapshot = json.loads(json.dumps(comp))
     if job_delay <= 0:
         job = create_mock_job(
             kind="image_spec_compile",
@@ -503,6 +504,8 @@ def create_image_spec_compile_mock_task(task_id, *, job_delay=0.0):
                 ("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"compilation_id": comp_id, "task_id": task_id, "progress": {"completed": total_specs, "total": total_specs, "completed_specs": total_specs, "total_specs": total_specs, "completed_pages": total_pages, "total_pages": total_pages, "failed_pages": []}}}),
             ],
         )
+        with JOB_LOCK:
+            job_snapshot = dict(job)
     else:
         job = create_mock_job(
             kind="image_spec_compile",
@@ -513,6 +516,8 @@ def create_image_spec_compile_mock_task(task_id, *, job_delay=0.0):
             status="queued",
             events=[],
         )
+        with JOB_LOCK:
+            job_snapshot = dict(job)
 
         def _run_compile():
             time.sleep(min(0.15, job_delay / 3))
@@ -542,22 +547,31 @@ def create_image_spec_compile_mock_task(task_id, *, job_delay=0.0):
                 append_mock_job_event(job["id"], "status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"compilation_id": comp_id, "task_id": task_id, "progress": {"completed": total_specs, "total": total_specs, "completed_specs": total_specs, "total_specs": total_specs, "completed_pages": total_pages, "total_pages": total_pages, "failed_pages": []}}})
 
         threading.Thread(target=_run_compile, daemon=True).start()
-    return comp, job
+    return comp_snapshot, job_snapshot
 
 
 def create_image_generation_mock_task(*, script_task_id, payload, existing_batch=None, page_id=None, job_delay=0.0):
+    requested_page_ids = payload.get("page_ids")
+    if page_id is not None:
+        selected_page_ids = {page_id}
+    elif isinstance(requested_page_ids, list) and requested_page_ids:
+        selected_page_ids = {int(pid) for pid in requested_page_ids}
+    else:
+        selected_page_ids = None
     with JOB_LOCK:
+        target_pages = [p for p in PAGES if selected_page_ids is None or p["id"] in selected_page_ids]
         if existing_batch is not None:
             batch = existing_batch
+            candidates = max(1, int(batch.get("candidate_count", 1)))
             batch["status"] = "pending" if job_delay > 0 else "succeeded"
         else:
             batch_id = 901 + len(BATCHES)
-            target_pages = [p for p in PAGES if page_id is None or p["id"] == page_id]
-            candidates = int(payload.get("candidates_per_page", 1))
+            candidates = max(1, int(payload.get("candidates_per_page", 1)))
+            total_cand = len(target_pages) * candidates
             batch = dict(
                 id=batch_id,
                 project_id=1,
-                page_id=page_id,
+                page_id=page_id if page_id is not None else (target_pages[0]["id"] if len(target_pages) == 1 else None),
                 script_task_id=script_task_id,
                 tool_preset_id=int(payload.get("tool_preset_id", 1)),
                 parent_task_id=None,
@@ -566,27 +580,30 @@ def create_image_generation_mock_task(*, script_task_id, payload, existing_batch
                 candidate_count=candidates,
                 comfy_prompt_id=None,
                 status="pending" if job_delay > 0 else "succeeded",
-                batch_size=len(target_pages) * candidates,
+                batch_size=total_cand,
                 error_code=None,
                 error_message=None,
-                progress={"completed_candidates": 0 if job_delay > 0 else len(target_pages) * candidates, "images_count": 0 if job_delay > 0 else len(target_pages) * candidates, "latest_image_id": None, "active_runs": 1 if job_delay > 0 else 0},
+                progress={"completed_candidates": 0 if job_delay > 0 else total_cand, "images_count": 0 if job_delay > 0 else total_cand, "latest_image_id": None, "active_runs": 1 if job_delay > 0 else 0},
                 **STAMP,
             )
             BATCHES.insert(0, batch)
         batch_id = batch["id"]
-        target_pages = [p for p in PAGES if page_id is None or p["id"] == page_id]
         total_pages = len(target_pages)
-        total_candidates = batch["batch_size"]
+        total_candidates = max(batch["batch_size"], total_pages * candidates)
+        batch_snapshot = json.loads(json.dumps(batch))
     if job_delay <= 0:
         events = [
             ("status", {"status": "running", "attempt": 1}),
             ("progress", {"stage": "start", "task_id": batch_id, "script_task_id": script_task_id, "total": total_pages, "completed": 0, "succeeded": 0, "failed": 0, "batch_size": total_candidates, "total_candidates": total_candidates, "completed_candidates": 0}),
         ]
+        completed_cand = 0
         for idx, page in enumerate(target_pages, start=1):
-            img = mock_comic_image(page["id"])
-            events.append(("progress", {"stage": "image", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "image": img, "completed": idx - 1, "succeeded": idx - 1, "failed": 0, "total": total_pages, "completed_candidates": idx, "total_candidates": total_candidates}))
-            events.append(("progress", {"stage": "page_done", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "completed": idx, "succeeded": idx, "failed": 0, "total": total_pages, "completed_candidates": idx, "total_candidates": total_candidates}))
-        events.append(("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": batch_id, "script_task_id": script_task_id, "total": total_pages, "succeeded": total_pages, "failed": 0, "progress": {"completed": total_pages, "succeeded": total_pages, "failed": 0, "total": total_pages, "completed_candidates": total_candidates, "total_candidates": total_candidates}}}))
+            for _cand in range(candidates):
+                completed_cand += 1
+                img = mock_comic_image(page["id"])
+                events.append(("progress", {"stage": "image", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "image": img, "completed": idx - 1, "succeeded": idx - 1, "failed": 0, "total": total_pages, "completed_candidates": completed_cand, "total_candidates": total_candidates}))
+            events.append(("progress", {"stage": "page_done", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "completed": idx, "succeeded": idx, "failed": 0, "total": total_pages, "completed_candidates": completed_cand, "total_candidates": total_candidates}))
+        events.append(("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": batch_id, "script_task_id": script_task_id, "total": total_pages, "succeeded": total_pages, "failed": 0, "progress": {"completed": total_pages, "succeeded": total_pages, "failed": 0, "total": total_pages, "completed_candidates": completed_cand, "total_candidates": total_candidates}}}))
         job = create_mock_job(
             kind="image_generation",
             lane="render",
@@ -596,6 +613,8 @@ def create_image_generation_mock_task(*, script_task_id, payload, existing_batch
             status="succeeded",
             events=events,
         )
+        with JOB_LOCK:
+            job_snapshot = dict(job)
     else:
         job = create_mock_job(
             kind="image_generation",
@@ -606,6 +625,8 @@ def create_image_generation_mock_task(*, script_task_id, payload, existing_batch
             status="queued",
             events=[],
         )
+        with JOB_LOCK:
+            job_snapshot = dict(job)
 
         def _run_gen():
             time.sleep(min(0.15, job_delay / 3))
@@ -627,17 +648,22 @@ def create_image_generation_mock_task(*, script_task_id, payload, existing_batch
                     append_mock_job_event(job["id"], "status", {"status": "suspended", "error_code": None, "error_params": {}})
                     return
                 batch["status"] = "succeeded"
-                batch["progress"] = {"completed_candidates": total_candidates, "images_count": total_candidates, "latest_image_id": mock_comic_image(target_pages[-1]["id"])["id"] if target_pages else None, "active_runs": 0}
+                completed_cand = 0
+                last_img_id = None
+                for idx, page in enumerate(target_pages, start=1):
+                    for _cand in range(candidates):
+                        completed_cand += 1
+                        img = mock_comic_image(page["id"])
+                        last_img_id = img["id"]
+                        append_mock_job_event(job["id"], "progress", {"stage": "image", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "image": img, "completed": idx - 1, "succeeded": idx - 1, "failed": 0, "total": total_pages, "completed_candidates": completed_cand, "total_candidates": total_candidates})
+                    append_mock_job_event(job["id"], "progress", {"stage": "page_done", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "completed": idx, "succeeded": idx, "failed": 0, "total": total_pages, "completed_candidates": completed_cand, "total_candidates": total_candidates})
+                batch["progress"] = {"completed_candidates": completed_cand, "images_count": completed_cand, "latest_image_id": last_img_id, "active_runs": 0}
                 job["status"] = "succeeded"
                 job["finished_at"] = NOW
-                for idx, page in enumerate(target_pages, start=1):
-                    img = mock_comic_image(page["id"])
-                    append_mock_job_event(job["id"], "progress", {"stage": "image", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "image": img, "completed": idx - 1, "succeeded": idx - 1, "failed": 0, "total": total_pages, "completed_candidates": idx, "total_candidates": total_candidates})
-                    append_mock_job_event(job["id"], "progress", {"stage": "page_done", "task_id": batch_id, "script_task_id": script_task_id, "page_id": page["id"], "page_no": page["page_no"], "completed": idx, "succeeded": idx, "failed": 0, "total": total_pages, "completed_candidates": idx, "total_candidates": total_candidates})
-                append_mock_job_event(job["id"], "status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": batch_id, "script_task_id": script_task_id, "total": total_pages, "succeeded": total_pages, "failed": 0, "progress": {"completed": total_pages, "succeeded": total_pages, "failed": 0, "total": total_pages, "completed_candidates": total_candidates, "total_candidates": total_candidates}}})
+                append_mock_job_event(job["id"], "status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": batch_id, "script_task_id": script_task_id, "total": total_pages, "succeeded": total_pages, "failed": 0, "progress": {"completed": total_pages, "succeeded": total_pages, "failed": 0, "total": total_pages, "completed_candidates": completed_cand, "total_candidates": total_candidates}}})
 
         threading.Thread(target=_run_gen, daemon=True).start()
-    return batch, job
+    return batch_snapshot, job_snapshot
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -957,8 +983,11 @@ class Handler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/api/image-specs/script-tasks/(\d+)/compile", path):
             task_id = int(match[1])
             with JOB_LOCK:
+                comp_task_by_id = {item["id"]: item["task_id"] for item in COMPILATIONS}
                 has_active = any(
-                    item["kind"] == "image_spec_compile" and item["status"] in ACTIVE_JOB_STATUSES
+                    item["kind"] == "image_spec_compile"
+                    and item["status"] in ACTIVE_JOB_STATUSES
+                    and comp_task_by_id.get(item["target_id"]) == task_id
                     for item in JOBS
                 )
             if has_active:
@@ -977,6 +1006,8 @@ class Handler(BaseHTTPRequestHandler):
                 existing = next((item for item in BATCHES if item["id"] == batch_id), None)
                 if existing is None:
                     return self.send({"detail": {"code": "image_generation.batch_not_found", "message": "Generation batch not found"}}, 404)
+                if existing["status"] == "succeeded":
+                    return self.send({"detail": {"code": "image_generation.no_batch_to_continue", "message": "Batch already succeeded"}}, 409)
                 has_active = any(
                     item["target_type"] == "generation_task" and item["target_id"] == batch_id and item["status"] in ACTIVE_JOB_STATUSES
                     for item in JOBS
@@ -989,7 +1020,7 @@ class Handler(BaseHTTPRequestHandler):
             task_id = int(match[1])
             with JOB_LOCK:
                 existing = next((item for item in BATCHES if item["script_task_id"] == task_id), None)
-                if existing is None:
+                if existing is None or existing["status"] == "succeeded":
                     return self.send({"detail": {"code": "image_generation.no_batch_to_continue", "message": "No batch to continue"}}, 409)
                 has_active = any(
                     item["target_type"] == "generation_task" and item["target_id"] == existing["id"] and item["status"] in ACTIVE_JOB_STATUSES
