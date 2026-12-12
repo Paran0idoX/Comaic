@@ -7,9 +7,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.image_generation import (
-    ComfyWorkflowPresetListResponse,
-    ComfyWorkflowPresetRequest,
-    ComfyWorkflowPresetResponse,
     ComicImageResponse,
     GenerateImagesRequest,
     GenerationBatchListResponse,
@@ -26,7 +23,7 @@ from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import AppError, http_exception, sse_error_payload
 from backend.i18n.locale import request_locale
 from backend.models.comic import ComicImage, ComicPage, GenerationRun, GenerationTask, ImageGenerationToolPreset
-from backend.models.enums import GenerationMode, ImagePromptType
+from backend.models.enums import ImagePromptType
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -51,12 +48,6 @@ def tool_to_response(preset: ImageGenerationToolPreset) -> ImageGenerationToolPr
         bindings=json.loads(preset.bindings_json),
         comfy_base_url=preset.comfy_base_url,
         workflow_json=preset.workflow_json,
-        positive_node_id=preset.positive_node_id,
-        positive_input_name=preset.positive_input_name,
-        negative_node_id=preset.negative_node_id,
-        negative_input_name=preset.negative_input_name,
-        seed_node_id=preset.seed_node_id,
-        seed_input_name=preset.seed_input_name,
         api_base_url=preset.api_base_url,
         endpoint_path=preset.endpoint_path,
         api_key=preset.api_key,
@@ -69,9 +60,6 @@ def tool_to_response(preset: ImageGenerationToolPreset) -> ImageGenerationToolPr
         created_at=preset.created_at,
         updated_at=preset.updated_at,
     )
-
-
-workflow_to_response = tool_to_response
 
 
 def image_to_response(image: ComicImage) -> ComicImageResponse:
@@ -102,7 +90,6 @@ def page_to_response(
     repo: ComicRepository,
     *,
     prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
-    generation_mode: GenerationMode = GenerationMode.PREVIEW,
     current_context_hash: str | None = None,
 ) -> ImageGenerationPageResponse:
     """把页面和其生成图片列表转换为图片生成页面响应。"""
@@ -110,7 +97,6 @@ def page_to_response(
     spec = GenerationRepository(repo.session).latest_spec_for_page(
         page_id=page.id,
         prompt_type=prompt_type,
-        generation_mode=generation_mode,
     )
     images = repo.list_page_images(page.id)
     completed_candidates = (
@@ -120,7 +106,6 @@ def page_to_response(
                 for run in GenerationRepository(repo.session).list_successful_runs(
                     page_id=page.id,
                     prompt_type=prompt_type,
-                    generation_mode=generation_mode,
                     image_spec_id=spec.id,
                 )
             }
@@ -137,7 +122,7 @@ def page_to_response(
         selected_image_id=page.selected_image_id,
         latest_spec_id=spec.id if spec else None,
         spec_stale=bool(spec is not None and current_context_hash is not None and (
-            not ImageSpecService(ImageSpecRepository(repo.session)).page_context_is_current(spec.snapshot, current_context_hash)
+            spec.context_hash != current_context_hash
             or spec.source_hash != ImageSpecService(ImageSpecRepository(repo.session)).current_image_spec_source_hash(spec)
         )),
         spec_warnings=json.loads(spec.warnings_json) if spec else [],
@@ -159,7 +144,6 @@ def task_to_response(
         tool_preset_id=task.tool_preset_id,
         parent_task_id=task.parent_task_id,
         task_kind=task.task_kind.value,
-        generation_mode=task.generation_mode.value if task.generation_mode else None,
         seed_strategy=task.seed_strategy.value if task.seed_strategy else None,
         candidate_count=task.candidate_count,
         comfy_prompt_id=task.comfy_prompt_id,
@@ -188,7 +172,6 @@ def run_to_response(run: GenerationRun) -> GenerationRunResponse:
         seed=run.seed,
         seed_applied=run.seed_applied,
         seed_strategy=run.seed_strategy.value,
-        generation_mode=run.generation_mode.value,
         status=run.status.value,
         external_request_id=run.external_request_id,
         workflow=json.loads(run.workflow_json) if run.workflow_json else None,
@@ -203,15 +186,6 @@ def run_to_response(run: GenerationRun) -> GenerationRunResponse:
         updated_at=run.updated_at,
         finished_at=run.finished_at,
     )
-
-
-@router.get("/workflows", response_model=ComfyWorkflowPresetListResponse, deprecated=True)
-def list_workflows(db_session: Session = Depends(get_session)) -> ComfyWorkflowPresetListResponse:
-    """读取 ComfyUI workflow 配置列表。"""
-
-    service = ImageGenerationService(ComicRepository(db_session))
-    presets = service.list_workflow_presets()
-    return ComfyWorkflowPresetListResponse(items=[workflow_to_response(preset) for preset in presets])
 
 
 @router.get("/tools", response_model=ImageGenerationToolPresetListResponse)
@@ -272,80 +246,15 @@ def delete_tool(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post(
-    "/workflows",
-    response_model=ComfyWorkflowPresetResponse,
-    status_code=status.HTTP_201_CREATED,
-    deprecated=True,
-)
-def create_workflow(
-    request: ComfyWorkflowPresetRequest,
-    http_request: Request,
-    db_session: Session = Depends(get_session),
-) -> ComfyWorkflowPresetResponse:
-    """创建 ComfyUI workflow 配置。"""
-
-    service = ImageGenerationService(ComicRepository(db_session))
-    try:
-        preset = service.create_workflow_preset(**request.model_dump())
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
-    return workflow_to_response(preset)
-
-
-@router.put(
-    "/workflows/{workflow_id}",
-    response_model=ComfyWorkflowPresetResponse,
-    deprecated=True,
-)
-def update_workflow(
-    workflow_id: int,
-    request: ComfyWorkflowPresetRequest,
-    http_request: Request,
-    db_session: Session = Depends(get_session),
-) -> ComfyWorkflowPresetResponse:
-    """更新 ComfyUI workflow 配置。"""
-
-    service = ImageGenerationService(ComicRepository(db_session))
-    try:
-        preset = service.update_workflow_preset(preset_id=workflow_id, **request.model_dump())
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
-    return workflow_to_response(preset)
-
-
-@router.delete(
-    "/workflows/{workflow_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    deprecated=True,
-)
-def delete_workflow(
-    workflow_id: int,
-    http_request: Request,
-    db_session: Session = Depends(get_session),
-) -> Response:
-    """删除 ComfyUI workflow 配置。"""
-
-    service = ImageGenerationService(ComicRepository(db_session))
-    try:
-        service.delete_workflow_preset(workflow_id)
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
 @router.get("/script-tasks/{task_id}/pages", response_model=ImageGenerationPageListResponse)
 def list_generation_pages(
     task_id: int,
     http_request: Request,
     prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
-    generation_mode: GenerationMode = GenerationMode.PREVIEW,
     db_session: Session = Depends(get_session),
 ) -> ImageGenerationPageListResponse:
     """读取脚本任务下的图片生成页面状态和已有图片。"""
 
-    # 接受旧查询参数，但新任务只有一套可选参考图提示词。
-    generation_mode = GenerationMode.PREVIEW
     repo = ComicRepository(db_session)
     service = ImageGenerationService(repo)
     try:
@@ -365,7 +274,6 @@ def list_generation_pages(
                 page,
                 repo,
                 prompt_type=prompt_type,
-                generation_mode=generation_mode,
                 current_context_hash=current_hashes.get(page.id),
             )
             for page in pages
@@ -417,11 +325,10 @@ def stream_generate_for_script_task(
                     page_ids=request.page_ids,
                     width=request.width,
                     height=request.height,
-                    tool_preset_id=request.effective_tool_preset_id,
+                    tool_preset_id=request.tool_preset_id,
                     poll_interval_seconds=request.poll_interval_seconds,
                     wait_timeout_seconds=request.wait_timeout_seconds,
                     candidates_per_page=request.candidates_per_page,
-                    generation_mode=request.generation_mode,
                     seed_strategy=request.seed_strategy,
                 ):
                     yield sse_event(event, payload)
@@ -448,11 +355,10 @@ def stream_continue_for_script_task(
             try:
                 async for event, payload in service.stream_continue_for_script_task(
                     task_id=task_id,
-                    tool_preset_id=request.effective_tool_preset_id,
+                    tool_preset_id=request.tool_preset_id,
                     poll_interval_seconds=request.poll_interval_seconds,
                     wait_timeout_seconds=request.wait_timeout_seconds,
                     candidates_per_page=request.candidates_per_page,
-                    generation_mode=request.generation_mode,
                     seed_strategy=request.seed_strategy,
                 ):
                     yield sse_event(event, payload)
@@ -479,11 +385,10 @@ def stream_continue_for_batch(
             try:
                 async for event, payload in service.stream_continue_for_batch(
                     batch_task_id=batch_task_id,
-                    tool_preset_id=request.effective_tool_preset_id,
+                    tool_preset_id=request.tool_preset_id,
                     poll_interval_seconds=request.poll_interval_seconds,
                     wait_timeout_seconds=request.wait_timeout_seconds,
                     candidates_per_page=request.candidates_per_page,
-                    generation_mode=request.generation_mode,
                     seed_strategy=request.seed_strategy,
                 ):
                     yield sse_event(event, payload)
@@ -512,11 +417,10 @@ def stream_generate_for_page(
                     page_id=page_id,
                     width=request.width,
                     height=request.height,
-                    tool_preset_id=request.effective_tool_preset_id,
+                    tool_preset_id=request.tool_preset_id,
                     poll_interval_seconds=request.poll_interval_seconds,
                     wait_timeout_seconds=request.wait_timeout_seconds,
                     candidates_per_page=request.candidates_per_page,
-                    generation_mode=request.generation_mode,
                     seed_strategy=request.seed_strategy,
                 ):
                     yield sse_event(event, payload)

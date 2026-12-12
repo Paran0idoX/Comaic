@@ -82,7 +82,7 @@ def test_locked_page_plan_reaches_writer_and_supervisor_after_reload(context_ser
     task = repository.create_script_task(
         project_id=old_task.project_id, outline_version_id=old_task.outline_version_id,
         mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.RUNNING,
-        total_pages=2, scene_definition_version=2,
+        total_pages=2,
     )
     normalized = service._normalize_section_plan(sections=[_section_plan()], total_pages=2)
     service._validate_neutral_scene_plan(normalized, project_id=task.project_id, require_page_plan=True)
@@ -141,7 +141,7 @@ async def test_batch_retries_missing_location_before_lock_or_writer(context_serv
     task = repository.create_script_task(
         project_id=old_task.project_id, outline_version_id=old_task.outline_version_id,
         mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.RUNNING,
-        total_pages=2, scene_definition_version=2,
+        total_pages=2,
     )
     calls = []
     workers_started = []

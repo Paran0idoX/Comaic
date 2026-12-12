@@ -8,7 +8,6 @@ from uuid import uuid4
 from backend.i18n.errors import AppError
 from backend.models.comic import ReferenceSubject
 from backend.models.enums import VisualAssetRole, VisualEntityType
-from backend.models.scene_conditions import SCENE_DEFINITION_VERSION
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
 
 
@@ -63,7 +62,6 @@ class ReferenceSubjectService:
         description: str = "",
         negative_constraints: str = "",
         key: str | None = None,
-        scene_definition_version: int = SCENE_DEFINITION_VERSION,
     ) -> ReferenceSubject:
         self.require_project(project_id)
         if entity_type not in {VisualEntityType.SCENE, VisualEntityType.PROP}:
@@ -82,7 +80,6 @@ class ReferenceSubjectService:
                 name=name,
                 description=description,
                 negative_constraints=negative_constraints,
-                scene_definition_version=scene_definition_version,
             )
         )
 
@@ -131,16 +128,10 @@ class ReferenceSubjectService:
                             scene.location_type,
                             scene.environment_details,
                             scene.color_palette,
-                            *(
-                                (scene.time_of_day, scene.lighting, scene.weather)
-                                if scene.task.scene_definition_version < SCENE_DEFINITION_VERSION
-                                else ()
-                            ),
                         )
                         if value
                     ),
                     negative_constraints=scene.negative_constraints,
-                    scene_definition_version=scene.task.scene_definition_version,
                 )
                 self.repository.add_and_flush(subject)
             scene.reference_subject_id = subject.id

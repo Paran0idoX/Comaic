@@ -5,9 +5,9 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from backend.i18n.errors import AppError, error_payload
+from backend.i18n.errors import AppError
 from backend.models.comic import ComicPage, OutfitVariant, ScriptCharacter, ScriptScene, ScriptSection, VisualAsset
-from backend.models.enums import ApprovalStatus, GenerationMode, PageScriptReviewStatus, ScriptSectionStatus, VisualAssetRole
+from backend.models.enums import ApprovalStatus, PageScriptReviewStatus, ScriptSectionStatus, VisualAssetRole
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
 from backend.tests.test_image_spec_service import FakeShotPlannerAgent, _seed_project, _session
@@ -16,7 +16,7 @@ from backend.tests.test_image_spec_service import FakeShotPlannerAgent, _seed_pr
 @pytest.fixture
 def context_service(monkeypatch):
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", FakeShotPlannerAgent)
     service = ImageSpecService(ImageSpecRepository(session))
     yield service, task, pages
@@ -25,16 +25,16 @@ def context_service(monkeypatch):
 
 def _context(service, task):
     return service._prepare_context(
-        task_id=task.id, style_profile_id=None,
+        task_id=task.id,
         shot_planner_preset_id=None, negative_prompt_preset_id=None,
     )
 
 
 def _stream(service, task, **kwargs):
     return service.stream_compile_task(
-        task_id=task.id, style_profile_id=None,
+        task_id=task.id,
         shot_planner_preset_id=None, negative_prompt_preset_id=None,
-        generation_mode=GenerationMode.PREVIEW, **kwargs,
+        **kwargs,
     )
 
 
@@ -106,7 +106,7 @@ def test_unapproved_outfit_uses_section_then_outline_defaults(context_service):
     ("character", "current_hairstyle", "long braid"),
     ("page", "clothing", "the sleeves are wet"),
     ("page", "character_action", "holding a closed box"),
-    ("scene", "lighting", "cool daylight"),
+    ("scene", "environment_details", "new concrete bunker walls"),
 ])
 def test_changed_page_inputs_invalidate_context_hash(context_service, target, field, value):
     service, task, pages = context_service
@@ -195,18 +195,6 @@ async def test_local_visible_state_reaches_three_prompts_without_reference_image
 
 
 @pytest.mark.asyncio
-async def test_deprecated_regenerate_flag_reuses_context_without_events(context_service):
-    service, task, _pages = context_service
-    first = [event async for event in _stream(service, task)]
-    second = [event async for event in _stream(service, task, regenerate_continuity=True)]
-    assert first[-1][0] == second[-1][0] == "done"
-    records = service.repository.list_compilations(task.id)
-    assert len(records) == 1 and records[0].events == []
-    assert records[0].source_hash == service.current_page_context_source_hash(task.id)
-    assert any(name == "resume" for name, _ in second)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("close_generator", [False, True])
 async def test_page_planning_cancel_cleans_up_pending_work(context_service, monkeypatch, close_generator):
     service, task, _pages = context_service
@@ -243,14 +231,6 @@ async def test_page_planning_cancel_cleans_up_pending_work(context_service, monk
     attempt = service.list_image_spec_compilations(task.id)[0]
     assert attempt["status"] == "failed"
     assert attempt["error_code"] == "image_spec.compilation_interrupted"
-    assert service.repository.list_compilations(task.id)[0].status.value == "succeeded"
-
-
-def test_historical_continuity_error_remains_readable():
-    error = AppError("image_spec.continuity_timeout", status_code=504, params={"seconds": 1800})
-    chinese, english = error_payload(error, "zh"), error_payload(error, "en")
-    assert chinese["code"] == english["code"] == "image_spec.continuity_timeout"
-    assert "1800" in chinese["message"] and "1800" in english["message"]
 
 
 @pytest.mark.asyncio
@@ -298,7 +278,7 @@ def test_live_hash_changes_only_for_pages_bound_to_changed_settings(context_serv
         asset = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.IDENTITY_FACE))
         asset.version += 1
     else:
-        pages[0].script_scene.lighting = "bright daylight"
+        pages[0].script_scene.environment_details = "bright new stone workshop"
     session.commit()
     current = service.current_page_context_hashes(task.id)
     assert current[pages[0].id] != previous[pages[0].id]

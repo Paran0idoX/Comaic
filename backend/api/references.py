@@ -201,7 +201,6 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
         subject_name=snapshot.get("name") or character_name,
         tool_preset_id=task.tool_preset_id,
         tool_name=task.tool_preset.name,
-        style_profile_id=task.style_profile_id,
         status=task.status,
         candidate_count=task.candidate_count,
         prompt_type=task.prompt_type,

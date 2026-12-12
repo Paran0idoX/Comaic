@@ -16,7 +16,7 @@ from backend.tests.reference_visual_fakes import fact, profile
 
 @pytest.fixture
 def scene_source():
-    return {"kind": "scene_subject", "owner_id": 1, "scene_definition_version": 2,
+    return {"kind": "scene_subject", "owner_id": 1,
             "fields": {"description": "木制桌面有固定刻痕；天花板为日光灯管支架。",
                        "negative_constraints": "禁止固化时段、天气、光照和氛围；禁止包含任何角色；不得增加现代显示屏。"},
             "bindings": {}}
@@ -116,13 +116,9 @@ def test_fixed_scene_agent_uses_restricted_schema_and_corrects_failed_output(sce
     validate_extraction(result, [scene_source])
 
 
-@pytest.mark.parametrize("version", [None, 1])
-def test_scene_definition_version_does_not_relax_extraction_schema(scene_source, monkeypatch, version):
+def test_fixed_scene_extraction_always_uses_restricted_schema(scene_source, monkeypatch):
     import backend.agents.reference_visual_agent as module
     source = deepcopy(scene_source)
-    source.pop("scene_definition_version")
-    if version is not None:
-        source["scene_definition_version"] = version
     output = scene_output()
     schemas = []
 

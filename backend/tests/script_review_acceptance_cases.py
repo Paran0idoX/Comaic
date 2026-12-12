@@ -44,7 +44,7 @@ CASES = {
     ],
     "scene_constraints": [
         ("固定目录允许剧情物品", "pass", {"scene": "原有灰石墙木书架和窗边木桌，桌面新增临时剧情信封"}),
-        ("走廊人工重绑", "pass", {"scene_key": "hall", "scene": "灰石走廊内，只有木门和灰石墙，不含书房家具", "composition": "林澄站在灰石走廊，右手铜钥匙可见"}, {"extra_scene": {"scene_key": "hall", "name": "灰石走廊", "scene_definition_version": 2, "environment_details": "灰石墙与木门的走廊", "negative_constraints": "不得改为厨房", "color_palette": "灰色"}}),
+        ("走廊人工重绑", "pass", {"scene_key": "hall", "scene": "灰石走廊内，只有木门和灰石墙，不含书房家具", "composition": "林澄站在灰石走廊，右手铜钥匙可见"}, {"extra_scene": {"scene_key": "hall", "name": "灰石走廊", "environment_details": "灰石墙与木门的走廊", "negative_constraints": "不得改为厨房", "color_palette": "灰色"}}),
         ("石墙变成金属舱", "blocked", {"scene": "所绑定书房被整体改成金属船舱，所有墙面与书架都是金属，原有灰石墙不存在"}),
         ("连廊改成封闭房", "blocked", {"scene": "原露天连廊被画成四面实体墙和封闭天花板的房间"}, {"scene": {"name": "露天连廊", "environment_details": "灰石柱、露天无顶连廊，没有四面墙", "negative_constraints": "不得改成封闭房间"}}),
         ("建筑材质含糊", "uncertain", {"scene": "书房墙面看起来像灰石也像金属板，未明确实际材质与固定建筑是否变化"}),

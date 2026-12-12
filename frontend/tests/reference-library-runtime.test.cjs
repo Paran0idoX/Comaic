@@ -84,10 +84,9 @@ const prepareQuickPicker = async h => {
   await h.flush(); await h.state.refresh(); await h.flush(); h.state.openQuickPicker(); await h.flush()
 }
 
-test('新场景忽略旧版本深链接，上传与生成仅归属条目，快速选图没有版本范围', async () => {
+test('固定场景忽略版本深链接，上传与生成仅归属条目，快速选图没有版本范围', async () => {
   const h = harness({ reference_category: 'scene', reference_subject_id: '21', scene_visual_version_id: '81' })
   try {
-    h.subjects[0].scene_definition_version = 2
     h.props.scenes[0].reference_subject_id = 21
     h.props.sceneVersions = [{ id: 81, script_scene_id: 71, status: 'approved', version: 1 }]
     await prepareQuickPicker(h)
@@ -197,27 +196,6 @@ test('无尺寸绑定工具不会静默忽略宽高，非法尺寸禁止提交',
   } finally { h.close() }
 })
 
-test('半身用途从旧目录、历史素材和新参考请求中排除', async () => {
-  const h = harness()
-  try {
-    await h.flush()
-    const historical = asset(99, { role: 'identity_half_body' })
-    h.props.assets.push(historical)
-    h.api.listReferenceCategories = async () => [
-      { entity_type: 'character', roles: [...roles.character, 'identity_half_body'].map(role => ({ role, label_key: role })) },
-    ]
-    await h.state.refresh(); await h.flush()
-    assert.deepEqual(h.state.categoryRoles('character'), ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'])
-    assert.equal(h.state.approvedCount(h.state.selectedOwner.value), 1)
-    h.state.openGenerator('identity_full_body'); await h.flush()
-    assert.equal(h.state.sourceOptions.value.some(item => item.id === 99), false)
-    assert.equal(h.state.roleOptions.value.includes('identity_half_body'), false)
-    await h.state.submitGeneration()
-    assert.deepEqual(h.calls.created[0].payload.roles, ['identity_full_body'])
-    assert.equal(h.props.assets.includes(historical), true)
-  } finally { h.close() }
-})
-
 test('分类来自后端目录，四人物类可单独生成且原图不拼接', async () => {
   const h = harness()
   try {
@@ -270,49 +248,24 @@ test('单图确认只提交对应图片，不要求其它用途或候选完成',
   finally { h.close() }
 })
 
-test('场景通用与版本专用图片及候选分开；专用上传和生成保留两类归属 ID', async () => {
+test('固定场景图片与候选始终按条目归属，不按场景版本拆分', async () => {
   const h = harness()
   try {
     h.props.scenes = [{ id: 71, name: '港口', reference_subject_id: 21 }, { id: 72, name: '其他场景', reference_subject_id: 99 }]
     h.props.sceneVersions = [{ id: 91, project_id: 1, script_scene_id: 71, version: 1, status: 'approved' },
       { id: 92, project_id: 1, script_scene_id: 71, version: 2, status: 'draft' }, { id: 93, project_id: 1, script_scene_id: 72, version: 1, status: 'approved' }]
     h.props.assets = [asset(11, { entity_type: 'scene', entity_id: null, reference_subject_id: 21, role: 'scene_master' }),
-      asset(12, { entity_type: 'scene', entity_id: 91, reference_subject_id: 21, role: 'scene_master' }),
-      asset(13, { entity_type: 'scene', entity_id: 92, reference_subject_id: 21, role: 'scene_master' })]
+      asset(12, { entity_type: 'scene', entity_id: 91, reference_subject_id: 21, role: 'scene_master' })]
     await h.flush(); h.state.selectCategory('scene'); await h.flush()
     const baseTask = { project_id: 1, entity_type: 'scene', reference_subject_id: 21 }
-    h.state.tasks.value = [{ ...baseTask, id: 81, entity_id: null }, { ...baseTask, id: 82, entity_id: 91 }, { ...baseTask, id: 83, entity_id: 92 }]
-    assert.deepEqual(h.state.sceneScopeOptions.value.map(option => option.id), [91, 92])
+    h.state.tasks.value = [{ ...baseTask, id: 81, entity_id: null }, { ...baseTask, id: 82, entity_id: 91 }]
+    assert.deepEqual(h.state.sceneScopeOptions.value, [])
     assert.deepEqual(h.state.currentAssets.value.map(item => item.id), [11]); assert.deepEqual(h.state.currentTasks.value.map(item => item.id), [81])
-    h.state.selectSceneScope(91); await h.flush()
-    assert.deepEqual(h.state.currentAssets.value.map(item => item.id), [12]); assert.deepEqual(h.state.currentTasks.value.map(item => item.id), [82])
     h.state.openGenerator('scene_master'); await h.flush(); await h.state.submitGeneration()
-    assert.equal(h.calls.created[0].payload.entity_id, 91); assert.equal(h.calls.created[0].payload.reference_subject_id, 21)
-    assert.equal(h.route.query.scene_visual_version_id, '91')
+    assert.equal(h.calls.created[0].payload.entity_id, null); assert.equal(h.calls.created[0].payload.reference_subject_id, 21)
     h.state.openUpload('scene_master'); h.state.selectedFiles.value = [new File(['fixture'], 'scene.png', { type: 'image/png' })]
     await h.state.saveUpload()
-    assert.equal(h.calls.upload[0].form.get('entity_id'), '91'); assert.equal(h.calls.upload[0].form.get('reference_subject_id'), '21')
-    h.state.selectSceneScope(0); await h.flush(); h.state.openGenerator('scene_master'); await h.flush()
-    assert.equal(h.state.requestPayload().entity_id, null); assert.equal(h.state.requestPayload().reference_subject_id, 21)
-    h.state.openUpload('scene_master'); h.state.uploadForm.scene_scope = 92
-    h.state.selectedFiles.value = [new File(['fixture'], 'night.png', { type: 'image/png' })]; await h.state.saveUpload(); await h.flush()
-    assert.equal(h.state.selectedSceneScope.value, 92); assert.equal(h.route.query.scene_visual_version_id, '92')
-  } finally { h.close() }
-})
-
-test('专用场景任务深链恢复版本；无效范围保持空结果并禁止新生成', async () => {
-  const h = harness()
-  try {
-    h.props.scenes = [{ id: 71, name: '港口', reference_subject_id: 21 }]
-    h.props.sceneVersions = [{ id: 91, project_id: 1, script_scene_id: 71, version: 2, status: 'approved' }]
-    await h.flush()
-    h.state.tasks.value = [{ id: 81, project_id: 1, entity_type: 'scene', reference_subject_id: 21, entity_id: 91 }]
-    h.route.query = { project_id: '1', reference_subject_id: '21', reference_task_id: '81', reference_task_kind: 'referenceImage' }; await h.flush()
-    assert.equal(h.state.selectedSceneScope.value, 91); assert.equal(h.state.displayedTask.value.id, 81)
-    h.route.query = { project_id: '1', reference_subject_id: '21', scene_visual_version_id: '999' }; await h.flush()
-    assert.equal(h.state.selectedSceneScope.value, 999); assert.equal(h.state.currentAssets.value.length, 0)
-    assert.equal(h.state.sceneScopeEditable.value, false); assert.equal(h.state.locationUnavailable.value, true)
-    h.state.openGenerator('scene_master'); await h.flush(); assert.equal(h.state.canCreate.value, false)
+    assert.equal(h.calls.upload[0].form.get('entity_id'), null); assert.equal(h.calls.upload[0].form.get('reference_subject_id'), '21')
   } finally { h.close() }
 })
 
@@ -528,19 +481,16 @@ test('回退修改后提交新一批保留原批次订阅和实时进度', async
   } finally { h.close() }
 })
 
-test('快速选图保持当前场景范围，默认最新记录，切历史和重开都不自动选图片', async () => {
-  const h = harness({ reference_category: 'scene', reference_subject_id: '21', scene_visual_version_id: '91' })
+test('快速选图默认最新记录，切历史和重开都不自动选图片', async () => {
+  const h = harness({ reference_category: 'scene', reference_subject_id: '21' })
   try {
     h.props.scenes = [{ id: 71, name: '港口', reference_subject_id: 21 }]
-    h.props.sceneVersions = [{ id: 91, project_id: 1, script_scene_id: 71, version: 1, status: 'approved' }]
-    h.setTasks([referenceTask(82, 21), referenceTask(81, 21), referenceTask(90, 21, { entity_id: 91 }),
+    h.setTasks([referenceTask(82, 21), referenceTask(81, 21),
       referenceTask(999, 21, { project_id: 2 }), referenceTask(998, 23)])
     await prepareQuickPicker(h)
-    assert.equal(h.state.selectedSceneScope.value, 91); assert.equal(h.state.selectedTaskId.value, 90)
+    assert.equal(h.state.selectedSceneScope.value, 0); assert.equal(h.state.selectedTaskId.value, 82)
     assert.equal(h.state.quickSelectedImageKey.value, null)
-    assert.deepEqual(h.state.quickCandidates.value.map(item => item.target.id), [900])
-    await h.state.quickChangeScope(0); await h.flush()
-    assert.equal(h.state.selectedTaskId.value, 82)
+    assert.deepEqual(h.state.quickCandidates.value.map(item => item.target.id), [820])
     await h.state.quickChangeTask(81); await h.flush()
     assert.equal(h.route.query.reference_task_id, '81')
     h.state.quickSelectImage('image-810'); assert.equal(h.state.quickSelectedImageKey.value, 'image-810')
@@ -550,11 +500,10 @@ test('快速选图保持当前场景范围，默认最新记录，切历史和�
   } finally { h.close() }
 })
 
-test('快速选图只显示当前对象及范围的有效用途，隔离跨项目、版本和历史控制图', async () => {
+test('快速选图只显示当前对象的有效用途，隔离跨项目、归档和历史控制图', async () => {
   const h = harness({ reference_category: 'scene', reference_subject_id: '21' })
   try {
     h.props.scenes = [{ id: 71, name: '港口', reference_subject_id: 21 }]
-    h.props.sceneVersions = [{ id: 91, project_id: 1, script_scene_id: 71, version: 1, status: 'approved' }]
     const sceneAsset = (id, extra = {}) => asset(id, { entity_type: 'scene', reference_subject_id: 21, entity_id: null, role: 'scene_master', ...extra })
     h.props.assets = [sceneAsset(10, { status: 'draft' }), sceneAsset(11), sceneAsset(12, { entity_id: 91 }),
       sceneAsset(13, { project_id: 2 }), sceneAsset(14, { reference_subject_id: 23 }), sceneAsset(15, { role: 'depth' }), sceneAsset(16, { status: 'archived' })]
@@ -562,8 +511,6 @@ test('快速选图只显示当前对象及范围的有效用途，隔离跨项�
     assert.deepEqual(h.state.quickAssets.value.map(item => item.target.id), [11, 10])
     assert.equal(h.state.quickAssets.value[0].canApprove, false)
     assert.equal(h.state.quickAssets.value[1].canApprove, true)
-    await h.state.quickChangeScope(91); await h.flush()
-    assert.deepEqual(h.state.quickAssets.value.map(item => item.target.id), [12])
   } finally { h.close() }
 })
 
@@ -589,12 +536,11 @@ test('场景草稿确认后进入下一个空场景，仍可继续查看已有�
   } finally { h.close() }
 })
 
-test('场景版本候选确认后，下一场景恢复通用范围，刷新不回退原对象', async () => {
-  const h = harness({ reference_category: 'scene', reference_subject_id: '21', scene_visual_version_id: '91' })
+test('场景候选确认后进入下一场景，刷新不回退原对象', async () => {
+  const h = harness({ reference_category: 'scene', reference_subject_id: '21' })
   try {
     h.subjects.push(subject(23)); h.props.scenes = [{ id: 71, name: '港口', reference_subject_id: 21 }]
-    h.props.sceneVersions = [{ id: 91, project_id: 1, script_scene_id: 71, version: 1, status: 'approved' }]
-    h.setTasks([referenceTask(90, 21, { entity_id: 91 }), referenceTask(91, 23)])
+    h.setTasks([referenceTask(90, 21), referenceTask(91, 23)])
     await prepareQuickPicker(h)
     h.state.quickSelectImage('image-900'); await h.state.confirmQuickImage(); await h.flush()
     assert.deepEqual(h.calls.approved, [900]); assert.equal(h.state.selectedOwnerKey.value, 'scene:23')
@@ -606,12 +552,12 @@ test('场景版本候选确认后，下一场景恢复通用范围，刷新不�
   } finally { h.close() }
 })
 
-test('人物确认后停留，可继续确认其他视角，造型标签完整且半身不可选', async () => {
+test('人物确认后停留，可继续确认其他视角，造型标签完整且未知用途不可选', async () => {
   const h = harness()
   try {
     h.props.characters.push({ id: 12, label: '其他人物' })
     h.setTasks([referenceTask(100, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 51,
-      selected_roles: ['identity_face', 'identity_full_body', 'identity_half_body'] })])
+      selected_roles: ['identity_face', 'identity_full_body', 'unknown_role'] })])
     await prepareQuickPicker(h)
     assert.deepEqual(h.state.quickCandidates.value.map(item => item.target.id), [1000, 1001])
     assert.equal(h.state.quickCandidates.value[0].applicability, null)
@@ -761,11 +707,11 @@ test('直接确认图片时禁止重复、切换和关闭；失败保留所选�
   } finally { h.close() }
 })
 
-test('图片按钮直接确认指定候选，不确认先前选中的图片，也不接受其他对象或退役用途', async () => {
+test('图片按钮直接确认指定候选，不确认先前选中的图片，也不接受其他对象或未知用途', async () => {
   const h = harness()
   try {
     h.setTasks([referenceTask(100, null, { entity_type: 'character', entity_id: 11,
-      selected_roles: ['identity_face', 'identity_full_body', 'identity_half_body'] })])
+      selected_roles: ['identity_face', 'identity_full_body', 'unknown_role'] })])
     await prepareQuickPicker(h)
     await h.state.confirmQuickImage('image-1002'); await h.state.confirmQuickImage('image-9999')
     assert.deepEqual(h.calls.approved, []); assert.equal(h.state.quickSelectedImageKey.value, null)

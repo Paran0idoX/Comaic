@@ -12,7 +12,7 @@ def _asset(asset_id: int, role: str, *, version: int = 1, outfit_variant_id=None
 def _character(key="alice", asset_base=0) -> dict:
     return {
         "character_key": key, "outline_character_id": asset_base + 1, "name": key.title(),
-        "identity_assets": [_asset(asset_base + index, role) for index, role in enumerate(("identity_face", "identity_half_body", "identity_full_body", "identity_side", "identity_back"), 1)],
+        "identity_assets": [_asset(asset_base + index, role) for index, role in enumerate(("identity_face", "identity_full_body", "identity_side", "identity_back"), 1)],
         "outfit": {"variant_id": 7, "assets": []}, "held_props": [],
     }
 
@@ -56,15 +56,15 @@ def test_unknown_framing_uses_full_body_and_old_camera_view_is_normalized() -> N
 
 
 @pytest.mark.parametrize("view,framing", [("front", "face"), ("front", "half_body"), ("side", "full_body"), ("back", "full_body")])
-def test_retired_half_body_is_never_selected_even_when_latest_or_only_reference(view, framing):
+def test_unknown_character_role_is_never_selected_even_when_latest_or_only_reference(view, framing):
     snapshot = _snapshot()
-    old_half = _asset(99, "identity_half_body", version=999)
-    snapshot["characters"][0]["identity_assets"].append(old_half)
+    unknown_role = _asset(99, "unknown_role", version=999)
+    snapshot["characters"][0]["identity_assets"].append(unknown_role)
     original = deepcopy(snapshot)
     selected = ReferenceSelectionService.select(snapshot=snapshot, shot_plan=_plan(view, framing))
-    assert all(item["asset_id"] != 99 and item["role"] != "identity_half_body" for item in selected["items"])
+    assert all(item["asset_id"] != 99 and item["role"] != "unknown_role" for item in selected["items"])
     assert snapshot == original
-    snapshot["characters"][0]["identity_assets"] = [old_half]
+    snapshot["characters"][0]["identity_assets"] = [unknown_role]
     selected = ReferenceSelectionService.select(snapshot=snapshot, shot_plan=_plan(view, framing))
     assert not any(item["owner"]["category"] == "character" for item in selected["items"])
     assert any(item["code"] == "image_spec.identity_asset_missing" for item in selected["warnings"])
@@ -75,7 +75,6 @@ def test_changed_outfit_excludes_marked_old_body_but_unscoped_body_keeps_identit
     snapshot["characters"][0]["identity_assets"] = [
         _asset(1, "identity_full_body", version=99, outfit_variant_id=8),
         _asset(2, "identity_full_body", version=2),
-        _asset(3, "identity_half_body", outfit_variant_id=7),
         _asset(4, "identity_face"),
     ]
     selected = ReferenceSelectionService.select(snapshot=snapshot, shot_plan=_plan())
@@ -101,7 +100,7 @@ def test_order_is_depth_then_key_for_all_primary_images_then_auxiliary_scene_and
     for character in reordered["characters"]:
         character["identity_assets"].reverse()
     assert selected["items"] == ReferenceSelectionService.select(snapshot=reordered, shot_plan=plan)["items"]
-    assert selected["items"][0]["local_path"] == "original-13.webp"
+    assert selected["items"][0]["local_path"] == "original-12.webp"
     assert selected["items"][0]["width"] == 400
 
 

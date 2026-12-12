@@ -208,8 +208,8 @@ export const messages = {
       sceneScopeHelp: '通用图适用于此场景；版本专用图仅适用于选定版本。',
       generate: '生成图片', images: '已保存图片', noImages: '暂无图片，可上传或生成。',
       upload: '上传', readinessSummary: '准备状态 · 已确认 {count} 张参考图 · {pending} 项待确认设定',
-      history: '生成记录', updatedAt: '更新于 {time}', historical: '历史参考素材', historicalStyle: '历史画风', historicalStyleHelp: '旧画风设定仅供查看，不再用于新任务。',
-      historicalHelp: '历史画风、控制图及旧场景素材保留供查看；不会作为新的画风创作入口。',
+      history: '生成记录', updatedAt: '更新于 {time}', historical: '历史参考素材',
+      historicalHelp: '控制图及旧场景素材保留供查看。',
       purpose: '图片用途', applicability: '适用造型', anyOutfit: '通用人物参考', selectedOutfit: '指定服装', allOutfits: '全部造型',
       outfitHelp: '指定造型的图片仅用于该造型；通用图只参考人物外观。',
       chooseOutfit: '选择当前分段的造型', ambiguousOutfits: '此人物有多个造型，请选择本次使用的造型。',
@@ -1158,7 +1158,6 @@ export const messages = {
 },
       roleLabels: {
         "identity_face": "脸部参考图",
-        "identity_half_body": "半身参考图（历史）",
         "identity_full_body": "全身正面参考图",
         "identity_side": "全身侧面参考图",
         "identity_back": "全身背面参考图",
@@ -1166,7 +1165,6 @@ export const messages = {
         "outfit_back": "服装背面",
         "outfit_detail": "服装细节",
         "scene_master": "场景参考图",
-        "style_reference": "画风参考图",
         "prop_reference": "道具参考图",
         "pose": "姿态参考图",
         "depth": "深度参考图",
@@ -1330,7 +1328,6 @@ export const messages = {
         degradationHint: '工具未使用部分可选功能，详情可在生成记录中查看。',
         roles: {
           identity_face: '脸部参考图',
-          identity_half_body: '半身参考图（历史）',
           identity_full_body: '全身参考图',
         },
         status: {
@@ -1372,14 +1369,6 @@ export const messages = {
         add: '新增场景版本',
         scene: '脚本场景',
         landmarks: '地标（逗号分隔）',
-      },
-      styles: {
-        title: '风格配置',
-        add: '新增风格配置',
-        positiveTag: '正向 Tag',
-        negativeTag: '负向 Tag',
-        positiveNaturalLanguage: '正向自然语言',
-        negativeNaturalLanguage: '负向自然语言',
       },
       assets: {
         noLocalPreview: "此素材没有本地预览，可展开技术详情查看来源。",
@@ -1688,7 +1677,6 @@ export const messages = {
         character_not_found: '大纲角色不存在。',
         task_not_found: '参考图任务不存在。',
         tool_not_found: '生图工具不存在。',
-        style_not_approved: '所选风格不存在、未确认或不属于当前项目。',
         txt2img_required: '所选工具没有声明 txt2img 能力。',
         tool_invalid: '所选生图工具配置不完整。',
         candidate_count_invalid: '候选套数必须在 1–4 之间。',
@@ -1708,7 +1696,6 @@ export const messages = {
         threshold_invalid: '一致性检查阈值不合法。',
         batch_not_found: '图片生成批次不存在。',
         batch_legacy: '旧版记录没有可靠候选关系，请另建图片批次后评测。',
-        final_required: '只有 FINAL 图片生成批次可以评测。',
         batch_not_complete: '图片生成批次尚未完成，可先继续生成。',
         script_task_not_found: '脚本任务不存在。',
         script_pages_incomplete: '脚本任务页面范围不完整。',
@@ -1735,9 +1722,6 @@ export const messages = {
         preset_not_found: '提示词规则不存在，请重新选择。',
         preset_kind_invalid: '提示词规则类型不正确，请重新选择。',
         stale: '页面提示词已过期，请先到生图准备重新准备。',
-        final_conditions_missing: '严格检查缺少已确认视觉条件，无法提交生成。',
-        continuity_invalid: '连续性事件或视觉状态不合法。',
-        continuity_retired: '跨页连续性事件编辑已停用。请修改本页脚本或画面设定后重新准备提示词；历史记录仍可查看。',
         shot_plan_invalid: '部分页面的镜头计划生成失败；成功页面已保存，可再次编译续跑。',
         compilation_failed: '生图准备编译失败，已保存当前进度。',
         compilation_interrupted: '生图准备编译已中断，已保存当前进度。',
@@ -1970,8 +1954,8 @@ export const messages = {
       sceneScopeHelp: 'General images apply to scenes assigned to this subject. Version-specific images apply only to that visual setting. Images and candidates are shown separately for each scope.',
       generate: 'Generate', images: 'Saved images', noImages: 'Upload an existing image or generate candidates for this subject.',
       upload: 'Upload', readinessSummary: 'Preparation · {count} confirmed references · {pending} settings to confirm',
-      history: 'Generation history', updatedAt: 'Updated {time}', historical: 'Historical references', historicalStyle: 'Historical styles', historicalStyleHelp: 'Older style settings are preserved for viewing and are not used for new runs.',
-      historicalHelp: 'Older style, control, and scene assets remain available for viewing. New style creation is no longer offered here.',
+      history: 'Generation history', updatedAt: 'Updated {time}', historical: 'Historical references',
+      historicalHelp: 'Control and older scene assets remain available for viewing.',
       purpose: 'Image purpose', applicability: 'Outfit applicability', anyOutfit: 'General character reference', selectedOutfit: 'Specific outfit', allOutfits: 'All outfits',
       outfitHelp: 'Images showing clothing may be assigned to an outfit. Preparation selects them when that outfit applies; general images can still guide character appearance.',
       chooseOutfit: 'Choose a section outfit', ambiguousOutfits: 'This character has multiple outfits in this script batch. Choose the outfit for this generation explicitly.',
@@ -2951,7 +2935,6 @@ export const messages = {
 },
       roleLabels: {
         "identity_face": "Face Reference",
-        "identity_half_body": "Half-body Reference (Historical)",
         "identity_full_body": "Full body front reference",
         "identity_side": "Full body side reference",
         "identity_back": "Full body back reference",
@@ -2959,7 +2942,6 @@ export const messages = {
         "outfit_back": "Outfit Back",
         "outfit_detail": "Outfit Detail",
         "scene_master": "Scene Reference",
-        "style_reference": "Style Reference",
         "prop_reference": "Prop Reference",
         "pose": "Pose Reference",
         "depth": "Depth Reference",
@@ -3126,7 +3108,6 @@ export const messages = {
           'The tool did not apply some optional Preview capabilities. Details remain in generation provenance.',
         roles: {
           identity_face: 'Face Identity',
-          identity_half_body: 'Half-body Identity (Historical)',
           identity_full_body: 'Full-body Identity',
         },
         status: {
@@ -3169,14 +3150,6 @@ export const messages = {
         scene: 'Script Scene',
         landmarks: 'Landmarks (comma-separated)',
       },
-      styles: {
-        title: 'Style Profiles',
-        add: 'Add Style Profile',
-        positiveTag: 'Positive Tags',
-        negativeTag: 'Negative Tags',
-        positiveNaturalLanguage: 'Positive Natural Language',
-        negativeNaturalLanguage: 'Negative Natural Language',
-      },
       assets: {
         noLocalPreview: "No local preview is available. View the source in technical details.",
         title: 'Reference Materials',
@@ -3191,7 +3164,7 @@ export const messages = {
         characterTypes: 'Character Evaluation Types',
         characterTypesHint:
           'This controls whether ViStoryBench CIDS uses face encoders or CLIP. Match each character’s actual visual style.',
-        scenes: 'Scene Settingss',
+        scenes: 'Scene Settings',
         defaultOutfit: 'Use script default outfit',
         noSceneVersion: 'No scene version selected',
       },
@@ -3491,8 +3464,6 @@ export const messages = {
         character_not_found: 'Outline character not found.',
         task_not_found: 'Reference image task not found.',
         tool_not_found: 'Image generation tool not found.',
-        style_not_approved:
-          'The selected style is missing, unapproved, or belongs to another project.',
         txt2img_required: 'The selected tool does not declare txt2img support.',
         tool_invalid: 'The selected image generation tool is incomplete.',
         candidate_count_invalid: 'Candidate set count must be between 1 and 4.',
@@ -3516,8 +3487,7 @@ export const messages = {
         threshold_invalid: 'The consistency gate thresholds are invalid.',
         batch_not_found: 'The image generation batch was not found.',
         batch_legacy:
-          'The legacy record has no reliable track identity. Generate a new FINAL batch.',
-        final_required: 'Only FINAL image generation batches can be evaluated.',
+          'The legacy record has no reliable track identity. Generate a new batch.',
         batch_not_complete:
           'The image generation batch is not complete. Continue generation first.',
         script_task_not_found: 'The script task was not found.',
@@ -3546,10 +3516,6 @@ export const messages = {
         preset_not_found: 'Visual-spec prompt preset not found.',
         preset_kind_invalid: 'The visual-spec prompt preset kind is invalid.',
         stale: 'Page prompts are outdated. Prepare them again in Image Preparation.',
-        final_conditions_missing:
-          'Final mode is missing approved visual conditions and cannot submit generation.',
-        continuity_invalid: 'The continuity events or visual state are invalid.',
-        continuity_retired: 'Cross-page continuity event editing is retired. Update the page script or visual settings and prepare prompts again. Historical records remain available.',
         shot_plan_invalid:
           'Shot planning failed for some pages. Successful pages were saved and can be resumed.',
         compilation_failed: 'ImageSpec compilation failed; current progress was saved.',

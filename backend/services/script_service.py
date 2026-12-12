@@ -38,7 +38,7 @@ from backend.models.enums import (
     ScriptSectionStatus,
     VisualEntityType,
 )
-from backend.models.scene_conditions import SCENE_DEFINITION_VERSION, SceneConditions, page_binding_payload, page_scene_conditions
+from backend.models.scene_conditions import SceneConditions, page_binding_payload, page_scene_conditions
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
@@ -290,7 +290,6 @@ class ScriptService:
             status=ScriptGenerationTaskStatus.RUNNING,
             total_pages=total_pages,
             target_page_no=page_no,
-            scene_definition_version=SCENE_DEFINITION_VERSION,
             user_requirement=user_requirement,
         )
         running_task_registry.register(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
@@ -432,7 +431,6 @@ class ScriptService:
             project_id=project_id,
             outline_version_id=outline_version.id,
             mode=ScriptGenerationMode.BATCH,
-            scene_definition_version=SCENE_DEFINITION_VERSION,
             status=ScriptGenerationTaskStatus.RUNNING,
             total_pages=total_pages,
             user_requirement=user_requirement,
@@ -817,10 +815,9 @@ class ScriptService:
                             sections=raw_sections,
                             total_pages=total_pages,
                         )
-                        if task.scene_definition_version >= SCENE_DEFINITION_VERSION:
-                            self._validate_neutral_scene_plan(
-                                normalized_sections, project_id=task.project_id, require_page_plan=True,
-                            )
+                        self._validate_neutral_scene_plan(
+                            normalized_sections, project_id=task.project_id, require_page_plan=True,
+                        )
                         break
                     except ValueError as exc:
                         planning_feedback = str(exc)
@@ -975,7 +972,6 @@ class ScriptService:
                 total_pages=max(page_no, 1),
                 target_page_no=page_no,
                 user_requirement="manual",
-                scene_definition_version=SCENE_DEFINITION_VERSION,
             )
 
         section = self.repository.find_section_for_page(task_id=task.id, page_no=page_no)
@@ -1678,9 +1674,6 @@ class ScriptService:
         for page in pages:
             page_no = page.get("page_no")
             scene_key = str(page.get("scene_key", "")).strip()
-            selected_scene = next((scene for scene in visual_context.get("scenes", []) if scene.get("scene_key") == scene_key), {})
-            if selected_scene.get("scene_definition_version", 1) >= SCENE_DEFINITION_VERSION and page.get("scene_conditions") is None:
-                raise ValueError(f"第 {page_no} 页必须提供 scene_conditions，本页条件不能写入固定场景。")
             if scene_key not in scene_keys:
                 allowed = "、".join(sorted(scene_keys)) or "无"
                 raise ValueError(
@@ -1688,6 +1681,8 @@ class ScriptService:
                     f"只能逐字选择以下 scene_key：{allowed}。"
                     "请用其中一个场景重写整页，删除未锁定场景的空间、家具和主光源。"
                 )
+            if page.get("scene_conditions") is None:
+                raise ValueError(f"第 {page_no} 页必须提供 scene_conditions，本页条件不能写入固定场景。")
             page_character_keys = page.get("character_keys", [])
             for character_key in page_character_keys:
                 if character_key not in character_keys:
@@ -1930,16 +1925,15 @@ class ScriptService:
         for scene in scene_payloads:
             subject_key = scene.pop("reference_subject_key", None)
             subject = None
-            if task.scene_definition_version >= SCENE_DEFINITION_VERSION:
-                for field in ("time_of_day", "weather", "lighting"):
-                    scene[field] = ""
-                if subject_key:
-                    subject = subjects.get_by_key(task.project_id, VisualEntityType.SCENE, subject_key)
-                    if subject is None or subject.scene_definition_version < SCENE_DEFINITION_VERSION:
-                        raise AppError("script.scene_binding_invalid", status_code=422)
-                    # 复用目录意味着复用原地点身份，不用新措辞改写既有设定。
-                    scene.update(name=subject.name, location_type="", environment_details=subject.description,
-                                 color_palette="", negative_constraints=subject.negative_constraints)
+            for field in ("time_of_day", "weather", "lighting"):
+                scene[field] = ""
+            if subject_key:
+                subject = subjects.get_by_key(task.project_id, VisualEntityType.SCENE, subject_key)
+                if subject is None:
+                    raise AppError("script.scene_binding_invalid", status_code=422)
+                # 复用目录意味着复用原地点身份，不用新措辞改写既有设定。
+                scene.update(name=subject.name, location_type="", environment_details=subject.description,
+                             color_palette="", negative_constraints=subject.negative_constraints)
             persisted = self.repository.upsert_script_scene(task_id=task_id, **scene)
             if subject is not None:
                 self.repository.set_script_scene_reference_subject(persisted, subject.id)
@@ -1967,11 +1961,10 @@ class ScriptService:
         )
 
     def _neutral_scene_catalog(self, project_id: int) -> list[dict]:
-        """仅向新规划提供明确符合地点规范的目录，不猜测旧日夜条目的身份。"""
+        """向规划提供项目固定场景目录，供分段复用地点身份。"""
         return [{"key": item.key, "name": item.name, "description": item.description,
                  "negative_constraints": item.negative_constraints}
-                for item in ReferenceSubjectRepository(self.repository.session).list(project_id, VisualEntityType.SCENE)
-                if item.scene_definition_version >= SCENE_DEFINITION_VERSION]
+                for item in ReferenceSubjectRepository(self.repository.session).list(project_id, VisualEntityType.SCENE)]
 
     def _validate_neutral_scene_plan(
         self, sections: list[dict], *, project_id: int, require_page_plan: bool = False,
@@ -2680,7 +2673,6 @@ class ScriptService:
         """把中心化场景设定转成 Agent 上下文和 API 可复用的结构。"""
 
         return {
-            "scene_definition_version": scene.task.scene_definition_version,
             "reference_subject_id": scene.reference_subject_id,
             "id": scene.id,
             "task_id": scene.task_id,

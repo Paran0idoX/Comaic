@@ -89,7 +89,7 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_busy": "当前批次仍在处理页面，请等待当前页面完成后再继续。",
         "image_generation.batch_recovery_unavailable": "无法确认原生图请求的状态，已保留原请求。请检查生图服务与历史记录后再继续。",
         "image_generation.batch_recovery_unsupported": "当前生图服务不支持查询已提交请求，无法安全自动续跑。请先核对原请求的结果。",
-        "image_generation.batch_configuration_mismatch": "继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。",
+        "image_generation.batch_configuration_mismatch": "继续生成时不能修改原批次的工具、Seed 策略或候选数。",
         "visual_settings.config_not_found": "视觉配置不存在。",
         "visual_settings.asset_not_found": "视觉资产不存在。",
         "visual_settings.image_not_found": "候选图片文件不存在。",
@@ -97,7 +97,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "reference_generation.character_not_found": "角色基准设定不存在。",
         "reference_generation.task_not_found": "参考图生成任务不存在。",
         "reference_generation.tool_not_found": "生图工具不存在。",
-        "reference_generation.style_not_approved": "所选风格不存在、未确认或不属于当前项目。",
         "reference_generation.txt2img_required": "所选工具不支持文生图能力。",
         "reference_generation.tool_invalid": "所选生图工具配置不完整。",
         "reference_generation.candidate_count_invalid": "每类候选参考图数量必须在 1 到 4 之间。",
@@ -113,10 +112,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "reference_generation.runtime_interrupted": "服务重启导致参考图生成中断，可继续补全缺失图片。",
         "image_spec.not_found": "当前页面没有可用的提示词，请先到生图准备完成准备。",
         "image_spec.stale": "页面提示词已过期，请先到生图准备重新准备。",
-        "image_spec.final_conditions_missing": "Final 模式缺少获批视觉条件，无法提交生成。",
-        "image_spec.continuity_invalid": "连续性事件或视觉状态不合法。",
-        "image_spec.continuity_retired": "跨页连续性事件编辑已停用。请修改本页脚本或画面设定后重新准备提示词；历史记录仍可查看。",
-        "image_spec.continuity_timeout": "连续性提取超过 {seconds} 秒总时限，已停止本次编译，请重试。",
         "image_spec.shot_plan_invalid": "有 {count} 页镜头计划生成失败；成功页面已保存，可再次编译续跑。",
         "image_spec.compilation_failed": "视觉规格编译失败，已保存当前进度。",
         "image_spec.compilation_interrupted": "视觉规格编译已中断，已保存当前进度。",
@@ -133,7 +128,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.threshold_invalid": "一致性评测参考值不合法。",
         "consistency.batch_not_found": "图片生成批次不存在。",
         "consistency.batch_legacy": "旧版生成记录没有可靠候选关系，请另建图片批次后评测。",
-        "consistency.final_required": "只有 FINAL 图片生成批次可以进行准出评估。",
         "consistency.batch_not_complete": "图片生成批次尚未完成。",
         "consistency.script_pages_incomplete": "脚本任务页面不完整。",
         "consistency.no_complete_track": "当前批次没有覆盖全部页面的完整候选轨道。",
@@ -214,7 +208,7 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_busy": "This batch is still processing a page. Wait for the current page to finish before continuing.",
         "image_generation.batch_recovery_unavailable": "The original image request status could not be confirmed. It was preserved. Check the image service and its history before continuing.",
         "image_generation.batch_recovery_unsupported": "This image service cannot query submitted requests, so automatic continuation is unavailable. Check the original request result first.",
-        "image_generation.batch_configuration_mismatch": "The tool, mode, seed strategy, and candidate count cannot change while continuing a batch.",
+        "image_generation.batch_configuration_mismatch": "The tool, seed strategy, and candidate count cannot change while continuing a batch.",
         "visual_settings.config_not_found": "Visual configuration not found.",
         "visual_settings.asset_not_found": "Visual asset not found.",
         "visual_settings.image_not_found": "Candidate image file not found.",
@@ -222,7 +216,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "reference_generation.character_not_found": "The character baseline was not found.",
         "reference_generation.task_not_found": "The reference image generation task was not found.",
         "reference_generation.tool_not_found": "The image-generation tool was not found.",
-        "reference_generation.style_not_approved": "The selected style is missing, unapproved, or belongs to another project.",
         "reference_generation.txt2img_required": "The selected tool does not support text-to-image generation.",
         "reference_generation.tool_invalid": "The selected image-generation tool is incomplete.",
         "reference_generation.candidate_count_invalid": "The number of candidate reference images per role must be between 1 and 4.",
@@ -238,10 +231,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "reference_generation.runtime_interrupted": "Reference image generation was interrupted by a service restart and can be continued.",
         "image_spec.not_found": "No prompts are available for this page. Complete Image Preparation first.",
         "image_spec.stale": "Page prompts are outdated. Prepare them again in Image Preparation.",
-        "image_spec.final_conditions_missing": "Final mode is missing approved visual conditions and cannot submit generation.",
-        "image_spec.continuity_invalid": "The continuity events or visual state are invalid.",
-        "image_spec.continuity_retired": "Cross-page continuity event editing is retired. Update the page script or visual settings and prepare prompts again. Historical records remain available.",
-        "image_spec.continuity_timeout": "Continuity extraction exceeded the {seconds}-second total limit. Compilation stopped; please retry.",
         "image_spec.shot_plan_invalid": "Shot planning failed for {count} pages. Successful pages were saved and can be resumed.",
         "image_spec.compilation_failed": "ImageSpec compilation failed; current progress was saved.",
         "image_spec.compilation_interrupted": "ImageSpec compilation was interrupted; current progress was saved.",
@@ -258,7 +247,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.threshold_invalid": "The consistency evaluation benchmarks are invalid.",
         "consistency.batch_not_found": "The image generation batch was not found.",
         "consistency.batch_legacy": "The legacy generation record has no reliable candidate identity. Generate a new batch for evaluation.",
-        "consistency.final_required": "Only FINAL image generation batches can be evaluated for release.",
         "consistency.batch_not_complete": "The image generation batch is not complete.",
         "consistency.script_pages_incomplete": "The script task page range is incomplete.",
         "consistency.no_complete_track": "No candidate track covers every page.",
@@ -524,8 +512,6 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "image_spec.stale", 409
     if "imagespec not found" in lowered:
         return "image_spec.not_found", 409
-    if "final image spec is missing canonical conditions" in lowered:
-        return "image_spec.final_conditions_missing", 400
     if "visual configuration not found" in lowered:
         return "visual_settings.config_not_found", 404
     if "visualasset not found" in lowered or "visualasset file not found" in lowered:
@@ -534,27 +520,14 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "visual_settings.image_not_found", 404
     if (
         "visual asset" in lowered
-        or "lora assets" in lowered
         or "outfitvariant not found" in lowered
-        or "styleprofile not found" in lowered
     ):
         return "visual_settings.asset_invalid", 400
-    if (
-        "continuity" in lowered
-        or "unknown scene_key" in lowered
-        or "immutable visual fields" in lowered
-        or "does not hold prop" in lowered
-    ):
-        return "image_spec.continuity_invalid", 400
-    if (
-        "final workflow cannot satisfy" in lowered
-        or "final prompt-only backend cannot satisfy" in lowered
-        or "workflow capabilit" in lowered
-    ):
+    if "workflow capabilit" in lowered:
         return "workflow.capability_missing", 400
     if "workflow binding" in lowered or "imagespec source is missing" in lowered:
         return "workflow.binding_invalid", 400
-    if "comfyworkflowpreset not found" in lowered or "imagegenerationtoolpreset not found" in lowered:
+    if "imagegenerationtoolpreset not found" in lowered:
         return "image_generation.workflow_not_found", 404
     if "comfyui generated no images" in lowered or "history contains no images" in lowered:
         return "image_generation.comfyui_no_images", 400

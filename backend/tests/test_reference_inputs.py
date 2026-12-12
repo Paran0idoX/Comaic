@@ -9,7 +9,7 @@ import pytest
 from backend.i18n.errors import AppError
 
 from backend.models.comic import ImageGenerationToolPreset
-from backend.models.enums import GenerationMode, ImageGenerationProvider, ImagePromptType
+from backend.models.enums import ImageGenerationProvider, ImagePromptType
 from backend.services.reference_inputs import prepare_renderer_spec, validate_renderer_spec
 from backend.services.references.selection import ReferenceSelectionService
 from backend.services.renderer_backends import ComfyUIBackend, OpenAIImagesBackend
@@ -48,12 +48,12 @@ def test_optional_references_still_reject_invalid_transmitted_files(tmp_path, br
     else:
         path.write_bytes(b"changed original")
     with pytest.raises(AppError) as caught:
-        prepare_renderer_spec(spec, _preset(), GenerationMode.PREVIEW)
+        prepare_renderer_spec(spec, _preset())
     assert caught.value.code == ("reference.input.file_unavailable" if broken == "missing" else "reference.input.file_changed")
 
 
 def test_tool_without_references_uses_text_and_reports_omissions(tmp_path):
-    prepared = prepare_renderer_spec(_spec(tmp_path), _preset(capacity=0), GenerationMode.PREVIEW)
+    prepared = prepare_renderer_spec(_spec(tmp_path), _preset(capacity=0))
     assert prepared["reference_inputs"]["items"] == []
     assert len(prepared["reference_inputs"]["omitted"]) == 3
     assert prepared["reference_inputs"]["degradations"]
@@ -62,23 +62,23 @@ def test_tool_without_references_uses_text_and_reports_omissions(tmp_path):
 
 def test_optional_reference_precheck_blocks_invalid_api_configuration(tmp_path):
     preset = _preset()
-    prepared = prepare_renderer_spec(_spec(tmp_path), preset, GenerationMode.PREVIEW)
+    prepared = prepare_renderer_spec(_spec(tmp_path), preset)
     preset.api_base_url = None
     prepared.pop("renderer_config")
     with pytest.raises(AppError, match="reference.input.configuration_invalid"):
-        validate_renderer_spec(prepared, preset, GenerationMode.PREVIEW)
+        validate_renderer_spec(prepared, preset)
 
 
 def test_primary_capacity_before_auxiliary_and_freeze(tmp_path):
     preset = _preset(capacity=2)
     spec = _spec(tmp_path)
-    prepared = prepare_renderer_spec(spec, preset, GenerationMode.FINAL)
+    prepared = prepare_renderer_spec(spec, preset)
     assert [item["asset_id"] for item in prepared["reference_inputs"]["items"]] == [1, 3]
     assert prepared["reference_inputs"]["omitted"][0]["asset_id"] == 2
     assert "<image1>: Alice" in prepared["prompt"]["positive"]
     assert "<image2>: Room" in prepared["prompt"]["positive"]
     preset.capabilities_json = _preset(capacity=0).capabilities_json
-    assert prepare_renderer_spec(prepared, preset, GenerationMode.FINAL) == prepared
+    assert prepare_renderer_spec(prepared, preset) == prepared
     assert "reference_inputs" not in spec
 
 
@@ -114,7 +114,7 @@ def test_three_characters_keep_all_primaries_before_auxiliary_and_renumber(tmp_p
 
     from backend.tests.test_reference_batch_snapshot import FakeComfyClient
     client = FakeComfyClient()
-    result = asyncio.run(ComfyUIBackend(preset, client).submit(spec=spec, seed=42, mode=GenerationMode.FINAL))
+    result = asyncio.run(ComfyUIBackend(preset, client).submit(spec=spec, seed=42))
     expected = [21, 11, 31, 22, 90, 91] if capacity == 6 else [21, 11, 31, 90, 91]
     selected = result.applied_spec["reference_inputs"]["items"]
     assert [item["asset_id"] for item in selected] == expected
@@ -130,7 +130,7 @@ def test_three_characters_keep_all_primaries_before_auxiliary_and_renumber(tmp_p
     omitted = result.applied_spec["reference_inputs"]["omitted"]
     assert {item["asset_id"] for item in omitted if item["reason_code"] == "reference.capacity_exceeded"} == ({12, 32} if capacity == 6 else {12, 22, 32})
     assert all(item["is_primary"] for item in selected if item["asset_id"] != 22)
-    prepared_again = prepare_renderer_spec(result.applied_spec, preset, GenerationMode.FINAL)
+    prepared_again = prepare_renderer_spec(result.applied_spec, preset)
     assert prepared_again["prompt"]["positive"] == prompt
     assert all(str(index + 10) not in result.workflow for index in range(capacity + 1, 7))
 
@@ -145,7 +145,7 @@ def test_external_api_sends_each_original_in_prompt_order(tmp_path, monkeypatch,
             def json(self): return {"id": "mock-request", "data": [{"b64_json": base64.b64encode(b"output").decode()}]}
         return Response()
     monkeypatch.setattr("backend.services.renderer_backends.requests.post", post)
-    submission = asyncio.run(OpenAIImagesBackend(_preset(transport)).submit(spec=_spec(tmp_path), seed=42, mode=GenerationMode.FINAL))
+    submission = asyncio.run(OpenAIImagesBackend(_preset(transport)).submit(spec=_spec(tmp_path), seed=42))
     url, kwargs = received[0]
     assert url.endswith("/images/edits")
     assert [item["order"] for item in submission.applied_spec["reference_inputs"]["items"]] == [1, 2, 3]
@@ -160,11 +160,11 @@ def test_external_api_sends_each_original_in_prompt_order(tmp_path, monkeypatch,
     assert "<image3>: Room" in prompt
 
 
-@pytest.mark.parametrize("failure", ["capacity", "missing_file", "locator", "canvas"])
+@pytest.mark.parametrize("failure", ["missing_file", "locator", "canvas"])
 def test_strict_failure_makes_zero_external_requests(tmp_path, monkeypatch, failure):
     calls = []
     monkeypatch.setattr("backend.services.renderer_backends.requests.post", lambda *args, **kwargs: calls.append(args))
-    preset, spec = _preset(capacity=1 if failure == "capacity" else 3), _spec(tmp_path)
+    preset, spec = _preset(capacity=3), _spec(tmp_path)
     if failure == "missing_file":
         spec["reference_plan"]["items"][0]["local_path"] = str(tmp_path / "missing.png")
     elif failure == "locator":
@@ -174,8 +174,14 @@ def test_strict_failure_makes_zero_external_requests(tmp_path, monkeypatch, fail
         config["reference_images"]["requires_canvas"] = True
         preset.capabilities_json = json.dumps(config)
     with pytest.raises(AppError):
-        asyncio.run(OpenAIImagesBackend(preset).submit(spec=spec, seed=42, mode=GenerationMode.FINAL))
+        asyncio.run(OpenAIImagesBackend(preset).submit(spec=spec, seed=42))
     assert not calls
+
+
+def test_strict_capacity_rejects_excess_reference_items(tmp_path):
+    with pytest.raises(AppError) as caught:
+        prepare_renderer_spec(_spec(tmp_path), _preset(capacity=1), strict_capacity=True)
+    assert caught.value.code == "reference.input.capacity_exceeded"
 
 
 def test_comfy_order_upload_and_disconnect_empty_slots(tmp_path):
@@ -189,7 +195,7 @@ def test_comfy_order_upload_and_disconnect_empty_slots(tmp_path):
             return "mock-prompt"
     client = Client()
     spec = _spec(tmp_path, count=1)
-    submission = asyncio.run(ComfyUIBackend(_preset(comfy=True), client).submit(spec=spec, seed=42, mode=GenerationMode.FINAL))
+    submission = asyncio.run(ComfyUIBackend(_preset(comfy=True), client).submit(spec=spec, seed=42))
     assert client.uploads == [b"original image 0"]
     assert submission.workflow["3"]["inputs"]["image"] == "uploaded-1.png"
     assert "4" not in submission.workflow and "5" not in submission.workflow
@@ -197,7 +203,7 @@ def test_comfy_order_upload_and_disconnect_empty_slots(tmp_path):
 
 
 def test_historical_spec_has_no_inferred_manifest(tmp_path):
-    assert "reference_inputs" not in prepare_renderer_spec({"prompt": {"positive": "old"}}, _preset(), GenerationMode.PREVIEW)
+    assert "reference_inputs" not in prepare_renderer_spec({"prompt": {"positive": "old"}}, _preset())
 
 
 @pytest.mark.parametrize("explicit_size", [False, True])
@@ -211,17 +217,17 @@ def test_comic_dimensions_use_bound_workflow_defaults_and_survive_resume(tmp_pat
     spec = _spec(tmp_path, count=0)
     if explicit_size:
         spec["render"] = {"width": 512, "height": 768}
-    prepared = prepare_renderer_spec(spec, preset, GenerationMode.PREVIEW)
+    prepared = prepare_renderer_spec(spec, preset)
     expected = {"width": 512, "height": 768} if explicit_size else {"width": 1024, "height": 1536}
     assert prepared["render"] == expected
     assert prepared["prompt"] == spec["prompt"]
-    validate_renderer_spec(prepared, preset, GenerationMode.PREVIEW)
+    validate_renderer_spec(prepared, preset)
     workflow = json.loads(preset.workflow_json)
     workflow["8"]["inputs"].update(width=256, height=256)
     preset.workflow_json = json.dumps(workflow)
-    resumed = prepare_renderer_spec(prepared, preset, GenerationMode.PREVIEW)
+    resumed = prepare_renderer_spec(prepared, preset)
     assert resumed == prepared
-    validate_renderer_spec(resumed, preset, GenerationMode.PREVIEW)
+    validate_renderer_spec(resumed, preset)
     if not explicit_size:
         assert "render" not in spec
 
@@ -236,7 +242,7 @@ def test_invalid_bound_dimension_is_rejected_before_submission(tmp_path, invalid
     bindings["bindings"].append({"source": "render.width", "node_id": "2", "input_name": "width"})
     preset.bindings_json = json.dumps(bindings)
     with pytest.raises(AppError) as exc:
-        prepare_renderer_spec(_spec(tmp_path), preset, GenerationMode.PREVIEW)
+        prepare_renderer_spec(_spec(tmp_path), preset)
     assert exc.value.code == "reference.input.configuration_invalid"
 
 
@@ -252,7 +258,7 @@ def test_qwen_reference_identity_projection_preserves_action_clothing_and_truth(
         {"character_key": "bob", "name": "Bob", "identity": {"appearance": "BOB_TEXT_ONLY_IDENTITY"},
          "shot": {"action": "READ_THE_MAP"}},
     ])
-    prepared = prepare_renderer_spec(spec, _preset(capacity=2), GenerationMode.PREVIEW)
+    prepared = prepare_renderer_spec(spec, _preset(capacity=2))
     prompt = prepared["prompt"]["positive"]
     assert "UNIQUE_IDENTITY_DESCRIPTION" in prompt
     assert "UNIQUE_HAIR_DESCRIPTION" in prompt
@@ -280,7 +286,7 @@ def test_back_reference_preserves_page_state_without_front_identity_description(
          "shot": {"action": "walks away", "pose": "upright", "reference_view": "back",
                   "visible_state": "the back of the coat is rain soaked"}},
     ])
-    prepared = prepare_renderer_spec(spec, _preset(), GenerationMode.PREVIEW)
+    prepared = prepare_renderer_spec(spec, _preset())
     prompt = prepared["prompt"]["positive"]
     assert "amber eyes" not in prompt and "cheek scar" not in prompt
     assert "exact facial identity" not in prompt
@@ -291,11 +297,11 @@ def test_back_reference_preserves_page_state_without_front_identity_description(
 
 def test_single_reference_no_tags_and_no_reference_prompt_unchanged(tmp_path):
     spec = _spec(tmp_path, count=1)
-    prepared = prepare_renderer_spec(spec, _preset(), GenerationMode.FINAL)
+    prepared = prepare_renderer_spec(spec, _preset())
     assert prepared["reference_inputs"]["items"][0]["label"] == "the image"
     assert "<image" not in prepared["prompt"]["positive"]
     empty = _spec(tmp_path, count=0)
-    assert prepare_renderer_spec(empty, _preset(), GenerationMode.FINAL)["prompt"] == empty["prompt"]
+    assert prepare_renderer_spec(empty, _preset())["prompt"] == empty["prompt"]
 
 
 def test_canvas_is_explicit_and_frozen_old_labels_are_preserved(tmp_path):
@@ -305,9 +311,9 @@ def test_canvas_is_explicit_and_frozen_old_labels_are_preserved(tmp_path):
     config = json.loads(preset.capabilities_json)
     config["reference_images"]["requires_canvas"] = True
     preset.capabilities_json = json.dumps(config)
-    prepared = prepare_renderer_spec(spec, preset, GenerationMode.FINAL)
+    prepared = prepare_renderer_spec(spec, preset)
     assert "<image1> is the editing canvas" in prepared["prompt"]["positive"]
     assert "These are reference sources, not a canvas" not in prepared["prompt"]["positive"]
     prepared["reference_inputs"]["items"][0]["label"] = "Picture 1"
     prepared["prompt"]["positive"] = "Frozen old Picture 1 instruction"
-    assert prepare_renderer_spec(prepared, preset, GenerationMode.FINAL) == prepared
+    assert prepare_renderer_spec(prepared, preset) == prepared

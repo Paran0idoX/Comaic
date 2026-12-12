@@ -44,6 +44,7 @@ const workflowDialogMode = ref<'create' | 'edit'>('create')
 const workflowAdvancedSections = ref<string[]>([])
 const savingWorkflow = ref(false)
 const editingWorkflowId = ref<number | null>(null)
+const bindingsJsonEdited = ref(false)
 
 const workflowForm = reactive({
   name: '',
@@ -53,12 +54,12 @@ const workflowForm = reactive({
   comfy_base_url: '',
   workflow_json: '',
   is_default: false,
-  positive_node_id: '',
-  positive_input_name: 'text',
-  negative_node_id: '',
-  negative_input_name: '',
-  seed_node_id: '',
-  seed_input_name: '',
+  positiveNodeId: '',
+  positiveInputName: 'text',
+  negativeNodeId: '',
+  negativeInputName: '',
+  seedNodeId: '',
+  seedInputName: '',
   api_base_url: '',
   endpoint_path: '/images/generations',
   api_key: '',
@@ -105,9 +106,11 @@ const hasBindingSource = (bindings: unknown, source: string) => Array.isArray(bi
   typeof binding.input_name === 'string' && binding.input_name.trim())
 const promptMappingReady = computed(
   () =>
-    hasExplicitBindings.value ? hasBindingSource(explicitBindings.value, 'prompt.positive') :
-    (workflowForm.positive_node_id.trim().length > 0 &&
-      workflowForm.positive_input_name.trim().length > 0),
+    bindingsJsonEdited.value && hasExplicitBindings.value
+      ? hasBindingSource(explicitBindings.value, 'prompt.positive')
+      : (workflowForm.positiveNodeId.trim().length > 0 &&
+          workflowForm.positiveInputName.trim().length > 0) ||
+        hasBindingSource(explicitBindings.value, 'prompt.positive'),
 )
 const canParseWorkflowNodes = computed(
   () => workflowForm.provider === 'comfyui' && workflowJsonValid.value,
@@ -117,8 +120,9 @@ const canSaveWorkflow = computed(() => {
     return false
   }
   if (workflowForm.provider === 'comfyui') {
-    const seedFieldsMatch = Boolean(workflowForm.seed_node_id.trim()) === Boolean(workflowForm.seed_input_name.trim())
-    return workflowJsonValid.value && promptMappingReady.value && (hasExplicitBindings.value || seedFieldsMatch)
+    const seedFieldsMatch =
+      Boolean(workflowForm.seedNodeId.trim()) === Boolean(workflowForm.seedInputName.trim())
+    return workflowJsonValid.value && promptMappingReady.value && (bindingsJsonEdited.value || seedFieldsMatch)
   }
   return (
     workflowForm.api_base_url.trim().length > 0 &&
@@ -136,12 +140,12 @@ const resetWorkflowForm = () => {
   workflowForm.comfy_base_url = ''
   workflowForm.workflow_json = ''
   workflowForm.is_default = false
-  workflowForm.positive_node_id = ''
-  workflowForm.positive_input_name = 'text'
-  workflowForm.negative_node_id = ''
-  workflowForm.negative_input_name = ''
-  workflowForm.seed_node_id = ''
-  workflowForm.seed_input_name = ''
+  workflowForm.positiveNodeId = ''
+  workflowForm.positiveInputName = 'text'
+  workflowForm.negativeNodeId = ''
+  workflowForm.negativeInputName = ''
+  workflowForm.seedNodeId = ''
+  workflowForm.seedInputName = ''
   workflowForm.api_base_url = ''
   workflowForm.endpoint_path = '/images/generations'
   workflowForm.api_key = ''
@@ -153,6 +157,7 @@ const resetWorkflowForm = () => {
   workflowForm.extra_body_json = ''
   workflowForm.capabilities_json = '{\n  "features": ["txt2img"],\n  "limits": {}\n}'
   workflowForm.bindings_json = '{\n  "schema_version": 1,\n  "bindings": []\n}'
+  bindingsJsonEdited.value = false
 }
 
 const parseWorkflowJson = (content: string) => {
@@ -254,8 +259,8 @@ const applyPositivePromptCandidate = (workflow: Record<string, WorkflowNode>) =>
     return
   }
 
-  workflowForm.positive_node_id = candidate.nodeId
-  workflowForm.positive_input_name = candidate.inputName
+  workflowForm.positiveNodeId = candidate.nodeId
+  workflowForm.positiveInputName = candidate.inputName
   ElMessage.success(
     multiple
       ? t('imageGeneration.messages.workflowPositiveMultiple')
@@ -270,8 +275,8 @@ const applySeedCandidate = (workflow: Record<string, WorkflowNode>) => {
     return
   }
 
-  workflowForm.seed_node_id = candidate.nodeId
-  workflowForm.seed_input_name = candidate.inputName
+  workflowForm.seedNodeId = candidate.nodeId
+  workflowForm.seedInputName = candidate.inputName
   ElMessage.success(
     multiple
       ? t('imageGeneration.messages.workflowSeedMultiple')
@@ -329,6 +334,34 @@ const parseConfigurationObject = (content: string, field: string) => {
   }
 }
 
+const mergeStandardBindings = (parsed: Record<string, unknown>) => {
+  if (workflowForm.provider !== 'comfyui' || bindingsJsonEdited.value) {
+    return parsed
+  }
+  const existing = Array.isArray(parsed.bindings)
+    ? (parsed.bindings as Array<Record<string, unknown>>)
+    : []
+  const standardSources = new Set(['prompt.positive', 'prompt.negative', 'render.seed'])
+  const preserved = existing.filter(
+    (item) => typeof item?.source === 'string' && !standardSources.has(item.source),
+  )
+  const merged: Array<Record<string, unknown>> = []
+  for (const [source, nodeId, inputName] of [
+    ['prompt.positive', workflowForm.positiveNodeId.trim(), workflowForm.positiveInputName.trim()],
+    ['prompt.negative', workflowForm.negativeNodeId.trim(), workflowForm.negativeInputName.trim()],
+    ['render.seed', workflowForm.seedNodeId.trim(), workflowForm.seedInputName.trim()],
+  ] as const) {
+    if (nodeId && inputName) {
+      merged.push({ source, node_id: nodeId, input_name: inputName })
+    }
+  }
+  return {
+    schema_version: 1,
+    ...parsed,
+    bindings: [...merged, ...preserved],
+  }
+}
+
 const workflowPayload = () => ({
   name: workflowForm.name.trim(),
   provider: workflowForm.provider,
@@ -339,18 +372,14 @@ const workflowPayload = () => ({
     workflowForm.capabilities_json,
     t('imageGeneration.workflows.capabilities'),
   ),
-  bindings: parseConfigurationObject(
-    workflowForm.bindings_json,
-    t('imageGeneration.workflows.bindings'),
+  bindings: mergeStandardBindings(
+    parseConfigurationObject(
+      workflowForm.bindings_json,
+      t('imageGeneration.workflows.bindings'),
+    ),
   ),
   comfy_base_url: workflowForm.comfy_base_url.trim() || null,
   workflow_json: workflowForm.workflow_json.trim() || null,
-  positive_node_id: workflowForm.positive_node_id.trim() || null,
-  positive_input_name: workflowForm.positive_input_name.trim() || null,
-  negative_node_id: workflowForm.negative_node_id.trim() || null,
-  negative_input_name: workflowForm.negative_input_name.trim() || null,
-  seed_node_id: workflowForm.seed_node_id.trim() || null,
-  seed_input_name: workflowForm.seed_input_name.trim() || null,
   api_base_url: workflowForm.api_base_url.trim() || null,
   endpoint_path: workflowForm.endpoint_path.trim() || null,
   api_key: workflowForm.api_key.trim() || null,
@@ -399,12 +428,14 @@ const openEditWorkflow = (workflow: ImageGenerationTool) => {
   workflowForm.comfy_base_url = workflow.comfy_base_url ?? ''
   workflowForm.workflow_json = workflow.workflow_json ?? ''
   workflowForm.is_default = workflow.is_default
-  workflowForm.positive_node_id = workflow.positive_node_id ?? ''
-  workflowForm.positive_input_name = workflow.positive_input_name ?? 'text'
-  workflowForm.negative_node_id = workflow.negative_node_id ?? ''
-  workflowForm.negative_input_name = workflow.negative_input_name ?? ''
-  workflowForm.seed_node_id = workflow.seed_node_id ?? ''
-  workflowForm.seed_input_name = workflow.seed_input_name ?? ''
+  const existingBindings = Array.isArray(workflow.bindings?.bindings) ? workflow.bindings.bindings : []
+  const bindingFor = (source: string) => existingBindings.find((item) => item.source === source)
+  workflowForm.positiveNodeId = bindingFor('prompt.positive')?.node_id ?? ''
+  workflowForm.positiveInputName = bindingFor('prompt.positive')?.input_name ?? 'text'
+  workflowForm.negativeNodeId = bindingFor('prompt.negative')?.node_id ?? ''
+  workflowForm.negativeInputName = bindingFor('prompt.negative')?.input_name ?? ''
+  workflowForm.seedNodeId = bindingFor('render.seed')?.node_id ?? ''
+  workflowForm.seedInputName = bindingFor('render.seed')?.input_name ?? ''
   workflowForm.api_base_url = workflow.api_base_url ?? ''
   workflowForm.endpoint_path = workflow.endpoint_path ?? '/images/generations'
   workflowForm.api_key = workflow.api_key ?? ''
@@ -416,6 +447,7 @@ const openEditWorkflow = (workflow: ImageGenerationTool) => {
   workflowForm.extra_body_json = workflow.extra_body_json ?? ''
   workflowForm.capabilities_json = JSON.stringify(workflow.capabilities, null, 2)
   workflowForm.bindings_json = JSON.stringify(workflow.bindings, null, 2)
+  bindingsJsonEdited.value = false
   workflowAdvancedSections.value = []
   workflowDialogVisible.value = true
 }
@@ -434,12 +466,9 @@ const saveWorkflow = async () => {
     ElMessage.warning(t('imageGeneration.errors.emptyWorkflow'))
     return
   }
-  const hasExplicitBindings =
-    Array.isArray(payload.bindings.bindings) && payload.bindings.bindings.length > 0
   if (
     payload.provider === 'comfyui' &&
-    (!payload.workflow_json ||
-      (!hasExplicitBindings && (!payload.positive_node_id || !payload.positive_input_name)))
+    (!payload.workflow_json || !hasBindingSource(payload.bindings.bindings, 'prompt.positive'))
   ) {
     ElMessage.warning(t('imageGeneration.errors.emptyWorkflow'))
     return
@@ -684,27 +713,27 @@ onMounted(async () => {
             <div class="workflow-node-grid">
               <el-form-item
                 :label="t('imageGeneration.workflows.positiveNode')"
-                :required="!hasExplicitBindings"
+                :required="!bindingsJsonEdited"
               >
-                <el-input v-model="workflowForm.positive_node_id" />
+                <el-input v-model="workflowForm.positiveNodeId" />
               </el-form-item>
               <el-form-item
                 :label="t('imageGeneration.workflows.positiveInput')"
-                :required="!hasExplicitBindings"
+                :required="!bindingsJsonEdited"
               >
-                <el-input v-model="workflowForm.positive_input_name" />
+                <el-input v-model="workflowForm.positiveInputName" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.negativeNode')">
-                <el-input v-model="workflowForm.negative_node_id" />
+                <el-input v-model="workflowForm.negativeNodeId" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.negativeInput')">
-                <el-input v-model="workflowForm.negative_input_name" />
+                <el-input v-model="workflowForm.negativeInputName" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.seedNode')">
-                <el-input v-model="workflowForm.seed_node_id" />
+                <el-input v-model="workflowForm.seedNodeId" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.seedInput')">
-                <el-input v-model="workflowForm.seed_input_name" />
+                <el-input v-model="workflowForm.seedInputName" />
               </el-form-item>
             </div>
           </el-collapse-item>
@@ -786,6 +815,7 @@ onMounted(async () => {
                   type="textarea"
                   :rows="8"
                   resize="none"
+                  @input="bindingsJsonEdited = true"
                 />
                 <p
                   class="json-validation"

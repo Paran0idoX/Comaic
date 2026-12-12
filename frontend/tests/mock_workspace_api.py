@@ -48,15 +48,10 @@ OUTFITS = [dict(id=601, project_id=1, outline_character_id=11, key="work-outfit"
                 colors=["蓝色"], materials=["棉布"], patterns=["无图案"], accessories=["工具包"],
                 trigger_tokens=["blue workwear"], negative_constraints="不要改为裙装", status="draft",
                 approved_at=None, **STAMP)]
-STYLES = [dict(id=701, project_id=1, key="ink", version=1, name="温暖水彩漫画",
-               positive_tag="watercolor, comic", negative_tag="photorealistic",
-               positive_natural_language="柔和水彩与清晰线条", negative_natural_language="避免写实照片质感",
-               color_palette=["暖橙", "蓝色"], lighting="温暖漫射光", status="approved",
-               approved_at=NOW, **STAMP)]
 SCENE_VERSIONS = [dict(id=501, project_id=1, script_scene_id=301, version=1, landmarks=["圆窗", "工作台"],
                       spatial_relations={"圆窗": "在工作台左侧"}, camera_presets=["平视中景"],
-                      object_states={"机器": "停机"}, color_palette=["暖橙", "灰蓝"],
-                      lighting_state={"主光": "左侧窗光"}, status="draft", approved_at=None, **STAMP)]
+                      object_states={}, color_palette=["暖橙", "灰蓝"],
+                      lighting_state={}, status="draft", approved_at=None, **STAMP)]
 ASSETS = []
 SUBJECTS = [dict(id=51, project_id=1, entity_type="scene", key="harbor", name="雾港维修店",
                  description="圆窗、旧机器与木制工作台", negative_constraints="不要现代霓虹", **STAMP),
@@ -95,7 +90,7 @@ REFERENCE_TASKS = []
 REFERENCE_ROLES = {"character": ["identity_face", "identity_full_body", "identity_side", "identity_back"],
                    "scene": ["scene_master"], "prop": ["prop_reference"]}
 REF_TASK = dict(id=801, project_id=1, outline_character_id=11, character_name="林夏", tool_id=1,
-                tool_name="模拟生图工具", style_profile_id=701, status="succeeded", candidate_count=1,
+                tool_name="模拟生图工具", status="succeeded", candidate_count=1,
                 prompt_type="natural_language", prompts={}, progress={"completed": 3, "failed": 0, "total": 3},
                 approved_candidate_index=None, error_code=None, error_message=None, heartbeat_at=NOW,
                 finished_at=NOW, candidates=[], **STAMP)
@@ -105,14 +100,13 @@ TOOL = dict(id=1, name="模拟生图工具", provider="openai_images_compatible"
             description="验收用，不会向外部发送请求", is_default=True, capabilities={"features": ["txt2img", "seed"]},
             bindings={}, api_base_url="http://mock.invalid", endpoint_path="/images/generations",
             api_key=None, model="mock", size="1024x1024", response_format="b64_json",
-            comfy_base_url=None, workflow_json=None, positive_node_id=None, positive_input_name=None,
-            negative_node_id=None, negative_input_name=None, seed_node_id=None, seed_input_name=None,
+            comfy_base_url=None, workflow_json=None,
             seed_field_name=None, negative_prompt_field_name=None, extra_body_json=None, **STAMP)
 BATCH = dict(id=901, project_id=1, page_id=None, script_task_id=101, tool_preset_id=1, parent_task_id=None,
-             task_kind="batch", generation_mode="preview", seed_strategy="shared_candidate", candidate_count=1,
+             task_kind="batch", seed_strategy="shared_candidate", candidate_count=1,
              comfy_prompt_id=None, status="succeeded", batch_size=1, error_message=None, **STAMP)
-COMPILATION = dict(id=1001, task_id=101, continuity_compilation_id=1101, source_hash="mock", status="succeeded",
-                   generation_mode="preview", total_pages=2, completed_pages=2, total_specs=6, completed_specs=6,
+COMPILATION = dict(id=1001, task_id=101, source_hash="mock", status="succeeded",
+                   total_pages=2, completed_pages=2, total_specs=6, completed_specs=6,
                    failed_pages=[], error_code=None, error_message=None, **STAMP)
 PRESETS = [dict(id=i, name=name, kind=kind, content="模拟规划规则", tag_content="bad anatomy",
                 natural_language_content="避免人物数量错误", description="验收配置", is_default=True, **STAMP)
@@ -300,28 +294,17 @@ class Handler(BaseHTTPRequestHandler):
                              description="林夏发现线索", status="completed", error_message=None, pages=PAGES, **STAMP)]
             data = {"pages": PAGES, "sections": sections, "characters": [SCRIPT_CHARACTER], "scenes": [SCENE]}
             return self.send({"items": data[match[2]] if match[1] == "101" else []})
-        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|styles|scene-versions|assets)", path):
-            data = {"outfits": OUTFITS, "styles": STYLES, "scene-versions": SCENE_VERSIONS, "assets": ASSETS}
+        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|scene-versions|assets)", path):
+            data = {"outfits": OUTFITS, "scene-versions": SCENE_VERSIONS, "assets": ASSETS}
             if match[2] == "assets": return self.send([asset for asset in ASSETS if asset["project_id"] == int(match[1])])
             return self.send(data[match[2]] if match[1] == "1" else [])
         if match := re.fullmatch(r"/api/references/projects/(\d+)/characters", path):
             return self.send({"items": [CHARACTER] if match[1] == "1" else []})
         if path == "/api/references/outline-versions/21/characters": return self.send({"items": [CHARACTER]})
-        if match := re.fullmatch(r"/api/image-specs/script-tasks/(\d+)(/(continuity|compilations))?", path):
+        if match := re.fullmatch(r"/api/image-specs/script-tasks/(\d+)(/(compilations))?", path):
             if match[3] == "compilations": return self.send([COMPILATION])
-            if match[3] == "continuity":
-                snapshots = [dict(id=page["id"], page_id=page["id"], page_no=page["page_no"],
-                                  state={"characters": [{"character_key": "lin_xia", "name": "林夏"}], "scene": {"scene_key": "workshop"}},
-                                  state_hash="mock-page", warnings=[], created_at=NOW) for page in PAGES]
-                return self.send([
-                    dict(id=1101, task_id=101, source_hash="mock", status="succeeded", events=[], snapshots=snapshots, created_at=NOW),
-                    dict(id=1100, task_id=101, source_hash="legacy", status="succeeded",
-                         events=[dict(id=1, page_id=PAGES[0]["id"], page_no=1, sequence_no=1, event_type="set_outfit",
-                                      target_type="character", target_key="lin_xia", timing="before_page", payload={"description": "旧版服装"}, source="manual")],
-                         snapshots=snapshots[:1], created_at=NOW),
-                ])
-            return self.send([dict(id=2000+idx*3+i, page_id=page["id"], page_no=page["page_no"], snapshot_id=1,
-                                   shot_plan_id=1, prompt_type=prompt_type, generation_mode="preview", spec={"reference_plan": planned_references()},
+            return self.send([dict(id=2000+idx*3+i, page_id=page["id"], page_no=page["page_no"],
+                                   shot_plan_id=1, prompt_type=prompt_type, spec={"reference_plan": planned_references()},
                                    positive_prompt="林夏在维修店检查机器，水彩漫画", negative_prompt="避免错误人物数量",
                                    required_capabilities=["txt2img"], warnings=[], source_hash="mock", spec_hash="mock",
                                    compiler_key="mock", compiler_version="mock", created_at=NOW)
@@ -338,12 +321,11 @@ class Handler(BaseHTTPRequestHandler):
                       "omitted": [dict(item, reason_code="reference.capacity_exceeded") for item in planned_references()["items"]]}
             return self.send(dict(id=1901, generation_task_id=901, batch_task_id=901, page_id=1001,
                 image_spec_id=2000, tool_preset_id=1, provider=TOOL["provider"], prompt_type=TOOL["prompt_type"],
-                candidate_index=1, seed=1, seed_applied=False, seed_strategy="per_page", generation_mode="preview",
+                candidate_index=1, seed=1, seed_applied=False, seed_strategy="per_page",
                 status="succeeded", external_request_id="mock-only", workflow=None, workflow_hash=None, bindings={},
                 resolved_assets=[], degradations=[], applied_spec={"reference_inputs": inputs,
                 "prompt": {"positive": "模拟文字提示词；该工具未发送参考图片", "negative": ""}},
                 error_code=None, error_message=None, finished_at=NOW, **STAMP))
-        if path.endswith("/gate"): return self.send({"passed": False, "script_task_id": 101, "reason_codes": []})
         if path.endswith("/readiness"):
             return self.send({"ready": False, "batch_task_id": 901, "metric_version": "mock",
                               "errors": [], "warnings": [], "runtime": None, "track_count": 0,
@@ -413,13 +395,13 @@ class Handler(BaseHTTPRequestHandler):
             asset = next(item for item in ASSETS if item["id"] == int(match[1]))
             set_reference_asset_status(asset, data["status"])
             return self.send(asset)
-        if match := re.fullmatch(r"/api/visual-settings/configurations/(outfit|style|scene)/(\d+)/status", path):
-            items = {"outfit": OUTFITS, "style": STYLES, "scene": SCENE_VERSIONS}[match[1]]
+        if match := re.fullmatch(r"/api/visual-settings/configurations/(outfit|scene)/(\d+)/status", path):
+            items = {"outfit": OUTFITS, "scene": SCENE_VERSIONS}[match[1]]
             item = next(item for item in items if item["id"] == int(match[2]))
             item.update(status=data["status"], approved_at=NOW)
             return self.send({"id": item["id"], "status": item["status"]})
-        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|styles|scene-versions)", path):
-            items = {"outfits": OUTFITS, "styles": STYLES, "scene-versions": SCENE_VERSIONS}[match[2]]
+        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|scene-versions)", path):
+            items = {"outfits": OUTFITS, "scene-versions": SCENE_VERSIONS}[match[2]]
             item = dict(data, id=3000+len(items), project_id=int(match[1]), version=2,
                         status="draft", approved_at=None, **STAMP)
             items.insert(0, item)

@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.consistency_evaluation import (
-    ConsistencyGateResponse,
     ConsistencyReadinessResponse,
     ConsistencyTaskListResponse,
     ConsistencyTaskResponse,
@@ -195,21 +194,3 @@ def adopt_track(
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return track_to_response(track)
-
-
-@router.get(
-    "/script-tasks/{script_task_id}/gate",
-    response_model=ConsistencyGateResponse,
-)
-def get_script_gate(
-    script_task_id: int,
-    http_request: Request,
-    session: Session = Depends(get_session),
-) -> ConsistencyGateResponse:
-    try:
-        payload = ConsistencyEvaluationService(
-            ConsistencyEvaluationRepository(session)
-        ).script_gate(script_task_id)
-        return ConsistencyGateResponse(**payload)
-    except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc

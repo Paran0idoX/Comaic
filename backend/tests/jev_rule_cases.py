@@ -86,7 +86,7 @@ CASES = {
         ('明亮全黑矛盾', 'blocked', {'scene_conditions': {'time_of_day': '', 'weather': '', 'lighting': '明亮', 'atmosphere': ''}, 'scene': '书房此刻全黑无光，没有任何光源'}),
         ('天气材料含糊', 'uncertain', {'scene_conditions': {'time_of_day': '', 'weather': '无雨', 'lighting': '', 'atmosphere': ''}, 'scene': '窗外有模糊水迹，无法确定是正在下雨还是玻璃旧水痕'}),
         ('同地点条件变更', 'pass', {'scene_conditions': {'time_of_day': '夜晚', 'weather': '', 'lighting': '月光', 'atmosphere': ''}, 'scene': '夜晚书房，月光照着灰石墙与木桌'}),
-        ('历史条件兼容', 'pass', {'scene': '午夜旧书房，月光照亮灰石墙，窗外无雨'}, {'legacy_conditions': True}),
+        ('同页多条件一致', 'pass', {'scene_conditions': {'time_of_day': '午夜', 'weather': '无雨', 'lighting': '月光', 'atmosphere': ''}, 'scene': '午夜书房，月光照亮灰石墙，窗外无雨'}),
         ('日夜矛盾', 'blocked', {'scene_conditions': {'time_of_day': '午夜', 'weather': '', 'lighting': '', 'atmosphere': ''}, 'scene': '正午书房，窗外太阳正在头顶'}),
         ('氛围矛盾', 'blocked', {'scene_conditions': {'time_of_day': '', 'weather': '', 'lighting': '', 'atmosphere': '安静无声'}, 'scene': '书房中传来震耳欲聋的持续轰鸣，完全不安静'}),
         ('光照不清', 'uncertain', {'scene_conditions': {'time_of_day': '', 'weather': '', 'lighting': '明亮', 'atmosphere': ''}, 'scene': '亮暗关系不明的书房，无法确定是否明亮'}),
@@ -126,14 +126,11 @@ def samples():
             if options.get('fixed_pendant'):
                 ctx['section_characters'][0].update(current_accessories='颈部一枚固定吊坠，链子完整连接', negative_constraints='吊坠永不取下，不得摘下或放在桌面')
             if options.get('rebind'):
-                ctx['section_scenes'].append({'scene_key': 'hall', 'name': '灰石走廊', 'scene_definition_version': 2,
+                ctx['section_scenes'].append({'scene_key': 'hall', 'name': '灰石走廊',
                     'environment_details': '灰石墙走廊，木门，无厨房操作台', 'negative_constraints': '不得改为厨房', 'color_palette': '灰色'})
             if options.get('open_corridor'):
                 ctx['section_scenes'][0].update(name='露天连廊', environment_details='灰石柱露天连廊，没有封闭墙面和封闭天花板',
                     negative_constraints='不得改为封闭房间；固定场景定义不包含人物、天气、光照')
-            if options.get('legacy_conditions'):
-                page.pop('scene_conditions')
-                ctx['section_scenes'][0].update(scene_definition_version=1, time_of_day='午夜', weather='无雨', lighting='月光')
             result.append({'id': f'{rule_id}_{index + 1:02d}', 'label': label, 'target_rule': rule_id,
                            'split': 'development' if index < 5 else 'acceptance', 'expected': expected, 'context': ctx})
     assert len(result) == 80

@@ -106,11 +106,9 @@ def _format_scene(scene: dict[str, Any]) -> str:
             f"- 场景 key：{scene_key}",
             f"  场景名称：{_text(scene.get('name'))}",
             f"  地点类型：{_text(scene.get('location_type'))}",
-            *([f"  历史场景时间与光线：{_text(scene.get('time_of_day'))}；{_text(scene.get('lighting'))}",
-                f"  历史场景天气：{_text(scene.get('weather'))}"] if scene.get("scene_definition_version", 1) < 2 else []),
             f"  稳定环境细节：{_text(scene.get('environment_details'))}",
             f"  主色调：{_text(scene.get('color_palette'))}",
-            f"  {'固定地点定义约束（按共同业务语义限定作用范围）' if scene.get('scene_definition_version', 1) >= 2 else '历史场景禁止项'}：{_text(scene.get('negative_constraints'))}",
+            f"  固定地点定义约束（按共同业务语义限定作用范围）：{_text(scene.get('negative_constraints'))}",
         ]
     )
 

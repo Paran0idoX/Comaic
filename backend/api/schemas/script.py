@@ -157,7 +157,6 @@ class ScriptTaskResponse(BaseModel):
     status: str
     mode: str
     total_pages: int
-    scene_definition_version: int = 1
     target_page_no: int | None
     user_requirement: str | None
     section_plan: str | None
@@ -183,7 +182,6 @@ class ScriptSceneResponse(BaseModel):
 
     id: int
     task_id: int
-    scene_definition_version: int = 1
     scene_key: str
     name: str
     location_type: str

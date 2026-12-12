@@ -101,8 +101,9 @@ class PageScriptWriterAgent:
             response_model=PageScriptWriterResponse,
             operation=f"page_script_writer_section_{current_section.get('section_no')}",
             max_retries=self.max_structured_retries,
-            validator=lambda value: self._validate_response(value, require_conditions=any(
-                scene.get("scene_definition_version", 1) >= 2 for scene in section_scenes)),
+            validator=lambda value: self._validate_response(
+                value, require_conditions=bool(section_scenes)
+            ),
         )
         pages = [page.model_dump() for page in response.pages]
         logger.info(

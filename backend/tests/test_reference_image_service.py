@@ -83,7 +83,7 @@ def test_sizes_are_per_role_and_compiled_with_square_face_reference(catalog_fixt
         preset = frozen_preset(fixture["tool"], spec)
         compiled = WorkflowCompiler().compile(workflow=json.loads(preset.workflow_json), spec=spec,
             seed=run.seed, capabilities=parse_capabilities(preset.capabilities_json),
-            bindings=parse_bindings(preset.bindings_json), mode=runtime_module.GenerationMode.FINAL)
+            bindings=parse_bindings(preset.bindings_json))
         expected = (768, 768) if run.role == VisualAssetRole.IDENTITY_FACE else (512, 768)
         assert (compiled.workflow["8"]["inputs"]["width"], compiled.workflow["8"]["inputs"]["height"]) == expected
         assert compiled.workflow["5"]["inputs"]["latent_image"] == ["8", 0]
@@ -144,7 +144,7 @@ def test_custom_sizes_survive_pause_and_tool_change(catalog_fixture, monkeypatch
     result = fixture["service"].get_task(task.id)
     assert result.status == GenerationTaskStatus.SUCCEEDED
     assert len(renderer.submissions) == 2
-    for spec, _, _ in renderer.submissions:
+    for spec, _ in renderer.submissions:
         assert (spec["render"]["width"], spec["render"]["height"]) == (640, 960)
         assert json.loads(spec["renderer_config"]["workflow_json"])["8"]["inputs"]["width"] == 768
     assert [(image.width, image.height) for run in result.runs for image in run.images] == [(640, 960), (640, 960)]
@@ -216,30 +216,6 @@ def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypat
     assert invalid.status_code == 422 and invalid.json()["detail"]["code"] == "reference.size_invalid"
 
 
-def test_half_body_is_rejected_for_new_upload_preview_manual_source_and_evaluation(catalog_fixture):
-    from backend.repositories.consistency_evaluation_repository import ConsistencyEvaluationRepository
-    fixture = catalog_fixture
-    with pytest.raises(ValueError, match="not valid"):
-        fixture["assets"].upload_asset(project_id=fixture["project"].id,
-            entity_type=VisualEntityType.CHARACTER, entity_id=fixture["character"].id,
-            entity_key=None, role=VisualAssetRole.IDENTITY_HALF_BODY, content=_png_bytes(), approve=True)
-    with pytest.raises(AppError) as error:
-        fixture["service"].preview_reference_prompts(**_selection(fixture, (VisualAssetRole.IDENTITY_HALF_BODY,)))
-    assert error.value.code == "reference.roles_invalid"
-    legacy = _face(fixture)
-    legacy.role = VisualAssetRole.IDENTITY_HALF_BODY
-    fixture["session"].commit()
-    old_path = legacy.local_path
-    with pytest.raises(AppError) as error:
-        fixture["service"].preview_reference_prompts(**_selection(fixture,
-            source_mode=ReferenceSourceMode.MANUAL, source_asset_ids=[legacy.id]))
-    assert error.value.code == "reference.sources_invalid"
-    references = ConsistencyEvaluationRepository(fixture["session"]).list_approved_identity_assets(
-        project_id=fixture["project"].id, outline_character_ids={fixture["character"].id})
-    assert references == []
-    assert legacy.status == ApprovalStatus.APPROVED and legacy.local_path == old_path
-
-
 def _image_tool(fixture, *, requires_canvas=False, capacity=3):
     tool = fixture["openai_tool"]
     tool.capabilities_json = json.dumps({"features": ["txt2img", "img2img"],
@@ -257,7 +233,6 @@ def test_selected_roles_determine_candidate_runs_without_style(catalog_fixture, 
     task = _task(fixture, **_selection(fixture, roles))
     assert len(task.runs) == len(roles) * 2
     assert selected_task_roles(task) == roles
-    assert task.style_profile_id is None
     response = reference_task_response(task)
     assert response.selected_roles == list(roles)
     assert response.subject_name == fixture["character"].name
@@ -273,7 +248,7 @@ def test_new_api_rejects_style_and_wrong_category_roles(catalog_fixture):
     values = _selection(fixture)
     values.pop("project_id")
     with pytest.raises(ValidationError):
-        CreateReferenceTaskRequest(**values, prompts={}, style_profile_id=fixture["style"].id)
+        CreateReferenceTaskRequest(**values, prompts={}, style_profile_id=99)
     with pytest.raises(AppError) as exc:
         fixture["service"].preview_reference_prompts(**_selection(fixture, (VisualAssetRole.SCENE_MASTER,)))
     assert exc.value.code == "reference.roles_invalid"
@@ -440,35 +415,18 @@ def test_legacy_scene_version_owner_and_catalog_owner_do_not_share_id_namespace(
             role=VisualAssetRole.SCENE_MASTER, content=_png_bytes())
 
 
-def _bound_scene_version(fixture, *, project_id=None, subject=None):
-    project_id = project_id or fixture["project"].id
-    subject = subject or fixture["subjects"].create(project_id=project_id,
-        entity_type=VisualEntityType.SCENE, name="Station", description="round clock", negative_constraints="no clock replaced",
-        scene_definition_version=1)
-    script_task = ScriptGenerationTask(project_id=project_id, mode=ScriptGenerationMode.BATCH, total_pages=1)
-    scene = ScriptScene(task=script_task, scene_key="station", name="Station", reference_subject_id=subject.id,
-        negative_constraints="no modern screens")
-    version = SceneVisualVersion(project_id=project_id, script_scene=scene, version=2,
-        landmarks_json='["round clock"]', lighting_state_json='{"time_of_day":"night","lamp":"warm"}')
-    fixture["session"].add_all([script_task, scene, version])
-    fixture["session"].commit()
-    return subject, scene, version
-
-
 def test_new_scene_reference_uses_only_fixed_entry_and_rejects_version_scope(catalog_fixture):
     """新参考图只从地点条目提炼；关联页面和旧版本的环境状态不进入提示词。"""
     fixture = catalog_fixture
     subject = fixture["subjects"].create(project_id=fixture["project"].id, entity_type=VisualEntityType.SCENE,
         name="Storage room", description="brick walls, steel shelving, wooden door")
     task = ScriptGenerationTask(project_id=fixture["project"].id, mode=ScriptGenerationMode.BATCH,
-        total_pages=1, scene_definition_version=2)
+        total_pages=1)
     scene = ScriptScene(task=task, reference_subject_id=subject.id, scene_key="room", name=subject.name,
         time_of_day="night", weather="rain", lighting="warm lamp")
     fixture["session"].add_all([task, scene]); fixture["session"].commit()
     version = fixture["assets"].create_scene_version(project_id=fixture["project"].id, script_scene_id=scene.id,
         landmarks=["steel shelving"], lighting_state={"lamp": "warm"}, object_states={"door": "open"})
-    from backend.api.visual_settings import scene_response
-    assert scene_response(version).scene_definition_version == 2
     assert json.loads(version.lighting_state_json) == json.loads(version.object_states_json) == {}
     selection = _selection(fixture, (VisualAssetRole.SCENE_MASTER,), entity_type=VisualEntityType.SCENE,
         entity_id=None, reference_subject_id=subject.id)
@@ -490,71 +448,6 @@ def test_new_scene_reference_uses_only_fixed_entry_and_rejects_version_scope(cat
         fixture["assets"].upload_asset(project_id=fixture["project"].id, entity_type=VisualEntityType.SCENE,
             entity_id=version.id, reference_subject_id=subject.id, role=VisualAssetRole.SCENE_MASTER,
             entity_key=None, content=_png_bytes())
-
-
-def test_scene_generic_and_version_specific_images_keep_both_owners(catalog_fixture, monkeypatch):
-    """同一命名场景的通用图和版本图独立保存，版本提示词与确认不丢失双归属。"""
-    fixture = catalog_fixture
-    subject, scene, version = _bound_scene_version(fixture)
-    generic = fixture["assets"].upload_asset(project_id=fixture["project"].id,
-        entity_type=VisualEntityType.SCENE, entity_id=None, entity_key=None, reference_subject_id=subject.id,
-        role=VisualAssetRole.SCENE_MASTER, content=_png_bytes(), approve=True)
-    dedicated = fixture["assets"].upload_asset(project_id=fixture["project"].id,
-        entity_type=VisualEntityType.SCENE, entity_id=version.id, entity_key=None, reference_subject_id=subject.id,
-        role=VisualAssetRole.SCENE_MASTER, content=_png_bytes(), approve=True)
-    assert generic.entity_id is None and dedicated.entity_id == version.id
-    assert generic.reference_subject_id == dedicated.reference_subject_id == subject.id
-    assert generic.entity_key == dedicated.entity_key == subject.key
-    selection = _selection(fixture, (VisualAssetRole.SCENE_MASTER,), entity_type=VisualEntityType.SCENE,
-        entity_id=version.id, reference_subject_id=subject.id)
-    preview = fixture["service"].preview_reference_prompts(**selection)
-    assert "night" in preview["prompts"]["scene_master"]["positive"]
-    assert "modern screens" in preview["prompts"]["scene_master"]["negative"]
-    task = _task(fixture, **selection)
-    snapshot = json.loads(task.subject_snapshot_json)
-    assert snapshot["scene_version"]["id"] == version.id
-    assert snapshot["scene_version"]["script_scene_id"] == scene.id
-    response = reference_task_response(task)
-    assert response.entity_id == version.id and response.reference_subject_id == subject.id
-    renderer = FakeRenderer()
-    monkeypatch.setattr(runtime_module, "backend_for_preset", lambda *args, **kwargs: renderer)
-    result = asyncio.run(fixture["service"].run_task(task.id))
-    generated = fixture["service"].approve_image(result.runs[0].images[0].id)
-    assert generated.entity_id == version.id and generated.reference_subject_id == subject.id
-    assert generated.entity_key == subject.key
-    assert fixture["service"].approve_image(result.runs[0].images[0].id).id == generated.id
-    item = fixture["service"]._reference_item(dedicated, 1)
-    assert item["owner"]["id"] == subject.id
-    assert item["entity_id"] == version.id and item["reference_subject_id"] == subject.id
-
-
-def test_scene_dual_owner_rejects_wrong_binding_and_cross_project(catalog_fixture):
-    fixture = catalog_fixture
-    subject, scene, version = _bound_scene_version(fixture)
-    wrong = fixture["subjects"].create(project_id=fixture["project"].id, entity_type=VisualEntityType.SCENE, name="Different station")
-    other = ComicProject(title="Other")
-    fixture["session"].add(other)
-    fixture["session"].commit()
-    foreign_subject, _, foreign_version = _bound_scene_version(fixture, project_id=other.id)
-    pairs = [(wrong.id, version.id), (subject.id, foreign_version.id), (foreign_subject.id, version.id)]
-    for subject_id, version_id in pairs:
-        selection = _selection(fixture, (VisualAssetRole.SCENE_MASTER,), entity_type=VisualEntityType.SCENE,
-            entity_id=version_id, reference_subject_id=subject_id)
-        with pytest.raises(AppError) as exc:
-            fixture["service"].preview_reference_prompts(**selection)
-        assert exc.value.code == "reference.owner_invalid"
-        with pytest.raises(AppError) as exc:
-            fixture["assets"].upload_asset(project_id=fixture["project"].id, entity_type=VisualEntityType.SCENE,
-                entity_id=version_id, entity_key=None, reference_subject_id=subject_id,
-                role=VisualAssetRole.SCENE_MASTER, content=_png_bytes())
-        assert exc.value.code == "reference.owner_invalid"
-    scene.reference_subject_id = None
-    fixture["session"].commit()
-    with pytest.raises(AppError) as exc:
-        fixture["assets"].register_renderer_asset(project_id=fixture["project"].id,
-            entity_type=VisualEntityType.SCENE, entity_id=version.id, entity_key=None,
-            reference_subject_id=subject.id, role=VisualAssetRole.SCENE_MASTER, renderer_locator="scene.png")
-    assert exc.value.code == "reference.owner_invalid"
 
 
 def test_props_still_reject_legacy_entity_id_with_named_subject(catalog_fixture):
@@ -600,7 +493,7 @@ def test_resume_uses_frozen_face_tool_seed_and_only_missing_run(catalog_fixture,
     monkeypatch.setattr(runtime_module, "backend_for_preset", backend)
     assert asyncio.run(fixture["service"].run_task(task.id)).status == GenerationTaskStatus.SUCCEEDED
     assert len(second.submissions) == 1
-    spec, seed, _ = second.submissions[0]
+    spec, seed = second.submissions[0]
     missing = task.runs[1]
     assert seed == seeds[missing.id]
     assert spec["reference_inputs"] == snapshots[missing.id]["reference_inputs"]
@@ -652,7 +545,7 @@ def test_api_catalog_history_and_old_route_share_task_ids(catalog_fixture, monke
     rejected = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview",
         json={"entity_type": "character", "entity_id": fixture["character"].id,
               "tool_preset_id": fixture["tool"].id, "roles": ["identity_half_body"]})
-    assert rejected.status_code == 422 and rejected.json()["detail"]["code"] == "reference.roles_invalid"
+    assert rejected.status_code == 422
     assert queued == []
     payload = {key: value for key, value in _selection(fixture).items() if key != "project_id"}
     preview = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview", json=payload)

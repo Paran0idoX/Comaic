@@ -4,7 +4,6 @@ import pytest
 
 from backend.i18n.errors import AppError
 from backend.models.enums import (
-    GenerationMode,
     ImagePromptType,
     PageScriptReviewStatus,
     ScriptGenerationTaskStatus,
@@ -19,9 +18,9 @@ class FakeGenerationRepository:
         self.calls = []
 
     def list_successful_runs(
-        self, *, page_id, prompt_type, generation_mode, image_spec_id, batch_task_id=None
+        self, *, page_id, prompt_type, image_spec_id, batch_task_id=None
     ):
-        del prompt_type, generation_mode
+        del prompt_type
         self.calls.append((page_id, image_spec_id, batch_task_id))
         return self.runs_by_page.get(page_id, [])
 
@@ -36,7 +35,6 @@ def test_per_page_seeds_are_unique_and_shared_candidate_reuses_by_slot() -> None
         pages=pages,
         generation_repository=FakeGenerationRepository(),
         prompt_type=ImagePromptType.TAG,
-        generation_mode=GenerationMode.PREVIEW,
         image_spec_ids_by_page={1: 11, 2: 12, 3: 13},
         candidates_per_page=2,
         seed_strategy=SeedStrategy.PER_PAGE,
@@ -49,7 +47,6 @@ def test_per_page_seeds_are_unique_and_shared_candidate_reuses_by_slot() -> None
         pages=pages,
         generation_repository=FakeGenerationRepository(),
         prompt_type=ImagePromptType.TAG,
-        generation_mode=GenerationMode.PREVIEW,
         image_spec_ids_by_page={1: 11, 2: 12, 3: 13},
         candidates_per_page=2,
         seed_strategy=SeedStrategy.SHARED_CANDIDATE,
@@ -74,7 +71,6 @@ def test_continue_uses_successful_generation_run_slots() -> None:
         pages=pages,
         generation_repository=repository,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-        generation_mode=GenerationMode.FINAL,
         image_spec_ids_by_page={1: 11, 2: 12},
         candidates_per_page=2,
         seed_strategy=SeedStrategy.PER_PAGE,
@@ -97,7 +93,6 @@ def test_continue_scopes_existing_slots_to_the_selected_batch() -> None:
         pages=pages,
         generation_repository=repository,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-        generation_mode=GenerationMode.FINAL,
         image_spec_ids_by_page={1: 11},
         candidates_per_page=2,
         seed_strategy=SeedStrategy.PER_PAGE,

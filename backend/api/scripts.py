@@ -64,7 +64,6 @@ def task_to_response(task: ScriptGenerationTask) -> ScriptTaskResponse:
         status=task.status.value,
         mode=task.mode.value,
         total_pages=task.total_pages,
-        scene_definition_version=task.scene_definition_version,
         target_page_no=task.target_page_no,
         user_requirement=task.user_requirement,
         section_plan=task.section_plan,
@@ -112,7 +111,6 @@ def scene_to_response(scene: ScriptScene) -> ScriptSceneResponse:
     return ScriptSceneResponse(
         id=scene.id,
         task_id=scene.task_id,
-        scene_definition_version=scene.task.scene_definition_version,
         scene_key=scene.scene_key,
         name=scene.name,
         location_type=scene.location_type,

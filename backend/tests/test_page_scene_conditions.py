@@ -30,8 +30,7 @@ def text_payload(page):
 
 
 def neutralize(service, task, pages):
-    """把夹具标记成新任务；旧列故意保留条件以检测新路径是否错误消费。"""
-    task.scene_definition_version = 2
+    """同步固定地点目录并为页面写入差异化的逐页环境条件。"""
     subjects = ReferenceSubjectService(ReferenceSubjectRepository(service.repository.session))
     subjects.sync_script_scenes(task.project_id)
     page_scene = pages[0].script_scene
@@ -50,7 +49,6 @@ def neutralize(service, task, pages):
 async def test_same_fixed_location_shares_reference_but_has_different_conditions(context_service):
     service, task, pages = context_service
     subject = neutralize(service, task, pages)
-    assert subject.scene_definition_version == 2
     assert "warm desk lamp" not in subject.description
     assert "rain" not in subject.description
     contexts = service._build_page_contexts(_context(service, task))

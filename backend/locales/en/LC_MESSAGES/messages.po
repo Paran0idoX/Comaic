@@ -34,7 +34,7 @@ msgstr ""
 "request result first."
 
 msgid "image_generation.batch_configuration_mismatch"
-msgstr "The tool, mode, seed strategy, and candidate count cannot change while continuing a batch."
+msgstr "The tool, seed strategy, and candidate count cannot change while continuing a batch."
 
 msgid "consistency.runtime_not_ready"
 msgstr "ViStoryBench dependencies, weights, or CUDA are not ready."
@@ -47,9 +47,6 @@ msgstr "The image generation batch was not found."
 
 msgid "consistency.batch_legacy"
 msgstr "The legacy generation record has no reliable track identity. Generate a new FINAL batch."
-
-msgid "consistency.final_required"
-msgstr "Only FINAL image generation batches can be evaluated for release."
 
 msgid "consistency.batch_not_complete"
 msgstr "The image generation batch is not complete."
@@ -116,9 +113,6 @@ msgstr "The reference image generation task was not found."
 
 msgid "reference_generation.tool_not_found"
 msgstr "The image-generation tool was not found."
-
-msgid "reference_generation.style_not_approved"
-msgstr "The selected style is missing, unapproved, or belongs to another project."
 
 msgid "reference_generation.txt2img_required"
 msgstr "The selected tool does not support text-to-image generation."
@@ -216,9 +210,6 @@ msgstr "This tool has no available image input. This request uses text only."
 msgid "reference.auto.text_only_no_face"
 msgstr "No approved face reference is available. This request uses text only."
 
-msgid "image_spec.continuity_timeout"
-msgstr "Continuity extraction exceeded the {seconds}-second total limit. Compilation stopped; please retry."
-
 msgid "reference.size_invalid"
 msgstr "Reference dimensions must be multiples of 32 between 256 and 2048 pixels, for selected roles only."
 
@@ -268,11 +259,6 @@ msgstr "Visual summary not found. Prepare it again."
 
 msgid "reference.profile_rebuilt"
 msgstr "The source or extraction format changed; the visual summary was rebuilt."
-
-msgid "image_spec.continuity_retired"
-msgstr ""
-"Cross-page continuity event editing is retired. Update the page script or visual settings and prepare prompts again. "
-"Historical records remain available."
 
 msgid "visual.configuration_apply_target_invalid"
 msgstr "The application target does not match these settings. Reopen the editor."

@@ -15,7 +15,6 @@ from backend.models.comic import (
     SceneVisualVersion,
     ScriptCharacter,
     ScriptScene,
-    StyleProfile,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -164,35 +163,6 @@ class VisualSettingsRepository:
         self.session.commit()
         self.session.refresh(character)
         return character
-
-    # Style profiles ----------------------------------------------------
-    def list_style_profiles(self, project_id: int) -> list[StyleProfile]:
-        return list(
-            self.session.scalars(
-                select(StyleProfile)
-                .where(StyleProfile.project_id == project_id)
-                .order_by(StyleProfile.key, StyleProfile.version.desc())
-            )
-        )
-
-    def get_style_profile(self, style_id: int) -> StyleProfile | None:
-        return self.session.get(StyleProfile, style_id)
-
-    def next_style_version(self, *, project_id: int, key: str) -> int:
-        current = self.session.scalar(
-            select(func.max(StyleProfile.version)).where(
-                StyleProfile.project_id == project_id,
-                StyleProfile.key == key,
-            )
-        )
-        return int(current or 0) + 1
-
-    def create_style_profile(self, **values: Any) -> StyleProfile:
-        profile = StyleProfile(**values)
-        self.session.add(profile)
-        self.session.commit()
-        self.session.refresh(profile)
-        return profile
 
     # Scene visual versions --------------------------------------------
     def list_scene_versions(
@@ -437,7 +407,7 @@ class VisualSettingsRepository:
 
     def set_approval_status(
         self,
-        entity: OutfitVariant | StyleProfile | SceneVisualVersion | VisualAsset,
+        entity: OutfitVariant | SceneVisualVersion | VisualAsset,
         status: ApprovalStatus,
     ):
         if isinstance(entity, VisualAsset):

@@ -13,28 +13,26 @@
 - `outline_character`：大纲级角色基准设定（名称、身份、背景、固定样貌、禁止改写项及默认造型）。
 
 ### 分页脚本与分段设定
-- `script_generation_task`：脚本生成任务（含 `status`、`mode`、`total_pages`、`section_plan`、`scene_definition_version`、`heartbeat_at`）。
+- `script_generation_task`：脚本生成任务（含 `status`、`mode`、`total_pages`、`section_plan`、`heartbeat_at`）。
 - `script_section`：故事节奏分段（页码范围、状态、错误信息）。
-- `script_scene`：任务/批次级场景设定（版本 2 只描述固定地点，通过 `reference_subject_id` 绑定目录场景）。
+- `script_scene`：任务/批次级固定场景设定（只描述固定地点，通过 `reference_subject_id` 绑定目录场景）。
 - `script_character`：分段级角色细化设定（归属 `script_section`，通过 `outline_character_id` 回溯大纲基准）。
 - `comic_page`：页面结构化脚本（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）、`scene_conditions_json`、`scene_id`、页面状态、逐页审查状态与 `selected_image_id`。
 - `comic_page_character`：页面与 `script_character` 的多对多绑定表。
 
 ### 画面设定与参考原图
 - `outfit_variant`：角色服装造型版本（`DRAFT` / `APPROVED` 等）。
-- `scene_visual_version`：场景视觉版本（新版本只保留固定空间与固有色；历史版本保留旧光照/氛围）。
+- `scene_visual_version`：场景视觉版本（只保留固定空间与固有色，不保存光照或临时物件状态）。
 - `reference_subject`：场景与物品的参考对象目录。
 - `visual_asset`：独立参考原图资产与元数据（类别、用途、适用范围、SHA256、审批状态等）。
 - `reference_visual_profile`：参考图缓存的英文视觉摘要（cached visual summary）。
 - `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图。
-- `style_profile`：历史画风表（只读审计，新准备不再消费）。
 
 ### 生图准备（ImageSpec）
 - `image_spec_compilation`：一次生图准备编译记录与来源 Hash。
-- `page_shot_plan`：每页共享的镜头规划（ShotPlan）与参考选图计划。
-- `image_spec`：页面在某次编译下的模型无关生图规格，每页分别存 `tag`、`natural_language`、`hybrid` 三条。
+- `page_shot_plan`：每页共享的镜头规划（ShotPlan）、按页视觉上下文（`context_json` / `context_hash`）与参考选图计划。
+- `image_spec`：页面在某次编译下的模型无关生图规格（含 `context_hash`），每页分别存 `tag`、`natural_language`、`hybrid` 三条。
 - `image_prompt_preset`：ShotPlanner 与 Negative Prompt 预设。
-- `continuity_compilation` / `continuity_event` / `visual_state_snapshot`：历史兼容表，新记录仅存按页上下文快照与空事件列表。
 
 ### 漫画出图与旁路评测
 - `image_generation_tool_preset`：生图工具配置（`comfyui` 保存 workflow/binding/capabilities；`openai_images_compatible` 保存接口配置）。

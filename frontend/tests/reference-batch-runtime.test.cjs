@@ -64,12 +64,10 @@ const harness = (overrides = {}) => {
   return { props, state, api, previews, batches, promptBatches, events, confirmation, close() { lifecycle.unmounted?.(); scope.stop() } }
 }
 
-test('新固定场景批量生成只提交条目，不消费隐藏的旧版本选择', async () => {
-  const h = harness({ subjects: [{ id: 21, entity_type: 'scene', name: '储物间', scene_definition_version: 2 }] })
+test('固定场景批量生成只提交条目，不附带场景版本 ID', async () => {
+  const h = harness({ subjects: [{ id: 21, entity_type: 'scene', name: '储物间' }] })
   try {
     h.state.form.keys.scene = ['scene:21']
-    h.state.selections['scene:21'].sceneId = 61
-    assert.deepEqual(h.state.sceneOptions(h.state.selectedOwners.value[0]), [])
     await h.state.prepare(); await h.state.submit()
     assert.equal(h.batches[0].items[0].entity_id, null)
     assert.equal(h.batches[0].items[0].reference_subject_id, 21)
@@ -83,7 +81,6 @@ test('混合多选按对象创建请求，用途、尺寸、服装、场景和�
     h.state.form.keys.scene = ['scene:21']; h.state.form.keys.prop = ['prop:22']
     h.state.form.roles.character = ['identity_face', 'identity_back']
     h.state.form.sizes.identity_back = { width: 640, height: 960 }
-    h.state.selections['scene:21'].sceneId = 61
     assert.equal(h.state.selectionValid.value, true)
     assert.equal(h.state.requestCount.value, 12)
     await h.state.prepare()
@@ -97,7 +94,7 @@ test('混合多选按对象创建请求，用途、尺寸、服装、场景和�
     assert.deepEqual(items[0].sizes.identity_back, { width: 640, height: 960 })
     assert.equal(items[0].outfit_variant_id, 51)
     assert.equal(items[1].outfit_variant_id, null)
-    assert.equal(items[2].entity_id, 61); assert.equal(items[2].reference_subject_id, 21)
+    assert.equal(items[2].entity_id, null); assert.equal(items[2].reference_subject_id, 21)
     assert.equal(items[3].entity_id, null); assert.equal(items[3].reference_subject_id, 22)
     assert.equal(items[0].prompts.identity_back.positive, '用户编辑的背面描述')
     assert.deepEqual(h.events.map(event => event[0]), ['submitted'])

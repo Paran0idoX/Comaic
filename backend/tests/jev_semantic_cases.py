@@ -10,7 +10,7 @@ def review_context():
         "current_section": {"section_no": 1, "page_start": 1, "page_end": 1, "title": "找到钥匙",
                             "description": "表现林澄找到钥匙的结果", "page_plan": [
                                 {"page_no": 1, "scene_key": "study", "beat": "林澄已拿到铜钥匙"}]},
-        "section_scenes": [{"scene_key": "study", "name": "书房", "scene_definition_version": 2,
+        "section_scenes": [{"scene_key": "study", "name": "书房",
                             "location_type": "室内", "environment_details": "木书架、窗边木桌，灰色石墙",
                             "color_palette": "棕色木材与灰墙", "negative_constraints": "固定地点定义不包含人物、天气、光照或临时物品；不得改成玻璃墙"}],
         "section_characters": [{"character_key": "lin", "name": "林澄", "current_hairstyle": "黑色短发",

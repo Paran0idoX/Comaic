@@ -5,7 +5,6 @@ import re
 from typing import Any
 
 from backend.models.enums import (
-    GenerationMode,
     ImagePromptType,
     PromptLanguage,
     ReferencePurpose,
@@ -36,7 +35,6 @@ SCENE_ROLES = {
     VisualAssetRole.LINEART.value,
     VisualAssetRole.SEGMENTATION.value,
 }
-STYLE_ROLES = {VisualAssetRole.STYLE_REFERENCE.value}
 CONTROL_CAPABILITY_BY_ROLE = {
     VisualAssetRole.POSE.value: WorkflowCapability.POSE.value,
     VisualAssetRole.DEPTH.value: WorkflowCapability.DEPTH.value,
@@ -144,9 +142,7 @@ class BaseImageSpecCompiler:
         *,
         snapshot: dict[str, Any],
         shot_plan: dict[str, Any],
-        style_profile: dict[str, Any] | None,
         negative_prompts: dict[str, str],
-        generation_mode: GenerationMode,
         source_hash: str,
         reference_plan: dict[str, Any] | None = None,
         prompt_language: PromptLanguage = PromptLanguage.ORIGINAL,
@@ -156,11 +152,7 @@ class BaseImageSpecCompiler:
             snapshot=snapshot, shot_plan=shot_plan,
         )
         warnings = [dict(item) for item in reference_plan.get("warnings", [])]
-        if generation_mode == GenerationMode.FINAL and warnings:
-            codes = ", ".join(item["code"] for item in warnings)
-            raise ValueError(f"Final image spec is missing canonical conditions: {codes}")
-        # ShotPlanner 的降级告警不代表视觉圣经缺失，因此不会额外阻断 Final；
-        # 但会进入每种 ImageSpec，供页面审查和工作流选择时查看。
+        # ShotPlanner 的降级告警会进入每种 ImageSpec，供页面审查和工作流选择时查看。
         warnings.extend(
             dict(item)
             for item in shot_plan.get("warnings", [])
@@ -169,8 +161,6 @@ class BaseImageSpecCompiler:
 
         subjects = self._subjects(snapshot, shot_plan, reference_plan)
         scene = self._scene(snapshot, shot_plan, reference_plan)
-        # 历史风格版本仍保存用于审计，新准备链路不再施加独立风格条件。
-        style: dict[str, Any] = {}
         render_text = bool(shot_plan.get("render_text", False))
         prompt_subjects = subjects
         prompt_scene = self._scene_prompt_projection(scene)
@@ -184,11 +174,10 @@ class BaseImageSpecCompiler:
         capabilities = self._required_capabilities(
             subjects=subjects,
             scene=scene,
-            style=style,
             shot_plan=shot_plan,
         )
         tag_text, natural_text = self._positive_components(
-            subjects=prompt_subjects, scene=prompt_scene, style=style, render_text=render_text,
+            subjects=prompt_subjects, scene=prompt_scene, render_text=render_text,
         )
         negative_constraints = self._negative_constraints(snapshot)
         negative_constraints.extend(prop.get("negative_constraints", "") for prop in scene.get("props", []) if prop.get("negative_constraints"))
@@ -201,7 +190,6 @@ class BaseImageSpecCompiler:
                 if any(re.search(r"\bpocket watch\b|怀表", str((subject.get("accessories") or {}).get("description", "")), re.IGNORECASE)
                        for subject in subjects) else "",
                 negative_prompts.get("tag", ""),
-                style.get("negative_tag", ""),
                 *negative_constraints,
             ]
         )
@@ -211,7 +199,6 @@ class BaseImageSpecCompiler:
                 TEXT_NEGATIVE_INSTRUCTION if not render_text else "",
                 UNIQUE_OBJECT_INSTRUCTION,
                 negative_prompts.get("natural_language", ""),
-                style.get("negative_natural_language", ""),
                 *negative_constraints,
             ]
         )
@@ -243,12 +230,10 @@ class BaseImageSpecCompiler:
             "schema_version": 3,
             "source_hash": source_hash,
             "prompt_type": self.prompt_type.value,
-            "generation_mode": generation_mode.value,
             "prompt_language": prompt_language.value,
             "prompt": prompt,
             "subjects": subjects,
             "scene": scene,
-            "style": style,
             "shot_plan": shot_plan,
             "reference_plan": reference_plan,
             "required_capabilities": capabilities,
@@ -281,10 +266,10 @@ class BaseImageSpecCompiler:
             instruction = identities.get(subject.get("character_key", ""))
             if instruction:
                 subject.setdefault("identity", {})["reference_instruction"] = instruction
-        return cls._positive_components(subjects=subjects, scene=scene, style=spec.get("style") or {}, render_text=render_text)
+        return cls._positive_components(subjects=subjects, scene=scene, render_text=render_text)
 
     @classmethod
-    def _positive_components(cls, *, subjects, scene, style, render_text) -> tuple[str, str]:
+    def _positive_components(cls, *, subjects, scene, render_text) -> tuple[str, str]:
         """文字规格与传图投影共用构图、状态和三类表达，避免两条路径丢失本页动作。"""
         tag_text = cls._join_tags(
             [
@@ -293,7 +278,6 @@ class BaseImageSpecCompiler:
                 cls._tag_positive(
                     subjects=subjects,
                     scene=scene,
-                    style=style,
                 ),
             ]
         ).strip()
@@ -308,7 +292,6 @@ class BaseImageSpecCompiler:
                 cls._natural_language_positive(
                     subjects=subjects,
                     scene=scene,
-                    style=style,
                 ),
                 FINAL_SINGLE_FRAME_INSTRUCTION,
                 FINAL_NO_TEXT_INSTRUCTION if not render_text else "",
@@ -567,13 +550,9 @@ class BaseImageSpecCompiler:
 
     @staticmethod
     def _usable_assets(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """资产不再按模型筛选；历史 LoRA 由工作流内化，因此不进入 ImageSpec。"""
+        """资产不再按模型筛选，直接原样保留。"""
 
-        return [
-            asset
-            for asset in values
-            if asset.get("role") != VisualAssetRole.LORA.value
-        ]
+        return list(values)
 
     @classmethod
     def _subjects(
@@ -690,18 +669,6 @@ class BaseImageSpecCompiler:
         scene["camera"] = shot_plan.get("camera") or {}
         return scene
 
-    @classmethod
-    def _style(cls, style_profile: dict[str, Any]) -> dict[str, Any]:
-        style = dict(style_profile)
-        assets = cls._usable_assets(list(style.get("assets", [])))
-        style["assets"] = assets
-        style["references"] = [
-            asset
-            for asset in assets
-            if asset.get("role") == VisualAssetRole.STYLE_REFERENCE.value
-        ]
-        return style
-
     @staticmethod
     def _negative_constraints(snapshot: dict[str, Any]) -> list[str]:
         values: list[str] = []
@@ -775,7 +742,6 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
-        style: dict[str, Any],
     ) -> str:
         parts: list[Any] = ["masterpiece", "high quality", f"{len(subjects)} characters"]
         for subject in subjects:
@@ -817,8 +783,6 @@ class BaseImageSpecCompiler:
                 scene_shot.get("focal_point"),
                 cls._scene_prompt_templates()["reference_scope_tags"]
                 if scene.get("_shot_environment_projection") and scene_shot.get("background_visible", True) else "",
-                style.get("positive_tag"),
-                style.get("lighting"),
             )
         )
         if scene_shot.get("background_visible", True):
@@ -833,7 +797,6 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
-        style: dict[str, Any],
     ) -> str:
         subject_sentences: list[str] = []
         for subject in subjects:
@@ -912,8 +875,6 @@ class BaseImageSpecCompiler:
                 scene_text,
                 *[f"The visible catalog object {prop.get('name')} is {prop.get('description', '')}" for prop in scene.get("props", [])],
                 f"Use this camera setup: {camera_text}" if camera_text else "",
-                style.get("positive_natural_language", ""),
-                style.get("lighting", ""),
             ]
         )
 
@@ -922,9 +883,7 @@ class BaseImageSpecCompiler:
         cls,
         *,
         snapshot: dict[str, Any],
-        style_profile: dict[str, Any] | None,
     ) -> list[dict[str, str]]:
-        # 保留私有兼容入口，但就绪只取本页所需参考，不要求风格或独立服装图片。
         return ReferenceSelectionService.select(snapshot=snapshot, shot_plan={})["warnings"]
 
     @staticmethod
@@ -932,7 +891,6 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
-        style: dict[str, Any],
         shot_plan: dict[str, Any],
     ) -> list[str]:
         capabilities = {WorkflowCapability.TXT2IMG.value}
@@ -947,7 +905,6 @@ class BaseImageSpecCompiler:
         references.extend(scene.get("references", []))
         for prop in scene.get("props", []):
             references.extend(prop.get("references", []))
-        references.extend(style.get("references", []))
         controls.update(scene.get("controls", {}))
         if references:
             capabilities.add(WorkflowCapability.REFERENCE_IMAGE.value)

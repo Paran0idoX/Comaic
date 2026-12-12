@@ -61,6 +61,7 @@ def _service(repository):
     service._page_to_writer_payload = lambda page: {
         "page_no": page.page_no,
         "scene_key": "room",
+        "scene_conditions": {"time_of_day": "day", "weather": "clear", "lighting": "daylight", "atmosphere": "quiet"},
         "character_keys": ["hero"],
     }
     service._page_to_payload = lambda page: {
@@ -157,6 +158,7 @@ async def test_existing_page_missing_visible_binding_cannot_pass_supervisor(monk
     }
     service._page_to_writer_payload = lambda _page: {
         "page_no": 1, "scene_key": "room", "character_keys": ["lin_cheng"],
+        "scene_conditions": {"time_of_day": "day", "weather": "clear", "lighting": "daylight", "atmosphere": "quiet"},
         "characters": "林澄走进门；陈砚从书架前转身。",
     }
     class Supervisor:

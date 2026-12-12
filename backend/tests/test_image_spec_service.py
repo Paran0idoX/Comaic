@@ -20,14 +20,12 @@ from backend.models.comic import (
     ScriptScene,
     ScriptSection,
     ConversationSession,
-    StyleProfile,
     VisualAsset,
 )
 from backend.db.base import Base
 from backend.models.enums import (
     ApprovalStatus,
     ComicPageStatus,
-    GenerationMode,
     ImageSpecStaleReason,
     OutlineVersionStatus,
     PageScriptReviewStatus,
@@ -144,14 +142,25 @@ def _seed_project(session):
         scene_key="workshop",
         name="Old workshop",
         location_type="interior",
-        time_of_day="night",
-        lighting="warm desk lamp",
-        weather="rain",
+        time_of_day="",
+        lighting="",
+        weather="",
         environment_details="dense shelves and a rusted generator",
         negative_constraints="no extra windows",
     )
     session.add_all([project, outline_character, task, section, scene])
     session.flush()
+    scene_subject = ReferenceSubject(
+        project_id=project.id,
+        entity_type=VisualEntityType.SCENE,
+        key="workshop",
+        name="Old workshop",
+        description="dense shelves and a rusted generator",
+        negative_constraints="no extra windows",
+    )
+    session.add(scene_subject)
+    session.flush()
+    scene.reference_subject_id = scene_subject.id
 
     outfit = OutfitVariant(
         project_id=project.id,
@@ -196,6 +205,12 @@ def _seed_project(session):
             composition="medium shot",
             character_action="checks the generator",
             dialogue="No text",
+            scene_conditions_json=json.dumps({
+                "time_of_day": "night",
+                "weather": "rain",
+                "lighting": "warm desk lamp",
+                "atmosphere": "",
+            }),
             status=ComicPageStatus.SCRIPT_READY,
             script_review_status=PageScriptReviewStatus.PASSED,
         )
@@ -216,20 +231,7 @@ def _seed_project(session):
         status=ApprovalStatus.APPROVED,
     )
     scene.selected_visual_version = scene_version
-    style = StyleProfile(
-        project_id=project.id,
-        key="comic",
-        version=1,
-        name="Comic",
-        positive_tag="clean comic line art",
-        negative_tag="photorealistic",
-        positive_natural_language="Use clean comic line art.",
-        negative_natural_language="Do not use photorealistic rendering.",
-        color_palette_json="[]",
-        lighting="cinematic contrast",
-        status=ApprovalStatus.APPROVED,
-    )
-    session.add_all([character, *pages, scene_version, style])
+    session.add_all([character, *pages, scene_version])
     session.flush()
 
     def asset(
@@ -238,6 +240,7 @@ def _seed_project(session):
         role,
         *,
         entity_key=None,
+        reference_subject_id=None,
     ):
         session.add(
             VisualAsset(
@@ -245,6 +248,7 @@ def _seed_project(session):
                 entity_type=entity_type,
                 entity_id=entity_id,
                 entity_key=entity_key,
+                reference_subject_id=reference_subject_id,
                 role=role,
                 storage_kind=VisualAssetStorageKind.RENDERER_LOCATOR,
                 renderer_locator=role.value,
@@ -257,8 +261,13 @@ def _seed_project(session):
 
     asset(VisualEntityType.CHARACTER, outline_character.id, VisualAssetRole.IDENTITY_FACE)
     asset(VisualEntityType.OUTFIT, outfit.id, VisualAssetRole.OUTFIT_FRONT)
-    asset(VisualEntityType.SCENE, scene_version.id, VisualAssetRole.SCENE_MASTER)
-    asset(VisualEntityType.STYLE, style.id, VisualAssetRole.STYLE_REFERENCE)
+    asset(
+        VisualEntityType.SCENE,
+        None,
+        VisualAssetRole.SCENE_MASTER,
+        entity_key=scene_subject.key,
+        reference_subject_id=scene_subject.id,
+    )
     asset(
         VisualEntityType.PROP,
         None,
@@ -266,27 +275,12 @@ def _seed_project(session):
         entity_key="brass_key",
     )
     session.commit()
-    return task, pages, style
-
-
-def test_page_compilation_failure_preserves_final_readiness_code() -> None:
-    session = _session()
-    _task, pages, _style = _seed_project(session)
-
-    failure = ImageSpecService._page_compilation_failure(
-        pages[0],
-        ValueError(
-            "Final image spec is missing canonical conditions: "
-            "image_spec.identity_asset_missing"
-        ),
-    )
-
-    assert failure["code"] == "image_spec.final_conditions_missing"
+    return task, pages
 
 
 def test_manual_page_edit_preserves_scene_and_character_bindings() -> None:
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     original = pages[0]
     original_scene_id = original.scene_id
     original_character_ids = [item.id for item in original.visual_characters]
@@ -311,7 +305,7 @@ def test_manual_page_edit_preserves_scene_and_character_bindings() -> None:
 
 def test_manual_page_edit_clears_stale_selection_but_preserves_candidate() -> None:
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     original = pages[0]
     candidate = ComicImage(
         page=original,
@@ -345,7 +339,7 @@ def test_manual_page_edit_clears_stale_selection_but_preserves_candidate() -> No
 
 def test_image_spec_compile_rejects_manually_edited_unreviewed_page() -> None:
     session = _session()
-    task, pages, style = _seed_project(session)
+    task, pages = _seed_project(session)
     original = pages[0]
     ScriptService(ComicRepository(session)).upsert_manual_page_script(
         project_id=task.project_id,
@@ -363,7 +357,6 @@ def test_image_spec_compile_rejects_manually_edited_unreviewed_page() -> None:
     with pytest.raises(AppError) as exc_info:
         ImageSpecService(ImageSpecRepository(session))._prepare_context(
             task_id=task.id,
-            style_profile_id=style.id,
             shot_planner_preset_id=None,
             negative_prompt_preset_id=None,
         )
@@ -382,17 +375,15 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
         FakeShotPlannerAgent,
     )
     session = _session()
-    task, pages, style = _seed_project(session)
+    task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
 
     events = [
         item
         async for item in service.stream_compile_task(
             task_id=task.id,
-            style_profile_id=style.id,
             shot_planner_preset_id=None,
             negative_prompt_preset_id=None,
-            generation_mode=GenerationMode.FINAL,
             concurrency=2,
         )
     ]
@@ -411,7 +402,7 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
     assert "free text that must not override" not in tag_spec["positive_prompt"]
     assert "navy repair coat" in tag_spec["positive_prompt"]
     assert "holding brass_key" not in tag_spec["positive_prompt"]
-    assert "object north_door closed" in tag_spec["positive_prompt"]
+    assert "warm desk lamp" in tag_spec["positive_prompt"]
     assert "never change eye color" in tag_spec["negative_prompt"]
     assert "no red coat" in tag_spec["negative_prompt"]
     assert "no extra windows" in tag_spec["negative_prompt"]
@@ -422,39 +413,32 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
     )
     assert len({item["shot_plan_id"] for item in page_two_specs}) == 1
     assert tag_spec["spec"]["reference_plan"] == natural_spec["spec"]["reference_plan"] == hybrid_spec["spec"]["reference_plan"]
-    assert tag_spec["spec"]["style"] == {}
-    assert session.get(ImageSpec, tag_spec["id"]).style_profile_id is None
-    assert "clean comic line art" not in tag_spec["positive_prompt"]
+    assert "style" not in tag_spec["spec"]
     session.refresh(pages[0])
     assert pages[0].status == ComicPageStatus.SPEC_READY
 
-    compilation = service.repository.list_compilations(task.id)[0]
-    page_states = {
-        snapshot.page.page_no: json.loads(snapshot.state_json)
-        for snapshot in compilation.snapshots
+    shot_plans = {
+        plan.page.page_no: json.loads(plan.context_json)
+        for plan in [session.get(ImageSpec, item["id"]).shot_plan for item in specs]
     }
-    assert page_states[1]["scene"]["object_states"]["north_door"] == "closed"
-    assert page_states[2]["scene"]["object_states"]["north_door"] == "closed"
-    assert page_states[2]["characters"][0]["held_props"] == []
-    assert compilation.events == []
-    assert compilation.llm_config_id is None and compilation.llm_model is None
+    assert shot_plans[1]["page_script"]["summary"] == pages[0].summary
+    assert shot_plans[1]["characters"][0]["identity"] == shot_plans[2]["characters"][0]["identity"]
+    assert shot_plans[2]["characters"][0]["held_props"] == []
     assert not {"continuity", "continuity_progress"} & {name for name, _ in events}
-    assert page_states[1]["page_script"]["summary"] == pages[0].summary
-    assert page_states[1]["characters"][0]["identity"] == page_states[2]["characters"][0]["identity"]
     assert all("amber eyes and a small left-eyebrow scar" in item["positive_prompt"] for item in specs)
 
 
 @pytest.mark.asyncio
 async def test_spec_list_reports_current_pages_and_stale_reasons(monkeypatch) -> None:
-    """就绪度读取实时来源，页面修改只使本页失效，历史提示词和快照保持不变。"""
+    """就绪度读取实时来源，页面修改只使本页失效，历史提示词保持不变。"""
 
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", FakeShotPlannerAgent)
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
     async for _event in service.stream_compile_task(
-        task_id=task.id, style_profile_id=None, shot_planner_preset_id=None,
-        negative_prompt_preset_id=None, generation_mode=GenerationMode.PREVIEW,
+        task_id=task.id, shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
     ):
         pass
     original = service.list_task_specs(task_id=task.id)
@@ -483,21 +467,16 @@ async def test_spec_list_reports_current_pages_and_stale_reasons(monkeypatch) ->
     session.commit()
     updated = service.list_task_specs(task_id=task.id)
     assert all(ImageSpecStaleReason.PROMPT_RULES_CHANGED in item["stale_reasons"] for item in updated)
-    assert [(item["id"], item["positive_prompt"], item["snapshot_id"]) for item in updated] == [
-        (item["id"], item["positive_prompt"], item["snapshot_id"]) for item in original
+    assert [(item["id"], item["positive_prompt"], item["shot_plan_id"]) for item in updated] == [
+        (item["id"], item["positive_prompt"], item["shot_plan_id"]) for item in original
     ]
 
 
-def test_reference_changes_stale_source_and_historical_style_changes_do_not() -> None:
+def test_reference_changes_stale_source_hash() -> None:
     session = _session()
-    task, pages, style = _seed_project(session)
+    task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
     initial = service.current_page_context_source_hash(task.id)
-    style.positive_tag = "changed historical style"
-    style_asset = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.STYLE_REFERENCE))
-    style_asset.version += 1
-    session.commit()
-    assert service.current_page_context_source_hash(task.id) == initial
 
     character_asset = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.IDENTITY_FACE))
     character_asset.version += 1
@@ -526,7 +505,7 @@ def test_reference_changes_stale_source_and_historical_style_changes_do_not() ->
 
 def test_asset_metadata_clothing_and_subject_association_are_part_of_source_hash() -> None:
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
     asset = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.IDENTITY_FACE))
     previous = service.current_page_context_source_hash(task.id)
@@ -536,52 +515,6 @@ def test_asset_metadata_clothing_and_subject_association_are_part_of_source_hash
         current = service.current_page_context_source_hash(task.id)
         assert current != previous
         previous = current
-
-
-def test_scene_baseline_separates_generic_and_version_specific_subject_assets() -> None:
-    session = _session()
-    task, pages, _style = _seed_project(session)
-    scene = pages[0].script_scene
-    selected_version = scene.selected_visual_version
-    first = ReferenceSubject(project_id=task.project_id, entity_type=VisualEntityType.SCENE, key="first_scene", name="First scene")
-    second = ReferenceSubject(project_id=task.project_id, entity_type=VisualEntityType.SCENE, key="second_scene", name="Second scene")
-    other_version = SceneVisualVersion(project_id=task.project_id, script_scene_id=scene.id, version=2, status=ApprovalStatus.APPROVED)
-    session.add_all([first, second, other_version])
-    session.flush()
-    scene.reference_subject_id = first.id
-
-    def scoped_asset(subject, entity_id, locator):
-        asset = VisualAsset(project_id=task.project_id, entity_type=VisualEntityType.SCENE, reference_subject_id=subject.id, entity_id=entity_id, entity_key=subject.key, role=VisualAssetRole.SCENE_MASTER, version=1, storage_kind=VisualAssetStorageKind.RENDERER_LOCATOR, renderer_locator=locator, source=VisualAssetSource.RENDERER_LOCATOR, status=ApprovalStatus.APPROVED)
-        session.add(asset)
-        session.flush()
-        return asset
-
-    generic = scoped_asset(first, None, "first-generic.png")
-    specific = scoped_asset(first, selected_version.id, "first-selected-version.png")
-    other_specific = scoped_asset(first, other_version.id, "first-other-version.png")
-    wrong_subject = scoped_asset(second, selected_version.id, "second-selected-version.png")
-    session.commit()
-    service = ImageSpecService(ImageSpecRepository(session))
-
-    def baseline():
-        context = service._prepare_context(task_id=task.id, style_profile_id=None, shot_planner_preset_id=None, negative_prompt_preset_id=None)
-        return service._scene_baselines(context)[scene.scene_key]
-
-    result = baseline()
-    assert [asset["id"] for asset in result["catalog_assets"]] == [generic.id]
-    version_ids = {asset["id"] for asset in result["assets"]}
-    assert specific.id in version_ids
-    assert wrong_subject.id not in version_ids
-    assert other_specific.id not in version_ids
-    # 老的NULL条目归属素材仍按当前选用版本兼容，不把entity_id解释成目录ID。
-    assert any(asset["reference_subject_id"] is None for asset in result["assets"])
-
-    scene.reference_subject_id = second.id
-    session.commit()
-    rebound = baseline()
-    assert rebound["catalog_assets"] == []
-    assert specific.id not in {asset["id"] for asset in rebound["assets"]}
-    assert wrong_subject.id in {asset["id"] for asset in rebound["assets"]}
 
 
 @pytest.mark.asyncio
@@ -604,17 +537,15 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(monkeyp
         PartialShotPlanner,
     )
     session = _session()
-    task, _pages, style = _seed_project(session)
+    task, _pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
 
     first_events = []
     with pytest.raises(AppError, match="ImageSpec compilation"):
         async for item in service.stream_compile_task(
             task_id=task.id,
-            style_profile_id=style.id,
             shot_planner_preset_id=None,
             negative_prompt_preset_id=None,
-            generation_mode=GenerationMode.PREVIEW,
             concurrency=2,
         ):
             first_events.append(item)
@@ -633,10 +564,8 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(monkeyp
         item
         async for item in service.stream_compile_task(
             task_id=task.id,
-            style_profile_id=style.id,
             shot_planner_preset_id=None,
             negative_prompt_preset_id=None,
-            generation_mode=GenerationMode.PREVIEW,
             concurrency=2,
         )
     ]
@@ -651,7 +580,7 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_retired_mode_parameter_reuses_the_same_prepared_prompts(monkeypatch) -> None:
+async def test_unchanged_inputs_reuse_prepared_prompts_without_replanning(monkeypatch) -> None:
     class CountingShotPlanner(FakeShotPlannerAgent):
         calls: list[int] = []
 
@@ -664,39 +593,34 @@ async def test_retired_mode_parameter_reuses_the_same_prepared_prompts(monkeypat
         CountingShotPlanner,
     )
     session = _session()
-    task, _pages, style = _seed_project(session)
+    task, _pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
 
     async for _event in service.stream_compile_task(
         task_id=task.id,
-        style_profile_id=style.id,
         shot_planner_preset_id=None,
         negative_prompt_preset_id=None,
-        generation_mode=GenerationMode.PREVIEW,
     ):
         pass
     assert sorted(CountingShotPlanner.calls) == [1, 2]
     CountingShotPlanner.calls.clear()
 
-    final_events = [
+    second_events = [
         item
         async for item in service.stream_compile_task(
             task_id=task.id,
-            style_profile_id=style.id,
             shot_planner_preset_id=None,
             negative_prompt_preset_id=None,
-            generation_mode=GenerationMode.FINAL,
         )
     ]
 
     assert CountingShotPlanner.calls == []
     reused_plans = [
-        payload for event, payload in final_events if event == "shot_plan"
+        payload for event, payload in second_events if event == "shot_plan"
     ]
     assert reused_plans == []
-    resume = next(payload for event, payload in final_events if event == "resume")
+    resume = next(payload for event, payload in second_events if event == "resume")
     assert resume["completed_specs"] == 6
-    assert next(payload for event, payload in final_events if event == "start")["generation_mode"] == "preview"
 
 
 @pytest.mark.parametrize("kind,model", [(VisualEntityType.OUTFIT, OutfitVariant), (VisualEntityType.SCENE, SceneVisualVersion)])
@@ -704,7 +628,7 @@ def test_retiring_selected_settings_invalidates_source_hash_without_removing_ima
     from backend.repositories.visual_settings_repository import VisualSettingsRepository
     from backend.services.visual_settings_service import VisualSettingsService
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     spec_service = ImageSpecService(ImageSpecRepository(session))
     previous = spec_service.current_page_context_source_hash(task.id)
     entity = session.scalar(select(model))

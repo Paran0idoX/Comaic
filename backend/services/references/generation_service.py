@@ -18,11 +18,9 @@ from backend.models.comic import (
     ReferenceGenerationRun,
     ReferenceGenerationTask,
     ReferenceImage,
-    StyleProfile,
 )
 from backend.models.enums import (
     ApprovalStatus,
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
@@ -101,17 +99,12 @@ class ReferenceGenerationService:
         *,
         character_id: int,
         tool_preset_id: int,
-        style_profile_id: int | None = None,
         refresh_visual_profiles: bool = False,
     ) -> tuple[ImageGenerationToolPreset, dict[str, dict[str, str]]]:
         """人物默认双视图（脸部+全身）快捷预览入口。"""
         character = self._get_character(character_id)
         tool = self._get_tool(tool_preset_id)
         self._ensure_txt2img_tool(tool)
-        self._get_approved_style(
-            style_profile_id,
-            project_id=character.outline_version.project_id,
-        )
         self.preview_visual_profiles, _ = ReferenceVisualProfileService(
             self.repository.session
         ).prepare(
@@ -186,7 +179,6 @@ class ReferenceGenerationService:
                 canvas is None
                 or canvas.project_id != project_id
                 or canvas.status != ApprovalStatus.APPROVED
-                or canvas.role == VisualAssetRole.IDENTITY_HALF_BODY
             ):
                 raise AppError("reference.sources_invalid", status_code=422)
         if entity_type == VisualEntityType.CHARACTER:
@@ -278,7 +270,6 @@ class ReferenceGenerationService:
         *,
         character_id: int,
         tool_preset_id: int,
-        style_profile_id: int | None,
         candidate_count: int,
         prompts: dict[str, dict[str, str]],
         visual_profile_refs=None,
@@ -287,10 +278,6 @@ class ReferenceGenerationService:
         character = self._get_character(character_id)
         tool = self._get_tool(tool_preset_id)
         self._ensure_txt2img_tool(tool)
-        self._get_approved_style(
-            style_profile_id,
-            project_id=character.outline_version.project_id,
-        )
         if candidate_count < 1 or candidate_count > 4:
             raise AppError(
                 "reference_generation.candidate_count_invalid",
@@ -308,7 +295,6 @@ class ReferenceGenerationService:
             project_id=character.outline_version.project_id,
             character_id=character.id,
             tool=tool,
-            style_profile_id=style_profile_id,
             candidate_count=candidate_count,
             prompts=normalized_prompts,
             seeds=seeds,
@@ -421,11 +407,11 @@ class ReferenceGenerationService:
                     raise AppError("reference.input.configuration_invalid", status_code=422)
                 spec["reference_canvas"] = self._reference_item(context["canvas"], 1)
             # 参考图任务显式选择的输入仍须完整冻结，不能悄悄省略人工选择的原图。
-            spec = prepare_renderer_spec(spec, tool, GenerationMode.FINAL)
+            spec = prepare_renderer_spec(spec, tool, strict_capacity=True)
             if role.value in context["sizes"] and tool.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
                 size = context["sizes"][role.value]
                 spec["renderer_config"]["size"] = f"{size['width']}x{size['height']}"
-            validate_renderer_spec(spec, tool, GenerationMode.PREVIEW, 0)
+            validate_renderer_spec(spec, tool, 0)
             specs[role.value] = spec
             actual_ids.extend(
                 item["asset_id"]
@@ -443,7 +429,6 @@ class ReferenceGenerationService:
             reference_subject_id=selection.get("reference_subject_id"),
             outfit_variant_id=selection.get("outfit_variant_id"),
             tool=tool,
-            style_profile_id=None,
             candidate_count=candidate_count,
             prompts=normalized,
             seeds=seeds,
@@ -545,8 +530,6 @@ class ReferenceGenerationService:
 
     def prepare_continue(self, task_id: int) -> ReferenceGenerationTask:
         task = self.get_task(task_id)
-        if VisualAssetRole.IDENTITY_HALF_BODY in selected_task_roles(task):
-            raise AppError("reference.roles_invalid", status_code=422)
         if task.status not in {
             GenerationTaskStatus.FAILED,
             GenerationTaskStatus.SUSPENDED,
@@ -589,8 +572,6 @@ class ReferenceGenerationService:
         }:
             return task
         try:
-            if VisualAssetRole.IDENTITY_HALF_BODY in selected_task_roles(task):
-                raise AppError("reference.roles_invalid", status_code=422)
             tool = self._get_tool(task.tool_preset_id)
             if task.runs:
                 tool = frozen_preset(tool, json.loads(task.runs[0].applied_spec_json))
@@ -639,13 +620,12 @@ class ReferenceGenerationService:
                     )
                     spec = json.loads(run.applied_spec_json)
                     # 先保存真实输入和工具参数，再进行外部提交；暂停继续复用此快照。
-                    spec = prepare_renderer_spec(spec, tool, GenerationMode.PREVIEW)
+                    spec = prepare_renderer_spec(spec, tool)
                     spec.setdefault("render", {})["seed"] = run.seed
                     run = self.repository.update_run(run.id, applied_spec_json=canonical_json(spec))
                     submission = await renderer.submit(
                         spec=spec,
                         seed=run.seed,
-                        mode=GenerationMode.PREVIEW,
                     )
                     run = self.repository.update_run(
                         run.id,
@@ -959,56 +939,7 @@ class ReferenceGenerationService:
                 "key": subject.key,
             }
             if entity_id is not None:
-                if entity_type == VisualEntityType.SCENE and subject.scene_definition_version >= 2:
-                    raise AppError("reference.owner_invalid", status_code=422)
-                version = (
-                    self.repository.get_scene_visual_version(entity_id)
-                    if entity_type == VisualEntityType.SCENE
-                    else None
-                )
-                if (
-                    version is None
-                    or version.project_id != project_id
-                    or version.script_scene.task.project_id != project_id
-                    or version.script_scene.reference_subject_id != reference_subject_id
-                ):
-                    raise AppError("reference.owner_invalid", status_code=422)
-                version_values = {
-                    field.removesuffix("_json"): json.loads(getattr(version, field))
-                    for field in (
-                        "landmarks_json",
-                        "spatial_relations_json",
-                        "camera_presets_json",
-                        "object_states_json",
-                        "color_palette_json",
-                        "lighting_state_json",
-                    )
-                }
-                snapshot["scene_version"] = {
-                    "id": version.id,
-                    "version": version.version,
-                    "script_scene_id": version.script_scene_id,
-                    **version_values,
-                }
-                version_description = PromptLoader.load("reference_scene_version_description.md").format(
-                    **{
-                        key: json.dumps(value, ensure_ascii=False, sort_keys=True)
-                        for key, value in version_values.items()
-                    }
-                )
-                snapshot["description"] = "\n".join(
-                    value for value in (subject.description, version_description) if value
-                )
-                snapshot["negative_constraints"] = "\n".join(
-                    dict.fromkeys(
-                        value
-                        for value in (
-                            subject.negative_constraints,
-                            version.script_scene.negative_constraints,
-                        )
-                        if value
-                    )
-                )
+                raise AppError("reference.owner_invalid", status_code=422)
             return subject, None, snapshot, subject.key
         if entity_type == VisualEntityType.SCENE:
             version = self.repository.get_scene_visual_version(entity_id or 0)
@@ -1073,7 +1004,6 @@ class ReferenceGenerationService:
                 asset is None
                 or asset.project_id != project_id
                 or asset.status != ApprovalStatus.APPROVED
-                or asset.role == VisualAssetRole.IDENTITY_HALF_BODY
             ):
                 raise AppError("reference.sources_invalid", status_code=422)
             result.append(asset)
@@ -1158,27 +1088,6 @@ class ReferenceGenerationService:
                 debug_message=f"ImageGenerationToolPreset not found: {tool_id}",
             )
         return tool
-
-    def _get_approved_style(
-        self,
-        style_id: int | None,
-        *,
-        project_id: int,
-    ) -> StyleProfile | None:
-        if style_id is None:
-            return None
-        style = self.repository.get_style(style_id)
-        if (
-            style is None
-            or style.project_id != project_id
-            or style.status != ApprovalStatus.APPROVED
-        ):
-            raise AppError(
-                "reference_generation.style_not_approved",
-                status_code=409,
-                debug_message=f"Approved StyleProfile not found for project {project_id}: {style_id}",
-            )
-        return style
 
     @staticmethod
     def _ensure_tool_configured(tool: ImageGenerationToolPreset) -> None:

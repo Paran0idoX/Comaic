@@ -116,17 +116,6 @@ export type ConsistencyEvaluationTask = {
   tracks: ConsistencyTrack[]
 }
 
-export type ConsistencyGate = {
-  passed: boolean
-  evaluation_required: boolean
-  script_task_id: number
-  batch_task_id: number | null
-  evaluation_task_id: number | null
-  track_id: number | null
-  candidate_index: number | null
-  source_hash: string | null
-}
-
 const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
   const response = await fetch(url, {
     ...options,
@@ -173,6 +162,3 @@ export const adoptConsistencyTrack = (trackId: number): Promise<ConsistencyTrack
   requestJson<ConsistencyTrack>(`/api/consistency-evaluations/tracks/${trackId}/adopt`, {
     method: 'POST',
   })
-
-export const getConsistencyGate = (scriptTaskId: number): Promise<ConsistencyGate> =>
-  requestJson<ConsistencyGate>(`/api/consistency-evaluations/script-tasks/${scriptTaskId}/gate`)

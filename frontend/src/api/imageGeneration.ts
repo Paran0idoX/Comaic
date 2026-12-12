@@ -12,12 +12,6 @@ export type ImageGenerationTool = {
   is_default: boolean
   capabilities: { features?: string[]; limits?: Record<string, number>; reference_images?: { max_images: number; label_format: 'image_N' | 'picture_N' | 'bracket_N'; requires_canvas: boolean; transport: 'none' | 'multipart' | 'json_data_url'; edit_endpoint_path?: string | null; image_field_name: string } }
   bindings: { schema_version?: number; bindings?: Array<{ source: string; node_id: string; input_name: string }>; reference_slots?: Array<{ node_id: string; input_name: string; disconnect: Array<{ node_id: string; input_name: string }> }> }
-  positive_node_id: string | null
-  positive_input_name: string | null
-  negative_node_id: string | null
-  negative_input_name: string | null
-  seed_node_id: string | null
-  seed_input_name: string | null
   api_base_url: string | null
   endpoint_path: string | null
   api_key: string | null
@@ -41,12 +35,6 @@ export type ImageGenerationToolPayload = {
   bindings?: Record<string, unknown>
   comfy_base_url?: string | null
   workflow_json?: string | null
-  positive_node_id?: string | null
-  positive_input_name?: string | null
-  negative_node_id?: string | null
-  negative_input_name?: string | null
-  seed_node_id?: string | null
-  seed_input_name?: string | null
   api_base_url?: string | null
   endpoint_path?: string | null
   api_key?: string | null
@@ -115,7 +103,6 @@ export type GenerationRun = {
   seed: number | null
   seed_applied: boolean
   seed_strategy: string
-  generation_mode: string
   status: string
   external_request_id: string | null
   workflow: Record<string, unknown> | null
@@ -139,7 +126,6 @@ export type GenerationTask = {
   tool_preset_id: number | null
   parent_task_id: number | null
   task_kind: 'legacy' | 'batch' | 'page'
-  generation_mode: 'preview' | 'final' | null
   seed_strategy: 'per_page' | 'shared_candidate' | null
   candidate_count: number
   comfy_prompt_id: string | null

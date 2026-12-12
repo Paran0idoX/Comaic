@@ -34,7 +34,7 @@ const harness = (kind = 'image', query = {}) => {
   const suspended = []
   const lifecycle = {}
   const tasks = [11, 12, 21].map((id) => ({ id, project_id: id < 20 ? 1 : 2, total_pages: 1, status: 'succeeded', mode: 'batch' }))
-  const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_task_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, generation_mode: 'preview', seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
+  const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_task_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
   const page = (taskId) => ({ page_id: taskId * 10, page_no: 1, images: [], selected_image_id: null, latest_spec_id: taskId, spec_warnings: [], positive_prompt: '页面', completed_candidates: 0 })
   const compilation = (taskId, id = taskId * 10 + 1) => ({ id, task_id: taskId, status: 'succeeded', total_pages: 1, completed_pages: 1, total_specs: 3, completed_specs: 3, failed_pages: [], source_hash: 'hash', updated_at: '2026-10-01T00:00:00Z' })
   const presets = [
@@ -49,7 +49,7 @@ const harness = (kind = 'image', query = {}) => {
   let callbacks = null
   let pendingPages = null
   const imageApi = {
-    listImageGenerationTools: async () => [{ id: 1, name: '模拟工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, seed_node_id: '1', seed_input_name: 'seed' }],
+    listImageGenerationTools: async () => [{ id: 1, name: '模拟工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, bindings: { schema_version: 1, bindings: [{ source: 'render.seed', node_id: '1', input_name: 'seed' }] } }],
     listGenerationBatches: async (taskId) => batches.filter((item) => item.script_task_id === taskId),
     listImageGenerationPages: async (taskId) => pendingPages?.taskId === taskId ? pendingPages.promise : [page(taskId)],
     streamGenerateImagesForTask: async (taskId, payload, nextCallbacks) => { generated.push({ taskId, payload }); callbacks = nextCallbacks; await stream.promise },
@@ -60,11 +60,10 @@ const harness = (kind = 'image', query = {}) => {
   const specApi = {
     listImageSpecPresets: async () => presets,
     listImageSpecs: async (taskId) => [{ id: taskId, page_no: 1, prompt_type: 'natural_language', positive_prompt: '页面', negative_prompt: '', warnings: [] }],
-    listContinuityCompilations: async () => [],
     listImageSpecCompilations: async (taskId) => compilationItems.filter((item) => item.task_id === taskId),
     streamCompileImageSpecs: async (taskId, payload, nextCallbacks) => { compileRequests.push({ taskId, payload }); callbacks = nextCallbacks; await stream.promise },
   }
-  const consistencyApi = { getConsistencyReadiness: async () => ({ ready: false, errors: [], warnings: [] }), listConsistencyEvaluations: async () => [], getConsistencyGate: async () => ({ passed: false }) }
+  const consistencyApi = { getConsistencyReadiness: async () => ({ ready: false, errors: [], warnings: [] }), listConsistencyEvaluations: async () => [] }
   const router = {
     replace: async (next) => { route.query = { ...next.query } },
     push: async (next) => { route.path = next.path; route.query = { ...next.query } },
@@ -92,7 +91,7 @@ const harness = (kind = 'image', query = {}) => {
     '@/api/imageGeneration': imageApi,
     '@/api/imageSpecs': specApi,
     '@/api/references': {},
-    '@/api/visualSettings': { listStyles: async (projectId) => [{ id: projectId * 10, name: '画风', status: 'approved' }, { id: projectId * 10 + 1, name: '草稿', status: 'draft' }] },
+    '@/api/visualSettings': {},
     '@/api/consistencyEvaluation': consistencyApi,
     '@/utils/datetime': { formatLocalNowTime: () => '' },
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
@@ -472,15 +471,15 @@ test('设置中的工具必须绑定正向提示词，Seed 可选且不接受半
     })
     assert.equal(h.state.canSaveWorkflow.value, true)
     h.state.workflowForm.bindings_json = JSON.stringify({ bindings: [{ source: 'prompt.negative', node_id: '1', input_name: 'text' }] })
-    h.state.workflowForm.seed_node_id = '2'; h.state.workflowForm.seed_input_name = 'noise_seed'
+    h.state.workflowForm.seedNodeId = '2'; h.state.workflowForm.seedInputName = 'noise_seed'
     assert.equal(h.state.canSaveWorkflow.value, false)
     h.state.workflowForm.bindings_json = JSON.stringify({ bindings: [{ source: 'prompt.positive', node_id: '1', input_name: 'text' }] })
     assert.equal(h.state.canSaveWorkflow.value, true)
     h.state.workflowForm.bindings_json = JSON.stringify({ bindings: [] })
-    h.state.workflowForm.positive_node_id = '1'; h.state.workflowForm.positive_input_name = 'text'
-    h.state.workflowForm.seed_node_id = ''; h.state.workflowForm.seed_input_name = ''
+    h.state.workflowForm.positiveNodeId = '1'; h.state.workflowForm.positiveInputName = 'text'
+    h.state.workflowForm.seedNodeId = ''; h.state.workflowForm.seedInputName = ''
     assert.equal(h.state.canSaveWorkflow.value, true)
-    h.state.workflowForm.seed_node_id = '2'
+    h.state.workflowForm.seedNodeId = '2'
     assert.equal(h.state.canSaveWorkflow.value, false)
   } finally { h.close() }
 })
@@ -490,7 +489,6 @@ test('普通出图和逐页选图不请求旁路评测，评测服务不可用�
   let probes = 0
   try {
     h.consistencyApi.getConsistencyReadiness = async () => { probes += 1; throw Error('offline') }
-    h.consistencyApi.getConsistencyGate = async () => { throw Error('retired gate') }
     h.imageApi.selectGeneratedImage = async (pageId, imageId) => ({ ...h.page(11), page_id: pageId, selected_image_id: imageId })
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(probes, 0)
@@ -526,33 +524,31 @@ test('生成批次标签使用生成状态，不能复用一致性评测中的�
   } finally { h.close() }
 })
 
-test('历史批次恢复工具，新提示词查询及续跑请求不携带模式选择', async () => {
+test('历史批次恢复工具，新提示词查询及续跑请求仅按工具类型查询', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
   const queries = []
   try {
-    Object.assign(h.batches[0], { generation_mode: 'final', seed_strategy: 'shared_candidate', candidate_count: 3, tool_preset_id: 2 })
+    Object.assign(h.batches[0], { seed_strategy: 'shared_candidate', candidate_count: 3, tool_preset_id: 2 })
     h.imageApi.listImageGenerationTools = async () => [
       { id: 1, name: '默认文字工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true },
       { id: 2, name: '批次所用工具', provider: 'comfyui', prompt_type: 'hybrid', is_default: false },
     ]
     h.imageApi.listImageGenerationPages = async (taskId, options) => {
       queries.push(options)
-      return [{ ...h.page(taskId), latest_spec_id: options.generationMode === 'final' && options.promptType === 'hybrid' ? 14 : null }]
+      return [{ ...h.page(taskId), latest_spec_id: options.promptType === 'hybrid' ? 14 : null }]
     }
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.selectedBatchId.value, 111)
-    assert.equal(h.state.generationForm.generation_mode, undefined)
-    assert.equal(h.state.continuationPayload(h.state.selectedBatch.value).generation_mode, undefined)
     assert.equal(h.state.generationForm.seed_strategy, 'shared_candidate')
     assert.equal(h.state.generationForm.candidates_per_page, 3)
     assert.equal(h.state.selectedWorkflowId.value, 2)
     assert.deepEqual(queries.at(-1), { promptType: 'hybrid' })
-    assert.equal(h.state.pages.value[0].latest_spec_id, null)
-    assert.equal(h.state.specReadyPageCount.value, 0)
+    assert.equal(h.state.pages.value[0].latest_spec_id, 14)
+    assert.equal(h.state.specReadyPageCount.value, 1)
     h.state.selectedBatch.value.status = 'suspended'
     assert.equal(h.state.canContinueGeneration.value, true)
     await h.state.loadBatches(); await h.flush()
-    assert.equal(h.state.generationForm.generation_mode, undefined)
+    assert.equal(h.state.selectedWorkflowId.value, 2)
   } finally { h.close() }
 })
 
@@ -576,7 +572,6 @@ test('控制降级不阻止生成，缺少提示词的所选页须先准备', as
   const h = harness('image')
   try {
     await h.lifecycle.mounted(); await h.flush()
-    h.state.generationForm.generation_mode = 'final'; await h.flush()
     h.state.pages.value = Array.from({ length: 50 }, (_, index) => ({
       ...h.page(11), page_id: index + 1, page_no: index + 1,
       spec_warnings: index < 23 ? [{ code: 'shot_plan.control_unavailable', message: 'Dropped unavailable shot controls: depth, pose.' }] : [],
@@ -687,8 +682,8 @@ test('过期出图页面查询不能覆盖后来选择的脚本', async () => {
   } finally { h.close() }
 })
 
-test('准备页按钮与规则缺项状态一致，恢复准确编译并忽略历史画风参数', async () => {
-  const h = harness('spec', { compilation_id: '111', style_profile_id: '10', tab: 'results' })
+test('准备页按钮与规则缺项状态一致，恢复准确编译', async () => {
+  const h = harness('spec', { compilation_id: '111', tab: 'results' })
   try {
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.latestSpecCompilation.value.id, 111, JSON.stringify({ route: h.route.query, selectedCompilationId: h.state.selectedCompilationId.value }))
@@ -697,7 +692,7 @@ test('准备页按钮与规则缺项状态一致，恢复准确编译并忽略�
     h.state.negativePresetId.value = null
     assert.equal(h.state.canCompile.value, false)
     assert.equal(h.state.imageSpecReadinessItems.value.find((item) => item.key === 'presets').status, 'blocked')
-    h.route.query = { project_id: '2', script_task_id: '21', compilation_id: '211', style_profile_id: '11', tab: 'results' }; await h.flush()
+    h.route.query = { project_id: '2', script_task_id: '21', compilation_id: '211', tab: 'results' }; await h.flush()
     assert.equal(h.state.selectedTaskId.value, 21)
     assert.equal(h.state.latestSpecCompilation.value.id, 211)
     assert.equal(h.state.selectedStyleId, undefined)
@@ -774,10 +769,8 @@ for (const fails of [false, true]) {
   })
 }
 
-test('准备页不查询历史快照，完成记录不能覆盖当前有效页数', async () => {
+test('准备页完成记录不能覆盖当前有效页数', async () => {
   const h = harness('spec', { tab: 'results' })
-  let historyReads = 0
-  h.specApi.listContinuityCompilations = async () => { historyReads++; throw new Error('history unavailable') }
   h.translations['imageSpecs.readiness.resultDetail'] = '{pages}/{total} 页'
   h.specApi.listImageSpecs = async () => ['tag', 'natural_language', 'hybrid'].map((prompt_type, i) => ({
     id: i + 1, page_no: 1, prompt_type, spec_stale: true, stale_reasons: ['scene_inputs_changed'],
@@ -785,7 +778,6 @@ test('准备页不查询历史快照，完成记录不能覆盖当前有效页�
   }))
   try {
     await h.lifecycle.mounted(); await h.flush()
-    assert.equal(historyReads, 0)
     assert.equal(h.state.latestSpecCompilation.value.status, 'succeeded')
     assert.equal(h.state.validSpecPageCount.value, 0)
     assert.equal(h.state.staleSpecPageCount.value, 1)
@@ -799,11 +791,10 @@ test('准备页不查询历史快照，完成记录不能覆盖当前有效页�
     assert.equal(h.state.validSpecPageCount.value, 0)
     h.state.selectedTaskId.value = 12; await h.flush()
     assert.equal(h.state.validSpecPageCount.value, 0)
-    assert.equal(historyReads, 0)
   } finally { h.close() }
 })
 
-test('准备页直接准备提示词并显示耗时，兼容旧事件且隔离两类编译 ID', async () => {
+test('准备页直接准备提示词并显示耗时', async () => {
   const h = harness('spec', { tab: 'compile' })
   try {
     await h.lifecycle.mounted(); await h.flush()
@@ -812,16 +803,8 @@ test('准备页直接准备提示词并显示耗时，兼容旧事件且隔离�
     assert.equal(h.state.visibleCompilation.value.phase, 'specs')
     assert.equal(h.state.visibleCompilation.value.totalPages, 50)
     assert.equal(h.state.canCompile.value, false)
-    assert.equal(h.compileRequests[0].payload.generation_mode, undefined)
-    assert.equal(Object.hasOwn(h.compileRequests[0].payload, 'regenerate_continuity'), false)
     h.state.compileClock.value = h.state.visibleCompilation.value.startedAt + 65000
     assert.equal(h.state.compilationElapsedTime.value, '1:05')
-    h.callbacks.onEvent('continuity_progress', { total_pages: 50, elapsed_seconds: 120 })
-    assert.equal(h.state.compilationElapsedTime.value, '2:00')
-    h.callbacks.onEvent('continuity', { compilation_id: 999, event_count: 12 })
-    assert.equal(h.state.visibleCompilation.value.phase, 'specs')
-    assert.equal(h.state.visibleCompilation.value.compilationId, null)
-    assert.equal(h.activities.has('image-spec-999'), false)
     const batch = { ...h.compilation(11, 113), status: 'running', total_pages: 50, total_specs: 150, completed_pages: 0, completed_specs: 0 }
     h.compilationItems.unshift(batch)
     h.callbacks.onEvent('compilation', batch)
@@ -1119,13 +1102,12 @@ test('缺少提示词的单页禁止生成；切换脚本清除批量选择', as
   } finally { h.close() }
 })
 
-test('旧浏览器严格偏好不影响新生成请求，工作台不再提供模式选择', async () => {
+test('工作台不提供模式选择，生图请求不携带模式字段', async () => {
   const h = harness('image')
   try {
-    localStorage.setItem('comaic-generation-mode-11', 'final')
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.generationMode, undefined)
-    assert.equal(h.state.streamPayload().generation_mode, undefined)
+    assert.equal(Object.hasOwn(h.state.streamPayload(), 'generation_mode'), false)
     assert.equal(h.modeModule.exports.useGenerationMode, undefined)
   } finally { h.close() }
 })
@@ -1197,8 +1179,7 @@ test('无 Seed 绑定时允许新生成和单页重画，冻结批次仍能续�
   try {
     h.batches[0].status = 'suspended'
     await h.lifecycle.mounted(); await h.flush()
-    h.state.workflows.value[0].seed_node_id = null
-    h.state.workflows.value[0].seed_input_name = null
+    h.state.workflows.value[0].bindings = { schema_version: 1, bindings: [] }
     const generating = h.state.generateBatch(); await h.flush()
     assert.equal(h.generated.length, 1)
     h.stream.resolve(); await generating; h.resetStream()

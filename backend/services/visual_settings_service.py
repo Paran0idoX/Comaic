@@ -15,7 +15,6 @@ from backend.models.comic import (
     SceneVisualVersion,
     ScriptCharacter,
     ScriptScene,
-    StyleProfile,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -26,7 +25,6 @@ from backend.models.enums import (
     VisualAssetStorageKind,
     VisualEntityType,
 )
-from backend.models.scene_conditions import SCENE_DEFINITION_VERSION
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.utils.json_utils import canonical_json
 
@@ -64,9 +62,6 @@ ALLOWED_ASSET_ROLES = {
         VisualAssetRole.LINEART,
         VisualAssetRole.SEGMENTATION,
         VisualAssetRole.MASK,
-    },
-    VisualEntityType.STYLE: {
-        VisualAssetRole.STYLE_REFERENCE,
     },
     VisualEntityType.PROP: {
         VisualAssetRole.PROP_REFERENCE,
@@ -257,11 +252,7 @@ class VisualSettingsService:
                 "camera_presets": [],
                 "object_states": {},
                 "color_palette": self._text_list(scene.color_palette),
-                "lighting_state": self._non_empty_mapping(
-                    lighting=scene.lighting,
-                    time_of_day=scene.time_of_day,
-                    weather=scene.weather,
-                ) if scene.task.scene_definition_version < 2 else {},
+                "lighting_state": {},
             }
             serialized = {
                 f"{field_name}_json": canonical_json(value)
@@ -452,42 +443,6 @@ class VisualSettingsService:
             status=ApprovalStatus.DRAFT,
         )
 
-    def create_style(
-        self,
-        *,
-        project_id: int,
-        key: str,
-        name: str,
-        positive_tag: str = "",
-        negative_tag: str = "",
-        positive_natural_language: str = "",
-        negative_natural_language: str = "",
-        color_palette: list[Any] | None = None,
-        lighting: str = "",
-    ) -> StyleProfile:
-        self._require_project(project_id)
-        normalized_key = self._required(key, "Style key")
-        return self.repository.create_style_profile(
-            project_id=project_id,
-            key=normalized_key,
-            version=self.repository.next_style_version(
-                project_id=project_id,
-                key=normalized_key,
-            ),
-            name=self._required(name, "Style name"),
-            positive_tag=positive_tag.strip(),
-            negative_tag=negative_tag.strip(),
-            positive_natural_language=positive_natural_language.strip(),
-            negative_natural_language=negative_natural_language.strip(),
-            color_palette_json=canonical_json(color_palette or []),
-            lighting=lighting.strip(),
-            status=ApprovalStatus.DRAFT,
-        )
-
-    def list_styles(self, *, project_id: int) -> list[StyleProfile]:
-        self._require_project(project_id)
-        return self.repository.list_style_profiles(project_id)
-
     def create_scene_version(
         self,
         *,
@@ -501,12 +456,10 @@ class VisualSettingsService:
         lighting_state: dict[str, Any] | None = None,
         apply_to: dict[str, Any] | None = None,
     ) -> SceneVisualVersion:
-        """追加场景版本；应用目标必须仍是编辑入口所属任务的场景。"""
+        """追加场景版本；固定地点只保存固有空间事实，临时状态与光照由页面条件负责。"""
         self._validate_scene_owner(project_id, script_scene_id)
         scene = self.repository.get_script_scene(script_scene_id)
-        if scene.task.scene_definition_version >= SCENE_DEFINITION_VERSION:
-            # 新地点版本只保存固定空间事实，临时状态与光照由页面条件负责。
-            object_states, lighting_state = {}, {}
+        object_states, lighting_state = {}, {}
         if apply_to is not None:
             if scene.task_id != apply_to["script_task_id"]:
                 raise AppError(code="visual.configuration_apply_target_invalid", status_code=422)
@@ -580,10 +533,9 @@ class VisualSettingsService:
         kind: str,
         item_id: int,
         status: ApprovalStatus,
-    ) -> OutfitVariant | StyleProfile | SceneVisualVersion:
+    ) -> OutfitVariant | SceneVisualVersion:
         getters = {
             "outfit": self.repository.get_outfit_variant,
-            "style": self.repository.get_style_profile,
             "scene": self.repository.get_scene_version,
         }
         getter = getters.get(kind)
@@ -671,8 +623,6 @@ class VisualSettingsService:
         reference_subject_id: int | None = None,
         outfit_variant_id: int | None = None,
     ) -> VisualAsset:
-        if role == VisualAssetRole.LORA:
-            raise ValueError("LoRA must be configured inside the ComfyUI workflow.")
         entity_key = self._reference_owner_key(project_id, entity_type, entity_id,
             entity_key, reference_subject_id, outfit_variant_id)
         self._validate_asset_owner(
@@ -745,8 +695,6 @@ class VisualSettingsService:
         reference_subject_id: int | None = None,
         outfit_variant_id: int | None = None,
     ) -> VisualAsset:
-        if role == VisualAssetRole.LORA:
-            raise ValueError("LoRA must be configured inside the ComfyUI workflow.")
         entity_key = self._reference_owner_key(project_id, entity_type, entity_id,
             entity_key, reference_subject_id, outfit_variant_id)
         self._validate_asset_owner(
@@ -821,8 +769,6 @@ class VisualSettingsService:
         asset = self.repository.get_asset(asset_id)
         if asset is None:
             raise ValueError(f"VisualAsset not found: {asset_id}")
-        if asset.role == VisualAssetRole.LORA and status != ApprovalStatus.ARCHIVED:
-            raise ValueError("Historical LoRA assets can only remain archived.")
         if status == ApprovalStatus.APPROVED:
             self._validate_mask_asset(
                 project_id=asset.project_id,
@@ -852,13 +798,7 @@ class VisualSettingsService:
             if entity_type not in {VisualEntityType.SCENE, VisualEntityType.PROP}:
                 raise AppError("reference.owner_invalid", status_code=422)
             if entity_id is not None:
-                if entity_type == VisualEntityType.SCENE and subject.scene_definition_version >= SCENE_DEFINITION_VERSION:
-                    raise AppError("reference.owner_invalid", status_code=422)
-                version = self.repository.get_scene_version(entity_id) if entity_type == VisualEntityType.SCENE else None
-                if (version is None or version.project_id != project_id
-                        or version.script_scene.task.project_id != project_id
-                        or version.script_scene.reference_subject_id != reference_subject_id):
-                    raise AppError("reference.owner_invalid", status_code=422)
+                raise AppError("reference.owner_invalid", status_code=422)
             entity_key = subject.key
         if outfit_variant_id is not None:
             outfit = self.repository.get_outfit_variant(outfit_variant_id)
@@ -919,11 +859,6 @@ class VisualSettingsService:
                 raise ValueError(
                     f"SceneVisualVersion not found for project {project_id}: {entity_id}"
                 )
-            return
-        if entity_type == VisualEntityType.STYLE:
-            style = self.repository.get_style_profile(entity_id or 0)
-            if style is None or style.project_id != project_id:
-                raise ValueError(f"StyleProfile not found for project {project_id}: {entity_id}")
             return
         if not self._optional(entity_key):
             raise ValueError(f"{entity_type.value} visual asset requires entity_key.")

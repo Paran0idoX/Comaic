@@ -25,12 +25,10 @@ from backend.models.comic import (
     OutlineCharacter,
     OutlineVersion,
     ReferenceImage,
-    StyleProfile,
     VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
@@ -70,11 +68,11 @@ class FakeRenderer:
         self.fail_wait_calls = fail_wait_calls or set()
         self.on_wait = on_wait
         self.artifact_count = artifact_count
-        self.submissions: list[tuple[dict, int, GenerationMode]] = []
+        self.submissions: list[tuple[dict, int]] = []
         self.wait_calls = 0
 
-    async def submit(self, *, spec, seed, mode):
-        self.submissions.append((spec, seed, mode))
+    async def submit(self, *, spec, seed):
+        self.submissions.append((spec, seed))
         index = len(self.submissions)
         return RendererSubmission(
             external_id=f"fake-request-{index}",
@@ -157,27 +155,6 @@ def reference_fixture(tmp_path: Path, monkeypatch):
         )
         session.add(project)
         session.flush()
-        style = StyleProfile(
-            project_id=project.id,
-            key="ink",
-            version=1,
-            name="Ink Graphic Novel",
-            positive_tag="graphic novel, ink linework",
-            negative_tag="photorealistic",
-            positive_natural_language="graphic-novel ink illustration",
-            negative_natural_language="avoid photographic rendering",
-            color_palette_json='["indigo", "warm gold"]',
-            lighting="soft studio light",
-            status=ApprovalStatus.APPROVED,
-            approved_at=utc_now(),
-        )
-        draft_style = StyleProfile(
-            project_id=project.id,
-            key="draft",
-            version=1,
-            name="Unapproved style",
-            status=ApprovalStatus.DRAFT,
-        )
         tool = ImageGenerationToolPreset(
             name="Fake Hybrid Renderer",
             provider=ImageGenerationProvider.COMFYUI,
@@ -205,7 +182,7 @@ def reference_fixture(tmp_path: Path, monkeypatch):
             api_key="test-secret-that-must-not-leak",
             model="fake-image-model",
         )
-        session.add_all([style, draft_style, tool, no_txt2img_tool, openai_tool])
+        session.add_all([tool, no_txt2img_tool, openai_tool])
         session.commit()
         service = ReferenceGenerationService(
             ReferenceGenerationRepository(session),
@@ -218,8 +195,6 @@ def reference_fixture(tmp_path: Path, monkeypatch):
             "project": project,
             "character": character,
             "unused_character": unused_character,
-            "style": style,
-            "draft_style": draft_style,
             "tool": tool,
             "no_txt2img_tool": no_txt2img_tool,
             "openai_tool": openai_tool,
@@ -245,74 +220,19 @@ def _create_task(fixture, *, candidate_count: int = 2, prompts=None):
     return fixture["service"].create_task(
         character_id=fixture["character"].id,
         tool_preset_id=fixture["tool"].id,
-        style_profile_id=fixture["style"].id,
         candidate_count=candidate_count,
         prompts=prompts or _prompts(),
     )
 
 
-def test_new_prompt_preview_and_request_exclude_half_body(reference_fixture):
-    from backend.api.schemas.references import CreateReferenceTaskRequest
-    pairs = _prompts()
-    assert set(pairs) == {"identity_face", "identity_full_body"}
-    CreateReferenceTaskRequest(
-        entity_type=VisualEntityType.CHARACTER,
-        entity_id=reference_fixture["character"].id,
-        tool_preset_id=reference_fixture["tool"].id,
-        roles=[VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_FULL_BODY],
-        prompts=pairs,
-    )
-    with pytest.raises(AppError) as task_error:
-        reference_fixture["service"].create_reference_task(
-            project_id=reference_fixture["project"].id,
-            entity_type=VisualEntityType.CHARACTER,
-            entity_id=reference_fixture["character"].id,
-            tool_preset_id=reference_fixture["tool"].id,
-            roles=[VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_HALF_BODY],
-            candidate_count=1,
-            prompts={**pairs, "identity_half_body": {"positive": "old", "negative": ""}},
-        )
-    assert task_error.value.code == "reference.roles_invalid"
-    with pytest.raises(AppError) as error:
-        ReferencePromptCompiler().compile(
-            profiles=[], prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-            roles=(VisualAssetRole.IDENTITY_HALF_BODY,),
-        )
-    assert error.value.code == "reference.roles_invalid"
-
-
-def test_old_half_body_task_remains_readable_but_cannot_generate_again(reference_fixture, monkeypatch):
-    task = _create_task(reference_fixture, candidate_count=1)
-    task.selected_roles_json = '["identity_face","identity_half_body"]'
-    task.runs[1].role = VisualAssetRole.IDENTITY_HALF_BODY
-    task.status = GenerationTaskStatus.SUSPENDED
-    reference_fixture["session"].commit()
-    old_snapshot = task.prompt_snapshot_json
-    response = task_response(reference_fixture["service"].get_task(task.id))
-    assert "identity_half_body" in response.candidates[0].roles
-    with pytest.raises(AppError) as error:
-        reference_fixture["service"].prepare_continue(task.id)
-    assert error.value.code == "reference.roles_invalid"
-    assert task.status == GenerationTaskStatus.SUSPENDED
-    assert task.prompt_snapshot_json == old_snapshot
-    task.status = GenerationTaskStatus.PENDING
-    reference_fixture["session"].commit()
-    renderer = FakeRenderer()
-    monkeypatch.setattr(service_module, "backend_for_preset", lambda *args, **kwargs: renderer)
-    result = asyncio.run(reference_fixture["service"].run_task(task.id))
-    assert result.error_code == "reference.roles_invalid"
-    assert renderer.submissions == []
-
-
-def test_legacy_preview_uses_profiles_without_new_style_source(reference_fixture):
+def test_preview_uses_visual_profiles(reference_fixture):
     f = reference_fixture
     tool, prompts = f["service"].preview_prompts(character_id=f["character"].id,
-        tool_preset_id=f["tool"].id, style_profile_id=f["style"].id)
+        tool_preset_id=f["tool"].id)
     assert len(f["agent_calls"]) == 1
     assert "amber eyes" in prompts["identity_face"]["positive"]
     assert "navy trench coat" not in prompts["identity_face"]["positive"]
     assert "navy trench coat" in prompts["identity_full_body"]["positive"]
-    assert "graphic novel" not in prompts["identity_full_body"]["positive"]
     assert "never remove the cheek scar" not in prompts["identity_face"]["negative"]
     assert f["service"].preview_visual_profiles[0]["revision"] == 1
 
@@ -367,7 +287,6 @@ def test_fake_renderer_runs_preview_without_creating_comic_records(
 
     assert result.status == GenerationTaskStatus.SUCCEEDED
     assert len(renderer.submissions) == 4
-    assert all(mode == GenerationMode.PREVIEW for _, _, mode in renderer.submissions)
     assert all(run.status == GenerationRunStatus.SUCCEEDED for run in result.runs)
     assert all(run.seed_applied is False for run in result.runs)
     assert all("seed_not_applied" in run.degradation_json for run in result.runs)
@@ -419,7 +338,7 @@ def test_failed_run_is_preserved_and_continue_only_retries_missing_run(
 
     assert final_result.status == GenerationTaskStatus.SUCCEEDED
     assert len(recovery_renderer.submissions) == 1
-    _, retried_seed, _ = recovery_renderer.submissions[0]
+    _, retried_seed = recovery_renderer.submissions[0]
     assert retried_seed == failed_seed
     retried_run = next(run for run in final_result.runs if run.id == failed_run.id)
     assert retried_run.positive_prompt == failed_prompt
@@ -581,34 +500,6 @@ def test_rejects_unapproved_cross_project_style_and_non_txt2img_tool(
         )
     assert tool_error.value.code == "reference_generation.txt2img_required"
 
-    with pytest.raises(AppError) as draft_style_error:
-        service.preview_prompts(
-            character_id=reference_fixture["character"].id,
-            tool_preset_id=reference_fixture["tool"].id,
-            style_profile_id=reference_fixture["draft_style"].id,
-        )
-    assert draft_style_error.value.code == "reference_generation.style_not_approved"
-
-    other_project = ComicProject(title="Other")
-    reference_fixture["session"].add(other_project)
-    reference_fixture["session"].flush()
-    other_style = StyleProfile(
-        project_id=other_project.id,
-        key="other",
-        version=1,
-        name="Other style",
-        status=ApprovalStatus.APPROVED,
-    )
-    reference_fixture["session"].add(other_style)
-    reference_fixture["session"].commit()
-    with pytest.raises(AppError) as style_error:
-        service.preview_prompts(
-            character_id=reference_fixture["character"].id,
-            tool_preset_id=reference_fixture["tool"].id,
-            style_profile_id=other_style.id,
-        )
-    assert style_error.value.code == "reference_generation.style_not_approved"
-
 
 def test_openai_compatible_tool_uses_renderer_abstraction_without_network(
     reference_fixture, monkeypatch
@@ -622,7 +513,6 @@ def test_openai_compatible_tool_uses_renderer_abstraction_without_network(
     task = service.create_task(
         character_id=reference_fixture["character"].id,
         tool_preset_id=openai_tool.id,
-        style_profile_id=None,
         candidate_count=1,
         prompts=preview,
     )

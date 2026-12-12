@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from backend.i18n.errors import AppError, error_payload
 from backend.models.comic import ComicImage, GenerationRun, GenerationTask
-from backend.models.enums import GenerationMode, GenerationRunStatus, GenerationTaskStatus, ImageGenerationProvider
+from backend.models.enums import GenerationRunStatus, GenerationTaskStatus, ImageGenerationProvider
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.image_generation_service import ImageGenerationService
@@ -31,14 +31,14 @@ def registry(monkeypatch):
 def continue_stream(service, batch_id, preset_id):
     return service.stream_continue_for_batch(
         batch_task_id=batch_id, tool_preset_id=preset_id,
-        generation_mode=GenerationMode.FINAL, candidates_per_page=1,
+        candidates_per_page=1,
     )
 
 
 async def start_until_queued(service, task_id, preset_id):
     stream = service.stream_generate_for_script_task(
         task_id=task_id, tool_preset_id=preset_id,
-        generation_mode=GenerationMode.FINAL, candidates_per_page=1,
+        candidates_per_page=1,
     )
     event, payload = await anext(stream)
     assert event == "start"
@@ -108,7 +108,7 @@ async def test_pause_during_request_rejects_continue_without_resubmission(tmp_pa
 @pytest.mark.asyncio
 async def test_simultaneous_continues_claim_once_and_close_releases(tmp_path, monkeypatch, registry):
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    initial = service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL)
+    initial = service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id)
     batch_id = (await anext(initial))[1]["task_id"]
     await initial.aclose()
     assert registry.snapshot_ids()[1] == set()
@@ -133,7 +133,7 @@ async def test_simultaneous_continues_claim_once_and_close_releases(tmp_path, mo
 @pytest.mark.asyncio
 async def test_preflight_failure_releases_continuation_claim(tmp_path, monkeypatch, registry):
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    initial = service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL)
+    initial = service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id)
     batch_id = (await anext(initial))[1]["task_id"]
     await initial.aclose()
     original = service._get_tool_preset
@@ -287,7 +287,7 @@ async def test_confirmed_execution_failure_allows_retry(tmp_path, monkeypatch, r
 @pytest.mark.asyncio
 async def test_older_successful_history_is_not_overridden_by_newer_failure(tmp_path, monkeypatch, registry):
     session, _pages, preset, client, service, batch_id, run = await interrupted_batch(tmp_path, monkeypatch)
-    fields = ("generation_task_id", "batch_task_id", "page_id", "image_spec_id", "tool_preset_id", "provider", "prompt_type", "candidate_index", "seed", "seed_strategy", "generation_mode", "bindings_json", "resolved_assets_json", "degradation_json", "applied_spec_json")
+    fields = ("generation_task_id", "batch_task_id", "page_id", "image_spec_id", "tool_preset_id", "provider", "prompt_type", "candidate_index", "seed", "seed_strategy", "bindings_json", "resolved_assets_json", "degradation_json", "applied_spec_json")
     newer = GenerationRun(**{key: getattr(run, key) for key in fields}, status=GenerationRunStatus.QUEUED, external_request_id="newer-failed")
     session.add(newer)
     session.commit()

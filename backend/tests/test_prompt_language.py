@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from backend.api.schemas.image_spec import CompileImageSpecsRequest
 from backend.models.comic import ImageSpec, GenerationTask
-from backend.models.enums import GenerationMode, PromptLanguage
+from backend.models.enums import PromptLanguage
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
 from backend.services.reference_inputs import prepare_renderer_spec
@@ -64,8 +64,8 @@ def language_planner(monkeypatch):
 
 async def compile_task(service, task, language):
     return [item async for item in service.stream_compile_task(
-        task_id=task.id, style_profile_id=None, shot_planner_preset_id=None,
-        negative_prompt_preset_id=None, generation_mode=GenerationMode.PREVIEW,
+        task_id=task.id, shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
         prompt_language=language,
     )]
 
@@ -73,7 +73,7 @@ async def compile_task(service, task, language):
 @pytest.mark.asyncio
 async def test_language_change_reuses_shots_and_translates_four_components_once_per_page(language_planner):
     with _session() as session:
-        task, pages, _ = _seed_project(session)
+        task, pages = _seed_project(session)
         service = ImageSpecService(ImageSpecRepository(session))
         await compile_task(service, task, PromptLanguage.ORIGINAL)
         assert len(language_planner.plans) == 2
@@ -104,7 +104,7 @@ async def test_language_change_reuses_shots_and_translates_four_components_once_
 @pytest.mark.asyncio
 async def test_translation_failure_saves_no_partial_prompts(language_planner):
     with _session() as session:
-        task, _, _ = _seed_project(session)
+        task, _ = _seed_project(session)
         language_planner.fail_translation = True
         with pytest.raises(AppError) as exc:
             await compile_task(ImageSpecService(ImageSpecRepository(session)), task, PromptLanguage.CHINESE)
@@ -121,12 +121,12 @@ async def test_generation_consumes_prepared_language_without_converting_again(tm
     BatchShotPlanner.translations, BatchShotPlanner.fail_translation = [], False
     spec_service = ImageSpecService(ImageSpecRepository(session))
     _prepared = [item async for item in spec_service.stream_compile_task(
-        task_id=task.id, page_ids=[pages[1].id], style_profile_id=None,
+        task_id=task.id, page_ids=[pages[1].id],
         shot_planner_preset_id=None, negative_prompt_preset_id=None,
-        generation_mode=GenerationMode.FINAL, prompt_language=language,
+        prompt_language=language,
     )]
     BatchShotPlanner.fail_translation = True
-    common = dict(tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL)
+    common = dict(tool_preset_id=preset.id)
     stream = service.stream_generate_for_page(page_id=pages[1].id, **common) if single_page else service.stream_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **common)
     events = [item async for item in stream]
     assert not any(event.startswith("preparation_") for event, _ in events)
@@ -142,7 +142,7 @@ async def test_generation_consumes_prepared_language_without_converting_again(tm
         assert "reference sources" not in spec["prompt"]["positive"]
     assert spec["prompt"]["negative"] == TRANSLATIONS[language]["negative_natural_language_text"]
     # 冻结输入重复准备不会追加说明或重新翻译。
-    assert prepare_renderer_spec(spec, preset, GenerationMode.FINAL) == spec
+    assert prepare_renderer_spec(spec, preset) == spec
     session.close()
 
 

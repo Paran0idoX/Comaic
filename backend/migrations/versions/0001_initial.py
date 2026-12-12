@@ -2,7 +2,7 @@
 
 Revision ID: 0001_initial
 Revises: 
-Create Date: 2026-12-12 20:11:17.090185
+Create Date: 2026-12-12 20:46:15.925902
 """
 
 from collections.abc import Sequence
@@ -118,7 +118,6 @@ def upgrade() -> None:
     sa.Column('seed', sa.Integer(), nullable=True),
     sa.Column('seed_applied', sa.Boolean(), nullable=False),
     sa.Column('seed_strategy', sa.Enum('per_page', 'shared_candidate', name='seedstrategy', native_enum=False), nullable=False),
-    sa.Column('generation_mode', sa.Enum('preview', 'final', name='generationmode', native_enum=False), nullable=False),
     sa.Column('status', sa.Enum('pending', 'queued', 'running', 'succeeded', 'failed', name='generationrunstatus', native_enum=False), nullable=False),
     sa.Column('external_request_id', sa.String(length=255), nullable=True),
     sa.Column('workflow_json', sa.Text(), nullable=True),
@@ -159,7 +158,6 @@ def upgrade() -> None:
     sa.Column('tool_preset_id', sa.Integer(), nullable=True),
     sa.Column('parent_task_id', sa.Integer(), nullable=True),
     sa.Column('task_kind', sa.Enum('legacy', 'batch', 'page', name='generationtaskkind', native_enum=False), nullable=False),
-    sa.Column('generation_mode', sa.Enum('preview', 'final', name='generationmode', native_enum=False), nullable=True),
     sa.Column('seed_strategy', sa.Enum('per_page', 'shared_candidate', name='seedstrategy', native_enum=False), nullable=True),
     sa.Column('candidate_count', sa.Integer(), nullable=False),
     sa.Column('comfy_prompt_id', sa.String(length=255), nullable=True),
@@ -177,7 +175,6 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id', name=op.f('pk_generation_task'))
     )
     with op.batch_alter_table('generation_task', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_generation_task_generation_mode'), ['generation_mode'], unique=False)
         batch_op.create_index(batch_op.f('ix_generation_task_parent_task_id'), ['parent_task_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_generation_task_project_id'), ['project_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_generation_task_script_task_id'), ['script_task_id'], unique=False)
@@ -195,12 +192,6 @@ def upgrade() -> None:
     sa.Column('bindings_json', sa.Text(), nullable=False),
     sa.Column('comfy_base_url', sa.String(length=1024), nullable=True),
     sa.Column('workflow_json', sa.Text(), nullable=True),
-    sa.Column('positive_node_id', sa.String(length=255), nullable=True),
-    sa.Column('positive_input_name', sa.String(length=255), nullable=True),
-    sa.Column('negative_node_id', sa.String(length=255), nullable=True),
-    sa.Column('negative_input_name', sa.String(length=255), nullable=True),
-    sa.Column('seed_node_id', sa.String(length=255), nullable=True),
-    sa.Column('seed_input_name', sa.String(length=255), nullable=True),
     sa.Column('api_base_url', sa.String(length=1024), nullable=True),
     sa.Column('endpoint_path', sa.String(length=255), nullable=True),
     sa.Column('api_key', sa.Text(), nullable=True),
@@ -237,12 +228,10 @@ def upgrade() -> None:
     op.create_table('image_spec',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('page_id', sa.Integer(), nullable=False),
-    sa.Column('snapshot_id', sa.Integer(), nullable=False),
     sa.Column('shot_plan_id', sa.Integer(), nullable=False),
+    sa.Column('context_hash', sa.String(length=64), nullable=False),
     sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
-    sa.Column('style_profile_id', sa.Integer(), nullable=True),
     sa.Column('negative_prompt_preset_id', sa.Integer(), nullable=True),
-    sa.Column('generation_mode', sa.Enum('preview', 'final', name='generationmode', native_enum=False), nullable=False),
     sa.Column('spec_json', sa.Text(), nullable=False),
     sa.Column('positive_prompt', sa.Text(), nullable=False),
     sa.Column('negative_prompt', sa.Text(), nullable=False),
@@ -256,16 +245,13 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['negative_prompt_preset_id'], ['image_prompt_preset.id'], name=op.f('fk_image_spec_negative_prompt_preset_id_image_prompt_preset')),
     sa.ForeignKeyConstraint(['page_id'], ['comic_page.id'], name=op.f('fk_image_spec_page_id_comic_page')),
     sa.ForeignKeyConstraint(['shot_plan_id'], ['page_shot_plan.id'], name=op.f('fk_image_spec_shot_plan_id_page_shot_plan')),
-    sa.ForeignKeyConstraint(['snapshot_id'], ['visual_state_snapshot.id'], name=op.f('fk_image_spec_snapshot_id_visual_state_snapshot')),
-    sa.ForeignKeyConstraint(['style_profile_id'], ['style_profile.id'], name=op.f('fk_image_spec_style_profile_id_style_profile')),
     sa.PrimaryKeyConstraint('id', name=op.f('pk_image_spec'))
     )
     with op.batch_alter_table('image_spec', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_image_spec_generation_mode'), ['generation_mode'], unique=False)
+        batch_op.create_index(batch_op.f('ix_image_spec_context_hash'), ['context_hash'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_page_id'), ['page_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_prompt_type'), ['prompt_type'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_shot_plan_id'), ['shot_plan_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_image_spec_snapshot_id'), ['snapshot_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_source_hash'), ['source_hash'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_spec_hash'), ['spec_hash'], unique=False)
 
@@ -303,7 +289,8 @@ def upgrade() -> None:
     op.create_table('page_shot_plan',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('page_id', sa.Integer(), nullable=False),
-    sa.Column('snapshot_id', sa.Integer(), nullable=False),
+    sa.Column('context_json', sa.Text(), nullable=False),
+    sa.Column('context_hash', sa.String(length=64), nullable=False),
     sa.Column('planner_preset_id', sa.Integer(), nullable=True),
     sa.Column('plan_json', sa.Text(), nullable=False),
     sa.Column('plan_hash', sa.String(length=64), nullable=False),
@@ -312,13 +299,12 @@ def upgrade() -> None:
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.ForeignKeyConstraint(['page_id'], ['comic_page.id'], name=op.f('fk_page_shot_plan_page_id_comic_page')),
     sa.ForeignKeyConstraint(['planner_preset_id'], ['image_prompt_preset.id'], name=op.f('fk_page_shot_plan_planner_preset_id_image_prompt_preset')),
-    sa.ForeignKeyConstraint(['snapshot_id'], ['visual_state_snapshot.id'], name=op.f('fk_page_shot_plan_snapshot_id_visual_state_snapshot')),
     sa.PrimaryKeyConstraint('id', name=op.f('pk_page_shot_plan'))
     )
     with op.batch_alter_table('page_shot_plan', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_page_shot_plan_context_hash'), ['context_hash'], unique=False)
         batch_op.create_index(batch_op.f('ix_page_shot_plan_page_id'), ['page_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_page_shot_plan_plan_hash'), ['plan_hash'], unique=False)
-        batch_op.create_index(batch_op.f('ix_page_shot_plan_snapshot_id'), ['snapshot_id'], unique=False)
 
     op.create_table('scene_visual_version',
     sa.Column('id', sa.Integer(), nullable=False),
@@ -372,26 +358,6 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_script_scene_scene_key'), ['scene_key'], unique=False)
         batch_op.create_index(batch_op.f('ix_script_scene_task_id'), ['task_id'], unique=False)
 
-    op.create_table('visual_state_snapshot',
-    sa.Column('id', sa.Integer(), nullable=False),
-    sa.Column('compilation_id', sa.Integer(), nullable=False),
-    sa.Column('page_id', sa.Integer(), nullable=False),
-    sa.Column('scene_visual_version_id', sa.Integer(), nullable=True),
-    sa.Column('state_json', sa.Text(), nullable=False),
-    sa.Column('state_hash', sa.String(length=64), nullable=False),
-    sa.Column('warnings_json', sa.Text(), nullable=False),
-    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['compilation_id'], ['continuity_compilation.id'], name=op.f('fk_visual_state_snapshot_compilation_id_continuity_compilation')),
-    sa.ForeignKeyConstraint(['page_id'], ['comic_page.id'], name=op.f('fk_visual_state_snapshot_page_id_comic_page')),
-    sa.ForeignKeyConstraint(['scene_visual_version_id'], ['scene_visual_version.id'], name=op.f('fk_visual_state_snapshot_scene_visual_version_id_scene_visual_version')),
-    sa.PrimaryKeyConstraint('id', name=op.f('pk_visual_state_snapshot')),
-    sa.UniqueConstraint('compilation_id', 'page_id', name='uq_snapshot_compilation_page')
-    )
-    with op.batch_alter_table('visual_state_snapshot', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_visual_state_snapshot_compilation_id'), ['compilation_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_visual_state_snapshot_page_id'), ['page_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_visual_state_snapshot_state_hash'), ['state_hash'], unique=False)
-
     op.create_table('conversation_session',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('project_id', sa.Integer(), nullable=False),
@@ -409,10 +375,9 @@ def upgrade() -> None:
     op.create_table('reference_subject',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('project_id', sa.Integer(), nullable=False),
-    sa.Column('entity_type', sa.Enum('character', 'outfit', 'scene', 'style', 'prop', 'control', name='visualentitytype', native_enum=False), nullable=False),
+    sa.Column('entity_type', sa.Enum('character', 'outfit', 'scene', 'prop', 'control', name='visualentitytype', native_enum=False), nullable=False),
     sa.Column('key', sa.String(length=120), nullable=False),
     sa.Column('name', sa.String(length=255), nullable=False),
-    sa.Column('scene_definition_version', sa.Integer(), server_default='1', nullable=False),
     sa.Column('description', sa.Text(), nullable=False),
     sa.Column('negative_constraints', sa.Text(), nullable=False),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -443,31 +408,6 @@ def upgrade() -> None:
     )
     with op.batch_alter_table('reference_visual_profile', schema=None) as batch_op:
         batch_op.create_index(batch_op.f('ix_reference_visual_profile_project_id'), ['project_id'], unique=False)
-
-    op.create_table('style_profile',
-    sa.Column('id', sa.Integer(), nullable=False),
-    sa.Column('project_id', sa.Integer(), nullable=False),
-    sa.Column('key', sa.String(length=120), nullable=False),
-    sa.Column('version', sa.Integer(), nullable=False),
-    sa.Column('name', sa.String(length=255), nullable=False),
-    sa.Column('positive_tag', sa.Text(), nullable=False),
-    sa.Column('negative_tag', sa.Text(), nullable=False),
-    sa.Column('positive_natural_language', sa.Text(), nullable=False),
-    sa.Column('negative_natural_language', sa.Text(), nullable=False),
-    sa.Column('color_palette_json', sa.Text(), nullable=False),
-    sa.Column('lighting', sa.Text(), nullable=False),
-    sa.Column('status', sa.Enum('draft', 'approved', 'archived', 'deleted', name='approvalstatus', native_enum=False), nullable=False),
-    sa.Column('approved_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
-    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['project_id'], ['comic_project.id'], name=op.f('fk_style_profile_project_id_comic_project')),
-    sa.PrimaryKeyConstraint('id', name=op.f('pk_style_profile')),
-    sa.UniqueConstraint('project_id', 'key', 'version', name='uq_style_project_key_version')
-    )
-    with op.batch_alter_table('style_profile', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_style_profile_key'), ['key'], unique=False)
-        batch_op.create_index(batch_op.f('ix_style_profile_project_id'), ['project_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_style_profile_status'), ['status'], unique=False)
 
     op.create_table('outline_version',
     sa.Column('id', sa.Integer(), nullable=False),
@@ -518,7 +458,6 @@ def upgrade() -> None:
     sa.Column('status', sa.Enum('pending', 'running', 'suspended', 'succeeded', 'failed', name='scriptgenerationtaskstatus', native_enum=False), nullable=False),
     sa.Column('mode', sa.Enum('single', 'batch', name='scriptgenerationmode', native_enum=False), nullable=False),
     sa.Column('total_pages', sa.Integer(), nullable=False),
-    sa.Column('scene_definition_version', sa.Integer(), server_default='1', nullable=False),
     sa.Column('target_page_no', sa.Integer(), nullable=True),
     sa.Column('user_requirement', sa.Text(), nullable=True),
     sa.Column('section_plan', sa.Text(), nullable=True),
@@ -560,27 +499,27 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_consistency_evaluation_task_source_hash'), ['source_hash'], unique=False)
         batch_op.create_index(batch_op.f('ix_consistency_evaluation_task_status'), ['status'], unique=False)
 
-    op.create_table('continuity_compilation',
+    op.create_table('image_spec_compilation',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('script_task_id', sa.Integer(), nullable=False),
     sa.Column('source_hash', sa.String(length=64), nullable=False),
     sa.Column('status', sa.Enum('pending', 'running', 'succeeded', 'failed', name='compilationstatus', native_enum=False), nullable=False),
-    sa.Column('llm_config_id', sa.Integer(), nullable=True),
-    sa.Column('llm_model', sa.String(length=255), nullable=True),
-    sa.Column('prompt_version', sa.String(length=64), nullable=False),
-    sa.Column('reducer_version', sa.String(length=64), nullable=False),
+    sa.Column('total_pages', sa.Integer(), nullable=False),
+    sa.Column('completed_pages', sa.Integer(), nullable=False),
+    sa.Column('total_specs', sa.Integer(), nullable=False),
+    sa.Column('completed_specs', sa.Integer(), nullable=False),
+    sa.Column('failed_pages_json', sa.Text(), nullable=False),
     sa.Column('error_code', sa.String(length=255), nullable=True),
     sa.Column('error_message', sa.Text(), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['llm_config_id'], ['llm_config.id'], name=op.f('fk_continuity_compilation_llm_config_id_llm_config')),
-    sa.ForeignKeyConstraint(['script_task_id'], ['script_generation_task.id'], name=op.f('fk_continuity_compilation_script_task_id_script_generation_task')),
-    sa.PrimaryKeyConstraint('id', name=op.f('pk_continuity_compilation'))
+    sa.ForeignKeyConstraint(['script_task_id'], ['script_generation_task.id'], name=op.f('fk_image_spec_compilation_script_task_id_script_generation_task')),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_image_spec_compilation'))
     )
-    with op.batch_alter_table('continuity_compilation', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_continuity_compilation_script_task_id'), ['script_task_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_continuity_compilation_source_hash'), ['source_hash'], unique=False)
-        batch_op.create_index(batch_op.f('ix_continuity_compilation_status'), ['status'], unique=False)
+    with op.batch_alter_table('image_spec_compilation', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_image_spec_compilation_script_task_id'), ['script_task_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_image_spec_compilation_source_hash'), ['source_hash'], unique=False)
+        batch_op.create_index(batch_op.f('ix_image_spec_compilation_status'), ['status'], unique=False)
 
     op.create_table('outfit_variant',
     sa.Column('id', sa.Integer(), nullable=False),
@@ -652,61 +591,11 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_consistency_evaluation_track_evaluation_task_id'), ['evaluation_task_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_consistency_evaluation_track_status'), ['status'], unique=False)
 
-    op.create_table('continuity_event',
-    sa.Column('id', sa.Integer(), nullable=False),
-    sa.Column('compilation_id', sa.Integer(), nullable=False),
-    sa.Column('page_id', sa.Integer(), nullable=False),
-    sa.Column('sequence_no', sa.Integer(), nullable=False),
-    sa.Column('event_type', sa.Enum('set_hairstyle', 'set_outfit', 'set_accessory', 'set_garment_state', 'set_clothing_condition', 'set_character_condition', 'pick_up_prop', 'drop_prop', 'transfer_prop', 'set_light_state', 'set_door_state', 'set_object_state', 'break_object', 'set_weather', 'advance_time', name='continuityeventtype', native_enum=False), nullable=False),
-    sa.Column('target_type', sa.Enum('character', 'scene', 'prop', name='continuitytargettype', native_enum=False), nullable=False),
-    sa.Column('target_key', sa.String(length=120), nullable=False),
-    sa.Column('timing', sa.Enum('before_page', 'after_page', name='continuityeventtiming', native_enum=False), nullable=False),
-    sa.Column('payload_json', sa.Text(), nullable=False),
-    sa.Column('source', sa.Enum('llm', 'manual', 'system', name='continuityeventsource', native_enum=False), nullable=False),
-    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['compilation_id'], ['continuity_compilation.id'], name=op.f('fk_continuity_event_compilation_id_continuity_compilation')),
-    sa.ForeignKeyConstraint(['page_id'], ['comic_page.id'], name=op.f('fk_continuity_event_page_id_comic_page')),
-    sa.PrimaryKeyConstraint('id', name=op.f('pk_continuity_event')),
-    sa.UniqueConstraint('compilation_id', 'page_id', 'sequence_no', name='uq_continuity_event_compilation_page_sequence')
-    )
-    with op.batch_alter_table('continuity_event', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_continuity_event_compilation_id'), ['compilation_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_continuity_event_event_type'), ['event_type'], unique=False)
-        batch_op.create_index(batch_op.f('ix_continuity_event_page_id'), ['page_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_continuity_event_target_key'), ['target_key'], unique=False)
-
-    op.create_table('image_spec_compilation',
-    sa.Column('id', sa.Integer(), nullable=False),
-    sa.Column('script_task_id', sa.Integer(), nullable=False),
-    sa.Column('continuity_compilation_id', sa.Integer(), nullable=False),
-    sa.Column('source_hash', sa.String(length=64), nullable=False),
-    sa.Column('status', sa.Enum('pending', 'running', 'succeeded', 'failed', name='compilationstatus', native_enum=False), nullable=False),
-    sa.Column('generation_mode', sa.Enum('preview', 'final', name='generationmode', native_enum=False), nullable=False),
-    sa.Column('total_pages', sa.Integer(), nullable=False),
-    sa.Column('completed_pages', sa.Integer(), nullable=False),
-    sa.Column('total_specs', sa.Integer(), nullable=False),
-    sa.Column('completed_specs', sa.Integer(), nullable=False),
-    sa.Column('failed_pages_json', sa.Text(), nullable=False),
-    sa.Column('error_code', sa.String(length=255), nullable=True),
-    sa.Column('error_message', sa.Text(), nullable=True),
-    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['continuity_compilation_id'], ['continuity_compilation.id'], name=op.f('fk_image_spec_compilation_continuity_compilation_id_continuity_compilation')),
-    sa.ForeignKeyConstraint(['script_task_id'], ['script_generation_task.id'], name=op.f('fk_image_spec_compilation_script_task_id_script_generation_task')),
-    sa.PrimaryKeyConstraint('id', name=op.f('pk_image_spec_compilation'))
-    )
-    with op.batch_alter_table('image_spec_compilation', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_image_spec_compilation_continuity_compilation_id'), ['continuity_compilation_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_image_spec_compilation_generation_mode'), ['generation_mode'], unique=False)
-        batch_op.create_index(batch_op.f('ix_image_spec_compilation_script_task_id'), ['script_task_id'], unique=False)
-        batch_op.create_index(batch_op.f('ix_image_spec_compilation_source_hash'), ['source_hash'], unique=False)
-        batch_op.create_index(batch_op.f('ix_image_spec_compilation_status'), ['status'], unique=False)
-
     op.create_table('reference_generation_task',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('project_id', sa.Integer(), nullable=False),
     sa.Column('outline_character_id', sa.Integer(), nullable=True),
-    sa.Column('entity_type', sa.Enum('character', 'outfit', 'scene', 'style', 'prop', 'control', name='visualentitytype', native_enum=False), nullable=False),
+    sa.Column('entity_type', sa.Enum('character', 'outfit', 'scene', 'prop', 'control', name='visualentitytype', native_enum=False), nullable=False),
     sa.Column('entity_id', sa.Integer(), nullable=True),
     sa.Column('entity_key', sa.String(length=120), nullable=True),
     sa.Column('reference_subject_id', sa.Integer(), nullable=True),
@@ -715,7 +604,6 @@ def upgrade() -> None:
     sa.Column('source_asset_ids_json', sa.Text(), nullable=False),
     sa.Column('subject_snapshot_json', sa.Text(), nullable=False),
     sa.Column('tool_preset_id', sa.Integer(), nullable=False),
-    sa.Column('style_profile_id', sa.Integer(), nullable=True),
     sa.Column('status', sa.Enum('pending', 'running', 'suspended', 'succeeded', 'failed', name='generationtaskstatus', native_enum=False), nullable=False),
     sa.Column('candidate_count', sa.Integer(), nullable=False),
     sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
@@ -732,7 +620,6 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['outline_character_id'], ['outline_character.id'], name=op.f('fk_reference_generation_task_outline_character_id_outline_character')),
     sa.ForeignKeyConstraint(['project_id'], ['comic_project.id'], name=op.f('fk_reference_generation_task_project_id_comic_project')),
     sa.ForeignKeyConstraint(['reference_subject_id'], ['reference_subject.id'], name=op.f('fk_reference_generation_task_reference_subject_id_reference_subject')),
-    sa.ForeignKeyConstraint(['style_profile_id'], ['style_profile.id'], name=op.f('fk_reference_generation_task_style_profile_id_style_profile')),
     sa.ForeignKeyConstraint(['tool_preset_id'], ['image_generation_tool_preset.id'], name=op.f('fk_reference_generation_task_tool_preset_id_image_generation_tool_preset')),
     sa.PrimaryKeyConstraint('id', name=op.f('pk_reference_generation_task'))
     )
@@ -743,7 +630,6 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_reference_generation_task_project_id'), ['project_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_reference_generation_task_reference_subject_id'), ['reference_subject_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_reference_generation_task_status'), ['status'], unique=False)
-        batch_op.create_index(batch_op.f('ix_reference_generation_task_style_profile_id'), ['style_profile_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_reference_generation_task_tool_preset_id'), ['tool_preset_id'], unique=False)
 
     op.create_table('script_character',
@@ -778,12 +664,12 @@ def upgrade() -> None:
     op.create_table('visual_asset',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('project_id', sa.Integer(), nullable=False),
-    sa.Column('entity_type', sa.Enum('character', 'outfit', 'scene', 'style', 'prop', 'control', name='visualentitytype', native_enum=False), nullable=False),
+    sa.Column('entity_type', sa.Enum('character', 'outfit', 'scene', 'prop', 'control', name='visualentitytype', native_enum=False), nullable=False),
     sa.Column('entity_id', sa.Integer(), nullable=True),
     sa.Column('entity_key', sa.String(length=120), nullable=True),
     sa.Column('reference_subject_id', sa.Integer(), nullable=True),
     sa.Column('outfit_variant_id', sa.Integer(), nullable=True),
-    sa.Column('role', sa.Enum('identity_face', 'identity_half_body', 'identity_full_body', 'identity_side', 'identity_back', 'outfit_front', 'outfit_back', 'outfit_detail', 'scene_master', 'style_reference', 'prop_reference', 'pose', 'depth', 'canny', 'lineart', 'segmentation', 'mask', 'lora', name='visualassetrole', native_enum=False), nullable=False),
+    sa.Column('role', sa.Enum('identity_face', 'identity_full_body', 'identity_side', 'identity_back', 'outfit_front', 'outfit_back', 'outfit_detail', 'scene_master', 'prop_reference', 'pose', 'depth', 'canny', 'lineart', 'segmentation', 'mask', name='visualassetrole', native_enum=False), nullable=False),
     sa.Column('storage_kind', sa.Enum('local_file', 'renderer_locator', name='visualassetstoragekind', native_enum=False), nullable=False),
     sa.Column('local_path', sa.Text(), nullable=True),
     sa.Column('renderer_locator', sa.Text(), nullable=True),
@@ -832,7 +718,7 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('task_id', sa.Integer(), nullable=False),
     sa.Column('candidate_index', sa.Integer(), nullable=False),
-    sa.Column('role', sa.Enum('identity_face', 'identity_half_body', 'identity_full_body', 'identity_side', 'identity_back', 'outfit_front', 'outfit_back', 'outfit_detail', 'scene_master', 'style_reference', 'prop_reference', 'pose', 'depth', 'canny', 'lineart', 'segmentation', 'mask', 'lora', name='visualassetrole', native_enum=False), nullable=False),
+    sa.Column('role', sa.Enum('identity_face', 'identity_full_body', 'identity_side', 'identity_back', 'outfit_front', 'outfit_back', 'outfit_detail', 'scene_master', 'prop_reference', 'pose', 'depth', 'canny', 'lineart', 'segmentation', 'mask', name='visualassetrole', native_enum=False), nullable=False),
     sa.Column('seed', sa.Integer(), nullable=False),
     sa.Column('provider', sa.Enum('comfyui', 'openai_images_compatible', name='imagegenerationprovider', native_enum=False), nullable=False),
     sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
@@ -927,7 +813,6 @@ def downgrade() -> None:
     op.drop_table('script_character')
     with op.batch_alter_table('reference_generation_task', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_reference_generation_task_tool_preset_id'))
-        batch_op.drop_index(batch_op.f('ix_reference_generation_task_style_profile_id'))
         batch_op.drop_index(batch_op.f('ix_reference_generation_task_status'))
         batch_op.drop_index(batch_op.f('ix_reference_generation_task_reference_subject_id'))
         batch_op.drop_index(batch_op.f('ix_reference_generation_task_project_id'))
@@ -936,21 +821,6 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_reference_generation_task_entity_type'))
 
     op.drop_table('reference_generation_task')
-    with op.batch_alter_table('image_spec_compilation', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_status'))
-        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_source_hash'))
-        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_script_task_id'))
-        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_generation_mode'))
-        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_continuity_compilation_id'))
-
-    op.drop_table('image_spec_compilation')
-    with op.batch_alter_table('continuity_event', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_continuity_event_target_key'))
-        batch_op.drop_index(batch_op.f('ix_continuity_event_page_id'))
-        batch_op.drop_index(batch_op.f('ix_continuity_event_event_type'))
-        batch_op.drop_index(batch_op.f('ix_continuity_event_compilation_id'))
-
-    op.drop_table('continuity_event')
     with op.batch_alter_table('consistency_evaluation_track', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_consistency_evaluation_track_status'))
         batch_op.drop_index(batch_op.f('ix_consistency_evaluation_track_evaluation_task_id'))
@@ -967,12 +837,12 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_outfit_variant_key'))
 
     op.drop_table('outfit_variant')
-    with op.batch_alter_table('continuity_compilation', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_continuity_compilation_status'))
-        batch_op.drop_index(batch_op.f('ix_continuity_compilation_source_hash'))
-        batch_op.drop_index(batch_op.f('ix_continuity_compilation_script_task_id'))
+    with op.batch_alter_table('image_spec_compilation', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_status'))
+        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_source_hash'))
+        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_script_task_id'))
 
-    op.drop_table('continuity_compilation')
+    op.drop_table('image_spec_compilation')
     with op.batch_alter_table('consistency_evaluation_task', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_consistency_evaluation_task_status'))
         batch_op.drop_index(batch_op.f('ix_consistency_evaluation_task_source_hash'))
@@ -995,12 +865,6 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_outline_version_project_id'))
 
     op.drop_table('outline_version')
-    with op.batch_alter_table('style_profile', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_style_profile_status'))
-        batch_op.drop_index(batch_op.f('ix_style_profile_project_id'))
-        batch_op.drop_index(batch_op.f('ix_style_profile_key'))
-
-    op.drop_table('style_profile')
     with op.batch_alter_table('reference_visual_profile', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_reference_visual_profile_project_id'))
 
@@ -1016,12 +880,6 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_conversation_session_project_id'))
 
     op.drop_table('conversation_session')
-    with op.batch_alter_table('visual_state_snapshot', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_visual_state_snapshot_state_hash'))
-        batch_op.drop_index(batch_op.f('ix_visual_state_snapshot_page_id'))
-        batch_op.drop_index(batch_op.f('ix_visual_state_snapshot_compilation_id'))
-
-    op.drop_table('visual_state_snapshot')
     with op.batch_alter_table('script_scene', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_script_scene_task_id'))
         batch_op.drop_index(batch_op.f('ix_script_scene_scene_key'))
@@ -1035,9 +893,9 @@ def downgrade() -> None:
 
     op.drop_table('scene_visual_version')
     with op.batch_alter_table('page_shot_plan', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_page_shot_plan_snapshot_id'))
         batch_op.drop_index(batch_op.f('ix_page_shot_plan_plan_hash'))
         batch_op.drop_index(batch_op.f('ix_page_shot_plan_page_id'))
+        batch_op.drop_index(batch_op.f('ix_page_shot_plan_context_hash'))
 
     op.drop_table('page_shot_plan')
     with op.batch_alter_table('llm_config', schema=None) as batch_op:
@@ -1048,11 +906,10 @@ def downgrade() -> None:
     with op.batch_alter_table('image_spec', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_image_spec_spec_hash'))
         batch_op.drop_index(batch_op.f('ix_image_spec_source_hash'))
-        batch_op.drop_index(batch_op.f('ix_image_spec_snapshot_id'))
         batch_op.drop_index(batch_op.f('ix_image_spec_shot_plan_id'))
         batch_op.drop_index(batch_op.f('ix_image_spec_prompt_type'))
         batch_op.drop_index(batch_op.f('ix_image_spec_page_id'))
-        batch_op.drop_index(batch_op.f('ix_image_spec_generation_mode'))
+        batch_op.drop_index(batch_op.f('ix_image_spec_context_hash'))
 
     op.drop_table('image_spec')
     with op.batch_alter_table('image_prompt_preset', schema=None) as batch_op:
@@ -1070,7 +927,6 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_generation_task_script_task_id'))
         batch_op.drop_index(batch_op.f('ix_generation_task_project_id'))
         batch_op.drop_index(batch_op.f('ix_generation_task_parent_task_id'))
-        batch_op.drop_index(batch_op.f('ix_generation_task_generation_mode'))
 
     op.drop_table('generation_task')
     with op.batch_alter_table('generation_run', schema=None) as batch_op:

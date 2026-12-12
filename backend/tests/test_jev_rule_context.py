@@ -128,10 +128,6 @@ def test_overlaps_deduplicated_actual_bindings_take_precedence_and_legacy_condit
     assert context['character_baselines'][0]['appearance'] == 'actual identity'
     assert 'page_plan' not in context and 'characters' not in context['section_plan']
     assert 'hidden-baseline' not in json.dumps(state)
-    ctx['pages'][0].pop('scene_conditions')
-    ctx['section_scenes'][0].update(scene_definition_version=1, time_of_day='午夜', weather='暴雨', lighting='月光')
-    legacy = state_for([Source.PAGE_CONDITIONS], ctx)
-    assert legacy['context']['scene_conditions']['weather'] == '暴雨'
     assert 'weather' not in state_for([Source.BOUND_SCENE], ctx)['context']['scenes'][0]
 
 

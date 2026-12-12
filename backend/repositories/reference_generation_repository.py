@@ -20,7 +20,6 @@ from backend.models.comic import (
     ReferenceImage,
     ReferenceSubject,
     SceneVisualVersion,
-    StyleProfile,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -83,9 +82,6 @@ class ReferenceGenerationRepository:
             )
         )
 
-    def get_style(self, style_id: int) -> StyleProfile | None:
-        return self.session.get(StyleProfile, style_id)
-
     def get_tool(self, tool_id: int) -> ImageGenerationToolPreset | None:
         return self.session.get(ImageGenerationToolPreset, tool_id)
 
@@ -95,7 +91,6 @@ class ReferenceGenerationRepository:
         project_id: int,
         character_id: int | None,
         tool: ImageGenerationToolPreset,
-        style_profile_id: int | None,
         candidate_count: int,
         prompts: dict[str, dict[str, str]],
         seeds: list[int],
@@ -122,7 +117,6 @@ class ReferenceGenerationRepository:
             source_asset_ids_json=canonical_json(source_asset_ids or []),
             subject_snapshot_json=canonical_json(subject_snapshot or {}),
             tool_preset_id=tool.id,
-            style_profile_id=style_profile_id,
             status=GenerationTaskStatus.PENDING,
             candidate_count=candidate_count,
             prompt_type=tool.prompt_type,
@@ -182,7 +176,6 @@ class ReferenceGenerationRepository:
             .options(
                 selectinload(ReferenceGenerationTask.outline_character),
                 selectinload(ReferenceGenerationTask.tool_preset),
-                selectinload(ReferenceGenerationTask.style_profile),
                 selectinload(ReferenceGenerationTask.runs).selectinload(
                     ReferenceGenerationRun.images
                 ),
@@ -198,7 +191,6 @@ class ReferenceGenerationRepository:
             .options(
                 selectinload(ReferenceGenerationTask.outline_character),
                 selectinload(ReferenceGenerationTask.tool_preset),
-                selectinload(ReferenceGenerationTask.style_profile),
                 selectinload(ReferenceGenerationTask.runs).selectinload(
                     ReferenceGenerationRun.images
                 ),

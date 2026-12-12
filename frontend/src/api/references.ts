@@ -10,8 +10,6 @@ export type ReferenceRole = Extract<
   VisualAssetRole,
   'identity_face' | 'identity_full_body' | 'identity_side' | 'identity_back' | 'scene_master' | 'prop_reference'
 >
-// 已保存任务的历史用途仍可展示，不能用于创建新任务。
-export type HistoricalReferenceRole = ReferenceRole | 'identity_half_body'
 export type ReferenceSize = { width: number; height: number }
 
 export type ReferenceCharacter = {
@@ -41,7 +39,7 @@ export type ReferenceImage = {
 export type ReferenceRun = {
   id: number
   candidate_index: number
-  role: HistoricalReferenceRole
+  role: ReferenceRole
   seed: number
   provider: 'comfyui' | 'openai_images_compatible'
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
@@ -66,7 +64,7 @@ export type ReferenceCandidateSet = {
   status: 'pending' | 'running' | 'succeeded' | 'failed'
   review_status?: 'draft' | 'approved' | 'archived'
   complete?: boolean
-  roles: Partial<Record<HistoricalReferenceRole, ReferenceRun>>
+  roles: Partial<Record<ReferenceRole, ReferenceRun>>
 }
 
 export type VisualFact = {
@@ -100,7 +98,6 @@ export type ReferenceSubject = {
   entity_type: 'scene' | 'prop'
   key: string
   name: string
-  scene_definition_version?: number
   description: string
   negative_constraints: string
   created_at: string
@@ -149,14 +146,13 @@ export type ReferenceTask = {
   subject_name: string
   tool_preset_id: number
   tool_name: string
-  style_profile_id?: number | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'suspended'
   candidate_count: number
-  selected_roles: HistoricalReferenceRole[]
+  selected_roles: ReferenceRole[]
   source_asset_ids: number[]
   sizes?: Partial<Record<ReferenceRole, ReferenceSize>>
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
-  prompts: Partial<Record<HistoricalReferenceRole, ReferencePromptPair>>
+  prompts: Partial<Record<ReferenceRole, ReferencePromptPair>>
   progress: { completed?: number; failed?: number; total?: number }
   approved_candidate_index?: number | null
   error_code: string | null

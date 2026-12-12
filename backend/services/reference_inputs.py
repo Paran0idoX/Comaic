@@ -8,7 +8,7 @@ from typing import Any
 
 from backend.models.comic import ImageGenerationToolPreset
 from backend.i18n.errors import AppError
-from backend.models.enums import GenerationMode, ImageGenerationProvider, ImagePromptType
+from backend.models.enums import ImageGenerationProvider, ImagePromptType
 from backend.services.workflow_compiler import parse_bindings, parse_capabilities
 from backend.services.reference_prompt_service import apply_reference_prompt
 
@@ -53,8 +53,12 @@ def _freeze_render_dimensions(spec: dict[str, Any], preset: ImageGenerationToolP
         render[field] = value
 
 
-def prepare_renderer_spec(spec: dict[str, Any], preset: ImageGenerationToolPreset,
-                          mode: GenerationMode) -> dict[str, Any]:
+def prepare_renderer_spec(
+    spec: dict[str, Any],
+    preset: ImageGenerationToolPreset,
+    *,
+    strict_capacity: bool = False,
+) -> dict[str, Any]:
     """按工具容量冻结实际传图；被选中文件无效时在上传和提交前失败。"""
     result = deepcopy(spec)
     if result.get("reference_inputs"):
@@ -95,7 +99,7 @@ def prepare_renderer_spec(spec: dict[str, Any], preset: ImageGenerationToolPrese
         seen.add(identity)
         valid.append(item)
     primaries = [item for item in valid if item.get("is_primary", True)]
-    if mode == GenerationMode.FINAL and len(primaries) > capacity:
+    if strict_capacity and len(primaries) > capacity:
         raise AppError("reference.input.capacity_exceeded", params={"capacity": capacity, "required": len(primaries)})
     # 先为各对象主参考保留位置，辅助图片不能挤掉场景或普通可见物品。
     ranked = sorted(enumerate(valid), key=lambda pair: (
@@ -132,8 +136,11 @@ def prepare_renderer_spec(spec: dict[str, Any], preset: ImageGenerationToolPrese
     return result
 
 
-def validate_renderer_spec(spec: dict[str, Any], preset: ImageGenerationToolPreset,
-                           mode: GenerationMode, seed: int = 0) -> None:
+def validate_renderer_spec(
+    spec: dict[str, Any],
+    preset: ImageGenerationToolPreset,
+    seed: int = 0,
+) -> None:
     """整批生成先检查文件和工具配置，无法提交的输入保持零上传、零提交。"""
     from backend.services.workflow_compiler import WorkflowCompiler
     preset = frozen_preset(preset, spec)
@@ -172,9 +179,13 @@ def validate_renderer_spec(spec: dict[str, Any], preset: ImageGenerationToolPres
                 for child in value:
                     mark_upload_names(child)
         mark_upload_names(checked)
-        compiled = WorkflowCompiler().compile(workflow=json.loads(preset.workflow_json or "{}"), spec=checked,
-                                              seed=seed, capabilities=parse_capabilities(preset.capabilities_json),
-                                              bindings=bindings, mode=mode)
+        compiled = WorkflowCompiler().compile(
+            workflow=json.loads(preset.workflow_json or "{}"),
+            spec=checked,
+            seed=seed,
+            capabilities=parse_capabilities(preset.capabilities_json),
+            bindings=bindings,
+        )
         if any(item["code"] == "workflow.binding_source_missing" for item in compiled.degradations):
             raise AppError("reference.input.configuration_invalid")
     else:
@@ -188,19 +199,6 @@ def validate_renderer_spec(spec: dict[str, Any], preset: ImageGenerationToolPres
             protected = {"model", "prompt", "n", config.image_field_name, preset.seed_field_name, preset.negative_prompt_field_name}
             if not isinstance(extra, dict) or protected.intersection(extra):
                 raise AppError("reference.input.configuration_invalid")
-        if mode != GenerationMode.FINAL:
-            return
-        available = {"txt2img"}
-        if (spec.get("reference_inputs") or {}).get("items"):
-            available.add("reference_image")
-            if any(item.get("purpose") == "canvas" for item in spec["reference_inputs"]["items"]):
-                available.add("img2img")
-        if set(spec.get("required_capabilities") or []) - available:
-            raise AppError("workflow.capability_missing")
-        if not preset.seed_field_name:
-            raise AppError("workflow.capability_missing", debug_message="Image API does not expose a seed field")
-        if (spec.get("prompt") or {}).get("negative") and not preset.negative_prompt_field_name:
-            raise AppError("workflow.capability_missing", debug_message="Image API does not expose a negative prompt field")
 
 
 def _validate_file(item: dict[str, Any], *, require_local: bool) -> None:

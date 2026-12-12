@@ -28,7 +28,10 @@ assert '/api/image-generation/batches/{batch_task_id}/continue/stream' in paths
 assert '/api/consistency-evaluations/batches/{batch_task_id}/readiness' in paths
 assert '/api/consistency-evaluations/batches/{batch_task_id}' in paths
 assert '/api/consistency-evaluations/tracks/{track_id}/adopt' in paths
-assert '/api/consistency-evaluations/script-tasks/{script_task_id}/gate' in paths
+assert '/api/consistency-evaluations/script-tasks/{script_task_id}/gate' not in paths
+assert '/api/image-generation/workflows' not in paths
+assert '/api/visual-settings/projects/{project_id}/styles' not in paths
+assert '/api/image-specs/script-tasks/{task_id}/continuity' not in paths
 assert '/api/settings/consistency-evaluation' in paths
 assert '/api/visual-settings/outline-characters/{character_id}/visual-type' in paths
 assert '/api/references/projects/{project_id}/prompt-preview' in paths
@@ -50,9 +53,14 @@ async def smoke():
         assert health() == {'status': 'ok'}
         inspector = inspect(get_engine())
         assert 'model_profile' not in inspector.get_table_names()
+        assert {'style_profile', 'continuity_compilation', 'continuity_event', 'visual_state_snapshot'}.isdisjoint(inspector.get_table_names())
         spec_columns = {item['name'] for item in inspector.get_columns('image_spec')}
         assert 'prompt_type' in spec_columns
+        assert 'context_hash' in spec_columns
         assert 'model_profile_id' not in spec_columns
+        assert 'generation_mode' not in spec_columns
+        assert 'style_profile_id' not in spec_columns
+        assert 'snapshot_id' not in spec_columns
         evaluation_columns = {
             item['name'] for item in inspector.get_columns('consistency_evaluation_task')
         }
@@ -63,13 +71,13 @@ async def smoke():
         assert {
             'outline_character_id',
             'tool_preset_id',
-            'style_profile_id',
             'candidate_count',
             'prompt_snapshot_json',
             'progress_json',
             'heartbeat_at',
             'approved_candidate_index',
         } <= reference_task_columns
+        assert 'style_profile_id' not in reference_task_columns
 
 asyncio.run(smoke())
 """

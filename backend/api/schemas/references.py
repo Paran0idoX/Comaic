@@ -55,7 +55,6 @@ class ReferenceSubjectUpdate(BaseModel):
 class ReferenceSubjectResponse(ReferenceSubjectCreate):
     id: int
     project_id: int
-    scene_definition_version: int = 1
     key: str
     created_at: datetime
     updated_at: datetime
@@ -195,7 +194,6 @@ class ReferenceTaskResponse(BaseModel):
     subject_name: str
     tool_preset_id: int
     tool_name: str
-    style_profile_id: int | None
     status: GenerationTaskStatus
     candidate_count: int
     prompt_type: ImagePromptType

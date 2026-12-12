@@ -58,7 +58,6 @@ export type ScriptSectionListResponse = {
 export type ScriptScene = {
   id: number
   task_id: number
-  scene_definition_version?: number
   reference_subject_id?: number | null
   scene_key: string
   name: string
@@ -174,7 +173,6 @@ export type ScriptTask = {
   outline_version_id: number | null
   status: string
   mode: string
-  scene_definition_version?: number
   total_pages: number
   target_page_no: number | null
   user_requirement: string | null

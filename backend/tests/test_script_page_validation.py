@@ -24,6 +24,7 @@ def _visible_character_page(**changes):
         "section_no": 1,
         "page_no": 1,
         "scene_key": "bookshop",
+        "scene_conditions": {"time_of_day": "day", "weather": "clear", "lighting": "daylight", "atmosphere": "quiet"},
         "character_keys": ["lin_cheng"],
         "summary": "林澄进入旧书店。",
         "characters": (
@@ -263,7 +264,7 @@ async def test_single_page_generation_saves_supervisor_passed_status(monkeypatch
     monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **_kw: Planner())
     monkeypatch.setattr(service, "_neutral_scene_catalog", lambda _project_id: [])
     monkeypatch.setattr(service, "_section_visual_context", lambda **_kwargs: {
-        "scenes": [{"scene_key": "single_scene", "scene_definition_version": 2}],
+        "scenes": [{"scene_key": "single_scene"}],
         "characters": [{"character_key": "hero", "name": "hero"}],
         "page_plan": page_plan,
     })

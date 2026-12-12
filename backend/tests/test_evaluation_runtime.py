@@ -239,7 +239,7 @@ def test_cross_csd_compares_each_page_with_approved_references_not_track_images(
                     {
                         "asset_id": 21,
                         "path": "ref-b.png",
-                        "role": "identity_half_body",
+                        "role": "identity_side",
                         "version": 2,
                     }
                 ],

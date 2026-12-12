@@ -32,7 +32,6 @@ from backend.models.enums import (
     ComicPageStatus,
     ConsistencyEvaluationStatus,
     ConsistencyTrackStatus,
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
@@ -219,7 +218,6 @@ def evaluation_fixture(tmp_path: Path):
             script_task_id=script_task.id,
             tool_preset_id=preset.id,
             task_kind=GenerationTaskKind.BATCH,
-            generation_mode=GenerationMode.FINAL,
             seed_strategy=SeedStrategy.SHARED_CANDIDATE,
             candidate_count=1,
             status=GenerationTaskStatus.SUCCEEDED,
@@ -236,7 +234,6 @@ def evaluation_fixture(tmp_path: Path):
                 tool_preset_id=preset.id,
                 parent_task_id=batch.id,
                 task_kind=GenerationTaskKind.PAGE,
-                generation_mode=GenerationMode.FINAL,
                 seed_strategy=SeedStrategy.SHARED_CANDIDATE,
                 candidate_count=1,
                 status=GenerationTaskStatus.SUCCEEDED,
@@ -254,7 +251,6 @@ def evaluation_fixture(tmp_path: Path):
                 candidate_index=1,
                 seed=123,
                 seed_strategy=SeedStrategy.SHARED_CANDIDATE,
-                generation_mode=GenerationMode.FINAL,
                 status=GenerationRunStatus.SUCCEEDED,
             )
             session.add(run)
@@ -436,9 +432,8 @@ def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_sele
     assert json.loads(track.details_json)["reference_baseline"]["reference_count"] == 1
 
     service.adopt_track(track.id)
-    gate = service.script_gate(evaluation_fixture["script_task_id"])
-    assert gate["passed"] is True
-    assert gate["track_id"] is None
+    session = evaluation_fixture["session"]
+    assert all(page.selected_image_id is not None for page in session.query(ComicPage).all())
 
     service.update_config(
         cids_cross_min=0.9,
@@ -448,7 +443,7 @@ def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_sele
         occm_min=70,
         copy_paste_max=0.3,
     )
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
+    assert all(page.selected_image_id is not None for page in session.query(ComicPage).all())
     with pytest.raises(AppError) as exc_info:
         service.adopt_track(track.id)
     assert exc_info.value.code == "consistency.result_stale"
@@ -457,10 +452,6 @@ def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_sele
 def test_optional_reference_batches_can_be_evaluated_and_low_scores_can_be_adopted(evaluation_fixture):
     session = evaluation_fixture["session"]
     batch = session.get(GenerationTask, evaluation_fixture["batch_id"])
-    batch.generation_mode = GenerationMode.PREVIEW
-    for run in session.query(GenerationRun).filter_by(batch_task_id=batch.id):
-        run.generation_mode = GenerationMode.PREVIEW
-    session.commit()
     service = _service(evaluation_fixture, runner=BelowBenchmarkRunner())
     assert service.batch_readiness(batch.id)["ready"]
     task = service.run_task(service.create_task(batch.id).id)
@@ -468,26 +459,9 @@ def test_optional_reference_batches_can_be_evaluated_and_low_scores_can_be_adopt
     track = task.tracks[0]
     assert track.status == ConsistencyTrackStatus.FAILED
     assert not track.passed
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is False
+    assert all(page.selected_image_id is None for page in session.query(ComicPage).all())
     service.adopt_track(track.id)
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
-
-
-def test_manual_selection_completes_without_evaluation_or_a_reference_baseline(evaluation_fixture):
-    session = evaluation_fixture["session"]
-    session.delete(evaluation_fixture["reference"])
-    pages = session.query(ComicPage).all()
-    for page in pages:
-        image = page.images[0]
-        page.selected_image_id = image.id
-        image.is_selected = True
-    session.commit()
-    service = _service(evaluation_fixture)
-    assert not service.batch_readiness(evaluation_fixture["batch_id"])["ready"]
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
-    pages[0].selected_image_id = None
-    session.commit()
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is False
+    assert all(page.selected_image_id is not None for page in session.query(ComicPage).all())
 
 
 def test_failed_evaluation_does_not_invalidate_existing_manual_selection(evaluation_fixture):
@@ -498,7 +472,7 @@ def test_failed_evaluation_does_not_invalidate_existing_manual_selection(evaluat
     service.process_runner = FailingRunner()
     failed = service.run_task(service.create_task(evaluation_fixture["batch_id"]).id)
     assert failed.status == ConsistencyEvaluationStatus.FAILED
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
+    assert all(page.selected_image_id is not None for page in evaluation_fixture["session"].query(ComicPage).all())
 
 
 def test_gate_uses_and_and_skips_only_explicitly_inapplicable_metrics() -> None:

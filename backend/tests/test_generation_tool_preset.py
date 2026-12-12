@@ -15,7 +15,7 @@ class CapturingRepository:
         return SimpleNamespace(**values)
 
 
-def test_explicit_bindings_are_the_truth_for_legacy_node_columns() -> None:
+def test_explicit_bindings_are_persisted_without_legacy_node_columns() -> None:
     repository = CapturingRepository()
     service = ImageGenerationService(repository)
     workflow = {
@@ -36,12 +36,11 @@ def test_explicit_bindings_are_the_truth_for_legacy_node_columns() -> None:
                 {"source": "render.seed", "node_id": "2", "input_name": "seed"},
             ],
         },
-        positive_node_id=None,
-        positive_input_name=None,
     )
 
-    assert repository.values["positive_node_id"] == "1"
-    assert repository.values["positive_input_name"] == "text"
-    assert repository.values["seed_node_id"] == "2"
-    assert repository.values["seed_input_name"] == "seed"
+    bindings = json.loads(repository.values["bindings_json"])["bindings"]
+    assert {"source": "prompt.positive", "node_id": "1", "input_name": "text"} in bindings
+    assert {"source": "render.seed", "node_id": "2", "input_name": "seed"} in bindings
+    assert "positive_node_id" not in repository.values
+    assert "seed_node_id" not in repository.values
     assert repository.values["prompt_type"] == ImagePromptType.HYBRID

@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from backend.models.enums import GenerationMode, ImagePromptType
+from backend.models.enums import ImagePromptType
 from backend.services.image_spec_compilers import (
     HybridImageSpecCompiler,
     NaturalLanguageImageSpecCompiler,
@@ -32,7 +32,6 @@ def _snapshot() -> dict:
                 "accessories": {"description": "red tool belt"},
                 "identity_assets": [
                     {"id": 1, "role": "identity_face", "storage_kind": "local_file"},
-                    {"id": 99, "role": "lora", "storage_kind": "renderer_locator"},
                 ],
             }
         ],
@@ -59,8 +58,8 @@ def test_retired_visual_anchors_do_not_affect_new_specs(prompt_type) -> None:
     legacy["characters"][0]["identity"]["visual_anchors"] = "obsolete identity marker"
     legacy["scene"]["visual_anchors"] = "obsolete scene marker"
     compiler = compiler_for_prompt_type(prompt_type)
-    kwargs = dict(shot_plan=_shot_plan(), style_profile=None, negative_prompts={},
-                  generation_mode=GenerationMode.FINAL, source_hash="retired-field")
+    kwargs = dict(shot_plan=_shot_plan(), negative_prompts={},
+                  source_hash="retired-field")
     expected = compiler.compile(snapshot=snapshot, **kwargs)
     actual = compiler.compile(snapshot=legacy, **kwargs)
     assert actual == expected
@@ -87,21 +86,6 @@ def _shot_plan() -> dict:
     }
 
 
-def _style() -> dict:
-    return {
-        "id": 3,
-        "status": "approved",
-        "positive_tag": "clean anime line art",
-        "negative_tag": "photorealistic",
-        "positive_natural_language": "Use clean graphic line art.",
-        "negative_natural_language": "Do not use photorealistic rendering.",
-        "lighting": "cinematic warm/cool contrast",
-        "assets": [
-            {"id": 4, "role": "style_reference", "storage_kind": "local_file"}
-        ],
-    }
-
-
 @pytest.mark.parametrize(
     "prompt_type",
     [ImagePromptType.TAG, ImagePromptType.NATURAL_LANGUAGE, ImagePromptType.HYBRID],
@@ -113,12 +97,10 @@ def test_compilers_are_deterministic_and_ignore_visual_overrides(
     kwargs = {
         "snapshot": _snapshot(),
         "shot_plan": _shot_plan(),
-        "style_profile": _style(),
         "negative_prompts": {
             "tag": "text, watermark",
             "natural_language": "Avoid text and watermarks.",
         },
-        "generation_mode": GenerationMode.FINAL,
         "source_hash": "source-v1",
     }
     first = compiler.compile(**kwargs)
@@ -130,10 +112,6 @@ def test_compilers_are_deterministic_and_ignore_visual_overrides(
     assert "navy repair coat" in first.positive_prompt
     assert "EVIL OVERRIDE" not in first.positive_prompt
     assert "EVIL OUTFIT" not in first.positive_prompt
-    assert all(
-        asset["role"] != "lora"
-        for asset in first.spec["subjects"][0]["identity_assets"]
-    )
     assert "lora" not in first.required_capabilities
 
 
@@ -141,12 +119,10 @@ def test_three_prompt_types_share_truth_and_hybrid_preserves_both_forms() -> Non
     common = {
         "snapshot": _snapshot(),
         "shot_plan": _shot_plan(),
-        "style_profile": _style(),
         "negative_prompts": {
             "tag": "text",
             "natural_language": "Avoid text.",
         },
-        "generation_mode": GenerationMode.FINAL,
         "source_hash": "same-source",
     }
     tag = TagImageSpecCompiler().compile(**common)
@@ -156,9 +132,7 @@ def test_three_prompt_types_share_truth_and_hybrid_preserves_both_forms() -> Non
     assert tag.positive_prompt != natural.positive_prompt
     assert tag.spec["subjects"] == natural.spec["subjects"] == hybrid.spec["subjects"]
     assert tag.spec["reference_plan"] == natural.spec["reference_plan"] == hybrid.spec["reference_plan"]
-    assert tag.spec["style"] == natural.spec["style"] == hybrid.spec["style"] == {}
-    assert "clean anime line art" not in tag.positive_prompt
-    assert "photorealistic" not in natural.negative_prompt
+    assert "style" not in tag.spec and "style" not in natural.spec and "style" not in hybrid.spec
     assert hybrid.spec["prompt"]["tag_text"] == tag.positive_prompt
     assert hybrid.spec["prompt"]["natural_language_text"] == natural.positive_prompt
     assert hybrid.positive_prompt == f"{natural.positive_prompt}\n{tag.positive_prompt}"
@@ -166,26 +140,16 @@ def test_three_prompt_types_share_truth_and_hybrid_preserves_both_forms() -> Non
     assert "\n" in hybrid.negative_prompt
 
 
-def test_final_rejects_missing_canonical_assets_but_preview_warns() -> None:
+def test_missing_canonical_assets_emits_warning() -> None:
     snapshot = _snapshot()
     snapshot["characters"][0]["identity_assets"] = []
-    kwargs = {
-        "snapshot": snapshot,
-        "shot_plan": _shot_plan(),
-        "style_profile": _style(),
-        "negative_prompts": {"tag": "", "natural_language": ""},
-        "source_hash": "source",
-    }
-    preview = TagImageSpecCompiler().compile(
-        **kwargs,
-        generation_mode=GenerationMode.PREVIEW,
+    compiled = TagImageSpecCompiler().compile(
+        snapshot=snapshot,
+        shot_plan=_shot_plan(),
+        negative_prompts={"tag": "", "natural_language": ""},
+        source_hash="source",
     )
-    assert any(item["code"] == "image_spec.identity_asset_missing" for item in preview.warnings)
-    with pytest.raises(ValueError, match="missing canonical conditions"):
-        TagImageSpecCompiler().compile(
-            **kwargs,
-            generation_mode=GenerationMode.FINAL,
-        )
+    assert any(item["code"] == "image_spec.identity_asset_missing" for item in compiled.warnings)
 
 
 def test_render_text_false_masks_literal_copy_and_enforces_single_frame() -> None:
@@ -198,9 +162,7 @@ def test_render_text_false_masks_literal_copy_and_enforces_single_frame() -> Non
     compiled = NaturalLanguageImageSpecCompiler().compile(
         snapshot=snapshot,
         shot_plan={**shot_plan, "render_text": False},
-        style_profile=_style(),
         negative_prompts={"tag": "", "natural_language": ""},
-        generation_mode=GenerationMode.FINAL,
         source_hash="render-text-false",
     )
 
@@ -232,9 +194,7 @@ def test_render_prompt_mentions_accessory_once_and_uses_only_garment_components(
     compiled = NaturalLanguageImageSpecCompiler().compile(
         snapshot=snapshot,
         shot_plan={**_shot_plan(), "render_text": False},
-        style_profile=_style(),
         negative_prompts={"tag": "", "natural_language": ""},
-        generation_mode=GenerationMode.FINAL,
         source_hash="single-accessory",
     )
 
@@ -254,9 +214,7 @@ def test_back_facing_shot_suppresses_face_description_and_duplicate_view(prompt_
     compiled = compiler_for_prompt_type(prompt_type).compile(
         snapshot=_snapshot(),
         shot_plan={**shot_plan, "render_text": False},
-        style_profile=_style(),
         negative_prompts={"tag": "", "natural_language": ""},
-        generation_mode=GenerationMode.FINAL,
         source_hash="back-facing",
     )
 
@@ -280,9 +238,7 @@ def test_accessory_is_named_once_when_shot_references_same_object_repeatedly() -
     compiled = NaturalLanguageImageSpecCompiler().compile(
         snapshot=snapshot,
         shot_plan={**shot_plan, "render_text": False},
-        style_profile=_style(),
         negative_prompts={"tag": "", "natural_language": ""},
-        generation_mode=GenerationMode.FINAL,
         source_hash="one-accessory-entity",
     )
 
@@ -308,8 +264,8 @@ def test_accessory_rewrite_never_invents_chain_or_moves_an_unhandled_object(prom
     snapshot["characters"][0]["accessories"]["description"] = description
     shot["subjects"][0].update(action=action, pose=pose)
     compiled = compiler_for_prompt_type(prompt_type).compile(
-        snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={},
-        generation_mode=GenerationMode.FINAL, source_hash="preserve-unhandled-accessory",
+        snapshot=snapshot, shot_plan=shot, negative_prompts={},
+        source_hash="preserve-unhandled-accessory",
     )
     assert action in compiled.positive_prompt
     assert pose in compiled.positive_prompt
@@ -328,8 +284,8 @@ def test_handled_chained_watch_does_not_rewrite_other_accessories(prompt_type):
     snapshot["characters"][0]["accessories"]["description"] = "邮包；银色怀表（悬挂在胸前的颈链上）"
     shot["subjects"][0].update(action="从邮包旁托起怀表", pose="一只手打开怀表")
     compiled = compiler_for_prompt_type(prompt_type).compile(
-        snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={},
-        generation_mode=GenerationMode.FINAL, source_hash="one-chained-accessory",
+        snapshot=snapshot, shot_plan=shot, negative_prompts={},
+        source_hash="one-chained-accessory",
     )
     assert "从邮包旁托起同一件已连接配饰" in compiled.positive_prompt
     assert "still-attached chain" in compiled.positive_prompt
@@ -338,7 +294,7 @@ def test_handled_chained_watch_does_not_rewrite_other_accessories(prompt_type):
     assert "邮包" in compiled.spec["subjects"][0]["accessories"]["description"]
 
 
-def test_final_needs_only_page_references_and_does_not_require_outfit_or_style() -> None:
+def test_compiler_needs_only_page_references_and_does_not_require_outfit() -> None:
     snapshot = _snapshot()
     snapshot["characters"][0]["outfit"].pop("variant_id")
     snapshot["characters"][0]["outfit"]["assets"] = []
@@ -346,8 +302,8 @@ def test_final_needs_only_page_references_and_does_not_require_outfit_or_style()
     shot_plan = _shot_plan()
     shot_plan["scene"]["background_visible"] = False
     compiled = NaturalLanguageImageSpecCompiler().compile(
-        snapshot=snapshot, shot_plan=shot_plan, style_profile=None,
-        negative_prompts={}, generation_mode=GenerationMode.FINAL, source_hash="minimum",
+        snapshot=snapshot, shot_plan=shot_plan,
+        negative_prompts={}, source_hash="minimum",
     )
     assert compiled.warnings == []
     assert [item["owner"]["category"] for item in compiled.spec["reference_plan"]["items"]] == ["character"]
@@ -355,7 +311,7 @@ def test_final_needs_only_page_references_and_does_not_require_outfit_or_style()
     assert "dense shelves" not in compiled.positive_prompt
 
 
-def test_explicit_visible_props_drive_prompt_and_strict_readiness() -> None:
+def test_explicit_visible_props_drive_prompt_and_warnings() -> None:
     snapshot = _snapshot()
     snapshot["characters"][0]["held_props"] = ["hidden_key"]
     snapshot["prop_catalog"] = [
@@ -365,15 +321,14 @@ def test_explicit_visible_props_drive_prompt_and_strict_readiness() -> None:
     shot_plan = _shot_plan()
     shot_plan["subjects"][0]["visible_prop_keys"] = []
     shot_plan["scene"]["visible_prop_keys"] = ["red_cube"]
-    common = dict(snapshot=snapshot, shot_plan=shot_plan, style_profile=None, negative_prompts={}, source_hash="props")
-    preview = NaturalLanguageImageSpecCompiler().compile(**common, generation_mode=GenerationMode.PREVIEW)
-    assert "red ceramic cube" in preview.positive_prompt
-    assert "Hidden key" not in preview.positive_prompt
-    assert "holding hidden_key" not in preview.positive_prompt
-    assert "never add a handle" in preview.negative_prompt
-    assert [item["code"] for item in preview.warnings] == ["image_spec.prop_asset_missing"]
-    with pytest.raises(ValueError, match="image_spec.prop_asset_missing"):
-        NaturalLanguageImageSpecCompiler().compile(**common, generation_mode=GenerationMode.FINAL)
+    compiled = NaturalLanguageImageSpecCompiler().compile(
+        snapshot=snapshot, shot_plan=shot_plan, negative_prompts={}, source_hash="props",
+    )
+    assert "red ceramic cube" in compiled.positive_prompt
+    assert "Hidden key" not in compiled.positive_prompt
+    assert "holding hidden_key" not in compiled.positive_prompt
+    assert "never add a handle" in compiled.negative_prompt
+    assert [item["code"] for item in compiled.warnings] == ["image_spec.prop_asset_missing"]
 
 
 def test_multiple_people_do_not_implicitly_require_regional_condition() -> None:
@@ -382,7 +337,7 @@ def test_multiple_people_do_not_implicitly_require_regional_condition() -> None:
     snapshot["characters"].append(second)
     shot_plan = _shot_plan()
     shot_plan["subjects"].append({**shot_plan["subjects"][0], "character_key": "bob"})
-    compiled = TagImageSpecCompiler().compile(snapshot=snapshot, shot_plan=shot_plan, style_profile=None, negative_prompts={}, generation_mode=GenerationMode.FINAL, source_hash="two-people")
+    compiled = TagImageSpecCompiler().compile(snapshot=snapshot, shot_plan=shot_plan, negative_prompts={}, source_hash="two-people")
     assert "regional_condition" not in compiled.required_capabilities
 
 
@@ -417,8 +372,8 @@ def test_current_scene_projection_blocks_static_prop_leaks_but_keeps_environment
     snapshot, shot = _scene_projection_inputs()
     original = deepcopy(snapshot)
     compiled = compiler_for_prompt_type(prompt_type).compile(
-        snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={},
-        generation_mode=GenerationMode.FINAL, source_hash="scene-projection",
+        snapshot=snapshot, shot_plan=shot, negative_prompts={},
+        source_hash="scene-projection",
     )
     assert "violet beacon" not in compiled.positive_prompt.lower()
     for retained in ("arched window", "east stone wall", "oak table", "Warm amber lamplight", "rain", "paintbrush", "sealed opaque case"):
@@ -438,8 +393,8 @@ def test_current_scene_projection_renders_visible_catalog_and_ordinary_props(pro
         framing_notes="The arched window and oak table remain under warm amber light. A violet beacon and an ordinary paintbrush rest on the table.",
     )
     compiled = compiler_for_prompt_type(prompt_type).compile(
-        snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={},
-        generation_mode=GenerationMode.FINAL, source_hash="visible-projection",
+        snapshot=snapshot, shot_plan=shot, negative_prompts={},
+        source_hash="visible-projection",
     )
     assert "a glass violet beacon" in compiled.positive_prompt
     assert "ordinary paintbrush" in compiled.positive_prompt
@@ -453,8 +408,8 @@ def test_hidden_background_does_not_leak_static_lighting_or_scene_objects(prompt
     snapshot, shot = _scene_projection_inputs()
     shot["scene"].update(background_visible=False, framing_notes="Face fills the frame under soft sidelight")
     compiled = compiler_for_prompt_type(prompt_type).compile(
-        snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={},
-        generation_mode=GenerationMode.FINAL, source_hash="background-hidden",
+        snapshot=snapshot, shot_plan=shot, negative_prompts={},
+        source_hash="background-hidden",
     )
     assert "violet beacon" not in compiled.positive_prompt.lower()
     assert "arched window" not in compiled.positive_prompt
@@ -463,7 +418,7 @@ def test_hidden_background_does_not_leak_static_lighting_or_scene_objects(prompt
 
 def test_scene_projection_preserves_shared_forms_and_legacy_compatibility():
     snapshot, shot = _scene_projection_inputs()
-    kwargs = dict(snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={}, generation_mode=GenerationMode.FINAL, source_hash="shared-projection")
+    kwargs = dict(snapshot=snapshot, shot_plan=shot, negative_prompts={}, source_hash="shared-projection")
     tag, natural, hybrid = [compiler_for_prompt_type(kind).compile(**kwargs) for kind in (ImagePromptType.TAG, ImagePromptType.NATURAL_LANGUAGE, ImagePromptType.HYBRID)]
     assert hybrid.positive_prompt == natural.positive_prompt + "\n" + tag.positive_prompt
     assert tag.spec["scene"] == natural.spec["scene"] == hybrid.spec["scene"]
@@ -478,8 +433,8 @@ def test_current_scene_projection_rejects_empty_environment_without_static_fallb
     shot["scene"]["framing_notes"] = " "
     with pytest.raises(ValueError, match="nonempty framing_notes"):
         NaturalLanguageImageSpecCompiler().compile(
-            snapshot=snapshot, shot_plan=shot, style_profile=None, negative_prompts={},
-            generation_mode=GenerationMode.FINAL, source_hash="empty-projection",
+            snapshot=snapshot, shot_plan=shot, negative_prompts={},
+            source_hash="empty-projection",
         )
 
 
@@ -505,7 +460,7 @@ def test_page_local_states_reach_each_prompt_without_changing_stable_description
     second_shot["subjects"][0]["visible_state"] = ""
     second_shot["scene"]["framing_notes"] = "Workshop with dense shelves under warm lamplight; the wooden door is closed"
     compiler = compiler_for_prompt_type(prompt_type)
-    kwargs = dict(snapshot=snapshot, style_profile=None, negative_prompts={}, generation_mode=GenerationMode.FINAL)
+    kwargs = dict(snapshot=snapshot, negative_prompts={})
     first = compiler.compile(**kwargs, shot_plan=first_shot, source_hash="page-one")
     second = compiler.compile(**kwargs, shot_plan=second_shot, source_hash="page-two")
 

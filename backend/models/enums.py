@@ -234,7 +234,6 @@ class WorkflowCapability(str, Enum):
     TXT2IMG = "txt2img"
     IMG2IMG = "img2img"
     REFERENCE_IMAGE = "reference_image"
-    LORA = "lora"
     POSE = "pose"
     DEPTH = "depth"
     CANNY = "canny"
@@ -249,7 +248,6 @@ class VisualEntityType(str, Enum):
     CHARACTER = "character"
     OUTFIT = "outfit"
     SCENE = "scene"
-    STYLE = "style"
     PROP = "prop"
     CONTROL = "control"
 
@@ -258,7 +256,6 @@ class VisualAssetRole(str, Enum):
     """视觉资产在生图条件中的固定用途。"""
 
     IDENTITY_FACE = "identity_face"
-    IDENTITY_HALF_BODY = "identity_half_body"  # 仅解码历史记录，新生成与选图已停用。
     IDENTITY_FULL_BODY = "identity_full_body"
     IDENTITY_SIDE = "identity_side"
     IDENTITY_BACK = "identity_back"
@@ -266,7 +263,6 @@ class VisualAssetRole(str, Enum):
     OUTFIT_BACK = "outfit_back"
     OUTFIT_DETAIL = "outfit_detail"
     SCENE_MASTER = "scene_master"
-    STYLE_REFERENCE = "style_reference"
     PROP_REFERENCE = "prop_reference"
     POSE = "pose"
     DEPTH = "depth"
@@ -274,7 +270,6 @@ class VisualAssetRole(str, Enum):
     LINEART = "lineart"
     SEGMENTATION = "segmentation"
     MASK = "mask"
-    LORA = "lora"
 
 
 class ReferenceSourceMode(str, Enum):
@@ -355,62 +350,12 @@ class ApprovalStatus(str, Enum):
 
 
 class CompilationStatus(str, Enum):
-    """连续性或视觉规格编译状态。"""
+    """视觉规格编译状态。"""
 
     PENDING = "pending"
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
-
-
-class ContinuityEventType(str, Enum):
-    """允许连续性状态机修改的受控事件类型。"""
-
-    SET_HAIRSTYLE = "set_hairstyle"
-    SET_OUTFIT = "set_outfit"
-    SET_ACCESSORY = "set_accessory"
-    SET_GARMENT_STATE = "set_garment_state"
-    SET_CLOTHING_CONDITION = "set_clothing_condition"
-    SET_CHARACTER_CONDITION = "set_character_condition"
-    PICK_UP_PROP = "pick_up_prop"
-    DROP_PROP = "drop_prop"
-    TRANSFER_PROP = "transfer_prop"
-    SET_LIGHT_STATE = "set_light_state"
-    SET_DOOR_STATE = "set_door_state"
-    SET_OBJECT_STATE = "set_object_state"
-    BREAK_OBJECT = "break_object"
-    SET_WEATHER = "set_weather"
-    ADVANCE_TIME = "advance_time"
-
-
-class ContinuityTargetType(str, Enum):
-    """连续性事件的目标类型。"""
-
-    CHARACTER = "character"
-    SCENE = "scene"
-    PROP = "prop"
-
-
-class ContinuityEventTiming(str, Enum):
-    """事件相对于当前页面状态快照的生效时机。"""
-
-    BEFORE_PAGE = "before_page"
-    AFTER_PAGE = "after_page"
-
-
-class ContinuityEventSource(str, Enum):
-    """连续性事件由谁产生。"""
-
-    LLM = "llm"
-    MANUAL = "manual"
-    SYSTEM = "system"
-
-
-class GenerationMode(str, Enum):
-    """图片规格和生成的一致性严格程度。"""
-
-    PREVIEW = "preview"
-    FINAL = "final"
 
 
 class SeedStrategy(str, Enum):

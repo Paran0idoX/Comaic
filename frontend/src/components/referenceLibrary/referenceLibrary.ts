@@ -13,7 +13,6 @@ export type ReferenceOwner = {
   key: string; category: ReferenceCategory; name: string; characterId: number | null
   subjectId: number | null; description: string; negativeConstraints: string
   sceneVersionId?: number | null
-  sceneDefinitionVersion?: number
 }
 
 /** 快速选图只传展示数据和明确的确认目标，弹窗不负责请求或改变素材归属。 */
@@ -44,7 +43,7 @@ export const sameReferenceSlot = (asset: VisualAsset, confirmed: VisualAsset): b
 
 /** 原图按业务归属筛选，避免同名对象或跨项目图片混入；旧资产仍保留原归属。 */
 export const ownerAssets = (assets: VisualAsset[], owner: ReferenceOwner, projectId: number): VisualAsset[] =>
-  assets.filter(asset => asset.role !== 'identity_half_body' && asset.project_id === projectId && asset.status !== 'archived' &&
+  assets.filter(asset => asset.project_id === projectId && asset.status !== 'archived' &&
     (owner.category === 'character'
       ? asset.entity_type === 'character' && asset.entity_id === owner.characterId
       : asset.entity_type === owner.category && asset.reference_subject_id === owner.subjectId &&

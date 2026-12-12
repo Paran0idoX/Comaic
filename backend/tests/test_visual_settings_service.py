@@ -145,20 +145,6 @@ def test_asset_roles_are_validated_without_model_family() -> None:
         )
 
 
-def test_lora_assets_must_live_inside_comfyui_workflows() -> None:
-    service = VisualSettingsService(FakeRepository())
-    with pytest.raises(ValueError, match="inside the ComfyUI workflow"):
-        service.register_renderer_asset(
-            project_id=1,
-            entity_type=VisualEntityType.CHARACTER,
-            entity_id=10,
-            entity_key=None,
-            role=VisualAssetRole.LORA,
-            renderer_locator="identity.safetensors",
-            sha256="a" * 64,
-        )
-
-
 def test_script_visual_settings_create_and_reuse_visual_settings_drafts() -> None:
     session = _session()
     project, outline, _outline_character, task, first_section = _seed_script_context(
@@ -190,11 +176,7 @@ def test_script_visual_settings_create_and_reuse_visual_settings_drafts() -> Non
     assert json.loads(scene_version.landmarks_json) == [
         "潮湿站台、旧木长椅和锈蚀站牌",
     ]
-    assert json.loads(scene_version.lighting_state_json) == {
-        "lighting": "冷白顶灯与远处暖光",
-        "time_of_day": "深夜",
-        "weather": "暴雨",
-    }
+    assert json.loads(scene_version.lighting_state_json) == {}
 
     retry = service._save_section_visual_settings(
         task_id=task.id,

@@ -12,7 +12,7 @@ import requests
 
 from backend.i18n.errors import AppError
 from backend.models.comic import ImageGenerationToolPreset
-from backend.models.enums import GenerationMode, ImageGenerationProvider
+from backend.models.enums import ImageGenerationProvider
 from backend.services.workflow_compiler import (
     WorkflowCompiler,
     parse_bindings,
@@ -46,7 +46,6 @@ class RendererBackend(Protocol):
         *,
         spec: dict[str, Any],
         seed: int,
-        mode: GenerationMode,
     ) -> RendererSubmission: ...
 
     async def wait(
@@ -75,16 +74,15 @@ class ComfyUIBackend:
         *,
         spec: dict[str, Any],
         seed: int,
-        mode: GenerationMode,
     ) -> RendererSubmission:
         if not self.preset.workflow_json:
             raise ValueError("Workflow JSON is required for ComfyUI image generation.")
-        applied_spec = prepare_renderer_spec(spec, self.preset, mode)
+        applied_spec = prepare_renderer_spec(spec, self.preset)
         preset = frozen_preset(self.preset, applied_spec)
         self.client = ComfyUIClient(preset.comfy_base_url) if preset.comfy_base_url and preset.comfy_base_url != self.preset.comfy_base_url else self.client
         bindings = parse_bindings(preset.bindings_json)
         workflow = json.loads(preset.workflow_json)
-        validate_renderer_spec(applied_spec, preset, mode, seed)
+        validate_renderer_spec(applied_spec, preset, seed)
         if applied_spec.get("reference_inputs"):
             # 先用临时名字完成纯本地编译校验，严格失败不会先上传产生副作用。
             await self._resolve_assets(applied_spec["reference_inputs"]["items"], {})
@@ -105,7 +103,6 @@ class ComfyUIBackend:
             seed=seed,
             capabilities=parse_capabilities(preset.capabilities_json),
             bindings=bindings,
-            mode=mode,
         )
         external_id = await asyncio.to_thread(
             self.client.queue_prompt,
@@ -223,9 +220,8 @@ class OpenAIImagesBackend:
         *,
         spec: dict[str, Any],
         seed: int,
-        mode: GenerationMode,
     ) -> RendererSubmission:
-        applied_spec = prepare_renderer_spec(spec, self.preset, mode)
+        applied_spec = prepare_renderer_spec(spec, self.preset)
         preset = frozen_preset(self.preset, applied_spec)
         required = set(applied_spec.get("required_capabilities", []))
         available = {"txt2img"}
@@ -255,11 +251,6 @@ class OpenAIImagesBackend:
                     "code": "workflow.condition_unbound",
                     "message": "Image API does not expose a negative prompt field.",
                 }
-            )
-        if mode == GenerationMode.FINAL and any(item["code"] != "reference.capacity_exceeded" for item in degradations):
-            raise ValueError(
-                "Final prompt-only backend cannot satisfy ImageSpec: "
-                + ", ".join(item["message"] for item in degradations)
             )
         payload = await asyncio.to_thread(self._request, spec=applied_spec, seed=seed)
         external_id = str(payload.get("id") or f"image-api-{uuid4().hex}")

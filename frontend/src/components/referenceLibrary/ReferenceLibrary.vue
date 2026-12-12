@@ -109,23 +109,10 @@ const owners = computed<ReferenceOwner[]>(() => category.value === 'character'
   : subjects.value.filter(subject => subject.project_id === props.projectId && subject.entity_type === category.value).map(subject => ({
     key: `${subject.entity_type}:${subject.id}`, category: subject.entity_type, name: subject.name,
     characterId: null, subjectId: subject.id, description: subject.description, negativeConstraints: subject.negative_constraints,
-    sceneDefinitionVersion: subject.scene_definition_version ?? 1,
   })))
 const selectedOwner = computed(() => owners.value.find(owner => owner.key === selectedOwnerKey.value) ?? null)
-const editingFixedScene = computed(() => subjectForm.entity_type === 'scene' && (editedSubjectId.value === null ||
-  (subjects.value.find(subject => subject.id === editedSubjectId.value)?.scene_definition_version ?? 1) >= 2))
-const sceneScopeOptions = computed(() => {
-  if ((selectedOwner.value?.sceneDefinitionVersion ?? 1) >= 2) return []
-  const subjectId = selectedOwner.value?.subjectId
-  const sceneIds = props.scenes.filter(scene => scene.reference_subject_id === subjectId).map(scene => scene.id)
-  const historicalVersionIds = tasks.value.filter(task => task.entity_type === 'scene' && task.reference_subject_id === subjectId).map(task => task.entity_id)
-  return (props.sceneVersions || []).filter(version => version.project_id === props.projectId &&
-    (sceneIds.includes(version.script_scene_id) || historicalVersionIds.includes(version.id))).map(version => ({
-      id: version.id, status: version.status, label: t('referenceLibrary.sceneVersion', {
-        name: props.scenes.find(scene => scene.id === version.script_scene_id)?.name || selectedOwner.value?.name || '', version: version.version,
-      }) + ` · ${t(`visualSettings.status.${version.status}`)}`,
-    }))
-})
+const editingFixedScene = computed(() => subjectForm.entity_type === 'scene')
+const sceneScopeOptions = computed<Array<{ id: number; status: string; label: string }>>(() => [])
 const sceneScopeAvailable = computed(() => selectedSceneScope.value === 0 || sceneScopeOptions.value.some(option => option.id === selectedSceneScope.value))
 const sceneScopeEditable = computed(() => sceneScopeAvailable.value && !sceneScopeOptions.value.some(option => option.id === selectedSceneScope.value && option.status === 'archived'))
 // 确认接口返回的素材立即用于展示，父页面刷新完成后再交回其素材列表。
@@ -144,7 +131,7 @@ const categoryRoles = (value: ReferenceCategory): ReferenceRole[] => validRefere
 const roleOptions = computed(() => categoryRoles(editorOwner.value?.category ?? category.value))
 const outfitOptions = computed(() => editorOutfits.value.filter(outfit => outfit.outline_character_id === editorOwner.value?.characterId && outfit.status !== 'archived'))
 const ambiguousOutfits = computed(() => editorCurrentOutfitIds.value.length > 1)
-const sourceOptions = computed(() => editorAssets.value.filter(asset => asset.role !== 'identity_half_body' && asset.project_id === editorProjectId.value &&
+const sourceOptions = computed(() => editorAssets.value.filter(asset => asset.project_id === editorProjectId.value &&
   asset.status === 'approved' && (Boolean(asset.local_path) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator)) &&
   ['character', 'scene', 'prop'].includes(asset.entity_type)))
 const autoSource = computed(() => editorOwner.value?.category === 'character' && editorProjectId.value !== null &&
@@ -188,7 +175,7 @@ const canCreate = computed(() => canSubmit.value && selectedSourcesAvailable.val
   (!ambiguousOutfits.value || generateForm.roles.every(role => role === 'identity_face') || generateForm.outfit_variant_id !== null))
 const requestCount = computed(() => generateForm.roles.length * generateForm.candidate_count)
 const boundScenes = computed(() => props.scenes.filter(scene => scene.reference_subject_id === selectedOwner.value?.subjectId))
-const historicalAssets = computed(() => props.assets.filter(asset => ['style', 'control'].includes(asset.entity_type) ||
+const historicalAssets = computed(() => props.assets.filter(asset => asset.entity_type === 'control' ||
   asset.entity_type === 'scene' && !asset.reference_subject_id))
 const locationUnavailable = computed(() => !loading.value && (
   (Number(route.query.character_id) > 0 || Number(route.query.reference_subject_id) > 0) && !selectedOwner.value ||
@@ -209,7 +196,6 @@ const outfitScopeOptions = computed(() => {
 })
 const latestScopedTask = () => scopedTasks.value.find(task => selectedOutfitScope.value >= 0 &&
   (task.outfit_variant_id ?? 0) === selectedOutfitScope.value && taskRoles(task).some(role => role !== 'identity_face')) ?? scopedTasks.value[0]
-const taskHasRetiredRole = (task: ReferenceTask) => taskRoles(task).some(role => role === 'identity_half_body')
 const roleLabel = (role: string) => t(catalog.value.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualSettings.roleLabels.${role}`)
 const statusType = (status: string) => status === 'succeeded' || status === 'approved' ? 'success' : status === 'failed' ? 'danger' : 'info'
 const taskProgress = (task: ReferenceTask) => task.progress.total ? Math.min(100, Math.round(((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total * 100)) : 0
@@ -286,9 +272,7 @@ const applyLocation = () => {
     } else selectedOwnerKey.value = null
   }
   else if (!owners.value.some(owner => owner.key === selectedOwnerKey.value)) selectedOwnerKey.value = owners.value[0]?.key ?? null
-  const exactTask = tasks.value.find(task => task.id === requestedTaskId && task.project_id === props.projectId &&
-    task.entity_type === selectedOwner.value?.category && task.reference_subject_id === selectedOwner.value?.subjectId)
-  selectedSceneScope.value = category.value === 'scene' && (selectedOwner.value?.sceneDefinitionVersion ?? 1) < 2 ? requestedSceneVersionId > 0 ? requestedSceneVersionId : exactTask?.entity_id ?? 0 : 0
+  selectedSceneScope.value = 0
   selectedOutfitScope.value = category.value === 'character' && Number.isInteger(requestedOutfitId) && requestedOutfitId >= 0 ? requestedOutfitId : -1
   selectedTaskId.value = requestedTaskId > 0 ? currentTasks.value.some(task => task.id === requestedTaskId) ? requestedTaskId : null
     : latestScopedTask()?.id ?? null
@@ -345,8 +329,8 @@ const selectOwner = (key: string) => {
   selectedOwnerKey.value = key; selectedSceneScope.value = 0; selectedOutfitScope.value = -1; selectedTaskId.value = currentTasks.value[0]?.id ?? null; bindSceneId.value = null
   return syncLocation(selectedOwner.value)
 }
-const selectSceneScope = (scope: number) => {
-  selectedSceneScope.value = (selectedOwner.value?.sceneDefinitionVersion ?? 1) >= 2 ? 0 : scope; selectedTaskId.value = currentTasks.value[0]?.id ?? null
+const selectSceneScope = () => {
+  selectedSceneScope.value = 0; selectedTaskId.value = currentTasks.value[0]?.id ?? null
   return syncLocation(selectedOwner.value)
 }
 const resetQuickPicker = () => {
@@ -362,7 +346,7 @@ const openQuickPicker = () => {
 const closeQuickPicker = () => { if (!quickConfirming.value) resetQuickPicker() }
 const quickChangeCategory = (value: ReferenceCategory) => { if (!quickConfirming.value && !loading.value && categories.value.includes(value)) return selectCategory(value) }
 const quickChangeOwner = (key: string) => { if (!quickConfirming.value && !loading.value && owners.value.some(owner => owner.key === key)) return selectOwner(key) }
-const quickChangeScope = (scope: number) => { if (!quickConfirming.value && !loading.value && (scope === 0 || sceneScopeOptions.value.some(option => option.id === scope))) return selectSceneScope(scope) }
+const quickChangeScope = (scope: number) => { if (!quickConfirming.value && !loading.value && scope === 0) return selectSceneScope() }
 const quickChangeOutfit = (scope: number) => {
   if (quickConfirming.value || loading.value || category.value !== 'character' ||
     ![-1, 0].includes(scope) && !outfitScopeOptions.value.some(option => option.id === scope)) return
@@ -444,7 +428,6 @@ const saveUpload = async () => {
       const form = new FormData()
       form.append('file', file); form.append('entity_type', owner.category); form.append('role', selection.role); form.append('approve', 'false')
       if (owner.characterId) form.append('entity_id', String(owner.characterId))
-      if (owner.category === 'scene' && (owner.sceneDefinitionVersion ?? 1) < 2 && selection.scene_scope > 0) form.append('entity_id', String(selection.scene_scope))
       if (owner.subjectId) form.append('reference_subject_id', String(owner.subjectId))
       if (selection.outfit_variant_id && selection.role !== 'identity_face') form.append('outfit_variant_id', String(selection.outfit_variant_id))
       await uploadVisualAsset(projectId, form)
@@ -470,7 +453,7 @@ const saveUpload = async () => {
 }
 const requestPayload = (): ReferenceRequest | null => {
   if (!editorOwner.value || generateForm.tool_preset_id === null) return null
-  return { entity_type: editorOwner.value.category, entity_id: editorOwner.value.category === 'scene' ? (editorOwner.value.sceneDefinitionVersion ?? 1) >= 2 ? null : generateForm.scene_scope || null : editorOwner.value.characterId,
+  return { entity_type: editorOwner.value.category, entity_id: editorOwner.value.category === 'scene' ? null : editorOwner.value.characterId,
     reference_subject_id: editorOwner.value.subjectId, outfit_variant_id: generateForm.outfit_variant_id,
     tool_preset_id: generateForm.tool_preset_id, roles: [...generateForm.roles],
     sizes: toolSupportsSize.value ? Object.fromEntries(generateForm.roles.map(role => [role, { ...generateForm.sizes[role]! }])) : {},
@@ -734,10 +717,6 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
           <el-select v-model="bindSceneId" :placeholder="t('referenceLibrary.selectScriptScene')" :aria-label="t('referenceLibrary.selectScriptScene')"><el-option v-for="scene in scenes" :key="scene.id" :value="scene.id" :label="scene.name" /></el-select>
           <el-button :disabled="bindSceneId === null" @click="bindScene">{{ t('referenceLibrary.bind') }}</el-button>
         </div>
-        <div v-if="category === 'scene' && (selectedOwner?.sceneDefinitionVersion ?? 1) < 2" class="scene-scope">
-          <span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span>
-          <el-select :model-value="selectedSceneScope" :aria-label="t('referenceLibrary.sceneScope')" @change="selectSceneScope"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" /><el-option v-for="option in sceneScopeOptions" :key="option.id" :value="option.id" :label="option.label" /></el-select>
-        </div>
         <div v-if="category === 'character'" class="scene-scope">
           <span>{{ t('referenceLibrary.applicability') }}</span>
           <el-select :model-value="selectedOutfitScope" :aria-label="t('referenceLibrary.applicability')" filterable @change="quickChangeOutfit">
@@ -769,7 +748,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
           <template v-if="displayedTask">
             <div class="task-actions"><el-tag :type="statusType(displayedTask.status)">{{ t(`visualSettings.references.status.${displayedTask.status}`) }}</el-tag><span>{{ t('referenceLibrary.updatedAt', { time: new Date(displayedTask.updated_at).toLocaleString() }) }}</span>
               <el-button v-if="['running', 'pending'].includes(displayedTask.status)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, false)">{{ t('visualSettings.references.suspend') }}</el-button>
-              <el-button v-if="['failed', 'suspended'].includes(displayedTask.status) && !taskHasRetiredRole(displayedTask)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, true)">{{ t('visualSettings.references.continue') }}</el-button>
+              <el-button v-if="['failed', 'suspended'].includes(displayedTask.status)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, true)">{{ t('visualSettings.references.continue') }}</el-button>
             </div>
             <el-progress :percentage="taskProgress(displayedTask)" />
             <el-alert v-if="displayedTask.error_code" type="warning" :closable="false" :title="t('referenceLibrary.errors.generate')" />
@@ -780,7 +759,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
                   <article v-for="image in candidate.roles[role]?.images || []" :key="image.id" class="asset-card">
                     <el-image :src="image.image_url" :preview-src-list="[image.image_url]" :alt="roleLabel(role)" fit="contain" lazy preview-teleported /><strong>{{ roleLabel(role) }}</strong>
                     <el-tag v-if="referenceImageStatus(image) === 'approved'" type="success">{{ t('visualSettings.status.approved') }}</el-tag>
-                    <el-button v-else-if="role !== 'identity_half_body' && referenceImageStatus(image) === 'draft'" type="success" plain :loading="busyIds.includes(`image-${image.id}`)" @click="approveImage(image.id, displayedTask)">{{ t('visualSettings.approve') }}</el-button>
+                    <el-button v-else-if="referenceImageStatus(image) === 'draft'" type="success" plain :loading="busyIds.includes(`image-${image.id}`)" @click="approveImage(image.id, displayedTask)">{{ t('visualSettings.approve') }}</el-button>
                   </article>
                   <span v-if="!candidate.roles[role]?.images.length" class="candidate-placeholder">{{ roleLabel(role) }} · {{ t(`visualSettings.references.status.${candidate.roles[role]?.status || 'pending'}`) }}</span>
                 </template>
@@ -796,7 +775,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
       v-if="quickDialog" :categories="categories" :category="category" :owners="quickOwners" :owner-key="selectedOwnerKey"
       :scene-scope="selectedSceneScope" :scene-scope-options="sceneScopeOptions" :tasks="scopedTasks" :task-id="selectedTaskId"
       :outfit-scope="selectedOutfitScope" :outfit-scope-options="outfitScopeOptions"
-      :show-scene-scope="(selectedOwner?.sceneDefinitionVersion ?? 1) < 2"
+      :show-scene-scope="false"
       :candidates="quickCandidates" :assets="quickAssets" :selected-image-key="quickSelectedImageKey"
       :busy="quickConfirming" :loading="loading" :unavailable="locationUnavailable" :reached-end="quickReachedEnd"
       @close="closeQuickPicker" @category="quickChangeCategory" @owner="quickChangeOwner" @scene-scope="quickChangeScope"
@@ -817,7 +796,6 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
     </el-dialog>
     <el-dialog v-model="uploadDialog" :title="t('referenceLibrary.uploadTitle', { name: editorOwner?.name || '' })" width="min(620px, 94vw)">
       <el-form label-position="top"><el-form-item :label="t('referenceLibrary.purpose')"><el-select v-model="uploadForm.role"><el-option v-for="role in roleOptions" :key="role" :value="role" :label="roleLabel(role)" /></el-select></el-form-item>
-        <el-form-item v-if="editorOwner?.category === 'scene' && (editorOwner.sceneDefinitionVersion ?? 1) < 2" :label="t('referenceLibrary.sceneScope')"><template #label><span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span></template><el-select v-model="uploadForm.scene_scope"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" /><el-option v-for="option in editorSceneScopeOptions" :key="option.id" :value="option.id" :label="option.label" :disabled="option.status === 'archived'" /></el-select></el-form-item>
         <el-form-item v-if="editorOwner?.category === 'character' && uploadForm.role !== 'identity_face'" :label="t('referenceLibrary.applicability')"><template #label><span class="field-with-info">{{ t('referenceLibrary.applicability') }}<InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" /></span></template><el-select v-model="uploadForm.outfit_variant_id" clearable :placeholder="t('referenceLibrary.anyOutfit')"><el-option v-for="outfit in outfitOptions" :key="outfit.id" :value="outfit.id" :label="outfitLabel(outfit)" /></el-select></el-form-item>
         <el-form-item :label="t('visualSettings.image')"><template #label><span class="field-with-info">{{ t('visualSettings.image') }}<InfoTip :content="t('referenceLibrary.uploadHelp')" :label="t('visualSettings.image')" /></span></template><input :key="fileInputKey" type="file" accept="image/png,image/jpeg,image/webp" multiple :disabled="saving" @change="selectedFiles = Array.from(($event.target as HTMLInputElement).files || [])" /><p v-if="selectedFiles.length" class="help">{{ t('referenceLibrary.pendingUploads', { count: selectedFiles.length }) }}：{{ selectedFiles.map(file => file.name).join('、') }}</p></el-form-item>
       </el-form><template #footer><el-button @click="uploadDialog = false">{{ t('projects.cancel') }}</el-button><el-button type="primary" :loading="saving" :disabled="selectedFiles.length === 0" @click="saveUpload">{{ t('projects.save') }}</el-button></template>
@@ -826,7 +804,6 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
       <el-form label-position="top">
         <div class="form-grid"><el-form-item :label="t('visualSettings.references.tool')"><el-select v-model="generateForm.tool_preset_id" @change="configurationChanged"><el-option v-for="tool in editorTools" :key="tool.id" :value="tool.id" :label="tool.name" /></el-select></el-form-item><el-form-item :label="t('referenceLibrary.candidateCount')"><el-input-number v-model="generateForm.candidate_count" :min="1" :max="4" /></el-form-item></div>
         <el-form-item :label="t('referenceLibrary.selectedPurposes')"><el-checkbox-group v-model="generateForm.roles" @change="rolesChanged"><el-checkbox v-for="role in roleOptions" :key="role" :value="role">{{ roleLabel(role) }}</el-checkbox></el-checkbox-group></el-form-item>
-        <el-form-item v-if="editorOwner?.category === 'scene' && (editorOwner.sceneDefinitionVersion ?? 1) < 2" :label="t('referenceLibrary.sceneScope')"><template #label><span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span></template><el-select v-model="generateForm.scene_scope" @change="configurationChanged"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" /><el-option v-for="option in editorSceneScopeOptions" :key="option.id" :value="option.id" :label="option.label" :disabled="option.status === 'archived'" /></el-select></el-form-item>
         <el-form-item v-if="editorOwner?.category === 'character' && generateForm.roles.some(role => role !== 'identity_face')" :label="t('referenceLibrary.applicability')"><template #label><span class="field-with-info">{{ t('referenceLibrary.applicability') }}<InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" /></span></template><el-select v-model="generateForm.outfit_variant_id" clearable :placeholder="t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')" @change="configurationChanged"><el-option v-for="outfit in outfitOptions" :key="outfit.id" :value="outfit.id" :label="outfitLabel(outfit)" /></el-select><p v-if="ambiguousOutfits && generateForm.outfit_variant_id === null" class="help">{{ t('referenceLibrary.ambiguousOutfits') }}</p></el-form-item>
         <el-form-item :label="t('referenceLibrary.inputImages')"><el-segmented v-model="generateForm.source_mode" :options="['auto', 'none', 'manual'].map(value => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))" @change="configurationChanged" />
           <p v-if="generateForm.source_mode === 'auto'" class="help">{{ t(editorOwner?.category !== 'character' ? 'referenceLibrary.autoSubjectHelp' : !toolSupportsImages && autoSource ? 'referenceLibrary.autoTextFallback' : autoSource ? 'referenceLibrary.autoFaceHelp' : 'referenceLibrary.noAutoFace', { name: editorOwner?.name || '' }) }}</p>

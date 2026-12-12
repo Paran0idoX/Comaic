@@ -12,7 +12,7 @@ from sqlalchemy import select
 from backend.i18n.errors import AppError
 from backend.models.comic import ComicPage, GenerationRun, GenerationTask, ImageSpec, VisualAsset
 from backend.models.enums import (
-    ApprovalStatus, ComicPageStatus, GenerationMode, GenerationTaskKind,
+    ApprovalStatus, ComicPageStatus, GenerationTaskKind,
     GenerationTaskStatus, ImageGenerationProvider, ImagePromptType,
     PageScriptReviewStatus, SeedStrategy, VisualAssetRole, VisualAssetStorageKind,
 )
@@ -86,7 +86,7 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
     monkeypatch.setattr("backend.services.renderer_backends.requests.post", no_api_requests)
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", BatchShotPlanner)
     session = _session()
-    task, pages, _style = _seed_project(session)
+    task, pages = _seed_project(session)
     for index, asset in enumerate(session.scalars(select(VisualAsset)).all(), 1):
         path = tmp_path / f"asset-{asset.id}.png"
         content = _png((index * 10, 40, 70))
@@ -105,7 +105,7 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
     session.add(preset)
     session.commit()
     spec_service = ImageSpecService(ImageSpecRepository(session))
-    events = [item async for item in spec_service.stream_compile_task(task_id=task.id, style_profile_id=None, shot_planner_preset_id=None, negative_prompt_preset_id=None, generation_mode=GenerationMode.FINAL, concurrency=1)]
+    events = [item async for item in spec_service.stream_compile_task(task_id=task.id, shot_planner_preset_id=None, negative_prompt_preset_id=None, concurrency=1)]
     assert events[-1][0] == "done"
     client = FakeComfyClient()
     service = ImageGenerationService(ComicRepository(session), comfy_client=client, output_dir=tmp_path / "generated")
@@ -127,22 +127,22 @@ async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tm
         from pathlib import Path
         Path(prop.local_path).unlink()
     with pytest.raises((AppError, ValueError)):
-        _events = [item async for item in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL, candidates_per_page=1)]
+        _events = [item async for item in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)]
     assert client.uploads == client.queued == []
     assert session.scalars(select(GenerationRun)).all() == []
     assert session.scalars(select(GenerationTask).where(GenerationTask.task_kind == GenerationTaskKind.BATCH)).all() == []
 
 
 @pytest.mark.asyncio
-async def test_unstarted_historical_context_is_stale_before_any_submission(tmp_path, monkeypatch):
-    """旧连续性来源的未开始规格必须重新准备，不能混入新的按页上下文批次。"""
+async def test_stale_context_hash_fails_before_any_submission(tmp_path, monkeypatch):
+    """未开始批次中过期上下文的规格必须重新准备，不能在校验前上传或提交。"""
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    spec = session.scalar(select(ImageSpec))
-    spec.snapshot.state_hash = "0" * 64
+    for spec in session.scalars(select(ImageSpec).where(ImageSpec.page_id == _pages[0].id)).all():
+        spec.context_hash = "0" * 64
     session.commit()
     with pytest.raises(ValueError, match="ImageSpec is stale"):
         _events = [item async for item in service._stream_generate_pages(
-            script_task=task, pages=_pages, preset=preset, generation_mode=GenerationMode.PREVIEW,
+            script_task=task, pages=_pages, preset=preset,
             candidates_per_page=1, poll_interval_seconds=2, wait_timeout_seconds=600,
             seed_strategy=SeedStrategy.PER_PAGE, existing_batch_task=None,
         )]
@@ -152,14 +152,13 @@ async def test_unstarted_historical_context_is_stale_before_any_submission(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_prompt", [False, True])
-@pytest.mark.parametrize("historical_mode", [False, True])
-async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_path, monkeypatch, legacy_prompt, historical_mode):
+async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_path, monkeypatch, legacy_prompt):
     session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     original_tool_id = preset.id
     original_bindings = preset.bindings_json
     batch_id = None
     events = []
-    async for event, payload in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL, candidates_per_page=1):
+    async for event, payload in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1):
         events.append(event)
         if event == "start":
             batch_id = payload["task_id"]
@@ -169,15 +168,6 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     assert len(client.queued) == 1
     batch = session.get(GenerationTask, batch_id)
     frozen = json.loads(batch.input_snapshot_json)
-    if historical_mode:
-        # 模拟退役选择器以前的已冻结 FINAL 批次，续跑参数不能改写其策略。
-        batch.generation_mode = GenerationMode.FINAL
-        for saved in frozen["pages"].values():
-            saved["spec"]["generation_mode"] = GenerationMode.FINAL.value
-        for child in session.scalars(select(GenerationTask).where(GenerationTask.parent_task_id == batch_id)):
-            child.generation_mode = GenerationMode.FINAL
-        for run in session.scalars(select(GenerationRun).where(GenerationRun.batch_task_id == batch_id)):
-            run.generation_mode = GenerationMode.FINAL
     if legacy_prompt:
         # 模拟升级前保存的 Prompt，续跑不能用新编译器或编号逻辑重建它。
         historical_spec = frozen["pages"][str(pages[1].id)]["spec"]
@@ -227,7 +217,6 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     assert resumed_run.tool_preset_id == original_tool_id
     assert resumed_run.provider == ImageGenerationProvider.COMFYUI
     assert resumed_run.prompt_type == ImagePromptType.NATURAL_LANGUAGE
-    assert resumed_run.generation_mode == (GenerationMode.FINAL if historical_mode else GenerationMode.PREVIEW)
     assert resumed_run.bindings_json == original_bindings
     applied = json.loads(resumed_run.applied_spec_json)
     assert [item["asset_id"] for item in applied["reference_inputs"]["items"]] == frozen_asset_ids
@@ -251,7 +240,7 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
 
     monkeypatch.setattr(client, "queue_prompt", fail_second_submission_once)
     events = [item async for item in service.stream_generate_for_script_task(
-        task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL,
+        task_id=task.id, tool_preset_id=preset.id,
         candidates_per_page=1,
     )]
     batch_id = events[0][1]["task_id"]
@@ -262,7 +251,7 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
     failed_run = session.scalars(select(GenerationRun).where(GenerationRun.page_id == pages[1].id)).one()
 
     continued = [item async for item in service.stream_continue_for_batch(
-        batch_task_id=batch_id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL,
+        batch_task_id=batch_id, tool_preset_id=preset.id,
         seed_strategy=SeedStrategy.PER_PAGE, candidates_per_page=1,
     )]
     assert [payload["page_id"] for event, payload in continued if event == "page_done"] == [pages[1].id]
@@ -301,7 +290,7 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     session.commit()
     monkeypatch.setattr(ImageSpecService, "current_page_context_hashes",
                         lambda _self, _task_id, **_kwargs: {
-                            item.page_id: item.snapshot.state_hash
+                            item.page_id: item.context_hash
                             for item in session.scalars(select(ImageSpec)).all()
                         })
     monkeypatch.setattr(ImageSpecService, "current_image_spec_source_hash",
@@ -310,7 +299,7 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     batch_id = None
     completed_pages = []
     async for event, payload in service.stream_generate_for_script_task(
-        task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL,
+        task_id=task.id, tool_preset_id=preset.id,
         candidates_per_page=1,
     ):
         if event == "start":
@@ -331,7 +320,7 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     before_snapshot = batch.input_snapshot_json
 
     continued = [item async for item in service.stream_continue_for_batch(
-        batch_task_id=batch_id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL,
+        batch_task_id=batch_id, tool_preset_id=preset.id,
         seed_strategy=SeedStrategy.PER_PAGE, candidates_per_page=1,
     )]
     assert [payload["page_no"] for event, payload in continued if event == "page_done"] == list(range(4, 51))
@@ -356,7 +345,7 @@ async def test_missing_explicit_control_is_rejected_before_any_reference_upload(
     spec["required_capabilities"].append("pose")
     client = FakeComfyClient()
     with pytest.raises(AppError):
-        await ComfyUIBackend(preset, client).submit(spec=spec, seed=10, mode=GenerationMode.FINAL)
+        await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert client.uploads == client.queued == []
 
 
@@ -370,7 +359,7 @@ async def test_miswired_reference_consumer_is_rejected_before_any_upload(tmp_pat
     preset.workflow_json = json.dumps(workflow)
     client = FakeComfyClient()
     with pytest.raises((AppError, ValueError)):
-        await ComfyUIBackend(preset, client).submit(spec=spec, seed=10, mode=GenerationMode.FINAL)
+        await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert client.uploads == client.queued == []
 
 
@@ -384,7 +373,7 @@ async def test_undeclared_reference_consumer_is_rejected_before_any_upload(tmp_p
     preset.workflow_json = json.dumps(workflow)
     client = FakeComfyClient()
     with pytest.raises(ValueError, match="undeclared consumer"):
-        await ComfyUIBackend(preset, client).submit(spec=spec, seed=10, mode=GenerationMode.FINAL)
+        await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert client.uploads == client.queued == []
 
 
@@ -396,7 +385,7 @@ async def test_all_declared_consumers_are_disconnected_for_empty_reference_slot(
     bindings["reference_slots"][1]["disconnect"].append({"node_id": "11", "input_name": "mask"})
     preset.workflow_json, preset.bindings_json = json.dumps(workflow), json.dumps(bindings)
     client = FakeComfyClient()
-    submission = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10, mode=GenerationMode.FINAL)
+    submission = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert "4" not in submission.workflow
     assert submission.workflow["11"]["inputs"] == {"strength": 0.5}
     assert len(client.uploads) == len(client.queued) == 1
@@ -406,12 +395,10 @@ async def test_all_declared_consumers_are_disconnected_for_empty_reference_slot(
 @pytest.mark.parametrize("failure", ["capacity", "missing_file"])
 async def test_comfy_reference_omissions_are_reported_as_run_degradations(tmp_path, failure):
     preset, spec = _preset(comfy=True, capacity=2), _spec(tmp_path)
-    mode = GenerationMode.FINAL
     if failure == "missing_file":
         spec["reference_plan"]["items"][1]["local_path"] = str(tmp_path / "missing-auxiliary.png")
-        mode = GenerationMode.PREVIEW
     client = FakeComfyClient()
-    submission = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10, mode=mode)
+    submission = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     # 未选中的辅助图不传输；它的文件缺失不会阻止能成功提交的主图。
     expected = "reference.capacity_exceeded"
     assert [item["code"] for item in submission.degradations] == [expected]
@@ -430,6 +417,6 @@ async def test_legacy_renderer_name_child_binding_still_resolves_after_local_pre
     bindings["bindings"].append({"source": "subjects[0].identity.references[0].renderer_name", "node_id": "3", "input_name": "image"})
     preset.bindings_json = json.dumps(bindings)
     client = FakeComfyClient()
-    submitted = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10, mode=GenerationMode.FINAL)
+    submitted = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert client.uploads[0]["content"] == b"original image 0"
     assert submitted.workflow["3"]["inputs"]["image"] == "mock-upload-1.png"

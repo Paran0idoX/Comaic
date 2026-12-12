@@ -26,11 +26,6 @@ from backend.models.enums import (
     CompilationStatus,
     ConsistencyEvaluationStatus,
     ConsistencyTrackStatus,
-    ContinuityEventSource,
-    ContinuityEventTiming,
-    ContinuityEventType,
-    ContinuityTargetType,
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
@@ -177,15 +172,9 @@ class ImageGenerationToolPreset(TimestampMixin, Base):
     capabilities_json: Mapped[str] = mapped_column(Text, default='{"features":["txt2img"],"limits":{}}')
     bindings_json: Mapped[str] = mapped_column(Text, default='{"schema_version":1,"bindings":[]}')
 
-    # ComfyUI 配置。comfy_base_url 为空时回退到 COMFYUI_BASE_URL。
+    # ComfyUI 配置。comfy_base_url 为空时回退到 COMFYUI_BASE_URL；所有节点注入统一走 bindings_json。
     comfy_base_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     workflow_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    positive_node_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    positive_input_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    negative_node_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    negative_input_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    seed_node_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    seed_input_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     # OpenAI Images 兼容 API 配置。
     api_base_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
@@ -391,35 +380,6 @@ class OutfitVariant(TimestampMixin, Base):
     )
 
 
-class StyleProfile(TimestampMixin, Base):
-    """项目级版本化风格设定，分别保存 tag 与自然语言表达。"""
-
-    __tablename__ = "style_profile"
-    __table_args__ = (
-        UniqueConstraint("project_id", "key", "version", name="uq_style_project_key_version"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    project_id: Mapped[int] = mapped_column(ForeignKey("comic_project.id"), index=True)
-    key: Mapped[str] = mapped_column(String(120), index=True)
-    version: Mapped[int] = mapped_column(Integer, default=1)
-    name: Mapped[str] = mapped_column(String(255), default="")
-    positive_tag: Mapped[str] = mapped_column(Text, default="")
-    negative_tag: Mapped[str] = mapped_column(Text, default="")
-    positive_natural_language: Mapped[str] = mapped_column(Text, default="")
-    negative_natural_language: Mapped[str] = mapped_column(Text, default="")
-    color_palette_json: Mapped[str] = mapped_column(Text, default="[]")
-    lighting: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[ApprovalStatus] = enum_column(
-        ApprovalStatus,
-        default=ApprovalStatus.DRAFT,
-        index=True,
-    )
-    approved_at: Mapped[Optional[datetime]] = mapped_column(
-        AwareUTCDateTime(), nullable=True
-    )
-
-
 class SceneVisualVersion(TimestampMixin, Base):
     """场景的版本化视觉母版与空间状态。"""
 
@@ -466,8 +426,6 @@ class ReferenceSubject(TimestampMixin, Base):
     entity_type: Mapped[VisualEntityType] = enum_column(VisualEntityType, index=True)
     key: Mapped[str] = mapped_column(String(120), index=True)
     name: Mapped[str] = mapped_column(String(255))
-    # 旧条目为 1；业务入口显式创建版本 2，避免重解释历史日夜场景。
-    scene_definition_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     description: Mapped[str] = mapped_column(Text, default="")
     negative_constraints: Mapped[str] = mapped_column(Text, default="")
 
@@ -558,9 +516,6 @@ class ReferenceGenerationTask(TimestampMixin, Base):
     tool_preset_id: Mapped[int] = mapped_column(
         ForeignKey("image_generation_tool_preset.id"), index=True
     )
-    style_profile_id: Mapped[Optional[int]] = mapped_column(
-        ForeignKey("style_profile.id"), nullable=True, index=True
-    )
     status: Mapped[GenerationTaskStatus] = enum_column(
         GenerationTaskStatus,
         default=GenerationTaskStatus.PENDING,
@@ -586,7 +541,6 @@ class ReferenceGenerationTask(TimestampMixin, Base):
     outline_character: Mapped[Optional["OutlineCharacter"]] = relationship()
     reference_subject: Mapped[Optional["ReferenceSubject"]] = relationship()
     tool_preset: Mapped["ImageGenerationToolPreset"] = relationship()
-    style_profile: Mapped[Optional["StyleProfile"]] = relationship()
     runs: Mapped[list["ReferenceGenerationRun"]] = relationship(
         back_populates="task",
         cascade="all, delete-orphan",
@@ -811,11 +765,6 @@ class GenerationTask(TimestampMixin, Base):
         default=GenerationTaskKind.LEGACY,
         index=True,
     )
-    generation_mode: Mapped[Optional[GenerationMode]] = enum_column(
-        GenerationMode,
-        nullable=True,
-        index=True,
-    )
     seed_strategy: Mapped[Optional[SeedStrategy]] = enum_column(
         SeedStrategy,
         nullable=True,
@@ -972,7 +921,6 @@ class ScriptGenerationTask(TimestampMixin, Base):
     )
     mode: Mapped[ScriptGenerationMode] = enum_column(ScriptGenerationMode)
     total_pages: Mapped[int] = mapped_column(Integer)
-    scene_definition_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     target_page_no: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     user_requirement: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     section_plan: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -993,10 +941,6 @@ class ScriptGenerationTask(TimestampMixin, Base):
     )
     scenes: Mapped[list["ScriptScene"]] = relationship(
         back_populates="task",
-        cascade="all, delete-orphan",
-    )
-    continuity_compilations: Mapped[list["ContinuityCompilation"]] = relationship(
-        back_populates="script_task",
         cascade="all, delete-orphan",
     )
     image_spec_compilations: Mapped[list["ImageSpecCompilation"]] = relationship(
@@ -1113,48 +1057,6 @@ class ScriptCharacter(TimestampMixin, Base):
     )
 
 
-class ContinuityCompilation(TimestampMixin, Base):
-    """保留历史表名承载页输入编译；新记录不产生事件，旧连续性记录仍可读取。"""
-
-    __tablename__ = "continuity_compilation"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    script_task_id: Mapped[int] = mapped_column(
-        ForeignKey("script_generation_task.id"), index=True
-    )
-    source_hash: Mapped[str] = mapped_column(String(64), index=True)
-    status: Mapped[CompilationStatus] = enum_column(
-        CompilationStatus,
-        default=CompilationStatus.PENDING,
-        index=True,
-    )
-    llm_config_id: Mapped[Optional[int]] = mapped_column(
-        ForeignKey("llm_config.id"), nullable=True
-    )
-    llm_model: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    prompt_version: Mapped[str] = mapped_column(String(64), default="1")
-    reducer_version: Mapped[str] = mapped_column(String(64), default="1")
-    error_code: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-
-    script_task: Mapped["ScriptGenerationTask"] = relationship(
-        back_populates="continuity_compilations"
-    )
-    events: Mapped[list["ContinuityEvent"]] = relationship(
-        back_populates="compilation",
-        cascade="all, delete-orphan",
-        order_by="ContinuityEvent.page_id, ContinuityEvent.sequence_no",
-    )
-    snapshots: Mapped[list["VisualStateSnapshot"]] = relationship(
-        back_populates="compilation",
-        cascade="all, delete-orphan",
-    )
-    image_spec_compilations: Mapped[list["ImageSpecCompilation"]] = relationship(
-        back_populates="continuity_compilation",
-        cascade="all, delete-orphan",
-    )
-
-
 class ImageSpecCompilation(TimestampMixin, Base):
     """一次全任务 ImageSpec 编译尝试，持久保存部分进度和失败页。"""
 
@@ -1164,18 +1066,10 @@ class ImageSpecCompilation(TimestampMixin, Base):
     script_task_id: Mapped[int] = mapped_column(
         ForeignKey("script_generation_task.id"), index=True
     )
-    continuity_compilation_id: Mapped[int] = mapped_column(
-        ForeignKey("continuity_compilation.id"), index=True
-    )
     source_hash: Mapped[str] = mapped_column(String(64), index=True)
     status: Mapped[CompilationStatus] = enum_column(
         CompilationStatus,
         default=CompilationStatus.PENDING,
-        index=True,
-    )
-    generation_mode: Mapped[GenerationMode] = enum_column(
-        GenerationMode,
-        default=GenerationMode.PREVIEW,
         index=True,
     )
     total_pages: Mapped[int] = mapped_column(Integer, default=0)
@@ -1189,89 +1083,17 @@ class ImageSpecCompilation(TimestampMixin, Base):
     script_task: Mapped["ScriptGenerationTask"] = relationship(
         back_populates="image_spec_compilations"
     )
-    continuity_compilation: Mapped["ContinuityCompilation"] = relationship(
-        back_populates="image_spec_compilations"
-    )
-
-
-class ContinuityEvent(Base):
-    """历史连续性事件，仅供生成记录回溯；新流程不再写入或修改。"""
-
-    __tablename__ = "continuity_event"
-    __table_args__ = (
-        UniqueConstraint(
-            "compilation_id",
-            "page_id",
-            "sequence_no",
-            name="uq_continuity_event_compilation_page_sequence",
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    compilation_id: Mapped[int] = mapped_column(
-        ForeignKey("continuity_compilation.id"), index=True
-    )
-    page_id: Mapped[int] = mapped_column(ForeignKey("comic_page.id"), index=True)
-    sequence_no: Mapped[int] = mapped_column(Integer)
-    event_type: Mapped[ContinuityEventType] = enum_column(ContinuityEventType, index=True)
-    target_type: Mapped[ContinuityTargetType] = enum_column(ContinuityTargetType)
-    target_key: Mapped[str] = mapped_column(String(120), index=True)
-    timing: Mapped[ContinuityEventTiming] = enum_column(
-        ContinuityEventTiming,
-        default=ContinuityEventTiming.AFTER_PAGE,
-    )
-    payload_json: Mapped[str] = mapped_column(Text, default="{}")
-    source: Mapped[ContinuityEventSource] = enum_column(
-        ContinuityEventSource,
-        default=ContinuityEventSource.LLM,
-    )
-    created_at: Mapped[datetime] = mapped_column(AwareUTCDateTime(), default=utc_now)
-
-    compilation: Mapped["ContinuityCompilation"] = relationship(back_populates="events")
-    page: Mapped["ComicPage"] = relationship()
-
-
-class VisualStateSnapshot(Base):
-    """某页不可变的脚本、绑定设定和资产版本；历史状态快照保持原样。"""
-
-    __tablename__ = "visual_state_snapshot"
-    __table_args__ = (
-        UniqueConstraint(
-            "compilation_id", "page_id", name="uq_snapshot_compilation_page"
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    compilation_id: Mapped[int] = mapped_column(
-        ForeignKey("continuity_compilation.id"), index=True
-    )
-    page_id: Mapped[int] = mapped_column(ForeignKey("comic_page.id"), index=True)
-    scene_visual_version_id: Mapped[Optional[int]] = mapped_column(
-        ForeignKey("scene_visual_version.id"), nullable=True
-    )
-    state_json: Mapped[str] = mapped_column(Text)
-    state_hash: Mapped[str] = mapped_column(String(64), index=True)
-    warnings_json: Mapped[str] = mapped_column(Text, default="[]")
-    created_at: Mapped[datetime] = mapped_column(AwareUTCDateTime(), default=utc_now)
-
-    compilation: Mapped["ContinuityCompilation"] = relationship(back_populates="snapshots")
-    page: Mapped["ComicPage"] = relationship()
-    shot_plans: Mapped[list["PageShotPlan"]] = relationship(
-        back_populates="snapshot",
-        cascade="all, delete-orphan",
-    )
 
 
 class PageShotPlan(Base):
-    """模型无关镜头计划；只允许描述镜头、动作和空间布局。"""
+    """模型无关镜头计划；同时固化当页输入上下文与 Hash 以支持过期判定。"""
 
     __tablename__ = "page_shot_plan"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     page_id: Mapped[int] = mapped_column(ForeignKey("comic_page.id"), index=True)
-    snapshot_id: Mapped[int] = mapped_column(
-        ForeignKey("visual_state_snapshot.id"), index=True
-    )
+    context_json: Mapped[str] = mapped_column(Text, default="{}")
+    context_hash: Mapped[str] = mapped_column(String(64), index=True)
     planner_preset_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("image_prompt_preset.id"), nullable=True
     )
@@ -1282,7 +1104,6 @@ class PageShotPlan(Base):
     created_at: Mapped[datetime] = mapped_column(AwareUTCDateTime(), default=utc_now)
 
     page: Mapped["ComicPage"] = relationship()
-    snapshot: Mapped["VisualStateSnapshot"] = relationship(back_populates="shot_plans")
     image_specs: Mapped[list["ImageSpec"]] = relationship(
         back_populates="shot_plan",
         cascade="all, delete-orphan",
@@ -1296,26 +1117,16 @@ class ImageSpec(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     page_id: Mapped[int] = mapped_column(ForeignKey("comic_page.id"), index=True)
-    snapshot_id: Mapped[int] = mapped_column(
-        ForeignKey("visual_state_snapshot.id"), index=True
-    )
     shot_plan_id: Mapped[int] = mapped_column(
         ForeignKey("page_shot_plan.id"), index=True
     )
+    context_hash: Mapped[str] = mapped_column(String(64), index=True)
     prompt_type: Mapped[ImagePromptType] = enum_column(
         ImagePromptType,
         index=True,
     )
-    style_profile_id: Mapped[Optional[int]] = mapped_column(
-        ForeignKey("style_profile.id"), nullable=True
-    )
     negative_prompt_preset_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("image_prompt_preset.id"), nullable=True
-    )
-    generation_mode: Mapped[GenerationMode] = enum_column(
-        GenerationMode,
-        default=GenerationMode.PREVIEW,
-        index=True,
     )
     spec_json: Mapped[str] = mapped_column(Text)
     positive_prompt: Mapped[str] = mapped_column(Text)
@@ -1329,9 +1140,7 @@ class ImageSpec(Base):
     created_at: Mapped[datetime] = mapped_column(AwareUTCDateTime(), default=utc_now)
 
     page: Mapped["ComicPage"] = relationship()
-    snapshot: Mapped["VisualStateSnapshot"] = relationship()
     shot_plan: Mapped["PageShotPlan"] = relationship(back_populates="image_specs")
-    style_profile: Mapped[Optional["StyleProfile"]] = relationship()
     generation_runs: Mapped[list["GenerationRun"]] = relationship(
         back_populates="image_spec"
     )
@@ -1368,10 +1177,6 @@ class GenerationRun(TimestampMixin, Base):
     seed_strategy: Mapped[SeedStrategy] = enum_column(
         SeedStrategy,
         default=SeedStrategy.PER_PAGE,
-    )
-    generation_mode: Mapped[GenerationMode] = enum_column(
-        GenerationMode,
-        default=GenerationMode.PREVIEW,
     )
     status: Mapped[GenerationRunStatus] = enum_column(
         GenerationRunStatus,

@@ -13,7 +13,7 @@ from backend.models.enums import (ReferenceProfileKind as K, VisualAssetRole as 
     GenerationTaskStatus, VisualEntityType)
 from backend.models.reference_visual import ReferenceVisualData
 from backend.services.references.profiles import ReferenceVisualProfileService, validate_data
-from backend.tests.test_reference_image_service import catalog_fixture, _selection, _bound_scene_version, _face, _image_tool
+from backend.tests.test_reference_image_service import catalog_fixture, _selection, _face, _image_tool
 from backend.tests.test_reference_generation_service import reference_fixture, FakeRenderer
 from backend.tests.reference_visual_fakes import FakeVisualAgent
 from backend.agents.reference_visual_agent import ReferenceVisualAgent as RealReferenceVisualAgent
@@ -178,7 +178,7 @@ def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(c
     f["service"].prepare_continue(task.id)
     asyncio.run(f["service"].run_task(task.id))
     assert task.status == GenerationTaskStatus.SUCCEEDED and task.subject_snapshot_json == snapshot
-    assert all(s["prompt"] == spec["prompt"] for s, _, _ in renderer.submissions)
+    assert all(s["prompt"] == spec["prompt"] for s, _ in renderer.submissions)
 
 
 def test_stale_source_revision_wrong_owner_and_project_are_rejected(catalog_fixture):
@@ -224,20 +224,6 @@ def test_batch_stale_last_item_rolls_back_entire_batch(catalog_fixture):
     f["unused_character"].appearance = "changed"; f["session"].commit()
     with pytest.raises(AppError): f["service"].create_reference_tasks(project_id=f["project"].id, items=requests)
     assert f["service"].list_project_tasks(f["project"].id) == []
-
-
-def test_scene_cache_is_separate_and_rebinding_invalidates_version(catalog_fixture):
-    f = catalog_fixture; subject, scene, version = _bound_scene_version(f)
-    selection = _selection(f, (R.SCENE_MASTER,), entity_type=VisualEntityType.SCENE,
-        reference_subject_id=subject.id, entity_id=version.id)
-    preview = f["service"].preview_reference_prompts(**selection)
-    assert [item["kind"] for item in preview["visual_profiles"]] == ["scene_subject", "scene_version"]
-    assert len(f["agent_calls"]) == 1 and len(f["agent_calls"][0][0]) == 2
-    another = f["subjects"].create(project_id=f["project"].id, entity_type=VisualEntityType.SCENE, name="Other room", description="brick walls", scene_definition_version=1)
-    f["subjects"].assign_scene(scene.id, another.id)
-    selection["reference_subject_id"] = another.id
-    refreshed = f["service"].preview_reference_prompts(**selection)
-    assert refreshed["visual_profiles"][1]["revision"] == 2
 
 
 def test_visual_profile_update_api_cas_and_invalid_evidence(catalog_fixture, monkeypatch):

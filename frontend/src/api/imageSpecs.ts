@@ -1,6 +1,5 @@
 import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
 
-export type GenerationMode = 'preview' | 'final'
 export type ImagePromptType = 'tag' | 'natural_language' | 'hybrid'
 export type ImageSpecPresetKind = 'shot_planner_system_prompt' | 'negative_prompt'
 
@@ -19,46 +18,11 @@ export type ImageSpecPreset = {
 
 export type ImageSpecPresetPayload = Omit<ImageSpecPreset, 'id' | 'created_at' | 'updated_at'>
 
-export type ContinuityEvent = {
-  id: number
-  page_id: number
-  page_no: number
-  sequence_no: number
-  event_type: string
-  target_type: string
-  target_key: string
-  timing: 'before_page' | 'after_page'
-  payload: Record<string, unknown>
-  source: string
-}
-
-export type VisualSnapshot = {
-  id: number
-  page_id: number
-  page_no: number
-  state: Record<string, unknown>
-  state_hash: string
-  warnings: unknown[]
-  created_at: string
-}
-
-export type ContinuityCompilation = {
-  id: number
-  task_id: number
-  source_hash: string
-  status: string
-  events: ContinuityEvent[]
-  snapshots: VisualSnapshot[]
-  created_at: string
-}
-
 export type ImageSpecCompilation = {
   id: number
   task_id: number
-  continuity_compilation_id: number
   source_hash: string
   status: 'pending' | 'running' | 'succeeded' | 'failed'
-  generation_mode: GenerationMode
   total_pages: number
   completed_pages: number
   total_specs: number
@@ -79,10 +43,8 @@ export type ImageSpec = {
   id: number
   page_id: number
   page_no: number
-  snapshot_id: number
   shot_plan_id: number
   prompt_type: ImagePromptType
-  generation_mode: GenerationMode
   spec: Record<string, unknown>
   positive_prompt: string
   negative_prompt: string
@@ -99,7 +61,6 @@ export type ImageSpec = {
 
 export type CompileImageSpecsPayload = {
   prompt_language?: 'original' | 'zh' | 'en'
-  style_profile_id: number | null
   shot_planner_preset_id: number | null
   negative_prompt_preset_id: number | null
   concurrency: number
@@ -138,9 +99,6 @@ export const updateImageSpecPreset = (
 
 export const deleteImageSpecPreset = (id: number): Promise<void> =>
   requestJson(`/api/image-specs/presets/${id}`, { method: 'DELETE' })
-
-export const listContinuityCompilations = (taskId: number): Promise<ContinuityCompilation[]> =>
-  requestJson(`/api/image-specs/script-tasks/${taskId}/continuity`)
 
 export const listImageSpecCompilations = (taskId: number): Promise<ImageSpecCompilation[]> =>
   requestJson(`/api/image-specs/script-tasks/${taskId}/compilations`)

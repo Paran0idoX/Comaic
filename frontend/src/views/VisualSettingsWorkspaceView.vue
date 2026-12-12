@@ -48,10 +48,8 @@ import {
   assignOutfitVariant,
   createOutfit,
   createSceneVersion,
-  createStyle,
   listOutfits,
   listSceneVersions,
-  listStyles,
   listVisualAssets,
   registerVisualAsset,
   selectSceneVisualVersion,
@@ -64,7 +62,6 @@ import {
   type CharacterVisualType,
   type OutfitVariant,
   type SceneVisualVersion,
-  type StyleProfile,
   type VisualAsset,
   type VisualAssetRole,
   type VisualEntityType,
@@ -88,7 +85,6 @@ const tasks = ref<ScriptTask[]>([])
 const characters = ref<ScriptCharacter[]>([])
 const scenes = ref<ScriptScene[]>([])
 const outfits = ref<OutfitVariant[]>([])
-const styles = ref<StyleProfile[]>([])
 const sceneVersions = ref<SceneVisualVersion[]>([])
 const assets = ref<VisualAsset[]>([])
 const generationTools = ref<ImageGenerationTool[]>([])
@@ -108,17 +104,16 @@ const activeBibleTab = ref<'assignments' | 'references' | 'library' | 'assets'>(
     : 'references',
 )
 const activeAssignmentTab = ref<'characters' | 'scenes'>('characters')
-const activeLibraryTab = ref<'outfits' | 'scenes' | 'styles'>('outfits')
+const activeLibraryTab = ref<'outfits' | 'scenes'>('outfits')
 const libraryStatusFilter = ref<'draft' | 'approved' | 'archived' | 'all'>('draft')
 const removingConfiguration = ref<string | null>(null)
 const assetStatusFilter = ref<'draft' | 'approved' | 'all'>('all')
 const expandedReferenceCharacter = ref<number | null>(null)
 type DefaultCharacterRole = Extract<ReferenceRole, 'identity_face' | 'identity_full_body'>
 const activeReferenceRole = ref<DefaultCharacterRole>('identity_face')
-const batchApprovingKind = ref<'outfit' | 'scene' | 'style' | null>(null)
+const batchApprovingKind = ref<'outfit' | 'scene' | null>(null)
 
 const outfitDialog = ref(false)
-const styleDialog = ref(false)
 const sceneDialog = ref(false)
 const assetDialog = ref(false)
 const referenceDialog = ref(false)
@@ -133,9 +128,8 @@ const assetInputKey = ref(0)
 const assetEditorProjectId = ref<number | null>(null)
 const outfitEditorProjectId = ref<number | null>(null)
 const sceneEditorProjectId = ref<number | null>(null)
-const styleEditorProjectId = ref<number | null>(null)
-type SettingKind = 'outfit' | 'scene' | 'style'
-type SettingVersion = OutfitVariant | SceneVisualVersion | StyleProfile
+type SettingKind = 'outfit' | 'scene'
+type SettingVersion = OutfitVariant | SceneVisualVersion
 const detailsDialog = ref(false)
 const detailKind = ref<SettingKind>('outfit')
 const detailVersion = ref<SettingVersion | null>(null)
@@ -169,7 +163,6 @@ const emptyReferencePrompts = () => ({
 
 const referenceForm = reactive({
   tool_preset_id: null as number | null,
-  style_profile_id: null as number | null,
   candidate_count: 2,
   prompt_type: null as 'tag' | 'natural_language' | 'hybrid' | null,
   prompts: emptyReferencePrompts(),
@@ -188,7 +181,6 @@ const assetRolesByEntity: Record<VisualEntityType, VisualAssetRole[]> = {
   ],
   outfit: ['outfit_front', 'outfit_back', 'outfit_detail', 'mask'],
   scene: ['scene_master', 'prop_reference', 'depth', 'canny', 'lineart', 'segmentation', 'mask'],
-  style: ['style_reference'],
   prop: ['prop_reference', 'mask'],
   control: ['pose', 'depth', 'canny', 'lineart', 'segmentation', 'mask'],
 }
@@ -207,16 +199,6 @@ const outfitForm = reactive({
   trigger_tokens: '[]',
 })
 const copiedOutfit = ref<OutfitVariant | null>(null)
-const styleForm = reactive({
-  key: '',
-  name: '',
-  positive_tag: '',
-  negative_tag: '',
-  positive_natural_language: '',
-  negative_natural_language: '',
-  color_palette: '',
-  lighting: '',
-})
 const sceneForm = reactive({
   script_scene_id: null as number | null,
   landmarks: '',
@@ -227,9 +209,6 @@ const sceneForm = reactive({
   color_palette: '[]',
 })
 const copiedScene = ref<SceneVisualVersion | null>(null)
-const fixedSceneEditor = computed(() => (scenes.value.find(scene => scene.id === sceneForm.script_scene_id)?.scene_definition_version ??
-  copiedScene.value?.scene_definition_version ?? 1) >= 2)
-const copiedStyle = ref<StyleProfile | null>(null)
 const assetForm = reactive({
   mode: 'upload' as 'upload' | 'locator',
   entity_type: 'character' as VisualEntityType,
@@ -284,12 +263,6 @@ const ownerOptions = computed(() => {
       label: sceneVersionLabel(item),
     }))
   }
-  if (assetForm.entity_type === 'style') {
-    return styles.value.map((item) => ({
-      id: item.id,
-      label: `${item.name} · v${item.version}`,
-    }))
-  }
   return []
 })
 const assetRoleOptions = computed(() => assetRolesByEntity[assetForm.entity_type])
@@ -326,7 +299,6 @@ const outlineCharacterOptions = computed(() => {
 const txt2imgTools = computed(() =>
   generationTools.value.filter((tool) => tool.capabilities?.features?.includes('txt2img')),
 )
-const approvedStyles = computed(() => styles.value.filter((style) => style.status === 'approved'))
 const referencePromptsReady = computed(() =>
   referenceRoles.every((role) => referenceForm.prompts[role].positive.trim().length > 0),
 )
@@ -337,7 +309,7 @@ const selectedReferenceTool = computed(() =>
 const approvedReferenceCharacterCount = computed(
   () =>
     outlineCharacterOptions.value.filter((character) =>
-      assets.value.some(asset => asset.entity_type === 'character' && asset.entity_id === character.id && asset.status === 'approved' && asset.role !== 'identity_half_body' && asset.role.startsWith('identity_')),
+      assets.value.some(asset => asset.entity_type === 'character' && asset.entity_id === character.id && asset.status === 'approved' && asset.role.startsWith('identity_')),
     ).length,
 )
 const unresolvedOutfitCount = computed(
@@ -366,8 +338,7 @@ const librarySceneVersions = computed(() => {
 })
 const draftOutfits = computed(() => outfits.value.filter((item) => item.status === 'draft'))
 const draftScenes = computed(() => librarySceneVersions.value.filter((item) => item.status === 'draft'))
-const draftStyles = computed(() => styles.value.filter((item) => item.status === 'draft'))
-const editableAssets = computed(() => assets.value.filter(asset => ['character', 'scene', 'prop'].includes(asset.entity_type) && asset.role !== 'identity_half_body' && asset.status !== 'archived'))
+const editableAssets = computed(() => assets.value.filter(asset => ['character', 'scene', 'prop'].includes(asset.entity_type) && asset.status !== 'archived'))
 const draftAssetCount = computed(() => editableAssets.value.filter((item) => item.status === 'draft').length)
 const filterByLibraryStatus = <T extends { status: string }>(items: T[]) =>
   libraryStatusFilter.value === 'all'
@@ -375,7 +346,6 @@ const filterByLibraryStatus = <T extends { status: string }>(items: T[]) =>
     : items.filter((item) => item.status === libraryStatusFilter.value)
 const filteredOutfits = computed(() => filterByLibraryStatus(outfits.value))
 const filteredSceneVersions = computed(() => filterByLibraryStatus(librarySceneVersions.value))
-const filteredStyles = computed(() => filterByLibraryStatus(styles.value))
 const filteredAssets = computed(() =>
   assetStatusFilter.value === 'all'
     ? assets.value
@@ -478,7 +448,6 @@ const assetOwnerLabel = (asset: VisualAsset) => {
     return outlineCharacterOptions.value.find((item) => item.id === asset.entity_id)?.label || entityLabel(asset.entity_type)
   }
   if (asset.entity_type === 'outfit') return outfits.value.find((item) => item.id === asset.entity_id)?.name || entityLabel(asset.entity_type)
-  if (asset.entity_type === 'style') return styles.value.find((item) => item.id === asset.entity_id)?.name || entityLabel(asset.entity_type)
   if (asset.entity_type === 'scene') {
     const version = sceneVersions.value.find((item) => item.id === asset.entity_id)
     return version ? sceneVersionLabel(version) : entityLabel(asset.entity_type)
@@ -556,18 +525,6 @@ const openOutfitEditor = (item?: OutfitVariant, characterId?: number | null) => 
   })
   outfitDialog.value = true
 }
-const openStyleEditor = (item?: StyleProfile) => {
-  copiedStyle.value = item ? copyData(item) : null
-  styleEditorProjectId.value = item?.project_id ?? selectedProjectId.value
-  Object.assign(styleForm, {
-    key: item?.key ?? `manual_${crypto.randomUUID()}`, name: item?.name ?? '',
-    positive_tag: item?.positive_tag ?? '', negative_tag: item?.negative_tag ?? '',
-    positive_natural_language: item?.positive_natural_language ?? '',
-    negative_natural_language: item?.negative_natural_language ?? '',
-    color_palette: arrayText(item?.color_palette ?? []), lighting: item?.lighting ?? '',
-  })
-  styleDialog.value = true
-}
 const openSceneEditor = (item?: SceneVisualVersion, sceneId?: number | null) => {
   copiedScene.value = item ? copyData(item) : null
   sceneEditorProjectId.value = item?.project_id ?? selectedProjectId.value
@@ -588,8 +545,7 @@ const openSceneEditor = (item?: SceneVisualVersion, sceneId?: number | null) => 
 const copySettingVersion = () => {
   if (!detailVersion.value) return
   if (detailKind.value === 'outfit') openOutfitEditor(detailVersion.value as OutfitVariant, bindingCharacterId.value)
-  else if (detailKind.value === 'scene') openSceneEditor(detailVersion.value as SceneVisualVersion, bindingSceneId.value)
-  else openStyleEditor(detailVersion.value as StyleProfile)
+  else openSceneEditor(detailVersion.value as SceneVisualVersion, bindingSceneId.value)
   detailsDialog.value = false
 }
 
@@ -739,15 +695,14 @@ const loadProjectData = async () => {
     const result = await Promise.all([
       listProjectScriptTasks(projectId, { status: 'succeeded' }),
       listOutfits(projectId),
-      listStyles(projectId),
       listSceneVersions(projectId),
       listVisualAssets(projectId),
       listImageGenerationTools(),
       listProjectReferenceCharacters(projectId),
     ])
     if (requestId !== projectLoadSequence || projectId !== selectedProjectId.value) return
-    ;[tasks.value, outfits.value, styles.value, sceneVersions.value, assets.value, generationTools.value, outlineCharacters.value] = result
-    projectOutlineCharacters.value = result[6]
+    ;[tasks.value, outfits.value, sceneVersions.value, assets.value, generationTools.value, outlineCharacters.value] = result
+    projectOutlineCharacters.value = result[5]
     const requestedTaskId = queryId(route.query.script_task_id)
     const requestedExists = tasks.value.some((item) => item.id === requestedTaskId)
     const nextTaskId = requestedTaskId !== null
@@ -840,37 +795,6 @@ const saveOutfit = async (apply = false) => {
   }
 }
 
-const saveStyle = async () => {
-  const projectId = styleEditorProjectId.value
-  if (projectId === null || savingConfiguration.value !== null) return
-  savingConfiguration.value = 'style'
-  try {
-    const created = await createStyle(projectId, {
-      key: styleForm.key,
-      name: styleForm.name,
-      positive_tag: styleForm.positive_tag,
-      negative_tag: styleForm.negative_tag,
-      positive_natural_language: styleForm.positive_natural_language,
-      negative_natural_language: styleForm.negative_natural_language,
-      color_palette: editedArray(styleForm.color_palette, copiedStyle.value?.color_palette),
-      lighting: styleForm.lighting,
-    })
-    styleDialog.value = false
-    if (projectId === selectedProjectId.value) {
-      await loadProjectData()
-      activeBibleTab.value = 'library'
-      activeLibraryTab.value = 'styles'
-      libraryStatusFilter.value = 'draft'
-      openSettingDetails('style', created)
-    }
-    ElMessage.success(t('visualSettings.messages.saved'))
-  } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
-  } finally {
-    savingConfiguration.value = null
-  }
-}
-
 const saveScene = async (apply = false) => {
   const projectId = sceneEditorProjectId.value
   if (projectId === null || sceneForm.script_scene_id === null || savingConfiguration.value !== null) return
@@ -883,9 +807,9 @@ const saveScene = async (apply = false) => {
       landmarks: editedArray(sceneForm.landmarks, copiedScene.value?.landmarks),
       spatial_relations: parseObject(sceneForm.spatial_relations, 'spatial_relations'),
       camera_presets: parseArray(sceneForm.camera_presets),
-      object_states: fixedSceneEditor.value ? {} : parseObject(sceneForm.object_states, 'object_states'),
+      object_states: {},
       color_palette: parseArray(sceneForm.color_palette),
-      lighting_state: fixedSceneEditor.value ? {} : parseObject(sceneForm.lighting_state, 'lighting_state'),
+      lighting_state: {},
       ...(target ? { apply_to: { script_task_id: target.taskId, expected_visual_version_id: target.previousVersionId } } : {}),
     })
     sceneDialog.value = false
@@ -949,7 +873,7 @@ const saveAsset = async () => {
   }
 }
 
-const approveConfig = async (kind: 'outfit' | 'style' | 'scene', id: number) => {
+const approveConfig = async (kind: 'outfit' | 'scene', id: number) => {
   const projectId = selectedProjectId.value
   try {
     await setConfigurationStatus(kind, id, 'approved')
@@ -995,16 +919,11 @@ const removeConfiguration = async (kind: 'outfit' | 'scene', item: OutfitVariant
   }
 }
 
-const approveAllDrafts = async (kind: 'outfit' | 'style' | 'scene') => {
+const approveAllDrafts = async (kind: 'outfit' | 'scene') => {
   const projectId = selectedProjectId.value
   const taskId = selectedTaskId.value
   if (kind === 'scene' && taskVisualLoading.value) return
-  const items =
-    kind === 'outfit'
-      ? draftOutfits.value
-      : kind === 'scene'
-        ? draftScenes.value
-        : draftStyles.value
+  const items = kind === 'outfit' ? draftOutfits.value : draftScenes.value
   if (items.length === 0) return
   try {
     await ElMessageBox.confirm(
@@ -1104,7 +1023,6 @@ const refreshReferencePrompts = async () => {
   const requestId = ++promptLoadSequence
   const characterId = selectedReferenceCharacter.value.id
   const toolId = referenceForm.tool_preset_id
-  const styleId = referenceForm.style_profile_id
   referencePromptLoading.value = true
   const projectId = selectedProjectId.value
   if (projectId === null) return
@@ -1115,7 +1033,7 @@ const refreshReferencePrompts = async () => {
       tool_preset_id: toolId,
       roles: ['identity_face', 'identity_full_body'],
     })
-    if (requestId !== promptLoadSequence || !referenceDialog.value || characterId !== selectedReferenceCharacter.value?.id || toolId !== referenceForm.tool_preset_id || styleId !== referenceForm.style_profile_id) return
+    if (requestId !== promptLoadSequence || !referenceDialog.value || characterId !== selectedReferenceCharacter.value?.id || toolId !== referenceForm.tool_preset_id) return
     referenceForm.prompt_type = preview.prompt_type
     referenceRoles.forEach((role) => {
       referenceForm.prompts[role].positive = preview.prompts[role]?.positive ?? ''
@@ -1149,7 +1067,6 @@ const openReferenceGenerator = async (character: { id: number; label: string }) 
   referenceEditorScriptTaskId.value = selectedTaskId.value
   const defaultTool = txt2imgTools.value.find((tool) => tool.is_default) ?? txt2imgTools.value[0]
   referenceForm.tool_preset_id = defaultTool?.id ?? null
-  referenceForm.style_profile_id = null
   referenceForm.candidate_count = 2
   referenceForm.prompt_type = defaultTool?.prompt_type ?? null
   referenceForm.prompts = emptyReferencePrompts()
@@ -1295,7 +1212,6 @@ watch(selectedProjectId, () => {
   characters.value = []
   scenes.value = []
   outfits.value = []
-  styles.value = []
   sceneVersions.value = []
   assets.value = []
   outlineCharacters.value = []
@@ -1614,14 +1530,6 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </el-tab-pane>
-              <el-tab-pane v-if="styles.length" :label="t('referenceLibrary.historicalStyle')" name="styles">
-                <p class="historical-style-help">{{ t('referenceLibrary.historicalStyleHelp') }}</p>
-                <div class="review-list"><div v-for="item in styles" :key="item.id" class="row">
-                  <div><strong>{{ item.name }} · v{{ item.version }}</strong><p>{{ item.positive_natural_language || item.positive_tag }}</p>
-                    <el-button link type="primary" @click="openSettingDetails('style', item)">{{ t('ux.details') }}</el-button></div>
-                  <el-tag>{{ t(`visualSettings.status.${item.status}`) }}</el-tag>
-                </div></div>
-              </el-tab-pane>
             </el-tabs>
           </div>
         </section>
@@ -1631,7 +1539,7 @@ onBeforeUnmount(() => {
 
     <el-drawer v-model="detailsDialog" :title="t('visualSettings.details.title')" size="min(640px, 96vw)" append-to-body>
       <template v-if="detailVersion">
-        <h3>{{ detailKind === 'scene' ? sceneVersionLabel(detailVersion as SceneVisualVersion) : (detailVersion as OutfitVariant | StyleProfile).name }}</h3>
+        <h3>{{ detailKind === 'scene' ? sceneVersionLabel(detailVersion as SceneVisualVersion) : (detailVersion as OutfitVariant).name }}</h3>
         <el-tag :type="referenceStatusTagType(detailVersion.status)">{{ t(`visualSettings.status.${detailVersion.status}`) }} · v{{ detailVersion.version }}</el-tag>
         <VisualSettingDetails :kind="detailKind" :value="detailVersion" />
         <el-form v-if="detailKind === 'outfit' && detailVersion.status === 'approved'" label-position="top">
@@ -1641,7 +1549,6 @@ onBeforeUnmount(() => {
             </el-select>
           </el-form-item>
         </el-form>
-        <p v-if="detailKind === 'style'" class="muted">{{ t('referenceLibrary.historicalStyleHelp') }}</p>
         <el-collapse>
           <el-collapse-item :title="t('ux.advancedSettings')" name="technical">
             <dl class="setting-technical-details">
@@ -1653,10 +1560,10 @@ onBeforeUnmount(() => {
       </template>
       <template #footer>
         <div class="detail-actions" v-if="detailVersion">
-          <el-button v-if="detailKind !== 'style'" @click="copySettingVersion">{{ t('ux.copyAndEdit') }}</el-button>
-          <el-button v-if="detailKind !== 'style' && detailVersion.status === 'draft'" type="success" @click="approveConfig(detailKind, detailVersion.id)">{{ t('visualSettings.approve') }}</el-button>
-          <el-button v-if="detailKind !== 'style' && detailVersion.status === 'approved'" type="primary" :disabled="!canUseVersion" @click="useSettingVersion">{{ t('ux.useVersion') }}</el-button>
-          <el-button v-if="detailKind !== 'style' && detailVersion.status !== 'archived'" type="danger" :disabled="removingConfiguration !== null" @click="removeConfiguration(detailKind, detailVersion as OutfitVariant | SceneVisualVersion)">{{ t(`visualSettings.review.${detailVersion.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
+          <el-button @click="copySettingVersion">{{ t('ux.copyAndEdit') }}</el-button>
+          <el-button v-if="detailVersion.status === 'draft'" type="success" @click="approveConfig(detailKind, detailVersion.id)">{{ t('visualSettings.approve') }}</el-button>
+          <el-button v-if="detailVersion.status === 'approved'" type="primary" :disabled="!canUseVersion" @click="useSettingVersion">{{ t('ux.useVersion') }}</el-button>
+          <el-button v-if="detailVersion.status !== 'archived'" type="danger" :disabled="removingConfiguration !== null" @click="removeConfiguration(detailKind, detailVersion as OutfitVariant | SceneVisualVersion)">{{ t(`visualSettings.review.${detailVersion.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
         </div>
       </template>
     </el-drawer>
@@ -1721,12 +1628,9 @@ onBeforeUnmount(() => {
               :value="scene.id" /></el-select></el-form-item
         ><el-form-item :label="t('visualSettings.scenes.landmarks')"
           ><el-input v-model="sceneForm.landmarks" /></el-form-item
-        ><el-form-item v-if="!fixedSceneEditor" :label="t('visualSettings.objectStates')"
-          ><el-input v-model="sceneForm.object_states" type="textarea" /></el-form-item
         ><el-form-item :label="t('visualSettings.spatialRelations')"
           ><el-input v-model="sceneForm.spatial_relations" type="textarea" /></el-form-item
-        ><el-form-item v-if="!fixedSceneEditor" :label="t('visualSettings.details.lightingState')"><el-input v-model="sceneForm.lighting_state" type="textarea" /></el-form-item>
-        <el-collapse><el-collapse-item :title="t('ux.advancedSettings')" name="advanced">
+        ><el-collapse><el-collapse-item :title="t('ux.advancedSettings')" name="advanced">
           <el-form-item :label="t('visualSettings.details.cameraPresets')"><el-input v-model="sceneForm.camera_presets" type="textarea" /></el-form-item>
           <el-form-item :label="t('visualSettings.details.colorPalette')"><el-input v-model="sceneForm.color_palette" type="textarea" /></el-form-item>
         </el-collapse-item></el-collapse>

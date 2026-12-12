@@ -312,31 +312,6 @@ class ConsistencyEvaluationService:
             )
         return self.repository.adopt_track(track_id)
 
-    def script_gate(self, script_task_id: int) -> dict[str, Any]:
-        """兼容历史准出查询；完成条件只看人工选图，不依赖评测分数。"""
-
-        script_task = self.comic_repository.get_script_task(script_task_id)
-        if script_task is None:
-            raise AppError(
-                code="consistency.script_task_not_found",
-                status_code=404,
-                debug_message=f"ScriptGenerationTask not found: {script_task_id}",
-            )
-        pages = self.comic_repository.list_script_task_pages(script_task_id)
-        return {
-            "passed": (
-                {page.page_no for page in pages} == set(range(1, script_task.total_pages + 1))
-                and bool(pages)
-                and all(page.selected_image_id is not None for page in pages)
-            ),
-            "script_task_id": script_task_id,
-            "batch_task_id": None,
-            "evaluation_task_id": None,
-            "track_id": None,
-            "candidate_index": None,
-            "source_hash": None,
-        }
-
     def _build_manifest(
         self,
         batch_task_id: int,

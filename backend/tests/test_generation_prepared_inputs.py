@@ -9,12 +9,10 @@ from sqlalchemy import delete, select
 from backend.api.schemas.image_generation import GenerateImagesRequest
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import GenerationRun, GenerationTask, ImageSpec, ImagePromptPreset
-from backend.models.enums import GenerationMode
 from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, _setup_batch
 from backend.api.image_generation import page_to_response
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
-from backend.utils.json_utils import canonical_hash, canonical_json
 
 
 async def deny_planning(*_args, **_kwargs):
@@ -33,7 +31,7 @@ async def test_missing_or_stale_prompts_fail_before_upload_without_model_calls(t
     session.commit()
     before = session.scalars(select(ImageSpec.id)).all()
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
-    stream = service.stream_generate_for_page(page_id=pages[1].id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL) if single_page else service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL)
+    stream = service.stream_generate_for_page(page_id=pages[1].id, tool_preset_id=preset.id) if single_page else service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id)
     events = []
     with pytest.raises(ValueError) as exc:
         async for item in stream:
@@ -53,13 +51,11 @@ async def test_prepared_subset_generates_without_modifying_any_prompt(tmp_path, 
     before = {spec.id: spec.spec_json for spec in session.scalars(select(ImageSpec))}
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
     events = [item async for item in service.stream_generate_for_script_task(
-        task_id=task.id, tool_preset_id=preset.id, generation_mode=GenerationMode.FINAL,
+        task_id=task.id, tool_preset_id=preset.id,
         page_ids=[pages[1].id],
     )]
     assert not any(event.startswith("preparation_") for event, _ in events)
     assert len(client.queued) == 1
-    assert all(spec.generation_mode == GenerationMode.PREVIEW for spec in session.scalars(select(ImageSpec)))
-    assert session.scalar(select(GenerationTask)).generation_mode == GenerationMode.PREVIEW
     assert {spec.id: spec.spec_json for spec in session.scalars(select(ImageSpec))} == before
     session.close()
 
@@ -86,57 +82,6 @@ async def test_page_response_marks_existing_outdated_prompts_without_preparing(t
     assert response.spec_stale
     assert spec.spec_json == before
     assert client.queued == client.uploads == []
-    session.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("version,change", [
-    ("page-context-v2", None),
-    ("page-context-v2", "script"),
-    ("page-context-v2", "negative_preset"),
-    ("page-context-v2", "snapshot_tampering"),
-    ("page-context-v1", None),
-])
-async def test_context_marker_compatibility_preserves_prompts_and_real_stale_checks(
-    tmp_path, monkeypatch, version, change,
-):
-    """仅标记升级可直接出图；输入变化、快照损坏和旧事件版本仍零提交。"""
-    session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    spec_service = ImageSpecService(ImageSpecRepository(session))
-    specs = session.scalars(select(ImageSpec).where(ImageSpec.page_id == pages[1].id)).all()
-    snapshot = specs[0].snapshot
-    state = json.loads(snapshot.state_json)
-    state["context_builder_version"] = version
-    snapshot.state_json, snapshot.state_hash = canonical_json(state), canonical_hash(state)
-    for spec in specs:
-        spec.source_hash = spec_service.current_image_spec_source_hash(spec)
-    if change == "script":
-        pages[1].summary += " Changed page input."
-    elif change == "negative_preset":
-        session.get(ImagePromptPreset, specs[0].negative_prompt_preset_id).tag_content += ", new constraint"
-    elif change == "snapshot_tampering":
-        state["page_no"] = 999
-        snapshot.state_json = canonical_json(state)
-    session.commit()
-    before = {spec.id: (spec.spec_json, spec.source_hash, spec.positive_prompt) for spec in specs}
-    before_snapshot = (snapshot.state_json, snapshot.state_hash)
-    monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
-    hashes = spec_service.current_page_context_hashes(task.id)
-    response = page_to_response(pages[1], service.repository, current_context_hash=hashes[pages[1].id])
-    compatible = version == "page-context-v2" and change is None
-    assert response.spec_stale is not compatible
-    stream = service.stream_generate_for_page(page_id=pages[1].id, tool_preset_id=preset.id)
-    if compatible:
-        events = [item async for item in stream]
-        assert events[-1][0] == "done"
-        assert len(client.queued) == 1
-    else:
-        with pytest.raises(ValueError) as exc:
-            _events = [item async for item in stream]
-        assert app_error_from_exception(exc.value).code == "image_spec.stale"
-        assert client.queued == client.uploads == []
-    assert {spec.id: (spec.spec_json, spec.source_hash, spec.positive_prompt) for spec in specs} == before
-    assert (snapshot.state_json, snapshot.state_hash) == before_snapshot
     session.close()
 
 

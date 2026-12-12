@@ -199,8 +199,6 @@ class ReferenceVisualProfileService:
             else {}
         )
         result = {"kind": kind.value, "owner_id": owner_id, "fields": fields, "bindings": bindings}
-        if kind == K.SCENE_SUBJECT and owner.scene_definition_version >= 2:
-            result["scene_definition_version"] = owner.scene_definition_version
         return result
 
     def identities(

@@ -1,6 +1,6 @@
 # 架构地图与代码导航
 
-本文档帮助开发者和 AI Agent 快速定位模块归属、理解后台 Runtime，并区分“当前主流程”与“只读历史兼容边界”。
+本文档帮助开发者和 AI Agent 快速定位模块归属并理解后台 Runtime。
 
 ## 1. 仓库顶层结构
 
@@ -55,7 +55,7 @@ Comaic/
 
 ### 容易混淆的模块分工说明
 
-- `visual_settings_*`：承接画面设定工作台中的服装版本（`OutfitVariant`）、场景视觉版本（`SceneVisualVersion`）、历史画风及审批绑定逻辑。
+- `visual_settings_*`：承接画面设定工作台中的服装版本（`OutfitVariant`）、场景视觉版本（`SceneVisualVersion`）及审批绑定逻辑。
 - `services/references/catalog.py` & `reference_subject_repository.py`：负责人物、场景、物品三类参考目录及独立原图素材管理、上传、互斥确认。
 - `services/references/profiles.py` & `prompt_compiler.py` & `reference_prompt_runtime.py`：负责参考图视觉摘要提取（cached visual summary）、逐视角编译与人工编辑流式/异步准备。
 - `services/references/generation_service.py` & `reference_generation_runtime.py`：承载参考图单次/批量生成任务及其后台执行队列（覆盖人物与目录对象）。
@@ -77,20 +77,3 @@ Comaic/
 
 - SQLite 写操作需保持短事务，**禁止把同一个 SQLAlchemy `Session` 跨线程或跨并发协程共享**，并发 worker 应各自打开独立短会话读写。
 - 长任务（脚本生成、参考图生成、漫画出图）在启动/提交前先冻结所需配置、规则或输入快照，避免运行中被设置页改动破坏一致性。
-
-## 4. 历史兼容边界清单（只读保留，禁止在新逻辑中继续扩展）
-
-以下字段、模块或接口仅为兼容旧 SQLite 数据库与历史审计保留；新需求不得向其写入新语义或重新依赖它们：
-
-| 历史对象 | 当前状态 | 约束 |
-| --- | --- | --- |
-| `scene_definition_version == 1` 的旧日夜场景与场景版本专用参考图 | 只读兼容 | 新脚本任务与新场景目录一律使用版本 2（固定地点 + 逐页 `scene_conditions`），不自动合并旧条目 |
-| `StyleProfile` / `style_profile_id` / 风格参考图 | 历史审计 | 新生图准备与参考图生成不消费画风，也不让画风变更影响新来源 Hash |
-| 历史 LoRA 资产 | 归档审计 | 新业务不创建、不提升、不绑定 LoRA；底模/LoRA/采样器留给 ComfyUI workflow 管理 |
-| `ContinuityCompilation` / `ContinuityEvent` / `VisualStateSnapshot` | 表名与外键兼容 | 新准备按页直接构建确定性上下文，不再调用跨页事件提取 Agent 或重放状态机；新记录只存按页快照与空事件列表 |
-| `GenerationMode` 及相关 API 模式参数 | 兼容保留 | 新准备与新出图走统一流程，旧模式参数不生效 |
-| 人物“半身（half-body）”参考图用途 | 历史读取 | 半身仅作为 ShotPlan 镜头景别存在，不再生成、上传或新选用半身参考图资产 |
-| 旧 `/gate` 评测门禁接口 | 兼容返回 | 仅返回是否每页已人工选图，`evaluation_required` 恒为 `false`，不读取评测分数 |
-| `comic_page.image_prompt` 单一提示词字段 | 历史遗留 | 不再写入单一 `image_prompt`，统一产出三类 `image_spec` |
-| `backend/prompts/ountline_system_prompt.md` | 拼写兼容 | 新代码统一使用 `outline_system_prompt.md` 及拆分后的大纲提示词 |
-| `ScriptDeepAgent` / DeepAgents 编排、旧 `ImagePromptAgent` | 已移除 | 脚本由 Service 显式编排 Planning/Writer/Supervisor；生图提示词由 `image_spec_service.py` 确定性编译 |

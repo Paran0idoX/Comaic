@@ -2,10 +2,9 @@ import { apiHeaders, currentApiLocale, parseApiErrorResponse } from './errors'
 
 export type ApprovalStatus = 'draft' | 'approved' | 'archived'
 export type CharacterVisualType = 'realistic_human' | 'stylized_human' | 'non_human'
-export type VisualEntityType = 'character' | 'outfit' | 'scene' | 'style' | 'prop' | 'control'
+export type VisualEntityType = 'character' | 'outfit' | 'scene' | 'prop' | 'control'
 export type VisualAssetRole =
   | 'identity_face'
-  | 'identity_half_body'
   | 'identity_full_body'
   | 'identity_side'
   | 'identity_back'
@@ -13,7 +12,6 @@ export type VisualAssetRole =
   | 'outfit_back'
   | 'outfit_detail'
   | 'scene_master'
-  | 'style_reference'
   | 'prop_reference'
   | 'pose'
   | 'depth'
@@ -43,29 +41,10 @@ export type OutfitVariant = {
   updated_at: string
 }
 
-export type StyleProfile = {
-  id: number
-  project_id: number
-  key: string
-  version: number
-  name: string
-  positive_tag: string
-  negative_tag: string
-  positive_natural_language: string
-  negative_natural_language: string
-  color_palette: unknown[]
-  lighting: string
-  status: ApprovalStatus
-  approved_at: string | null
-  created_at: string
-  updated_at: string
-}
-
 export type SceneVisualVersion = {
   id: number
   project_id: number
   script_scene_id: number
-  scene_definition_version?: number
   version: number
   landmarks: unknown[]
   spatial_relations: Record<string, unknown>
@@ -126,18 +105,6 @@ export const createOutfit = (
     body: JSON.stringify(payload),
   })
 
-export const listStyles = (projectId: number): Promise<StyleProfile[]> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/styles`)
-
-export const createStyle = (
-  projectId: number,
-  payload: Omit<StyleProfile, 'id' | 'project_id' | 'version' | 'status' | 'approved_at' | 'created_at' | 'updated_at'>,
-): Promise<StyleProfile> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/styles`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
-
 export const listSceneVersions = (projectId: number): Promise<SceneVisualVersion[]> =>
   requestJson(`/api/visual-settings/projects/${projectId}/scene-versions`)
 
@@ -153,7 +120,7 @@ export const createSceneVersion = (
   })
 
 export const setConfigurationStatus = (
-  kind: 'outfit' | 'style' | 'scene',
+  kind: 'outfit' | 'scene',
   id: number,
   status: ApprovalStatus,
 ): Promise<{ id: number; status: ApprovalStatus }> =>

@@ -14,8 +14,6 @@ from backend.api.schemas.visual_settings import (
     SceneVisualVersionCreateRequest,
     SceneVisualVersionResponse,
     SelectSceneVersionRequest,
-    StyleProfileRequest,
-    StyleProfileResponse,
     UpdateCharacterVisualTypeRequest,
     VisualAssetLocatorRequest,
     VisualAssetResponse,
@@ -26,7 +24,6 @@ from backend.i18n.locale import request_locale
 from backend.models.comic import (
     OutfitVariant,
     SceneVisualVersion,
-    StyleProfile,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -90,33 +87,12 @@ def outfit_response(item: OutfitVariant) -> OutfitVariantResponse:
     )
 
 
-def style_response(item: StyleProfile) -> StyleProfileResponse:
-    return StyleProfileResponse(
-        id=item.id,
-        project_id=item.project_id,
-        key=item.key,
-        version=item.version,
-        name=item.name,
-        positive_tag=item.positive_tag,
-        negative_tag=item.negative_tag,
-        positive_natural_language=item.positive_natural_language,
-        negative_natural_language=item.negative_natural_language,
-        color_palette=json.loads(item.color_palette_json),
-        lighting=item.lighting,
-        status=item.status,
-        approved_at=item.approved_at,
-        created_at=item.created_at,
-        updated_at=item.updated_at,
-    )
-
-
 def scene_response(item: SceneVisualVersion) -> SceneVisualVersionResponse:
     return SceneVisualVersionResponse(
         id=item.id,
         project_id=item.project_id,
         script_scene_id=item.script_scene_id,
         version=item.version,
-        scene_definition_version=item.script_scene.task.scene_definition_version,
         landmarks=json.loads(item.landmarks_json),
         spatial_relations=json.loads(item.spatial_relations_json),
         camera_presets=json.loads(item.camera_presets_json),
@@ -194,39 +170,6 @@ def create_outfit(
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return outfit_response(item)
-
-
-@router.get("/projects/{project_id}/styles", response_model=list[StyleProfileResponse])
-def list_styles(
-    project_id: int,
-    request: Request,
-    session: Session = Depends(get_session),
-) -> list[StyleProfileResponse]:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        items = service.list_styles(project_id=project_id)
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-    return [style_response(item) for item in items]
-
-
-@router.post(
-    "/projects/{project_id}/styles",
-    response_model=StyleProfileResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_style(
-    project_id: int,
-    payload: StyleProfileRequest,
-    request: Request,
-    session: Session = Depends(get_session),
-) -> StyleProfileResponse:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        item = service.create_style(project_id=project_id, **payload.model_dump())
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-    return style_response(item)
 
 
 @router.get(

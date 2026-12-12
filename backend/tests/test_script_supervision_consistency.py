@@ -208,13 +208,12 @@ def test_writer_missing_context_is_not_rendered_as_explicit_none():
     assert "角色 key：无" in format_pages([{"page_no": 1, "character_keys": []}])
 
 
-def test_fact_context_keeps_full_selected_independent_bindings_and_legacy_conditions():
+def test_fact_context_keeps_full_selected_independent_bindings():
     context = review_context()
-    context["section_scenes"][0].update(scene_definition_version=1, weather="小雨", updated_at="excluded")
-    context["pages"][0].pop("scene_conditions")
+    context["section_scenes"][0].update(updated_at="excluded")
     context["section_characters"][0]["updated_at"] = "excluded"
     facts = build_review_facts(readonly_pages=[], **context)
-    assert facts["pages"]["1"]["scene_conditions"]["weather"] == "小雨"
+    assert facts["pages"]["1"]["scene_conditions"] == context["pages"][0]["scene_conditions"]
     assert facts["outline"] == context["outline"] and "updated_at" not in str(facts)
     assert "temporary_changes" not in facts["section_characters"][0]
 

@@ -350,7 +350,6 @@ const compile = async () => {
     await streamCompileImageSpecs(
       context.scriptTaskId,
       {
-        style_profile_id: null,
         shot_planner_preset_id: shotPresetId.value,
         negative_prompt_preset_id: negativePresetId.value,
         prompt_language: promptLanguage.value,
@@ -592,7 +591,7 @@ watch(selectedProjectId, () => {
   compilationLocationUnavailable.value = false
   selectedCompilationId.value = null
   if (queryId(route.query.project_id) !== selectedProjectId.value) {
-    void router.replace({ query: { ...route.query, project_id: selectedProjectId.value?.toString(), script_task_id: undefined, compilation_id: undefined, style_profile_id: undefined } })
+    void router.replace({ query: { ...route.query, project_id: selectedProjectId.value?.toString(), script_task_id: undefined, compilation_id: undefined } })
   }
   void loadProject()
 })

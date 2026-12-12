@@ -55,27 +55,6 @@ class OutfitVariantCreateRequest(OutfitVariantRequest):
     apply_to: OutfitApplicationTarget | None = None
 
 
-class StyleProfileRequest(BaseModel):
-    key: str
-    name: str
-    positive_tag: str = ""
-    negative_tag: str = ""
-    positive_natural_language: str = ""
-    negative_natural_language: str = ""
-    color_palette: list[Any] = Field(default_factory=list)
-    lighting: str = ""
-
-
-class StyleProfileResponse(StyleProfileRequest):
-    id: int
-    project_id: int
-    version: int
-    status: ApprovalStatus
-    approved_at: datetime | None
-    created_at: datetime
-    updated_at: datetime
-
-
 class SceneVisualVersionRequest(BaseModel):
     script_scene_id: int = Field(gt=0)
     landmarks: list[Any] = Field(default_factory=list)
@@ -90,7 +69,6 @@ class SceneVisualVersionResponse(SceneVisualVersionRequest):
     id: int
     project_id: int
     version: int
-    scene_definition_version: int = 1
     status: ApprovalStatus
     approved_at: datetime | None
     created_at: datetime

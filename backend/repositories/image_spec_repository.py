@@ -5,7 +5,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
     ComicPage,
-    ContinuityCompilation,
     ImagePromptPreset,
     ImageSpec,
     ImageSpecCompilation,
@@ -17,14 +16,11 @@ from backend.models.comic import (
     ScriptGenerationTask,
     ScriptScene,
     ScriptSection,
-    StyleProfile,
     VisualAsset,
-    VisualStateSnapshot,
 )
 from backend.models.enums import (
     ApprovalStatus,
     CompilationStatus,
-    GenerationMode,
     ImagePromptPresetKind,
     ImagePromptType,
 )
@@ -106,11 +102,6 @@ class ImageSpecRepository:
         if approved_only:
             statement = statement.where(OutfitVariant.status == ApprovalStatus.APPROVED)
         return list(self.session.scalars(statement.order_by(OutfitVariant.id)))
-
-    def get_style_profile(self, style_profile_id: int | None) -> StyleProfile | None:
-        if style_profile_id is None:
-            return None
-        return self.session.get(StyleProfile, style_profile_id)
 
     def get_prompt_preset(
         self,
@@ -214,119 +205,13 @@ class ImageSpecRepository:
             .limit(1)
         )
 
-    # Continuity compilation ------------------------------------------
-    def find_reusable_compilation(
-        self,
-        *,
-        task_id: int,
-        source_hash: str,
-    ) -> ContinuityCompilation | None:
-        return self.session.scalar(
-            select(ContinuityCompilation)
-            .where(
-                ContinuityCompilation.script_task_id == task_id,
-                ContinuityCompilation.source_hash == source_hash,
-                ContinuityCompilation.status == CompilationStatus.SUCCEEDED,
-            )
-            .options(
-                selectinload(ContinuityCompilation.events),
-                selectinload(ContinuityCompilation.snapshots),
-            )
-            .order_by(ContinuityCompilation.id.desc())
-            .limit(1)
-        )
-
-    def create_compilation(
-        self,
-        *,
-        task_id: int,
-        source_hash: str,
-        llm_config_id: int | None,
-        llm_model: str | None,
-        prompt_version: str,
-        reducer_version: str,
-    ) -> ContinuityCompilation:
-        item = ContinuityCompilation(
-            script_task_id=task_id,
-            source_hash=source_hash,
-            status=CompilationStatus.RUNNING,
-            llm_config_id=llm_config_id,
-            llm_model=llm_model,
-            prompt_version=prompt_version,
-            reducer_version=reducer_version,
-        )
-        self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
-        return item
-
-    def complete_compilation(
-        self,
-        *,
-        compilation: ContinuityCompilation,
-        snapshots: list[dict[str, Any]],
-    ) -> ContinuityCompilation:
-        """历史编译表继续承载只读页输入；新流程不再写入连续性事件。"""
-
-        for snapshot in snapshots:
-            self.session.add(
-                VisualStateSnapshot(
-                    compilation_id=compilation.id,
-                    page_id=int(snapshot["page_id"]),
-                    scene_visual_version_id=snapshot.get("scene_visual_version_id"),
-                    state_json=snapshot["state_json"],
-                    state_hash=snapshot["state_hash"],
-                    warnings_json=snapshot.get("warnings_json", "[]"),
-                )
-            )
-        compilation.status = CompilationStatus.SUCCEEDED
-        compilation.error_code = None
-        compilation.error_message = None
-        self.session.commit()
-        self.session.refresh(compilation)
-        return compilation
-
-    def fail_compilation(
-        self,
-        compilation: ContinuityCompilation,
-        *,
-        error_code: str,
-        error_message: str,
-    ) -> None:
-        compilation.status = CompilationStatus.FAILED
-        compilation.error_code = error_code
-        compilation.error_message = error_message
-        self.session.commit()
-
-    def get_compilation(self, compilation_id: int) -> ContinuityCompilation | None:
-        return self.session.scalar(
-            select(ContinuityCompilation)
-            .where(ContinuityCompilation.id == compilation_id)
-            .options(
-                selectinload(ContinuityCompilation.events),
-                selectinload(ContinuityCompilation.snapshots),
-            )
-        )
-
-    def list_compilations(self, task_id: int) -> list[ContinuityCompilation]:
-        return list(
-            self.session.scalars(
-                select(ContinuityCompilation)
-                .where(ContinuityCompilation.script_task_id == task_id)
-                .options(
-                    selectinload(ContinuityCompilation.events),
-                    selectinload(ContinuityCompilation.snapshots),
-                )
-                .order_by(ContinuityCompilation.id.desc())
-            )
-        )
-
     # Shot plans and specs ---------------------------------------------
     def add_shot_plan(
         self,
         *,
         page_id: int,
-        snapshot_id: int,
+        context_json: str,
+        context_hash: str,
         planner_preset_id: int | None,
         plan_json: str,
         plan_hash: str,
@@ -335,7 +220,8 @@ class ImageSpecRepository:
     ) -> PageShotPlan:
         item = PageShotPlan(
             page_id=page_id,
-            snapshot_id=snapshot_id,
+            context_json=context_json,
+            context_hash=context_hash,
             planner_preset_id=planner_preset_id,
             plan_json=plan_json,
             plan_hash=plan_hash,
@@ -351,12 +237,10 @@ class ImageSpecRepository:
         self,
         *,
         page_id: int,
-        snapshot_id: int,
         shot_plan_id: int,
+        context_hash: str,
         prompt_type: ImagePromptType,
-        style_profile_id: int | None,
         negative_prompt_preset_id: int | None,
-        generation_mode: GenerationMode,
         spec_json: str,
         positive_prompt: str,
         negative_prompt: str,
@@ -369,12 +253,10 @@ class ImageSpecRepository:
     ) -> ImageSpec:
         item = ImageSpec(
             page_id=page_id,
-            snapshot_id=snapshot_id,
             shot_plan_id=shot_plan_id,
+            context_hash=context_hash,
             prompt_type=prompt_type,
-            style_profile_id=style_profile_id,
             negative_prompt_preset_id=negative_prompt_preset_id,
-            generation_mode=generation_mode,
             spec_json=spec_json,
             positive_prompt=positive_prompt,
             negative_prompt=negative_prompt,
@@ -413,18 +295,15 @@ class ImageSpecRepository:
             .join(ComicPage, ImageSpec.page_id == ComicPage.id)
             .join(ScriptSection, ComicPage.section_id == ScriptSection.id)
             .where(ScriptSection.task_id == task_id)
-            .options(
-                selectinload(ImageSpec.snapshot),
-                selectinload(ImageSpec.shot_plan),
-            )
+            .options(selectinload(ImageSpec.shot_plan))
             .order_by(ImageSpec.page_id, ImageSpec.prompt_type, ImageSpec.id.desc())
         )
         if prompt_type is not None:
             statement = statement.where(ImageSpec.prompt_type == prompt_type)
         rows = list(self.session.scalars(statement))
-        latest: dict[tuple[int, ImagePromptType, GenerationMode], ImageSpec] = {}
+        latest: dict[tuple[int, ImagePromptType], ImageSpec] = {}
         for item in rows:
-            key = (item.page_id, item.prompt_type, item.generation_mode)
+            key = (item.page_id, item.prompt_type)
             latest.setdefault(key, item)
         return list(latest.values())
 
@@ -433,18 +312,14 @@ class ImageSpecRepository:
         self,
         *,
         task_id: int,
-        continuity_compilation_id: int,
         source_hash: str,
-        generation_mode: GenerationMode,
         total_pages: int,
         total_specs: int,
     ) -> ImageSpecCompilation:
         item = ImageSpecCompilation(
             script_task_id=task_id,
-            continuity_compilation_id=continuity_compilation_id,
             source_hash=source_hash,
             status=CompilationStatus.RUNNING,
-            generation_mode=generation_mode,
             total_pages=total_pages,
             completed_pages=0,
             total_specs=total_specs,
@@ -460,17 +335,16 @@ class ImageSpecRepository:
         self,
         *,
         page_id: int,
-        snapshot_hash: str,
+        context_hash: str,
     ) -> list[PageShotPlan]:
-        """跨编译批次按本页输入内容复用，保留计划最初的不可变快照归属。"""
+        """跨编译批次按本页输入 Hash 复用仍有效的镜头计划。"""
 
         return list(
             self.session.scalars(
                 select(PageShotPlan)
-                .join(VisualStateSnapshot, PageShotPlan.snapshot_id == VisualStateSnapshot.id)
                 .where(
                     PageShotPlan.page_id == page_id,
-                    VisualStateSnapshot.state_hash == snapshot_hash,
+                    PageShotPlan.context_hash == context_hash,
                 )
                 .order_by(PageShotPlan.id.desc())
             )
@@ -529,10 +403,7 @@ class ImageSpecRepository:
         return self.session.scalar(
             select(ImageSpec)
             .where(ImageSpec.id == spec_id)
-            .options(
-                selectinload(ImageSpec.snapshot),
-                selectinload(ImageSpec.shot_plan),
-            )
+            .options(selectinload(ImageSpec.shot_plan))
         )
 
     def get_prompt_preset(self, preset_id: int) -> ImagePromptPreset | None:

@@ -29,8 +29,8 @@ from backend.config import sqlite_url_for_path
 from backend.db.session import init_db, session_scope
 from backend.i18n.errors import AppError
 from backend.main import app
-from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationRun, GenerationTask, ImageSpec, ImageSpecCompilation, ReferenceSubject, VisualAsset
-from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationMode, GenerationTaskKind, GenerationTaskStatus, VisualAssetStorageKind, VisualEntityType
+from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationTask, ImageSpec, ImageSpecCompilation, ReferenceSubject, VisualAsset
+from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationTaskKind, GenerationTaskStatus, VisualAssetStorageKind, VisualEntityType
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.image_generation_service import ImageGenerationService
 import backend.api.image_generation as generation_api
@@ -164,10 +164,9 @@ with session_scope() as db:
     tool.workflow_json = json.dumps(workflow)
     tool.capabilities_json = json.dumps(parse_capabilities(tool.capabilities_json).model_dump(mode="json"))
     tool.name, tool.is_default = "E2E simulated ComfyUI", True
-    tool.seed_node_id, tool.seed_input_name = "2", "seed"
     tool.comfy_base_url = CLIENT.base_url
     ORIGINAL_TOOL = {key: getattr(tool, key) for key in (
-        "seed_node_id", "seed_input_name", "workflow_json", "bindings_json", "capabilities_json",
+        "workflow_json", "bindings_json", "capabilities_json",
     )}
     db.add(tool)
     old_path = ARTIFACTS / "existing-candidate.png"
@@ -200,11 +199,10 @@ def state():
                            "images": [{"id": image.id, "selected": image.is_selected} for image in page.images]}
                           for page in repo.list_script_task_pages(FIXTURE["task_id"])],
                 "specs": [{"id": spec.id, "page_id": spec.page_id, "type": spec.prompt_type.value,
-                           "mode": spec.generation_mode.value, "shot_plan_id": spec.shot_plan_id,
+                           "shot_plan_id": spec.shot_plan_id,
                            "language": json.loads(spec.spec_json).get("prompt_language", "original")}
                           for spec in db.scalars(select(ImageSpec).order_by(ImageSpec.id))],
                 "batches": [{"id": batch.id, "status": batch.status.value,
-                             "mode": batch.generation_mode.value,
                              "snapshot": json.loads(batch.input_snapshot_json or "{}")}
                             for batch in batches],
                 "evaluations": [{"id": task.id, "status": task.status.value, "batch_id": task.batch_task_id,
@@ -227,7 +225,6 @@ def control(values: dict):
             page.summary += " Visible E2E revision."
         if values.get("change_tool"):
             preset = ComicRepository(db).get_image_generation_tool_preset(FIXTURE["tool_id"])
-            preset.seed_node_id = preset.seed_input_name = None
             preset.workflow_json = '{"invalid-current-tool": {"inputs": {}}}'
             preset.bindings_json = '{"bindings": []}'
         if values.get("restore_tool"):
@@ -237,20 +234,6 @@ def control(values: dict):
         if "missing_references" in values:
             for asset in db.scalars(select(VisualAsset)):
                 asset.status = ApprovalStatus.DRAFT if values["missing_references"] else ApprovalStatus.APPROVED
-        if values.get("legacy_frozen_mode"):
-            # 构造旧已冻结批次；只改历史模式元数据，原 Prompt、工具、顺序和 seed 不变。
-            batch = db.scalar(select(GenerationTask).where(
-                GenerationTask.task_kind == GenerationTaskKind.BATCH,
-            ).order_by(GenerationTask.id.desc()))
-            batch.generation_mode = GenerationMode.FINAL
-            snapshot = json.loads(batch.input_snapshot_json)
-            for saved in snapshot["pages"].values():
-                saved["spec"]["generation_mode"] = GenerationMode.FINAL.value
-            batch.input_snapshot_json = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
-            for child in db.scalars(select(GenerationTask).where(GenerationTask.parent_task_id == batch.id)):
-                child.generation_mode = GenerationMode.FINAL
-            for run in db.scalars(select(GenerationRun).where(GenerationRun.batch_task_id == batch.id)):
-                run.generation_mode = GenerationMode.FINAL
         if values.get("corrupt_original"):
             asset = db.scalar(select(VisualAsset).where(VisualAsset.entity_type == "character"))
             Path(asset.local_path).write_bytes(b"changed original")

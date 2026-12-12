@@ -2,11 +2,11 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type { OutfitVariant, SceneVisualVersion, StyleProfile } from '@/api/visualSettings'
+import type { OutfitVariant, SceneVisualVersion } from '@/api/visualSettings'
 
 const props = defineProps<{
-  kind: 'outfit' | 'scene' | 'style'
-  value: OutfitVariant | SceneVisualVersion | StyleProfile
+  kind: 'outfit' | 'scene'
+  value: OutfitVariant | SceneVisualVersion
 }>()
 const { t } = useI18n()
 
@@ -21,20 +21,11 @@ const fields = computed(() => {
       ['negativeConstraints', item.negative_constraints],
     ]
   }
-  if (props.kind === 'scene') {
-    const item = props.value as SceneVisualVersion
-    return [
-      ['landmarks', item.landmarks], ['spatialRelations', item.spatial_relations],
-      ['cameraPresets', item.camera_presets], ['objectStates', item.object_states],
-      ['colorPalette', item.color_palette], ['lightingState', item.lighting_state],
-    ]
-  }
-  const item = props.value as StyleProfile
+  const item = props.value as SceneVisualVersion
   return [
-    ['positiveTag', item.positive_tag], ['negativeTag', item.negative_tag],
-    ['positiveNaturalLanguage', item.positive_natural_language],
-    ['negativeNaturalLanguage', item.negative_natural_language],
-    ['colorPalette', item.color_palette], ['lighting', item.lighting],
+    ['landmarks', item.landmarks], ['spatialRelations', item.spatial_relations],
+    ['cameraPresets', item.camera_presets], ['objectStates', item.object_states],
+    ['colorPalette', item.color_palette], ['lightingState', item.lighting_state],
   ]
 })
 

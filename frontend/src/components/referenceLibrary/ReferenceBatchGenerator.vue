@@ -37,29 +37,26 @@ const owners: ReferenceOwner[] = [
   ...props.characters.map(character => ({ key: `character:${character.id}`, category: 'character' as const,
     name: character.label, characterId: character.id, subjectId: null, description: '', negativeConstraints: '' })),
   ...props.subjects.map(subject => ({ key: `${subject.entity_type}:${subject.id}`, category: subject.entity_type,
-    name: subject.name, characterId: null, subjectId: subject.id, description: subject.description, negativeConstraints: subject.negative_constraints,
-    sceneDefinitionVersion: subject.scene_definition_version ?? 1 })),
+    name: subject.name, characterId: null, subjectId: subject.id, description: subject.description, negativeConstraints: subject.negative_constraints })),
 ]
-const selections = reactive<Record<string, { outfitIds: number[]; sceneId: number | null; canvasId: number | null }>>({})
-// 每个主体单独保存服装/场景版本及画布，不把同一人物或场景的输入套到其它对象。
+const selections = reactive<Record<string, { outfitIds: number[]; canvasId: number | null }>>({})
+// 每个主体单独保存服装及画布，不把同一人物或场景的输入套到其它对象。
 for (const owner of owners) {
   const currentIds = [...new Set(props.currentCharacters.filter(character => character.outline_character_id === owner.characterId)
     .map(character => character.outfit_variant_id).filter((id): id is number => id !== null && props.outfits.some(outfit => outfit.id === id && outfit.status !== 'archived')))]
-  selections[owner.key] = { outfitIds: owner.category === 'character' ? currentIds.length === 1 ? currentIds : currentIds.length ? [] : [0] : [], sceneId: 0, canvasId: null }
+  selections[owner.key] = { outfitIds: owner.category === 'character' ? currentIds.length === 1 ? currentIds : currentIds.length ? [] : [0] : [], canvasId: null }
 }
 const selectedOwners = computed(() => owners.filter(owner => form.keys[owner.category]?.includes(owner.key)))
 const selectedTool = computed(() => props.tools.find(tool => tool.id === form.toolId))
 const customSizes = computed(() => Boolean(selectedTool.value && supportsSize(selectedTool.value)))
 const needsCanvas = computed(() => Boolean(selectedTool.value?.capabilities.reference_images?.requires_canvas))
 const canvasOptions = computed(() => props.assets.filter(asset => asset.project_id === props.projectId && asset.status === 'approved' &&
-  asset.role !== 'identity_half_body' && ['character', 'scene', 'prop'].includes(asset.entity_type) &&
+  ['character', 'scene', 'prop'].includes(asset.entity_type) &&
   (Boolean(asset.local_path) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))))
 const outfitOptions = (owner: ReferenceOwner) => props.outfits.filter(outfit => outfit.outline_character_id === owner.characterId && outfit.status !== 'archived')
 const selectAllOutfits = (owner: ReferenceOwner) => {
   selections[owner.key]!.outfitIds = outfitOptions(owner).map(outfit => outfit.id)
 }
-const sceneOptions = (owner: ReferenceOwner) => (owner.sceneDefinitionVersion ?? 1) >= 2 ? [] : props.sceneVersions.filter(version => version.status !== 'archived' &&
-  props.scenes.some(scene => scene.id === version.script_scene_id && scene.reference_subject_id === owner.subjectId))
 const roleLabel = (role: ReferenceRole) => t(props.catalog.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualSettings.roleLabels.${role}`)
 const selectedRoles = computed(() => [...new Set(selectedOwners.value.flatMap(owner => form.roles[owner.category] || []))])
 const plannedTasks = computed(() => requests())
@@ -140,7 +137,7 @@ function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }>
       : [...(roles.includes('identity_face') ? [{ outfitId: null, roles: ['identity_face'] as ReferenceRole[] }] : []),
         ...outfitIds.map(id => ({ outfitId: id || null, roles: bodyRoles }))]
     return variants.map(variant => ({ owner, request: { entity_type: owner.category,
-      entity_id: owner.category === 'scene' ? (owner.sceneDefinitionVersion ?? 1) >= 2 ? null : selection.sceneId || null : owner.characterId, reference_subject_id: owner.subjectId,
+      entity_id: owner.category === 'scene' ? null : owner.characterId, reference_subject_id: owner.subjectId,
       outfit_variant_id: variant.outfitId,
       tool_preset_id: form.toolId!, roles: variant.roles, source_mode: form.sourceMode,
       canvas_asset_id: needsCanvas.value ? selection.canvasId : null,
@@ -383,11 +380,6 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
             <el-option v-for="outfit in outfitOptions(owner)" :key="outfit.id" :value="outfit.id" :label="outfitLabel(outfit)" />
           </el-select><el-button link type="primary" :disabled="selectionLocked || !outfitOptions(owner).length" @click="selectAllOutfits(owner)">{{ t('referenceLibrary.batch.allOutfits') }}</el-button>
           <p class="batch-help">{{ t('referenceLibrary.batch.outfitsHelp') }}</p>
-        </el-form-item>
-        <el-form-item v-if="owner.category === 'scene' && (owner.sceneDefinitionVersion ?? 1) < 2" :label="t('referenceLibrary.sceneScope')"><template #label><span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span></template>
-          <el-select v-model="selections[owner.key]!.sceneId"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" />
-            <el-option v-for="version in sceneOptions(owner)" :key="version.id" :value="version.id" :label="t('referenceLibrary.sceneVersion', { name: scenes.find(scene => scene.id === version.script_scene_id)?.name || owner.name, version: version.version })" />
-          </el-select>
         </el-form-item>
         <el-form-item v-if="needsCanvas" :label="t('referenceInputs.canvas')" required>
           <el-select v-model="selections[owner.key]!.canvasId" clearable :placeholder="t('referenceLibrary.selectCanvas')"><el-option v-for="asset in canvasOptions" :key="asset.id" :value="asset.id" :label="`#${asset.id} · ${t(`visualSettings.roleLabels.${asset.role}`)} · v${asset.version}`" /></el-select>

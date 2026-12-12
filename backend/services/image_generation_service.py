@@ -23,7 +23,6 @@ from backend.models.comic import (
     ScriptGenerationTask,
 )
 from backend.models.enums import (
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
@@ -77,11 +76,6 @@ class ImageGenerationService:
     def list_tool_presets(self) -> list[ImageGenerationToolPreset]:
         return self.repository.list_image_generation_tool_presets()
 
-    def list_workflow_presets(self) -> list[ImageGenerationToolPreset]:
-        """兼容旧路由名称；返回 ComfyUI provider 的工具。"""
-
-        return self.repository.list_comfy_workflow_presets()
-
     def create_tool_preset(
         self,
         *,
@@ -94,12 +88,6 @@ class ImageGenerationService:
         bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
         workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = "text",
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = "/images/generations",
         api_key: str | None = None,
@@ -116,12 +104,6 @@ class ImageGenerationService:
             bindings=bindings,
             comfy_base_url=comfy_base_url,
             workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -154,12 +136,6 @@ class ImageGenerationService:
         bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
         workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = "text",
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = "/images/generations",
         api_key: str | None = None,
@@ -176,12 +152,6 @@ class ImageGenerationService:
             bindings=bindings,
             comfy_base_url=comfy_base_url,
             workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -205,29 +175,6 @@ class ImageGenerationService:
     def delete_tool_preset(self, preset_id: int) -> None:
         self.repository.delete_image_generation_tool_preset(preset_id)
 
-    def create_workflow_preset(self, **kwargs) -> ImageGenerationToolPreset:
-        kwargs.pop("provider", None)
-        return self.create_tool_preset(
-            provider=ImageGenerationProvider.COMFYUI,
-            **kwargs,
-        )
-
-    def update_workflow_preset(
-        self,
-        *,
-        preset_id: int,
-        **kwargs,
-    ) -> ImageGenerationToolPreset:
-        kwargs.pop("provider", None)
-        return self.update_tool_preset(
-            preset_id=preset_id,
-            provider=ImageGenerationProvider.COMFYUI,
-            **kwargs,
-        )
-
-    def delete_workflow_preset(self, preset_id: int) -> None:
-        self.repository.delete_comfy_workflow_preset(preset_id)
-
     # Public generation API -------------------------------------------
     def list_script_task_pages(self, task_id: int) -> list[ComicPage]:
         task = self.repository.get_script_task(task_id)
@@ -246,13 +193,11 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
         page_ids: list[int] | None = None,
         width: int | None = None,
         height: int | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        generation_mode = GenerationMode.PREVIEW
         script_task = self._get_script_task(task_id)
         pages = self._requested_pages(task_id, page_ids)
         preset = self._get_tool_preset(tool_preset_id)
@@ -263,7 +208,6 @@ class ImageGenerationService:
             candidates_per_page=candidates_per_page,
             poll_interval_seconds=poll_interval_seconds,
             wait_timeout_seconds=wait_timeout_seconds,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
             existing_batch_task=None,
             render_size={"width": width, "height": height} if width is not None and height is not None else None,
@@ -292,10 +236,9 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """兼容旧入口：只继续该脚本任务最近的新式批次，不再跨历史运行拼接。"""
+        """继续该脚本任务最近批次，不再跨历史运行拼接。"""
 
         batches = self.repository.list_generation_batches(task_id)
         if not batches:
@@ -308,7 +251,6 @@ class ImageGenerationService:
             poll_interval_seconds=poll_interval_seconds,
             wait_timeout_seconds=wait_timeout_seconds,
             candidates_per_page=candidates_per_page,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
         )) as stream:
             async for event, payload in stream:
@@ -322,7 +264,6 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """在原批次内补齐缺失页面/候选，保持候选轨道身份稳定。"""
@@ -334,8 +275,6 @@ class ImageGenerationService:
                 status_code=404,
                 debug_message=f"Generation batch not found: {batch_task_id}",
             )
-        # 续跑始终沿用历史批次模式，不能由已移除的客户端偏好改变冻结输入。
-        generation_mode = batch_task.generation_mode or GenerationMode.PREVIEW
         if batch_task.tool_preset_id != tool_preset_id:
             mismatch = "tool_preset_id"
         elif batch_task.seed_strategy != seed_strategy:
@@ -365,7 +304,6 @@ class ImageGenerationService:
                 candidates_per_page=candidates_per_page,
                 poll_interval_seconds=poll_interval_seconds,
                 wait_timeout_seconds=wait_timeout_seconds,
-                generation_mode=generation_mode,
                 seed_strategy=seed_strategy,
                 existing_batch_task=batch_task,
             )) as stream:
@@ -465,12 +403,10 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
         width: int | None = None,
         height: int | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        generation_mode = GenerationMode.PREVIEW
         page = self._get_page(page_id)
         if page.section is None:
             raise ValueError(f"ComicPage has no script task: {page_id}")
@@ -483,7 +419,6 @@ class ImageGenerationService:
             candidates_per_page=candidates_per_page,
             poll_interval_seconds=poll_interval_seconds,
             wait_timeout_seconds=wait_timeout_seconds,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
             existing_batch_task=None,
             render_size={"width": width, "height": height} if width is not None and height is not None else None,
@@ -504,7 +439,6 @@ class ImageGenerationService:
         candidates_per_page: int,
         poll_interval_seconds: float,
         wait_timeout_seconds: float,
-        generation_mode: GenerationMode,
         seed_strategy: SeedStrategy,
         existing_batch_task: GenerationTask | None,
         render_size: dict[str, int] | None = None,
@@ -539,14 +473,13 @@ class ImageGenerationService:
             spec = self.repository.get_image_spec(saved_page["image_spec_id"]) if saved_page else generation_repository.latest_spec_for_page(
                 page_id=page.id,
                 prompt_type=preset.prompt_type,
-                generation_mode=generation_mode,
             )
             if spec is None:
                 raise ValueError(
                     f"ImageSpec not found for page {page.page_no}, prompt type "
-                    f"{preset.prompt_type.value}, mode {generation_mode.value}."
+                    f"{preset.prompt_type.value}."
                 )
-            if not saved_page and not spec_service.page_context_is_current(spec.snapshot, current_context_hashes[page.id]):
+            if not saved_page and spec.context_hash != current_context_hashes[page.id]:
                 raise ValueError(f"ImageSpec is stale for page: {page.page_no}")
             if not saved_page and spec.source_hash != spec_service.current_image_spec_source_hash(spec):
                 raise ValueError(f"ImageSpec is stale for page: {page.page_no}")
@@ -557,7 +490,6 @@ class ImageGenerationService:
             pages=pages,
             generation_repository=generation_repository,
             prompt_type=preset.prompt_type,
-            generation_mode=generation_mode,
             image_spec_ids_by_page={page_id: spec.id for page_id, spec in page_specs.items()},
             candidates_per_page=candidates_per_page,
             seed_strategy=seed_strategy,
@@ -576,10 +508,10 @@ class ImageGenerationService:
                 if not supports_reference_size(preset):
                     raise AppError("reference.size_unsupported", status_code=422)
                 spec["render"] = {**(spec.get("render") or {}), **render_size}
-            prepared = prepare_renderer_spec(spec, preset, generation_mode)
+            prepared = prepare_renderer_spec(spec, preset)
             if not saved_page and render_size and preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
                 prepared["renderer_config"]["size"] = f"{render_size['width']}x{render_size['height']}"
-            validate_renderer_spec(prepared, preset, generation_mode)
+            validate_renderer_spec(prepared, preset)
             prepared_pages[page.id] = prepared
         recoveries = (
             await self._prepare_batch_recoveries(existing_batch_task.id, preset)
@@ -594,7 +526,6 @@ class ImageGenerationService:
             script_task_id=script_task.id,
             tool_preset_id=preset.id,
             task_kind=GenerationTaskKind.BATCH,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
             candidate_count=candidates_per_page,
         )
@@ -622,7 +553,6 @@ class ImageGenerationService:
                 "script_task_id": script_task.id,
                 "total": len(pages_to_generate),
                 "batch_size": batch_size,
-                "generation_mode": generation_mode.value,
                 "seed_strategy": seed_strategy.value,
                 "provider": preset.provider.value,
                 "prompt_type": preset.prompt_type.value,
@@ -658,7 +588,6 @@ class ImageGenerationService:
                     tool_preset_id=preset.id,
                     parent_task_id=batch_task.id,
                     task_kind=GenerationTaskKind.PAGE,
-                    generation_mode=generation_mode,
                     seed_strategy=seed_strategy,
                     candidate_count=candidates_per_page,
                 )
@@ -696,7 +625,6 @@ class ImageGenerationService:
                             candidate_index=candidate_index,
                             seed=seed,
                             seed_strategy=seed_strategy,
-                            generation_mode=generation_mode,
                             bindings_json=preset.bindings_json,
                             resolved_assets_json=canonical_json(
                                 self._resolved_assets(spec_payload)
@@ -711,7 +639,7 @@ class ImageGenerationService:
                             else:
                                 candidate_renderer = renderer
                                 submission = await candidate_renderer.submit(
-                                    spec=spec_payload, seed=seed, mode=generation_mode,
+                                    spec=spec_payload, seed=seed,
                                 )
                             degradations = submission.degradations if recovery else spec_degradations + submission.degradations
                             generation_repository.update_run(
@@ -894,7 +822,6 @@ class ImageGenerationService:
         pages: list[ComicPage],
         generation_repository: GenerationRepository,
         prompt_type: ImagePromptType,
-        generation_mode: GenerationMode,
         image_spec_ids_by_page: dict[int, int],
         candidates_per_page: int,
         seed_strategy: SeedStrategy,
@@ -908,7 +835,6 @@ class ImageGenerationService:
             query = {
                 "page_id": page.id,
                 "prompt_type": prompt_type,
-                "generation_mode": generation_mode,
                 "image_spec_id": image_spec_ids_by_page[page.id],
             }
             if batch_task_id is not None:
@@ -976,12 +902,6 @@ class ImageGenerationService:
         bindings: dict[str, Any] | None,
         comfy_base_url: str | None,
         workflow_json: str | None,
-        positive_node_id: str | None,
-        positive_input_name: str | None,
-        negative_node_id: str | None,
-        negative_input_name: str | None,
-        seed_node_id: str | None,
-        seed_input_name: str | None,
         api_base_url: str | None,
         endpoint_path: str | None,
         api_key: str | None,
@@ -997,66 +917,23 @@ class ImageGenerationService:
         )
         if WorkflowCapability.TXT2IMG not in capability_model.features:
             raise ValueError("Workflow capabilities must include txt2img.")
-        if WorkflowCapability.LORA in capability_model.features:
-            raise ValueError(
-                "LoRA is configured inside the ComfyUI workflow, not as a tool capability."
-            )
         binding_payload = bindings or {"schema_version": 1, "bindings": []}
 
         if provider == ImageGenerationProvider.COMFYUI:
             workflow = self._normalize_workflow_json(
                 self._required_text(workflow_json, "Workflow JSON")
             )
-            if not binding_payload.get("bindings"):
-                positive_node = self._required_text(
-                    positive_node_id,
-                    "Positive node id",
-                )
-                positive_input = self._required_text(
-                    positive_input_name,
-                    "Positive input name",
-                )
-                legacy_bindings: list[dict[str, str]] = [
-                    {
-                        "source": "prompt.positive",
-                        "node_id": positive_node,
-                        "input_name": positive_input,
-                    }
-                ]
-                for source, node_id, input_name in (
-                    ("prompt.negative", negative_node_id, negative_input_name),
-                    ("render.seed", seed_node_id, seed_input_name),
-                ):
-                    if self._optional_text(node_id) and self._optional_text(input_name):
-                        legacy_bindings.append(
-                            {
-                                "source": source,
-                                "node_id": self._optional_text(node_id) or "",
-                                "input_name": self._optional_text(input_name) or "",
-                            }
-                        )
-                binding_payload = {"schema_version": 1, "bindings": legacy_bindings}
             binding_model = WorkflowBindings.model_validate(binding_payload)
             WorkflowCompiler().validate_configuration(
                 workflow=workflow,
                 capabilities=capability_model,
                 bindings=binding_model,
             )
-            by_source = {item.source: item for item in binding_model.bindings}
-            positive = by_source["prompt.positive"]
-            negative = by_source.get("prompt.negative")
-            seed = by_source.get("render.seed")
             return {
                 "capabilities_json": canonical_json(capability_model.model_dump(mode="json")),
                 "bindings_json": canonical_json(binding_model.model_dump(mode="json")),
                 "comfy_base_url": self._optional_text(comfy_base_url),
                 "workflow_json": json.dumps(workflow, ensure_ascii=False),
-                "positive_node_id": positive.node_id,
-                "positive_input_name": positive.input_name,
-                "negative_node_id": negative.node_id if negative else None,
-                "negative_input_name": negative.input_name if negative else None,
-                "seed_node_id": seed.node_id if seed else None,
-                "seed_input_name": seed.input_name if seed else None,
                 "api_base_url": None,
                 "endpoint_path": None,
                 "api_key": None,
@@ -1086,12 +963,6 @@ class ImageGenerationService:
                 ),
                 "comfy_base_url": None,
                 "workflow_json": None,
-                "positive_node_id": None,
-                "positive_input_name": None,
-                "negative_node_id": None,
-                "negative_input_name": None,
-                "seed_node_id": None,
-                "seed_input_name": None,
                 "api_base_url": self._required_text(api_base_url, "Image API base URL"),
                 "endpoint_path": self._optional_text(endpoint_path) or "/images/generations",
                 "api_key": self._optional_text(api_key),
@@ -1111,7 +982,7 @@ class ImageGenerationService:
         if preset.provider == ImageGenerationProvider.COMFYUI:
             if not preset.workflow_json:
                 raise ValueError("Workflow JSON is required for ComfyUI image generation.")
-            # seed 可不绑定；preview 会记录降级，final 则由 WorkflowCompiler 拒绝。
+            # seed 可不绑定；未绑定时编译器会记录降级。
             return
         if preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
             self._required_text(preset.api_base_url, "Image API base URL")

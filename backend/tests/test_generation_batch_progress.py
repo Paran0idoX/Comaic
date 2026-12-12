@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from backend.api import image_generation as image_api
 from backend.models.comic import ComicImage, GenerationRun, GenerationTask, ImageSpec
 from backend.models.enums import (
-    GenerationMode, GenerationRunStatus, GenerationTaskKind,
+    GenerationRunStatus, GenerationTaskKind,
     GenerationTaskStatus, ImageGenerationProvider, ImagePromptType,
 )
 from backend.models.time import utc_now
@@ -41,7 +41,7 @@ def _run(session, batch, child, page, preset, *, candidate=1, status=GenerationR
         image_spec_id=spec_id, tool_preset_id=preset.id,
         provider=ImageGenerationProvider.COMFYUI,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE, candidate_index=candidate,
-        generation_mode=GenerationMode.FINAL, status=status,
+        status=status,
         workflow_json='{"large_workflow": "not a summary field"}',
     )
     session.add(run)

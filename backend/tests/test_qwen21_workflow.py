@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from backend.models.enums import GenerationMode
 from backend.api.schemas.image_generation import ImageGenerationToolPresetRequest
 from backend.services.image_generation_service import ImageGenerationService
 from backend.services.workflow_compiler import (
@@ -29,7 +28,7 @@ def test_fixed_size_workflow_keeps_output_separate_from_reference_ratio(referenc
         "reference_inputs": {"items": [{"renderer_name": f"original_{index}.png"} for index in range(reference_count)]}}
     result = WorkflowCompiler().compile(workflow=json.loads(payload["workflow_json"]), spec=spec, seed=42,
         capabilities=WorkflowCapabilities.model_validate(payload["capabilities"]),
-        bindings=WorkflowBindings.model_validate(payload["bindings"]), mode=GenerationMode.FINAL)
+        bindings=WorkflowBindings.model_validate(payload["bindings"]))
     assert result.workflow["8"]["inputs"] == {"width": size[0], "height": size[1], "batch_size": 1}
     assert result.workflow["5"]["inputs"]["latent_image"] == ["8", 0]
     assert result.workflow["2"]["inputs"]["clip_name"] == "qwenImage21_v21_txt_3239856.safetensors"
@@ -59,7 +58,7 @@ def test_qwen21_compiles_ordered_references_and_removes_unused_loaders(reference
     }
     result = WorkflowCompiler().compile(
         workflow=workflow, spec=spec, seed=42, capabilities=capabilities,
-        bindings=bindings, mode=GenerationMode.FINAL,
+        bindings=bindings,
     )
 
     assert not result.degradations
@@ -95,10 +94,12 @@ def test_registration_payload_passes_current_backend_validation_from_any_directo
     values = repository.create_image_generation_tool_preset.call_args.kwargs
 
     assert values["comfy_base_url"] == "http://127.0.0.1:18188"
-    assert values["positive_input_name"] == "prompt"
-    assert values["negative_input_name"] == "negative_prompt"
-    assert values["seed_node_id"] == "5"
-    assert len(json.loads(values["bindings_json"])["reference_slots"]) == 6
+    parsed_bindings = json.loads(values["bindings_json"])
+    by_source = {item["source"]: item for item in parsed_bindings["bindings"]}
+    assert by_source["prompt.positive"]["input_name"] == "prompt"
+    assert by_source["prompt.negative"]["input_name"] == "negative_prompt"
+    assert by_source["render.seed"]["node_id"] == "5"
+    assert len(parsed_bindings["reference_slots"]) == 6
     assert values["is_default"] is False
     assert values["api_key"] is None
 

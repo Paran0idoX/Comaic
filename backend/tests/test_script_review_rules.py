@@ -69,7 +69,7 @@ def seed_page(sessions):
                                  content=ctx["outline"], confirmed_at=utc_now()); db.add(outline); db.flush()
         baseline = OutlineCharacter(outline_version_id=outline.id, **ctx["outline_characters"][0]); db.add(baseline); db.flush()
         task = ScriptGenerationTask(project_id=project.id, outline_version_id=outline.id, total_pages=1,
-            mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.SUCCEEDED, scene_definition_version=2,
+            mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.SUCCEEDED,
             section_plan=json.dumps([ctx["current_section"]], ensure_ascii=False)); db.add(task); db.flush()
         section = ScriptSection(task_id=task.id, section_no=1, page_start=1, page_end=1); db.add(section); db.flush()
         scene = ScriptScene(task_id=task.id, **{k:v for k,v in ctx["section_scenes"][0].items() if k in ScriptScene.__table__.columns})

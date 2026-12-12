@@ -90,6 +90,10 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "character_reference_generation_task",
         "character_reference_generation_run",
         "character_reference_image",
+        "style_profile",
+        "continuity_compilation",
+        "continuity_event",
+        "visual_state_snapshot",
     }.isdisjoint(tables)
     assert {"project_id", "kind", "owner_id", "source_hash", "format_version", "revision", "data_json"} <= profile_columns
 

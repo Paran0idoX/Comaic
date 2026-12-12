@@ -254,7 +254,7 @@ async function prepare(query, { language: value } = {}) {
     assert.equal(scenes[0].selected_visual_version_id, approved.id)
     assert.equal((await (await fetch(url)).json())[0].status, 'draft')
   })
-  await check('无模式选择，旧冻结批次续跑保持原工具、Prompt 和 seed', async () => {
+  await check('无模式选择，冻结批次续跑保持原工具、Prompt 和 seed', async () => {
     await prepare(query)
     await open(`/image-generation?${query}&tab=results`)
     await selectPage(1)
@@ -263,9 +263,7 @@ async function prepare(query, { language: value } = {}) {
     await page.getByRole('button', { name: '生成所选 2 页', exact: true }).click()
     const paused = await waitState(s => s.batches.at(-1)?.status === 'suspended' && s.pages[0].images.length === 3)
     assert.equal(requests.at(-1).data.generation_mode, undefined)
-    await control({ legacy_frozen_mode: true })
     const batch = (await state()).batches.at(-1), snapshot = JSON.stringify(batch.snapshot)
-    assert.equal(batch.mode, 'final')
     assert.equal(batch.snapshot.pages[String(fixture.page_ids[1])].spec.prompt_language, 'zh')
     await prepare(query, { language: '英文' })
     await control({ change_tool: true, stale_page_no: 2, corrupt_original: true })
@@ -279,7 +277,6 @@ async function prepare(query, { language: value } = {}) {
     await page.getByRole('button', { name: '继续生成', exact: true }).click()
     const resumed = await waitState(s => s.batches.at(-1)?.status === 'succeeded')
     assert.equal(requests.at(-1).data.generation_mode, undefined)
-    assert.equal(resumed.batches.at(-1).mode, 'final')
     assert.equal(JSON.stringify(resumed.batches.at(-1).snapshot), snapshot)
     assert.deepEqual(resumed.planned, paused.planned)
     const secondPage = batch.snapshot.pages[String(fixture.page_ids[1])]
@@ -310,9 +307,9 @@ async function prepare(query, { language: value } = {}) {
     await page.locator('.page-result').first().locator('.image-card').filter({ hasText: '设为终稿' }).first().getByRole('button', { name: '设为终稿', exact: true }).click()
     const selected = await waitState(s => s.pages[0].selected_image_id !== track.image_ids[String(fixture.page_ids[0])])
     assert.equal(selected.evaluations.length, evaluated.evaluations.length)
-    const completion = await (await fetch(`${backend}/api/consistency-evaluations/script-tasks/${fixture.task_id}/gate`)).json()
-    assert.equal(completion.passed, true)
-    assert.equal(completion.evaluation_required, false)
+    assert.ok(selected.pages.every(item => item.selected_image_id !== null))
+    const gateResponse = await fetch(`${backend}/api/consistency-evaluations/script-tasks/${fixture.task_id}/gate`)
+    assert.equal(gateResponse.status, 404)
   })
   await check('缺参考图提示但可以生成，工具配置错误保持零上传零提交', async () => {
     await control({ restore_tool: true, missing_references: true })

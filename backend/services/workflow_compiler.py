@@ -5,13 +5,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from backend.models.enums import GenerationMode, WorkflowCapability, ReferenceImageTransport, ReferenceImageLabelFormat
+from backend.models.enums import WorkflowCapability, ReferenceImageTransport, ReferenceImageLabelFormat
 
 
 SOURCE_PATH_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:\.[A-Za-z_][A-Za-z0-9_]*)|(?:\[[0-9]+\]))*$"
 )
-ALLOWED_SOURCE_ROOTS = {"prompt", "render", "subjects", "scene", "style", "reference_inputs"}
+ALLOWED_SOURCE_ROOTS = {"prompt", "render", "subjects", "scene", "reference_inputs"}
 
 
 class WorkflowBinding(BaseModel):
@@ -27,10 +27,6 @@ class WorkflowBinding(BaseModel):
             raise ValueError(f"Unsupported workflow binding source path: {self.source}")
         if self.source.split(".", 1)[0].split("[", 1)[0] not in ALLOWED_SOURCE_ROOTS:
             raise ValueError(f"Unsupported workflow binding source root: {self.source}")
-        if ".loras" in self.source:
-            raise ValueError(
-                "LoRA is configured inside the ComfyUI workflow, not through ImageSpec bindings."
-            )
         if not self.node_id.strip() or not self.input_name.strip():
             raise ValueError("Workflow binding node_id and input_name are required")
         return self
@@ -172,7 +168,6 @@ class WorkflowCompiler:
         seed: int,
         capabilities: WorkflowCapabilities,
         bindings: WorkflowBindings,
-        mode: GenerationMode,
     ) -> CompiledWorkflow:
         self.validate_configuration(
             workflow=workflow,
@@ -257,7 +252,7 @@ class WorkflowCompiler:
                     f"subjects[{index}].shot.region",
                     f"subject {index} region",
                 )
-        for owner_name in ("scene", "style"):
+        for owner_name in ("scene",):
             owner = applied_spec.get(owner_name) or {}
             for field_name in ("references",):
                 if owner.get(field_name) and not applied_spec.get("reference_inputs"):
@@ -286,23 +281,16 @@ class WorkflowCompiler:
                     ),
                 }
             )
-        if mode == GenerationMode.FINAL and degradations:
-            raise ValueError(
-                "Final workflow cannot satisfy ImageSpec: "
-                + ", ".join(item["message"] for item in degradations)
-            )
 
         compiled = deepcopy(workflow)
         for binding in bindings.bindings:
             try:
                 value = self.resolve_source(applied_spec, binding.source)
-            except (KeyError, IndexError, TypeError) as exc:
+            except (KeyError, IndexError, TypeError):
                 degradation = {
                     "code": "workflow.binding_source_missing",
                     "message": f"ImageSpec source is missing: {binding.source}",
                 }
-                if mode == GenerationMode.FINAL:
-                    raise ValueError(degradation["message"]) from exc
                 degradations.append(degradation)
                 # 缺项必须清掉示例输入；保留样例图会悄悄改变真正发送的条件。
                 compiled[binding.node_id]["inputs"].pop(binding.input_name, None)

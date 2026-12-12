@@ -16,7 +16,7 @@ from backend.models.enums import ApprovalStatus, ReferenceSourceMode, VisualAsse
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.services.references.selection import ReferenceSelectionService
 from backend.tests.test_reference_generation_service import reference_fixture, FakeRenderer, _png_bytes
-from backend.tests.test_reference_image_service import catalog_fixture, _bound_scene_version, _selection, _task
+from backend.tests.test_reference_image_service import catalog_fixture, _selection, _task
 
 
 def upload(fixture, role, *, category=VisualEntityType.CHARACTER, entity_id=None, subject_id=None, outfit_id=None, approve=False):
@@ -76,21 +76,6 @@ def test_named_subject_replacement_is_project_and_owner_scoped(catalog_fixture, 
     fixture["assets"].set_asset_status(asset_id=replacement.id, status=ApprovalStatus.APPROVED)
     assert old.status == ApprovalStatus.DRAFT
     assert all(image.status == ApprovalStatus.APPROVED for image in (other, foreign, replacement))
-
-
-def test_scene_generic_versions_and_legacy_version_images_are_separate(catalog_fixture):
-    fixture = catalog_fixture
-    subject, scene, version = _bound_scene_version(fixture)
-    _, _, other_version = _bound_scene_version(fixture, subject=subject)
-    options = dict(category=VisualEntityType.SCENE, subject_id=subject.id)
-    general = upload(fixture, VisualAssetRole.SCENE_MASTER, **options, approve=True)
-    legacy = upload(fixture, VisualAssetRole.SCENE_MASTER, category=VisualEntityType.SCENE, entity_id=version.id, approve=True)
-    dedicated = upload(fixture, VisualAssetRole.SCENE_MASTER, **options, entity_id=version.id, approve=True)
-    independent = upload(fixture, VisualAssetRole.SCENE_MASTER, **options, entity_id=other_version.id, approve=True)
-    assert legacy.status == ApprovalStatus.DRAFT
-    replacement = upload(fixture, VisualAssetRole.SCENE_MASTER, **options, entity_id=version.id, approve=True)
-    assert dedicated.status == ApprovalStatus.DRAFT
-    assert all(image.status == ApprovalStatus.APPROVED for image in (general, independent, replacement))
 
 
 @pytest.mark.parametrize("category,role", [(VisualEntityType.CHARACTER, VisualAssetRole.IDENTITY_FACE),

@@ -24,7 +24,6 @@ from backend.models.comic import (
 )
 from backend.models.enums import (
     ComicPageStatus,
-    GenerationMode,
     GenerationTaskKind,
     GenerationTaskStatus,
     ImageGenerationProvider,
@@ -524,7 +523,6 @@ class ComicRepository:
         target_page_no: int | None = None,
         user_requirement: str | None = None,
         status: ScriptGenerationTaskStatus = ScriptGenerationTaskStatus.PENDING,
-        scene_definition_version: int = 1,
     ) -> ScriptGenerationTask:
         """创建分页脚本生成任务，用于跟踪单页或批量生成状态。"""
 
@@ -538,7 +536,6 @@ class ComicRepository:
             status=status,
             mode=mode,
             total_pages=total_pages,
-            scene_definition_version=scene_definition_version,
             target_page_no=target_page_no,
             user_requirement=user_requirement,
             heartbeat_at=utc_now() if status == ScriptGenerationTaskStatus.RUNNING else None,
@@ -1384,12 +1381,6 @@ class ComicRepository:
         bindings_json: str = '{"schema_version":1,"bindings":[]}',
         comfy_base_url: str | None = None,
         workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = None,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = None,
         api_key: str | None = None,
@@ -1414,12 +1405,6 @@ class ComicRepository:
             bindings_json=bindings_json,
             comfy_base_url=comfy_base_url,
             workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -1448,12 +1433,6 @@ class ComicRepository:
         bindings_json: str = '{"schema_version":1,"bindings":[]}',
         comfy_base_url: str | None = None,
         workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = None,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = None,
         api_key: str | None = None,
@@ -1480,12 +1459,6 @@ class ComicRepository:
         preset.bindings_json = bindings_json
         preset.comfy_base_url = comfy_base_url
         preset.workflow_json = workflow_json
-        preset.positive_node_id = positive_node_id
-        preset.positive_input_name = positive_input_name
-        preset.negative_node_id = negative_node_id
-        preset.negative_input_name = negative_input_name
-        preset.seed_node_id = seed_node_id
-        preset.seed_input_name = seed_input_name
         preset.api_base_url = api_base_url
         preset.endpoint_path = endpoint_path
         preset.api_key = api_key
@@ -1519,90 +1492,6 @@ class ComicRepository:
             if except_preset_id is not None and preset.id == except_preset_id:
                 continue
             preset.is_default = False
-
-    def list_comfy_workflow_presets(self) -> list[ImageGenerationToolPreset]:
-        """旧接口别名：读取 ComfyUI 类型生图工具。"""
-
-        return self.list_image_generation_tool_presets(
-            provider=ImageGenerationProvider.COMFYUI
-        )
-
-    def get_comfy_workflow_preset(self, preset_id: int) -> ImageGenerationToolPreset | None:
-        """旧接口别名：读取 ComfyUI 类型生图工具。"""
-
-        preset = self.get_image_generation_tool_preset(preset_id)
-        if preset is None or preset.provider != ImageGenerationProvider.COMFYUI:
-            return None
-        return preset
-
-    def create_comfy_workflow_preset(
-        self,
-        *,
-        name: str,
-        workflow_json: str,
-        positive_node_id: str,
-        positive_input_name: str,
-        description: str | None = None,
-        is_default: bool = False,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
-    ) -> ImageGenerationToolPreset:
-        """旧接口别名：创建 ComfyUI 类型生图工具。"""
-
-        return self.create_image_generation_tool_preset(
-            name=name,
-            description=description,
-            provider=ImageGenerationProvider.COMFYUI,
-            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-            is_default=is_default,
-            workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
-        )
-
-    def update_comfy_workflow_preset(
-        self,
-        *,
-        preset_id: int,
-        name: str,
-        workflow_json: str,
-        positive_node_id: str,
-        positive_input_name: str,
-        description: str | None = None,
-        is_default: bool = False,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
-    ) -> ImageGenerationToolPreset:
-        """旧接口别名：更新 ComfyUI 类型生图工具。"""
-
-        return self.update_image_generation_tool_preset(
-            preset_id=preset_id,
-            name=name,
-            description=description,
-            provider=ImageGenerationProvider.COMFYUI,
-            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-            is_default=is_default,
-            workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
-        )
-
-    def delete_comfy_workflow_preset(self, preset_id: int) -> None:
-        """旧接口别名：删除 ComfyUI 类型生图工具。"""
-
-        self.delete_image_generation_tool_preset(preset_id)
 
     def add_image(
         self,
@@ -1685,7 +1574,6 @@ class ComicRepository:
         tool_preset_id: int | None = None,
         parent_task_id: int | None = None,
         task_kind: GenerationTaskKind = GenerationTaskKind.LEGACY,
-        generation_mode: GenerationMode | None = None,
         seed_strategy: SeedStrategy | None = None,
         candidate_count: int = 1,
     ) -> GenerationTask:
@@ -1701,7 +1589,6 @@ class ComicRepository:
             tool_preset_id=tool_preset_id,
             parent_task_id=parent_task_id,
             task_kind=task_kind,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
             candidate_count=candidate_count,
             heartbeat_at=utc_now() if status == GenerationTaskStatus.RUNNING else None,

@@ -6,10 +6,8 @@ from backend.models.comic import (
     GenerationRun,
     ImageGenerationToolPreset,
     ImageSpec,
-    VisualStateSnapshot,
 )
 from backend.models.enums import (
-    GenerationMode,
     GenerationRunStatus,
     ImageGenerationProvider,
     ImagePromptType,
@@ -32,21 +30,14 @@ class GenerationRepository:
         *,
         page_id: int,
         prompt_type: ImagePromptType,
-        generation_mode: GenerationMode,
     ) -> ImageSpec | None:
         statement = select(ImageSpec).where(
             ImageSpec.page_id == page_id,
-            ImageSpec.generation_mode == generation_mode,
+            ImageSpec.prompt_type == prompt_type,
         )
-        statement = statement.where(ImageSpec.prompt_type == prompt_type)
         return self.session.scalar(
             statement
-            .options(
-                selectinload(ImageSpec.snapshot).selectinload(
-                    VisualStateSnapshot.compilation
-                ),
-                selectinload(ImageSpec.shot_plan),
-            )
+            .options(selectinload(ImageSpec.shot_plan))
             .order_by(ImageSpec.id.desc())
             .limit(1)
         )
@@ -64,7 +55,6 @@ class GenerationRepository:
         candidate_index: int,
         seed: int,
         seed_strategy: SeedStrategy,
-        generation_mode: GenerationMode,
         bindings_json: str,
         resolved_assets_json: str,
         degradation_json: str,
@@ -81,7 +71,6 @@ class GenerationRepository:
             candidate_index=candidate_index,
             seed=seed,
             seed_strategy=seed_strategy,
-            generation_mode=generation_mode,
             status=GenerationRunStatus.PENDING,
             bindings_json=bindings_json,
             resolved_assets_json=resolved_assets_json,
@@ -186,14 +175,12 @@ class GenerationRepository:
         *,
         page_id: int,
         prompt_type: ImagePromptType,
-        generation_mode: GenerationMode,
         image_spec_id: int,
         batch_task_id: int | None = None,
     ) -> list[GenerationRun]:
         statement = select(GenerationRun).where(
             GenerationRun.page_id == page_id,
             GenerationRun.prompt_type == prompt_type,
-            GenerationRun.generation_mode == generation_mode,
             GenerationRun.image_spec_id == image_spec_id,
             GenerationRun.status == GenerationRunStatus.SUCCEEDED,
         )

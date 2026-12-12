@@ -32,7 +32,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const lifecycle = {}
   const activities = new Map()
   const callbacks = new Map()
-  const saved = { outfits: [], styles: [], scenes: [], assets: [], bindings: [], removals: [], statuses: [] }
+  const saved = { outfits: [], scenes: [], assets: [], bindings: [], removals: [], statuses: [] }
   const confirmations = []
   let confirmation = async () => {}
   const warnings = []
@@ -50,16 +50,13 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const referenceLists = new Map([100, 120, 200].map((id) => [id, [referenceTask(id, id + 3, 'succeeded'), referenceTask(id, id + 2, 'failed'), referenceTask(id, id + 1, 'running')]]))
   const outfits = [fixtureOutfit(1), fixtureOutfit(2)]
   let pendingCharacters = null
-  const scene = { id: 1100, project_id: 1, script_scene_id: 110, version: 1, landmarks: ['灯塔'], spatial_relations: { path: ['港口', '灯塔'] }, camera_presets: [{ lens: 35 }], object_states: { door: 'open' }, color_palette: ['灰'], lighting_state: { time: 'dawn' }, status: 'approved' }
+  const scene = { id: 1100, project_id: 1, script_scene_id: 110, version: 1, landmarks: ['灯塔'], spatial_relations: { path: ['港口', '灯塔'] }, camera_presets: [{ lens: 35 }], object_states: {}, color_palette: ['灰'], lighting_state: {}, status: 'approved' }
   const sceneVersions = [scene]
-  const style = { id: 50, project_id: 1, key: 'comic', version: 1, name: '水彩', positive_tag: 'watercolor', negative_tag: 'photo', positive_natural_language: '柔和水彩', negative_natural_language: '避免写实', color_palette: ['蓝', '灰'], lighting: '柔和', status: 'approved' }
   const visualApi = {
     listOutfits: async (projectId) => outfits.filter((item) => item.project_id === projectId),
-    listStyles: async (projectId) => projectId === 1 ? [style] : [],
     listSceneVersions: async (projectId) => sceneVersions.filter((item) => item.project_id === projectId),
     listVisualAssets: async () => [],
     createOutfit: async (projectId, payload) => { saved.outfits.push({ projectId, payload }); const result = { ...payload, id: 15, project_id: projectId, version: 2, status: payload.apply_to ? 'approved' : 'draft' }; if (payload.apply_to) appliedOutfits.set(payload.apply_to.script_character_id, result.id); outfits.push(result); return result },
-    createStyle: async (projectId, payload) => { saved.styles.push({ projectId, payload }); return { ...payload, id: 51, project_id: projectId, version: 2, status: 'draft' } },
     createSceneVersion: async (projectId, payload) => { saved.scenes.push({ projectId, payload }); if (payload.apply_to) appliedScenes.set(payload.script_scene_id, 1101); return { ...payload, id: 1101, project_id: projectId, version: 2, status: payload.apply_to ? 'approved' : 'draft' } },
     uploadVisualAsset: async (projectId, form) => { saved.assets.push({ projectId, form }); return { id: 80, project_id: projectId } },
     setConfigurationStatus: async (kind, id, status) => { saved.statuses.push({ kind, id, status }); if (kind === 'outfit') outfits.find((item) => item.id === id).status = status; if (kind === 'scene') sceneVersions.find((item) => item.id === id).status = status; return { id, status } },
@@ -109,7 +106,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 10; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, tasks, activities, callbacks, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, style, flush, visualApi, confirmations,
+  return { state, route, selectedProjectId, tasks, activities, callbacks, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, flush, visualApi, confirmations,
     setConfirmation(fn) { confirmation = fn },
     holdCharacters(taskId) { pendingCharacters = { taskId, ...deferred() }; return pendingCharacters },
     close() { lifecycle.unmounted?.(); scope.stop() },
@@ -121,7 +118,7 @@ test('空工作区不误报就绪，可进入当前项目脚本或脚本前准�
   try {
     h.tasks.splice(0)
     await h.lifecycle.mounted(); await h.flush()
-    h.state.outfits.value = []; h.state.styles.value = []; h.state.sceneVersions.value = []
+    h.state.outfits.value = []; h.state.sceneVersions.value = []
     h.state.outlineCharacters.value = []; h.state.projectOutlineCharacters.value = []
     assert.ok(h.state.readinessItems.value.every((item) => item.status === 'notStarted'))
     assert.ok(h.state.readinessItems.value.every((item) => Number(item.to.query.project_id) === 1))
@@ -209,7 +206,7 @@ test('人物直接上传预填归属与部位，切项目后提交仍归属于�
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
-    h.state.assetForm.entity_type = 'style'
+    h.state.assetForm.entity_type = 'scene'
     h.state.openAssetUploader({ id: 100 }, 'identity_full_body')
     await h.flush()
     assert.equal(h.state.assetForm.entity_type, 'character')
@@ -302,16 +299,15 @@ test('复制服装保留完整结构与原选择，新版本确认后还须显�
   } finally { h.close() }
 })
 
-test('复制场景与画风时保留光照、色彩及全部空间和提示词字段', async () => {
+test('复制场景时保留色彩及全部空间字段，始终清空临时状态', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
     h.state.openSceneEditor(h.scene)
     await h.state.saveScene(); await h.flush()
-    for (const field of ['landmarks', 'spatial_relations', 'camera_presets', 'object_states', 'color_palette', 'lighting_state']) assert.deepEqual(h.saved.scenes[0].payload[field], h.scene[field])
-    h.state.openStyleEditor(h.style)
-    await h.state.saveStyle(); await h.flush()
-    for (const field of ['key', 'name', 'positive_tag', 'negative_tag', 'positive_natural_language', 'negative_natural_language', 'color_palette', 'lighting']) assert.deepEqual(h.saved.styles[0].payload[field], h.style[field])
+    for (const field of ['landmarks', 'spatial_relations', 'camera_presets', 'color_palette']) assert.deepEqual(h.saved.scenes[0].payload[field], h.scene[field])
+    assert.deepEqual(h.saved.scenes[0].payload.lighting_state, {})
+    assert.deepEqual(h.saved.scenes[0].payload.object_states, {})
     assert.equal(h.saved.bindings.length, 0)
   } finally { h.close() }
 })
@@ -353,12 +349,11 @@ test('分段场景编辑沿用明确入口并应用，素材库复制保持草�
   } finally { h.close() }
 })
 
-test('复制其它批次的新固定场景仍隐藏临时状态，并只保存空间字段', async () => {
+test('复制其它批次的场景仍隐藏临时状态，并只保存空间字段', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
-    h.state.openSceneEditor({ ...h.scene, script_scene_id: 999, scene_definition_version: 2 })
-    assert.equal(h.state.fixedSceneEditor.value, true)
+    h.state.openSceneEditor({ ...h.scene, script_scene_id: 999 })
     h.state.sceneForm.lighting_state = '历史光照无需解析'
     h.state.sceneForm.object_states = '临时状态无需解析'
     await h.state.saveScene(false)
