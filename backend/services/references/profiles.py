@@ -1,6 +1,5 @@
 """按来源缓存视觉提炼；外部模型调用前释放数据库事务。"""
 
-import asyncio
 import hashlib
 import re
 
@@ -227,7 +226,8 @@ class ReferenceVisualProfileService:
             items.append((K.SCENE_VERSION, entity_id))
         return items
 
-    def prepare(self, project_id, identities, *, force=False):
+    def prepare_plan(self, project_id, identities, *, force=False):
+        """在短会话内计算来源哈希、缓存命中与缺失摘要，并冻结只读模型配置快照。"""
         sources, cached, missing, revisions, warnings = [], [], [], {}, []
         for kind, owner_id in identities:
             source = self.source(project_id, kind, owner_id)
@@ -245,33 +245,58 @@ class ReferenceVisualProfileService:
                     warnings.append("reference.profile_rebuilt")
                 missing.append(source)
                 revisions[(kind, owner_id)] = record.revision if record is not None else None
-        if not missing:
-            return cached, warnings
-        from backend.llm_clients.factory import get_active_chat_config_snapshot
-        from backend.repositories.comic_repository import ComicRepository
+        llm_config = None
+        if missing:
+            from backend.llm_clients.factory import get_active_chat_config_snapshot
+            from backend.repositories.comic_repository import ComicRepository
 
-        llm_config = get_active_chat_config_snapshot(
-            ComicRepository(self.repo.session),
-            thinking_enabled=False,
-            read_only=True,
-        )
-        # 此方法只用于准备预览；创建任务不能调用它，以免回滚半批任务。
-        self.repo.rollback()
-        if self.agent_factory is None:
+            llm_config = get_active_chat_config_snapshot(
+                ComicRepository(self.repo.session),
+                thinking_enabled=False,
+                read_only=True,
+            )
+        return {
+            "sources": sources,
+            "cached": cached,
+            "missing": missing,
+            "revisions": revisions,
+            "warnings": warnings,
+            "llm_config": llm_config,
+        }
+
+    @staticmethod
+    async def extract_profiles(
+        missing,
+        cached,
+        *,
+        llm_config=None,
+        agent_factory=None,
+    ) -> ReferenceVisualExtraction:
+        """在当前事件循环异步提炼缺失视觉摘要，执行期间不持有数据库会话。"""
+        if agent_factory is None:
             from backend.agents.reference_visual_agent import ReferenceVisualAgent
 
             factory = lambda: ReferenceVisualAgent(llm_config=llm_config)
         else:
-            factory = self.agent_factory
+            factory = agent_factory
         try:
-            result = asyncio.run(factory().extract(missing, cached))
+            result = await factory().extract(missing, cached)
             if not isinstance(result, ReferenceVisualExtraction):
                 result = ReferenceVisualExtraction.model_validate(result)
             validate_extraction(result, missing)
+            return result
         except AppError:
             raise
         except Exception as exc:
             raise AppError("reference.profile_extraction_failed", status_code=422) from exc
+
+    def commit_prepared(self, project_id, identities, plan, result):
+        """在独立短事务内复核缓存修订与来源哈希，再持久化新提炼摘要。"""
+        sources = plan["sources"]
+        cached = plan["cached"]
+        missing = plan["missing"]
+        revisions = plan["revisions"]
+        warnings = list(plan["warnings"])
         try:
             self.repo.expire_all()
             # 也检查缓存基准修订，防止提炼新造型时依据了旧身份或旧场景。
@@ -305,6 +330,21 @@ class ReferenceVisualProfileService:
             profile_response(self.repo.find(project_id, kind, owner_id)).model_dump(mode="json")
             for kind, owner_id in identities
         ], warnings
+
+    async def prepare(self, project_id, identities, *, force=False):
+        """异步提炼并缓存视觉摘要；外部模型调用前释放只读事务，不嵌套 asyncio.run。"""
+        plan = self.prepare_plan(project_id, identities, force=force)
+        if not plan["missing"]:
+            return plan["cached"], plan["warnings"]
+        # 此方法只用于准备预览；创建任务不能调用它，以免回滚半批任务。
+        self.repo.rollback()
+        result = await self.extract_profiles(
+            plan["missing"],
+            plan["cached"],
+            llm_config=plan["llm_config"],
+            agent_factory=self.agent_factory,
+        )
+        return self.commit_prepared(project_id, identities, plan, result)
 
     def check_refs(self, project_id, identities, refs):
         """新界面必须使用准确摘要修订，旧手写 Prompt 客户端可不传引用。"""

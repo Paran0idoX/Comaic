@@ -227,8 +227,12 @@ def _create_task(fixture, *, candidate_count: int = 2, prompts=None):
 
 def test_preview_uses_visual_profiles(reference_fixture):
     f = reference_fixture
-    tool, prompts = f["service"].preview_prompts(character_id=f["character"].id,
-        tool_preset_id=f["tool"].id)
+    tool, prompts = asyncio.run(
+        f["service"].preview_prompts(
+            character_id=f["character"].id,
+            tool_preset_id=f["tool"].id,
+        )
+    )
     assert len(f["agent_calls"]) == 1
     assert "amber eyes" in prompts["identity_face"]["positive"]
     assert "navy trench coat" not in prompts["identity_face"]["positive"]
@@ -515,9 +519,11 @@ def test_rejects_unapproved_cross_project_style_and_non_txt2img_tool(
 ) -> None:
     service = reference_fixture["service"]
     with pytest.raises(AppError) as tool_error:
-        service.preview_prompts(
-            character_id=reference_fixture["character"].id,
-            tool_preset_id=reference_fixture["no_txt2img_tool"].id,
+        asyncio.run(
+            service.preview_prompts(
+                character_id=reference_fixture["character"].id,
+                tool_preset_id=reference_fixture["no_txt2img_tool"].id,
+            )
         )
     assert tool_error.value.code == "reference_generation.txt2img_required"
 
@@ -527,9 +533,11 @@ def test_openai_compatible_tool_uses_renderer_abstraction_without_network(
 ) -> None:
     service = reference_fixture["service"]
     openai_tool = reference_fixture["openai_tool"]
-    _, preview = service.preview_prompts(
-        character_id=reference_fixture["character"].id,
-        tool_preset_id=openai_tool.id,
+    _, preview = asyncio.run(
+        service.preview_prompts(
+            character_id=reference_fixture["character"].id,
+            tool_preset_id=openai_tool.id,
+        )
     )
     task = service.create_task(
         character_id=reference_fixture["character"].id,

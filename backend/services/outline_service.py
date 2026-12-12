@@ -1,15 +1,47 @@
+"""大纲业务服务：负责会话管理、流式对话编排、大纲版本快照 Job 提交与角色提取落库。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+import logging
+from typing import Any
 from uuid import uuid4
 
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
-from backend.llm_clients.factory import get_active_chat_config_snapshot
-from backend.models.comic import ComicProject, ConversationSession, OutlineCharacter, OutlineVersion
-from backend.models.enums import OutlineVersionStatus, SessionPurpose
+from backend.jobs.models import BackgroundJob
+from backend.jobs.repository import JobRepository
+from backend.jobs.runner import JobRuntime
+from backend.llm_clients.factory import (
+    LLMConfigInput,
+    build_llm_config_input,
+    get_active_chat_config_snapshot,
+)
+from backend.models.comic import (
+    ComicProject,
+    ConversationSession,
+    OutlineCharacter,
+    OutlineVersion,
+)
+from backend.models.enums import (
+    JobKind,
+    JobLane,
+    JobTargetType,
+    OutlineVersionStatus,
+    SessionPurpose,
+)
 from backend.repositories.comic_repository import ComicRepository
 
 
+logger = logging.getLogger(__name__)
+
+
 class OutlineService:
-    """大纲业务服务，负责会话创建、大纲版本读取和快照保存。"""
+    """大纲业务服务，负责会话创建、大纲流式对话编排、版本读取与后台快照提交。"""
 
     def __init__(self, repository: ComicRepository):
         """注入 Repository，保持大纲业务流程和数据库实现解耦。"""
@@ -38,6 +70,12 @@ class OutlineService:
             return session
         return self.create_outline_session(project_id=project_id)
 
+    @staticmethod
+    async def load_conversation_messages(*, thread_id: str) -> list[dict[str, str]]:
+        """通过 OutlineAgent 的 checkpointer 工厂恢复大纲会话历史消息。"""
+
+        return await OutlineAgent.load_conversation_messages(thread_id=thread_id)
+
     def list_outline_versions(self, *, session_id: int) -> list[OutlineVersion]:
         """读取某个会话下保留的大纲版本，供前端刷新后恢复右侧快照。"""
 
@@ -57,6 +95,172 @@ class OutlineService:
                 return version.content
         return versions[-1].content if versions else ""
 
+    def prepare_chat_context(self, *, thread_id: str) -> dict[str, Any]:
+        """同步校验会话并冻结流式对话所需的上下文与模型配置快照，绝不在流式对话期间持有 Session。"""
+
+        session = self.repository.get_session_by_thread_id(thread_id)
+        if session is None:
+            raise AppError("session.not_found", status_code=404)
+        if session.purpose != SessionPurpose.OUTLINE:
+            raise AppError("outline.session_invalid", status_code=400)
+        if (
+            JobRepository(self.repository.session).get_active_job(
+                JobTargetType.CONVERSATION_SESSION.value,
+                session.id,
+            )
+            is not None
+        ):
+            raise AppError(
+                code="job.already_active",
+                status_code=409,
+                debug_message=f"Active outline_snapshot job already exists for session {session.id}",
+            )
+
+        current_outline = self.get_current_outline(session_id=session.id)
+        llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=True)
+        active_llm = self.repository.get_active_llm_config()
+        return {
+            "session_id": session.id,
+            "project_id": session.project_id,
+            "thread_id": session.thread_id,
+            "current_outline": current_outline,
+            "llm_config": llm_config,
+            "llm_config_id": active_llm.id if active_llm is not None else None,
+        }
+
+    def submit_outline_snapshot(
+        self,
+        *,
+        thread_id: str,
+        outline: str,
+        user_message: str = "",
+        llm_config_id: int | None = None,
+    ) -> BackgroundJob:
+        """单事务提交 llm 通道的 outline_snapshot 后台 Job；参数快照不含 API Key。"""
+
+        session = self.repository.get_session_by_thread_id(thread_id)
+        if session is None:
+            raise AppError("session.not_found", status_code=404)
+        if session.purpose != SessionPurpose.OUTLINE:
+            raise AppError("outline.session_invalid", status_code=400)
+
+        resolved_config_id = llm_config_id
+        if resolved_config_id is None:
+            active_llm = self.repository.get_active_llm_config()
+            resolved_config_id = active_llm.id if active_llm is not None else None
+
+        job_repo = JobRepository(self.repository.session)
+        return job_repo.create_job(
+            kind=JobKind.OUTLINE_SNAPSHOT,
+            lane=JobLane.LLM,
+            project_id=session.project_id,
+            target_type=JobTargetType.CONVERSATION_SESSION.value,
+            target_id=session.id,
+            params={
+                "session_id": session.id,
+                "project_id": session.project_id,
+                "thread_id": session.thread_id,
+                "outline": outline,
+                "user_message": user_message,
+                "llm_config_id": resolved_config_id,
+            },
+            commit=True,
+        )
+
+    @staticmethod
+    def _submit_snapshot_in_new_session(
+        session_factory: sessionmaker[Session],
+        *,
+        thread_id: str,
+        outline: str,
+        user_message: str,
+        llm_config_id: int | None,
+    ) -> BackgroundJob:
+        """使用独立短会话提交大纲快照 Job，并分离标量对象供上层序列化。"""
+
+        with session_factory() as db_session:
+            service = OutlineService(ComicRepository(db_session))
+            job = service.submit_outline_snapshot(
+                thread_id=thread_id,
+                outline=outline,
+                user_message=user_message,
+                llm_config_id=llm_config_id,
+            )
+            db_session.refresh(job)
+            db_session.expunge(job)
+            return job
+
+    @classmethod
+    async def stream_chat(
+        cls,
+        *,
+        session_factory: sessionmaker[Session],
+        chat_context: dict[str, Any],
+        message: str,
+        runtime: JobRuntime | None = None,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """执行逐 token 交互式大纲对话；若本轮更新了大纲则入队 outline_snapshot 后台 Job。"""
+
+        thread_id = str(chat_context["thread_id"])
+        current_outline = str(chat_context["current_outline"])
+        llm_config: LLMConfigInput = chat_context["llm_config"]
+        llm_config_id: int | None = chat_context.get("llm_config_id")
+
+        enqueued = False
+        agent_ref: Any = None
+        try:
+            async with OutlineAgent(llm_config=llm_config) as agent:
+                agent_ref = agent
+                async for token in agent.chat(
+                    thread_id=thread_id,
+                    user_message=message,
+                    current_outline=current_outline,
+                ):
+                    yield ("token", {"text": token})
+                updated_outline = agent.consume_updated_outline()
+
+            snapshot_job: BackgroundJob | None = None
+            if updated_outline:
+                snapshot_job = await asyncio.shield(
+                    asyncio.to_thread(
+                        cls._submit_snapshot_in_new_session,
+                        session_factory,
+                        thread_id=thread_id,
+                        outline=updated_outline,
+                        user_message=message,
+                        llm_config_id=llm_config_id,
+                    )
+                )
+                enqueued = True
+                if runtime is not None:
+                    runtime.wake_lane(JobLane.LLM)
+                yield ("snapshot_job", snapshot_job)
+
+            yield ("done", {"thread_id": thread_id, "snapshot_job": snapshot_job})
+        finally:
+            # 若工具已产出新大纲而客户端在流结束前断开，仍要把快照 Job 落库并在后台完成提取保存。
+            if not enqueued and agent_ref is not None:
+                pending_outline = agent_ref.consume_updated_outline()
+                if pending_outline:
+                    try:
+                        await asyncio.shield(
+                            asyncio.to_thread(
+                                cls._submit_snapshot_in_new_session,
+                                session_factory,
+                                thread_id=thread_id,
+                                outline=pending_outline,
+                                user_message=message,
+                                llm_config_id=llm_config_id,
+                            )
+                        )
+                        if runtime is not None:
+                            runtime.wake_lane(JobLane.LLM)
+                    except Exception:  # noqa: BLE001 - 断连兜底异常只记日志，不覆盖调用方取消信号
+                        logger.exception(
+                            "Failed to enqueue outline_snapshot job during stream cleanup thread_id=%s",
+                            thread_id,
+                        )
+
     def save_outline_snapshot(self, *, thread_id: str, outline: str) -> OutlineVersion:
         """把本轮对话生成的大纲快照保存为新的 active 版本。"""
 
@@ -69,6 +273,96 @@ class OutlineService:
         return self.repository.create_outline_version(
             session_id=session.id,
             content=outline,
+        )
+
+    def load_snapshot_extraction_inputs(
+        self,
+        *,
+        session_id: int,
+        llm_config_id: int | None = None,
+    ) -> dict[str, Any]:
+        """在短会话内读取历史最近版本角色与模型配置快照，供后台快照提取使用。"""
+
+        session = self.repository.get_session(session_id)
+        if session is None:
+            raise AppError("session.not_found", status_code=404)
+        if session.purpose != SessionPurpose.OUTLINE:
+            raise AppError("outline.session_invalid", status_code=400)
+
+        previous_characters = []
+        versions = self.repository.list_outline_versions(session.id)
+        if versions:
+            # 最近版本没有角色也是合法结果，不能回退到更旧版本复活已移除的角色。
+            version = versions[-1]
+            previous_characters = [
+                self.outline_character_to_payload(character)
+                for character in self.repository.list_outline_characters(version.id)
+            ]
+
+        llm_config: LLMConfigInput | None = None
+        if llm_config_id is not None:
+            config = self.repository.get_llm_config(int(llm_config_id))
+            if config is not None:
+                llm_config = build_llm_config_input(config, thinking_enabled=False)
+        if llm_config is None:
+            llm_config = get_active_chat_config_snapshot(
+                self.repository,
+                thinking_enabled=False,
+                read_only=True,
+            )
+
+        return {
+            "session_id": session.id,
+            "project_id": session.project_id,
+            "thread_id": session.thread_id,
+            "previous_characters": previous_characters,
+            "llm_config": llm_config,
+        }
+
+    @classmethod
+    async def extract_outline_characters(
+        cls,
+        *,
+        outline: str,
+        previous_characters: list[dict[str, Any]],
+        user_message: str = "",
+        llm_config: LLMConfigInput,
+    ) -> list[dict[str, Any]]:
+        """在无数据库事务状态下执行角色分类提取与规范化；模型配置错误保持原错误类型。"""
+
+        # 模型配置错误仍由已有错误映射处理，不能伪装成角色分类失败。
+        agent = OutlineCharacterAgent(llm_config=llm_config)
+        try:
+            characters = await agent.generate_characters(
+                outline=outline,
+                previous_characters=previous_characters,
+                user_message=user_message,
+            )
+            return [
+                cls._normalize_outline_character_payload(character)
+                for character in characters
+            ]
+        except ValueError as exc:
+            raise AppError("outline.characters_invalid", status_code=502) from exc
+
+    def persist_outline_snapshot(
+        self,
+        *,
+        session_id: int,
+        outline: str,
+        characters: list[dict[str, Any]],
+    ) -> OutlineVersion:
+        """在单事务内保存新的活动大纲版本及其角色基准设定。"""
+
+        session = self.repository.get_session(session_id)
+        if session is None:
+            raise AppError("session.not_found", status_code=404)
+        if session.purpose != SessionPurpose.OUTLINE:
+            raise AppError("outline.session_invalid", status_code=400)
+        return self.repository.create_outline_version(
+            session_id=session.id,
+            content=outline,
+            characters=characters,
         )
 
     async def generate_and_save_outline_snapshot(
@@ -96,21 +390,13 @@ class OutlineService:
                 for character in self.repository.list_outline_characters(version.id)
             ]
 
-        # 模型配置错误仍由已有错误映射处理，不能伪装成角色分类失败。
         llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
-        agent = OutlineCharacterAgent(llm_config=llm_config)
-        try:
-            characters = await agent.generate_characters(
-                outline=outline,
-                previous_characters=previous_characters,
-                user_message=user_message,
-            )
-            normalized = [
-                self._normalize_outline_character_payload(character)
-                for character in characters
-            ]
-        except ValueError as exc:
-            raise AppError("outline.characters_invalid", status_code=502) from exc
+        normalized = await self.extract_outline_characters(
+            outline=outline,
+            previous_characters=previous_characters,
+            user_message=user_message,
+            llm_config=llm_config,
+        )
 
         return self.repository.create_outline_version(
             session_id=session.id,

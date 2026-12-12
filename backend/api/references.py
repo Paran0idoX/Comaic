@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from functools import partial
-from threading import Lock
+import asyncio
 
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session, sessionmaker
-from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.jobs import job_to_response
 from backend.api.schemas.references import (
@@ -18,6 +16,7 @@ from backend.api.schemas.references import (
     ReferenceCharacterListResponse,
     ReferenceCharacterResponse,
     ReferenceImageResponse,
+    ReferencePromptBatchJobResponse,
     ReferencePromptBatchPreviewRequest,
     ReferencePromptPair,
     ReferencePromptPreviewRequest,
@@ -33,10 +32,9 @@ from backend.api.schemas.references import (
     ReferenceTaskResponse,
 )
 from backend.api.schemas.visual_settings import VisualAssetResponse
-from backend.api.sse import SSE_HEADERS, sse_event
 from backend.api.visual_settings import asset_response
 from backend.db.session import get_session, get_session_factory
-from backend.i18n.errors import http_exception, sse_error_payload
+from backend.i18n.errors import http_exception
 from backend.i18n.locale import request_locale
 from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import (
@@ -46,7 +44,6 @@ from backend.models.comic import (
 )
 from backend.models.enums import (
     ApprovalStatus,
-    CompilationStatus,
     GenerationRunStatus,
     JobLane,
     VisualEntityType,
@@ -56,10 +53,6 @@ from backend.repositories.reference_generation_repository import (
     ReferenceGenerationRepository,
 )
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-from backend.services.reference_prompt_runtime import (
-    REFERENCE_PROMPT_WORKERS,
-    reference_prompt_runtime,
-)
 from backend.services.references.catalog import (
     REFERENCE_CATALOG,
     ReferenceSubjectService,
@@ -366,35 +359,51 @@ def list_outline_characters(
 # ----------------------------------------------------------------------
 
 
-def prepare_preview(
+async def prepare_preview(
     project_id: int,
     payload: ReferencePromptPreviewRequest,
     *,
     session_factory: sessionmaker[Session] | None = None,
 ) -> ReferencePromptPreviewResponse:
-    """在线程池内创建会话、提炼摘要并编译响应，绝不跨线程传递 ORM 对象。"""
+    """两阶段短会话准备单项预览：数据库读写在工作线程内独立开闭，模型调用在事件循环异步执行。"""
     active_factory = session_factory or get_session_factory()
-    with active_factory() as session:
-        context = service(session).preview_reference_prompts(
-            project_id=project_id,
-            **payload.model_dump(),
-        )
-        return ReferencePromptPreviewResponse(
-            entity_type=payload.entity_type,
-            entity_id=payload.entity_id,
-            reference_subject_id=payload.reference_subject_id,
-            outfit_variant_id=payload.outfit_variant_id,
-            subject_name=context["snapshot"]["name"],
-            tool_preset_id=context["tool"].id,
-            prompt_type=context["tool"].prompt_type.value,
-            selected_roles=context["roles"],
-            source_asset_ids=[asset.id for asset in context["sources"]],
-            prompts=context["prompts"],
-            canvas_asset_id=payload.canvas_asset_id,
-            warnings=context["warnings"],
-            sizes=context["sizes"],
-            visual_profiles=context["visual_profiles"],
-        )
+    payload_kwargs = payload.model_dump()
+
+    def _plan():
+        with active_factory() as session:
+            return service(session).plan_reference_prompt_preview(
+                project_id=project_id,
+                **payload_kwargs,
+            )
+
+    planned = await asyncio.to_thread(_plan)
+    if planned["done"]:
+        return ReferencePromptPreviewResponse.model_validate(planned["preview"])
+
+    plan = planned["plan"]
+    extraction = await ReferenceVisualProfileService.extract_profiles(
+        plan["missing"],
+        plan["cached"],
+        llm_config=plan["llm_config"],
+    )
+    finalize_kwargs = {
+        key: value
+        for key, value in payload_kwargs.items()
+        if key != "refresh_visual_profiles"
+    }
+
+    def _finalize():
+        with active_factory() as session:
+            return service(session).finalize_reference_prompt_preview(
+                project_id=project_id,
+                identities=planned["identities"],
+                plan=plan,
+                extraction=extraction,
+                **finalize_kwargs,
+            )
+
+    preview_payload = await asyncio.to_thread(_finalize)
+    return ReferencePromptPreviewResponse.model_validate(preview_payload)
 
 
 @router.post("/projects/{project_id}/prompt-preview", response_model=ReferencePromptPreviewResponse)
@@ -405,74 +414,34 @@ async def preview(
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ):
     try:
-        return await reference_prompt_runtime.run(
-            partial(prepare_preview, project_id, payload, session_factory=session_factory)
-        )
+        return await prepare_preview(project_id, payload, session_factory=session_factory)
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.post("/projects/{project_id}/prompt-preview/batch")
-async def preview_batch(
+@router.post(
+    "/projects/{project_id}/prompt-preview/batch",
+    response_model=ReferencePromptBatchJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def preview_batch(
     project_id: int,
     payload: ReferencePromptBatchPreviewRequest,
     request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-):
-    """后端一次接收所有对象，专用五线程池调度，逐项推送开始和完成状态。"""
-    locale = request_locale(request)
-
-    async def generator():
-        yield sse_event(
-            "accepted",
-            {
-                "project_id": project_id,
-                "total": len(payload.items),
-                "concurrency": REFERENCE_PROMPT_WORKERS,
-            },
+    session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> ReferencePromptBatchJobResponse:
+    """同步校验批次请求并提交 llm 通道后台 Job，进度通过 /api/jobs/{id}/events 订阅。"""
+    try:
+        job = service(session).submit_reference_prompt_batch(
+            project_id=project_id,
+            items=[item.model_dump(mode="json") for item in payload.items],
         )
-        owner_locks = {}
-
-        def prepare_item(item):
-            owner = (
-                item.entity_type,
-                item.entity_id
-                if item.entity_type == VisualEntityType.CHARACTER
-                else item.reference_subject_id or item.entity_id,
-            )
-            with owner_locks[owner]:
-                return prepare_preview(project_id, item, session_factory=session_factory)
-
-        for item in payload.items:
-            owner = (
-                item.entity_type,
-                item.entity_id
-                if item.entity_type == VisualEntityType.CHARACTER
-                else item.reference_subject_id or item.entity_id,
-            )
-            owner_locks.setdefault(owner, Lock())
-        operations = [partial(prepare_item, item) for item in payload.items]
-        completed = failed = 0
-        async for index, state, value in reference_prompt_runtime.stream(operations):
-            event = {"project_id": project_id, "index": index, "status": state.value}
-            if state == CompilationStatus.SUCCEEDED:
-                completed += 1
-                event["preview"] = value.model_dump(mode="json")
-            elif state == CompilationStatus.FAILED:
-                failed += 1
-                event["error"] = sse_error_payload(value, locale)
-            yield sse_event("item", event)
-        yield sse_event(
-            "done",
-            {
-                "project_id": project_id,
-                "total": len(payload.items),
-                "completed": completed,
-                "failed": failed,
-            },
-        )
-
-    return EventSourceResponse(generator(), headers=SSE_HEADERS, ping=5)
+        result = ReferencePromptBatchJobResponse(job=job_to_response(job))
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    runtime.wake_lane(JobLane.LLM)
+    return result
 
 
 @router.put("/visual-profiles/{profile_id}", response_model=ReferenceProfileResponse)

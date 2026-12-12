@@ -6,12 +6,20 @@ import { useI18n } from 'vue-i18n'
 import { ApiError, apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
 import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualSettings'
-import { createReferenceBatch, previewReferencePrompts, previewReferencePromptBatch,
+import { createReferenceBatch, previewReferencePrompts, submitReferencePromptBatch,
   type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceTask,
   type ReferenceRequest, type ReferenceRole, type ReferenceSize, type ReferenceSubject,
   type ReferenceTaskRequest, type ReferencePromptPreview, type VisualProfile, visualProfileRefs } from '@/api/references'
-import type { BackgroundJob } from '@/api/jobs'
+import { isActiveJobStatus, type BackgroundJob, type JobStreamEvent } from '@/api/jobs'
+import { useJob } from '@/composables/useJob'
+import {
+  createReferencePromptBatchRunState,
+  reduceReferencePromptBatchEvent,
+  type ReferencePromptBatchRunState,
+} from '@/runs/referencePromptBatch'
+import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
+import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
 import VisualProfileEditor from './VisualProfileEditor.vue'
 
@@ -25,6 +33,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; submitted: [tasks: ReferenceTask[], jobs?: BackgroundJob[]] }>()
 const { t } = useI18n()
 const jobsStore = useJobsStore()
+const activityCenter = useActivityCenterStore()
 const supportsSize = (tool: ImageGenerationTool) => tool.provider === 'openai_images_compatible' ||
   ['render.width', 'render.height'].every(source => tool.bindings?.bindings?.some(binding => binding.source === source))
 const form = reactive({
@@ -113,7 +122,15 @@ const rowLabel = (row: PreparedRow) => row.owner.category === 'character'
   ? selectionLabel(row.owner.name, row.request.outfit_variant_id) : row.owner.name
 let sequence = 0
 let disposed = false
-let batchController: AbortController | null = null
+type ActivePromptBatch = {
+  token: number
+  jobId: number
+  rows: PreparedRow[]
+  finished: Set<number>
+  resolve: () => void
+}
+let activeBatch: ActivePromptBatch | null = null
+const activeBatchJobId = ref<number | null>(null)
 const statusType = (status: PromptStatus) => ({ pending: 'info', preparing: 'primary', ready: 'success', failed: 'danger' } as const)[status]
 const progress = computed(() => {
   const states = rows.value.flatMap(row => row.request.roles.map(role => row.states[role]!))
@@ -187,11 +204,24 @@ const applyPreview = (row: PreparedRow, preview: ReferencePromptPreview, roles =
     syncRow(sibling)
   }
 }
+const toPreviewRequest = (request: ReferenceTaskRequest): ReferenceRequest => ({
+  entity_type: request.entity_type,
+  entity_id: request.entity_id,
+  reference_subject_id: request.reference_subject_id,
+  outfit_variant_id: request.outfit_variant_id,
+  tool_preset_id: request.tool_preset_id,
+  roles: request.roles,
+  source_mode: request.source_mode,
+  source_asset_ids: request.source_asset_ids,
+  canvas_asset_id: request.canvas_asset_id,
+  sizes: request.sizes,
+  refresh_visual_profiles: request.refresh_visual_profiles,
+})
 const prepareRow = async (row: PreparedRow, token: number, force = false, roles = row.request.roles) => {
   row.ready = false; row.running = true
   for (const role of roles) row.states[role] = { status: 'preparing', error: '' }
   try {
-    const { candidate_count: _count, prompts: _prompts, visual_profile_refs: _refs, ...selection } = row.request
+    const selection = toPreviewRequest(row.request)
     const preview = await previewReferencePrompts(props.projectId, { ...selection, roles,
       sizes: Object.fromEntries(roles.filter(role => selection.sizes?.[role]).map(role => [role, selection.sizes![role]])),
       refresh_visual_profiles: force })
@@ -204,8 +234,114 @@ const prepareRow = async (row: PreparedRow, token: number, force = false, roles 
     if (token === sequence) { row.running = false; syncRow(row) }
   }
 }
+const formatJobError = (errorCode: unknown, errorParams: unknown, fallback: string) =>
+  apiErrorMessage(
+    new ApiError('', {
+      code: typeof errorCode === 'string' && errorCode ? errorCode : undefined,
+      payload: {
+        code: typeof errorCode === 'string' ? errorCode : undefined,
+        params:
+          errorParams && typeof errorParams === 'object' && !Array.isArray(errorParams)
+            ? (errorParams as Record<string, unknown>)
+            : {},
+      },
+    }),
+    t,
+    fallback,
+  )
+
+const finishActiveBatch = (job: BackgroundJob) => {
+  if (!activeBatch || activeBatch.jobId !== job.id) return
+  const batch = activeBatch
+  activeBatch = null
+  activeBatchJobId.value = null
+  if (!disposed && batch.token === sequence) {
+    const fallbackError = job.error_code
+      ? formatJobError(job.error_code, job.error_params, t('referenceLibrary.errors.prompt'))
+      : job.status === 'suspended'
+        ? t('referenceLibrary.batch.preparationSuspended')
+        : t('referenceLibrary.errors.prompt')
+    for (const [index, row] of batch.rows.entries()) {
+      if (!batch.finished.has(index)) {
+        for (const role of row.request.roles) {
+          row.states[role] = { status: 'failed', error: fallbackError }
+        }
+        row.running = false
+        syncRow(row)
+      }
+    }
+    preparing.value = false
+  }
+  batch.resolve()
+}
+
+const handlePromptBatchEvent = (event: JobStreamEvent, currentJob: BackgroundJob | null) => {
+  if (!activeBatch || disposed || activeBatch.token !== sequence) return
+  if (currentJob && currentJob.id !== activeBatch.jobId) return
+  if (event.type !== 'progress' || event.data.kind !== 'item') return
+  const projectId = event.data.project_id
+  const index = event.data.index
+  if (projectId !== props.projectId || typeof index !== 'number' || !Number.isInteger(index) || activeBatch.finished.has(index)) {
+    return
+  }
+  const row = activeBatch.rows[index]
+  if (!row) return
+  const itemStatus = event.data.status
+  if (itemStatus === 'running') {
+    row.running = true
+    for (const role of row.request.roles) row.states[role] = { status: 'preparing', error: '' }
+  } else if (itemStatus === 'succeeded' || itemStatus === 'failed') {
+    activeBatch.finished.add(index)
+    if (itemStatus === 'succeeded' && event.data.preview && typeof event.data.preview === 'object') {
+      applyPreview(row, event.data.preview as ReferencePromptPreview)
+    } else {
+      const errorMessage = formatJobError(
+        event.data.error_code,
+        event.data.error_params,
+        t('referenceLibrary.errors.prompt'),
+      )
+      for (const role of row.request.roles) {
+        row.states[role] = { status: 'failed', error: errorMessage }
+      }
+    }
+    row.running = false
+    syncRow(row)
+  }
+}
+
+const promptBatchJob = useJob<ReferencePromptBatchRunState>(
+  'comic_project',
+  () => props.projectId,
+  {
+    reducer: reduceReferencePromptBatchEvent,
+    initialState: () => createReferencePromptBatchRunState(props.projectId),
+    autoDiscover: true,
+    onEvent: (event, currentJob) => handlePromptBatchEvent(event, currentJob),
+    onDone: (job) => finishActiveBatch(job),
+  },
+)
+
+const activeBackgroundBatchJob = computed<BackgroundJob | null>(() => {
+  const job = promptBatchJob.job.value
+  if (!job || job.kind !== 'reference_prompt_batch' || !isActiveJobStatus(job.status)) return null
+  return job
+})
+
+const hasExternalActiveBatch = computed(
+  () => activeBackgroundBatchJob.value !== null && activeBatchJobId.value !== activeBackgroundBatchJob.value.id,
+)
+
+const suspendPreparation = async () => {
+  if (disposed) return
+  try {
+    await promptBatchJob.suspend()
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.stream')))
+  }
+}
+
 const prepare = async () => {
-  if (disposed || !selectionValid.value || selectionLocked.value) return
+  if (disposed || !selectionValid.value || selectionLocked.value || hasExternalActiveBatch.value) return
   const missing: PreparedRow[] = []
   rows.value = requests().map(({ owner, request }) => {
     const key = requestKey(owner, request)
@@ -225,41 +361,51 @@ const prepare = async () => {
   if (!missing.length) return
   const token = ++sequence
   preparing.value = true
-  const batchRows = missing, finished = new Set<number>()
+  const batchRows = missing
   try {
-    batchController = new AbortController()
-    await previewReferencePromptBatch(props.projectId, batchRows.map(row => {
-      const { candidate_count: _count, prompts: _prompts, visual_profile_refs: _refs, ...selection } = row.request
-      return selection
-    }), event => {
-      if (token !== sequence || event.project_id !== props.projectId || !Number.isInteger(event.index) || finished.has(event.index)) return
-      const row = batchRows[event.index]
-      if (!row) return
-      if (event.status === 'running') {
-        row.running = true
-        for (const role of row.request.roles) row.states[role] = { status: 'preparing', error: '' }
-      } else {
-        finished.add(event.index)
-        if (event.status === 'succeeded' && event.preview) applyPreview(row, event.preview)
-        else for (const role of row.request.roles) row.states[role] = { status: 'failed', error:
-          apiErrorMessage(new ApiError(event.error?.message || t('referenceLibrary.errors.prompt'), { code: event.error?.code }), t, t('referenceLibrary.errors.prompt')) }
-        row.running = false; syncRow(row)
+    const { job } = await submitReferencePromptBatch(
+      props.projectId,
+      batchRows.map(row => toPreviewRequest(row.request)),
+    )
+    if (disposed || token !== sequence) return
+    jobsStore.upsertJob(job)
+    activityCenter.upsertActivity({
+      id: `reference-prompt-batch-${job.target_id}`,
+      kind: 'referencePromptBatch',
+      label: t('referenceLibrary.batch.promptProgress', { completed: 0, total: batchRows.length }),
+      status: normalizeActivityStatus(job.status),
+      progress: 0,
+      route: `/visual-settings?project_id=${props.projectId}&tab=references`,
+      projectId: props.projectId,
+      jobId: job.id,
+    })
+    await new Promise<void>((resolve) => {
+      activeBatch = {
+        token,
+        jobId: job.id,
+        rows: batchRows,
+        finished: new Set<number>(),
+        resolve,
       }
-    }, batchController.signal)
-    // 流正常结束也必须收到全部对象结果；缺项保持未就绪，允许单项重试。
-    if (token === sequence) for (const [index, row] of batchRows.entries()) {
-      if (!finished.has(index)) {
-        for (const role of row.request.roles) row.states[role] = { status: 'failed', error: t('referenceLibrary.errors.prompt') }
-        row.running = false; syncRow(row)
+      activeBatchJobId.value = job.id
+      promptBatchJob.attach(job)
+      if (!isActiveJobStatus(job.status) && activeBatch?.jobId === job.id) {
+        finishActiveBatch(job)
       }
-    }
+    })
   } catch (error) {
-    if (token === sequence) for (const [index, row] of batchRows.entries()) {
-      if (finished.has(index)) continue
-      for (const role of row.request.roles) row.states[role] = { status: 'failed', error: apiErrorMessage(error, t, t('referenceLibrary.errors.prompt')) }
-      row.running = false; syncRow(row)
+    if (!disposed && token === sequence) {
+      const message = apiErrorMessage(error, t, t('referenceLibrary.errors.prompt'))
+      for (const row of batchRows) {
+        for (const role of row.request.roles) {
+          row.states[role] = { status: 'failed', error: message }
+        }
+        row.running = false
+        syncRow(row)
+      }
+      preparing.value = false
     }
-  } finally { if (token === sequence) { preparing.value = false; batchController = null } }
+  }
 }
 const confirmRowReplacement = async (row: PreparedRow, roles = row.request.roles) => {
   const baseline = row.baseline ? JSON.parse(row.baseline) : {}
@@ -319,8 +465,17 @@ const submit = async () => {
   } catch (error) { ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.generate'))) }
   finally { submitting.value = false }
 }
-const close = () => { if (!submitting.value && !disposed) { disposed = true; sequence += 1; batchController?.abort(); emit('close') } }
-onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort() })
+const cleanupSubscription = () => {
+  disposed = true
+  sequence += 1
+  const pending = activeBatch
+  activeBatch = null
+  activeBatchJobId.value = null
+  promptBatchJob.stop()
+  pending?.resolve()
+}
+const close = () => { if (!submitting.value && !disposed) { cleanupSubscription(); emit('close') } }
+onBeforeUnmount(() => cleanupSubscription())
 </script>
 
 <template>
@@ -352,6 +507,11 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
     </section>
     <div v-show="stage !== 2">
     <el-form v-show="stage === 0" label-position="top" :disabled="selectionLocked">
+      <el-alert v-if="hasExternalActiveBatch" class="batch-summary" type="info" :closable="false" :title="t('referenceLibrary.batch.backgroundRunning')">
+        <template #default>
+          <el-button size="small" @click="suspendPreparation">{{ t('referenceLibrary.batch.pausePreparation') }}</el-button>
+        </template>
+      </el-alert>
       <div class="batch-grid">
         <el-form-item :label="t('visualSettings.references.tool')" required><el-select v-model="form.toolId">
           <el-option v-for="tool in tools" :key="tool.id" :value="tool.id" :label="tool.name" />
@@ -397,7 +557,11 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
       <el-alert v-if="createdTasks.length" class="batch-summary" type="info" :closable="false" :title="t('referenceLibrary.batch.savedTasksHelp')" />
       <div class="batch-prompt-progress" role="status" aria-live="polite">
         <div class="batch-progress-heading"><strong>{{ t('referenceLibrary.batch.promptProgress', progress) }}</strong>
-          <span>{{ t('referenceLibrary.batch.promptCounts', progress) }}</span></div>
+          <div class="batch-progress-actions">
+            <span>{{ t('referenceLibrary.batch.promptCounts', progress) }}</span>
+            <el-button v-if="preparing && activeBackgroundBatchJob" size="small" @click="suspendPreparation">{{ t('referenceLibrary.batch.pausePreparation') }}</el-button>
+          </div>
+        </div>
         <el-progress :percentage="progress.percentage" :status="progress.failed ? 'warning' : progress.completed === progress.total ? 'success' : undefined" />
         <p v-if="currentPrompts" class="batch-help">{{ t('referenceLibrary.batch.currentPrompt', { name: currentPrompts }) }}</p>
       </div>
@@ -433,7 +597,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
       <el-button :disabled="submitting" @click="close">{{ t('projects.cancel') }}</el-button>
       <el-button v-if="reviewing" :disabled="submitting" @click="back">{{ t('referenceLibrary.batch.back') }}</el-button>
       <el-button v-if="createdTasks.length" :disabled="submitting" :type="reviewing && !draftChanged ? 'primary' : 'default'" @click="goToStage(2)">{{ t('referenceLibrary.batch.viewGeneration') }}</el-button>
-      <el-button v-if="stage === 0" type="primary" :disabled="!selectionValid || selectionLocked" :loading="preparing" @click="prepare">{{ t('referenceLibrary.batch.prepare') }}</el-button>
+      <el-button v-if="stage === 0" type="primary" :disabled="!selectionValid || selectionLocked || hasExternalActiveBatch" :loading="preparing" @click="prepare">{{ t('referenceLibrary.batch.prepare') }}</el-button>
       <el-button v-else-if="!createdTasks.length || draftChanged" type="primary" :disabled="!ready" :loading="submitting" @click="submit">{{ t(createdTasks.length ? 'referenceLibrary.batch.submitNew' : 'referenceLibrary.batch.submit') }}</el-button>
     </div></template></template>
   </el-dialog>
@@ -458,6 +622,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
 .batch-generation-task .batch-help:last-child { margin: 6px 0 0; }
 .batch-prompt-progress { position: sticky; top: 0; z-index: 3; padding: 12px; margin-bottom: 14px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--el-bg-color); }
 .batch-progress-heading, .batch-prompt-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.batch-progress-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .batch-progress-heading span { font-size: 13px; color: var(--text-soft); }
 .batch-prompt-progress .batch-help { margin: 6px 0 0; }
 .batch-row-title { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; min-width: 0; padding: 12px 0; line-height: 1.5; }

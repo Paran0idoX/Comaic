@@ -2,20 +2,23 @@
 
 本文档汇集大纲阶段与分页脚本阶段的业务不变量、Agent 边界、并发/监督/规则协议及兼容约定。
 
-## 1. 大纲阶段（OutlineAgent & OutlineCharacterAgent）
+## 1. 大纲阶段（OutlineAgent & OutlineCharacterAgent & `outline_snapshot`）
 
-核心文件：`backend/agents/outline_agent.py`、`outline_update_agent.py`、`outline_character_agent.py`、`backend/services/outline_service.py`。
+核心文件：`backend/agents/outline_agent.py`、`outline_update_agent.py`、`outline_character_agent.py`、`backend/services/outline_service.py`、`backend/jobs/handlers/outline_snapshot.py`、`backend/api/serializers/outline.py`。
 
-- **主子 Agent 分工**：
-  - `OutlineAgent` 负责自然对话、引导用户与判断是否需要更新大纲，**不负责落库**；优先使用 `langchain.agents.create_agent`，并通过 `create_agent(..., checkpointer=saver)` 传入 `AsyncSqliteSaver` 保存短期记忆，调用必传 `thread_id`。
-  - `chat()` 使用异步流式输出（`async for chunk in agent.chat(...)`）。
+- **主子 Agent 分工与记忆抽象**：
+  - `OutlineAgent` 负责自然对话、引导用户与判断是否需要更新大纲，**不负责落库**；使用 `langchain.agents.create_agent`，短期记忆由 `backend/db/checkpointer.py` 工厂按 `CHECKPOINT_DATABASE_URL` 注入（SQLite 用 `AsyncSqliteSaver`，PostgreSQL 可切换 `AsyncPostgresSaver`），调用必传 `thread_id`。
+  - `POST /api/outline/chat/stream` 保持请求内逐 token 交互流式输出；会话校验、活跃快照冲突拦截（`409 job.already_active`）与流式对话编排统一收口在 `OutlineService`（流式期间不持有数据库会话），路由层只做参数适配与 SSE 输出。
   - 当前大纲作为本轮临时 system context 传给主 Agent，**不作为用户消息写入 checkpoint**。
   - 主 Agent 通过本地 tool 调用子 Agent `OutlineUpdateAgent`（`backend/agents/outline_update_agent.py`）；子 Agent 仅负责产出新大纲文本，不使用普通对话 checkpoint，也不操作数据库。
-  - 大纲版本落库由 Service/Repository/API 层完成，**只有主 Agent 调用子 Agent 并产出新大纲时才保存新 `outline_version`**，每会话最多保留最近 5 个版本。
   - 主/子 Agent 默认使用当前 active 模型配置。
+- **大纲版本快照后台化（`outline_snapshot` Job）**：
+  - 只有主 Agent 调用子 Agent 并产出新大纲时才保存新 `outline_version`（每会话最多保留最近 5 个版本）。
+  - 对话产出新大纲后，`OutlineService` 立即在独立短事务内提交 `outline_snapshot` 后台 Job（`llm` 通道，`target_type="conversation_session"`，`params` 只冻结 `llm_config_id` 与大纲文本、不含 API Key），并在对话 SSE 流上推送 `snapshot_job` 事件；即使客户端在流结束前或刚结束时断开连接，清理钩子仍确保快照 Job 入队并在后台完成角色提取与落库。
+  - `OutlineSnapshotHandler` 在无数据库事务状态下运行 `OutlineCharacterAgent`（支持 `POST /api/jobs/{id}/suspend` 协作取消），落库前经 `ctx.db_if_lease_active()` 校验租约有效，完成后通过 `job_event` 推送 `outline_saved` 事件（共用 `backend/api/serializers/outline.py`）。
 - **角色基准提取与分类（`OutlineCharacterAgent`）**：
   - 在同一次结构化调用中区分角色、道具、场景和抽象设定（`OutlineEntityKind`）；只有具有独立身份与形象的故事参与者进入 `outline_character` 基准表（动物、机器人、拟人角色允许）。
-  - 历史角色必须重新判断，不能仅凭已有 key 保留。
+  - 历史角色必须重新判断，不能仅凭已有 key 保留；若最近版本合法地不含角色，不得回退更旧版本复活已删除角色。
   - 新大纲必须在角色分类和设定校验通过后才与合法角色一起落库；提取重试耗尽返回 `outline.characters_invalid`，不得切换活动版本或修改历史角色。分类信息只供 Agent 内部使用，不入库、不进入公开 API。
 - **Prompt 文件**：`outline_conversation_prompt.md`、`outline_update_prompt.md`、`outline_finalize_prompt.md`、`outline_snapshot_prompt.md`、`outline_character_prompt.md`（不得硬编码在 Python 中）。
 

@@ -333,6 +333,11 @@ class ComicRepository:
         self.session.refresh(session)
         return session
 
+    def get_session(self, session_id: int) -> ConversationSession | None:
+        """按主键查找通用业务会话。"""
+
+        return self.session.get(ConversationSession, session_id)
+
     def get_session_by_thread_id(self, thread_id: str) -> ConversationSession | None:
         """通过公开的 thread_id 查找通用会话。"""
 

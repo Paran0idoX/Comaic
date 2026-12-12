@@ -32,11 +32,15 @@
 
 ## 3. 参考图提示词流水线（Cached Visual Summary）
 
-核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/references/profiles.py`、`reference_prompt_service.py`、`backend/services/references/prompt_compiler.py`。
+核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/references/profiles.py`、`reference_prompt_service.py`、`backend/services/references/prompt_compiler.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
 
 - **流水线**：`source settings → cached visual summary → per-view compilation → manual review → frozen generation`。
 - 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。
 - 源设定或格式变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
+- **异步两阶段预览与后台批处理（`reference_prompt_batch`）**：
+  - `ReferenceVisualProfileService` 全链路异步化（无 `asyncio.run(`）：将短会话规划（`prepare_plan`）、无会话异步模型提炼（`extract_profiles`）与短事务落库（`commit_prepared`）解耦。单项预览 `POST /api/references/projects/{id}/prompt-preview` 保持短请求同步返回 `200`。
+  - 批量提示词准备 `POST /api/references/projects/{id}/prompt-preview/batch` 同步校验项目存在、数量上限（1–100）与槽位去重，单事务创建 `reference_prompt_batch` 后台 Job（`llm` 通道，`target_type="comic_project"`）并返回 `202 { job }`（同项目活跃期重复提交返回 `409 job.already_active`）。
+  - `ReferencePromptBatchHandler` 按主体串行加锁防止同人物多造型并发重复提炼，同时对不同主体保持上限为 5 的有界并发（先拿主体锁再拿并发槽，避免同人物队列饿死其它主体）；单项错误隔离为稳定 `error_code`（不写本地化原文），支持 `POST /api/jobs/{id}/suspend` 协作取消与 `ctx.db_if_lease_active()` 失租写库围栏。
 - 单次与批量参考图任务的创建、执行和续跑都消费冻结的摘要与编辑后提示词，**运行期间不再调用语言模型**。
 - 参考图生成任务通过 `backend/jobs`（`render` 通道，`ReferenceGenerationHandler`）后台串行执行：创建与续跑单事务提交返回 `202 { job, task }`（批量返回 `{ items: [{ job, task }, ...] }`），进度订阅与暂停统一走 `/api/jobs/{id}/events` 与 `/api/jobs/{id}/suspend`；暂停等待当前外部请求完成保存后停止提交后续视角，续跑为同一任务新建审计 Job（活跃期重复提交返回 `409 job.already_active`）。
 

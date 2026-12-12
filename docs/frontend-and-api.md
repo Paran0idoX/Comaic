@@ -6,25 +6,27 @@
 
 ```text
 frontend/src/
-├── api/          # http.ts 统一请求封装、jobs.ts 后台任务契约、按业务域拆分的 HTTP/SSE 客户端与 errors.ts 错误解析
+├── api/          # http.ts 统一 HTTP 请求、sse.ts 统一 POST-SSE（仅大纲交互流）、jobs.ts 后台任务契约、按业务域拆分的客户端与 errors.ts
 ├── components/   # 布局壳 AppShell/SidebarNav/TopBar 与可复用业务组件/弹窗
 ├── composables/  # 复用组合式函数（useJob.ts 后台 Job 订阅与多目标观察器、usePromptLanguage.ts）
 ├── i18n/         # messages.ts 中英文 UI 文案与进度时间线文案
 ├── router/       # index.ts 路由定义（/outline /scripts /visual-settings /image-specs /image-generation /settings）
-├── runs/         # 后台 Job 事件流的纯函数 reducer（types.ts、referenceGeneration.ts、consistencyEvaluation.ts、imageSpecCompile.ts、imageGeneration.ts、scriptGeneration.ts）
+├── runs/         # 后台 Job 事件流的纯函数 reducer（types.ts、referenceGeneration.ts、referencePromptBatch.ts、consistencyEvaluation.ts、imageSpecCompile.ts、imageGeneration.ts、scriptGeneration.ts、outlineSnapshot.ts）
 ├── stores/       # Pinia 全局状态（projectContext.ts 当前项目、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
 ├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动路由与唯一状态归一化入口
-└── views/        # 6 大工作台视图 + ProjectListView.vue
+└── views/        # 6 大工作台视图（Outline / Script / VisualSettings / ImageSpec / ImageGeneration / Settings）
 ```
 
 ### 前端核心约定
 
-- **统一 HTTP 客户端（[`frontend/src/api/http.ts`](../frontend/src/api/http.ts)）**：业务 API 模块统一复用 `request<T>`（支持查询参数拼接、204/空响应、`FormData` 自动跳过 `Content-Type`、`AbortSignal` 透传、语言头注入与稳定错误码解析），禁止在各业务 `api/*.ts` 中重复编写 `request`/`requestJson` 封装。
+- **统一 HTTP 客户端与唯一 POST-SSE 客户端**：
+  - [`frontend/src/api/http.ts`](../frontend/src/api/http.ts) 提供统一的 `request<T>`（支持查询参数拼接、204/空响应、`FormData` 自动跳过 `Content-Type`、`AbortSignal` 透传、语言头注入与稳定错误码解析），禁止在各业务 `api/*.ts` 中重复编写 `request` 封装。
+  - [`frontend/src/api/sse.ts`](../frontend/src/api/sse.ts) 是前端唯一的 POST-SSE 解析器（支持 `AbortSignal`、CRLF/多字节分片边界、跳过心跳注释帧与 JSON 错误解析），**仅用于交互式逐 token 的 `/api/outline/chat/stream`**；其余所有长任务全部走原生 `EventSource` 订阅 `/api/jobs/{id}/events`。
 - **后台 Job 注册表与引用计数订阅（[`frontend/src/stores/jobs.ts`](../frontend/src/stores/jobs.ts)、[`frontend/src/composables/useJob.ts`](../frontend/src/composables/useJob.ts)）**：
   - 以 `jobId` 为键缓存 `BackgroundJob` 快照与按 `seq` 排序的已收事件，通过引用计数共享原生 `EventSource`；引用归零关闭连接但保留 `lastSeq` 缓冲，再次进入页面自动携带 `?last_event_id=<lastSeq>` 续传，断网重连不丢事件。
   - 应用启动、窗口获焦及切换项目时（[`frontend/src/components/layout/TopBar.vue`](../frontend/src/components/layout/TopBar.vue)）自动调用 `GET /api/jobs?active=true` 找回运行中任务，并对离页期间结束的任务拉取终态。
-  - [`frontend/src/stores/activityCenter.ts`](../frontend/src/stores/activityCenter.ts) 由 `stores/jobs` 实时派生并与本地元数据快照合并；所有工作台统一使用 [`frontend/src/utils/workspaceActivity.ts`](../frontend/src/utils/workspaceActivity.ts) 的 `normalizeActivityStatus()`，禁止在视图中重复定义状态归一化函数。
-  - 视图侧通过 `useJob()` / `useTargetJobWatchers()` 搭配 `frontend/src/runs/*.ts` 纯函数 reducer 消费事件（参考图生成、一致性评测、ImageSpec 编译、漫画出图、分页脚本生成与复审均已接入；刷新或切页后自动恢复进度、页面列表与时间线）。
+  - [`frontend/src/stores/activityCenter.ts`](../frontend/src/stores/activityCenter.ts) 由 `stores/jobs` 实时派生并与本地元数据快照合并（覆盖全部 8 类后台 `JobKind`）；所有工作台统一使用 [`frontend/src/utils/workspaceActivity.ts`](../frontend/src/utils/workspaceActivity.ts) 的 `normalizeActivityStatus()`，禁止在视图中重复定义状态归一化函数。
+  - 视图侧通过 `useJob()` / `useTargetJobWatchers()` 搭配 `frontend/src/runs/*.ts` 纯函数 reducer 消费事件（参考图生成、参考图提示词批量准备、一致性评测、ImageSpec 编译、漫画出图、分页脚本生成与复审、大纲版本快照已全部接入；刷新或切页后自动恢复进度与终态）。
 - **无组件级 `KeepAlive`**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 不再缓存 `ScriptWorkspaceView` 实例；长任务状态与重放全部由后端 `background_job` / `job_event` 与前端 `stores/jobs` 接管。
 - **富文本安全渲染**：大纲、脚本等 LLM 输出按 Markdown 展示时使用 `markdown-it` 等成熟库，默认关闭原始 HTML 解析（`html: false`），禁止将模型输出当可执行 HTML 渲染。
 - **后台任务导航与流隔离**：切项目/切任务时避免旧流串写到新视图状态；任务变更需同步 `activityCenter` 状态，具体单测位于 `frontend/tests/*.test.cjs`。
@@ -66,10 +68,11 @@ frontend/src/
   - `GET /api/jobs/{id}`：查询单个后台 Job 状态快照。
   - `GET /api/jobs/{id}/events`：基于数据库 `job_event` 的可重放 SSE 流，支持原生 `EventSource` 自动携带 `Last-Event-ID` 断点续传；服务端先补发增量事件，再等待 `EventNotifier` 唤醒（每 2s 兜底轮询），终态推送 `done` 并关闭连接；事件内容仅包含结构化数据与错误码，不依赖 locale。
   - `POST /api/jobs/{id}/suspend`：`queued` 任务直接转 `suspended` 并同步业务表；`running` 任务置位 `cancel_requested` 并即时唤醒进程内取消令牌；终态返回 `409 job.state_invalid`。
-- **统一 202 启动契约与前端订阅（已迁移任务）**：
-  - 参考图生成（`POST /api/references/projects/{id}/generation-tasks`、`/batch`、`/generation-tasks/{id}/continue`）、一致性评测（`POST /api/consistency-evaluations/batches/{id}`）、ImageSpec 编译（`POST /api/image-specs/script-tasks/{id}/compile`）、漫画出图（`POST /api/image-generation/script-tasks/{id}/generate`、`/script-tasks/{id}/continue`、`/batches/{id}/continue`、`/pages/{id}/generate`）以及分页脚本生成与复审（`POST /api/scripts/batch`、`/api/scripts/pages/generate`、`/api/scripts/tasks/{id}/continue`、`/api/scripts/tasks/{id}/review`）均在单事务内完成校验、冻结快照、建业务任务与建 `background_job`，失败同步返回 4xx（同一活跃目标重复提交返回 `409 job.already_active`），成功返回 `202 { job, task }`（批量参考图为 `{ items: [{ job, task }, ...] }`）。并配套单条详情读取接口 `GET /api/scripts/tasks/{id}`、`GET /api/image-specs/compilations/{id}` 与 `GET /api/image-generation/batches/{id}` 供断线回读和任务中心冷恢复。
-  - 旧的 `/api/references/generation-tasks/{id}/events`、`/suspend`、`/api/consistency-evaluations/tasks/{id}/events`、`/api/image-specs/script-tasks/{id}/compile/stream`、`/api/image-generation/*/*/stream`、`/api/image-generation/tasks/{id}/suspend`、`/api/scripts/batch/stream`、`/api/scripts/tasks/{id}/continue/stream`、`/api/scripts/tasks/{id}/review/stream` 与 `/api/scripts/tasks/{id}/suspend` 已移除。
-  - 前端 `api/jobs.ts` 将事件流建模为 `status` / `progress` / `error` / `done` 可辨识联合类型；参考图库、画面设定、生图准备、漫画出图与分页脚本视图均通过 `stores/jobs.ts`、`composables/useJob.ts` 及对应 `runs/*.ts` 纯函数 reducer 订阅进度并统一通过 `POST /api/jobs/{id}/suspend` 暂停（不再使用定时轮询或 POST-SSE 手工解析）。
-  - 分页脚本 HTTP 响应与 `job_event` 进度载荷共用 [`backend/api/serializers/scripts.py`](../backend/api/serializers/scripts.py) 的统一序列化器（包含 `script_source`、场景条目 ID/名称、`character_bindings`、`scene_conditions` 等），确保实时事件与刷新回读字段完全一致。
-- **尚未迁移的流式接口**：
-  - 大纲流式对话（交互式逐 token）与参考图提示词批量准备仍按既有 SSE 契约运行（参考图提示词准备将在后续阶段按计划迁移至 `backend/jobs`）。
+- **统一 202 启动契约与前端订阅（全部 8 类长任务已迁移）**：
+  - 参考图生成（`POST /api/references/projects/{id}/generation-tasks`、`/batch`、`/generation-tasks/{id}/continue`）、参考图提示词批量准备（`POST /api/references/projects/{id}/prompt-preview/batch` 返回 `202 { job }`）、一致性评测（`POST /api/consistency-evaluations/batches/{id}`）、ImageSpec 编译（`POST /api/image-specs/script-tasks/{id}/compile`）、漫画出图（`POST /api/image-generation/script-tasks/{id}/generate`、`/script-tasks/{id}/continue`、`/batches/{id}/continue`、`/pages/{id}/generate`）以及分页脚本生成与复审（`POST /api/scripts/batch`、`/api/scripts/pages/generate`、`/api/scripts/tasks/{id}/continue`、`/api/scripts/tasks/{id}/review`）均在单事务内完成校验、冻结快照与建 `background_job`，失败同步返回 4xx（同一活跃目标重复提交返回 `409 job.already_active`），成功返回 `202`（`{ job, task }`、`{ job }` 或 `{ items: [{ job, task }, ...] }`）。并配套单条详情读取接口 `GET /api/scripts/tasks/{id}`、`GET /api/image-specs/compilations/{id}` 与 `GET /api/image-generation/batches/{id}` 供断线回读和任务中心冷恢复。
+  - 旧的 `/api/references/generation-tasks/{id}/events`、`/suspend`、`/api/consistency-evaluations/tasks/{id}/events`、`/api/image-specs/script-tasks/{id}/compile/stream`、`/api/image-generation/*/*/stream`、`/api/image-generation/tasks/{id}/suspend`、`/api/scripts/batch/stream`、`/api/scripts/tasks/{id}/continue/stream`、`/api/scripts/tasks/{id}/review/stream` 与 `/api/scripts/tasks/{id}/suspend` 已全部移除。
+  - 前端 `api/jobs.ts` 将事件流建模为 `status` / `progress` / `error` / `done` 可辨识联合类型；所有工作台及 `ReferenceBatchGenerator.vue` 均通过 `stores/jobs.ts`、`composables/useJob.ts` 及 `runs/*.ts` 纯函数 reducer 订阅进度并统一通过 `POST /api/jobs/{id}/suspend` 暂停。
+  - 分页脚本与大纲版本 HTTP 响应及 `job_event` 进度载荷分别共用 [`backend/api/serializers/scripts.py`](../backend/api/serializers/scripts.py) 与 [`backend/api/serializers/outline.py`](../backend/api/serializers/outline.py) 的统一序列化器，确保实时事件与刷新回读字段一致。
+- **交互式流式对话与大纲快照解耦**：
+  - `POST /api/outline/chat/stream` 保持请求内流式逐 token 推送（前端经 `api/sse.ts` 消费），前置会话与冲突校验同步返回 4xx；当对话产出新大纲时，`OutlineService` 立即在独立短事务内提交 `outline_snapshot` 后台 Job（`llm` 通道，`target_type="conversation_session"`）并在对话流推送 `snapshot_job` 事件（即使客户端在对话结束瞬间断连，快照 Job 仍会落库并在后台完成角色提取与版本保存），前端随即通过 `useJob('conversation_session', sessionId)` 订阅落库结果。
+  - 单项参考图提示词预览（`POST /api/references/projects/{id}/prompt-preview`）为短请求，保持同步返回 `200`（内部两阶段短会话 + 异步模型调用，不占用长会话也不嵌套 `asyncio.run`）。

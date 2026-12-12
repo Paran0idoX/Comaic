@@ -13,9 +13,14 @@ const compiled = ts.transpileModule(compileScript(parse(fs.readFileSync(file, 'u
 const helperPath = path.resolve(__dirname, '../src/components/referenceLibrary/referenceLibrary.ts')
 const helper = new Module(helperPath, module)
 helper._compile(ts.transpileModule(fs.readFileSync(helperPath, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, helperPath)
+const { createSrcLoader } = require('./helpers/ts-runtime.cjs')
+const srcLoader = createSrcLoader({})
+const promptBatchRun = srcLoader.load('runs/referencePromptBatch.ts')
+const activityUtils = srcLoader.load('utils/workspaceActivity.ts')
+const jobsApiHelpers = srcLoader.load('api/jobs.ts')
 const roles = { character: ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'], scene: ['scene_master'], prop: ['prop_reference'] }
 const harness = (overrides = {}) => {
-  const events = [], previews = [], batches = [], promptBatches = [], lifecycle = {}, confirmation = { allow: true, calls: [] }
+  const events = [], previews = [], batches = [], promptBatches = [], activities = [], lifecycle = {}, confirmation = { allow: true, calls: [] }
   const props = vue.reactive({
     projectId: 1, characters: [{ id: 11, label: '林' }, { id: 12, label: '陈' }],
     subjects: [{ id: 21, entity_type: 'scene', name: '车站' }, { id: 22, entity_type: 'prop', name: '怀表' }],
@@ -29,22 +34,95 @@ const harness = (overrides = {}) => {
     taskUpdates: [],
     ...overrides,
   })
+  const jobRuns = new Map()
+  let nextJobId = 6000
+  let activeJobHandle = null
+  const currentJobRef = vue.ref(null)
+
+  const emitToSubscriber = (jobId, event, job) => {
+    const run = jobRuns.get(jobId)
+    if (!run) return
+    run.events.push(event)
+    if (activeJobHandle && activeJobHandle.subscribedJobId === jobId) {
+      activeJobHandle.onEvent?.(event, job)
+      if (event.type === 'done') {
+        activeJobHandle.subscribedJobId = null
+        activeJobHandle.onDone?.(event.data)
+      }
+    }
+  }
+
+  const startMockPromptBatchRunner = (job, items) => {
+    const run = { job, items, cancelled: false, events: [], seq: 0, started: false }
+    jobRuns.set(job.id, run)
+    run.kickoff = () => {
+      if (run.started) return
+      run.started = true
+      let next = 0, completed = 0, failed = 0, firstErrorCode = null
+      job.status = 'running'
+      const workers = Array.from({ length: Math.min(5, items.length) }, async () => {
+        while (!run.cancelled) {
+          const index = next++, request = items[index]
+          if (!request) return
+          emitToSubscriber(job.id, {
+            type: 'progress',
+            seq: ++run.seq,
+            data: { kind: 'item', project_id: job.project_id, index, status: 'running', completed, failed, total: items.length },
+          }, job)
+          try {
+            const preview = await api.previewReferencePrompts(job.project_id, request)
+            completed += 1
+            emitToSubscriber(job.id, {
+              type: 'progress',
+              seq: ++run.seq,
+              data: { kind: 'item', project_id: job.project_id, index, status: 'succeeded', preview, completed, failed, total: items.length },
+            }, job)
+          } catch (error) {
+            failed += 1
+            const errorCode = error.code || error.message || 'reference.profile_extraction_failed'
+            firstErrorCode = firstErrorCode || errorCode
+            emitToSubscriber(job.id, {
+              type: 'progress',
+              seq: ++run.seq,
+              data: { kind: 'item', project_id: job.project_id, index, status: 'failed', error_code: errorCode, error_params: {}, completed, failed, total: items.length },
+            }, job)
+          }
+        }
+      })
+      Promise.all(workers).then(() => {
+        job.status = run.cancelled ? 'suspended' : (failed > 0 ? 'failed' : 'succeeded')
+        job.error_code = run.cancelled ? null : firstErrorCode
+        if (currentJobRef.value?.id === job.id) currentJobRef.value = { ...job }
+        emitToSubscriber(job.id, { type: 'done', seq: ++run.seq, data: { ...job } }, { ...job })
+      })
+    }
+    return run
+  }
+
   const api = {
     visualProfileRefs: profiles => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
     previewReferencePrompts: async (projectId, request) => { previews.push({ projectId, request }); return { visual_profiles: [{ id: 1, revision: 1, source_hash: 'a'.repeat(64), kind: 'character', project_id: 1, owner_id: 11, format_version: 1, data: { human: true, facts: [] } }], prompts: Object.fromEntries(request.roles.map(role => [role, { positive: `${request.entity_type}-${role}`, negative: '' }])) } },
-    previewReferencePromptBatch: async (projectId, items, onItem, signal) => {
+    submitReferencePromptBatch: async (projectId, items) => {
       promptBatches.push({ projectId, items })
-      // 后端事件替身，组件只提交一次，不调度并发。
-      let next = 0
-      await Promise.all(Array.from({ length: Math.min(5, items.length) }, async () => {
-        while (!signal?.aborted) {
-          const index = next++, request = items[index]
-          if (!request) return
-          onItem({ project_id: projectId, index, status: 'running' })
-          try { onItem({ project_id: projectId, index, status: 'succeeded', preview: await api.previewReferencePrompts(projectId, request) }) }
-          catch (error) { onItem({ project_id: projectId, index, status: 'failed', error: { message: error.message } }) }
-        }
-      }))
+      const job = {
+        id: ++nextJobId,
+        kind: 'reference_prompt_batch',
+        lane: 'llm',
+        project_id: projectId,
+        target_type: 'comic_project',
+        target_id: projectId,
+        status: 'queued',
+        cancel_requested: false,
+        error_code: null,
+        error_params: {},
+        attempt: 0,
+        started_at: null,
+        finished_at: null,
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      }
+      startMockPromptBatchRunner(job, items)
+      return { job }
     },
     createReferenceBatch: async (projectId, items) => {
       batches.push({ projectId, items })
@@ -56,6 +134,12 @@ const harness = (overrides = {}) => {
     },
   }
   const upsertedJobs = []
+  class TestApiError extends Error {
+    constructor(message, options = {}) {
+      super(message || options.code || '')
+      Object.assign(this, options)
+    }
+  }
   const runtime = new Module(file, module)
   runtime.require = id => ({
     './VisualProfileEditor.vue': {},
@@ -63,14 +147,58 @@ const harness = (overrides = {}) => {
     '@/components/workspace/InfoTip.vue': {},
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
-    '@/api/errors': { ApiError: Error, apiErrorMessage: error => error.message }, '@/api/references': api,
-    '@/stores/jobs': { useJobsStore: () => ({ upsertJobs: (jobs) => upsertedJobs.push(...jobs) }) },
+    '@/api/errors': { ApiError: TestApiError, apiErrorMessage: (error, _t, fallback) => error?.code || error?.message || fallback },
+    '@/api/references': api,
+    '@/api/jobs': jobsApiHelpers,
+    '@/runs/referencePromptBatch': promptBatchRun,
+    '@/utils/workspaceActivity': activityUtils,
+    '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (item) => activities.push(item) }) },
+    '@/stores/jobs': {
+      useJobsStore: () => ({
+        upsertJob: (job) => { upsertedJobs.push(job); currentJobRef.value = { ...job } },
+        upsertJobs: (jobs) => upsertedJobs.push(...jobs),
+      }),
+    },
+    '@/composables/useJob': {
+      useJob: (_targetType, _targetId, options) => {
+        activeJobHandle = {
+          subscribedJobId: null,
+          onEvent: options.onEvent,
+          onDone: options.onDone,
+          onError: options.onError,
+          job: currentJobRef,
+          attach: (job) => {
+            currentJobRef.value = { ...job }
+            activeJobHandle.subscribedJobId = job.id
+            const run = jobRuns.get(job.id)
+            if (run) run.kickoff()
+          },
+          stop: () => {
+            activeJobHandle.subscribedJobId = null
+          },
+          suspend: async () => {
+            const job = currentJobRef.value
+            if (!job) return null
+            const run = jobRuns.get(job.id)
+            if (run) {
+              run.cancelled = true
+              job.cancel_requested = true
+            }
+            return job
+          },
+        }
+        return activeJobHandle
+      },
+    },
     './referenceLibrary': helper.exports,
   }[id] || require(id))
   runtime._compile(compiled, file)
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...event) => events.push(event), expose() {} }))
-  return { props, state, api, previews, batches, promptBatches, events, confirmation, close() { lifecycle.unmounted?.(); scope.stop() } }
+  return {
+    props, state, api, previews, batches, promptBatches, activities, events, confirmation, jobRuns, currentJobRef, emitToSubscriber,
+    close() { lifecycle.unmounted?.(); scope.stop() },
+  }
 }
 
 test('固定场景批量生成只提交条目，不附带场景版本 ID', async () => {
@@ -312,11 +440,13 @@ test('首次准备按用途反馈等待、生成中、成功和失败，完成�
       await waiting; return original(id, request)
     }
     const prepare = h.state.prepare()
+    await flushPromises()
     const [character, prop] = h.state.rows.value
     assert.equal(character.states.identity_face.status, 'preparing')
     assert.equal(character.states.identity_full_body.status, 'preparing')
-    assert.equal(prop.states.prop_reference.status, 'preparing')
-    assert.deepEqual(h.state.progress.value, { total: 3, completed: 0, failed: 0, pending: 0, percentage: 0 })
+    assert.equal(prop.states.prop_reference.status, 'failed')
+    assert.equal(prop.states.prop_reference.error, 'prop failed')
+    assert.deepEqual(h.state.progress.value, { total: 3, completed: 0, failed: 1, pending: 0, percentage: 33 })
     assert.match(h.state.currentPrompts.value, /林.*identity_face.*identity_full_body/)
     finishFirst(); await prepare
     assert.equal(character.states.identity_face.status, 'ready')
@@ -430,7 +560,7 @@ test('后续对象仍在准备时，前面已完成的用途可以单独重生�
   } finally { h.close() }
 })
 
-test('关闭弹窗后迟到的预览结果不更新状态，也不继续生成后续对象', async () => {
+test('关闭弹窗后迟到的后台任务结果不更新已销毁视图，任务仍在后台完成', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']; h.state.form.keys.prop = ['prop:22']
@@ -439,11 +569,43 @@ test('关闭弹窗后迟到的预览结果不更新状态，也不继续生成�
     const wait = new Promise(resolve => { finish = resolve })
     h.api.previewReferencePrompts = async (id, request) => { await wait; return original(id, request) }
     const prepare = h.state.prepare()
-    h.state.close(); finish(); await prepare
+    await flushPromises()
+    h.state.close(); finish(); await prepare; await flushPromises()
     assert.equal(h.previews.length, 2)
     assert.equal(h.state.rows.value[0].request.prompts.identity_face, undefined)
     assert.deepEqual(h.events, [['close']])
     assert.equal(h.batches.length, 0)
+  } finally { h.close() }
+})
+
+test('打开弹窗时已有活跃后台批处理，阻止重复准备并支持手动暂停', async () => {
+  const h = harness()
+  try {
+    const runningJob = {
+      id: 6999,
+      kind: 'reference_prompt_batch',
+      lane: 'llm',
+      project_id: 1,
+      target_type: 'comic_project',
+      target_id: 1,
+      status: 'running',
+      cancel_requested: false,
+      error_code: null,
+      error_params: {},
+      attempt: 1,
+      started_at: '2026-10-01T00:00:00Z',
+      finished_at: null,
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    }
+    h.jobRuns.set(runningJob.id, { job: runningJob, items: [], cancelled: false, events: [], seq: 0, started: true })
+    h.currentJobRef.value = runningJob
+    h.state.form.keys.character = ['character:11']
+    assert.equal(h.state.hasExternalActiveBatch.value, true)
+    await h.state.prepare()
+    assert.equal(h.promptBatches.length, 0)
+    await h.state.suspendPreparation()
+    assert.equal(h.jobRuns.get(runningJob.id).cancelled, true)
   } finally { h.close() }
 })
 
@@ -557,6 +719,7 @@ test('五个对象并行准备，乱序完成立即补位，失败不阻塞其�
       } finally { active-- }
     }
     const preparing = h.state.prepare()
+    await flushPromises()
     assert.equal(h.promptBatches.length, 1)
     assert.equal(h.promptBatches[0].items.length, 8)
     assert.deepEqual(started, [100, 101, 102, 103, 104])
@@ -586,7 +749,7 @@ test('五个对象并行准备，乱序完成立即补位，失败不阻塞其�
   } finally { h.close() }
 })
 
-test('关闭并行准备弹窗不再领取等待对象，五个迟到结果不写回', async () => {
+test('主动暂停后台批处理阻止后续对象启动；关闭弹窗仅解绑订阅不改写已销毁视图', async () => {
   const h = harness({ characters: parallelCharacters })
   try {
     h.state.form.keys.character = parallelCharacters.map(item => `character:${item.id}`)
@@ -597,26 +760,67 @@ test('关闭并行准备弹窗不再领取等待对象，五个迟到结果不�
       return original(id, request)
     }
     const preparing = h.state.prepare()
+    await flushPromises()
     assert.equal(started.length, 5)
-    h.state.close(); finishes.forEach(finish => finish()); await preparing
+    await h.state.suspendPreparation()
+    h.state.close()
+    finishes.forEach(finish => finish())
+    await preparing
     assert.equal(started.length, 5)
     assert.ok(h.state.rows.value.every(row => Object.keys(row.request.prompts).length === 0))
     assert.deepEqual(h.events, [['close']])
   } finally { h.close() }
 })
 
-test('批量流断开只标记缺失项失败，已成功和手改 Prompt 保留，可逐项重试', async () => {
+test('后台批处理暂停或中断时仅标记未完成项失败，已成功与手改 Prompt 保留并可逐项重试', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']; h.state.form.keys.prop = ['prop:22']
-    h.api.previewReferencePromptBatch = async (projectId, items, onItem) => {
-      onItem({ project_id: projectId, index: 0, status: 'succeeded', preview: await h.api.previewReferencePrompts(projectId, items[0]) })
-      h.state.rows.value[0].request.prompts.identity_face.positive = '保留成功内容的人工修改'
-      throw new Error('stream disconnected')
+    const originalSubmit = h.api.submitReferencePromptBatch
+    h.api.submitReferencePromptBatch = async (projectId, items) => {
+      const job = {
+        id: 7777,
+        kind: 'reference_prompt_batch',
+        lane: 'llm',
+        project_id: projectId,
+        target_type: 'comic_project',
+        target_id: projectId,
+        status: 'running',
+        cancel_requested: false,
+        error_code: null,
+        error_params: {},
+        attempt: 1,
+        started_at: '2026-10-01T00:00:00Z',
+        finished_at: null,
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      }
+      h.jobRuns.set(job.id, {
+        job,
+        items,
+        cancelled: false,
+        events: [],
+        seq: 0,
+        started: false,
+        kickoff: async () => {
+          const preview0 = await h.api.previewReferencePrompts(projectId, items[0])
+          h.emitToSubscriber(job.id, {
+            type: 'progress',
+            seq: 1,
+            data: { kind: 'item', project_id: projectId, index: 0, status: 'succeeded', preview: preview0, completed: 1, failed: 0, total: 2 },
+          }, job)
+          h.state.rows.value[0].request.prompts.identity_face.positive = '保留成功内容的人工修改'
+          const terminal = { ...job, status: 'suspended', error_code: 'job.interrupted' }
+          h.emitToSubscriber(job.id, { type: 'done', seq: 2, data: terminal }, terminal)
+        },
+      })
+      return { job }
     }
     await h.state.prepare()
+    h.api.submitReferencePromptBatch = originalSubmit
     assert.equal(h.state.rows.value[0].ready, true)
     assert.equal(h.state.rows.value[1].states.prop_reference.status, 'failed')
+    assert.equal(h.state.rows.value[1].states.prop_reference.error, 'job.interrupted')
     assert.equal(h.state.ready.value, false)
     await h.state.retryRow(h.state.rows.value[1])
     assert.equal(h.state.ready.value, true)

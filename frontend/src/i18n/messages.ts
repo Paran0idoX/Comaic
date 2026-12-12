@@ -244,6 +244,8 @@ export const messages = {
         generationAttention: '部分任务失败或暂停，可在素材库的生成记录中查看并继续。',
         promptProgress: '提示词准备：{completed} / {total}', promptCounts: '失败 {failed} · 等待 {pending}',
         currentPrompt: '正在准备：{name}', retrySubject: '重试此对象', regeneratePrompt: '重新准备',
+        pausePreparation: '暂停准备', backgroundRunning: '当前项目已有参考图提示词准备任务正在后台运行。',
+        preparationSuspended: '提示词准备已暂停，未完成对象可单独重试或重新准备。',
         regenerateNamed: '重新准备 {name} · {role} 的提示词', profileChanged: '摘要已更新，请重新准备此用途的提示词。原文已保留。',
         promptStatuses: { pending: '等待准备', preparing: '准备中', ready: '已就绪', failed: '准备失败' },
         promptHints: { pending: '等待前面的对象准备完成。', preparing: '正在准备提示词…', ready: '提示词已就绪。', failed: '提示词准备失败，请重试。' },
@@ -304,8 +306,10 @@ export const messages = {
         script: '分页脚本',
         imageSpec: '生图准备',
         referenceImage: '参考图',
+        referencePromptBatch: '参考图提示词准备',
         imageGeneration: '漫画出图',
         consistencyEvaluation: '一致性评估',
+        outlineSnapshot: '大纲快照保存',
       },
       status: {
         pending: '等待中',
@@ -396,6 +400,11 @@ export const messages = {
         loadSession: '大纲会话加载失败',
         stream: '大纲对话发送失败',
         confirm: '大纲确认失败',
+      },
+      snapshot: {
+        saving: '正在后台提取角色并保存新的大纲版本，离开页面不会中断…',
+        savingLabel: '提取角色并保存大纲版本',
+        pause: '暂停保存',
       },
       conversation: {
         title: '对话',
@@ -2030,6 +2039,8 @@ export const messages = {
         generationAttention: 'Some tasks failed or paused. View their generation records in the library to continue.',
         promptProgress: 'Prompt preparation: {completed} / {total} ready', promptCounts: 'Failed {failed} · Waiting {pending}',
         currentPrompt: 'Preparing: {name}', retrySubject: 'Retry subject', regeneratePrompt: 'Prepare again',
+        pausePreparation: 'Pause preparation', backgroundRunning: 'A reference prompt preparation job is already running in the background for this project.',
+        preparationSuspended: 'Prompt preparation was paused. Unfinished items can be retried individually or prepared again.',
         regenerateNamed: 'Regenerate the prompt for {name} · {role}', profileChanged: 'The visual summary changed. Regenerate this prompt before submitting; its previous text is preserved.',
         promptStatuses: { pending: 'Waiting', preparing: 'Preparing', ready: 'Ready', failed: 'Failed' },
         promptHints: { pending: 'This prompt will be generated after the preceding subjects finish.', preparing: 'Preparing the visual summary and compiling the prompt. Please wait.', ready: 'The prompt is ready.', failed: 'This prompt could not be prepared. Regenerate it individually.' },
@@ -2090,8 +2101,10 @@ export const messages = {
         script: 'Page Scripts',
         imageSpec: 'Image Preparation',
         referenceImage: 'Reference images',
+        referencePromptBatch: 'Reference Prompt Prep',
         imageGeneration: 'Comic Images',
         consistencyEvaluation: 'Consistency Evaluation',
+        outlineSnapshot: 'Outline Snapshot',
       },
       status: {
         pending: 'Pending',
@@ -2184,6 +2197,11 @@ export const messages = {
         loadSession: 'Failed to load outline session',
         stream: 'Failed to send outline message',
         confirm: 'Failed to confirm outline',
+      },
+      snapshot: {
+        saving: 'Extracting characters and saving the updated outline in the background. Leaving this page will not interrupt it…',
+        savingLabel: 'Saving outline snapshot',
+        pause: 'Pause save',
       },
       conversation: {
         title: 'Conversation',

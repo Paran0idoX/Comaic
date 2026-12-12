@@ -26,10 +26,10 @@ def refs(profiles):
 def test_cache_reuses_identity_across_views_tools_and_sizes(catalog_fixture):
     f = catalog_fixture
     selection = _selection(f, (R.IDENTITY_FACE,))
-    first = f["service"].preview_reference_prompts(**selection)
+    first = asyncio.run(f["service"].preview_reference_prompts(**selection))
     for role in (R.IDENTITY_FULL_BODY, R.IDENTITY_SIDE, R.IDENTITY_BACK):
-        f["service"].preview_reference_prompts(**_selection(f, (role,), tool_preset_id=f["openai_tool"].id,
-            sizes={role.value: {"width": 640, "height": 960}}))
+        asyncio.run(f["service"].preview_reference_prompts(**_selection(f, (role,), tool_preset_id=f["openai_tool"].id,
+            sizes={role.value: {"width": 640, "height": 960}})))
     assert len(f["agent_calls"]) == 1
     assert f["agent_calls"][0][1] == []
     assert first["visual_profiles"][0]["revision"] == 1
@@ -42,13 +42,13 @@ def test_one_call_extracts_identity_and_outfit_then_only_missing_outfit(catalog_
         key="rain", version=1, name="Rain", garment_components=["green raincoat"])
     f["session"].add(outfit); f["session"].commit()
     selection = _selection(f, (R.IDENTITY_FACE, R.IDENTITY_FULL_BODY), outfit_variant_id=outfit.id)
-    preview = f["service"].preview_reference_prompts(**selection)
+    preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
     assert len(f["agent_calls"]) == 1 and len(f["agent_calls"][0][0]) == 2
     assert "green raincoat" in preview["prompts"]["identity_full_body"]["positive"]
     assert "green raincoat" not in preview["prompts"]["identity_face"]["positive"]
     assert "navy trench coat" not in preview["prompts"]["identity_full_body"]["positive"]
     outfit.garment_components = ["blue raincoat"]; f["session"].commit()
-    refreshed = f["service"].preview_reference_prompts(**selection)
+    refreshed = asyncio.run(f["service"].preview_reference_prompts(**selection))
     assert len(f["agent_calls"]) == 2
     assert [item["kind"] for item in f["agent_calls"][1][0]] == ["outfit"]
     assert f["agent_calls"][1][1][0]["kind"] == "character"
@@ -57,21 +57,21 @@ def test_one_call_extracts_identity_and_outfit_then_only_missing_outfit(catalog_
 
 def test_source_and_format_invalidation_and_force(catalog_fixture):
     f = catalog_fixture; selection = _selection(f)
-    first = f["service"].preview_reference_prompts(**selection)
+    first = asyncio.run(f["service"].preview_reference_prompts(**selection))
     record = f["session"].get(ReferenceVisualProfile, first["visual_profiles"][0]["id"])
     record.format_version = 0; f["session"].commit()
-    second = f["service"].preview_reference_prompts(**selection)
+    second = asyncio.run(f["service"].preview_reference_prompts(**selection))
     assert second["visual_profiles"][0]["revision"] == 2
     f["character"].default_hairstyle = "long black braid"; f["session"].commit()
-    third = f["service"].preview_reference_prompts(**selection)
+    third = asyncio.run(f["service"].preview_reference_prompts(**selection))
     assert third["visual_profiles"][0]["source_hash"] != second["visual_profiles"][0]["source_hash"]
-    fourth = f["service"].preview_reference_prompts(**selection, refresh_visual_profiles=True)
+    fourth = asyncio.run(f["service"].preview_reference_prompts(**selection, refresh_visual_profiles=True))
     assert fourth["visual_profiles"][0]["revision"] == 4
     assert len(f["agent_calls"]) == 4
 
 
 def test_manual_edits_and_choices_persist_and_revision_conflicts(catalog_fixture):
-    f = catalog_fixture; preview = f["service"].preview_reference_prompts(**_selection(f))
+    f = catalog_fixture; preview = asyncio.run(f["service"].preview_reference_prompts(**_selection(f)))
     original = preview["visual_profiles"][0]
     data = deepcopy(original["data"])
     hair = next(fact for fact in data["facts"] if fact["kind"] == "head")
@@ -83,7 +83,7 @@ def test_manual_edits_and_choices_persist_and_revision_conflicts(catalog_fixture
     with pytest.raises(AppError) as conflict:
         service.update(original["id"], 1, ReferenceVisualData.model_validate(data))
     assert conflict.value.code == "reference.profile_conflict"
-    new_preview = f["service"].preview_reference_prompts(**_selection(f, (R.IDENTITY_FACE, R.IDENTITY_BACK)))
+    new_preview = asyncio.run(f["service"].preview_reference_prompts(**_selection(f, (R.IDENTITY_FACE, R.IDENTITY_BACK))))
     assert len(f["agent_calls"]) == 1
     for pair in new_preview["prompts"].values():
         assert "short black hair" in pair["positive"] and "short black bob" not in pair["positive"]
@@ -93,7 +93,7 @@ def test_manual_edits_and_choices_persist_and_revision_conflicts(catalog_fixture
 def test_model_call_has_no_transaction_and_rechecks_source_and_cached_revision(catalog_fixture):
     f = catalog_fixture; project_id, character_id = f["project"].id, f["character"].id
     normalizer = ReferenceVisualProfileService(f["session"], agent_factory=lambda: FakeVisualAgent([], f["session"]))
-    profiles, _ = normalizer.prepare(project_id, [(K.CHARACTER, character_id)])
+    profiles, _ = asyncio.run(normalizer.prepare(project_id, [(K.CHARACTER, character_id)]))
     assert profiles
     factory = sessionmaker(bind=f["session"].bind)
     class RacingAgent(FakeVisualAgent):
@@ -106,14 +106,14 @@ def test_model_call_has_no_transaction_and_rechecks_source_and_cached_revision(c
             return result
     normalizer.agent_factory = RacingAgent
     with pytest.raises(AppError) as stale:
-        normalizer.prepare(project_id, [(K.CHARACTER, character_id)], force=True)
+        asyncio.run(normalizer.prepare(project_id, [(K.CHARACTER, character_id)], force=True))
     assert stale.value.code == "reference.profile_stale"
     assert normalizer.repo.get(profiles[0]["id"]).revision == 1
 
 
 def test_delayed_outfit_extraction_cannot_overwrite_edited_identity(catalog_fixture):
     f = catalog_fixture
-    first = f["service"].preview_reference_prompts(**_selection(f))["visual_profiles"][0]
+    first = asyncio.run(f["service"].preview_reference_prompts(**_selection(f)))["visual_profiles"][0]
     outfit = OutfitVariant(project_id=f["project"].id, outline_character_id=f["character"].id, key="coat", version=1,
         garment_components=["green coat"])
     f["session"].add(outfit); f["session"].commit()
@@ -126,13 +126,13 @@ def test_delayed_outfit_extraction_cannot_overwrite_edited_identity(catalog_fixt
             return result
     service = ReferenceVisualProfileService(f["session"], agent_factory=RacingAgent)
     with pytest.raises(AppError) as conflict:
-        service.prepare(f["project"].id, [(K.CHARACTER, f["character"].id), (K.OUTFIT, outfit.id)])
+        asyncio.run(service.prepare(f["project"].id, [(K.CHARACTER, f["character"].id), (K.OUTFIT, outfit.id)]))
     assert conflict.value.code == "reference.profile_conflict"
     assert service.repo.find(f["project"].id, K.OUTFIT, outfit.id) is None
 
 
 def test_failed_extraction_preserves_profile_without_raw_fallback(catalog_fixture, monkeypatch):
-    f = catalog_fixture; first = f["service"].preview_reference_prompts(**_selection(f))
+    f = catalog_fixture; first = asyncio.run(f["service"].preview_reference_prompts(**_selection(f)))
     import backend.agents.reference_visual_agent as module
     class FailingAgent:
         def __init__(self, **_kw):
@@ -142,18 +142,18 @@ def test_failed_extraction_preserves_profile_without_raw_fallback(catalog_fixtur
             raise RuntimeError("test extraction failure")
     monkeypatch.setattr(module, "ReferenceVisualAgent", FailingAgent)
     with pytest.raises(AppError) as error:
-        f["service"].preview_reference_prompts(**_selection(f), refresh_visual_profiles=True)
+        asyncio.run(f["service"].preview_reference_prompts(**_selection(f), refresh_visual_profiles=True))
     assert error.value.code == "reference.profile_extraction_failed"
     record = ReferenceVisualProfileService(f["session"]).repo.get(first["visual_profiles"][0]["id"])
     assert record.revision == 1
-    cached = f["service"].preview_reference_prompts(**_selection(f))
+    cached = asyncio.run(f["service"].preview_reference_prompts(**_selection(f)))
     assert cached["prompts"] == first["prompts"]
 
 
 def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(catalog_fixture, monkeypatch):
     f = catalog_fixture; face = _face(f); tool = _image_tool(f)
     selection = _selection(f, (R.IDENTITY_BACK,), tool_preset_id=tool.id)
-    preview = f["service"].preview_reference_prompts(**selection)
+    preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
     prompts = {"identity_back": {"positive": "  手工背面描述\nkeep whitespace  ", "negative": "手工排除"}}
     import backend.agents.reference_visual_agent as agent_module
     monkeypatch.setattr(agent_module, "ReferenceVisualAgent", lambda **_kw: pytest.fail("Tasks must not construct a visual agent"))
@@ -183,14 +183,14 @@ def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(c
 
 def test_stale_source_revision_wrong_owner_and_project_are_rejected(catalog_fixture):
     f = catalog_fixture; selection = _selection(f)
-    first = f["service"].preview_reference_prompts(**selection)
+    first = asyncio.run(f["service"].preview_reference_prompts(**selection))
     old_refs = refs(first["visual_profiles"])
     args = {**selection, "candidate_count": 1, "prompts": first["prompts"], "visual_profile_refs": old_refs}
     f["character"].appearance += ", older"; f["session"].commit()
     with pytest.raises(AppError) as stale:
         f["service"].create_reference_task(**args)
     assert stale.value.code == "reference.profile_stale"
-    fresh = f["service"].preview_reference_prompts(**selection)
+    fresh = asyncio.run(f["service"].preview_reference_prompts(**selection))
     with pytest.raises(AppError): f["service"].create_reference_task(**args)
     args["entity_id"] = f["unused_character"].id
     args["visual_profile_refs"] = refs(fresh["visual_profiles"])
@@ -202,7 +202,7 @@ def test_stale_source_revision_wrong_owner_and_project_are_rejected(catalog_fixt
 
 def test_foreign_changes_are_seen_even_with_existing_orm_identity_cache(catalog_fixture):
     f = catalog_fixture; selection = _selection(f)
-    preview = f["service"].preview_reference_prompts(**selection)
+    preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
     factory = sessionmaker(bind=f["session"].bind)
     with factory() as other:
         from backend.models.comic import OutlineCharacter
@@ -218,7 +218,7 @@ def test_batch_stale_last_item_rolls_back_entire_batch(catalog_fixture):
     requests = []
     for character in (f["character"], f["unused_character"]):
         selection = _selection(f, entity_id=character.id)
-        preview = f["service"].preview_reference_prompts(**selection)
+        preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
         requests.append({key: value for key, value in {**selection, "candidate_count": 1,
             "prompts": preview["prompts"], "visual_profile_refs": refs(preview["visual_profiles"])}.items() if key != "project_id"})
     f["unused_character"].appearance = "changed"; f["session"].commit()
@@ -296,6 +296,6 @@ def test_concurrent_first_extraction_does_not_replace_new_profile(catalog_fixtur
                 other.commit()
             return result
     service = ReferenceVisualProfileService(f["session"], agent_factory=RacingAgent)
-    with pytest.raises(AppError) as conflict: service.prepare(project_id, [(K.CHARACTER, character_id)])
+    with pytest.raises(AppError) as conflict: asyncio.run(service.prepare(project_id, [(K.CHARACTER, character_id)]))
     assert conflict.value.code == "reference.profile_conflict"
     assert service.repo.find(project_id, K.CHARACTER, character_id).revision == 1

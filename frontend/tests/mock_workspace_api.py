@@ -697,34 +697,205 @@ class Handler(BaseHTTPRequestHandler):
         sources = data.get("source_asset_ids", []) if data.get("source_mode") == "manual" else []
         return dict(prompt_type="natural_language", prompts=prompts, source_asset_ids=sources, visual_profiles=profiles)
 
-    def stream_reference_previews(self, project_id, items):
+    def start_reference_prompt_batch_job(self, project_id, items):
+        """把参考图批量提示词准备模拟为 llm 通道后台 Job，返回 202 { job } 并通过 /api/jobs/{id}/events 推送。"""
+        with JOB_LOCK:
+            has_active = any(
+                item["target_type"] == "comic_project"
+                and item["target_id"] == project_id
+                and item["status"] in ACTIVE_JOB_STATUSES
+                for item in JOBS
+            )
+        if has_active:
+            return self.send({"detail": {"code": "job.already_active", "message": "Active job already exists"}}, 409)
+
+        prompt_delay = getattr(self.server, "prompt_delay", 0.0)
+        job_delay = getattr(self.server, "job_delay", 0.0)
+        effective_delay = max(prompt_delay, job_delay)
+
+        if effective_delay <= 0:
+            completed = failed = 0
+            events = [
+                ("status", {"status": "running", "attempt": 1}),
+                ("progress", {"kind": "accepted", "project_id": project_id, "total": len(items), "completed": 0, "failed": 0, "concurrency": 5}),
+            ]
+            first_error = None
+            for index, item in enumerate(items):
+                events.append(("progress", {"kind": "item", "project_id": project_id, "index": index, "status": "running", "completed": completed, "failed": failed, "total": len(items)}))
+                try:
+                    preview = self.prepare_reference_preview(project_id, item)
+                    completed += 1
+                    events.append(("progress", {"kind": "item", "project_id": project_id, "index": index, "status": "succeeded", "preview": preview, "completed": completed, "failed": failed, "total": len(items)}))
+                except ValueError:
+                    failed += 1
+                    first_error = first_error or "reference.profile_extraction_failed"
+                    events.append(("progress", {"kind": "item", "project_id": project_id, "index": index, "status": "failed", "error_code": "reference.profile_extraction_failed", "error_params": {}, "completed": completed, "failed": failed, "total": len(items)}))
+            final_status = "failed" if failed > 0 else "succeeded"
+            summary = {"project_id": project_id, "total": len(items), "completed": completed, "failed": failed, "progress": {"completed": completed, "failed": failed, "total": len(items)}}
+            if failed > 0:
+                events.append(("error", {"error_code": first_error, "error_params": {}}))
+            events.append(("status", {"status": final_status, "error_code": first_error, "error_params": {}, "result": summary}))
+            job = create_mock_job(
+                kind="reference_prompt_batch",
+                lane="llm",
+                project_id=project_id,
+                target_type="comic_project",
+                target_id=project_id,
+                status=final_status,
+                events=events,
+            )
+            if first_error:
+                job["error_code"] = first_error
+            return self.send({"job": dict(job)}, 202)
+
+        job = create_mock_job(
+            kind="reference_prompt_batch",
+            lane="llm",
+            project_id=project_id,
+            target_type="comic_project",
+            target_id=project_id,
+            status="queued",
+        )
+        server_ref = self.server
+
+        def _run_batch():
+            time.sleep(min(effective_delay, 0.05))
+            with JOB_LOCK:
+                if job["status"] != "queued" or job["cancel_requested"]:
+                    return
+                job["status"] = "running"
+                job["attempt"] = 1
+                job["started_at"] = NOW
+                append_mock_job_event(job["id"], "status", {"status": "running", "attempt": 1})
+                append_mock_job_event(job["id"], "progress", {"kind": "accepted", "project_id": project_id, "total": len(items), "completed": 0, "failed": 0, "concurrency": 5})
+            completed = failed = 0
+            first_error = None
+            for index, item in enumerate(items):
+                with JOB_LOCK:
+                    if job["cancel_requested"]:
+                        summary = {"project_id": project_id, "total": len(items), "completed": completed, "failed": failed, "progress": {"completed": completed, "failed": failed, "total": len(items)}}
+                        job["status"] = "suspended"
+                        job["finished_at"] = NOW
+                        append_mock_job_event(job["id"], "status", {"status": "suspended", "error_code": None, "error_params": {}, "result": summary})
+                        return
+                    append_mock_job_event(job["id"], "progress", {"kind": "item", "project_id": project_id, "index": index, "status": "running", "completed": completed, "failed": failed, "total": len(items)})
+                time.sleep(effective_delay)
+                try:
+                    if item["entity_type"] == "prop" and getattr(server_ref, "fail_prop_once", False):
+                        server_ref.fail_prop_once = False
+                        raise ValueError("mock extraction failure")
+                    profiles = visual_profiles(project_id, item)
+                    prompts = {role: dict(positive="One " + role.replace("_", " ") + " reference. " + " ".join(
+                        fact["options"][fact["selected"]]["natural"] for profile in profiles for fact in profile["data"]["facts"] if role in fact["views"]),
+                        negative="Additional subjects, collage, captions") for role in item["roles"]}
+                    sources = item.get("source_asset_ids", []) if item.get("source_mode") == "manual" else []
+                    preview = dict(prompt_type="natural_language", prompts=prompts, source_asset_ids=sources, visual_profiles=profiles)
+                    with JOB_LOCK:
+                        completed += 1
+                        append_mock_job_event(job["id"], "progress", {"kind": "item", "project_id": project_id, "index": index, "status": "succeeded", "preview": preview, "completed": completed, "failed": failed, "total": len(items)})
+                except ValueError:
+                    with JOB_LOCK:
+                        failed += 1
+                        first_error = first_error or "reference.profile_extraction_failed"
+                        append_mock_job_event(job["id"], "progress", {"kind": "item", "project_id": project_id, "index": index, "status": "failed", "error_code": "reference.profile_extraction_failed", "error_params": {}, "completed": completed, "failed": failed, "total": len(items)})
+            with JOB_LOCK:
+                final_status = "failed" if failed > 0 else "succeeded"
+                summary = {"project_id": project_id, "total": len(items), "completed": completed, "failed": failed, "progress": {"completed": completed, "failed": failed, "total": len(items)}}
+                job["status"] = final_status
+                job["error_code"] = first_error
+                job["finished_at"] = NOW
+                if failed > 0:
+                    append_mock_job_event(job["id"], "error", {"error_code": first_error, "error_params": {}})
+                append_mock_job_event(job["id"], "status", {"status": final_status, "error_code": first_error, "error_params": {}, "result": summary})
+
+        threading.Thread(target=_run_batch, daemon=True).start()
+        return self.send({"job": dict(job)}, 202)
+
+    def stream_outline_chat(self, data):
+        """模拟交互式逐 token 大纲对话，并在结束后提交 outline_snapshot 后台 Job。"""
+        thread_id = str(data.get("thread_id", "mock-1"))
+        message = str(data.get("message", ""))
+        match = re.search(r"(\d+)$", thread_id)
+        pid = int(match[1]) if match else 1
+        session_id = pid
+        with JOB_LOCK:
+            has_active = any(
+                item["target_type"] == "conversation_session"
+                and item["target_id"] == session_id
+                and item["status"] in ACTIVE_JOB_STATUSES
+                for item in JOBS
+            )
+        if has_active:
+            return self.send({"detail": {"code": "job.already_active", "message": "Active job already exists"}}, 409)
+
+        updated_version = dict(
+            OUTLINE,
+            version_id=OUTLINE["version_id"] + 1,
+            version_no=OUTLINE["version_no"] + 1,
+            outline=f"{OUTLINE['outline']}\n\n补充：{message}",
+            confirmed_at=None,
+        )
+        job_delay = getattr(self.server, "job_delay", 0.0)
+        if job_delay <= 0:
+            snapshot_job = create_mock_job(
+                kind="outline_snapshot",
+                lane="llm",
+                project_id=pid,
+                target_type="conversation_session",
+                target_id=session_id,
+                status="succeeded",
+                events=[
+                    ("status", {"status": "running", "attempt": 1}),
+                    ("progress", {"kind": "extracting_characters", "session_id": session_id, "project_id": pid, "thread_id": thread_id}),
+                    ("progress", {"kind": "outline_saved", "session_id": session_id, "project_id": pid, "thread_id": thread_id, "outline": updated_version}),
+                    ("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"session_id": session_id, "project_id": pid, "thread_id": thread_id, "version_id": updated_version["version_id"], "outline": updated_version}}),
+                ],
+            )
+        else:
+            snapshot_job = create_mock_job(
+                kind="outline_snapshot",
+                lane="llm",
+                project_id=pid,
+                target_type="conversation_session",
+                target_id=session_id,
+                status="queued",
+            )
+
+            def _run_snapshot():
+                time.sleep(job_delay)
+                with JOB_LOCK:
+                    if snapshot_job["status"] != "queued" or snapshot_job["cancel_requested"]:
+                        return
+                    snapshot_job["status"] = "running"
+                    snapshot_job["attempt"] = 1
+                    snapshot_job["started_at"] = NOW
+                    append_mock_job_event(snapshot_job["id"], "status", {"status": "running", "attempt": 1})
+                    append_mock_job_event(snapshot_job["id"], "progress", {"kind": "extracting_characters", "session_id": session_id, "project_id": pid, "thread_id": thread_id})
+                time.sleep(job_delay)
+                with JOB_LOCK:
+                    if snapshot_job["cancel_requested"]:
+                        snapshot_job["status"] = "suspended"
+                        snapshot_job["finished_at"] = NOW
+                        append_mock_job_event(snapshot_job["id"], "status", {"status": "suspended", "error_code": None, "error_params": {}})
+                        return
+                    snapshot_job["status"] = "succeeded"
+                    snapshot_job["finished_at"] = NOW
+                    append_mock_job_event(snapshot_job["id"], "progress", {"kind": "outline_saved", "session_id": session_id, "project_id": pid, "thread_id": thread_id, "outline": updated_version})
+                    append_mock_job_event(snapshot_job["id"], "status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"session_id": session_id, "project_id": pid, "thread_id": thread_id, "version_id": updated_version["version_id"], "outline": updated_version}})
+
+            threading.Thread(target=_run_snapshot, daemon=True).start()
+
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
         self.end_headers()
-        events = Queue()
-        def emit(event, payload):
-            self.wfile.write(f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+        for event_name, payload in [
+            ("token", {"text": f"已收到：{message}"}),
+            ("snapshot_job", {"job": dict(snapshot_job)}),
+            ("done", {"thread_id": thread_id, "snapshot_job": dict(snapshot_job)}),
+        ]:
+            self.wfile.write(f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
             self.wfile.flush()
-        def prepare(index, item):
-            events.put(dict(project_id=project_id, index=index, status="running"))
-            try:
-                events.put(dict(project_id=project_id, index=index, status="succeeded", preview=self.prepare_reference_preview(project_id, item)))
-            except ValueError:
-                events.put(dict(project_id=project_id, index=index, status="failed",
-                    error={"code": "reference.profile_extraction_failed", "message": "模拟提炼失败，请重试。"}))
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            try:
-                emit("accepted", dict(project_id=project_id, total=len(items), concurrency=5))
-                futures = [executor.submit(prepare, index, item) for index, item in enumerate(items)]
-                completed = failed = 0
-                while completed + failed < len(items):
-                    event = events.get()
-                    completed += event["status"] == "succeeded"
-                    failed += event["status"] == "failed"
-                    emit("item", event)
-                emit("done", dict(project_id=project_id, total=len(items), completed=completed, failed=failed))
-            except (BrokenPipeError, ConnectionResetError):
-                for future in futures: future.cancel()
 
     def stream_job_events(self, job_id, last_event_id):
         with JOB_LOCK:
@@ -1226,7 +1397,7 @@ class Handler(BaseHTTPRequestHandler):
             pairs = [create_reference_mock_task(int(match[1]), item, job_delay=job_delay) for item in data["items"]]
             return self.send({"items": [{"job": job, "task": task} for task, job in pairs]}, 202)
         if match := re.fullmatch(r"/api/references/projects/(\d+)/prompt-preview/batch", path):
-            return self.stream_reference_previews(int(match[1]), data["items"])
+            return self.start_reference_prompt_batch_job(int(match[1]), data["items"])
         if match := re.fullmatch(r"/api/references/projects/(\d+)/(prompt-preview|generation-tasks)", path):
             project_id = int(match[1])
             if match[2] == "prompt-preview":
@@ -1332,6 +1503,8 @@ class Handler(BaseHTTPRequestHandler):
             pid = data["project_id"]
             return self.send(dict(session_id=pid, project_id=pid, thread_id=f"mock-{pid}", purpose="outline",
                                   outline_versions=[OUTLINE] if pid == 1 else [], messages=[]))
+        if path == "/api/outline/chat/stream":
+            return self.stream_outline_chat(data)
         if match := re.fullmatch(r"/api/visual-settings/assets/(\d+)/status", path):
             asset = next(item for item in ASSETS if item["id"] == int(match[1]))
             set_reference_asset_status(asset, data["status"])

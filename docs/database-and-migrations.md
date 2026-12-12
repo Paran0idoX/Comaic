@@ -50,25 +50,33 @@
 - `jev_config`：独立的 Jev 决策服务连接、Key、开关与自动放行阈值配置。
 - `app_settings`：全局并发数、`system_prompts`（任务提示词覆盖）、`script_review_rules`（可配置脚本审查规则覆盖）。
 
-## 2. 可移植类型、枚举、外键与时间约定
+## 2. 方言隔离、可移植类型、命名约定与外键策略
 
+- **方言隔离规则**：
+  - 业务代码（`api/`、`services/`、`repositories/`、`agents/`、`jobs/`）禁止直接 `import sqlite3`、使用 SQLite 专属 `text()` SQL、`json_extract` 或方言私有 upsert 语法；需要方言差异逻辑时集中在 `backend/db/` 或 Repository 内部隔离。
+  - SQLite 专属设置（`journal_mode=WAL`、`busy_timeout=5000`、`foreign_keys=ON`、`check_same_thread=False` 及 `SAVEPOINT` 外层事务保护）仅在 `dialect == "sqlite"` 时挂载；PostgreSQL 等服务端关系库自动开启 `pool_pre_ping=True` 与连接池配置。
+  - LangGraph Checkpointer 由 [`backend/db/checkpointer.py`](../backend/db/checkpointer.py) 工厂根据 `CHECKPOINT_DATABASE_URL`（默认与主库同目录的 `outline_agent_memory.sqlite3`）选择 `AsyncSqliteSaver` 或 PostgreSQL 实现，Agent 不硬编码路径。
+- **统一约束命名约定**：[`backend/db/base.py`](../backend/db/base.py) 在 `MetaData` 中声明 `naming_convention`（`ix` / `uq` / `ck` / `fk` / `pk`），确保 SQLite、PostgreSQL 等方言生成的约束名一致，便于后续 `ALTER` 与回滚。
 - **可移植 `JSONType`**：所有结构化 JSON 列统一使用 [`backend/db/types.py`](../backend/db/types.py) 的 `JSONType`（SQLite 用 `JSON`，PostgreSQL 自动切换为 `JSONB`），列命名不再带 `_json` 后缀。更新 JSON 字段时必须重新赋值（或 `deepcopy`），避免就地修改导致 SQLAlchemy 脏检查漏写。
 - **显式外键 `ondelete` 策略**：每条 `ForeignKey` 必须明确声明 `CASCADE`（归属父级）、`SET NULL`（可选关联）或 `RESTRICT`（如 `stored_object.id` 与被引用中的 `image_generation_tool_preset.id`）。存在循环引用的可选外键（如 `comic_page.selected_image_id`、`script_scene.selected_visual_version_id`）在 ORM 中使用 `use_alter=True` 与显式约束名，并在迁移脚本中于双方建表完成后通过 `batch_alter_table().create_foreign_key(...)` 显式补建、`downgrade()` 时先移除，确保 SQLite 与 PostgreSQL 均可合法执行且约束实际落库。
-- **枚举**：所有固定可选值（状态、类型、来源、Provider、内置规则、上下文类别等）统一放在 [`backend/models/enums.py`](../backend/models/enums.py)，ORM 字段使用 SQLAlchemy `Enum` 持久化 `.value`，业务代码中一律使用枚举成员而非裸字符串。
-- **时间**：统一通过 [`backend/models/time.py`](../backend/models/time.py) 处理，数据库中以 UTC ISO8601 字符串（带 `+00:00`）存储，由前端转换到本地时区展示。
+- **跨方言互斥键（`active_key`）**：`background_job.active_key` 使用普通 `UNIQUE` 列而非部分索引，活跃态填 `"{target_type}:{target_id}"`（或作用域键），终态置 `NULL`，在 SQLite、PostgreSQL 和 MySQL 下均可原生保证同目标单一活跃任务。
+- **枚举与时间**：所有固定可选值统一放在 [`backend/models/enums.py`](../backend/models/enums.py)，ORM 使用 `native_enum=False` 持久化 `.value`；时间统一由 [`backend/models/time.py`](../backend/models/time.py) 与 `AwareUTCDateTime` 以 UTC ISO8601 字符串存储。
 
-## 3. Alembic 迁移规范（SQLite）
+## 3. Alembic 迁移规范与冻结基线
 
-应用启动调用 `init_db()` 时，会通过 [`backend/migrations/bootstrap.py`](../backend/migrations/bootstrap.py) 自动执行 `alembic upgrade head`（初始基线为 `0001_initial`）。
+应用启动调用 `init_db()` 时，会通过 [`backend/migrations/bootstrap.py`](../backend/migrations/bootstrap.py) 自动执行 `alembic upgrade head`。
+
+**`backend/migrations/versions/0001_initial.py` 已随架构重构收尾冻结为初始基线，禁止再直接修改该文件。** 后续所有表结构变更均恢复“每次变更新增一个增量迁移”的规范。
 
 ### 改动表结构时的必做步骤
 
-1. **禁止只改 ORM 不写迁移**：凡在 `backend/models/comic.py` 新增表、列、索引或修改约束，必须在 `backend/migrations/versions/` 新增顺序编号的迁移脚本（如 `0002_<short_topic>.py`；当前架构重构完成冻结基线前统一更新 `0001_initial.py`），并正确设置 `down_revision` 指向当前 head。
-2. **遵循方言隔离与 SQLite Batch 变更**：[`backend/migrations/env.py`](../backend/migrations/env.py) 仅在 SQLite 下开启 `render_as_batch=True`（PostgreSQL 等标准关系库直接走 `ALTER TABLE`），并通过 `compare_type` 将 SQLite 的 `VARCHAR` 与 `sa.Enum` 视为兼容。在 `upgrade()` / `downgrade()` 中涉及删除列、修改列类型或约束时，必须使用 `with op.batch_alter_table(...) as batch:`。
+1. **禁止只改 ORM 不写迁移**：凡在 `backend/models/` 或 `backend/jobs/models.py` 新增表、列、索引或修改约束，必须在 `backend/migrations/versions/` 新增顺序编号的增量迁移脚本（如 `0002_<short_topic>.py`），并设置 `down_revision` 指向当前 head。
+2. **遵循方言隔离与 SQLite Batch 变更**：[`backend/migrations/env.py`](../backend/migrations/env.py) 仅在 SQLite 下开启 `render_as_batch=True`（PostgreSQL 等标准关系库直接走 `ALTER TABLE`），并通过 `compare_type` 将 SQLite 的 `VARCHAR` 与 `sa.Enum` 视为兼容。在 `upgrade()` / `downgrade()` 中涉及删除列、修改列类型或约束时，必须使用 `with op.batch_alter_table(...) as batch:`，禁止在迁移脚本中编写 SQLite 专属 SQL。
 3. **保留历史数据语义**：数据回填或默认字段初始化应幂等，不破坏已有项目、已冻结快照或历史记录（例如新增字段优先 `nullable=True` 或显式给出安全默认值）。
-4. **验证两条路径**：
-   - **空库建表**：指向 `.codex-artifacts/` 下全新 SQLite 路径运行 `init_db()`，确认迁移能从空库升至 `head` 且 ORM metadata 与库结构一致。
-   - **旧库升级**：从前一个 revision（或测试 fixture 旧库）执行 `upgrade` 到 `head`，确认既有数据可读且无报错（如有必要同时验证 `downgrade`）。
+4. **验证升级、零差异与回滚路径**：
+   - **空库建表与零差异**：指向 `.codex-artifacts/` 下全新库运行 `alembic upgrade head` 后执行 `alembic check`，必须零差异。
+   - **回滚与重升**：验证 `alembic downgrade base` 再 `alembic upgrade head` 与 `alembic check` 全部通过；增量迁移同时验证从上一个 revision 升级并保留既有数据。
+   - **PostgreSQL 可选验证**：设置 `TEST_DATABASE_URL=postgresql+psycopg://...`（安装 `backend/requirements-optional.txt`）即可在 PostgreSQL 上执行完整 `pytest` 与迁移一致性验证。
 
 ### 常用检查命令
 
@@ -77,6 +85,11 @@
 alembic heads
 alembic history
 
-# 空库初始化检查（避免污染真实 data/comaic.sqlite3，建议在独立测试或临时 DATABASE_URL 下验证）
-python -c "from backend.db.session import init_db; init_db(); print('db ready')"
+# 独立临时库执行升级、零差异校验、回滚与重升
+$env:DATABASE_URL = "sqlite:///$(Resolve-Path .)\.codex-artifacts\alembic-check.sqlite3"
+alembic upgrade head
+alembic check
+alembic downgrade base
+alembic upgrade head
+alembic check
 ```

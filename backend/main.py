@@ -27,7 +27,6 @@ from backend.i18n.locale import request_locale
 from backend.config import apply_tracing_env
 from backend.db.session import init_db
 from backend.jobs.runner import get_job_runtime
-from backend.services.reference_prompt_runtime import reference_prompt_runtime
 
 
 logging.basicConfig(
@@ -39,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """应用启动时初始化数据库，并启停统一后台 Job 框架与参考图提示词运行时。"""
+    """应用启动时初始化数据库，并启停统一后台 Job 框架。"""
 
     apply_tracing_env()
     logger.info("Initializing database")
@@ -50,7 +49,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        reference_prompt_runtime.stop()
         job_runtime.stop()
 
 

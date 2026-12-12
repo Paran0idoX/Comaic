@@ -1,71 +1,64 @@
-"""用阻塞替身验证五线程上限、队列补位与两个预览入口的会话归属。"""
+"""验证参考图单项异步预览与批量提示词准备后台 Job：并发上限、同主体串行、错误隔离、暂停与失租围栏。"""
+
+from __future__ import annotations
 
 import asyncio
-from threading import Event, Lock, current_thread
+from pathlib import Path
+from threading import current_thread
+import time
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from backend.services.reference_prompt_runtime import ReferencePromptRuntime
-from backend.tests.test_reference_image_service import catalog_fixture, _selection
-from backend.tests.test_reference_generation_service import reference_fixture
+from backend.api import jobs as jobs_api
+from backend.api import references as references_api
+from backend.db.base import Base
+from backend.db.engine import create_db_engine
+from backend.db.session import get_session, get_session_factory
+from backend.i18n.errors import AppError
+from backend.jobs.handlers.reference_prompt_batch import ReferencePromptBatchHandler
+from backend.jobs.models import BackgroundJob, JobEvent
+from backend.jobs.registry import JobRegistry
+from backend.jobs.repository import JobRepository
+from backend.jobs.runner import JobRuntime, get_job_runtime
+from backend.models.comic import ComicProject, OutlineCharacter, ReferenceVisualProfile
+from backend.models.enums import JobKind, JobLane, JobStatus, JobTargetType
+from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.tests.test_reference_generation_service import reference_fixture  # noqa: F401
+from backend.tests.test_reference_image_service import _selection, catalog_fixture  # noqa: F401
 
 
-@pytest.mark.asyncio
-async def test_five_workers_refill_on_completion_and_survive_one_failure():
-    runtime = ReferencePromptRuntime()
-    gates = [Event() for _ in range(8)]
-    entered = [Event() for _ in range(8)]
-    lock = Lock()
-    active = peak = 0
-    names = set()
-
-    def prepare(index):
-        nonlocal active, peak
-        with lock:
-            active += 1
-            peak = max(peak, active)
-            names.add(current_thread().name)
-        entered[index].set()
-        try:
-            assert gates[index].wait(5)
-            if index == 2:
-                raise ValueError("one object failed")
-            return index
-        finally:
-            with lock:
-                active -= 1
-
-    tasks = [asyncio.create_task(runtime.run(lambda index=index: prepare(index))) for index in range(8)]
-    try:
-        for event in entered[:5]:
-            assert await asyncio.to_thread(event.wait, 3)
-        assert not any(event.is_set() for event in entered[5:])
-        gates[2].set()
-        assert await asyncio.to_thread(entered[5].wait, 3)
-        # 最前面的慢请求仍阻塞时，后面完成的线程即可领取下一项。
-        gates[5].set()
-        assert await asyncio.to_thread(entered[6].wait, 3)
-        for gate in gates:
-            gate.set()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        assert isinstance(results[2], ValueError)
-        assert [item for item in results if not isinstance(item, Exception)] == [0, 1, 3, 4, 5, 6, 7]
-        assert peak == 5 and active == 0
-        assert len(names) == 5
-        assert all(name.startswith("comaic-reference-prompt") for name in names)
-    finally:
-        for gate in gates:
-            gate.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        runtime.stop()
+def _wait_for_terminal_job(factory, job_id: int, timeout: float = 10.0) -> tuple[BackgroundJob, list[JobEvent]]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with factory() as session:
+            repo = JobRepository(session)
+            job = repo.get_job(job_id)
+            if job is not None and job.status in {
+                JobStatus.SUCCEEDED,
+                JobStatus.FAILED,
+                JobStatus.SUSPENDED,
+            }:
+                events = repo.list_events(job_id, after_seq=0, limit=500)
+                session.expunge_all()
+                return job, events
+        time.sleep(0.03)
+    raise AssertionError(f"Job {job_id} did not reach terminal status within {timeout}s")
 
 
-def test_preview_route_creates_sessions_inside_shared_prompt_pool(catalog_fixture, monkeypatch):
-    """避免把主线程的 Session 传入线程池；多次预览复用模型缓存。"""
-    from backend.api import references
+def _file_db(tmp_path: Path, name: str):
+    db_path = tmp_path / name
+    engine = create_db_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    return engine, factory
+
+
+def test_preview_route_uses_isolated_short_sessions_and_caches_profiles(catalog_fixture):
+    """单项预览在事件循环异步提炼、工作线程短会话读写；二次预览复用视觉摘要缓存。"""
 
     fixture = catalog_fixture
     sessions = []
@@ -76,118 +69,407 @@ def test_preview_route_creates_sessions_inside_shared_prompt_pool(catalog_fixtur
         sessions.append((current_thread().name, session))
         return session
 
-    from backend.db.session import get_session_factory
-
     app = FastAPI()
-    app.include_router(references.router)
+    app.include_router(references_api.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
+
     with TestClient(app) as client:
         payload = {key: value for key, value in _selection(fixture).items() if key != "project_id"}
-        response = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview", json=payload)
-        assert response.status_code == 200
-        response = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview", json=payload)
-        assert response.status_code == 200
-    assert len(sessions) == 2 and sessions[0][1] is not sessions[1][1]
-    assert all(name.startswith("comaic-reference-prompt") for name, _ in sessions)
+        first = client.post(
+            f"/api/references/projects/{fixture['project'].id}/prompt-preview",
+            json=payload,
+        )
+        assert first.status_code == 200
+        second = client.post(
+            f"/api/references/projects/{fixture['project'].id}/prompt-preview",
+            json=payload,
+        )
+        assert second.status_code == 200
+
+    # 首次经历 plan + finalize 两段短会话，二次命中缓存仅需一段短会话；每次均独立会话且无遗留事务。
+    assert len(sessions) == 3
+    assert len({id(session) for _, session in sessions}) == 3
     assert all(not session.in_transaction() for _, session in sessions)
     assert len(fixture["agent_calls"]) == 1
 
 
-@pytest.mark.asyncio
-async def test_whole_batch_stream_uses_five_workers_and_emits_real_started_states():
-    from backend.models.enums import CompilationStatus as Status
-    runtime = ReferencePromptRuntime()
-    gate, first_five = Event(), Event()
-    lock = Lock()
-    started = []
-    events = []
+def test_batch_preview_api_validates_synchronously_returns_202_and_rejects_active_conflict(
+    catalog_fixture,
+):
+    """批量提示词准备同步校验项目与去重规则，返回 202 { job }，同项目并发提交返回 409。"""
 
-    def prepare(index):
-        with lock:
-            started.append(index)
-            if len(started) == 5: first_five.set()
-        assert gate.wait(5)
-        if index == 1: raise ValueError("one item failed")
-        return index
+    fixture = catalog_fixture
+    factory = sessionmaker(bind=fixture["session"].bind, autoflush=False, expire_on_commit=False)
+    woken: list[JobLane] = []
 
-    async def consume():
-        async for item in runtime.stream([lambda index=index: prepare(index) for index in range(8)]):
-            events.append(item)
+    class StubRuntime:
+        def wake_lane(self, lane: JobLane) -> None:
+            woken.append(lane)
 
-    task = asyncio.create_task(consume())
+    def _override_session():
+        with factory() as session:
+            yield session
+
+    app = FastAPI()
+    app.include_router(references_api.router)
+    app.dependency_overrides[get_session] = _override_session
+    app.dependency_overrides[get_job_runtime] = lambda: StubRuntime()
+
+    base_item = {
+        key: value
+        for key, value in _selection(fixture).items()
+        if key != "project_id"
+    }
+    base_item["roles"] = ["identity_face"]
+
+    with TestClient(app) as client:
+        project_id = fixture["project"].id
+        assert (
+            client.post(
+                f"/api/references/projects/{project_id}/prompt-preview/batch",
+                json={"items": []},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/references/projects/{project_id}/prompt-preview/batch",
+                json={"items": [base_item, base_item]},
+            ).status_code
+            == 422
+        )
+        missing = client.post(
+            "/api/references/projects/999999/prompt-preview/batch",
+            json={"items": [base_item]},
+        )
+        assert missing.status_code == 404
+        assert missing.json()["detail"]["code"] == "project.not_found"
+
+        created = client.post(
+            f"/api/references/projects/{project_id}/prompt-preview/batch",
+            json={"items": [base_item]},
+        )
+        assert created.status_code == 202
+        body = created.json()
+        assert set(body) == {"job"}
+        assert body["job"]["kind"] == JobKind.REFERENCE_PROMPT_BATCH.value
+        assert body["job"]["lane"] == JobLane.LLM.value
+        assert body["job"]["target_type"] == JobTargetType.COMIC_PROJECT.value
+        assert body["job"]["target_id"] == project_id
+        assert body["job"]["status"] == JobStatus.QUEUED.value
+        assert woken == [JobLane.LLM]
+
+        conflict = client.post(
+            f"/api/references/projects/{project_id}/prompt-preview/batch",
+            json={"items": [base_item]},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["code"] == "job.already_active"
+
+
+def test_reference_prompt_batch_handler_bounded_concurrency_and_isolated_item_errors(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """后台批处理遵循 5 并发上限、补位调度与单项错误隔离，且事件只写稳定错误码。"""
+
+    engine, factory = _file_db(tmp_path, "prompt_batch_concurrency.sqlite3")
+    with factory() as session:
+        project = ComicProject(title="并发批次")
+        session.add(project)
+        session.commit()
+        project_id = project.id
+
+    active = 0
+    peak = 0
+    started: list[int] = []
+
+    async def fake_prepare_single(self, ctx, *, project_id: int, item):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        started.append(item.entity_id)
+        try:
+            await asyncio.sleep(0.05 if item.entity_id == 1 else 0.015)
+            if item.entity_id == 2:
+                raise AppError("reference.owner_invalid", status_code=422)
+            return {
+                "entity_type": item.entity_type.value,
+                "entity_id": item.entity_id,
+                "reference_subject_id": item.reference_subject_id,
+                "outfit_variant_id": item.outfit_variant_id,
+                "subject_name": f"Char {item.entity_id}",
+                "tool_preset_id": item.tool_preset_id,
+                "prompt_type": "natural_language",
+                "selected_roles": [role.value for role in item.roles],
+                "source_asset_ids": [],
+                "prompts": {"identity_face": {"positive": f"Char {item.entity_id}.", "negative": ""}},
+                "canvas_asset_id": None,
+                "warnings": [],
+                "sizes": {},
+                "visual_profiles": [],
+            }
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(ReferencePromptBatchHandler, "_prepare_single_item", fake_prepare_single)
+
+    registry = JobRegistry()
+    registry.register(ReferencePromptBatchHandler())
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        poll_interval_seconds=0.05,
+        reconcile_interval_seconds=60.0,
+    )
+    runtime.start()
     try:
-        assert await asyncio.to_thread(first_five.wait, 3)
-        assert set(started) == set(range(5))
-        gate.set()
-        await task
-        assert len([event for event in events if event[1] == Status.RUNNING]) == 8
-        assert len([event for event in events if event[1] == Status.SUCCEEDED]) == 7
-        assert [(index, status) for index, status, _ in events if status == Status.FAILED] == [(1, Status.FAILED)]
+        items = [
+            {
+                "entity_type": "character",
+                "entity_id": index + 1,
+                "tool_preset_id": 1,
+                "roles": ["identity_face"],
+            }
+            for index in range(8)
+        ]
+        with factory() as session:
+            job = JobRepository(session).create_job(
+                kind=JobKind.REFERENCE_PROMPT_BATCH,
+                lane=JobLane.LLM,
+                project_id=project_id,
+                target_type=JobTargetType.COMIC_PROJECT.value,
+                target_id=project_id,
+                params={"project_id": project_id, "items": items, "concurrency": 5},
+            )
+            job_id = job.id
+        runtime.wake_lane(JobLane.LLM)
+
+        finished, events = _wait_for_terminal_job(factory, job_id)
+        assert finished.status == JobStatus.FAILED
+        assert finished.error_code == "reference.owner_invalid"
+        assert peak <= 5 and peak >= 2 and active == 0
+        assert len(started) == 8
+
+        progress_events = [event.data for event in events if event.type == "progress"]
+        assert progress_events[0]["kind"] == "accepted"
+        assert progress_events[0]["total"] == 8
+        assert progress_events[0]["concurrency"] == 5
+
+        item_events = [item for item in progress_events if item.get("kind") == "item"]
+        assert len([item for item in item_events if item["status"] == "running"]) == 8
+        assert len([item for item in item_events if item["status"] == "succeeded"]) == 7
+        failed_items = [item for item in item_events if item["status"] == "failed"]
+        assert len(failed_items) == 1
+        assert failed_items[0]["index"] == 1
+        assert failed_items[0]["error_code"] == "reference.owner_invalid"
+        assert "message" not in failed_items[0]
+
         for index in range(8):
-            states = [status for i, status, _ in events if i == index]
-            assert states[0] == Status.RUNNING and len(states) == 2
+            states = [item["status"] for item in item_events if item["index"] == index]
+            assert states[0] == "running" and len(states) == 2
     finally:
-        gate.set(); await task; runtime.stop()
+        runtime.stop()
+        engine.dispose()
 
 
-def test_batch_preview_endpoint_is_one_request_with_isolated_item_errors(catalog_fixture, monkeypatch):
-    from backend.api import references
-    from backend.i18n.errors import AppError
-    from types import SimpleNamespace
-    import json
+def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owners(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """同人物多造型串行防重复提炼，且不阻塞其它人物使用剩余并发槽位。"""
 
-    def prepare(project_id, payload, **_kwargs):
-        if payload.entity_id == 2: raise AppError("reference.owner_invalid", status_code=422)
-        return SimpleNamespace(model_dump=lambda **_: {"prompts": {"identity_face": {"positive": "An adult.", "negative": ""}}})
+    engine, factory = _file_db(tmp_path, "prompt_batch_owner_lock.sqlite3")
+    with factory() as session:
+        project = ComicProject(title="多造型串行")
+        session.add(project)
+        session.commit()
+        project_id = project.id
 
-    monkeypatch.setattr(references, "prepare_preview", prepare)
-    app = FastAPI(); app.include_router(references.router)
-    items = [{"entity_type": "character", "entity_id": index + 1, "tool_preset_id": 1, "roles": ["identity_face"]} for index in range(8)]
-    with TestClient(app) as client:
-        response = client.post("/api/references/projects/1/prompt-preview/batch", json={"items": items})
-        assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
-        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
-        assert frames[0] == {"project_id": 1, "total": 8, "concurrency": 5}
-        assert frames[-1] == {"project_id": 1, "total": 8, "completed": 7, "failed": 1}
-        failed = [event for event in frames if event.get("status") == "failed"]
-        assert failed[0]["index"] == 1 and failed[0]["error"]["code"] == "reference.owner_invalid"
-        assert client.post("/api/references/projects/1/prompt-preview/batch", json={"items": []}).status_code == 422
-        assert client.post("/api/references/projects/1/prompt-preview/batch", json={"items": [items[0], items[0]]}).status_code == 422
+    active_by_owner: dict[int, int] = {}
+    overlaps: list[int] = []
+    char2_ran_while_char1_busy = False
 
+    async def fake_prepare_single(self, ctx, *, project_id: int, item):
+        nonlocal char2_ran_while_char1_busy
+        owner_id = int(item.entity_id)
+        active_by_owner[owner_id] = active_by_owner.get(owner_id, 0) + 1
+        if active_by_owner[owner_id] > 1:
+            overlaps.append(owner_id)
+        if owner_id == 2 and active_by_owner.get(1, 0) >= 1:
+            char2_ran_while_char1_busy = True
+        try:
+            await asyncio.sleep(0.03)
+            return {
+                "entity_type": "character",
+                "entity_id": owner_id,
+                "outfit_variant_id": item.outfit_variant_id,
+                "prompts": {},
+                "visual_profiles": [],
+            }
+        finally:
+            active_by_owner[owner_id] -= 1
 
-def test_multi_outfit_preview_serializes_shared_identity_and_rejects_duplicate_face(monkeypatch):
-    """同人物新造型不能同时提炼身份，但不同人物仍可使用五线程调度。"""
-    from backend.api import references
-    from types import SimpleNamespace
-    import time
-    import json
+    monkeypatch.setattr(ReferencePromptBatchHandler, "_prepare_single_item", fake_prepare_single)
 
-    lock = Lock()
-    active = {}
-    overlaps = []
-    def prepare(project_id, payload, **_kwargs):
-        with lock:
-            active[payload.entity_id] = active.get(payload.entity_id, 0) + 1
-            if active[payload.entity_id] > 1:
-                overlaps.append(payload.entity_id)
-        time.sleep(0.025)
-        with lock:
-            active[payload.entity_id] -= 1
-        return SimpleNamespace(model_dump=lambda **_: {"outfit_variant_id": payload.outfit_variant_id})
+    registry = JobRegistry()
+    registry.register(ReferencePromptBatchHandler())
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        poll_interval_seconds=0.05,
+        reconcile_interval_seconds=60.0,
+    )
+    runtime.start()
+    try:
+        base = {"entity_type": "character", "entity_id": 1, "tool_preset_id": 1}
+        items = [
+            {**base, "roles": ["identity_face"]},
+            *[
+                {**base, "outfit_variant_id": index + 1, "roles": ["identity_full_body", "identity_back"]}
+                for index in range(6)
+            ],
+            {**base, "entity_id": 2, "roles": ["identity_face"]},
+        ]
+        with factory() as session:
+            job = JobRepository(session).create_job(
+                kind=JobKind.REFERENCE_PROMPT_BATCH,
+                lane=JobLane.LLM,
+                project_id=project_id,
+                target_type=JobTargetType.COMIC_PROJECT.value,
+                target_id=project_id,
+                params={"project_id": project_id, "items": items, "concurrency": 5},
+            )
+            job_id = job.id
+        runtime.wake_lane(JobLane.LLM)
 
-    monkeypatch.setattr(references, "prepare_preview", prepare)
-    app = FastAPI(); app.include_router(references.router)
-    base = {"entity_type": "character", "entity_id": 1, "tool_preset_id": 1}
-    items = [{**base, "roles": ["identity_face"]},
-        *[{**base, "outfit_variant_id": index + 1, "roles": ["identity_full_body", "identity_back"]} for index in range(6)],
-        {**base, "entity_id": 2, "roles": ["identity_face"]}]
-    with TestClient(app) as client:
-        url = "/api/references/projects/1/prompt-preview/batch"
-        response = client.post(url, json={"items": items})
-        assert response.status_code == 200
-        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
-        assert frames[-1]["completed"] == 8 and frames[-1]["failed"] == 0
+        finished, events = _wait_for_terminal_job(factory, job_id)
+        assert finished.status == JobStatus.SUCCEEDED
         assert overlaps == []
-        assert client.post(url, json={"items": [items[1], items[1]]}).status_code == 422
-        assert client.post(url, json={"items": [items[0], {**items[0], "outfit_variant_id": 2}]}).status_code == 422
-        assert client.post(url, json={"items": [items[1], {**items[1], "roles": ["identity_side"]}]}).status_code == 200
+        assert char2_ran_while_char1_busy is True
+        status_events = [event.data for event in events if event.type == "status"]
+        assert status_events[-1]["result"]["completed"] == 8
+        assert status_events[-1]["result"]["failed"] == 0
+    finally:
+        runtime.stop()
+        engine.dispose()
+
+
+def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
+    catalog_fixture,
+    tmp_path: Path,
+    monkeypatch,
+):
+    """验证协作暂停即时中止排队与进行中项，且失租后写库围栏阻止落库摘要。"""
+
+    fixture = catalog_fixture
+    project_id = fixture["project"].id
+    character_id = fixture["character"].id
+    tool_id = fixture["tool"].id
+    factory = sessionmaker(bind=fixture["session"].bind, autoflush=False, expire_on_commit=False)
+
+    # 1) 协作暂停：在提取期间发出 suspend_job，Job 立即转 suspended 且不落库。
+    entered = asyncio.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+    release_extract = asyncio.Event()
+
+    async def slow_extract(missing, cached, *, llm_config=None, agent_factory=None):
+        loop_holder["loop"] = asyncio.get_running_loop()
+        entered.set()
+        await release_extract.wait()
+        raise AssertionError("Should have been cancelled before resuming")
+
+    monkeypatch.setattr(ReferenceVisualProfileService, "extract_profiles", staticmethod(slow_extract))
+
+    registry = JobRegistry()
+    registry.register(ReferencePromptBatchHandler())
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        poll_interval_seconds=0.05,
+        reconcile_interval_seconds=60.0,
+    )
+    runtime.start()
+    try:
+        items = [
+            {
+                "entity_type": "character",
+                "entity_id": character_id,
+                "tool_preset_id": tool_id,
+                "roles": ["identity_face"],
+            },
+            {
+                "entity_type": "character",
+                "entity_id": fixture["unused_character"].id,
+                "tool_preset_id": tool_id,
+                "roles": ["identity_face"],
+            },
+        ]
+        with factory() as session:
+            job = JobRepository(session).create_job(
+                kind=JobKind.REFERENCE_PROMPT_BATCH,
+                lane=JobLane.LLM,
+                project_id=project_id,
+                target_type=JobTargetType.COMIC_PROJECT.value,
+                target_id=project_id,
+                params={"project_id": project_id, "items": items, "concurrency": 1},
+            )
+            job_id = job.id
+        runtime.wake_lane(JobLane.LLM)
+
+        deadline = time.monotonic() + 5.0
+        while not entered.is_set() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert entered.is_set()
+
+        with factory() as session:
+            runtime.suspend_job(session, job_id)
+
+        finished, _ = _wait_for_terminal_job(factory, job_id)
+        assert finished.status == JobStatus.SUSPENDED
+        with factory() as session:
+            assert session.scalars(select(ReferenceVisualProfile)).all() == []
+
+        # 2) 失租围栏：模拟提取完成前租约被其他实例抢占/失效，finalize 必须拒绝写库。
+        from backend.tests.reference_visual_fakes import FakeVisualAgent
+
+        async def lease_losing_extract(missing, cached, *, llm_config=None, agent_factory=None):
+            result = await FakeVisualAgent().extract(missing, cached)
+            with factory() as other:
+                running = other.scalar(
+                    select(BackgroundJob)
+                    .where(BackgroundJob.kind == JobKind.REFERENCE_PROMPT_BATCH)
+                    .order_by(BackgroundJob.id.desc())
+                )
+                assert running is not None
+                running.run_token = "stolen-run-token"
+                running.status = JobStatus.SUSPENDED
+                running.active_key = None
+                other.commit()
+            return result
+
+        monkeypatch.setattr(
+            ReferenceVisualProfileService,
+            "extract_profiles",
+            staticmethod(lease_losing_extract),
+        )
+        with factory() as session:
+            fenced_job = JobRepository(session).create_job(
+                kind=JobKind.REFERENCE_PROMPT_BATCH,
+                lane=JobLane.LLM,
+                project_id=project_id,
+                target_type=JobTargetType.COMIC_PROJECT.value,
+                target_id=project_id,
+                params={"project_id": project_id, "items": items[:1], "concurrency": 1},
+            )
+            fenced_job_id = fenced_job.id
+        runtime.wake_lane(JobLane.LLM)
+
+        # 等待 worker 因失租退出并确认数据库未写入任何 ReferenceVisualProfile。
+        fenced_finished, _ = _wait_for_terminal_job(factory, fenced_job_id)
+        assert fenced_finished.status == JobStatus.SUSPENDED
+        time.sleep(0.1)
+        with factory() as session:
+            assert session.scalars(select(ReferenceVisualProfile)).all() == []
+    finally:
+        runtime.stop()

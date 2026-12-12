@@ -4,8 +4,10 @@ export type ActivityKind =
   | 'script'
   | 'imageSpec'
   | 'referenceImage'
+  | 'referencePromptBatch'
   | 'imageGeneration'
   | 'consistencyEvaluation'
+  | 'outlineSnapshot'
 
 export type ActivityStatus = 'pending' | 'running' | 'suspended' | 'failed' | 'succeeded'
 
@@ -18,6 +20,7 @@ export type WorkspaceActivity = {
   route: string
   projectId: number | null
   jobId?: number
+  sessionId?: number
   scriptTaskId?: number
   batchId?: number
   characterId?: number
@@ -40,6 +43,7 @@ export const positiveId = (value: unknown): number | null => {
 
 const locatorFields = {
   projectId: 'project_id',
+  sessionId: 'session_id',
   scriptTaskId: 'script_task_id',
   batchId: 'batch_id',
   characterId: 'character_id',
@@ -65,6 +69,8 @@ export const hasExactActivityLocation = (activity: WorkspaceActivity): boolean =
   if (!ids.projectId) return false
   if (activity.kind === 'script') return ids.scriptTaskId !== null
   if (activity.kind === 'referenceImage') return !!ids.referenceTaskId
+  if (activity.kind === 'referencePromptBatch') return true
+  if (activity.kind === 'outlineSnapshot') return true
   if (activity.kind === 'imageSpec') return !!ids.scriptTaskId && !!ids.compilationId
   if (activity.kind === 'imageGeneration') return !!ids.scriptTaskId && !!ids.batchId
   return !!ids.scriptTaskId && !!ids.batchId && !!ids.evaluationTaskId
@@ -77,14 +83,16 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
     script: '/scripts',
     imageSpec: '/image-specs',
     referenceImage: '/visual-settings',
+    referencePromptBatch: '/visual-settings',
     imageGeneration: '/image-generation',
     consistencyEvaluation: '/image-generation',
+    outlineSnapshot: '/outline',
   }
   const params = new URLSearchParams()
   if (ids.projectId) params.set('project_id', String(ids.projectId))
   const original = new URL(activity.route, 'http://workspace.local')
   const defaultTab =
-    activity.kind === 'referenceImage'
+    activity.kind === 'referenceImage' || activity.kind === 'referencePromptBatch'
       ? 'references'
       : activity.kind === 'consistencyEvaluation'
         ? 'consistency'
@@ -95,6 +103,7 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
   if (hasExactActivityLocation(activity)) {
     if (activity.entityType) params.set('entity_type', activity.entityType)
     for (const [field, key] of Object.entries(locatorFields)) {
+      if (field === 'sessionId' && activity.kind !== 'outlineSnapshot') continue
       const id = ids[field as keyof typeof locatorFields]
       if (id) params.set(key, String(id))
     }
@@ -142,19 +151,23 @@ export const taskProgressPercent = (progress: Record<string, unknown> | null | u
 
 export const activityKindForJobKind = (kind: JobKind): ActivityKind | null => {
   if (kind === 'reference_generation') return 'referenceImage'
+  if (kind === 'reference_prompt_batch') return 'referencePromptBatch'
   if (kind === 'consistency_evaluation') return 'consistencyEvaluation'
   if (kind === 'script_generation' || kind === 'script_review') return 'script'
   if (kind === 'image_spec_compile') return 'imageSpec'
   if (kind === 'image_generation') return 'imageGeneration'
+  if (kind === 'outline_snapshot') return 'outlineSnapshot'
   return null
 }
 
 export const activityIdForJob = (job: Pick<BackgroundJob, 'kind' | 'target_id'>): string | null => {
   if (job.kind === 'reference_generation') return `reference-image-${job.target_id}`
+  if (job.kind === 'reference_prompt_batch') return `reference-prompt-batch-${job.target_id}`
   if (job.kind === 'consistency_evaluation') return `consistency-${job.target_id}`
   if (job.kind === 'script_generation' || job.kind === 'script_review') return `script-${job.target_id}`
   if (job.kind === 'image_spec_compile') return `image-spec-${job.target_id}`
   if (job.kind === 'image_generation') return `image-generation-${job.target_id}`
+  if (job.kind === 'outline_snapshot') return `outline-snapshot-${job.target_id}`
   return null
 }
 
@@ -169,6 +182,14 @@ export const defaultRouteForJob = (
     params.set('reference_task_kind', 'referenceImage')
     params.set('tab', 'references')
     return `/visual-settings?${params}`
+  }
+  if (job.kind === 'reference_prompt_batch') {
+    params.set('tab', 'references')
+    return `/visual-settings?${params}`
+  }
+  if (job.kind === 'outline_snapshot') {
+    params.set('session_id', String(job.target_id))
+    return `/outline?${params}`
   }
   if (job.kind === 'consistency_evaluation') {
     if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
@@ -262,6 +283,9 @@ export const deriveActivityFromJob = (
     route: existing?.route || defaultRouteForJob(job, resolvedScriptTaskId ?? null),
     projectId: existing?.projectId ?? job.project_id,
     jobId: job.id,
+    sessionId:
+      existing?.sessionId ??
+      (kind === 'outlineSnapshot' ? job.target_id : undefined),
     scriptTaskId: resolvedScriptTaskId,
     batchId:
       existing?.batchId ??

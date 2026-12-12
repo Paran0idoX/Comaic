@@ -51,22 +51,25 @@
 ## 核心分层与跨模块硬约定
 
 ### 分层边界
+- **Config & DB**（`backend/config.py`、`backend/db/`）：集中读取环境变量（不依赖进程 CWD），管理方言隔离 Engine、可移植 `JSONType` / `AwareUTCDateTime`、FastAPI `get_session()`、后台短会话 `session_scope()` 与 LangGraph `checkpointer` 工厂。
+- **Storage**（`backend/storage/`）：抽象二进制对象存储（`ObjectStore`、`LocalObjectStore`、`InMemoryObjectStore`）、统一图片校验与内容寻址入库（`ImageIngestService`）及孤儿 GC。
+- **Jobs**（`backend/jobs/`）：统一后台长任务执行框架（`BackgroundJob` / `JobEvent`、`LaneRunner`、`JobContext`、`EventNotifier` 与 `handlers/`）；handler 只做生命周期同步与短会话编排，不承载核心业务规则。
 - **Agent**（`backend/agents/`）：面向单一智能任务，优先使用 `langchain.agents.create_agent`（仅明确需要自定义图结构时才用 `StateGraph`），**不直接操作数据库，不直接调用 ComfyUI**。
-- **Service**（`backend/services/`）：编排业务流程、事务与状态流转、调用 Agent/Tool/Repository。
+- **Service**（`backend/services/`）：编排业务流程、事务与状态流转、调用 Agent/Tool/Repository；**不直接操作 SQLAlchemy `Session`（数据库读写下沉到 Repository）**。
 - **Repository**（`backend/repositories/`）：仅负责 SQLAlchemy CRUD，不调用 LLM 或外部生图服务。
 - **Tool / Client**（`backend/tools/`、`backend/llm_clients/`、`backend/decision_clients/`）：封装外部系统调用，不写业务状态流转。
-- **API**（`backend/api/`）：参数校验（`schemas/`）、调用 Service、通过 `backend/i18n/errors.py` 统一转换错误响应与 SSE 错误事件。
+- **API**（`backend/api/`）：参数校验（`schemas/`）、复用 `serializers/` 统一 DTO、通过 `Depends(get_session)` / `Depends(get_job_runtime)` 调用 Service、经 `backend/i18n/errors.py` 统一转换错误响应与 SSE 错误事件。
 
 ### 通用工程规范
-- **配置与数据库访问**：运行时环境变量统一通过 `backend/config.py`（`Settings` / `get_settings()`）读取，不依赖进程 CWD；业务层（`api/`、`services/`、`repositories/`、`agents/`）禁止直接 `import sqlite3` 或绕过 `backend/db/` 自建连接。ORM 结构化 JSON 字段统一使用可移植 `JSONType`（不带 `_json` 后缀），所有外键必须显式声明 `ondelete` 策略。
+- **配置与数据库方言隔离**：运行时环境变量统一通过 `backend/config.py`（`Settings` / `get_settings()`）读取，禁止在业务代码中分散 `load_dotenv()` / `os.getenv()` 或依赖进程 CWD；业务代码（`api/`、`services/`、`repositories/`、`agents/`、`jobs/`）禁止直接 `import sqlite3`、方言专属 SQL 或绕过 `backend/db/` 自建连接。ORM 结构化 JSON 字段统一使用可移植 `JSONType`（不带 `_json` 后缀），所有外键必须显式声明 `ondelete` 策略。
 - **对象存储抽象**：所有持久化图片与二进制产物统一通过 `backend/storage/`（`ObjectStore` + `ImageIngestService`）读写，数据库中仅存 `object_id -> stored_object.id`（`ondelete="RESTRICT"`），对外统一返回 `object_id` 与 `object_url`（`/api/objects/{object_id}/content`），禁止在业务代码或数据库中保存 `local_path` 或直连 `outputs/`。外部子进程需要本地文件路径时，通过 `store.materialize(keys)` 局部物化。
+- **后台长任务统一提交至 `backend/jobs`**：所有长任务（脚本生成/复审、ImageSpec 编译、漫画出图、参考图生成、参考图提示词批量准备、一致性评测、大纲版本快照）必须通过 `backend/jobs` 在单事务内建 `background_job` 提交执行（启动接口同步校验并返回 `202`），**禁止在 HTTP 请求内执行长任务，禁止在非测试业务代码中调用 `asyncio.run(`**；仅逐 token 的交互式大纲对话（`/api/outline/chat/stream`）保持请求内流式并在更新大纲后提交 `outline_snapshot` Job。handler 读写库统一使用 `ctx.db()` / `ctx.db_if_lease_active()` 短会话（禁止跨线程或跨协程共享 `Session`），取消走 `ctx.cancel_token`，租约超时对账仅转 `suspended` 不自动续跑。
 - **枚举优先**：固定可选值统一定义在 `backend/models/enums.py`，ORM 使用 SQLAlchemy `Enum` 存 `.value`，业务层禁止散落裸字符串（仅自由文本或外部可变名称用字符串）。
-- **数据库变更必带迁移**：所有表结构变更须在 `backend/migrations/versions/` 新增 Alembic 迁移并兼容 SQLite batch 模式，详见 [`docs/database-and-migrations.md`](docs/database-and-migrations.md)。
-- **模型客户端工厂**：统一通过 `backend/llm_clients/factory.py` 的 `create_chat_model()` 创建模型，不直接读 `.env` 密钥或缓存模块级全局模型；优先读取 active `llm_config` 的 `default_model`（`.env` 仅作首次初始化默认值，API Key 只存本地 SQLite，设置页明文回显但日志/快照/回复严禁输出）。按 Provider 显式创建对应 LangChain Chat 类，仅 `openai_compatible` 使用 `ChatOpenAI(base_url=...)`；`thinking_enabled` 当前仅对 `LLMProvider.DEEPSEEK` 生效；DeepSeek 与其它 Provider 一样走标准 `response_format`。
+- **数据库变更必带迁移**：`0001_initial.py` 已冻结，后续所有表结构变更须在 `backend/migrations/versions/` 新增增量 Alembic 迁移（兼容 SQLite batch 模式与 PostgreSQL），详见 [`docs/database-and-migrations.md`](docs/database-and-migrations.md)。
+- **模型客户端工厂**：统一通过 `backend/llm_clients/factory.py` 的 `create_chat_model()` 创建模型，调用方传入冻结的配置快照（`LLMConfigInput`），工厂不自行开启 Session 或缓存模块级全局模型；优先读取 active `llm_config` 的 `default_model`（`.env` 仅作首次初始化默认值，API Key 只存本地 SQLite，设置页明文回显但日志/快照/`job.params`/回复严禁输出）。按 Provider 显式创建对应 LangChain Chat 类，仅 `openai_compatible` 使用 `ChatOpenAI(base_url=...)`；`thinking_enabled` 当前仅对 `LLMProvider.DEEPSEEK` 生效；DeepSeek 与其它 Provider 一样走标准 `response_format`。
 - **结构化输出重试**：使用 `response_format` 的 Agent 必须复用 `backend/agents/structured_output.py` 的 `ainvoke_structured_with_retries()`，只读 `structured_response`，禁止从自然语言或 Markdown 代码块兜底解析 JSON；业务结构校验通过 `validator` 传入，落库与范围校验留在 Service/Repository。
 - **Prompt 管理**：Prompt 文件统一放在 `backend/prompts/`（不得硬编码在 Python 中），经 `backend.utils.prompt_loader.PromptLoader` 读取；白名单内可维护任务 SystemPrompt（`backend/utils/system_prompt_catalog.py`）用 `load_system()` 读取 SQLite 覆盖，协议与普通模板用 `load()`。模型全局提示词由 `GlobalSystemPromptMixin` 在请求边界组合一次且不写入 checkpoint。
-- **长任务心跳**：长任务进入 `running` 必须注册到 `backend/services/task_runtime.py` 的 `running_task_registry`，退出（完成/失败/暂停/generator 结束）必须注销；心跳只刷新注册表任务，僵尸扫描超时仅转 `suspended` 不自动续跑。
-- **国际化与稳定错误码**：后端对外错误统一返回稳定 `code` + 本地化 `message`（HTTP 包在 `{"detail": ...}`，SSE 用 `sse_error_payload()`），前端通过 `frontend/src/api/errors.ts` 与 `frontend/src/i18n/messages.ts` 展示，禁止解析后端英文报错文本。
+- **国际化与稳定错误码**：后端对外错误统一返回稳定 `code` + 本地化 `message`（HTTP 包在 `{"detail": ...}`，SSE 用 `sse_error_payload()`，`job_event` 只写稳定 `error_code` / `error_params` 不依赖 locale），前端通过 `frontend/src/api/errors.ts` 与 `frontend/src/i18n/messages.ts` 展示，禁止解析后端英文报错文本。
 - **中文注释约定**：关键类、方法和不直观的业务流程（分层边界、状态流转、外部调用、数据库关系、Agent 记忆）写简洁中文 docstring/注释，解释“为什么”与职责，不逐行复述简单赋值。
 - **依赖同步**：新增后端依赖同步更新 `backend/requirements.txt`（测试依赖入 `backend/requirements-dev.txt`）；新增前端依赖同步更新 `frontend/package.json` 与 `frontend/package-lock.json`。
 

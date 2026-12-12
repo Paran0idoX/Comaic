@@ -10,12 +10,13 @@ The current version is not designed to automate every creative decision. Instead
 
 ## Features
 
-- Project management: create, edit, and delete comic projects.
-- Outline workspace: run multi-turn conversations with the Outline Agent, stream replies in real time, and save outline versions.
-- Page scripts: generate comic page scripts from an outline version, with batch generation, pause, section deletion, and manual editing.
-- Visual Settings: confirm characters, outfits and scenes, and generate or upload categorized original reference images.
-- Image Preparation: manage ShotPlanner/negative presets and compile tag, natural-language, and hybrid ImageSpecs for every page.
-- Image generation: configure ComfyUI or OpenAI Images-compatible tools by prompt type and generate page candidates.
+- Project management: create, edit, and delete comic projects from the global top bar.
+- Outline workspace (`/outline`): run multi-turn conversations with the Outline Agent, stream replies in real time, and persist outline versions & character baselines via background snapshot jobs (even if you leave the page right after a reply).
+- Page scripts (`/scripts`): generate comic page scripts from a confirmed outline version, with background batch/single-page generation, pause & resume, manual editing protection, and review.
+- Visual Settings (`/visual-settings`): confirm characters, outfits and scenes, prepare visual summaries in batch in the background, and generate or upload categorized original reference images.
+- Image Preparation (`/image-specs`): manage ShotPlanner/negative presets and compile tag, natural-language, and hybrid ImageSpecs for every page in the background.
+- Image generation (`/image-generation`): configure ComfyUI or OpenAI Images-compatible tools by prompt type, generate page candidates in the background, and run optional ViStoryBench consistency evaluation.
+- Resilient background tasks: closing, refreshing, or switching pages never interrupts running tasks; progress replays automatically via `/api/jobs` and the top-bar Background Tasks drawer.
 - Manual selection: choose the final image for each page.
 - Multilingual frontend: Chinese and English are currently supported.
 
@@ -121,9 +122,13 @@ DEEPSEEK_MODEL=deepseek-v4-flash
 DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 
 DATABASE_URL=sqlite:///data/comaic.sqlite3
+# CHECKPOINT_DATABASE_URL=sqlite:///data/outline_agent_memory.sqlite3
 STORAGE_BACKEND=local
 STORAGE_LOCAL_ROOT=data/objects
 WORK_DIR=data/work
+JOB_LANE_LLM_CONCURRENCY=2
+JOB_LANE_RENDER_CONCURRENCY=1
+JOB_LANE_EVAL_CONCURRENCY=1
 COMFYUI_BASE_URL=http://127.0.0.1:8188
 
 VISTORYBENCH_ROOT=third_party/vistorybench
@@ -228,13 +233,13 @@ The system first creates story pacing sections, then generates page scripts sect
 
 During script generation, each section refines character state for that section, such as current clothing, hairstyle, emotion, physical state, and temporary changes. Saving those settings also creates and binds draft Visual Settings outfits and scene settings; identical content is reused, and resumed generation never replaces a manual selection. ImageSpec compilation combines the outline character baseline, section-level details, the Visual Settings, and the page script.
 
-Image preparation reads each page's bound character baseline, current outfit and scene directly. Fixed appearance and the same outfit reuse the same descriptions across pages; actions, expressions and local changes come from that page's script. Write persistent story details, such as a wet or damaged coat, explicitly on every affected page. New preparation does not extract cross-page events or replay a continuity state machine. Historical events and snapshots remain available for audit.
+Image preparation reads each page's bound character baseline, current outfit and scene directly. Fixed appearance and the same outfit reuse the same descriptions across pages; actions, expressions and local changes come from that page's script. Write persistent story details, such as a wet or damaged coat, explicitly on every affected page.
 
-After generation, you can view, edit, clear, or delete page scripts. Batch generation can be paused, and generated content is kept after pausing.
+After generation, you can view, edit, clear, or delete page scripts. Manual edits are protected (`script_source=manual`) so resumed generation only reviews them and never overwrites edited text. Batch and single-page generation run in the background, can be paused at any time, and keep running if you close or switch pages.
 
 ### 4. Maintain confirmed visual settings and compile ImageSpecs
 
-First use “Visual Settings” to review outfit and scene drafts derived from page scripts, then prepare references for characters, scenes and objects. Each image is stored as an independent original; the application does not build reference collages. Character references have face, full-body front, side and back categories (half-body assets are historical only). Scene and object entries have their own name and description, and a script scene can be bound to a scene entry. These categories are defined in code and can be extended later.
+First use “Visual Settings” (`/visual-settings`) to review outfit and scene drafts derived from page scripts, then prepare references for characters, scenes and objects. Each image is stored as an independent original through `ObjectStore`; the application does not build reference collages. Character references have face, full-body front, side and back categories. Scene and object entries have their own name and description, and a script scene can be bound to a scene entry. These categories are defined in code and can be extended later.
 
 The script list shows linked character and scene names. Details show character identity, current section outfits, the scene catalog entry, and page conditions: time of day, weather, lighting and atmosphere. Editing can select characters locked in the current section and a scene locked in the current batch. Text, bindings and conditions save together without rewriting text, then require review through the existing action. New manual pages must select a scene; an empty character selection is valid.
 
@@ -242,7 +247,7 @@ New scenes describe fixed places: architecture, layout, materials, permanent fur
 
 Confirming a reference is a single choice per subject, purpose and applicability scope. Confirming another image returns the previous image to draft candidates; reconfirming generated originals reuses their saved asset. Character views are independent, with body views also scoped to an outfit. New scene uploads, generation, batch generation and Quick Image Selection use the catalog entry directly, without an applicability selector. Scene references show fixed architecture and materials without consuming page weather, time, lighting or temporary object states. Legacy generic and version-specific scopes remain readable; props use their catalog entry.
 
-Choose a reference category to generate or upload an image, preview it, and confirm that it can be used. Character images carry their character and purpose; body references can also be associated with a clothing version. You do not need all four character views or a separate clothing image. “Full Details” shows the complete setting. Editing from a current section character or scene offers “Save and Apply”: create an approved version and bind it to the named target in one action, or choose “Save Draft Only”. Copies opened from the library still default to drafts. Other sections and historical versions remain unchanged. Historical style settings remain available for audit, but new image preparation does not apply them or ask for a style selection.
+Choose a reference category to generate or upload an image, preview it, and confirm that it can be used. Character images carry their character and purpose; body references can also be associated with a clothing version. You do not need all four character views or a separate clothing image. “Full Details” shows the complete setting. Editing from a current section character or scene offers “Save and Apply”: create an approved version and bind it to the named target in one action, or choose “Save Draft Only”. Copies opened from the library still default to drafts. Other sections and historical versions remain unchanged.
 
 Reference prompts now use `source settings → cached visual summary → per-view compilation → manual review → frozen generation`. First preparation uses the active language model; view, tool and size changes reuse cached summaries. The Visual Summary panel lets you edit English facts and choose one appearance from alternatives. Source or format changes invalidate the cache; revision conflicts require preparing again. Single and batch task creation, running and continuation use frozen summaries and edited prompts without language-model calls. Preparation failures preserve edits and block submission. No new style source is applied.
 
@@ -326,7 +331,7 @@ If the workflow contains multiple `CLIPTextEncode` or sampler nodes, the fronten
 Backend import and table creation check:
 
 ```bash
-python -c "from backend.models.database import init_db; init_db(); print('db ready')"
+python -c "from backend.db.session import init_db; init_db(); print('db ready')"
 ```
 
 Frontend type check:
@@ -353,22 +358,23 @@ pybabel compile -d backend/locales
 
 Frontend UI text and progress timeline text are managed by `vue-i18n`. Backend business errors return a stable `code` plus a localized `message`. Frontend requests automatically include the current UI language.
 
-## Local Data
+## Local Data & Storage
 
-- SQLite defaults to `data/comaic.sqlite3`
-- Persisted images and visual assets default to `data/objects/` (via `ObjectStore`, served at `/api/objects/{id}/content`)
+- Database defaults to `data/comaic.sqlite3` (`DATABASE_URL` also supports PostgreSQL with `backend/requirements-optional.txt`)
+- Persisted images and visual assets default to `data/objects/` via `ObjectStore` (`STORAGE_BACKEND=local`, served at `/api/objects/{id}/content`; run `python -m backend.storage.gc --dry-run` to inspect unreferenced blobs)
+- Temporary subprocess work directories default to `data/work/` (`WORK_DIR`)
 - `.env`, `data/`, `outputs/`, `frontend/node_modules/`, and `frontend/dist/` should not be committed to Git
 
-Comaic uses Alembic to manage the SQLite schema and upgrades to the current revision during backend startup. If development data is disposable, you can still delete the database and rebuild it:
+> **Development-phase upgrade notice**: This architecture baseline (`0001_initial`) is not compatible with pre-refactor local SQLite databases or legacy `outputs/` directories. Delete local `data/` and `outputs/` before restarting when upgrading from an earlier development build.
+
+Comaic uses Alembic to manage the database schema and upgrades to the current revision during backend startup. If development data is disposable, you can delete `data/` and rebuild from scratch:
 
 ```bash
-rm data/comaic.sqlite3
+rm -rf data/ outputs/
 python start.py
 ```
 
-Time fields are stored as UTC ISO8601 strings with `+00:00` and displayed in the browser’s local timezone. If you upgrade from an older version, delete and rebuild the old local SQLite database.
-
-Back up the database first if it contains important data.
+Time fields are stored as UTC ISO8601 strings with `+00:00` and displayed in the browser’s local timezone. Back up the database first if it contains important data.
 
 ## FAQ
 

@@ -33,8 +33,15 @@ const readStoredActivities = (): WorkspaceActivity[] => {
         typeof item === 'object' &&
         typeof (item as WorkspaceActivity).id === 'string' &&
         typeof (item as WorkspaceActivity).route === 'string' &&
-        ['script', 'imageSpec', 'referenceImage', 'imageGeneration', 'consistencyEvaluation']
-          .includes((item as WorkspaceActivity).kind),
+        [
+          'script',
+          'imageSpec',
+          'referenceImage',
+          'referencePromptBatch',
+          'imageGeneration',
+          'consistencyEvaluation',
+          'outlineSnapshot',
+        ].includes((item as WorkspaceActivity).kind),
     )
   } catch {
     return []
@@ -54,6 +61,12 @@ const activityTargetKey = (activity: WorkspaceActivity): string | null => {
   const ids = activityLocator(activity)
   if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
     return `referenceImage:${ids.referenceTaskId}`
+  }
+  if (activity.kind === 'referencePromptBatch' && ids.projectId) {
+    return `referencePromptBatch:${ids.projectId}`
+  }
+  if (activity.kind === 'outlineSnapshot' && ids.sessionId) {
+    return `outlineSnapshot:${ids.sessionId}`
   }
   if (activity.kind === 'consistencyEvaluation' && ids.evaluationTaskId) {
     return `consistencyEvaluation:${ids.evaluationTaskId}`
@@ -311,6 +324,20 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
           ids.scriptTaskId !== null && ids.batchId !== null
             ? activity.route
             : `/image-generation?project_id=${projectId ?? ''}&script_task_id=${result.script_task_id}&batch_id=${result.batch_task_id}&evaluation_task_id=${result.id}&tab=consistency`,
+      }
+    } else if (activity.kind === 'referencePromptBatch' || activity.kind === 'outlineSnapshot') {
+      if (activity.jobId === undefined) return null
+      const result = await jobsStore.refreshJob(activity.jobId)
+      if (!result) throw new Error('Job unavailable')
+      if (ids.projectId !== null && result.project_id !== null && result.project_id !== ids.projectId) {
+        throw new Error('Project mismatch')
+      }
+      task = result
+      progress = taskProgressPercent(jobsStore.getJobRecord(result.id)?.lastProgress) ?? progress
+      enriched = {
+        projectId: result.project_id ?? activity.projectId,
+        jobId: result.id,
+        ...(activity.kind === 'outlineSnapshot' ? { sessionId: result.target_id } : {}),
       }
     } else {
       return null // 旧记录缺少主键时保留快照，点击后说明无法精确定位。

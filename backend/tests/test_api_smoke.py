@@ -15,6 +15,10 @@ from sqlalchemy import inspect
 
 from backend.main import app, health
 from backend.db.engine import get_engine
+from backend.jobs.runner import get_job_runtime
+from backend.models.enums import JobKind
+
+assert set(get_job_runtime().registry.handlers()) == set(JobKind)
 
 paths = {route.path for route in app.routes}
 assert '/api/image-specs/script-tasks/{task_id}/compile' in paths
@@ -47,6 +51,7 @@ assert '/api/image-specs/script-tasks/{task_id}/continuity' not in paths
 assert '/api/settings/consistency-evaluation' in paths
 assert '/api/visual-settings/outline-characters/{character_id}/visual-type' in paths
 assert '/api/references/projects/{project_id}/prompt-preview' in paths
+assert '/api/references/projects/{project_id}/prompt-preview/batch' in paths
 assert '/api/references/outline-versions/{outline_version_id}/characters' in paths
 assert '/api/references/projects/{project_id}/characters' in paths
 assert '/api/references/projects/{project_id}/generation-tasks' in paths

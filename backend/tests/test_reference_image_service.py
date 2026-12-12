@@ -49,7 +49,7 @@ def _selection(fixture, roles=(VisualAssetRole.IDENTITY_SIDE,), **overrides):
 
 
 def _task(fixture, **selection):
-    preview = fixture["service"].preview_reference_prompts(**selection)
+    preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
     return fixture["service"].create_reference_task(candidate_count=2,
         prompts=preview["prompts"], **selection)
 
@@ -261,7 +261,9 @@ def test_new_api_rejects_style_and_wrong_category_roles(catalog_fixture):
     with pytest.raises(ValidationError):
         CreateReferenceTaskRequest(**values, prompts={}, style_profile_id=99)
     with pytest.raises(AppError) as exc:
-        fixture["service"].preview_reference_prompts(**_selection(fixture, (VisualAssetRole.SCENE_MASTER,)))
+        asyncio.run(
+            fixture["service"].preview_reference_prompts(**_selection(fixture, (VisualAssetRole.SCENE_MASTER,)))
+        )
     assert exc.value.code == "reference.roles_invalid"
 
 
@@ -269,7 +271,7 @@ def test_automatic_face_falls_back_for_text_tool_and_freezes_actual_images(catal
     fixture = catalog_fixture
     face = _face(fixture)
     selection = _selection(fixture)
-    preview = fixture["service"].preview_reference_prompts(**selection)
+    preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
     assert preview["sources"] == []
     assert preview["warnings"] == ["reference.auto.text_only_tool"]
     text_task = _task(fixture, **selection)
@@ -442,20 +444,20 @@ def test_new_scene_reference_uses_only_fixed_entry_and_rejects_version_scope(cat
     assert version.lighting_state == version.object_states == {}
     selection = _selection(fixture, (VisualAssetRole.SCENE_MASTER,), entity_type=VisualEntityType.SCENE,
         entity_id=None, reference_subject_id=subject.id)
-    preview = fixture["service"].preview_reference_prompts(**selection)
+    preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
     assert [item["kind"] for item in preview["visual_profiles"]] == ["scene_subject"]
     positive = preview["prompts"]["scene_master"]["positive"]
     assert "brick walls" in positive and "steel shelving" in positive
     assert all(value not in positive for value in ("night", "rain", "warm lamp"))
     before_calls = len(fixture["agent_calls"])
     scene.weather = "snow"; fixture["session"].commit()
-    assert fixture["service"].preview_reference_prompts(**selection)["visual_profiles"] == preview["visual_profiles"]
+    assert asyncio.run(fixture["service"].preview_reference_prompts(**selection))["visual_profiles"] == preview["visual_profiles"]
     assert len(fixture["agent_calls"]) == before_calls
     generated = _task(fixture, **selection)
     assert generated.entity_id is None and generated.reference_subject_id == subject.id
     assert "scene_version" not in generated.subject_snapshot
     with pytest.raises(AppError, match="reference.owner_invalid"):
-        fixture["service"].preview_reference_prompts(**{**selection, "entity_id": version.id})
+        asyncio.run(fixture["service"].preview_reference_prompts(**{**selection, "entity_id": version.id}))
     with pytest.raises(AppError, match="reference.owner_invalid"):
         fixture["assets"].upload_asset(project_id=fixture["project"].id, entity_type=VisualEntityType.SCENE,
             entity_id=version.id, reference_subject_id=subject.id, role=VisualAssetRole.SCENE_MASTER,
@@ -468,7 +470,7 @@ def test_props_still_reject_legacy_entity_id_with_named_subject(catalog_fixture)
     selection = _selection(fixture, (VisualAssetRole.PROP_REFERENCE,), entity_type=VisualEntityType.PROP,
         entity_id=1, reference_subject_id=subject.id)
     with pytest.raises(AppError) as exc:
-        fixture["service"].preview_reference_prompts(**selection)
+        asyncio.run(fixture["service"].preview_reference_prompts(**selection))
     assert exc.value.code == "reference.owner_invalid"
     with pytest.raises(AppError) as exc:
         fixture["assets"].upload_asset(project_id=fixture["project"].id, entity_type=VisualEntityType.PROP,
@@ -523,10 +525,10 @@ def test_selected_outfit_and_promotion_validate_same_character_owner(catalog_fix
     fixture["session"].add(outfit)
     fixture["session"].commit()
     selection = _selection(fixture, outfit_variant_id=outfit.id)
-    assert "red coat" in fixture["service"].preview_reference_prompts(**selection)["prompts"]["identity_side"]["positive"]
+    assert "red coat" in asyncio.run(fixture["service"].preview_reference_prompts(**selection))["prompts"]["identity_side"]["positive"]
     selection["entity_id"] = fixture["unused_character"].id
     with pytest.raises(AppError) as exc:
-        fixture["service"].preview_reference_prompts(**selection)
+        asyncio.run(fixture["service"].preview_reference_prompts(**selection))
     assert exc.value.code == "reference.outfit_invalid"
     page = ComicPage(project_id=fixture["project"].id, page_no=1)
     ingested = ImageIngestService(fixture["session"], get_object_store()).ingest(_png_bytes())
@@ -599,7 +601,7 @@ def _batch_items(fixture):
                 name=kind.value, description="blue", negative_constraints="no collage")
             selection = {"project_id": fixture["project"].id, "entity_type": kind, "reference_subject_id": subject.id,
                 "tool_preset_id": fixture["tool"].id, "roles": roles, "source_mode": ReferenceSourceMode.NONE}
-        preview = fixture["service"].preview_reference_prompts(**selection)
+        preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
         result.append({key: value for key, value in {**selection, "candidate_count": 2, "prompts": preview["prompts"]}.items() if key != "project_id"})
     return result
 
@@ -629,7 +631,7 @@ def _outfit_batch_items(fixture):
             outfit_variant_id=outfit.id, source_mode=ReferenceSourceMode.NONE) for outfit in outfits]]
     result = []
     for selection in selections:
-        preview = fixture["service"].preview_reference_prompts(**selection)
+        preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
         result.append({key: value for key, value in {**selection, "candidate_count": 2,
             "prompts": preview["prompts"]}.items() if key != "project_id"})
     return outfits, result

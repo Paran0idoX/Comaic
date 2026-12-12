@@ -1,4 +1,3 @@
-import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
 import { request } from './http'
 import type { BackgroundJob } from './jobs'
 import type { VisualAsset, VisualAssetRole } from './visualSettings'
@@ -176,7 +175,12 @@ export type ReferencePromptBatchItem = {
   index: number
   status: 'running' | 'succeeded' | 'failed'
   preview?: ReferencePromptPreview
-  error?: { code?: string; message?: string }
+  error_code?: string | null
+  error_params?: Record<string, unknown>
+}
+
+export type ReferencePromptBatchSubmission = {
+  job: BackgroundJob
 }
 
 export type ReferenceTaskSubmission = {
@@ -234,62 +238,15 @@ export const previewReferencePrompts = (projectId: number, payload: ReferenceReq
     body: JSON.stringify(payload),
   })
 
-/** 一次提交全部对象；并发调度及逐项状态由后端负责，不自动重发收费请求。 */
-export const previewReferencePromptBatch = async (
+/** 一次提交整批对象，后端创建 llm 通道后台 Job 并返回 202；进度通过 /api/jobs/{id}/events 订阅。 */
+export const submitReferencePromptBatch = (
   projectId: number,
   items: ReferenceRequest[],
-  onItem: (item: ReferencePromptBatchItem) => void,
-  signal?: AbortSignal,
-): Promise<void> => {
-  const response = await fetch(`/api/references/projects/${projectId}/prompt-preview/batch`, {
+): Promise<ReferencePromptBatchSubmission> =>
+  request<ReferencePromptBatchSubmission>(`/api/references/projects/${projectId}/prompt-preview/batch`, {
     method: 'POST',
-    headers: apiHeaders(),
     body: JSON.stringify({ items }),
-    signal,
   })
-  if (!response.ok) throw await parseApiErrorResponse(response)
-  if (!response.body) throw new ApiError('Missing reference prompt stream')
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let completed = false
-  const consume = (chunk: string) => {
-    const lines = chunk.split(/\r?\n/)
-    const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim()
-    const data = lines
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trimStart())
-      .join('\n')
-    if (!data) return
-    const payload = JSON.parse(data)
-    if (event === 'item') onItem(payload as ReferencePromptBatchItem)
-    if (event === 'done' && payload.project_id === projectId) completed = true
-    if (event === 'error') {
-      const error = normalizeBackendError(payload)
-      throw new ApiError(error.message || 'Reference prompt stream error', {
-        code: error.code,
-        payload,
-      })
-    }
-  }
-  try {
-    while (!completed) {
-      const { done, value } = await reader.read()
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
-      const chunks = buffer.split(/\r?\n\r?\n/)
-      buffer = chunks.pop() || ''
-      for (const chunk of chunks) consume(chunk)
-      if (done) {
-        if (buffer.trim()) consume(buffer)
-        break
-      }
-    }
-    if (!completed) throw new ApiError('Reference prompt stream ended before completion')
-  } finally {
-    await reader.cancel().catch(() => {})
-    reader.releaseLock()
-  }
-}
 
 export const updateVisualProfile = (profile: VisualProfile) =>
   request<VisualProfile>(`/api/references/visual-profiles/${profile.id}`, {

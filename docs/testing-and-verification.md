@@ -14,7 +14,7 @@
 | 后端业务逻辑 / Service / Repository / Agent | 针对性 `pytest backend/tests/test_<module>.py --basetemp=.codex-artifacts/pytest`；改动公共基础设施时跑全量 `pytest --basetemp=.codex-artifacts/pytest` |
 | ORM 模型 / Alembic 迁移 | `pytest backend/tests/test_migrations.py --basetemp=.codex-artifacts/pytest` + `alembic upgrade head / downgrade base / upgrade head / check` |
 | 对象存储 / 上传接口 / GC | `pytest backend/tests/test_object_storage.py --basetemp=.codex-artifacts/pytest`（`conftest.py` 自动隔离 `LocalObjectStore` 到临时目录） + `python -m backend.storage.gc --dry-run` |
-| 后台 Job 框架 / 租约对账 / SSE 重放 / 评测子进程探测 | `pytest backend/tests/test_jobs_framework.py backend/tests/test_evaluation_runtime.py --basetemp=.codex-artifacts/pytest` |
+| 后台 Job 框架 / 租约对账 / SSE 重放 / 评测子进程探测 | `pytest backend/tests/test_jobs_framework.py backend/tests/test_evaluation_runtime.py backend/tests/test_reference_prompt_runtime.py backend/tests/test_outline_service.py --basetemp=.codex-artifacts/pytest` |
 | 后端用户可见文案 / 错误码 | `pybabel extract` / `update` / `compile` + 对应 API 单测 |
 | 前端代码 / 样式 / i18n / 类型 | `cd frontend` 后依次运行 `npm run type-check`、`npm run test:workspace`、`npm run lint`（改动构建配置或发版前另跑 `npm run build`） |
 | 关键工作台交互 / 弹窗 / 窄屏布局 / 跨端链路 | 对应运行下方离线 E2E 脚本，或搭配 `mock_workspace_api.py` 手工/无头检查 |
@@ -45,6 +45,17 @@ pytest backend/tests --basetemp=.codex-artifacts/pytest
 python -c "from backend.db.session import init_db; init_db(); print('db ready')"
 ```
 
+### PostgreSQL 可选方言验证
+
+默认离线测试使用 `.codex-artifacts/` 下的 SQLite；需要验证 PostgreSQL 方言兼容性时，安装 [`backend/requirements-optional.txt`](../backend/requirements-optional.txt) 并通过 `TEST_DATABASE_URL` 指定目标库：
+
+```bash
+pip install -r backend/requirements-optional.txt
+TEST_DATABASE_URL=postgresql+psycopg://user:password@127.0.0.1:5432/comaic_test pytest backend/tests --basetemp=.codex-artifacts/pytest
+```
+
+Alembic 零差异与回滚验证同样兼容 `DATABASE_URL` 切换（`alembic upgrade head && alembic check && alembic downgrade base && alembic upgrade head`）。
+
 ## 4. 前端单测、静态检查与 Mock 调试
 
 在 `frontend/` 目录运行：
@@ -56,7 +67,7 @@ npm run lint            # oxlint + eslint
 npm run build           # 类型检查 + Vite 生产构建
 ```
 
-离线工作台 UX 联调（不读真实 SQLite、不调真实模型或 ComfyUI；内置 `/api/jobs/*`、`/api/objects/*` 与可重放 SSE 模拟，可附加 `--job-delay 0.5` 观察流式进度）：
+离线工作台 UX 联调（不读真实 SQLite、不调真实模型或 ComfyUI；内置 `/api/jobs/*`、`/api/objects/*`、全部 8 类后台 Job 与可重放 SSE 及大纲交互流模拟，可附加 `--job-delay 0.5` 观察流式进度）：
 
 ```bash
 # 从仓库根目录启动纯内存 Mock API

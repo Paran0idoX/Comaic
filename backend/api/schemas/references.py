@@ -99,7 +99,7 @@ class CreateReferenceTaskRequest(ReferencePromptPreviewRequest):
 
 
 class ReferencePromptBatchPreviewRequest(BaseModel):
-    """整批只提交一次，逐对象准备结果通过 SSE 返回。"""
+    """整批一次提交，后台 llm 通道 Job 逐项准备并通过 job_event 推送进度。"""
 
     model_config = ConfigDict(extra="forbid")
     items: list[ReferencePromptPreviewRequest] = Field(min_length=1, max_length=100)
@@ -227,3 +227,9 @@ class ReferenceTaskBatchJobResponse(BaseModel):
     """批量参考图生成提交后的统一 202 响应：逐项返回对应后台 Job 与任务。"""
 
     items: list[ReferenceTaskJobResponse]
+
+
+class ReferencePromptBatchJobResponse(BaseModel):
+    """批量参考图提示词准备提交后的统一 202 响应：返回后台 llm 通道 Job。"""
+
+    job: JobResponse

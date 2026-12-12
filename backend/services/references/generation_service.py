@@ -69,6 +69,7 @@ from backend.tools.comfyui_client import ComfyUIClient
 
 
 MAX_PROMPT_LENGTH = 30_000
+REFERENCE_PROMPT_BATCH_CONCURRENCY = 5
 
 
 class ReferenceGenerationService:
@@ -94,7 +95,7 @@ class ReferenceGenerationService:
     # Subject & prompt preview
     # ------------------------------------------------------------------
 
-    def preview_prompts(
+    async def preview_prompts(
         self,
         *,
         character_id: int,
@@ -105,7 +106,7 @@ class ReferenceGenerationService:
         character = self._get_character(character_id)
         tool = self._get_tool(tool_preset_id)
         self._ensure_txt2img_tool(tool)
-        self.preview_visual_profiles, _ = ReferenceVisualProfileService(
+        self.preview_visual_profiles, _ = await ReferenceVisualProfileService(
             self.repository.session
         ).prepare(
             character.outline_version.project_id,
@@ -117,7 +118,7 @@ class ReferenceGenerationService:
             prompt_type=tool.prompt_type,
         )
 
-    def preview_reference_prompts(
+    def resolve_reference_context(
         self,
         *,
         project_id,
@@ -131,10 +132,8 @@ class ReferenceGenerationService:
         source_asset_ids=None,
         canvas_asset_id=None,
         sizes=None,
-        refresh_visual_profiles=False,
-        _compile=True,
-    ):
-        """通用参考图提示词预览：支持人物、服装、场景与物品，并缓存英文视觉摘要。"""
+    ) -> dict[str, Any]:
+        """同步校验对象、工具、用途、尺寸与输入素材并组装预览/建任务上下文。"""
         owner, _outfit, snapshot, key = self._owner(
             project_id=project_id,
             entity_type=entity_type,
@@ -208,44 +207,6 @@ class ReferenceGenerationService:
             }
         else:
             reference_roles = set()
-        profiles, prompts = [], {}
-        if _compile:
-            profile_service = ReferenceVisualProfileService(self.repository.session)
-            identities = profile_service.identities(
-                entity_type=entity_type,
-                entity_id=entity_id,
-                reference_subject_id=reference_subject_id,
-                outfit_variant_id=outfit_variant_id,
-            )
-            profiles, profile_warnings = profile_service.prepare(
-                project_id,
-                identities,
-                force=refresh_visual_profiles,
-            )
-            # 模型调用释放事务后重新读取工具和绑定，避免使用提炼期间改变的配置。
-            context = self.preview_reference_prompts(
-                project_id=project_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                reference_subject_id=reference_subject_id,
-                outfit_variant_id=outfit_variant_id,
-                tool_preset_id=tool_preset_id,
-                roles=roles,
-                source_mode=source_mode,
-                source_asset_ids=source_asset_ids,
-                canvas_asset_id=canvas_asset_id,
-                sizes=sizes,
-                _compile=False,
-            )
-            context["prompts"] = self.prompt_compiler.compile(
-                profiles=profiles,
-                prompt_type=context["tool"].prompt_type,
-                roles=roles,
-                identity_from_reference_roles=context["reference_roles"],
-            )
-            context["visual_profiles"] = profiles
-            context["warnings"].extend(profile_warnings)
-            return context
         return {
             "tool": tool,
             "owner": owner,
@@ -253,13 +214,268 @@ class ReferenceGenerationService:
             "key": key,
             "roles": roles,
             "sources": sources,
-            "prompts": prompts,
+            "prompts": {},
             "canvas": canvas,
             "warnings": warnings,
             "sizes": sizes,
-            "visual_profiles": profiles,
+            "visual_profiles": [],
             "reference_roles": reference_roles,
         }
+
+    def _serialize_preview_context(
+        self,
+        context: dict[str, Any],
+        *,
+        entity_type: VisualEntityType,
+        entity_id: int | None,
+        reference_subject_id: int | None,
+        outfit_variant_id: int | None,
+        canvas_asset_id: int | None,
+        profiles: list[dict[str, Any]],
+        profile_warnings: list[str],
+    ) -> dict[str, Any]:
+        """把上下文与视觉摘要编译为纯字典预览响应，避免 ORM 对象跨线程传递。"""
+        compiled_prompts = self.prompt_compiler.compile(
+            profiles=profiles,
+            prompt_type=context["tool"].prompt_type,
+            roles=context["roles"],
+            identity_from_reference_roles=context["reference_roles"],
+        )
+        return {
+            "entity_type": entity_type.value,
+            "entity_id": entity_id,
+            "reference_subject_id": reference_subject_id,
+            "outfit_variant_id": outfit_variant_id,
+            "subject_name": context["snapshot"]["name"],
+            "tool_preset_id": context["tool"].id,
+            "prompt_type": context["tool"].prompt_type.value,
+            "selected_roles": [role.value for role in context["roles"]],
+            "source_asset_ids": [asset.id for asset in context["sources"]],
+            "prompts": compiled_prompts,
+            "canvas_asset_id": canvas_asset_id,
+            "warnings": [*context["warnings"], *profile_warnings],
+            "sizes": deepcopy(context["sizes"]),
+            "visual_profiles": deepcopy(profiles),
+        }
+
+    def plan_reference_prompt_preview(
+        self,
+        *,
+        project_id,
+        entity_type,
+        entity_id=None,
+        reference_subject_id=None,
+        outfit_variant_id=None,
+        tool_preset_id,
+        roles,
+        source_mode=ReferenceSourceMode.AUTO,
+        source_asset_ids=None,
+        canvas_asset_id=None,
+        sizes=None,
+        refresh_visual_profiles=False,
+    ) -> dict[str, Any]:
+        """短会话阶段一：校验输入并检查视觉摘要缓存；全部命中时直接编译返回，否则返回不可变提炼计划。"""
+        context = self.resolve_reference_context(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+            tool_preset_id=tool_preset_id,
+            roles=roles,
+            source_mode=source_mode,
+            source_asset_ids=source_asset_ids,
+            canvas_asset_id=canvas_asset_id,
+            sizes=sizes,
+        )
+        profile_service = ReferenceVisualProfileService(self.repository.session)
+        identities = profile_service.identities(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+        )
+        plan = profile_service.prepare_plan(
+            project_id,
+            identities,
+            force=refresh_visual_profiles,
+        )
+        if not plan["missing"]:
+            return {
+                "done": True,
+                "preview": self._serialize_preview_context(
+                    context,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    reference_subject_id=reference_subject_id,
+                    outfit_variant_id=outfit_variant_id,
+                    canvas_asset_id=canvas_asset_id,
+                    profiles=plan["cached"],
+                    profile_warnings=plan["warnings"],
+                ),
+            }
+        return {
+            "done": False,
+            "identities": identities,
+            "plan": plan,
+        }
+
+    def finalize_reference_prompt_preview(
+        self,
+        *,
+        project_id,
+        entity_type,
+        entity_id=None,
+        reference_subject_id=None,
+        outfit_variant_id=None,
+        tool_preset_id,
+        roles,
+        source_mode=ReferenceSourceMode.AUTO,
+        source_asset_ids=None,
+        canvas_asset_id=None,
+        sizes=None,
+        identities,
+        plan,
+        extraction,
+    ) -> dict[str, Any]:
+        """短会话阶段三：校验并落库新提炼的视觉摘要，重新读取最新工具绑定后编译返回纯字典预览。"""
+        profile_service = ReferenceVisualProfileService(self.repository.session)
+        profiles, profile_warnings = profile_service.commit_prepared(
+            project_id,
+            identities,
+            plan,
+            extraction,
+        )
+        context = self.resolve_reference_context(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+            tool_preset_id=tool_preset_id,
+            roles=roles,
+            source_mode=source_mode,
+            source_asset_ids=source_asset_ids,
+            canvas_asset_id=canvas_asset_id,
+            sizes=sizes,
+        )
+        return self._serialize_preview_context(
+            context,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+            canvas_asset_id=canvas_asset_id,
+            profiles=profiles,
+            profile_warnings=profile_warnings,
+        )
+
+    async def preview_reference_prompts(
+        self,
+        *,
+        project_id,
+        entity_type,
+        entity_id=None,
+        reference_subject_id=None,
+        outfit_variant_id=None,
+        tool_preset_id,
+        roles,
+        source_mode=ReferenceSourceMode.AUTO,
+        source_asset_ids=None,
+        canvas_asset_id=None,
+        sizes=None,
+        refresh_visual_profiles=False,
+        _compile=True,
+    ):
+        """通用参考图提示词预览：支持人物、服装、场景与物品，并缓存英文视觉摘要。"""
+        context = self.resolve_reference_context(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+            tool_preset_id=tool_preset_id,
+            roles=roles,
+            source_mode=source_mode,
+            source_asset_ids=source_asset_ids,
+            canvas_asset_id=canvas_asset_id,
+            sizes=sizes,
+        )
+        if not _compile:
+            return context
+        profile_service = ReferenceVisualProfileService(self.repository.session)
+        identities = profile_service.identities(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+        )
+        profiles, profile_warnings = await profile_service.prepare(
+            project_id,
+            identities,
+            force=refresh_visual_profiles,
+        )
+        # 模型调用释放事务后重新读取工具和绑定，避免使用提炼期间改变的配置。
+        refreshed = self.resolve_reference_context(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+            tool_preset_id=tool_preset_id,
+            roles=roles,
+            source_mode=source_mode,
+            source_asset_ids=source_asset_ids,
+            canvas_asset_id=canvas_asset_id,
+            sizes=sizes,
+        )
+        refreshed["prompts"] = self.prompt_compiler.compile(
+            profiles=profiles,
+            prompt_type=refreshed["tool"].prompt_type,
+            roles=refreshed["roles"],
+            identity_from_reference_roles=refreshed["reference_roles"],
+        )
+        refreshed["visual_profiles"] = profiles
+        refreshed["warnings"].extend(profile_warnings)
+        return refreshed
+
+    def submit_reference_prompt_batch(
+        self,
+        *,
+        project_id: int,
+        items: list[dict[str, Any]],
+        concurrency: int = REFERENCE_PROMPT_BATCH_CONCURRENCY,
+    ) -> BackgroundJob:
+        """同步校验项目与批次去重约束，在单事务内创建 llm 通道参考图批量提示词准备 Job。"""
+        if self.repository.get_project(project_id) is None:
+            raise AppError(
+                code="project.not_found",
+                status_code=404,
+                debug_message=f"ComicProject not found: {project_id}",
+            )
+        if not items or len(items) > 100:
+            raise AppError("reference.batch_invalid", status_code=422)
+        slots: set = set()
+        for item in items:
+            selected = reference_selection_slots(**item)
+            if slots.intersection(selected):
+                raise AppError("reference.batch_duplicate", status_code=422)
+            slots.update(selected)
+        bounded_concurrency = max(1, min(int(concurrency), REFERENCE_PROMPT_BATCH_CONCURRENCY))
+        job_repo = JobRepository(self.repository.session)
+        return job_repo.create_job(
+            kind=JobKind.REFERENCE_PROMPT_BATCH,
+            lane=JobLane.LLM,
+            project_id=project_id,
+            target_type=JobTargetType.COMIC_PROJECT.value,
+            target_id=project_id,
+            params={
+                "project_id": project_id,
+                "items": deepcopy(items),
+                "concurrency": bounded_concurrency,
+            },
+            commit=True,
+        )
 
     # ------------------------------------------------------------------
     # Task creation & query
@@ -416,9 +632,8 @@ class ReferenceGenerationService:
     ) -> ReferenceGenerationTask:
         """冻结已审阅的提示词、参考输入与尺寸快照并创建参考图生成任务。"""
         del refresh_visual_profiles
-        context = self.preview_reference_prompts(
+        context = self.resolve_reference_context(
             project_id=project_id,
-            _compile=False,
             **selection,
         )
         profile_service = ReferenceVisualProfileService(self.repository.session)

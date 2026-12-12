@@ -1,4 +1,4 @@
-"""initial
+"""initial (frozen baseline — do not edit; add incremental migrations for future schema changes)
 
 Revision ID: 0001_initial
 Revises: 
