@@ -112,7 +112,6 @@ const refreshOnFocus = () => {
 
 onMounted(() => {
   void refreshProjects()
-  void jobsStore.fetchActiveJobs().catch(() => undefined)
   void activityCenter.refreshActivities()
   window.addEventListener('focus', refreshOnFocus)
 })
@@ -142,6 +141,20 @@ const jobPillLabel = computed(() => {
     return t('shell.tasksAttention', { count: summary.attention })
   }
   return t('shell.tasksIdle')
+})
+
+const jobPillCompactCount = computed<number | null>(() => {
+  const summary = pillSummary.value
+  if (summary.mode === 'running') {
+    return summary.queued > 0 ? summary.active : summary.running
+  }
+  if (summary.mode === 'queued') {
+    return summary.queued
+  }
+  if (summary.mode === 'attention') {
+    return summary.attention
+  }
+  return null
 })
 </script>
 
@@ -190,9 +203,7 @@ const jobPillLabel = computed(() => {
         </template>
         <template #empty>
           <div class="top-bar__empty-select">
-            <el-button text :icon="FolderOpened" @click="openProjectManager">
-              {{ t('shell.manageProjects') }}
-            </el-button>
+            {{ projects.length === 0 ? t('projects.emptyDescription') : t('projects.noMatches') }}
           </div>
         </template>
       </el-select>
@@ -221,6 +232,13 @@ const jobPillLabel = computed(() => {
           <Bell />
         </el-icon>
         <span class="job-pill__text tabular">{{ jobPillLabel }}</span>
+        <span
+          v-if="jobPillCompactCount !== null"
+          class="job-pill__compact-count tabular"
+          aria-hidden="true"
+        >
+          {{ jobPillCompactCount }}
+        </span>
       </button>
 
       <div
@@ -323,7 +341,9 @@ const jobPillLabel = computed(() => {
 }
 
 .top-bar__empty-select {
-  padding: 8px;
+  padding: 10px 12px;
+  color: var(--c-ink-muted);
+  font-size: 12px;
   text-align: center;
 }
 
@@ -419,8 +439,12 @@ const jobPillLabel = computed(() => {
 }
 
 .job-pill__icon {
-  font-size: 15px;
+  font-size: 16px;
   color: currentColor;
+}
+
+.job-pill__compact-count {
+  display: none;
 }
 
 .locale-switch {
@@ -461,7 +485,7 @@ const jobPillLabel = computed(() => {
   box-shadow: var(--shadow-sheet);
 }
 
-@media (max-width: 1023px) {
+@media (max-width: 1023.98px) {
   .top-bar {
     padding: 0 16px;
   }
@@ -471,31 +495,46 @@ const jobPillLabel = computed(() => {
   }
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767.98px) {
   .top-bar {
-    gap: 8px;
-    padding: 0 12px;
+    gap: 6px;
+    padding: 0 10px;
   }
 
   .top-bar__left {
-    gap: 8px;
+    gap: 6px;
     flex: 1;
+    min-width: 0;
   }
 
   .top-bar__title {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: 15px;
   }
 
   .top-bar__project {
-    width: min(156px, 38vw);
+    width: auto;
+    flex: 0 1 124px;
+    min-width: 84px;
+    max-width: 132px;
   }
 
-  .job-pill--idle .job-pill__text {
+  .top-bar__right {
+    gap: 6px;
+  }
+
+  .job-pill {
+    gap: 5px;
+    padding: 0 9px;
+  }
+
+  .job-pill__text {
     display: none;
   }
 
-  .job-pill--idle {
-    padding: 0 9px;
+  .job-pill__compact-count {
+    display: inline;
   }
 }
 </style>

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { Check, Close, Delete, EditPen, Plus } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type InputInstance } from 'element-plus'
 import { storeToRefs } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { apiErrorMessage } from '@/api/errors'
@@ -33,6 +33,7 @@ const editingProjectId = ref<number | null>(null)
 const editingTitle = ref('')
 const savingProjectId = ref<number | null>(null)
 const deletingProjectId = ref<number | null>(null)
+const renameInputRef = ref<InputInstance | InputInstance[] | null>(null)
 
 const dialogVisible = computed({
   get: () => props.modelValue,
@@ -62,9 +63,18 @@ const filteredProjects = computed(() => {
 })
 
 const formatUpdatedAt = (value: string) => {
+  if (!value) return '-'
   const normalized =
     value.endsWith('Z') || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`
   return formatLocalDateTime(normalized, locale.value)
+}
+
+const syncProjectsAfterMutation = async () => {
+  try {
+    await projectContext.refreshProjects({ force: true })
+  } catch {
+    ElMessage.error(t('projects.loadError'))
+  }
 }
 
 const handleCreate = async () => {
@@ -74,7 +84,7 @@ const handleCreate = async () => {
   try {
     const project = await createProject({ title })
     newProjectTitle.value = ''
-    await projectContext.refreshProjects({ force: true })
+    await syncProjectsAfterMutation()
     emit('created', project)
     dialogVisible.value = false
     ElMessage.success(t('projects.createSuccess'))
@@ -86,11 +96,19 @@ const handleCreate = async () => {
 }
 
 const startRename = (project: Project) => {
+  if (deletingProjectId.value === project.id) return
   editingProjectId.value = project.id
   editingTitle.value = project.title
+  void nextTick(() => {
+    const target = Array.isArray(renameInputRef.value)
+      ? renameInputRef.value[0]
+      : renameInputRef.value
+    target?.focus()
+  })
 }
 
 const cancelRename = () => {
+  if (savingProjectId.value !== null) return
   editingProjectId.value = null
   editingTitle.value = ''
 }
@@ -99,14 +117,16 @@ const saveRename = async (project: Project) => {
   const title = editingTitle.value.trim()
   if (!title || savingProjectId.value !== null) return
   if (title === project.title) {
-    cancelRename()
+    editingProjectId.value = null
+    editingTitle.value = ''
     return
   }
   savingProjectId.value = project.id
   try {
     const updated = await updateProject(project.id, { title })
-    await projectContext.refreshProjects({ force: true })
-    cancelRename()
+    await syncProjectsAfterMutation()
+    editingProjectId.value = null
+    editingTitle.value = ''
     emit('updated', updated)
     ElMessage.success(t('projects.updateSuccess'))
   } catch (error) {
@@ -117,6 +137,7 @@ const saveRename = async (project: Project) => {
 }
 
 const handleSelect = (project: Project) => {
+  if (deletingProjectId.value === project.id) return
   emit('select', project.id)
   dialogVisible.value = false
 }
@@ -142,9 +163,10 @@ const confirmDelete = async (project: Project) => {
     await deleteProject(project.id)
     projectContext.clearLastScriptTaskId(project.id)
     if (editingProjectId.value === project.id) {
-      cancelRename()
+      editingProjectId.value = null
+      editingTitle.value = ''
     }
-    await projectContext.refreshProjects({ force: true })
+    await syncProjectsAfterMutation()
     emit('deleted', project.id)
     ElMessage.success(t('projects.deleteSuccess'))
   } catch (error) {
@@ -160,6 +182,7 @@ const confirmDelete = async (project: Project) => {
     v-model="dialogVisible"
     append-to-body
     :title="t('projects.manageTitle')"
+    :close-on-press-escape="editingProjectId === null"
     width="560px"
   >
     <div class="project-manager">
@@ -209,11 +232,12 @@ const confirmDelete = async (project: Project) => {
             <template v-if="editingProjectId === project.id">
               <div class="project-row__edit">
                 <el-input
+                  ref="renameInputRef"
                   v-model="editingTitle"
                   maxlength="255"
                   :aria-label="t('projects.projectName')"
                   @keyup.enter="saveRename(project)"
-                  @keyup.esc="cancelRename"
+                  @keydown.esc.stop="cancelRename"
                 />
                 <div class="project-row__edit-actions">
                   <el-button
@@ -226,7 +250,12 @@ const confirmDelete = async (project: Project) => {
                   >
                     {{ t('projects.save') }}
                   </el-button>
-                  <el-button size="small" :icon="Close" @click="cancelRename">
+                  <el-button
+                    size="small"
+                    :icon="Close"
+                    :disabled="savingProjectId === project.id"
+                    @click="cancelRename"
+                  >
                     {{ t('projects.cancel') }}
                   </el-button>
                 </div>
@@ -252,6 +281,7 @@ const confirmDelete = async (project: Project) => {
                   size="small"
                   text
                   type="primary"
+                  :disabled="deletingProjectId === project.id"
                   @click="handleSelect(project)"
                 >
                   {{ t('projects.switchTo') }}
@@ -260,6 +290,7 @@ const confirmDelete = async (project: Project) => {
                   size="small"
                   text
                   :icon="EditPen"
+                  :disabled="deletingProjectId === project.id"
                   :aria-label="`${t('projects.rename')} ${project.title}`"
                   @click="startRename(project)"
                 >
@@ -284,7 +315,7 @@ const confirmDelete = async (project: Project) => {
     </div>
 
     <template #footer>
-      <el-button @click="dialogVisible = false">{{ t('projects.cancel') }}</el-button>
+      <el-button @click="dialogVisible = false">{{ t('projects.close') }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -400,7 +431,7 @@ const confirmDelete = async (project: Project) => {
   gap: 4px;
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767.98px) {
   .project-row {
     flex-direction: column;
     align-items: stretch;

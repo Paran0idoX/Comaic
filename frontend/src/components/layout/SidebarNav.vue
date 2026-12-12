@@ -133,22 +133,29 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
         </RouterLink>
       </el-tooltip>
 
-      <button
+      <el-tooltip
         v-if="!inDrawer"
-        type="button"
-        class="sidebar-nav__collapse-btn"
-        :aria-label="isCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')"
-        :aria-expanded="!isCollapsed"
-        @click="emit('toggle-collapse')"
+        :content="t('shell.expandSidebar')"
+        placement="right"
+        :disabled="!isCollapsed"
+        :show-after="180"
       >
-        <el-icon class="sidebar-nav__icon" aria-hidden="true">
-          <Expand v-if="isCollapsed" />
-          <Fold v-else />
-        </el-icon>
-        <span v-if="!isCollapsed" class="sidebar-nav__collapse-text">
-          {{ t('shell.collapseSidebar') }}
-        </span>
-      </button>
+        <button
+          type="button"
+          class="sidebar-nav__collapse-btn"
+          :aria-label="isCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')"
+          :aria-expanded="!isCollapsed"
+          @click="emit('toggle-collapse')"
+        >
+          <el-icon class="sidebar-nav__icon" aria-hidden="true">
+            <Expand v-if="isCollapsed" />
+            <Fold v-else />
+          </el-icon>
+          <span v-if="!isCollapsed" class="sidebar-nav__collapse-text">
+            {{ t('shell.collapseSidebar') }}
+          </span>
+        </button>
+      </el-tooltip>
     </div>
   </nav>
 </template>
@@ -157,15 +164,10 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
 .sidebar-nav {
   display: flex;
   flex-direction: column;
-  height: 100%;
-  min-height: 100dvh;
+  min-height: 100%;
   padding: 14px 10px 12px;
   background: var(--c-rail-bg);
   color: var(--c-ink-secondary);
-}
-
-.sidebar-nav.is-drawer {
-  min-height: 100%;
 }
 
 .sidebar-nav__brand {

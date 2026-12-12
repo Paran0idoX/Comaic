@@ -86,10 +86,6 @@ const iconComponent = computed(() => {
   color: currentColor;
 }
 
-.job-status-badge--sm .job-status-badge__icon {
-  font-size: 13px;
-}
-
 /* 运行中状态使用 8px 蓝色脉动圆点，prefers-reduced-motion 下保持静态。 */
 .job-status-badge__dot {
   position: relative;

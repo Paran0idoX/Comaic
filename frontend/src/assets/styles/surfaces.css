@@ -219,7 +219,7 @@ a {
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 1023px) {
+@media (max-width: 1023.98px) {
   .page-header {
     flex-direction: column;
   }

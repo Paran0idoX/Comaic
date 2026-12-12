@@ -25,10 +25,10 @@ export const buildWorkflowLocation = (
   return { path, query }
 }
 
-/** 构造系统设置入口链接，在非设置页进入时附带 return_to 以便后续一键返回。 */
+/** 构造系统设置入口链接，在非设置页进入时附带 return_to 以便后续一键返回；已在设置页时保留当前 tab 与 return_to。 */
 export const buildSettingsLocation = (currentPath: string, currentFullPath: string): RouteLocationRaw => {
   if (currentPath === '/settings') {
-    return { path: '/settings' }
+    return currentFullPath || { path: '/settings' }
   }
   return {
     path: '/settings',
@@ -47,6 +47,13 @@ export const buildProjectSwitchQuery = (
   const tab = currentQuery.tab
   if (currentPath !== '/outline' && typeof tab === 'string' && tab.length > 0) {
     query.tab = tab
+  }
+  if (currentPath === '/settings') {
+    const returnTo = currentQuery.return_to
+    if (typeof returnTo === 'string' && returnTo.length > 0) {
+      query.return_to = returnTo
+    }
+    return query
   }
   if (nextProjectId !== null) {
     query.project_id = String(nextProjectId)

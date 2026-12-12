@@ -214,7 +214,11 @@ test('shellNavigation 正确构造工序继承路由与项目切换 query', () =
     path: '/settings',
     query: { return_to: '/scripts?project_id=1' },
   })
-  assert.deepEqual(nav.buildSettingsLocation('/settings', '/settings?tab=api'), {
+  assert.equal(
+    nav.buildSettingsLocation('/settings', '/settings?tab=api&return_to=%2Fscripts%3Fproject_id%3D1'),
+    '/settings?tab=api&return_to=%2Fscripts%3Fproject_id%3D1',
+  )
+  assert.deepEqual(nav.buildSettingsLocation('/settings', ''), {
     path: '/settings',
   })
 
@@ -233,6 +237,16 @@ test('shellNavigation 正确构造工序继承路由与项目切换 query', () =
     nav.buildProjectSwitchQuery('/outline', { project_id: '1', tab: 'characters' }, 2, 22),
     { project_id: '2' },
   )
+  // 设置页切项目保留 tab 与 return_to，不向设置页注入无关 project_id
+  assert.deepEqual(
+    nav.buildProjectSwitchQuery(
+      '/settings',
+      { tab: 'api', return_to: '/scripts?project_id=1' },
+      2,
+      22,
+    ),
+    { tab: 'api', return_to: '/scripts?project_id=1' },
+  )
 })
 
 test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通道识别与行内暂停防重入', async () => {
@@ -241,6 +255,7 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
   const workspaceActivity = loader.load('utils/workspaceActivity.ts')
 
   let refreshCalls = 0
+  const clearFinishedCalls = []
   const suspended = []
   const refreshedJobs = []
   const messages = []
@@ -250,7 +265,17 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
   }
 
   const jobRecords = vue.reactive({
-    501: { job: { id: 501, lane: 'render', cancel_requested: false, status: 'running' } },
+    501: { job: { id: 501, lane: 'render', cancel_requested: false, status: 'running', error_code: null } },
+    502: {
+      job: {
+        id: 502,
+        lane: 'llm',
+        cancel_requested: false,
+        status: 'failed',
+        error_code: 'llm.timeout',
+        error_params: {},
+      },
+    },
   })
   const activities = vue.ref([
     {
@@ -264,9 +289,31 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
       jobId: 501,
       updatedAt: '2026-10-01T00:00:00Z',
     },
+    {
+      id: 'script-12',
+      kind: 'script',
+      label: '#12',
+      status: 'failed',
+      progress: 30,
+      route: '/scripts?project_id=1&script_task_id=12',
+      projectId: 1,
+      jobId: 502,
+      updatedAt: '2026-10-01T00:01:00Z',
+    },
+    {
+      id: 'ref-9',
+      kind: 'referenceImage',
+      label: '#9',
+      status: 'succeeded',
+      progress: 100,
+      route: '/visual-settings?project_id=2&reference_task_id=9',
+      projectId: 2,
+      jobId: 503,
+      updatedAt: '2026-10-01T00:02:00Z',
+    },
   ])
   const selectedProjectId = vue.ref(1)
-  const projects = vue.ref([{ id: 1, title: '甲' }])
+  const projects = vue.ref([{ id: 1, title: '甲' }, { id: 2, title: '乙' }])
 
   const comp = compileSfcSetup('components/jobs/JobActivityDrawer.vue', {
     '@element-plus/icons-vue': {},
@@ -276,7 +323,12 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
         error: (msg) => messages.push({ type: 'error', msg }),
       },
     },
-    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    'vue-i18n': {
+      useI18n: () => ({
+        locale: vue.ref('zh'),
+        t: (k) => (k === 'backendErrors.llm.timeout' ? '模型请求超时' : k),
+      }),
+    },
     'vue-router': { useRouter: () => ({ push: async () => {} }) },
     '@/api/errors': { apiErrorMessage: (err, _t, fallback) => err?.code || fallback },
     '@/components/jobs/JobProgressBar.vue': {},
@@ -291,7 +343,9 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
         refreshActivities: async () => {
           refreshCalls += 1
         },
-        clearFinished: () => {},
+        clearFinished: (projectId) => {
+          clearFinishedCalls.push(projectId)
+        },
       }),
     },
     '@/stores/jobs': {
@@ -339,8 +393,37 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
     assert.deepEqual(refreshedJobs, [501])
     assert.equal(messages[messages.length - 1].type, 'error')
 
-    // 清空选中项目时，当前项目筛选自动回退为全部项目
+    // 失败任务显示本地化错误码译文，空时间安全降级为 '-'
+    assert.equal(state.failureMessage(activities.value[1]), '模型请求超时')
+    assert.equal(state.failureMessage(activities.value[0]), null)
+    assert.equal(state.formatUpdatedAt(''), '-')
+
+    // 当前项目筛选下，仅当当前项目存在已完成任务时才显示清除按钮，且清理按当前范围传参
+    assert.equal(state.hasCompleted.value, true)
+    state.handleClearFinished()
+    assert.deepEqual(clearFinishedCalls, [null])
+
     state.scopeFilter.value = 'current'
+    assert.equal(state.hasCompleted.value, false)
+    activities.value = [
+      ...activities.value,
+      {
+        id: 'ref-10',
+        kind: 'referenceImage',
+        label: '#10',
+        status: 'succeeded',
+        progress: 100,
+        route: '/visual-settings?project_id=1&reference_task_id=10',
+        projectId: 1,
+        jobId: 504,
+        updatedAt: '2026-10-01T00:03:00Z',
+      },
+    ]
+    assert.equal(state.hasCompleted.value, true)
+    state.handleClearFinished()
+    assert.deepEqual(clearFinishedCalls, [null, 1])
+
+    // 清空选中项目时，当前项目筛选自动回退为全部项目
     selectedProjectId.value = null
     await flush()
     assert.equal(state.scopeFilter.value, 'all')
@@ -360,7 +443,9 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
   const updated = []
   const deleted = []
   const clearedProjectIds = []
+  const errorMessages = []
   let refreshForceCalls = 0
+  let failNextRefresh = false
   let confirmShouldResolve = true
 
   const projects = vue.ref([
@@ -373,7 +458,10 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
   const comp = compileSfcSetup('components/layout/ProjectManagerDialog.vue', {
     '@element-plus/icons-vue': {},
     'element-plus': {
-      ElMessage: { success: () => {}, error: () => {} },
+      ElMessage: {
+        success: () => {},
+        error: (msg) => errorMessages.push(msg),
+      },
       ElMessageBox: {
         confirm: () => (confirmShouldResolve ? Promise.resolve() : Promise.reject('cancel')),
       },
@@ -402,6 +490,10 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
         loadingProjects,
         refreshProjects: async (opts = {}) => {
           if (opts.force) refreshForceCalls += 1
+          if (failNextRefresh) {
+            failNextRefresh = false
+            throw new Error('network')
+          }
         },
         clearLastScriptTaskId: (id) => clearedProjectIds.push(id),
       }),
@@ -442,12 +534,15 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
     await state.confirmDelete(projects.value[0])
     assert.deepEqual(deleted, [])
 
-    // 确认删除后清理该项目的脚本任务记忆并通知父级
+    // 确认删除后即使后续 refreshProjects 暂时失败，也不应误报删除失败或漏发 deleted 事件
     confirmShouldResolve = true
+    failNextRefresh = true
     await state.confirmDelete(projects.value[0])
     assert.deepEqual(deleted, [1])
     assert.deepEqual(clearedProjectIds, [1])
     assert.ok(emitted.some(([ev, payload]) => ev === 'deleted' && payload === 1))
+    assert.deepEqual(errorMessages, ['projects.loadError'])
+    assert.equal(state.formatUpdatedAt(''), '-')
   } finally {
     scope.stop()
   }
@@ -592,6 +687,12 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
     await flush()
     assert.deepEqual(recorded, [[1, 15]])
 
+    // 缺少显式 project_id 时切换 selectedProjectId 不得将旧任务串写到新项目
+    route.query = { script_task_id: '77' }
+    selectedProjectId.value = 2
+    await flush()
+    assert.deepEqual(recorded, [[1, 15]])
+
     // 正常访问下游页更新记忆
     route.path = '/image-specs'
     route.query = { project_id: '1', script_task_id: '18' }
@@ -604,6 +705,93 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
   }
 })
 
+test('activityCenter.clearFinished 按项目范围只清理目标项目已完成任务，传 null 时清理全部', () => {
+  const storage = makeStorage()
+  const jobsRecords = vue.ref({
+    10: {
+      job: {
+        id: 10,
+        kind: 'reference_generation',
+        lane: 'render',
+        project_id: 1,
+        target_type: 'reference_generation_task',
+        target_id: 100,
+        status: 'succeeded',
+        cancel_requested: false,
+        error_code: null,
+        error_params: {},
+        attempt: 1,
+        started_at: '2026-10-01T00:00:00Z',
+        finished_at: '2026-10-01T00:01:00Z',
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:01:00Z',
+      },
+      events: [],
+      lastSeq: 1,
+      lastProgress: null,
+      connectionState: 'closed',
+      streamError: null,
+      doneReceived: true,
+    },
+    20: {
+      job: {
+        id: 20,
+        kind: 'reference_generation',
+        lane: 'render',
+        project_id: 2,
+        target_type: 'reference_generation_task',
+        target_id: 200,
+        status: 'succeeded',
+        cancel_requested: false,
+        error_code: null,
+        error_params: {},
+        attempt: 1,
+        started_at: '2026-10-01T00:00:00Z',
+        finished_at: '2026-10-01T00:02:00Z',
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:02:00Z',
+      },
+      events: [],
+      lastSeq: 1,
+      lastProgress: null,
+      connectionState: 'closed',
+      streamError: null,
+      doneReceived: true,
+    },
+  })
+  const loader = createSrcLoader(
+    {
+      '@/api/scripts': {},
+      '@/api/references': {},
+      '@/api/imageGeneration': {},
+      '@/api/imageSpecs': {},
+      '@/api/consistencyEvaluation': {},
+      '@/stores/jobs': {
+        useJobsStore: () => ({
+          records: jobsRecords,
+          fetchActiveJobs: async () => [],
+          getJobRecord: (id) => jobsRecords.value[id] ?? null,
+          refreshJob: async () => null,
+        }),
+      },
+    },
+    { localStorage: storage.api },
+  )
+  const store = loader.load('stores/activityCenter.ts').useActivityCenterStore()
+  assert.equal(store.activities.value.length, 2)
+
+  // 只清理项目 1 的已完成任务，保留项目 2
+  store.clearFinished(1)
+  assert.deepEqual(
+    store.activities.value.map((item) => item.projectId),
+    [2],
+  )
+
+  // 不传参时清理剩余全部已完成任务
+  store.clearFinished()
+  assert.equal(store.activities.value.length, 0)
+})
+
 test('Phase 1 外壳与视觉红线结构自检：无 KeepAlive、无 legacy CSS 变量、无系统 Emoji、整轨渐变进度条', () => {
   const appShellSource = fs.readFileSync(path.join(SRC_ROOT, 'components/layout/AppShell.vue'), 'utf8')
   const sidebarSource = fs.readFileSync(path.join(SRC_ROOT, 'components/layout/SidebarNav.vue'), 'utf8')
@@ -611,20 +799,27 @@ test('Phase 1 外壳与视觉红线结构自检：无 KeepAlive、无 legacy CSS
   const progressSource = fs.readFileSync(path.join(SRC_ROOT, 'components/jobs/JobProgressBar.vue'), 'utf8')
   const mainSource = fs.readFileSync(path.join(SRC_ROOT, 'main.ts'), 'utf8')
 
-  // AppShell 无 KeepAlive，有 skip-link，同步 html lang
+  // AppShell 无 KeepAlive，有 skip-link，同步 html lang，移动端抽屉仅在 isMobile 挂载
   assert.doesNotMatch(appShellSource, /<KeepAlive/i)
   assert.match(appShellSource, /class="skip-link"/)
   assert.match(appShellSource, /document\.documentElement\.lang/)
+  assert.match(appShellSource, /<el-drawer[\s\S]*?v-if="isMobile"/)
+
+  // element-overrides.css 不破坏全屏对话窗且仅对左右抽屉设置 100dvh
+  const overridesSource = fs.readFileSync(path.join(SRC_ROOT, 'assets/styles/element-overrides.css'), 'utf8')
+  assert.match(overridesSource, /\.el-dialog:not\(\.is-fullscreen\)/)
+  assert.match(overridesSource, /\.el-drawer\.ltr,\s*\.el-drawer\.rtl/)
 
   // SidebarNav 使用 RouterLink 而非 el-menu，覆盖 01-05 与 settings
   assert.doesNotMatch(sidebarSource, /<el-menu/i)
   assert.match(sidebarSource, /<RouterLink/)
   assert.match(sidebarSource, /\/settings/)
 
-  // TopBar 承载唯一 h1，移除 local 标签与重复设置按钮
+  // TopBar 承载唯一 h1，移除 local 标签与重复设置按钮，空列表不重复渲染管理项目按钮
   assert.match(topBarSource, /<h1\b/)
   assert.doesNotMatch(topBarSource, /app\.env/)
   assert.doesNotMatch(topBarSource, /router\.push\('\/settings'\)/)
+  assert.equal((topBarSource.match(/openProjectManager/g) ?? []).length, 2)
 
   // JobProgressBar 使用整轨定锚 clip-path 与 ARIA progressbar
   assert.match(progressSource, /role="progressbar"/)

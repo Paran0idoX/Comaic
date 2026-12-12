@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
@@ -13,7 +12,6 @@ import { positiveId } from '@/utils/workspaceActivity'
 const route = useRoute()
 const { locale, t } = useI18n()
 const projectContext = useProjectContextStore()
-const { selectedProjectId } = storeToRefs(projectContext)
 
 // 路由 meta 中的标题用于顶部栏渲染页面唯一 <h1>。
 const pageTitle = computed(() => t(String(route.meta.titleKey ?? 'routeTitles.outline')))
@@ -56,8 +54,8 @@ const syncViewportMedia = () => {
 
 onMounted(() => {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-  mobileMedia = window.matchMedia('(max-width: 767px)')
-  compactMedia = window.matchMedia('(min-width: 768px) and (max-width: 1279px)')
+  mobileMedia = window.matchMedia('(max-width: 767.98px)')
+  compactMedia = window.matchMedia('(min-width: 768px) and (max-width: 1279.98px)')
   syncViewportMedia()
   mobileMedia.addEventListener('change', syncViewportMedia)
   compactMedia.addEventListener('change', syncViewportMedia)
@@ -86,19 +84,18 @@ watch(
   },
 )
 
-// 记录用户在各脚本下游工作台最近操作的 script_task_id，跨页自动继承。
+// 仅在路由显式携带 project_id 与 script_task_id 时记录上下文，避免切换 selectedProjectId 时串写旧项目任务。
 watch(
   () => [
     route.path,
     route.query.project_id,
     route.query.script_task_id,
     route.query.activity_legacy,
-    selectedProjectId.value,
   ],
-  ([path, rawProjectId, rawScriptTaskId, legacyFlag, currentProjectId]) => {
+  ([path, rawProjectId, rawScriptTaskId, legacyFlag]) => {
     if (typeof path !== 'string' || !isScriptTaskRoute(path)) return
     if (legacyFlag === '1') return
-    const projectId = positiveId(rawProjectId) ?? positiveId(currentProjectId)
+    const projectId = positiveId(rawProjectId)
     const scriptTaskId = positiveId(rawScriptTaskId)
     if (projectId !== null && scriptTaskId !== null) {
       projectContext.setLastScriptTaskId(projectId, scriptTaskId)
@@ -139,11 +136,13 @@ watch(
     </div>
 
     <el-drawer
+      v-if="isMobile"
       v-model="mobileDrawerOpen"
       direction="ltr"
       size="260px"
       :with-header="false"
       append-to-body
+      destroy-on-close
       class="app-shell__mobile-drawer"
       :aria-label="t('shell.primaryNav')"
     >
@@ -203,13 +202,13 @@ watch(
   outline: none;
 }
 
-@media (max-width: 1023px) {
+@media (max-width: 1023.98px) {
   .app-shell__content {
     padding: 16px;
   }
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767.98px) {
   .app-shell__content {
     padding: 12px;
   }

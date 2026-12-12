@@ -72,9 +72,12 @@ const totalVisibleCount = computed(
     grouped.value.completed.length,
 )
 
-const hasCompleted = computed(() =>
-  activityCenter.activities.some((item) => normalizeJobUiStatus(item.status) === 'succeeded'),
-)
+const hasCompleted = computed(() => grouped.value.completed.length > 0)
+
+const handleClearFinished = () => {
+  const scopeProjectId = scopeFilter.value === 'current' ? selectedProjectId.value : null
+  activityCenter.clearFinished(scopeProjectId)
+}
 
 const sections = computed(() =>
   [
@@ -141,7 +144,19 @@ const projectName = (projectId: number | null) =>
   projects.value.find((project) => project.id === projectId)?.title ??
   t('activityCenter.projectUnknown')
 
+const failureMessage = (activity: WorkspaceActivity): string | null => {
+  if (normalizeJobUiStatus(activity.status) !== 'failed' || activity.jobId === undefined) {
+    return null
+  }
+  const job = jobsStore.getJobRecord(activity.jobId)?.job
+  if (!job?.error_code) return null
+  const key = `backendErrors.${job.error_code}`
+  const translated = t(key, job.error_params ?? {})
+  return translated !== key ? translated : null
+}
+
 const formatUpdatedAt = (value: string) => {
+  if (!value) return '-'
   const normalized =
     value.endsWith('Z') || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`
   return formatLocalDateTime(normalized, locale.value)
@@ -160,11 +175,41 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
   >
     <template #header>
       <div class="job-drawer__header">
-        <div class="job-drawer__heading">
-          <h2 class="job-drawer__title">{{ t('activityCenter.title') }}</h2>
-          <p class="job-drawer__subtitle">{{ t('activityCenter.description') }}</p>
+        <h2 class="job-drawer__title">{{ t('activityCenter.title') }}</h2>
+        <p class="job-drawer__subtitle">{{ t('activityCenter.description') }}</p>
+      </div>
+    </template>
+
+    <div class="job-drawer__body">
+      <div class="job-drawer__toolbar">
+        <div class="job-drawer__toolbar-left">
+          <div class="scope-filter" role="group" :aria-label="t('activityCenter.title')">
+            <button
+              type="button"
+              class="scope-filter__btn"
+              :class="{ 'is-active': scopeFilter === 'all' }"
+              :aria-pressed="scopeFilter === 'all'"
+              @click="scopeFilter = 'all'"
+            >
+              {{ t('jobs.filters.all') }}
+            </button>
+            <button
+              type="button"
+              class="scope-filter__btn"
+              :class="{ 'is-active': scopeFilter === 'current' }"
+              :aria-pressed="scopeFilter === 'current'"
+              :disabled="selectedProjectId === null"
+              @click="scopeFilter = 'current'"
+            >
+              {{ t('jobs.filters.currentProject') }}
+            </button>
+          </div>
+          <span v-if="totalVisibleCount > 0" class="count-pill tabular">
+            {{ totalVisibleCount }}
+          </span>
         </div>
-        <div class="job-drawer__header-actions">
+
+        <div class="job-drawer__toolbar-actions">
           <el-button
             link
             :icon="Refresh"
@@ -178,40 +223,11 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
             link
             type="danger"
             :icon="Delete"
-            @click="activityCenter.clearFinished"
+            @click="handleClearFinished"
           >
             {{ t('activityCenter.clearFinished') }}
           </el-button>
         </div>
-      </div>
-    </template>
-
-    <div class="job-drawer__body">
-      <div class="job-drawer__toolbar">
-        <div class="scope-filter" role="group" :aria-label="t('activityCenter.title')">
-          <button
-            type="button"
-            class="scope-filter__btn"
-            :class="{ 'is-active': scopeFilter === 'all' }"
-            :aria-pressed="scopeFilter === 'all'"
-            @click="scopeFilter = 'all'"
-          >
-            {{ t('jobs.filters.all') }}
-          </button>
-          <button
-            type="button"
-            class="scope-filter__btn"
-            :class="{ 'is-active': scopeFilter === 'current' }"
-            :aria-pressed="scopeFilter === 'current'"
-            :disabled="selectedProjectId === null"
-            @click="scopeFilter = 'current'"
-          >
-            {{ t('jobs.filters.currentProject') }}
-          </button>
-        </div>
-        <span v-if="totalVisibleCount > 0" class="count-pill tabular">
-          {{ totalVisibleCount }}
-        </span>
       </div>
 
       <el-empty
@@ -258,6 +274,10 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
                     </span>
                   </div>
 
+                  <div v-if="failureMessage(activity)" class="job-card__error">
+                    {{ failureMessage(activity) }}
+                  </div>
+
                   <div v-if="activity.refreshFailed" class="job-card__warning">
                     {{ t('activityCenter.refreshFailed') }}
                   </div>
@@ -300,14 +320,8 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
 <style scoped>
 .job-drawer__header {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 12px;
-  width: 100%;
-}
-
-.job-drawer__heading {
+  flex-direction: column;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -320,17 +334,11 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
 }
 
 .job-drawer__subtitle {
-  margin: 4px 0 0;
+  margin: 0;
   color: var(--c-ink-muted);
   font-size: 12px;
   font-weight: 400;
   line-height: 1.45;
-}
-
-.job-drawer__header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .job-drawer__body {
@@ -343,7 +351,20 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.job-drawer__toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.job-drawer__toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .scope-filter {
@@ -520,6 +541,12 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
 
 .job-card__sep {
   color: var(--c-border-strong);
+}
+
+.job-card__error {
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .job-card__warning {

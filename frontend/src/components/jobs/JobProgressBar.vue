@@ -43,7 +43,7 @@ const progressCssValue = computed(() => `${resolvedPercentage.value ?? 0}%`)
       aria-valuemax="100"
       :aria-valuenow="resolvedPercentage !== null ? resolvedPercentage : undefined"
       :aria-label="label"
-      :style="{ height: `${Math.max(2, height)}px` }"
+      :style="{ height: `${Math.max(2, Number.isFinite(height) ? height : 3)}px` }"
     >
       <div
         class="job-progress__fill"

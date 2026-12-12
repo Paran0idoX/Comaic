@@ -1284,6 +1284,9 @@ watch(selectedProjectId, () => {
 watch(selectedTaskId, () => {
   characters.value = []
   scenes.value = []
+  if (selectedProjectId.value !== null && selectedTaskId.value !== null) {
+    projectContext.setLastScriptTaskId?.(selectedProjectId.value, selectedTaskId.value)
+  }
   void loadTaskVisuals()
 })
 watch(activeBibleTab, (tab) => {

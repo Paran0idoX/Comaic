@@ -183,9 +183,13 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     ].slice(0, MAX_ACTIVITIES)
   }
 
-  const clearFinished = () => {
+  const clearFinished = (projectId: number | null = null) => {
     // 必须先对当前派生列表拍快照，避免先修改 dismissedJobIds 导致旧本地快照回退为非 succeeded 而漏清。
-    const finished = activities.value.filter((item) => item.status === 'succeeded')
+    const matchesProject = (item: WorkspaceActivity) =>
+      projectId === null || item.projectId === projectId
+    const finished = activities.value.filter(
+      (item) => item.status === 'succeeded' && matchesProject(item),
+    )
     const finishedJobIds = finished
       .map((item) => item.jobId)
       .filter((id): id is number => id !== undefined)
@@ -194,7 +198,7 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       dismissedJobIds.value = [...new Set([...dismissedJobIds.value, ...finishedJobIds])]
     }
     storedActivities.value = storedActivities.value.filter(
-      (item) => item.status !== 'succeeded' && !finishedIds.has(item.id),
+      (item) => !(item.status === 'succeeded' && matchesProject(item)) && !finishedIds.has(item.id),
     )
   }
 

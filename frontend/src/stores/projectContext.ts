@@ -152,25 +152,29 @@ export const useProjectContextStore = defineStore('projectContext', () => {
     return refreshPromise
   }
 
-  watch(selectedProjectId, (projectId) => {
-    try {
-      if (typeof localStorage === 'undefined') return
-      if (projectId === null) {
-        localStorage.removeItem(STORAGE_KEY)
-        return
+  watch(
+    selectedProjectId,
+    (projectId) => {
+      try {
+        if (typeof localStorage === 'undefined') return
+        if (projectId === null) {
+          localStorage.removeItem(STORAGE_KEY)
+          return
+        }
+        localStorage.setItem(STORAGE_KEY, String(projectId))
+      } catch {
+        // 忽略本地存储写入失败。
       }
-      localStorage.setItem(STORAGE_KEY, String(projectId))
-    } catch {
-      // 忽略本地存储写入失败。
-    }
-  })
+    },
+    { flush: 'sync' },
+  )
 
   watch(
     scriptTaskByProject,
     (value) => {
       writeSavedScriptTasks(value)
     },
-    { deep: true },
+    { deep: true, flush: 'sync' },
   )
 
   return {

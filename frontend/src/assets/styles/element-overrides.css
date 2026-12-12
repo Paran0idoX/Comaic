@@ -61,7 +61,10 @@
 
 .ai-gradient-button.el-button.is-disabled,
 .ai-gradient-button.el-button.is-disabled:hover,
-.ai-gradient-button.el-button.is-disabled:focus-visible {
+.ai-gradient-button.el-button.is-disabled:focus-visible,
+.ai-gradient-button.el-button:disabled,
+.ai-gradient-button.el-button:disabled:hover,
+.ai-gradient-button.el-button:disabled:focus-visible {
   border-color: var(--c-border);
   background: var(--c-disabled-bg);
   color: var(--c-disabled-fg);
@@ -119,17 +122,28 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* 对话框与抽屉统一使用 100dvh、防滚动穿透与顶部锚点留白。 */
+/* 对话框与抽屉统一使用 100dvh、防滚动穿透与顶部锚点留白；全屏灯箱对话窗单独保持 100dvh 无外边距。 */
 .el-dialog {
   display: flex;
   flex-direction: column;
+  overscroll-behavior: contain;
+}
+
+.el-dialog:not(.is-fullscreen) {
   max-height: calc(100dvh - 48px);
   margin-top: 24px !important;
   margin-bottom: 24px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-overlay);
-  overscroll-behavior: contain;
+}
+
+.el-dialog.is-fullscreen {
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0 !important;
+  border: 0;
+  border-radius: 0;
 }
 
 .el-dialog__header,
@@ -148,10 +162,16 @@
 }
 
 .el-drawer {
-  height: 100dvh;
   max-height: 100dvh;
   box-shadow: var(--shadow-overlay);
   overscroll-behavior: contain;
+}
+
+/* 覆盖 Element Plus .el-drawer.ltr/.rtl 的 height: 100%，避免破坏 ttb/btt 方向抽屉尺寸。 */
+.el-drawer.ltr,
+.el-drawer.rtl {
+  height: 100dvh;
+  max-height: 100dvh;
 }
 
 .el-drawer__header {
@@ -205,8 +225,8 @@
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 767px) {
-  .el-dialog {
+@media (max-width: 767.98px) {
+  .el-dialog:not(.is-fullscreen) {
     width: calc(100vw - 24px) !important;
     max-height: calc(100dvh - 24px) !important;
     margin: 12px auto !important;
