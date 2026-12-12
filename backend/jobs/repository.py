@@ -123,14 +123,14 @@ class JobRepository:
                 self.session.refresh(job)
             return job
         except IntegrityError as exc:
+            if commit:
+                self.session.rollback()
             is_active_conflict = "active_key" in str(exc.orig or exc).lower()
             if not is_active_conflict:
                 try:
                     is_active_conflict = self.get_active_job(target_type, target_id) is not None
                 except Exception:
                     is_active_conflict = False
-            if commit:
-                self.session.rollback()
             if is_active_conflict:
                 raise AppError(
                     code="job.already_active",

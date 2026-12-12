@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import time
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
@@ -45,13 +46,29 @@ class ConsistencyEvaluationRepository:
         self.session = session
 
     def get_config(self) -> ConsistencyEvaluationConfig:
+        """读取或幂等初始化全局一致性阈值单例，并发首次写入冲突时回滚重读。"""
+
         config = self.session.get(ConsistencyEvaluationConfig, 1)
-        if config is None:
-            config = ConsistencyEvaluationConfig(id=1)
-            self.session.add(config)
-            self.session.commit()
-            self.session.refresh(config)
-        return config
+        if config is not None:
+            return config
+        for attempt in range(5):
+            try:
+                config = ConsistencyEvaluationConfig(id=1)
+                self.session.add(config)
+                self.session.commit()
+                self.session.refresh(config)
+                return config
+            except (IntegrityError, OperationalError):
+                self.session.rollback()
+                config = self.session.get(ConsistencyEvaluationConfig, 1)
+                if config is not None:
+                    return config
+                if attempt == 4:
+                    raise
+                # 释放刚打开的只读快照再退避重试，避免下次写触发 SQLite WAL 读转写锁冲突。
+                self.session.rollback()
+                time.sleep(0.01 * (attempt + 1))
+        raise RuntimeError("Failed to initialize ConsistencyEvaluationConfig")
 
     def update_config(self, **values: float) -> ConsistencyEvaluationConfig:
         config = self.get_config()
@@ -116,47 +133,69 @@ class ConsistencyEvaluationRepository:
         metric_version: str,
         commit: bool = True,
     ) -> ConsistencyEvaluationTask:
-        task = ConsistencyEvaluationTask(
-            batch_task_id=batch_task_id,
-            script_task_id=script_task_id,
-            status=ConsistencyEvaluationStatus.PENDING,
-            source_hash=source_hash,
-            thresholds=deepcopy(thresholds),
-            manifest=deepcopy(manifest),
-            metric_version=metric_version,
-            progress={"phase": "pending", "completed": 0},
-        )
-        try:
-            with self.session.begin_nested():
-                self.session.add(task)
-                self.session.flush()
-                for track in manifest["tracks"]:
-                    self.session.add(
-                        ConsistencyEvaluationTrack(
-                            evaluation_task_id=task.id,
-                            candidate_index=int(track["candidate_index"]),
-                            status=ConsistencyTrackStatus.PENDING,
-                            image_ids={
-                                str(image["page_id"]): image["image_id"]
-                                for image in track["images"]
-                            },
-                        )
-                    )
-                self.session.flush()
-            if commit:
-                self.session.commit()
-        except IntegrityError:
-            if commit:
-                self.session.rollback()
-            existing = self.find_same_evaluation(
+        """按输入快照幂等创建评测任务；commit=False 时保留外层事务边界由调用方统一回滚重试。"""
+
+        max_attempts = 5 if commit else 1
+        for attempt in range(max_attempts):
+            task = ConsistencyEvaluationTask(
                 batch_task_id=batch_task_id,
+                script_task_id=script_task_id,
+                status=ConsistencyEvaluationStatus.PENDING,
                 source_hash=source_hash,
+                thresholds=deepcopy(thresholds),
+                manifest=deepcopy(manifest),
                 metric_version=metric_version,
+                progress={"phase": "pending", "completed": 0},
             )
-            if existing is not None:
-                return existing
-            raise
-        return self.get_task(task.id)  # type: ignore[return-value]
+            try:
+                with self.session.begin_nested():
+                    self.session.add(task)
+                    self.session.flush()
+                    for track in manifest["tracks"]:
+                        self.session.add(
+                            ConsistencyEvaluationTrack(
+                                evaluation_task_id=task.id,
+                                candidate_index=int(track["candidate_index"]),
+                                status=ConsistencyTrackStatus.PENDING,
+                                image_ids={
+                                    str(image["page_id"]): image["image_id"]
+                                    for image in track["images"]
+                                },
+                            )
+                        )
+                    self.session.flush()
+                task_id = task.id
+                if commit:
+                    self.session.commit()
+                return self.get_task(task_id)  # type: ignore[return-value]
+            except IntegrityError:
+                if commit:
+                    self.session.rollback()
+                existing = self.find_same_evaluation(
+                    batch_task_id=batch_task_id,
+                    source_hash=source_hash,
+                    metric_version=metric_version,
+                )
+                if existing is not None:
+                    return existing
+                # commit=False 且外层快照陈旧查不到已提交行时，向上抛出由外层服务整事务回滚重试。
+                raise
+            except OperationalError:
+                if not commit:
+                    raise
+                self.session.rollback()
+                existing = self.find_same_evaluation(
+                    batch_task_id=batch_task_id,
+                    source_hash=source_hash,
+                    metric_version=metric_version,
+                )
+                if existing is not None:
+                    return existing
+                if attempt == max_attempts - 1:
+                    raise
+                self.session.rollback()
+                time.sleep(0.01 * (attempt + 1))
+        raise RuntimeError(f"Failed to create ConsistencyEvaluationTask for batch {batch_task_id}")
 
     def get_task(self, task_id: int) -> ConsistencyEvaluationTask | None:
         statement = (

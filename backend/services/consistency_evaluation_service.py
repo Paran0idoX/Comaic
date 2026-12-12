@@ -12,6 +12,8 @@ import shutil
 import time
 from typing import Any, Callable
 
+from sqlalchemy.exc import IntegrityError, OperationalError
+
 from backend.evaluation import REFERENCE_BASELINE_MODE
 from backend.config import get_settings
 from backend.evaluation.runtime import (
@@ -161,6 +163,7 @@ class ConsistencyEvaluationService:
         manifest = readiness["manifest"]
         source_hash = readiness["source_hash"]
         assert manifest is not None and source_hash is not None
+        self.repository.rollback()
         existing = self.repository.find_same_evaluation(
             batch_task_id=batch_task_id,
             source_hash=source_hash,
@@ -171,8 +174,11 @@ class ConsistencyEvaluationService:
                 ConsistencyEvaluationStatus.FAILED,
                 ConsistencyEvaluationStatus.SUSPENDED,
             }:
-                return self.repository.reset_failed_task(existing.id)
+                task_id = existing.id
+                self.repository.rollback()
+                return self.repository.reset_failed_task(task_id)
             return existing
+        self.repository.rollback()
         return self.repository.create_task(
             batch_task_id=batch_task_id,
             script_task_id=int(manifest["script_task_id"]),
@@ -200,73 +206,116 @@ class ConsistencyEvaluationService:
         source_hash = readiness["source_hash"]
         assert manifest is not None and source_hash is not None
         project_id = int(manifest["project_id"])
+        script_task_id = int(manifest["script_task_id"])
+        thresholds = manifest["thresholds"]
         job_repo = JobRepository(self.session)
-        try:
-            existing = self.repository.find_same_evaluation(
-                batch_task_id=batch_task_id,
-                source_hash=source_hash,
-                metric_version=METRIC_VERSION,
-            )
-            if existing is not None:
-                if existing.status == ConsistencyEvaluationStatus.SUCCEEDED:
+
+        # 结束 batch_readiness 留下的只读快照，避免 SQLite WAL 读转写升级触发 SQLITE_BUSY_SNAPSHOT。
+        self.repository.rollback()
+
+        for attempt in range(5):
+            try:
+                existing = self.repository.find_same_evaluation(
+                    batch_task_id=batch_task_id,
+                    source_hash=source_hash,
+                    metric_version=METRIC_VERSION,
+                )
+                if existing is not None:
+                    if existing.status == ConsistencyEvaluationStatus.SUCCEEDED:
+                        latest_job = job_repo.get_latest_job_for_target(
+                            JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                            existing.id,
+                        )
+                        return existing, latest_job, False
+                    task_id = existing.id
+                    # 先释放只读快照，再以 INSERT background_job 开写事务抢占 active_key，
+                    # 防止并发提交触发 SQLITE_BUSY_SNAPSHOT 并确保冲突严格返回 409。
+                    self.repository.rollback()
+                    job = job_repo.create_job(
+                        kind=JobKind.CONSISTENCY_EVALUATION,
+                        lane=JobLane.EVAL,
+                        project_id=project_id,
+                        target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                        target_id=task_id,
+                        params={"task_id": task_id},
+                        commit=False,
+                    )
+                    latest = self.repository.get_task(task_id)
+                    if latest is None:
+                        self.repository.rollback()
+                        continue
+                    if latest.status == ConsistencyEvaluationStatus.SUCCEEDED:
+                        self.repository.rollback()
+                        settled = self.get_task(task_id)
+                        latest_job = job_repo.get_latest_job_for_target(
+                            JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                            task_id,
+                        )
+                        return settled, latest_job, False
+                    if latest.status in {
+                        ConsistencyEvaluationStatus.FAILED,
+                        ConsistencyEvaluationStatus.SUSPENDED,
+                    }:
+                        self.repository.reset_failed_task(task_id, commit=False)
+                    job_id = job.id
+                    self.repository.commit()
+                    return self.get_task(task_id), job_repo.get_job(job_id), True
+
+                # 释放 find_same_evaluation 留下的只读快照，确保以干净写事务尝试插入任务。
+                self.repository.rollback()
+                task = self.repository.create_task(
+                    batch_task_id=batch_task_id,
+                    script_task_id=script_task_id,
+                    source_hash=source_hash,
+                    thresholds=thresholds,
+                    manifest=manifest,
+                    metric_version=METRIC_VERSION,
+                    commit=False,
+                )
+                if task.status == ConsistencyEvaluationStatus.SUCCEEDED:
                     latest_job = job_repo.get_latest_job_for_target(
                         JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
-                        existing.id,
+                        task.id,
                     )
-                    return existing, latest_job, False
-                if existing.status in {
+                    return task, latest_job, False
+                task_id = task.id
+                needs_reset = task.status in {
                     ConsistencyEvaluationStatus.FAILED,
                     ConsistencyEvaluationStatus.SUSPENDED,
-                }:
-                    task = self.repository.reset_failed_task(existing.id, commit=False)
-                else:
-                    task = existing
+                }
                 job = job_repo.create_job(
                     kind=JobKind.CONSISTENCY_EVALUATION,
                     lane=JobLane.EVAL,
                     project_id=project_id,
                     target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
-                    target_id=task.id,
-                    params={"task_id": task.id},
+                    target_id=task_id,
+                    params={"task_id": task_id},
                     commit=False,
                 )
+                if needs_reset:
+                    self.repository.reset_failed_task(task_id, commit=False)
+                job_id = job.id
                 self.repository.commit()
-                return self.get_task(task.id), job, True
-
-            task = self.repository.create_task(
-                batch_task_id=batch_task_id,
-                script_task_id=int(manifest["script_task_id"]),
-                source_hash=source_hash,
-                thresholds=manifest["thresholds"],
-                manifest=manifest,
-                metric_version=METRIC_VERSION,
-                commit=False,
-            )
-            if task.status == ConsistencyEvaluationStatus.SUCCEEDED:
-                latest_job = job_repo.get_latest_job_for_target(
-                    JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
-                    task.id,
-                )
-                return task, latest_job, False
-            if task.status in {
-                ConsistencyEvaluationStatus.FAILED,
-                ConsistencyEvaluationStatus.SUSPENDED,
-            }:
-                task = self.repository.reset_failed_task(task.id, commit=False)
-            job = job_repo.create_job(
-                kind=JobKind.CONSISTENCY_EVALUATION,
-                lane=JobLane.EVAL,
-                project_id=project_id,
-                target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
-                target_id=task.id,
-                params={"task_id": task.id},
-                commit=False,
-            )
-            self.repository.commit()
-            return self.get_task(task.id), job, True
-        except Exception:
-            self.repository.rollback()
-            raise
+                return self.get_task(task_id), job_repo.get_job(job_id), True
+            except AppError:
+                self.repository.rollback()
+                raise
+            except IntegrityError:
+                # 并发插入命中唯一键且外层事务处于旧快照时，整事务回滚后在新快照上重试收敛到 409/幂等。
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+            except OperationalError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                self.repository.rollback()
+                raise
+        raise RuntimeError(
+            f"Failed to submit consistency evaluation for batch {batch_task_id}"
+        )
 
     def get_task(self, task_id: int) -> ConsistencyEvaluationTask:
         task = self.repository.get_task(task_id)

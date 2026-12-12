@@ -17,6 +17,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.api.consistency_evaluation import router as consistency_router
@@ -39,6 +40,7 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ConsistencyEvaluationConfig,
     ConsistencyEvaluationTask,
     ConversationSession,
     GenerationRun,
@@ -1872,5 +1874,346 @@ def test_concurrent_consistency_evaluation_submit_returns_one_success_and_409_co
         err_outcomes = [item for item in outcomes if item[0] == "app_error"]
         assert len(ok_outcomes) == 1
         assert err_outcomes == [("app_error", (409, "job.already_active"))]
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_consistency_evaluation_get_config_race_recovers_safely(
+    tmp_path: Path,
+) -> None:
+    """并发首次读取 ConsistencyEvaluationConfig(id=1) 时，命中 IntegrityError 与 SQLITE_BUSY_SNAPSHOT 均须安全恢复。"""
+
+    from backend.repositories.consistency_evaluation_repository import (
+        ConsistencyEvaluationRepository,
+    )
+
+    # 1) 四线程确定性同时观察到 id=1 缺失，命中唯一键 IntegrityError 后全部返回同一单例配置。
+    engine1, factory1 = _file_session_factory(tmp_path, "concurrent-get-config-ie.sqlite3")
+    barrier1 = threading.Barrier(4)
+    try:
+        def _load_default(_idx: int) -> tuple[int, float]:
+            with factory1() as session:
+                orig_get = session.get
+                waited = [False]
+
+                def _synced_get(entity, ident, *args, **kwargs):
+                    value = orig_get(entity, ident, *args, **kwargs)
+                    if (
+                        entity is ConsistencyEvaluationConfig
+                        and ident == 1
+                        and value is None
+                        and not waited[0]
+                    ):
+                        waited[0] = True
+                        barrier1.wait(timeout=5.0)
+                    return value
+
+                session.get = _synced_get  # type: ignore[method-assign]
+                config = ConsistencyEvaluationRepository(session).get_config()
+                return (config.id, config.cids_cross_min)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_load_default, range(4)))
+
+        assert results == [(1, 0.45)] * 4
+        with factory1() as session:
+            rows = list(session.scalars(select(ConsistencyEvaluationConfig)))
+            assert len(rows) == 1 and rows[0].id == 1
+    finally:
+        engine1.dispose()
+
+    # 2) 两线程显式持有 SQLite WAL 只读快照（BEGIN）再初始化 id=1，后写入者必触发 SQLITE_BUSY_SNAPSHOT 并安全重读。
+    engine2, factory2 = _file_session_factory(tmp_path, "concurrent-get-config-wal.sqlite3")
+    barrier2 = threading.Barrier(2)
+    t0_committed = threading.Event()
+    try:
+        def _load_with_open_read(idx: int) -> tuple[int, float]:
+            with factory2() as session:
+                session.execute(text("BEGIN"))
+                orig_get = session.get
+                waited = [False]
+
+                def _synced_get(entity, ident, *args, **kwargs):
+                    value = orig_get(entity, ident, *args, **kwargs)
+                    if (
+                        entity is ConsistencyEvaluationConfig
+                        and ident == 1
+                        and value is None
+                        and not waited[0]
+                    ):
+                        waited[0] = True
+                        barrier2.wait(timeout=5.0)
+                        if idx == 1:
+                            assert t0_committed.wait(timeout=5.0)
+                    return value
+
+                session.get = _synced_get  # type: ignore[method-assign]
+                config = ConsistencyEvaluationRepository(session).get_config()
+                if idx == 0:
+                    t0_committed.set()
+                return (config.id, config.cids_cross_min)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            wal_results = list(pool.map(_load_with_open_read, range(2)))
+
+        assert wal_results == [(1, 0.45), (1, 0.45)]
+        with factory2() as session:
+            rows = list(session.scalars(select(ConsistencyEvaluationConfig)))
+            assert len(rows) == 1 and rows[0].id == 1
+    finally:
+        engine2.dispose()
+
+
+def test_concurrent_consistency_evaluation_submit_recovers_open_read_snapshot_and_stale_integrity_error(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """并发提交在持有 WAL 只读快照、commit=False 旧快照唯一冲突及并发重试 SUSPENDED 时均须稳定收敛为单成功+409。"""
+
+    from backend.repositories.consistency_evaluation_repository import (
+        ConsistencyEvaluationRepository,
+    )
+
+    # 1) 显式持有 BEGIN 只读快照，强制线程 0 先提交后再放行线程 1，验证不会因 SQLITE_BUSY_SNAPSHOT 报 500。
+    engine1, factory1 = _file_session_factory(tmp_path, "eval-submit-wal-snapshot.sqlite3")
+    ids1 = _seed_evaluation_project(factory1)
+    with factory1() as session:
+        ConsistencyEvaluationRepository(session).get_config()
+
+    barrier1 = threading.Barrier(2)
+    winner_committed = threading.Event()
+    orig_find = ConsistencyEvaluationRepository.find_same_evaluation
+
+    def _submit_with_open_read(idx: int) -> tuple[str, Any]:
+        with factory1() as session:
+            repo = ConsistencyEvaluationRepository(session)
+            synced = [False]
+
+            def _hooked_find(*args, **kwargs):
+                if not synced[0]:
+                    synced[0] = True
+                    session.execute(text("BEGIN"))
+                    value = orig_find(repo, *args, **kwargs)
+                    barrier1.wait(timeout=5.0)
+                    if idx == 1:
+                        assert winner_committed.wait(timeout=5.0)
+                    return value
+                return orig_find(repo, *args, **kwargs)
+
+            repo.find_same_evaluation = _hooked_find  # type: ignore[method-assign]
+            service = ConsistencyEvaluationService(
+                repo,
+                work_dir=tmp_path / "eval-work-1",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            try:
+                task, job, created = service.submit_task(ids1["batch_id"])
+                if idx == 0:
+                    winner_committed.set()
+                return ("ok", (task.id, job.id if job else None, created))
+            except AppError as exc:
+                return ("app_error", (exc.status_code, exc.code))
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes1 = list(pool.map(_submit_with_open_read, range(2)))
+
+        assert outcomes1[0][0] == "ok" and outcomes1[0][1][2] is True
+        assert outcomes1[1] == ("app_error", (409, "job.already_active"))
+        with factory1() as session:
+            assert len(list(session.scalars(select(ConsistencyEvaluationTask)))) == 1
+            assert len(list(session.scalars(select(BackgroundJob)))) == 1
+
+        # 2) 模拟 commit=False 命中真实 IntegrityError 后因外层旧快照导致 find_same_evaluation 返回 None：
+        #    submit_task 必须整事务回滚并在新快照上重试收敛为 409 job.already_active。
+        with factory1() as session:
+            repo = ConsistencyEvaluationRepository(session)
+            stale_calls = [0]
+
+            def _stale_then_fresh(*args, **kwargs):
+                stale_calls[0] += 1
+                # 第 1 次：submit_task 预检；第 2 次：create_task(commit=False) 捕获 IntegrityError 后的旧快照重读。
+                if stale_calls[0] <= 2:
+                    return None
+                return orig_find(repo, *args, **kwargs)
+
+            repo.find_same_evaluation = _stale_then_fresh  # type: ignore[method-assign]
+            service = ConsistencyEvaluationService(
+                repo,
+                work_dir=tmp_path / "eval-work-1",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            with pytest.raises(AppError) as stale_exc:
+                service.submit_task(ids1["batch_id"])
+            assert stale_exc.value.status_code == 409
+            assert stale_exc.value.code == "job.already_active"
+            assert stale_calls[0] >= 3
+
+        # 3) 已存在的 SUSPENDED 评测任务被两线程并发重试时，严格一个重置成功、另一个返回 409 job.already_active。
+        first_task_id, first_job_id, _ = outcomes1[0][1]
+        with factory1() as session:
+            job_repo = JobRepository(session)
+            claimed = job_repo.claim_next(JobLane.EVAL, owner_id="w1", lease_seconds=30.0)
+            assert claimed is not None and claimed.id == first_job_id
+            assert job_repo.finish_job(
+                first_job_id,
+                run_token=str(claimed.run_token),
+                status=JobStatus.SUSPENDED,
+            )
+            ConsistencyEvaluationRepository(session).update_task(
+                task_id=first_task_id,
+                status=ConsistencyEvaluationStatus.SUSPENDED,
+                progress={"phase": "suspended"},
+            )
+
+        barrier_retry = threading.Barrier(2)
+        retry_winner_done = threading.Event()
+
+        def _retry_suspended(idx: int) -> tuple[str, Any]:
+            with factory1() as session:
+                repo = ConsistencyEvaluationRepository(session)
+                synced = [False]
+
+                def _hooked_find(*args, **kwargs):
+                    if not synced[0]:
+                        synced[0] = True
+                        session.execute(text("BEGIN"))
+                        value = orig_find(repo, *args, **kwargs)
+                        barrier_retry.wait(timeout=5.0)
+                        if idx == 1:
+                            assert retry_winner_done.wait(timeout=5.0)
+                        return value
+                    return orig_find(repo, *args, **kwargs)
+
+                repo.find_same_evaluation = _hooked_find  # type: ignore[method-assign]
+                service = ConsistencyEvaluationService(
+                    repo,
+                    work_dir=tmp_path / "eval-work-1",
+                    comfy_client=EvalFakeComfyClient(),
+                    runtime_probe=_ready_runtime,
+                    process_runner=PassingRunner(),
+                )
+                try:
+                    task, job, created = service.submit_task(ids1["batch_id"])
+                    if idx == 0:
+                        retry_winner_done.set()
+                    return ("ok", (task.id, job.id if job else None, created, task.status))
+                except AppError as exc:
+                    return ("app_error", (exc.status_code, exc.code))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            retry_outcomes = list(pool.map(_retry_suspended, range(2)))
+
+        assert retry_outcomes[0][0] == "ok"
+        assert retry_outcomes[0][1][0] == first_task_id
+        assert retry_outcomes[0][1][2] is True
+        assert retry_outcomes[0][1][3] == ConsistencyEvaluationStatus.PENDING
+        assert retry_outcomes[1] == ("app_error", (409, "job.already_active"))
+        with factory1() as session:
+            active_jobs = JobRepository(session).list_jobs(
+                target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                target_id=first_task_id,
+                active=True,
+            )
+            assert len(active_jobs) == 1
+    finally:
+        monkeypatch.undo()
+        engine1.dispose()
+
+
+def test_concurrent_reference_continue_returns_one_success_and_409_conflict(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """并发继续同一已暂停参考图任务时，即使持有 WAL 只读快照也必须严格一个成功、其余返回 409 job.already_active。"""
+
+    from backend.models.enums import ReferenceSourceMode
+    from backend.repositories.reference_generation_repository import (
+        ReferenceGenerationRepository,
+    )
+    from backend.services.references.generation_service import ReferenceGenerationService
+
+    engine, factory = _file_session_factory(tmp_path, "concurrent-ref-continue.sqlite3")
+    ids = _seed_reference_project(factory)
+    try:
+        with factory() as session:
+            task, first_job = ReferenceGenerationService(
+                ReferenceGenerationRepository(session)
+            ).submit_reference_task(
+                project_id=ids["project_id"],
+                entity_type=VisualEntityType.CHARACTER,
+                entity_id=ids["character_id"],
+                tool_preset_id=ids["tool_id"],
+                roles=[VisualAssetRole.IDENTITY_FACE],
+                source_mode=ReferenceSourceMode.NONE,
+                candidate_count=1,
+                prompts={"identity_face": {"positive": "face", "negative": ""}},
+            )
+            task_id = task.id
+            job_repo = JobRepository(session)
+            claimed = job_repo.claim_next(JobLane.RENDER, owner_id="w1", lease_seconds=30.0)
+            assert claimed is not None and claimed.id == first_job.id
+            assert job_repo.finish_job(
+                first_job.id,
+                run_token=str(claimed.run_token),
+                status=JobStatus.SUSPENDED,
+            )
+            ReferenceGenerationRepository(session).update_task(
+                task_id,
+                status=GenerationTaskStatus.SUSPENDED,
+            )
+
+        barrier = threading.Barrier(2)
+        winner_done = threading.Event()
+        orig_get_active = JobRepository.get_active_job
+        thread_local = threading.local()
+
+        def _synced_get_active(self, *args, **kwargs):
+            idx = getattr(thread_local, "idx", None)
+            if idx is not None and not getattr(thread_local, "waited", False):
+                thread_local.waited = True
+                self.session.execute(text("BEGIN"))
+                value = orig_get_active(self, *args, **kwargs)
+                barrier.wait(timeout=5.0)
+                if idx == 1:
+                    assert winner_done.wait(timeout=5.0)
+                return value
+            return orig_get_active(self, *args, **kwargs)
+
+        monkeypatch.setattr(JobRepository, "get_active_job", _synced_get_active)
+
+        def _continue(idx: int) -> tuple[str, Any]:
+            thread_local.idx = idx
+            thread_local.waited = False
+            with factory() as session:
+                service = ReferenceGenerationService(
+                    ReferenceGenerationRepository(session)
+                )
+                try:
+                    continued_task, job = service.submit_continue_task(task_id)
+                    if idx == 0:
+                        winner_done.set()
+                    return ("ok", (continued_task.id, job.id, continued_task.status))
+                except AppError as exc:
+                    return ("app_error", (exc.status_code, exc.code))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(_continue, range(2)))
+
+        assert outcomes[0][0] == "ok"
+        assert outcomes[0][1][0] == task_id
+        assert outcomes[0][1][2] == GenerationTaskStatus.PENDING
+        assert outcomes[1] == ("app_error", (409, "job.already_active"))
+        with factory() as session:
+            active_jobs = JobRepository(session).list_jobs(
+                target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+                target_id=task_id,
+                active=True,
+            )
+            assert len(active_jobs) == 1
     finally:
         engine.dispose()

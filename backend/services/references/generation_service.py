@@ -6,7 +6,10 @@ from copy import deepcopy
 import asyncio
 import hashlib
 import secrets
+import time
 from typing import Any
+
+from sqlalchemy.exc import OperationalError
 
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
@@ -639,34 +642,59 @@ class ReferenceGenerationService:
         """单事务重置缺失运行并为同一参考图任务创建新的后台 Job；已有活跃 Job 时返回 409。"""
 
         job_repo = JobRepository(self.repository.session)
-        if (
-            job_repo.get_active_job(
-                JobTargetType.REFERENCE_GENERATION_TASK.value,
-                task_id,
-            )
-            is not None
-        ):
-            raise AppError(
-                code="job.already_active",
-                status_code=409,
-                debug_message=f"Active job already exists for reference_generation_task:{task_id}",
-            )
-        try:
-            task = self.prepare_continue(task_id, commit=False)
-            job = job_repo.create_job(
-                kind=JobKind.REFERENCE_GENERATION,
-                lane=JobLane.RENDER,
-                project_id=task.project_id,
-                target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
-                target_id=task.id,
-                params={"task_id": task.id},
-                commit=False,
-            )
-            self.repository.commit()
-            return self.get_task(task.id), job
-        except Exception:
-            self.repository.rollback()
-            raise
+        for attempt in range(5):
+            try:
+                if (
+                    job_repo.get_active_job(
+                        JobTargetType.REFERENCE_GENERATION_TASK.value,
+                        task_id,
+                    )
+                    is not None
+                ):
+                    raise AppError(
+                        code="job.already_active",
+                        status_code=409,
+                        debug_message=f"Active job already exists for reference_generation_task:{task_id}",
+                    )
+                existing = self.get_task(task_id)
+                if existing.status not in {
+                    GenerationTaskStatus.FAILED,
+                    GenerationTaskStatus.SUSPENDED,
+                }:
+                    raise AppError(
+                        "reference_generation.task_state_invalid",
+                        status_code=409,
+                        debug_message=f"Cannot continue task {task_id} from {existing.status.value}",
+                    )
+                project_id = existing.project_id
+                # 释放只读快照后先以 INSERT background_job 抢占 active_key，
+                # 避免并发 continue 触发 SQLite WAL 读转写锁冲突或误报 task_state_invalid。
+                self.repository.rollback()
+                job = job_repo.create_job(
+                    kind=JobKind.REFERENCE_GENERATION,
+                    lane=JobLane.RENDER,
+                    project_id=project_id,
+                    target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+                    target_id=task_id,
+                    params={"task_id": task_id},
+                    commit=False,
+                )
+                self.prepare_continue(task_id, commit=False)
+                job_id = job.id
+                self.repository.commit()
+                return self.get_task(task_id), job_repo.get_job(job_id)  # type: ignore[return-value]
+            except AppError:
+                self.repository.rollback()
+                raise
+            except OperationalError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                self.repository.rollback()
+                raise
+        raise RuntimeError(f"Failed to submit continue job for reference task {task_id}")
 
     @staticmethod
     def _detach_preset(preset: ImageGenerationToolPreset) -> ImageGenerationToolPreset:
