@@ -908,14 +908,15 @@ class ComicRepository:
         return expected_page_nos.issubset(saved_page_nos)
 
     def delete_script_task_sections(self, task_id: int) -> None:
-        """硬删除脚本任务下全部分段，以及这些分段下的页面行，并清空分段计划快照。"""
+        """硬删除脚本任务下全部分段、关联页面、锁定场景，并清空分段计划快照。"""
 
         task = self.session.get(ScriptGenerationTask, task_id)
         if task is None:
             raise ValueError(f"ScriptGenerationTask not found: {task_id}")
 
         sections = self.list_script_sections(task_id)
-        if not sections:
+        scenes = self.list_script_scenes(task_id)
+        if not sections and not scenes:
             if task.section_plan is not None:
                 task.section_plan = None
                 self.session.commit()
@@ -939,6 +940,14 @@ class ComicRepository:
 
         for section in sections:
             self.session.delete(section)
+
+        if scenes:
+            # 断开与 scene_visual_version 的循环外键后再删除场景，避免续跑重规划被旧场景污染。
+            for scene in scenes:
+                scene.selected_visual_version_id = None
+            self.session.flush()
+            for scene in scenes:
+                self.session.delete(scene)
 
         task.section_plan = None
         self.session.commit()

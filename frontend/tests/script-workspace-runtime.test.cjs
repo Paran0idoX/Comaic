@@ -127,6 +127,9 @@ const harness = (options = {}) => {
       const found = jobList.find((item) => item.id === jobId)
       if (found) {
         found.cancel_requested = true
+        if (found.status === 'queued') {
+          found.status = 'suspended'
+        }
         return { ...found }
       }
       return makeJob({ id: jobId, cancel_requested: true })
@@ -800,6 +803,122 @@ test('过期页面读取不得覆盖新批次；清空确认期间切项目仍�
     await clearing
     assert.deepEqual(h.cleared, [{ projectId: 1, pageNo: 1, taskId: 11 }])
     assert.ok(h.state.pages.value.every((item) => item.project_id === 2))
+  } finally {
+    h.close()
+  }
+})
+
+test('复审失败时不改写任务主状态且任务中心保持 failed，浏览历史任务不污染任务中心', async () => {
+  const h = harness()
+  try {
+    h.pagesByTask.set(11, [h.page(11, 111, { page_no: 1, script_review_status: 'unreviewed' })])
+    await h.lifecycle.mounted()
+    await h.flush()
+
+    // 仅仅打开历史任务，不应向 activityCenter 写入或复活已清理活动。
+    assert.equal(h.activities.has('script-11'), false)
+
+    await h.state.reviewPendingPages()
+    await h.flush()
+    const reviewJobId = h.jobList.at(-1).id
+    const es = h.latestSourceForJob(reviewJobId)
+    assert.ok(es)
+
+    // 首个 status: running 帧先于 script.review_existing.started 到达时，任务主状态仍须保持 succeeded。
+    es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    await h.flush()
+    assert.equal(h.state.currentTask.value.status, 'succeeded')
+
+    // 复审失败结束：任务主状态仍为 succeeded，但活动中心必须反映 failed + jobId，不得被覆写为 succeeded。
+    const failedJob = {
+      ...h.jobList.find((j) => j.id === reviewJobId),
+      status: 'failed',
+      error_code: 'jev.timeout',
+      updated_at: '2026-10-01T00:05:00Z',
+    }
+    es.emitEvent('error', { error_code: 'jev.timeout', error_params: {} }, 2)
+    es.emitEvent('done', failedJob, 3)
+    await h.flush()
+
+    assert.equal(h.state.currentTask.value.status, 'succeeded')
+    const activity = h.activities.get('script-11')
+    assert.ok(activity)
+    assert.equal(activity.status, 'failed')
+    assert.equal(activity.jobId, reviewJobId)
+  } finally {
+    h.close()
+  }
+})
+
+test('暂停 queued 脚本任务不重复弹出 suspendRequested 与 batchSuspended 双重提示', async () => {
+  const h = harness()
+  try {
+    const queuedJob = h.makeJob({ id: 9301, kind: 'script_generation', project_id: 1, target_id: 11, status: 'queued' })
+    h.tasks.find((item) => item.id === 11).status = 'pending'
+    h.jobList.push(queuedJob)
+
+    await h.lifecycle.mounted()
+    await h.flush()
+    h.notifications.length = 0
+
+    await h.state.suspendJob()
+    await h.flush()
+    const es = h.latestSourceForJob(9301)
+    if (es) {
+      es.emitEvent('done', { ...queuedJob, status: 'suspended', cancel_requested: true }, 1)
+      await h.flush()
+    }
+
+    assert.deepEqual(h.suspendedJobs, [9301])
+    const suspendRequestedToasts = h.notifications.filter((n) => n.msg === 'scripts.messages.suspendRequested')
+    const suspendedToasts = h.notifications.filter((n) => n.msg === 'scripts.messages.batchSuspended')
+    assert.equal(suspendRequestedToasts.length, 0)
+    assert.equal(suspendedToasts.length, 1)
+  } finally {
+    h.close()
+  }
+})
+
+test('中断或失败任务展示本地化错误提示，单页任务人工编辑保留目标页码并受编辑锁保护', async () => {
+  const h = harness({ query: { project_id: '1', script_task_id: '15' } })
+  try {
+    h.tasks.unshift({
+      id: 15,
+      project_id: 1,
+      outline_version_id: 101,
+      status: 'suspended',
+      mode: 'single',
+      total_pages: 5,
+      target_page_no: 3,
+      error_code: 'job.interrupted',
+      error_message: null,
+      updated_at: '2026-10-01T00:00:00Z',
+    })
+    h.pagesByTask.set(15, [])
+    await h.lifecycle.mounted()
+    await h.flush()
+
+    // 刷新后应展示 job.interrupted 错误码/本地化提示
+    assert.equal(h.state.currentTaskErrorMessage.value, 'job.interrupted')
+    // 单页任务新增脚本默认选中 target_page_no=3 而非被 taskTotalPages=1 截断为 1
+    assert.equal(h.state.firstMissingPageNo(), 3)
+    h.state.openCreateScript()
+    assert.equal(h.state.scriptFormPageNo.value, 3)
+
+    // 活跃 Job 出现后即使弹窗已开，saveManualScript 也不得发出写入请求
+    const activeJob = h.makeJob({ id: 9401, kind: 'script_generation', project_id: 1, target_id: 15, status: 'running' })
+    h.jobsStore.upsertJob(activeJob)
+    await h.flush()
+    assert.equal(h.state.canEditScripts.value, false)
+    h.state.scriptForm.scene_id = 71
+    h.state.scriptForm.summary = '人工尝试提交'
+    h.state.scriptForm.characters = 'Alice'
+    h.state.scriptForm.clothing = '风衣'
+    h.state.scriptForm.scene = '书房'
+    h.state.scriptForm.composition = '中景'
+    h.state.scriptForm.character_action = '站立'
+    await h.state.saveManualScript()
+    assert.equal(h.saved.length, 0)
   } finally {
     h.close()
   }

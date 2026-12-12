@@ -177,22 +177,22 @@ export const reduceScriptRunEvent = (
           failedPageNos: toIntArray(result?.failed_page_nos),
         }
       : state.reviewSummary
-    const nextErrorCode =
-      nextStatus === 'running'
-        ? null
-        : event.data.error_code !== undefined
-          ? event.data.error_code
-          : nextStatus === 'suspended'
-            ? null
-            : state.errorCode
-    const nextErrorParams =
-      nextStatus === 'running'
-        ? {}
-        : event.data.error_params !== undefined
-          ? { ...event.data.error_params }
-          : nextStatus === 'suspended'
-            ? {}
-            : state.errorParams
+    const clearsOldError =
+      nextStatus === 'queued' || nextStatus === 'running' || nextStatus === 'succeeded'
+    const nextErrorCode = clearsOldError
+      ? null
+      : event.data.error_code !== undefined
+        ? event.data.error_code
+        : nextStatus === 'suspended'
+          ? null
+          : state.errorCode
+    const nextErrorParams = clearsOldError
+      ? {}
+      : event.data.error_params !== undefined
+        ? { ...event.data.error_params }
+        : nextStatus === 'suspended'
+          ? {}
+          : state.errorParams
 
     return {
       ...state,

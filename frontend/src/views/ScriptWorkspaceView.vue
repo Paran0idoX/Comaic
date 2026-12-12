@@ -150,6 +150,10 @@ const latestJobKindForSelectedTask = (): ScriptJobKind | null => {
 }
 
 let lastStructureRevision = 0
+let viewMounted = true
+let jobFinalizing = false
+let lastNotifiedTerminalJobId: number | null = null
+let submittedTaskSwitchingId: number | null = null
 
 const scriptJob = useJob<ScriptRunState>('script_generation_task', selectedTaskId, {
   reducer: reduceScriptRunEvent,
@@ -187,7 +191,7 @@ const currentJobKind = computed<ScriptJobKind | null>(() => {
 const currentTask = computed<ScriptTask | null>(() => {
   const base = rawCurrentTask.value
   if (!base) return null
-  if (!scriptJob.isActive.value) return base
+  if (!scriptJob.isActive.value || currentJobKind.value === 'script_review') return base
   return applyScriptRunToTask(base, scriptJob.state.value)
 })
 
@@ -247,6 +251,18 @@ const completionPercentage = computed(() => {
     return 0
   }
   return Math.min(100, Math.round((completedPageCount.value / taskTotalPages.value) * 100))
+})
+const currentTaskErrorMessage = computed<string | null>(() => {
+  const task = currentTask.value
+  if (!task || selectedTaskHasActiveJob.value) return null
+  if (!['failed', 'suspended'].includes(task.status)) return null
+  if (task.error_code) {
+    const key = `backendErrors.${task.error_code}`
+    const translated = t(key)
+    if (translated !== key) return translated
+    return task.error_message || task.error_code
+  }
+  return task.error_message || null
 })
 const expandedCharacterGroups = ref<string[]>([])
 const groupedVisualCharacters = computed(() => {
@@ -534,6 +550,9 @@ const sectionPageRange = (section: ScriptSection) =>
   `${t('scripts.pages.pageNoPrefix')}${section.page_start}-${section.page_end}${t('scripts.pages.pageNoSuffix')}`
 
 const firstMissingPageNo = () => {
+  if (currentTask.value?.mode === 'single' && currentTask.value.target_page_no !== null) {
+    return currentTask.value.target_page_no
+  }
   const total = currentTask.value?.total_pages ?? totalPages.value
   const completed = new Set(mergedPages.value.filter((page) => page.summary).map((page) => page.page_no))
   for (let pageNo = 1; pageNo <= total; pageNo += 1) {
@@ -562,7 +581,11 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
       return translated
     }
     const errorKey = `backendErrors.${payload.code}`
-    const errorText = t(errorKey)
+    const errorParams =
+      payload.error_params && typeof payload.error_params === 'object' && !Array.isArray(payload.error_params)
+        ? (payload.error_params as Record<string, unknown>)
+        : {}
+    const errorText = t(errorKey, errorParams)
     if (errorText !== errorKey) {
       return errorText
     }
@@ -978,12 +1001,51 @@ const discoverActiveJobForTask = async (taskId: number | null) => {
   }
 }
 
+const syncScriptActivity = (
+  task: Pick<ScriptTask, 'id' | 'project_id' | 'mode' | 'total_pages' | 'status' | 'updated_at'>,
+  job: BackgroundJob,
+  runState?: ScriptRunState,
+) => {
+  const expectedTotal = task.mode === 'single' ? 1 : task.total_pages
+  const isReview = job.kind === 'script_review'
+  const completedCount = isReview
+    ? (runState?.completed ?? 0)
+    : runState && runState.total > 0
+      ? runState.completed
+      : selectedTaskId.value === task.id
+        ? completedPageCount.value
+        : 0
+  const labelTotal = isReview && runState && runState.total > 0 ? runState.total : expectedTotal
+  const progress =
+    job.status === 'succeeded'
+      ? 100
+      : runState
+        ? runState.percentage
+        : isReview
+          ? 0
+          : expectedTotal > 0
+            ? Math.min(100, Math.round((completedCount / expectedTotal) * 100))
+            : 0
+  activityCenter.upsertActivity({
+    id: `script-${task.id}`,
+    kind: 'script',
+    label: `#${task.id} · ${completedCount}/${labelTotal}`,
+    status: normalizeActivityStatus(job.status),
+    progress,
+    route: `/scripts?project_id=${task.project_id}&script_task_id=${task.id}`,
+    projectId: task.project_id,
+    scriptTaskId: task.id,
+    jobId: job.id,
+    updatedAt: job.updated_at,
+  })
+}
+
 const handleJobStreamEvent = (
   event: JobStreamEvent,
-  _currentJob: BackgroundJob | null,
+  currentJob: BackgroundJob | null,
   nextState: ScriptRunState,
 ) => {
-  if (selectedTaskId.value === null) return
+  if (!viewMounted || selectedTaskId.value === null) return
   if (nextState.taskId !== null && nextState.taskId !== selectedTaskId.value) return
   if (nextState.structureRevision > lastStructureRevision) {
     lastStructureRevision = nextState.structureRevision
@@ -995,72 +1057,104 @@ const handleJobStreamEvent = (
       selectedPage.value = incoming
     }
   }
+  if (currentJob && (event.type === 'status' || event.type === 'progress' || event.type === 'error')) {
+    const task = rawCurrentTask.value
+    if (task && task.id === currentJob.target_id) {
+      syncScriptActivity(task, currentJob, nextState)
+    }
+  }
 }
 
 const handleJobStreamError = (error: ApiError) => {
-  if (selectedTaskId.value === null) return
+  if (!viewMounted || selectedTaskId.value === null) return
   addLocalProgressEvent('error', {
     code: error.code,
     message: apiErrorMessage(error, t, t('scripts.errors.batchFailed')),
   })
 }
 
-const handleJobDone = async (finishedJob: BackgroundJob, finalState: ScriptRunState) => {
-  suspendingJob.value = false
-  const taskId = finishedJob.target_id
-  const isSelected = selectedTaskId.value === taskId
+const notifyJobTerminalMessage = (finishedJob: BackgroundJob, finalState?: ScriptRunState) => {
+  if (!viewMounted || lastNotifiedTerminalJobId === finishedJob.id) return
+  lastNotifiedTerminalJobId = finishedJob.id
 
-  if (isSelected) {
-    // 在退出活跃叠加态前把最终增量合入基线，避免 DB 回读完成前界面闪烁。
-    sections.value = mergeScriptSections(sections.value, finalState.sectionsById, taskId)
-    pages.value = mergeScriptPages(pages.value, finalState.pagesById, selectedProjectId.value, taskId)
-    const base = rawCurrentTask.value
-    if (base) {
-      upsertTaskInList(applyScriptRunToTask(base, finalState))
-    }
-
-    if (finishedJob.kind === 'script_review') {
-      if (finishedJob.status === 'succeeded') {
-        const failed = finalState.reviewSummary?.failed ?? 0
-        const passed = finalState.reviewSummary?.passed ?? 0
-        if (failed > 0) {
-          ElMessage.warning(t('scripts.messages.reviewPartial', { passed, failed }))
-        } else {
-          ElMessage.success(t('scripts.messages.reviewSuccess', { count: passed }))
-        }
-      } else if (finishedJob.status === 'suspended') {
-        ElMessage.warning(t('scripts.messages.reviewSuspended'))
-      } else if (finishedJob.status === 'failed') {
-        const err = new ApiError('', {
-          code: finishedJob.error_code ?? undefined,
-          payload: finishedJob.error_params,
-        })
-        ElMessage.error(apiErrorMessage(err, t, t('scripts.errors.reviewFailed')))
+  if (finishedJob.kind === 'script_review') {
+    if (finishedJob.status === 'succeeded') {
+      const failed = finalState?.reviewSummary?.failed ?? 0
+      const passed = finalState?.reviewSummary?.passed ?? 0
+      if (failed > 0) {
+        ElMessage.warning(t('scripts.messages.reviewPartial', { passed, failed }))
+      } else {
+        ElMessage.success(t('scripts.messages.reviewSuccess', { count: passed }))
       }
-    } else if (finishedJob.status === 'succeeded') {
-      ElMessage.success(
-        lastSubmittedAction.value === 'continue'
-          ? t('scripts.messages.continueSuccess')
-          : t('scripts.messages.batchSuccess'),
-      )
     } else if (finishedJob.status === 'suspended') {
-      ElMessage.warning(t('scripts.messages.batchSuspended'))
+      ElMessage.warning(t('scripts.messages.reviewSuspended'))
     } else if (finishedJob.status === 'failed') {
       const err = new ApiError('', {
         code: finishedJob.error_code ?? undefined,
         payload: finishedJob.error_params,
       })
-      const fallback =
-        lastSubmittedAction.value === 'continue'
-          ? t('scripts.errors.continueFailed')
-          : t('scripts.errors.batchFailed')
-      ElMessage.error(apiErrorMessage(err, t, fallback))
+      ElMessage.error(apiErrorMessage(err, t, t('scripts.errors.reviewFailed')))
     }
+    return
+  }
 
+  if (finishedJob.status === 'succeeded') {
+    ElMessage.success(
+      lastSubmittedAction.value === 'continue'
+        ? t('scripts.messages.continueSuccess')
+        : t('scripts.messages.batchSuccess'),
+    )
+  } else if (finishedJob.status === 'suspended') {
+    ElMessage.warning(t('scripts.messages.batchSuspended'))
+  } else if (finishedJob.status === 'failed') {
+    const err = new ApiError('', {
+      code: finishedJob.error_code ?? undefined,
+      payload: finishedJob.error_params,
+    })
+    const fallback =
+      lastSubmittedAction.value === 'continue'
+        ? t('scripts.errors.continueFailed')
+        : t('scripts.errors.batchFailed')
+    ElMessage.error(apiErrorMessage(err, t, fallback))
+  }
+}
+
+const handleJobDone = async (finishedJob: BackgroundJob, finalState: ScriptRunState) => {
+  suspendingJob.value = false
+  const taskId = finishedJob.target_id
+  const projectId = selectedProjectId.value
+  const outlineId = selectedOutlineVersionId.value
+  const existingTask = scriptTasks.value.find((task) => task.id === taskId) ?? null
+  if (existingTask) {
+    syncScriptActivity(existingTask, finishedJob, finalState)
+  }
+  if (!viewMounted || selectedTaskId.value !== taskId) {
+    return
+  }
+
+  // 在退出活跃叠加态前把最终增量合入基线，避免 DB 回读完成前界面闪烁。
+  sections.value = mergeScriptSections(sections.value, finalState.sectionsById, taskId)
+  pages.value = mergeScriptPages(pages.value, finalState.pagesById, selectedProjectId.value, taskId)
+  const base = rawCurrentTask.value
+  if (base && finishedJob.kind !== 'script_review') {
+    upsertTaskInList(applyScriptRunToTask(base, finalState))
+  }
+
+  notifyJobTerminalMessage(finishedJob, finalState)
+
+  jobFinalizing = true
+  try {
     await loadScriptTasks(taskId)
-    if (selectedTaskId.value === taskId) {
+    if (
+      viewMounted &&
+      selectedProjectId.value === projectId &&
+      selectedOutlineVersionId.value === outlineId &&
+      selectedTaskId.value === taskId
+    ) {
       await loadTaskView()
     }
+  } finally {
+    jobFinalizing = false
   }
 }
 
@@ -1099,25 +1193,15 @@ const generateBatch = async () => {
     })
     jobsStore.upsertJob(job)
     if (selectedProjectId.value === projectId && selectedOutlineVersionId.value === outlineVersionId) {
+      clearTaskView()
       upsertTaskInList(task)
       unavailableTaskId.value = null
+      submittedTaskSwitchingId = task.id
       selectedTaskId.value = task.id
-      clearTaskView()
       scriptJob.attach(job)
       syncProjectQuery()
     }
-    activityCenter.upsertActivity({
-      id: `script-${task.id}`,
-      kind: 'script',
-      label: `#${task.id} · 0/${task.total_pages}`,
-      status: normalizeActivityStatus(job.status),
-      progress: 0,
-      route: `/scripts?project_id=${task.project_id}&script_task_id=${task.id}`,
-      projectId: task.project_id,
-      scriptTaskId: task.id,
-      jobId: job.id,
-      updatedAt: job.updated_at,
-    })
+    syncScriptActivity(task, job)
   } catch (error) {
     handleGenerationError(error, t('scripts.errors.batchFailed'))
   } finally {
@@ -1147,18 +1231,7 @@ const continueBatch = async () => {
     if (selectedTaskId.value === taskId) {
       scriptJob.attach(job)
     }
-    activityCenter.upsertActivity({
-      id: `script-${task.id}`,
-      kind: 'script',
-      label: `#${task.id} · ${completedPageCount.value}/${task.mode === 'single' ? 1 : task.total_pages}`,
-      status: normalizeActivityStatus(job.status),
-      progress: completionPercentage.value,
-      route: `/scripts?project_id=${task.project_id}&script_task_id=${task.id}`,
-      projectId: task.project_id,
-      scriptTaskId: task.id,
-      jobId: job.id,
-      updatedAt: job.updated_at,
-    })
+    syncScriptActivity(task, job)
   } catch (error) {
     handleGenerationError(error, t('scripts.errors.continueFailed'))
     void discoverActiveJobForTask(taskId)
@@ -1204,18 +1277,7 @@ const reviewPendingPages = async () => {
     if (selectedTaskId.value === taskId) {
       scriptJob.attach(job)
     }
-    activityCenter.upsertActivity({
-      id: `script-${task.id}`,
-      kind: 'script',
-      label: `#${task.id} · ${completedPageCount.value}/${task.mode === 'single' ? 1 : task.total_pages}`,
-      status: normalizeActivityStatus(job.status),
-      progress: 0,
-      route: `/scripts?project_id=${task.project_id}&script_task_id=${task.id}`,
-      projectId: task.project_id,
-      scriptTaskId: task.id,
-      jobId: job.id,
-      updatedAt: job.updated_at,
-    })
+    syncScriptActivity(task, job)
   } catch (error) {
     handleGenerationError(error, t('scripts.errors.reviewFailed'))
     void discoverActiveJobForTask(taskId)
@@ -1233,14 +1295,29 @@ const suspendJob = async (explicitJob?: BackgroundJob | null) => {
 
   suspendingJob.value = true
   try {
-    if (target) {
-      await jobsStore.suspend(target.id)
-    } else {
-      await scriptJob.suspend()
+    const updatedJob = target
+      ? await jobsStore.suspend(target.id)
+      : await scriptJob.suspend()
+    if (!viewMounted) return
+    if (updatedJob && updatedJob.status === 'suspended') {
+      const task = scriptTasks.value.find((item) => item.id === updatedJob.target_id) ?? null
+      if (task) {
+        syncScriptActivity(task, updatedJob)
+      }
+      if (updatedJob.target_id === selectedTaskId.value) {
+        notifyJobTerminalMessage(updatedJob)
+        await loadScriptTasks(updatedJob.target_id)
+        if (viewMounted && selectedTaskId.value === updatedJob.target_id) {
+          await loadTaskView()
+        }
+      }
+      return
     }
     ElMessage.info(t('scripts.messages.suspendRequested'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.errors.suspendFailed')))
+    if (viewMounted) {
+      ElMessage.error(apiErrorMessage(error, t, t('scripts.errors.suspendFailed')))
+    }
   } finally {
     suspendingJob.value = false
   }
@@ -1264,6 +1341,7 @@ const openDetail = (page: ScriptPage) => {
 }
 
 const openCreateScript = () => {
+  if (!canEditScripts.value) return
   if (selectedTaskId.value === null) {
     ElMessage.warning(t('scripts.errors.selectTask'))
     return
@@ -1275,6 +1353,7 @@ const openCreateScript = () => {
 }
 
 const openEditScript = (page: ScriptPage) => {
+  if (!canEditScripts.value) return
   scriptDialogMode.value = 'edit'
   scriptFormPageNo.value = page.page_no
   fillScriptForm(page)
@@ -1282,6 +1361,7 @@ const openEditScript = (page: ScriptPage) => {
 }
 
 const saveManualScript = async () => {
+  if (!canEditScripts.value) return
   if (selectedProjectId.value === null) {
     ElMessage.warning(t('scripts.errors.selectProject'))
     return
@@ -1516,6 +1596,14 @@ watch(selectedOutlineVersionId, async () => {
 watch(selectedTaskId, async () => {
   if (applyingRouteSelection) return
   const taskId = selectedTaskId.value
+  if (taskId !== null && submittedTaskSwitchingId === taskId) {
+    // 刚由 generateBatch 同步清空视图并附着新 Job，避免微任务再次清空或重复发现竞态覆盖早到事件。
+    submittedTaskSwitchingId = null
+    showGenerationConfiguration.value = false
+    if (rawCurrentTask.value !== null) totalPages.value = rawCurrentTask.value.total_pages
+    return
+  }
+  submittedTaskSwitchingId = null
   if (taskId !== null) unavailableTaskId.value = null
   const projectId = selectedProjectId.value
   clearTaskView()
@@ -1548,38 +1636,21 @@ watch([pageSearch, pageStatusFilter, selectedSectionNo], () => {
 
 watch(activeScriptTab, (value) => localStorage.setItem('comaic-script-workspace-tab', value))
 
-watch(
-  [currentTask, completionPercentage, activeJobOnSelectedTask],
-  ([task, progress, activeJob]) => {
-    if (!task) return
-    const resolvedStatus = activeJob
-      ? normalizeActivityStatus(activeJob.status)
-      : normalizeActivityStatus(task.status)
-    activityCenter.upsertActivity({
-      id: `script-${task.id}`,
-      kind: 'script',
-      label: `#${task.id} · ${completedPageCount.value}/${taskTotalPages.value}`,
-      status: resolvedStatus,
-      progress,
-      route: `/scripts?project_id=${task.project_id}&script_task_id=${task.id}`,
-      projectId: task.project_id,
-      scriptTaskId: task.id,
-      ...(activeJob ? { jobId: activeJob.id } : {}),
-      updatedAt: activeJob?.updated_at ?? task.updated_at,
-    })
-  },
-  { immediate: true },
-)
-
 const handleWindowFocus = () => {
+  if (!viewMounted || anySubmitting.value || jobFinalizing) return
   void jobsStore.fetchActiveJobs().catch(() => [])
-  if (selectedTaskId.value !== null && !selectedTaskHasActiveJob.value) {
-    void Promise.all([
-      loadScriptTasks(selectedTaskId.value),
-      loadTaskView(),
-      discoverActiveJobForTask(selectedTaskId.value),
-    ])
+  if (selectedTaskId.value === null) return
+  if (selectedTaskHasActiveJob.value) {
+    if (scriptJob.connectionState.value === 'idle') {
+      void scriptJob.discover(false)
+    }
+    return
   }
+  void Promise.all([
+    loadScriptTasks(selectedTaskId.value),
+    loadTaskView(),
+    discoverActiveJobForTask(selectedTaskId.value),
+  ])
 }
 
 onMounted(async () => {
@@ -1592,6 +1663,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  viewMounted = false
+  scriptJob.stop()
   if (typeof window !== 'undefined') {
     window.removeEventListener('focus', handleWindowFocus)
   }
@@ -1695,6 +1768,14 @@ onBeforeUnmount(() => {
         <el-tag effect="light">{{ taskStatusLabel(currentTask.status) }}</el-tag>
       </div>
       <el-progress :percentage="completionPercentage" :stroke-width="10" />
+      <el-alert
+        v-if="currentTaskErrorMessage"
+        class="script-task-progress__error"
+        :type="currentTask.status === 'suspended' ? 'warning' : 'error'"
+        :title="currentTaskErrorMessage"
+        :closable="false"
+        show-icon
+      />
     </section>
 
     <el-alert v-if="otherActiveScriptJob !== null" type="info" :closable="false" show-icon>
@@ -2232,8 +2313,8 @@ onBeforeUnmount(() => {
           <el-input-number
             v-model="scriptFormPageNo"
             :min="1"
-            :max="taskTotalPages"
-            :disabled="scriptDialogMode === 'edit'"
+            :max="currentTask?.total_pages ?? totalPages"
+            :disabled="scriptDialogMode === 'edit' || (currentTask?.mode === 'single' && currentTask?.target_page_no !== null)"
           />
         </el-form-item>
         <el-form-item :label="t('scripts.fields.summary')">
@@ -2270,7 +2351,7 @@ onBeforeUnmount(() => {
       </el-form>
       <template #footer>
         <el-button @click="scriptDialogVisible = false">{{ t('projects.cancel') }}</el-button>
-        <el-button type="primary" :loading="savingScript" @click="saveManualScript">
+        <el-button type="primary" :loading="savingScript" :disabled="!canEditScripts || savingScript" @click="saveManualScript">
           {{ t('projects.save') }}
         </el-button>
       </template>
@@ -2567,6 +2648,10 @@ onBeforeUnmount(() => {
 .script-task-progress__meta span {
   color: var(--color-muted);
   font-size: 13px;
+}
+
+.script-task-progress__error {
+  margin-top: 12px;
 }
 
 .script-sections__heading {

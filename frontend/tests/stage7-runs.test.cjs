@@ -248,3 +248,33 @@ test('scriptGeneration reducer handles suspended/interrupted and failed error_co
   assert.equal(applied.status, 'suspended')
   assert.equal(applied.error_code, 'job.interrupted')
 })
+
+test('scriptGeneration reducer clears stale errorCode on queued and succeeded status frames', () => {
+  const failedTask = makeTask({ status: 'failed', error_code: 'script.section_pages_invalid' })
+  let state = scriptRun.createScriptRunState(failedTask, 'script_generation')
+  assert.equal(state.errorCode, 'script.section_pages_invalid')
+
+  state = scriptRun.reduceScriptRunEvent(state, {
+    type: 'status',
+    seq: 1,
+    data: { status: 'queued' },
+  })
+  assert.equal(state.errorCode, null)
+  assert.deepEqual(state.errorParams, {})
+
+  state = scriptRun.reduceScriptRunEvent(state, {
+    type: 'error',
+    seq: 2,
+    data: { error_code: 'common.internal_error', error_params: { foo: 'bar' } },
+  })
+  assert.equal(state.errorCode, 'common.internal_error')
+
+  state = scriptRun.reduceScriptRunEvent(state, {
+    type: 'status',
+    seq: 3,
+    data: { status: 'succeeded' },
+  })
+  assert.equal(state.errorCode, null)
+  assert.deepEqual(state.errorParams, {})
+  assert.equal(state.percentage, 100)
+})

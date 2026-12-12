@@ -105,11 +105,18 @@ async def await_with_cancel(
 
 
 class SectionGenerationError(Exception):
-    """分段生成失败，并携带本次应标记为异常的页码。"""
+    """分段生成失败，并携带本次应标记为异常的页码与稳定业务错误码。"""
 
-    def __init__(self, message: str, *, page_nos: list[int]):
+    def __init__(
+        self,
+        message: str,
+        *,
+        page_nos: list[int],
+        code: str = "script.section_pages_invalid",
+    ):
         super().__init__(message)
         self.page_nos = page_nos
+        self.code = code
 
 
 @dataclass
@@ -276,19 +283,25 @@ class ScriptService:
         )
         existing = (self.repository.get_script_task_page(task_id=task_id, page_no=page_no)
                     if task_id is not None else self.repository.get_project_page(project_id=project_id, page_no=page_no))
-        if scene_id is None and (existing is None or existing.scene_id is None):
-            raise AppError("script.scene_required", status_code=422)
         task = (self.get_script_task(task_id) if task_id is not None else
                 existing.section.task if existing is not None and existing.section is not None else
                 self.repository.get_latest_script_task_for_project(project_id))
+        if task is not None and task.project_id == project_id and self._task_has_active_job_or_running(task):
+            raise AppError("script.edit_running", status_code=409)
+        if scene_id is None and (existing is None or existing.scene_id is None):
+            raise AppError("script.scene_required", status_code=422)
         selected_scene_id = scene_id if scene_id is not None else existing.scene_id
         selected_scene = self.repository.get_script_scene(selected_scene_id)
         if (task is None or task.project_id != project_id or selected_scene is None
                 or selected_scene.task_id != task.id or selected_scene.task.project_id != project_id):
             raise AppError("script.scene_binding_invalid", status_code=422)
-        if self._task_has_active_job_or_running(task):
-            raise AppError("script.edit_running", status_code=409)
         if page_no < 1 or page_no > task.total_pages:
+            raise ValueError("page_no must be between 1 and task.total_pages")
+        if (
+            task.mode == ScriptGenerationMode.SINGLE
+            and task.target_page_no is not None
+            and page_no != task.target_page_no
+        ):
             raise ValueError("page_no must be between 1 and task.total_pages")
         section = self.repository.find_section_for_page(task_id=task.id, page_no=page_no)
         if character_ids is not None:
@@ -424,13 +437,19 @@ class ScriptService:
         }
 
     @staticmethod
-    def rules_snapshot_from_params(params: dict[str, Any]) -> ScriptReviewRuleSnapshot:
-        """从 Job 冻结参数重建不可变审查规则快照；旧参数缺失时回退默认读取。"""
+    def rules_snapshot_from_params(
+        params: dict[str, Any],
+        *,
+        session: Any | None = None,
+    ) -> ScriptReviewRuleSnapshot:
+        """从 Job 冻结参数重建不可变审查规则快照；仅旧参数缺失时在当前短会话内回退读取。"""
 
         raw = params.get("rules_snapshot")
         if isinstance(raw, list):
             return ScriptReviewRuleSnapshot.from_rules(raw)
-        return get_script_review_rule_snapshot()
+        if isinstance(raw, dict) and isinstance(raw.get("rules"), list):
+            return ScriptReviewRuleSnapshot.from_rules(raw["rules"])
+        return get_script_review_rule_snapshot(session=session)
 
     def load_llm_config_for_job(self, llm_config_id: int | None) -> LLMConfigInput:
         """按冻结配置 ID 加载本次运行的不可变模型配置快照，不在 params 中保存凭据。"""
@@ -691,6 +710,15 @@ class ScriptService:
                     status_code=409,
                     debug_message=f"ScriptGenerationTask {task_id} has status {task.status.value}.",
                 )
+            # 在抢占 active_key 的写事务内复核待审页集合，防止并发清空/删除页面留下失效 page_nos。
+            refreshed_target_pages = self._select_pages_for_review(
+                task_id=task.id,
+                page_nos=normalized_requested,
+            )
+            job.params = {
+                **job.params,
+                "page_nos": [page.page_no for page in refreshed_target_pages],
+            }
             self.repository.session.commit()
         except Exception:
             self.repository.session.rollback()
@@ -957,6 +985,7 @@ class ScriptService:
         task_id: int,
         *,
         llm_config_id: int | None,
+        params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """在短会话内冻结脚本生成 Job 所需的只读上下文，不向协程暴露 ORM 对象。"""
 
@@ -974,6 +1003,10 @@ class ScriptService:
             for page in existing_pages
             if page.summary and page.script_review_status == PageScriptReviewStatus.PASSED
         }
+        rules_snapshot = self.rules_snapshot_from_params(
+            params or {},
+            session=getattr(self.repository, "session", None),
+        )
         return {
             "task_id": task.id,
             "project_id": task.project_id,
@@ -991,6 +1024,7 @@ class ScriptService:
                 for section in persisted_sections
             ],
             "passed_page_ids": passed_page_ids,
+            "rules_snapshot": rules_snapshot,
             "llm_config": self.load_llm_config_for_job(llm_config_id),
             "jev_config": self.load_jev_config_for_job(),
         }
@@ -1136,7 +1170,8 @@ class ScriptService:
         task_id: int,
         *,
         page_nos: list[int] | None,
-        rules_snapshot: ScriptReviewRuleSnapshot,
+        rules_snapshot: ScriptReviewRuleSnapshot | None = None,
+        params: dict[str, Any] | None = None,
         llm_config_id: int | None,
     ) -> dict[str, Any]:
         """在短会话内冻结已有脚本复审的全部不可变分段与页面快照。"""
@@ -1148,6 +1183,14 @@ class ScriptService:
         if outline_version is None:
             raise ValueError(f"OutlineVersion not found: {task.outline_version_id}")
 
+        resolved_rules = (
+            rules_snapshot
+            if rules_snapshot is not None
+            else self.rules_snapshot_from_params(
+                params or {},
+                session=getattr(self.repository, "session", None),
+            )
+        )
         target_pages = self._select_pages_for_review(task_id=task.id, page_nos=page_nos)
         outline_characters = self._outline_characters_context(outline_version.id)
         pages_by_section: dict[int, list[ComicPage]] = {}
@@ -1196,9 +1239,10 @@ class ScriptService:
             "page_id_by_no": {page.page_no: page.id for page in target_pages},
             "target_page_nos": [page.page_no for page in target_pages],
             "works": works,
+            "rules_snapshot": resolved_rules,
             "llm_config": (
                 self.load_llm_config_for_job(llm_config_id)
-                if rules_snapshot.enabled
+                if resolved_rules.enabled
                 else None
             ),
             "jev_config": self.load_jev_config_for_job(),

@@ -11,7 +11,7 @@
 | [`architecture-map.md`](./architecture-map.md) | 定位文件、新增模块、排查后台任务 | 仓库目录全景、6 大业务域代码地图、4 个 Runtime 生命周期 |
 | [`database-and-migrations.md`](./database-and-migrations.md) | 修改 ORM、新增字段/枚举、编写 Alembic 迁移 | 数据表分组总览、方言可移植 `JSONType` 与外键约束、Alembic 迁移步骤与验收要点 |
 | [`storage.md`](./storage.md) | 修改图片上传、对象存储后端、对象访问接口或 GC | `ObjectStore` 协议、本地/内存实现、内容寻址入库、`/api/objects/{id}/content` 与孤儿回收 |
-| [`frontend-and-api.md`](./frontend-and-api.md) | 改接口、SSE 流、错误码、前端页面、状态或文案 | 前端目录与路由、`KeepAlive` 约定、HTTP/SSE 契约、统一错误码与 i18n 流程 |
+| [`frontend-and-api.md`](./frontend-and-api.md) | 改接口、SSE 流、错误码、前端页面、状态或文案 | 前端目录与路由、后台 Job 订阅（无 KeepAlive）、HTTP/SSE 契约、统一错误码与 i18n 流程 |
 | [`testing-and-verification.md`](./testing-and-verification.md) | 写测试、做回归验收、排查实测脚本边界 | 变更类型 → 必跑命令矩阵、`pytest`、前端检查、离线 E2E、显式收费实测说明 |
 | [`domains/outline-and-scripts.md`](./domains/outline-and-scripts.md) | 改大纲对话、角色基准、分页规划、Writer/Supervisor/Jev | 大纲主子 Agent、分段锁定、并发名额、Jev 初筛、可配置审查规则与试审协议 |
 | [`domains/references-and-specs.md`](./domains/references-and-specs.md) | 改画面设定、参考图库、按页选图或 ImageSpec 编译 | 草稿派生与保存应用、参考图互斥确认、视觉摘要提示词流水线、选图回退与三类 ImageSpec |

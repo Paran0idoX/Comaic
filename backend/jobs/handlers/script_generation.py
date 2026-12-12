@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from backend.i18n.errors import app_error_from_exception
+from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
@@ -22,7 +22,6 @@ from backend.models.enums import (
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
 )
-from backend.models.script_review_rules import ScriptReviewRuleSnapshot
 from backend.repositories.comic_repository import ComicRepository
 import backend.services.script_service as script_service_module
 from backend.services.script_service import (
@@ -32,7 +31,6 @@ from backend.services.script_service import (
     SectionSnapshot,
     await_with_cancel,
 )
-from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot
 
 
 logger = logging.getLogger(__name__)
@@ -101,12 +99,6 @@ class ScriptGenerationHandler:
         section_max_concurrency = max(1, min(20, int(ctx.params.get("section_max_concurrency", 3))))
         user_requirement = str(ctx.params.get("user_requirement") or "")
         is_continue = bool(ctx.params.get("is_continue", False))
-        raw_rules = ctx.params.get("rules_snapshot")
-        rules_snapshot = (
-            ScriptReviewRuleSnapshot.model_validate(raw_rules)
-            if isinstance(raw_rules, dict)
-            else get_script_review_rule_snapshot()
-        )
 
         project_id = ctx.project_id
         expected_total = 0
@@ -137,6 +129,7 @@ class ScriptGenerationHandler:
                 lambda session: self._service_factory(session).load_generation_context(
                     task_id,
                     llm_config_id=llm_config_id,
+                    params=ctx.params,
                 )
             )
             project_id = int(context["project_id"])
@@ -150,6 +143,7 @@ class ScriptGenerationHandler:
             expected_total = 1 if mode == ScriptGenerationMode.SINGLE else total_pages
             passed_page_ids = set(context["passed_page_ids"])
             persisted_section_payloads = list(context["persisted_sections"])
+            rules_snapshot = context["rules_snapshot"]
             llm_config = context["llm_config"]
             jev_config = context["jev_config"]
 
@@ -191,6 +185,7 @@ class ScriptGenerationHandler:
                     normalized_sections=normalized_sections,
                 )
 
+            ctx.raise_if_cancelled()
             drafts_payload = await ctx.db_if_lease_active(
                 lambda session: self._service_factory(session)
                 ._ensure_task_visual_settings_drafts(task_id)
@@ -373,7 +368,15 @@ class ScriptGenerationHandler:
                                     "section": section_payload,
                                 }
                             )
-                        error = app_error_from_exception(exc)
+                        error = (
+                            AppError(
+                                code=exc.code,
+                                status_code=422,
+                                debug_message=str(exc),
+                            )
+                            if isinstance(exc, SectionGenerationError)
+                            else app_error_from_exception(exc)
+                        )
                         logger.warning(
                             "Script generation worker failed job_id=%s task_id=%s code=%s: %s",
                             ctx.job_id,

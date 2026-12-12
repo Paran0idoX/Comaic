@@ -21,11 +21,9 @@ from backend.models.enums import (
     JobStatus,
     PageScriptReviewStatus,
 )
-from backend.models.script_review_rules import ScriptReviewRuleSnapshot
 from backend.repositories.comic_repository import ComicRepository
 import backend.services.script_service as script_service_module
 from backend.services.script_service import ScriptConcurrency, ScriptService
-from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot
 
 
 logger = logging.getLogger(__name__)
@@ -75,12 +73,6 @@ class ScriptReviewHandler:
         section_max_concurrency = max(1, min(20, int(ctx.params.get("section_max_concurrency", 3))))
         raw_page_nos = ctx.params.get("page_nos")
         page_nos = [int(item) for item in raw_page_nos] if isinstance(raw_page_nos, list) else None
-        raw_rules = ctx.params.get("rules_snapshot")
-        rules_snapshot = (
-            ScriptReviewRuleSnapshot.model_validate(raw_rules)
-            if isinstance(raw_rules, dict)
-            else get_script_review_rule_snapshot()
-        )
 
         project_id = ctx.project_id
         total = 0
@@ -117,7 +109,7 @@ class ScriptReviewHandler:
                 lambda session: self._service_factory(session).load_review_execution_plan(
                     task_id,
                     page_nos=page_nos,
-                    rules_snapshot=rules_snapshot,
+                    params=ctx.params,
                     llm_config_id=llm_config_id,
                 )
             )
@@ -127,6 +119,7 @@ class ScriptReviewHandler:
             page_id_by_no: dict[int, int] = dict(plan["page_id_by_no"])
             target_page_nos: list[int] = list(plan["target_page_nos"])
             works = list(plan["works"])
+            rules_snapshot = plan["rules_snapshot"]
             llm_config = plan["llm_config"]
             jev_config = plan["jev_config"]
             total = len(target_page_nos)

@@ -33,12 +33,17 @@ SCENE = dict(id=301, task_id=101, scene_key="harbor", name="雾港维修店", lo
              time_of_day="清晨", lighting="暖灯", weather="薄雾", environment_details="旧机器与工具架",
              color_palette="暖橙、灰蓝", negative_constraints="无现代霓虹",
              selected_visual_version_id=501, reference_subject_id=51, **STAMP)
+SCRIPT_SCENES = [SCENE]
+SCRIPT_SECTIONS = [dict(id=201, task_id=101, section_no=1, page_start=1, page_end=2,
+                        title="机器的秘密", description="林夏发现线索", status="completed",
+                        error_message=None, pages=[], **STAMP)]
 SCRIPT_CHARACTER = dict(id=401, task_id=101, section_id=201, section_no=1,
                         outline_character_id=11, outfit_variant_id=601, character_key="hero",
                         name="林夏", section_role="主角", current_hairstyle="黑色短发",
                         current_clothing="蓝色工作服", current_accessories="工具包", current_state="健康",
                         emotion="好奇", temporary_changes="",
                         negative_constraints="人物年龄不变", outline_character=CHARACTER, **STAMP)
+SCRIPT_CHARACTERS = [SCRIPT_CHARACTER]
 PAGES = [dict(id=1000+n, project_id=1, task_id=101, section_id=201, section_no=1, scene_id=301,
               scene_key="harbor", character_keys=["hero"], page_no=n,
               summary=f"第 {n} 页：林夏发现机器发出奇怪的声音", characters="林夏",
@@ -837,11 +842,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"detail": {"code": "script.task_not_found", "message": "Script task not found"}}, 404)
         if match := re.fullmatch(r"/api/scripts/tasks/(\d+)/(pages|sections|characters|scenes)", path):
             tid = int(match[1])
-            task_pages = [p for p in PAGES if p["task_id"] == tid]
-            sections = [dict(id=201, task_id=tid, section_no=1, page_start=1, page_end=max(len(task_pages), 1),
-                             title="机器的秘密", description="林夏发现线索", status="completed",
-                             error_message=None, pages=task_pages, **STAMP)] if task_pages else []
-            data = {"pages": task_pages, "sections": sections, "characters": [SCRIPT_CHARACTER] if tid == 101 else [], "scenes": [SCENE] if tid == 101 else []}
+            with JOB_LOCK:
+                task_pages = sorted([dict(p) for p in PAGES if p["task_id"] == tid], key=lambda item: item["page_no"])
+                task_sections = [
+                    {**s, "pages": [p for p in task_pages if p["section_id"] == s["id"]]}
+                    for s in sorted(
+                        (item for item in SCRIPT_SECTIONS if item["task_id"] == tid),
+                        key=lambda item: item["section_no"],
+                    )
+                ]
+                task_characters = [dict(c) for c in SCRIPT_CHARACTERS if c["task_id"] == tid]
+                task_scenes = [dict(s) for s in SCRIPT_SCENES if s["task_id"] == tid]
+            data = {"pages": task_pages, "sections": task_sections, "characters": task_characters, "scenes": task_scenes}
             return self.send({"items": data[match[2]]})
         if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|scene-versions|assets)", path):
             data = {"outfits": OUTFITS, "scene-versions": SCENE_VERSIONS, "assets": ASSETS}
@@ -897,25 +909,6 @@ class Handler(BaseHTTPRequestHandler):
             if task is not None:
                 return self.send(task)
             return self.send({"detail": {"code": "consistency.task_not_found", "message": "Consistency task not found"}}, 404)
-        if match := re.fullmatch(r"/api/projects/(\d+)/pages/(\d+)/script", path):
-            pid, pno = int(match[1]), int(match[2])
-            tid = data.get("task_id")
-            with JOB_LOCK:
-                active = any(
-                    item["target_type"] == "script_generation_task"
-                    and (tid is None or item["target_id"] == tid)
-                    and item["project_id"] == pid
-                    and item["status"] in ACTIVE_JOB_STATUSES
-                    for item in JOBS
-                )
-            if active:
-                return self.send({"detail": {"code": "script.edit_running", "message": "Active script job running"}}, 409)
-            target = next((p for p in PAGES if p["project_id"] == pid and p["page_no"] == pno and (tid is None or p["task_id"] == tid)), None)
-            if target is not None:
-                target.update({k: v for k, v in data.items() if k in {"summary", "characters", "clothing", "scene", "composition", "character_action", "dialogue", "scene_id", "scene_conditions"}})
-                target["script_source"] = "manual"
-                target["script_review_status"] = "unreviewed"
-                return self.send(target)
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
 
     def do_POST(self):
@@ -987,7 +980,7 @@ class Handler(BaseHTTPRequestHandler):
                     section_plan=None, error_code=None, error_message=None, **STAMP,
                 )
                 SCRIPT_TASKS.insert(0, stask)
-                job = register_mock_job(
+                job = create_mock_job(
                     kind="script_generation", lane="llm", project_id=project_id,
                     target_type="script_generation_task", target_id=task_id,
                     status="queued" if job_delay > 0 else "running",
@@ -1013,14 +1006,19 @@ class Handler(BaseHTTPRequestHandler):
                     sec = dict(id=200 + task_id, task_id=task_id, section_no=1,
                                page_start=min(expected), page_end=max(expected),
                                title="自动分段", description="模拟脚本生成",
-                               status="completed", error_message=None, pages=[], **STAMP)
+                               status="generating", error_message=None, pages=[], **STAMP)
+                    SCRIPT_SECTIONS.append(sec)
+                    task_scene = dict(SCENE, id=300 + task_id, task_id=task_id)
+                    SCRIPT_SCENES.append(task_scene)
+                    task_char = dict(SCRIPT_CHARACTER, id=400 + task_id, task_id=task_id, section_id=sec["id"])
+                    SCRIPT_CHARACTERS.append(task_char)
                     append_mock_job_event(job["id"], "progress", {
                         "kind": "section_plan", "task_id": task_id, "project_id": project_id,
-                        "completed": 0, "failed": 0, "total": len(expected), "sections": [sec],
+                        "completed": 0, "failed": 0, "total": len(expected), "sections": [dict(sec)],
                     })
                     for idx, pno in enumerate(expected, start=1):
                         p = dict(id=task_id * 100 + pno, project_id=project_id, task_id=task_id,
-                                 section_id=sec["id"], section_no=1, scene_id=301, scene_key="harbor",
+                                 section_id=sec["id"], section_no=1, scene_id=task_scene["id"], scene_key="harbor",
                                  character_keys=["hero"], page_no=pno, summary=f"第 {pno} 页模拟脚本",
                                  characters="林夏", clothing="蓝色工作服", scene="雾港维修店",
                                  composition="中景", character_action="检查齿轮", dialogue="无",
@@ -1030,11 +1028,17 @@ class Handler(BaseHTTPRequestHandler):
                         append_mock_job_event(job["id"], "progress", {
                             "kind": "page", "task_id": task_id, "project_id": project_id,
                             "completed": idx, "failed": 0, "total": len(expected),
-                            "action": "created", "page_no": pno, "page": p, "revision_note": "",
+                            "action": "created", "page_no": pno, "page": dict(p), "revision_note": "",
                         })
+                    sec["status"] = "completed"
                     stask["status"] = "succeeded"
                     job["status"] = "succeeded"
                     job["finished_at"] = NOW
+                    append_mock_job_event(job["id"], "progress", {
+                        "kind": "section", "task_id": task_id, "project_id": project_id,
+                        "completed": len(expected), "failed": 0, "total": len(expected),
+                        "section": dict(sec),
+                    })
                     append_mock_job_event(job["id"], "status", {
                         "status": "succeeded",
                         "result": {"task_id": task_id, "project_id": project_id,
@@ -1048,6 +1052,7 @@ class Handler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/api/scripts/tasks/(\d+)/(continue|review)", path):
             task_id = int(match[1])
             action = match[2]
+            job_delay = getattr(self.server, "job_delay", 0.0)
             with JOB_LOCK:
                 stask = next((item for item in SCRIPT_TASKS if item["id"] == task_id), None)
                 if stask is None:
@@ -1060,27 +1065,158 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if has_active:
                     return self.send({"detail": {"code": "job.already_active", "message": "Active job already exists"}}, 409)
+                if action == "continue" and stask["status"] not in {"suspended", "failed"}:
+                    return self.send({"detail": {"code": "script.task_state_invalid", "message": "Task cannot be continued"}}, 409)
+                if action == "review" and stask["status"] != "succeeded":
+                    return self.send({"detail": {"code": "script.task_not_succeeded", "message": "Task must be succeeded before review"}}, 409)
+                requested_page_nos = data.get("page_nos") if action == "review" else None
+                review_targets = []
+                if action == "review":
+                    task_pages = [p for p in PAGES if p["task_id"] == task_id and p.get("summary")]
+                    if requested_page_nos is None:
+                        review_targets = [p for p in task_pages if p["script_review_status"] != "passed"]
+                    else:
+                        requested_set = {int(n) for n in requested_page_nos}
+                        review_targets = [p for p in task_pages if p["page_no"] in requested_set]
+                        if {p["page_no"] for p in review_targets} != requested_set:
+                            return self.send({"detail": {"code": "script.pages_not_found", "message": "Pages not found"}}, 404)
+                    if not review_targets:
+                        return self.send({"detail": {"code": "script.pages_review_not_needed", "message": "No pages need review"}}, 409)
                 kind = "script_review" if action == "review" else "script_generation"
                 if action == "continue":
                     stask["status"] = "pending"
-                job = register_mock_job(
+                    stask["error_code"] = None
+                job = create_mock_job(
                     kind=kind, lane="llm", project_id=stask["project_id"],
                     target_type="script_generation_task", target_id=task_id,
-                    status="running",
+                    status="queued" if job_delay > 0 else "running",
                 )
-                if action == "continue":
-                    stask["status"] = "succeeded"
-                job["status"] = "succeeded"
-                job["finished_at"] = NOW
-                append_mock_job_event(job["id"], "status", {
-                    "status": "succeeded",
-                    "result": {"task_id": task_id, "project_id": stask["project_id"],
-                               "total": 1, "passed": 1, "failed": 0, "failed_page_nos": [],
-                               "progress": {"completed": 1, "failed": 0, "total": 1}},
-                })
                 task_snap = dict(stask)
                 job_snap = dict(job)
+            def _run_continue_or_review():
+                if job_delay > 0:
+                    time.sleep(job_delay)
+                with JOB_LOCK:
+                    if job["status"] in TERMINAL_JOB_STATUSES:
+                        return
+                    if job["cancel_requested"]:
+                        if action == "continue":
+                            stask["status"] = "suspended"
+                        job["status"] = "suspended"
+                        job["finished_at"] = NOW
+                        append_mock_job_event(job["id"], "status", {"status": "suspended"})
+                        return
+                    job["status"] = "running"
+                    append_mock_job_event(job["id"], "status", {"status": "running", "attempt": 1})
+                    if action == "review":
+                        total = len(review_targets)
+                        append_mock_job_event(job["id"], "progress", {
+                            "kind": "phase", "code": "script.review_existing.started",
+                            "task_id": task_id, "project_id": stask["project_id"],
+                            "completed": 0, "failed": 0, "total": total,
+                            "count": total, "page_nos": [p["page_no"] for p in review_targets],
+                        })
+                        for idx, target in enumerate(review_targets, start=1):
+                            target["script_review_status"] = "passed"
+                            target["script_review_error"] = None
+                            append_mock_job_event(job["id"], "progress", {
+                                "kind": "page", "task_id": task_id, "project_id": stask["project_id"],
+                                "completed": idx, "failed": 0, "total": total,
+                                "action": "updated", "page_no": target["page_no"], "page": dict(target), "revision_note": "",
+                            })
+                        job["status"] = "succeeded"
+                        job["finished_at"] = NOW
+                        append_mock_job_event(job["id"], "status", {
+                            "status": "succeeded",
+                            "result": {"task_id": task_id, "project_id": stask["project_id"],
+                                       "total": total, "passed": total, "failed": 0, "failed_page_nos": [],
+                                       "progress": {"completed": total, "failed": 0, "total": total}},
+                        })
+                        return
+                    stask["status"] = "running"
+                    expected = [stask["target_page_no"]] if stask["mode"] == "single" else list(range(1, stask["total_pages"] + 1))
+                    sec = next((s for s in SCRIPT_SECTIONS if s["task_id"] == task_id), None)
+                    if sec is None:
+                        sec = dict(id=200 + task_id, task_id=task_id, section_no=1,
+                                   page_start=min(expected), page_end=max(expected),
+                                   title="自动分段", description="模拟续跑分段",
+                                   status="generating", error_message=None, pages=[], **STAMP)
+                        SCRIPT_SECTIONS.append(sec)
+                    scene_obj = next((s for s in SCRIPT_SCENES if s["task_id"] == task_id), None)
+                    if scene_obj is None:
+                        scene_obj = dict(SCENE, id=300 + task_id, task_id=task_id)
+                        SCRIPT_SCENES.append(scene_obj)
+                    for idx, pno in enumerate(expected, start=1):
+                        existing = next((p for p in PAGES if p["task_id"] == task_id and p["page_no"] == pno), None)
+                        if existing is not None and existing.get("script_source") == "manual" and existing.get("summary"):
+                            # 人工编辑页只复审不重写正文与 script_source。
+                            existing["script_review_status"] = "passed"
+                            existing["script_review_error"] = None
+                            p = existing
+                        elif existing is not None:
+                            existing["summary"] = existing["summary"] or f"第 {pno} 页续跑脚本"
+                            existing["script_source"] = "generated"
+                            existing["script_review_status"] = "passed"
+                            existing["script_review_error"] = None
+                            p = existing
+                        else:
+                            p = dict(id=task_id * 100 + pno, project_id=stask["project_id"], task_id=task_id,
+                                     section_id=sec["id"], section_no=sec["section_no"], scene_id=scene_obj["id"],
+                                     scene_key=scene_obj["scene_key"], character_keys=["hero"], page_no=pno,
+                                     summary=f"第 {pno} 页续跑脚本", characters="林夏", clothing="蓝色工作服",
+                                     scene="雾港维修店", composition="中景", character_action="检查齿轮", dialogue="无",
+                                     status="script_ready", script_source="generated",
+                                     script_review_status="passed", script_review_error=None, **STAMP)
+                            PAGES.append(p)
+                        append_mock_job_event(job["id"], "progress", {
+                            "kind": "page", "task_id": task_id, "project_id": stask["project_id"],
+                            "completed": idx, "failed": 0, "total": len(expected),
+                            "action": "updated", "page_no": pno, "page": dict(p), "revision_note": "",
+                        })
+                    sec["status"] = "completed"
+                    stask["status"] = "succeeded"
+                    job["status"] = "succeeded"
+                    job["finished_at"] = NOW
+                    append_mock_job_event(job["id"], "status", {
+                        "status": "succeeded",
+                        "result": {"task_id": task_id, "project_id": stask["project_id"],
+                                   "progress": {"completed": len(expected), "failed": 0, "total": len(expected)}},
+                    })
+            if job_delay > 0:
+                threading.Thread(target=_run_continue_or_review, daemon=True).start()
+            else:
+                _run_continue_or_review()
             return self.send({"job": job_snap, "task": task_snap}, 202)
+        if match := re.fullmatch(r"/api/projects/(\d+)/pages/scripts", path):
+            pid = int(match[1])
+            pno = int(data.get("page_no", 1))
+            tid = data.get("task_id")
+            with JOB_LOCK:
+                active = any(
+                    item["target_type"] == "script_generation_task"
+                    and (tid is None or item["target_id"] == tid)
+                    and item["project_id"] == pid
+                    and item["status"] in ACTIVE_JOB_STATUSES
+                    for item in JOBS
+                )
+                if active:
+                    return self.send({"detail": {"code": "script.edit_running", "message": "Active script job running"}}, 409)
+                target = next((p for p in PAGES if p["project_id"] == pid and p["page_no"] == pno and (tid is None or p["task_id"] == tid)), None)
+                if target is None:
+                    sec = next((s for s in SCRIPT_SECTIONS if tid is None or s["task_id"] == tid), SCRIPT_SECTIONS[0] if SCRIPT_SECTIONS else None)
+                    target = dict(
+                        id=max((p["id"] for p in PAGES), default=1000) + 1,
+                        project_id=pid, task_id=tid or (sec["task_id"] if sec else 101),
+                        section_id=sec["id"] if sec else 201, section_no=sec["section_no"] if sec else 1,
+                        scene_id=data.get("scene_id") or 301, scene_key="harbor", character_keys=["hero"],
+                        page_no=pno, status="script_ready", script_source="manual",
+                        script_review_status="unreviewed", script_review_error=None, **STAMP,
+                    )
+                    PAGES.append(target)
+                target.update({k: v for k, v in data.items() if k in {"summary", "characters", "clothing", "scene", "composition", "character_action", "dialogue", "scene_id", "scene_conditions"}})
+                target["script_source"] = "manual"
+                target["script_review_status"] = "unreviewed"
+                return self.send(dict(target))
         if match := re.fullmatch(r"/api/references/projects/(\d+)/subjects", path):
             subject = dict(data, id=100+len(SUBJECTS), project_id=int(match[1]), key=data.get("key") or f"subject-{len(SUBJECTS)}", **STAMP)
             SUBJECTS.append(subject)
@@ -1254,6 +1390,62 @@ class Handler(BaseHTTPRequestHandler):
                 target["script_source"] = "manual"
                 target["script_review_status"] = "unreviewed"
                 return self.send(target)
+        return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        if match := re.fullmatch(r"/api/scripts/tasks/(\d+)/sections", path):
+            tid = int(match[1])
+            with JOB_LOCK:
+                active = any(
+                    item["target_type"] == "script_generation_task"
+                    and item["target_id"] == tid
+                    and item["status"] in ACTIVE_JOB_STATUSES
+                    for item in JOBS
+                )
+                if active:
+                    return self.send({"detail": {"code": "script.edit_running", "message": "Active script job running"}}, 409)
+                SCRIPT_SECTIONS[:] = [s for s in SCRIPT_SECTIONS if s["task_id"] != tid]
+                SCRIPT_SCENES[:] = [s for s in SCRIPT_SCENES if s["task_id"] != tid]
+                SCRIPT_CHARACTERS[:] = [c for c in SCRIPT_CHARACTERS if c["task_id"] != tid]
+                PAGES[:] = [p for p in PAGES if p["task_id"] != tid]
+            return self.send({"items": []})
+        if match := re.fullmatch(r"/api/projects/(\d+)/pages", path):
+            pid = int(match[1])
+            with JOB_LOCK:
+                active = any(
+                    item["target_type"] == "script_generation_task"
+                    and item["project_id"] == pid
+                    and item["status"] in ACTIVE_JOB_STATUSES
+                    for item in JOBS
+                )
+                if active:
+                    return self.send({"detail": {"code": "script.edit_running", "message": "Active script job running"}}, 409)
+                PAGES[:] = [p for p in PAGES if p["project_id"] != pid]
+            return self.send({"items": []})
+        if match := re.fullmatch(r"/api/projects/(\d+)/pages/(\d+)/script", path):
+            pid, pno = int(match[1]), int(match[2])
+            tid = int(qs["task_id"][0]) if qs.get("task_id") else None
+            with JOB_LOCK:
+                active = any(
+                    item["target_type"] == "script_generation_task"
+                    and (tid is None or item["target_id"] == tid)
+                    and item["project_id"] == pid
+                    and item["status"] in ACTIVE_JOB_STATUSES
+                    for item in JOBS
+                )
+                if active:
+                    return self.send({"detail": {"code": "script.edit_running", "message": "Active script job running"}}, 409)
+                target = next((p for p in PAGES if p["project_id"] == pid and p["page_no"] == pno and (tid is None or p["task_id"] == tid)), None)
+                if target is None:
+                    return self.send({"detail": {"code": "script.page_not_found", "message": "Page not found"}}, 404)
+                target.update(summary=None, characters=None, clothing=None, scene=None,
+                              composition=None, character_action=None, dialogue=None,
+                              scene_id=None, status="draft", script_source="generated",
+                              script_review_status="unreviewed", script_review_error=None)
+                return self.send(dict(target))
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
 
 

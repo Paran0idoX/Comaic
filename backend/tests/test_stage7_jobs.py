@@ -920,3 +920,492 @@ async def test_http_and_job_event_dto_field_parity(db_session, api_client, monke
     # 验证两者均可直接通过 Pydantic 响应模型校验
     ScriptPageResponse.model_validate(event_pages[-1])
     ScriptSectionResponse.model_validate(event_sections[-1])
+
+
+@pytest.mark.asyncio
+async def test_frozen_rules_snapshot_is_honored_when_rules_change_while_queued(
+    db_session, monkeypatch
+):
+    """提交时冻结在 job.params['rules_snapshot'] 的规则列表，在排队期间改库后仍必须按原快照执行。"""
+
+    from backend.repositories.script_review_rule_repository import ScriptReviewRuleRepository
+    from backend.utils.script_review_rule_loader import default_script_review_rules
+
+    rule_repo = ScriptReviewRuleRepository(db_session)
+    all_enabled = list(default_script_review_rules().rules)
+    all_disabled = [
+        rule.model_copy(update={"enabled": False}) for rule in all_enabled
+    ]
+    rule_repo.save([rule.model_dump(mode="json") for rule in all_enabled])
+
+    # 1. 脚本生成 Job：提交时 8 条规则全开，排队期间把数据库规则全关，执行时仍须使用冻结的 8 条启用规则。
+    _project1, _outline1, gen_task, _sec1, _scene1, _char1, _pages1 = _seed_locked_two_page_task(
+        db_session, status=ScriptGenerationTaskStatus.SUSPENDED, seed_pages=False
+    )
+    service = ScriptService(ComicRepository(db_session))
+    _t1, gen_job = service.submit_continue_script_task(task_id=gen_task.id)
+    assert isinstance(gen_job.params.get("rules_snapshot"), list)
+    assert len(gen_job.params["rules_snapshot"]) == len(all_enabled)
+
+    # 排队期间篡改数据库规则为全部关闭
+    rule_repo.save([rule.model_dump(mode="json") for rule in all_disabled])
+
+    observed_gen_enabled_counts: list[int] = []
+
+    class GenWriter:
+        def __init__(self, *, rules_snapshot, **kwargs):
+            observed_gen_enabled_counts.append(len(rules_snapshot.enabled))
+
+        async def generate_page(self, *, target_page_no, **kwargs):
+            return [_sample_writer_page(section_no=1, page_no=target_page_no)]
+
+    class GenSupervisor:
+        def __init__(self, *, rules_snapshot, **kwargs):
+            observed_gen_enabled_counts.append(len(rules_snapshot.enabled))
+
+        @staticmethod
+        def review_input_fingerprint(**kwargs):
+            return f"fp-{kwargs['page']['page_no']}"
+
+        async def review_section_pages(self, *, pages, **kwargs):
+            return {
+                "passed": True,
+                "reviews": [
+                    {"page_no": p["page_no"], "passed": True, "summary": "ok"}
+                    for p in pages
+                ],
+            }
+
+    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", GenWriter)
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", GenSupervisor)
+
+    final_gen_job, _ = await run_script_generation_job(db_session, gen_job.id)
+    assert final_gen_job.status == JobStatus.SUCCEEDED
+    assert observed_gen_enabled_counts == [len(all_enabled), len(all_enabled)]
+
+    # 2. 脚本复审 Job：提交时全开，排队期间全关，复审时仍须收到冻结的 8 条启用规则。
+    rule_repo.save([rule.model_dump(mode="json") for rule in all_enabled])
+    _project2, _outline2, rev_task, _sec2, _scene2, _char2, _pages2 = _seed_locked_two_page_task(
+        db_session, status=ScriptGenerationTaskStatus.SUCCEEDED, seed_pages=True
+    )
+    _t2, rev_job = service.submit_review_script_pages(task_id=rev_task.id, page_nos=[1])
+    rule_repo.save([rule.model_dump(mode="json") for rule in all_disabled])
+
+    observed_rev_enabled_counts: list[int] = []
+
+    class RevSupervisor:
+        def __init__(self, *, rules_snapshot, **kwargs):
+            observed_rev_enabled_counts.append(len(rules_snapshot.enabled))
+
+        async def review_section_pages(self, *, pages, **kwargs):
+            return {
+                "passed": True,
+                "reviews": [
+                    {"page_no": p["page_no"], "passed": True, "summary": "ok"}
+                    for p in pages
+                ],
+            }
+
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", RevSupervisor)
+    final_rev_job, _ = await run_script_review_job(db_session, rev_job.id)
+    assert final_rev_job.status == JobStatus.SUCCEEDED
+    assert observed_rev_enabled_counts == [len(all_enabled)]
+
+
+@pytest.mark.asyncio
+async def test_delete_sections_clears_scenes_and_allows_clean_replan_without_cross_task_leak(
+    db_session, monkeypatch
+):
+    """删除 suspended 任务全部分段会同步清理旧锁定场景，续跑可干净重规划且不影响同项目其它任务。"""
+
+    project, outline, task1, _sec1, _scene1, _char1, pages1 = _seed_locked_two_page_task(
+        db_session, status=ScriptGenerationTaskStatus.SUCCEEDED, seed_pages=True
+    )
+    repo = ComicRepository(db_session)
+    service = ScriptService(repo)
+    for p in pages1:
+        repo.update_page_script_review_status(page_id=p.id, status=PageScriptReviewStatus.PASSED)
+
+    # 同项目下另建一个暂停的批量任务，已落库旧分段与旧场景
+    task2 = repo.create_script_task(
+        project_id=project.id,
+        outline_version_id=outline.id,
+        mode=ScriptGenerationMode.BATCH,
+        status=ScriptGenerationTaskStatus.SUSPENDED,
+        total_pages=2,
+    )
+    old_plan = [_sample_section_plan(section_no=1, page_start=1, page_end=2)]
+    old_plan[0]["scenes"][0]["name"] = "旧书房名称"
+    old_plan[0]["scenes"][0]["environment_details"] = "旧环境细节"
+    service._persist_section_plan(
+        task_id=task2.id,
+        outline_version_id=outline.id,
+        normalized_sections=old_plan,
+        commit=True,
+    )
+    assert len(repo.list_script_scenes(task2.id)) == 1
+
+    # 删除 task2 全部分段：必须一并清空 section_plan、sections、characters 与 scenes
+    service.delete_script_task_sections(task_id=task2.id)
+    db_session.expire_all()
+    assert repo.list_script_sections(task2.id) == []
+    assert repo.list_script_scenes(task2.id) == []
+    assert repo.list_script_characters(task2.id) == []
+    assert repo.get_script_task(task2.id).section_plan is None
+    # 同项目 task1 的页面与场景必须完好无损
+    assert [p.page_no for p in repo.list_script_task_pages(task1.id)] == [1, 2]
+    assert len(repo.list_script_scenes(task1.id)) == 1
+
+    # 续跑 task2：重新规划使用同 scene_key 但不同名称，不应被旧场景污染
+    new_plan = [_sample_section_plan(section_no=1, page_start=1, page_end=2)]
+    new_plan[0]["scenes"][0]["name"] = "全新书房名称"
+    new_plan[0]["scenes"][0]["environment_details"] = "全新环境细节"
+
+    class Planner:
+        async def generate_section_plan(self, **kwargs):
+            return new_plan
+
+    class Writer:
+        async def generate_page(self, *, target_page_no, **kwargs):
+            return [_sample_writer_page(section_no=1, page_no=target_page_no)]
+
+    class Supervisor:
+        @staticmethod
+        def review_input_fingerprint(**kwargs):
+            return f"fp-{kwargs['page']['page_no']}"
+
+        async def review_section_pages(self, *, pages, **kwargs):
+            return {
+                "passed": True,
+                "reviews": [{"page_no": p["page_no"], "passed": True, "summary": "ok"} for p in pages],
+            }
+
+    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **kwargs: Planner())
+    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: Writer())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor())
+
+    _task2_ref, job2 = service.submit_continue_script_task(task_id=task2.id)
+    final_job, _events = await run_script_generation_job(db_session, job2.id)
+    db_session.expire_all()
+
+    assert final_job.status == JobStatus.SUCCEEDED
+    scenes2 = repo.list_script_scenes(task2.id)
+    assert len(scenes2) == 1
+    assert scenes2[0].name == "全新书房名称"
+    assert scenes2[0].environment_details == "全新环境细节"
+    assert [p.page_no for p in repo.list_script_task_pages(task2.id)] == [1, 2]
+    assert [p.page_no for p in repo.list_script_task_pages(task1.id)] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_single_page_manual_edit_preservation_and_out_of_target_rejection(
+    db_session, monkeypatch
+):
+    """单页任务拒绝编辑非目标页码；人工编辑目标页后续跑只复审不重写，失败时写入业务错误码。"""
+
+    project, outline = _seed_project_with_outline(db_session)
+    repo = ComicRepository(db_session)
+    service = ScriptService(repo)
+    task = repo.create_script_task(
+        project_id=project.id,
+        outline_version_id=outline.id,
+        mode=ScriptGenerationMode.SINGLE,
+        status=ScriptGenerationTaskStatus.SUSPENDED,
+        total_pages=5,
+        target_page_no=3,
+    )
+    single_plan = [_sample_section_plan(section_no=1, page_start=3, page_end=3)]
+    service._persist_section_plan(
+        task_id=task.id,
+        outline_version_id=outline.id,
+        normalized_sections=single_plan,
+        commit=True,
+    )
+    scene = repo.list_script_scenes(task.id)[0]
+    character = repo.list_script_characters(task.id)[0]
+
+    # 1. 单页任务禁止手动创建非目标页（否则会多出分段破坏 section_plan 覆盖）
+    with pytest.raises(ValueError, match="page_no must be between 1 and task.total_pages"):
+        service.upsert_manual_page_script(
+            project_id=project.id,
+            task_id=task.id,
+            page_no=1,
+            scene_id=scene.id,
+            character_ids=[character.id],
+            scene_conditions={"time_of_day": "day", "weather": "", "lighting": "", "atmosphere": ""},
+            summary="错误页码",
+            characters="Alice",
+            clothing="风衣",
+            scene="书房",
+            composition="中景",
+            character_action="站立",
+            dialogue="无",
+        )
+    assert len(repo.list_script_sections(task.id)) == 1
+
+    # 2. 人工编辑目标第 3 页 -> script_source=manual
+    service.upsert_manual_page_script(
+        project_id=project.id,
+        task_id=task.id,
+        page_no=3,
+        scene_id=scene.id,
+        character_ids=[character.id],
+        scene_conditions={"time_of_day": "night", "weather": "clear", "lighting": "lamp", "atmosphere": "calm"},
+        summary="单页人工正文",
+        characters="Alice",
+        clothing="风衣",
+        scene="书房",
+        composition="特写",
+        character_action="推开抽屉",
+        dialogue="单页人工台词",
+    )
+
+    written: list[int] = []
+    should_pass = False
+
+    class Writer:
+        async def generate_page(self, *, target_page_no, **kwargs):
+            written.append(target_page_no)
+            return [_sample_writer_page(section_no=1, page_no=target_page_no)]
+
+    class Supervisor:
+        @staticmethod
+        def review_input_fingerprint(**kwargs):
+            return f"fp-{kwargs['page']['page_no']}-{should_pass}"
+
+        async def review_section_pages(self, *, pages, **kwargs):
+            return {
+                "passed": should_pass,
+                "reviews": [
+                    {
+                        "page_no": p["page_no"],
+                        "passed": should_pass,
+                        "summary": "ok" if should_pass else "需人工微调",
+                        "revision_suggestions": [] if should_pass else ["补充细节"],
+                    }
+                    for p in pages
+                ],
+            }
+
+    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: Writer())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor())
+
+    # 3. 首次续跑：人工页未通过审查 -> 绝不调用 Writer，且 error_code 为业务错误码而非 common.internal_error
+    _t_fail, fail_job = service.submit_continue_script_task(task_id=task.id)
+    final_fail, _ = await run_script_generation_job(db_session, fail_job.id)
+    db_session.expire_all()
+    assert final_fail.status == JobStatus.FAILED
+    assert final_fail.error_code == "script.section_pages_invalid"
+    assert written == []
+    failed_page = repo.get_script_task_page(task_id=task.id, page_no=3)
+    assert failed_page is not None
+    assert failed_page.summary == "单页人工正文"
+    assert failed_page.script_source == PageScriptSource.MANUAL
+    assert failed_page.script_review_status == PageScriptReviewStatus.FAILED
+
+    # 4. 再次续跑：人工页通过审查 -> 进度 1/1、正文与 manual 来源保持不变
+    should_pass = True
+    _t_ok, ok_job = service.submit_continue_script_task(task_id=task.id)
+    final_ok, events_ok = await run_script_generation_job(db_session, ok_job.id)
+    db_session.expire_all()
+    assert final_ok.status == JobStatus.SUCCEEDED
+    assert written == []
+    passed_page = repo.get_script_task_page(task_id=task.id, page_no=3)
+    assert passed_page is not None
+    assert passed_page.summary == "单页人工正文"
+    assert passed_page.dialogue == "单页人工台词"
+    assert passed_page.script_source == PageScriptSource.MANUAL
+    assert passed_page.script_review_status == PageScriptReviewStatus.PASSED
+    done_status_events = [e for e in events_ok if e.type == "status" and e.data.get("status") == "succeeded"]
+    assert done_status_events[-1].data["result"]["progress"] == {"completed": 1, "failed": 0, "total": 1}
+
+
+def test_active_job_edit_lock_beats_missing_scene_and_review_revalidates_pages(
+    db_session, api_client, monkeypatch
+):
+    """活跃 Job 存在时即使缺少 scene_id 也应优先返回 409 编辑锁；复审提交在锁内复核待审页。"""
+
+    client, _runtime = api_client
+    project, _outline, task, _sec, _scene, _char, _pages = _seed_locked_two_page_task(
+        db_session, status=ScriptGenerationTaskStatus.SUSPENDED, seed_pages=False
+    )
+    JobRepository(db_session).create_job(
+        kind=JobKind.SCRIPT_GENERATION,
+        lane=JobLane.LLM,
+        project_id=project.id,
+        target_type=JobTargetType.SCRIPT_GENERATION_TASK.value,
+        target_id=task.id,
+        params={"task_id": task.id},
+    )
+    # 不传 scene_id 尝试创建页面，应直接被 409 script.edit_running 拦下而非 422 script.scene_required
+    resp = client.post(
+        f"/api/projects/{project.id}/pages/scripts",
+        json={
+            "page_no": 1,
+            "task_id": task.id,
+            "summary": "尝试越过编辑锁",
+            "characters": "Alice",
+            "clothing": "风衣",
+            "scene": "书房",
+            "composition": "中景",
+            "character_action": "回头",
+            "dialogue": "无",
+        },
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "script.edit_running"
+
+    # 复审提交在抢占 active_key 后复核待审页：若期间页面被并发清空，必须回滚且不残留活跃 Job
+    _project2, _outline2, task2, _sec2, _scene2, _char2, pages2 = _seed_locked_two_page_task(
+        db_session, status=ScriptGenerationTaskStatus.SUCCEEDED, seed_pages=True
+    )
+    service = ScriptService(ComicRepository(db_session))
+    original_create_job = JobRepository.create_job
+
+    def _create_job_and_simulate_concurrent_clear(self, *args, **kwargs):
+        created = original_create_job(self, *args, **kwargs)
+        # 模拟另一事务在抢占 active_key 前瞬间清空了全部页面正文
+        for p in pages2:
+            p.summary = None
+        db_session.flush()
+        return created
+
+    monkeypatch.setattr(JobRepository, "create_job", _create_job_and_simulate_concurrent_clear)
+    with pytest.raises(AppError) as exc_info:
+        service.submit_review_script_pages(task_id=task2.id)
+    assert exc_info.value.code == "script.pages_review_not_needed"
+    assert JobRepository(db_session).get_active_job(
+        JobTargetType.SCRIPT_GENERATION_TASK.value, task2.id
+    ) is None
+
+
+def test_real_job_runtime_lane_thread_batch_suspend_and_continue_sse(
+    tmp_path, monkeypatch
+):
+    """使用真实 JobRuntime 后台线程与 TestClient 端到端验证 202 提交、SSE 推送、暂停中断与续跑完成。"""
+
+    import threading
+    from sqlalchemy.orm import sessionmaker
+    from backend.db.engine import create_db_engine
+    from backend.db.base import Base
+    from backend.db.session import get_session, get_session_factory
+    from backend.jobs.runner import JobRuntime, build_default_registry
+    from backend.storage.memory import InMemoryObjectStore
+
+    db_file = tmp_path / "stage7_real_runtime.sqlite3"
+    engine = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    with session_factory() as seed_db:
+        project, outline = _seed_project_with_outline(seed_db, title="RealRuntime测试")
+        project_id, outline_id = project.id, outline.id
+
+    writer_entered = threading.Event()
+    slow_writer = {"enabled": True}
+
+    class Planner:
+        async def generate_section_plan(self, **kwargs):
+            return [_sample_section_plan(section_no=1, page_start=1, page_end=2)]
+
+    class Writer:
+        async def generate_page(self, *, target_page_no, **kwargs):
+            if slow_writer["enabled"]:
+                writer_entered.set()
+                await asyncio.Future()
+            return [_sample_writer_page(section_no=1, page_no=target_page_no)]
+
+    class Supervisor:
+        @staticmethod
+        def review_input_fingerprint(**kwargs):
+            return f"fp-{kwargs['page']['page_no']}"
+
+        async def review_section_pages(self, *, pages, **kwargs):
+            return {
+                "passed": True,
+                "reviews": [{"page_no": p["page_no"], "passed": True, "summary": "ok"} for p in pages],
+            }
+
+    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **kwargs: Planner())
+    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: Writer())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor())
+
+    store = InMemoryObjectStore()
+    runtime = JobRuntime(
+        session_factory=session_factory,
+        registry=build_default_registry(),
+        store_factory=lambda: store,
+        lane_concurrencies={JobLane.LLM: 2, JobLane.RENDER: 1, JobLane.EVAL: 1},
+        poll_interval_seconds=0.05,
+        reconcile_interval_seconds=60.0,
+    )
+    runtime.start()
+
+    app = FastAPI()
+    app.include_router(scripts_router)
+    app.include_router(project_pages_router)
+    app.include_router(jobs_router)
+
+    def _override_session():
+        with session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_session] = _override_session
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+
+    def _parse_sse(raw: str) -> list[tuple[str, dict[str, Any]]]:
+        import json as _json
+        events: list[tuple[str, dict[str, Any]]] = []
+        for block in raw.replace("\r\n", "\n").split("\n\n"):
+            ev = data_line = None
+            for line in block.split("\n"):
+                if line.startswith("event: "):
+                    ev = line[7:].strip()
+                elif line.startswith("data: "):
+                    data_line = line[6:]
+            if ev and data_line:
+                events.append((ev, _json.loads(data_line)))
+        return events
+
+    try:
+        with TestClient(app) as client:
+            r_batch = client.post(
+                "/api/scripts/batch",
+                json={"project_id": project_id, "total_pages": 2, "outline_version_id": outline_id},
+            )
+            assert r_batch.status_code == 202
+            task_id = r_batch.json()["task"]["id"]
+            job1_id = r_batch.json()["job"]["id"]
+
+            assert writer_entered.wait(timeout=5.0), "LaneRunner thread did not reach Writer in time"
+            r_suspend = client.post(f"/api/jobs/{job1_id}/suspend")
+            assert r_suspend.status_code == 200
+
+            r_sse1 = client.get(f"/api/jobs/{job1_id}/events")
+            assert r_sse1.status_code == 200
+            sse1 = _parse_sse(r_sse1.text)
+            assert sse1[-1][0] == "done"
+            assert sse1[-1][1]["status"] == "suspended"
+
+            # 续跑完成全部 2 页
+            slow_writer["enabled"] = False
+            r_cont = client.post(f"/api/scripts/tasks/{task_id}/continue", json={})
+            assert r_cont.status_code == 202
+            job2_id = r_cont.json()["job"]["id"]
+
+            r_sse2 = client.get(f"/api/jobs/{job2_id}/events")
+            assert r_sse2.status_code == 200
+            sse2 = _parse_sse(r_sse2.text)
+            assert sse2[-1][0] == "done"
+            assert sse2[-1][1]["status"] == "succeeded"
+
+            r_task = client.get(f"/api/scripts/tasks/{task_id}")
+            assert r_task.status_code == 200
+            assert r_task.json()["status"] == "succeeded"
+            r_pages = client.get(f"/api/scripts/tasks/{task_id}/pages")
+            assert [p["page_no"] for p in r_pages.json()["items"]] == [1, 2]
+            assert all(p["script_review_status"] == "passed" for p in r_pages.json()["items"])
+    finally:
+        runtime.stop()
+        engine.dispose()
