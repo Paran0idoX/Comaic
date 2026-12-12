@@ -883,7 +883,7 @@ onMounted(() => {
   border-radius: 8px;
   padding: 13px 14px;
   background: transparent;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   font: inherit;
   font-weight: 700;
   text-align: left;
@@ -892,7 +892,7 @@ onMounted(() => {
 
 /* 浅色 hover 只用于未选中项，避免覆盖选中项的渐变背景与白色文字。 */
 .settings-nav__item:not(.settings-nav__item--active):hover {
-  color: var(--text-main);
+  color: var(--c-ink-primary);
   background: #eff6ff;
 }
 
@@ -981,18 +981,18 @@ onMounted(() => {
 .updated-at,
 .config-item p,
 .config-item small {
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 .panel {
-  border: 1px solid var(--panel-border);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   background: #ffffff;
 }
 
 .panel-header {
   padding: 22px 24px;
-  border-bottom: 1px solid var(--panel-border);
+  border-bottom: 1px solid var(--c-border);
 }
 
 .config-items {
@@ -1005,7 +1005,7 @@ onMounted(() => {
   display: grid;
   gap: 8px;
   padding: 14px;
-  border: 1px solid var(--panel-border);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   cursor: pointer;
 }
@@ -1034,7 +1034,7 @@ onMounted(() => {
 }
 
 .settings-advanced-collapse {
-  border: 1px solid var(--panel-border);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
 }
 
@@ -1058,7 +1058,7 @@ onMounted(() => {
 
 .collapse-title span {
   overflow: hidden;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   font-size: 12px;
   font-weight: 400;
   text-overflow: ellipsis;
@@ -1088,7 +1088,7 @@ onMounted(() => {
 }
 
 .metric-label .el-icon {
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   cursor: help;
 }
 

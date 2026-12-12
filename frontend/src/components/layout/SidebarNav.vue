@@ -1,173 +1,348 @@
 <script setup lang="ts">
-import { ChatLineRound, Collection, MagicStick, Picture, Tickets } from '@element-plus/icons-vue'
-import { computed } from 'vue'
+import {
+  ChatLineRound,
+  Collection,
+  Expand,
+  Fold,
+  MagicStick,
+  Picture,
+  Setting,
+  Tickets,
+} from '@element-plus/icons-vue'
+import { storeToRefs } from 'pinia'
+import { computed, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 
 import logoUrl from '@/assets/logo/logo.svg'
+import {
+  buildSettingsLocation,
+  buildWorkflowLocation,
+} from '@/components/layout/shellNavigation'
+import { useProjectContextStore } from '@/stores/projectContext'
+
+const props = withDefaults(
+  defineProps<{
+    collapsed?: boolean
+    inDrawer?: boolean
+  }>(),
+  {
+    collapsed: false,
+    inDrawer: false,
+  },
+)
+
+const emit = defineEmits<{
+  'toggle-collapse': []
+  navigate: []
+}>()
 
 const route = useRoute()
 const { t } = useI18n()
+const projectContext = useProjectContextStore()
+const { selectedProjectId, selectedProjectLastScriptTaskId } = storeToRefs(projectContext)
 
-// Element Plus 的 menu 通过 active path 高亮当前模块。
-const activePath = computed(() => route.path)
+type WorkflowStep = {
+  code: string
+  path: string
+  labelKey: string
+  icon: Component
+}
+
+const workflowSteps: WorkflowStep[] = [
+  { code: '01', path: '/outline', labelKey: 'nav.outline', icon: ChatLineRound },
+  { code: '02', path: '/scripts', labelKey: 'nav.scripts', icon: Tickets },
+  { code: '03', path: '/visual-settings', labelKey: 'nav.visualSettings', icon: Collection },
+  { code: '04', path: '/image-specs', labelKey: 'nav.imageSpecs', icon: MagicStick },
+  { code: '05', path: '/image-generation', labelKey: 'nav.imageGeneration', icon: Picture },
+]
+
+const isCollapsed = computed(() => !props.inDrawer && props.collapsed)
+
+const isActivePath = (path: string) => route.path === path
+
+const stepLocation = (path: string) =>
+  buildWorkflowLocation(path, selectedProjectId.value, selectedProjectLastScriptTaskId.value)
+
+const settingsLocation = computed(() => buildSettingsLocation(route.path, route.fullPath))
 </script>
 
 <template>
-  <aside class="sidebar-nav">
+  <nav
+    class="sidebar-nav"
+    :class="{ 'is-collapsed': isCollapsed, 'is-drawer': inDrawer }"
+    :aria-label="t('shell.primaryNav')"
+  >
     <div class="sidebar-nav__brand">
-      <img class="sidebar-nav__mark" :src="logoUrl" :alt="t('app.productName')" />
-      <div>
-        <strong>{{ t('app.productName') }}</strong>
-        <span>{{ t('app.productSubtitle') }}</span>
+      <img
+        class="sidebar-nav__mark"
+        :src="logoUrl"
+        :alt="t('app.productName')"
+      />
+      <div v-if="!isCollapsed" class="sidebar-nav__brand-text">
+        <strong class="sidebar-nav__name">{{ t('app.productName') }}</strong>
+        <span class="sidebar-nav__subtitle">{{ t('app.productSubtitle') }}</span>
       </div>
     </div>
 
-    <el-menu
-      :default-active="activePath"
-      router
-      background-color="transparent"
-      text-color="#aebfd6"
-      active-text-color="#ffffff"
-      class="sidebar-nav__menu"
-    >
-      <el-menu-item index="/outline">
-        <span class="sidebar-nav__step">1</span>
-        <el-icon><ChatLineRound /></el-icon>
-        <span>{{ t('nav.outline') }}</span>
-      </el-menu-item>
-      <el-menu-item index="/scripts">
-        <span class="sidebar-nav__step">2</span>
-        <el-icon><Tickets /></el-icon>
-        <span>{{ t('nav.scripts') }}</span>
-      </el-menu-item>
-      <el-menu-item index="/visual-settings">
-        <span class="sidebar-nav__step">3</span>
-        <el-icon><Collection /></el-icon>
-        <span>{{ t('nav.visualSettings') }}</span>
-      </el-menu-item>
-      <el-menu-item index="/image-specs">
-        <span class="sidebar-nav__step">4</span>
-        <el-icon><MagicStick /></el-icon>
-        <span>{{ t('nav.imageSpecs') }}</span>
-      </el-menu-item>
-      <el-menu-item index="/image-generation">
-        <span class="sidebar-nav__step">5</span>
-        <el-icon><Picture /></el-icon>
-        <span>{{ t('nav.imageGeneration') }}</span>
-      </el-menu-item>
-    </el-menu>
-  </aside>
+    <ol class="sidebar-nav__list">
+      <li v-for="step in workflowSteps" :key="step.path" class="sidebar-nav__item">
+        <el-tooltip
+          :content="`${step.code} ${t(step.labelKey)}`"
+          placement="right"
+          :disabled="!isCollapsed"
+          :show-after="180"
+        >
+          <RouterLink
+            :to="stepLocation(step.path)"
+            class="sidebar-nav__link"
+            :class="{ 'is-active': isActivePath(step.path) }"
+            :aria-current="isActivePath(step.path) ? 'page' : undefined"
+            :aria-label="isCollapsed ? `${step.code} ${t(step.labelKey)}` : undefined"
+            @click="emit('navigate')"
+          >
+            <el-icon class="sidebar-nav__icon" aria-hidden="true">
+              <component :is="step.icon" />
+            </el-icon>
+            <span v-if="!isCollapsed" class="sidebar-nav__code tabular">{{ step.code }}</span>
+            <span v-if="!isCollapsed" class="sidebar-nav__label">{{ t(step.labelKey) }}</span>
+          </RouterLink>
+        </el-tooltip>
+      </li>
+    </ol>
+
+    <div class="sidebar-nav__footer">
+      <el-tooltip
+        :content="t('nav.settings')"
+        placement="right"
+        :disabled="!isCollapsed"
+        :show-after="180"
+      >
+        <RouterLink
+          :to="settingsLocation"
+          class="sidebar-nav__link"
+          :class="{ 'is-active': isActivePath('/settings') }"
+          :aria-current="isActivePath('/settings') ? 'page' : undefined"
+          :aria-label="isCollapsed ? t('nav.settings') : undefined"
+          @click="emit('navigate')"
+        >
+          <el-icon class="sidebar-nav__icon" aria-hidden="true">
+            <Setting />
+          </el-icon>
+          <span v-if="!isCollapsed" class="sidebar-nav__label">{{ t('nav.settings') }}</span>
+        </RouterLink>
+      </el-tooltip>
+
+      <button
+        v-if="!inDrawer"
+        type="button"
+        class="sidebar-nav__collapse-btn"
+        :aria-label="isCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')"
+        :aria-expanded="!isCollapsed"
+        @click="emit('toggle-collapse')"
+      >
+        <el-icon class="sidebar-nav__icon" aria-hidden="true">
+          <Expand v-if="isCollapsed" />
+          <Fold v-else />
+        </el-icon>
+        <span v-if="!isCollapsed" class="sidebar-nav__collapse-text">
+          {{ t('shell.collapseSidebar') }}
+        </span>
+      </button>
+    </div>
+  </nav>
 </template>
 
 <style scoped>
 .sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 100dvh;
+  padding: 14px 10px 12px;
+  background: var(--c-rail-bg);
+  color: var(--c-ink-secondary);
+}
+
+.sidebar-nav.is-drawer {
   min-height: 100%;
-  padding: 22px 14px;
-  background: transparent;
 }
 
 .sidebar-nav__brand {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 10px 24px;
+  gap: 10px;
+  min-height: 44px;
+  padding: 2px 8px 14px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--c-rail-border);
+}
+
+.sidebar-nav.is-collapsed .sidebar-nav__brand {
+  justify-content: center;
+  padding-inline: 0;
 }
 
 .sidebar-nav__mark {
-  width: 38px;
-  height: 38px;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
   object-fit: contain;
 }
 
-.sidebar-nav__brand strong,
-.sidebar-nav__brand span {
+.sidebar-nav__brand-text {
+  min-width: 0;
+}
+
+.sidebar-nav__name,
+.sidebar-nav__subtitle {
   display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.sidebar-nav__brand span {
-  margin-top: 4px;
-  color: #93a8c7;
-  font-size: 12px;
+.sidebar-nav__name {
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
 }
 
-.sidebar-nav__menu {
-  border-right: 0;
-  background: transparent;
-}
-
-:deep(.el-menu-item) {
-  position: relative;
-  height: 46px;
-  margin: 4px 0;
-  border-radius: 8px;
-  color: #aebfd6;
-}
-
-.sidebar-nav__step {
-  display: grid;
-  width: 20px;
-  height: 20px;
-  flex: 0 0 auto;
-  place-items: center;
-  margin-right: 8px;
-  border: 1px solid rgba(174, 191, 214, 0.36);
-  border-radius: 50%;
-  color: #aebfd6;
+.sidebar-nav__subtitle {
+  margin-top: 2px;
+  color: var(--c-ink-muted);
   font-size: 11px;
+  line-height: 1.2;
+}
+
+.sidebar-nav__list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+}
+
+.sidebar-nav__item {
+  min-width: 0;
+}
+
+.sidebar-nav__link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 0 10px 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.sidebar-nav.is-collapsed .sidebar-nav__link {
+  justify-content: center;
+  padding: 0;
+}
+
+.sidebar-nav__link:hover {
+  background: rgba(255, 255, 255, 0.62);
+  color: var(--c-ink-primary);
+}
+
+/* 激活导航项：纯白卡片 + 品牌深蓝文字 + 左侧 3px 品牌渐变竖条（预算内渐变）。 */
+.sidebar-nav__link.is-active {
+  border-color: var(--c-rail-border);
+  background: var(--c-surface);
+  color: var(--c-accent-text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sheet);
+}
+
+.sidebar-nav__link.is-active::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--c-brand-gradient);
+}
+
+.sidebar-nav__icon {
+  flex: 0 0 auto;
+  font-size: 16px;
+  color: currentColor;
+}
+
+.sidebar-nav__code {
+  flex: 0 0 auto;
+  color: var(--c-ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
   line-height: 1;
 }
 
-:deep(.el-menu-item.is-active) .sidebar-nav__step {
-  border-color: rgba(255, 255, 255, 0.55);
-  background: rgba(255, 255, 255, 0.15);
-  color: #fff;
+.sidebar-nav__link.is-active .sidebar-nav__code {
+  color: var(--c-accent-text);
 }
 
-:deep(.el-menu-item:hover) {
-  background: rgba(16, 181, 244, 0.1);
-  color: #ffffff;
+.sidebar-nav__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-:deep(.el-menu-item.is-active) {
-  background: linear-gradient(135deg, #10b5f4, #176dff, #8b1cff);
-  box-shadow: none;
+.sidebar-nav__footer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px solid var(--c-rail-border);
 }
 
-:deep(.el-menu-item.is-active .el-icon) {
-  color: #ffffff;
+.sidebar-nav__collapse-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
-@media (max-width: 860px) {
-  .sidebar-nav {
-    min-height: auto;
-    padding: 10px 12px;
-  }
+.sidebar-nav.is-collapsed .sidebar-nav__collapse-btn {
+  justify-content: center;
+  padding: 0;
+}
 
-  .sidebar-nav__brand {
-    padding: 0 6px 8px;
-  }
+.sidebar-nav__collapse-btn:hover {
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--c-ink-primary);
+}
 
-  .sidebar-nav__mark {
-    width: 30px;
-    height: 30px;
-  }
-
-  .sidebar-nav__menu {
-    display: flex;
-    overflow-x: auto;
-    gap: 4px;
-    scrollbar-width: none;
-  }
-
-  .sidebar-nav__menu::-webkit-scrollbar {
-    display: none;
-  }
-
-  :deep(.el-menu-item) {
-    min-width: max-content;
-    flex: 0 0 auto;
-    padding: 0 14px;
-  }
+.sidebar-nav__collapse-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

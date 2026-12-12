@@ -196,7 +196,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 16px;
   padding: 22px 24px;
-  border-bottom: 1px solid var(--panel-border);
+  border-bottom: 1px solid var(--c-border);
 }
 
 .conversation-panel__header h3,
@@ -211,7 +211,7 @@ onBeforeUnmount(() => {
 
 .conversation-panel__header p {
   margin-top: 6px;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 .conversation-panel__header > div {
@@ -257,7 +257,7 @@ onBeforeUnmount(() => {
   padding: 14px 16px;
   border-radius: 8px;
   background: #f1f5ff;
-  color: var(--text-regular);
+  color: var(--c-ink-secondary);
   line-height: 1.7;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -270,12 +270,12 @@ onBeforeUnmount(() => {
 
 .conversation-panel__loading {
   margin-top: 10px;
-  color: var(--brand);
+  color: var(--c-accent-text);
 }
 
 .conversation-panel__composer {
   padding: 18px 24px 22px;
-  border-top: 1px solid var(--panel-border);
+  border-top: 1px solid var(--c-border);
 }
 
 .conversation-panel__composer-actions {

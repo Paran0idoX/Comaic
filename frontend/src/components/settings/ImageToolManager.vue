@@ -862,25 +862,25 @@ onMounted(async () => {
 .workflow-panel { padding: 20px; }
 .panel-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
 .panel-header h2 { margin: 0; font-size: 18px; }
-.panel-header p { margin: 6px 0 0; color: var(--text-soft); font-size: 13px; line-height: 1.6; }
+.panel-header p { margin: 6px 0 0; color: var(--c-ink-muted); font-size: 13px; line-height: 1.6; }
 .workflow-list { display: grid; gap: 12px; margin-top: 18px; }
-.workflow-item { display: flex; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--panel-border); border-radius: 8px; }
-.workflow-item p { margin: 6px 0 0; color: var(--text-soft); }
+.workflow-item { display: flex; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--c-border); border-radius: 8px; }
+.workflow-item p { margin: 6px 0 0; color: var(--c-ink-muted); }
 .workflow-item__title, .workflow-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .workflow-form-grid, .workflow-node-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .workflow-structured-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .workflow-json-tools { display: grid; gap: 12px; width: 100%; }
-.workflow-section-title { margin: 20px 0 14px; color: var(--text-main); font-size: 15px; }
+.workflow-section-title { margin: 20px 0 14px; color: var(--c-ink-primary); font-size: 15px; }
 .workflow-section-title:first-child { margin-top: 0; }
-.workflow-advanced { margin-top: 18px; border: 1px solid var(--panel-border); border-radius: 8px; }
+.workflow-advanced { margin-top: 18px; border: 1px solid var(--c-border); border-radius: 8px; }
 .workflow-advanced :deep(.el-collapse-item__header) { padding: 0 14px; }
 .workflow-advanced :deep(.el-collapse-item__content) { padding: 14px; }
 .workflow-form-status { margin-top: 16px; }
 .json-validation { width: 100%; margin: 6px 0 0; color: var(--el-color-success); font-size: 12px; }
 .json-validation--invalid { color: var(--el-color-danger); }
 .workflow-upload { width: 100%; }
-.workflow-upload__icon { margin-bottom: 10px; color: var(--text-soft); font-size: 36px; }
-.workflow-upload__text { color: var(--text-soft); font-size: 13px; }
+.workflow-upload__icon { margin-bottom: 10px; color: var(--c-ink-muted); font-size: 36px; }
+.workflow-upload__text { color: var(--c-ink-muted); font-size: 13px; }
 @media (max-width: 760px) {
   .workflow-panel { padding: 16px; }
   .panel-header { flex-wrap: wrap; }

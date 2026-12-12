@@ -164,7 +164,7 @@ const formatDate = (value: string) => {
   justify-content: space-between;
   gap: 16px;
   padding: 22px 24px;
-  border-bottom: 1px solid var(--panel-border);
+  border-bottom: 1px solid var(--c-border);
 }
 
 .outline-panel__header h3,
@@ -179,7 +179,7 @@ const formatDate = (value: string) => {
 
 .outline-panel__header p {
   margin-top: 6px;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 .outline-panel__content {
@@ -226,12 +226,12 @@ const formatDate = (value: string) => {
 
 .outline-panel__tab-intro p {
   margin: 0 0 12px;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 .outline-panel__outline {
   margin: 0;
-  color: var(--text-regular);
+  color: var(--c-ink-secondary);
   overflow-wrap: anywhere;
 }
 
@@ -243,7 +243,7 @@ const formatDate = (value: string) => {
 .markdown-body :deep(h2),
 .markdown-body :deep(h3) {
   margin: 0 0 12px;
-  color: var(--text-strong);
+  color: var(--c-ink-primary);
   line-height: 1.35;
 }
 
@@ -278,7 +278,7 @@ const formatDate = (value: string) => {
 }
 
 .markdown-body :deep(strong) {
-  color: var(--text-strong);
+  color: var(--c-ink-primary);
 }
 
 .markdown-body :deep(code) {
@@ -294,7 +294,7 @@ const formatDate = (value: string) => {
   border-left: 3px solid #4f6bff;
   border-radius: 0 8px 8px 0;
   background: #f8fafc;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 .outline-panel__versions {
@@ -313,7 +313,7 @@ const formatDate = (value: string) => {
 }
 
 .outline-panel__characters > p {
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 .outline-panel__character-grid {
@@ -330,7 +330,7 @@ const formatDate = (value: string) => {
   min-width: 0;
   gap: 8px;
   padding: 12px;
-  border: 1px solid var(--panel-border);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   background: #f8fafc;
 }
@@ -344,7 +344,7 @@ const formatDate = (value: string) => {
 
 .outline-panel__character p {
   margin: 0;
-  color: var(--text-regular);
+  color: var(--c-ink-secondary);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -353,7 +353,7 @@ const formatDate = (value: string) => {
 .outline-panel__character p > span {
   display: block;
   margin-bottom: 2px;
-  color: var(--text-regular);
+  color: var(--c-ink-secondary);
   font-size: 12px;
 }
 
@@ -363,7 +363,7 @@ const formatDate = (value: string) => {
   align-items: center;
   gap: 12px;
   padding: 12px;
-  border: 1px solid var(--panel-border);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
 }
 
@@ -371,7 +371,7 @@ const formatDate = (value: string) => {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 
 @media (max-width: 640px) {

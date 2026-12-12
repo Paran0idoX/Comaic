@@ -214,7 +214,7 @@ watch(
   overscroll-behavior: contain;
 }
 :global(.comic-quick-dialog .el-dialog__footer) {
-  border-top: 1px solid var(--panel-border);
+  border-top: 1px solid var(--c-border);
   padding-top: 12px;
 }
 h2,
@@ -226,7 +226,7 @@ h2 {
 }
 .quick-help,
 .quick-position {
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -252,7 +252,7 @@ h2 {
   gap: 9px;
   padding: 10px;
   min-width: 0;
-  border: 2px solid var(--panel-border);
+  border: 2px solid var(--c-border);
   border-radius: 9px;
   cursor: pointer;
   font-size: 13px;
@@ -301,7 +301,7 @@ h2 {
 .quick-placeholder {
   display: grid;
   place-items: center;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
 }
 .quick-image-actions {
   display: flex;

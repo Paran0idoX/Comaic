@@ -71,9 +71,9 @@ const save = async () => {
 
 <style scoped>
 .visual-profile-editor { margin: 14px 0; }
-.visual-help, .visual-source { font-size: 13px; line-height: 1.6; color: var(--text-soft); overflow-wrap: anywhere; }
+.visual-help, .visual-source { font-size: 13px; line-height: 1.6; color: var(--c-ink-muted); overflow-wrap: anywhere; }
 .visual-profile { margin: 12px 0; }
-.visual-fact { padding: 12px; margin: 10px 0; border: 1px solid var(--panel-border); border-radius: 6px; display: grid; gap: 8px; }
+.visual-fact { padding: 12px; margin: 10px 0; border: 1px solid var(--c-border); border-radius: 6px; display: grid; gap: 8px; }
 .visual-fact-heading { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .visual-fact-heading .el-select { width: 140px; }
 .visual-source, .visual-help { margin: 0 0 8px; }

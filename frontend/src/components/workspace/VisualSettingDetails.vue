@@ -49,7 +49,7 @@ const formatValue = (value: unknown): string => {
 
 <style scoped>
 .setting-details { display: grid; gap: 16px; margin: 20px 0; }
-.setting-details > div { border-bottom: 1px solid var(--panel-border); padding-bottom: 14px; }
-.setting-details dt { color: var(--text-soft); font-size: 13px; margin-bottom: 7px; }
+.setting-details > div { border-bottom: 1px solid var(--c-border); padding-bottom: 14px; }
+.setting-details dt { color: var(--c-ink-muted); font-size: 13px; margin-bottom: 7px; }
 .setting-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 </style>

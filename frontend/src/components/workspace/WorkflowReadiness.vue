@@ -92,7 +92,7 @@ const iconFor = (status: ReadinessItem['status']) => {
 
 .workflow-readiness__header p {
   margin-top: 5px;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   font-size: 13px;
 }
 
@@ -100,8 +100,8 @@ const iconFor = (status: ReadinessItem['status']) => {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
   gap: 1px;
-  border-top: 1px solid var(--panel-border);
-  background: var(--panel-border);
+  border-top: 1px solid var(--c-border);
+  background: var(--c-border);
 }
 
 .workflow-readiness__items--balanced { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -135,12 +135,12 @@ const iconFor = (status: ReadinessItem['status']) => {
   height: 28px;
   border-radius: 50%;
   background: rgba(23, 109, 255, 0.1);
-  color: var(--brand);
+  color: var(--c-accent-text);
 }
 
 .workflow-readiness__item--ready .workflow-readiness__icon {
   background: rgba(25, 169, 116, 0.12);
-  color: var(--success);
+  color: var(--c-job-succeeded-fg);
 }
 
 .workflow-readiness__item--blocked .workflow-readiness__icon {
@@ -159,22 +159,22 @@ const iconFor = (status: ReadinessItem['status']) => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.workflow-readiness__status { color: var(--text-soft); font-size: 11px; }
-.workflow-readiness__item--ready .workflow-readiness__status { color: var(--success); }
+.workflow-readiness__status { color: var(--c-ink-muted); font-size: 11px; }
+.workflow-readiness__item--ready .workflow-readiness__status { color: var(--c-job-succeeded-fg); }
 .workflow-readiness__item--notStarted .workflow-readiness__icon,
 .workflow-readiness__item--notRequired .workflow-readiness__icon {
   background: #f2f4f7; color: #667085;
 }
 
 .workflow-readiness__copy strong {
-  color: var(--text-strong);
+  color: var(--c-ink-primary);
   font-size: 13px;
   white-space: nowrap;
 }
 
 .workflow-readiness__copy span {
   display: -webkit-box;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   font-size: 12px;
   line-height: 1.4;
   white-space: normal;

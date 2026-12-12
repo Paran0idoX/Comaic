@@ -27,9 +27,9 @@ const { t } = useI18n()
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   vertical-align: middle;
   cursor: help;
 }
-.info-tip:hover, .info-tip:focus-visible { background: var(--el-color-primary-light-9); color: var(--brand); }
+.info-tip:hover, .info-tip:focus-visible { background: var(--el-color-primary-light-9); color: var(--c-accent-text); }
 </style>

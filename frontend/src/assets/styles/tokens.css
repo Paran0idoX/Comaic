@@ -1,0 +1,79 @@
+:root {
+  /* 画布与纸面 */
+  --c-canvas: #f7f9fc;
+  --c-surface: #ffffff;
+  --c-surface-subtle: #f1f5fa;
+  --c-surface-hover: #e8eef7;
+
+  /* 左侧浅冰灰蓝导航轨 */
+  --c-rail-bg: #eef2f8;
+  --c-rail-border: #dce3ee;
+
+  /* 结构边框 */
+  --c-border: #e2e8f0;
+  --c-border-strong: #cbd5e1;
+
+  /* 文字层级 */
+  --c-ink-primary: #0f172a;
+  --c-ink-secondary: #475569;
+  --c-ink-muted: #64748b;
+  --c-ink-inverse: #f8fafc;
+
+  /* 品牌主色与渐变（严格遵循 3 处渐变预算） */
+  --c-accent: #176dff;
+  --c-accent-text: #145ce0;
+  --c-accent-hover: #1258d6;
+  --c-accent-soft: #eef4ff;
+  --c-accent-border: #bfdbfe;
+  --c-brand-gradient: linear-gradient(135deg, #10b5f4 0%, #176dff 52%, #7c3aed 100%);
+  --c-brand-gradient-h: linear-gradient(90deg, #10b5f4 0%, #176dff 52%, #7c3aed 100%);
+
+  /* 暗室灯箱（仅用于选图与整本连看覆层） */
+  --c-lightbox-bg: #0b0f17;
+  --c-lightbox-surface: #151b27;
+  --c-lightbox-border: #263042;
+
+  /* 5 态后台 Job 语义色 */
+  --c-job-queued-fg: #475569;
+  --c-job-queued-bg: #f1f5f9;
+  --c-job-queued-border: #cbd5e1;
+
+  --c-job-running-fg: #145ce0;
+  --c-job-running-bg: #eef4ff;
+  --c-job-running-border: #bfdbfe;
+
+  --c-job-succeeded-fg: #15803d;
+  --c-job-succeeded-bg: #ecfdf5;
+  --c-job-succeeded-border: #a7f3d0;
+
+  --c-job-failed-fg: #dc2626;
+  --c-job-failed-bg: #fef2f2;
+  --c-job-failed-border: #fecaca;
+
+  --c-job-suspended-fg: #b45309;
+  --c-job-suspended-bg: #fffbeb;
+  --c-job-suspended-border: #fde68a;
+
+  /* 禁用态（纯灰，严禁渐变） */
+  --c-disabled-bg: #e2e8f0;
+  --c-disabled-fg: #94a3b8;
+
+  /* 纸面微投影与圆角 */
+  --shadow-sheet: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-overlay: 0 12px 32px rgba(15, 23, 42, 0.12);
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 9999px;
+
+  /* 外壳尺寸 */
+  --rail-width: 236px;
+  --rail-width-collapsed: 64px;
+  --topbar-height: 56px;
+
+  /* 排版字体栈 */
+  --font-sans:
+    Inter, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', ui-sans-serif, system-ui,
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}

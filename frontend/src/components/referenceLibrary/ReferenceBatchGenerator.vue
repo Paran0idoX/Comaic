@@ -626,7 +626,7 @@ onBeforeUnmount(() => cleanupSubscription())
 :global(.reference-batch-dialog) { display: flex; flex-direction: column; max-height: calc(100vh - 48px); margin-bottom: 24px; }
 :global(.reference-batch-dialog .el-dialog__body) { overflow-y: auto; min-height: 0; }
 :global(.reference-batch-dialog .el-dialog__header), :global(.reference-batch-dialog .el-dialog__footer) { flex-shrink: 0; }
-.batch-help { margin: 0 0 14px; font-size: 13px; color: var(--text-soft); line-height: 1.6; }
+.batch-help { margin: 0 0 14px; font-size: 13px; color: var(--c-ink-muted); line-height: 1.6; }
 .batch-dialog-heading { font-size: 18px; line-height: 24px; padding-right: 30px; }
 .batch-stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; list-style: none; padding: 0; margin: 18px 0 0; }
 .batch-stages li { border-bottom: 2px solid var(--el-border-color-lighter); color: var(--el-text-color-placeholder); font-size: 14px; line-height: 20px; }
@@ -637,28 +637,28 @@ onBeforeUnmount(() => cleanupSubscription())
 .batch-stage-number { font-size: 11px; font-variant-numeric: tabular-nums; opacity: 0.75; }
 .batch-stages .is-complete { color: var(--el-text-color-regular); }
 .batch-stages .is-current { border-bottom-color: var(--el-color-primary); color: var(--el-color-primary); font-weight: 600; }
-.batch-generation-task { padding: 14px; margin-bottom: 12px; border: 1px solid var(--panel-border); border-radius: 8px; }
+.batch-generation-task { padding: 14px; margin-bottom: 12px; border: 1px solid var(--c-border); border-radius: 8px; }
 .batch-generation-task .batch-help:last-child { margin: 6px 0 0; }
-.batch-prompt-progress { position: sticky; top: 0; z-index: 3; padding: 12px; margin-bottom: 14px; border: 1px solid var(--panel-border); border-radius: 8px; background: var(--el-bg-color); }
+.batch-prompt-progress { position: sticky; top: 0; z-index: 3; padding: 12px; margin-bottom: 14px; border: 1px solid var(--c-border); border-radius: 8px; background: var(--el-bg-color); }
 .batch-progress-heading, .batch-prompt-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .batch-progress-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.batch-progress-heading span { font-size: 13px; color: var(--text-soft); }
+.batch-progress-heading span { font-size: 13px; color: var(--c-ink-muted); }
 .batch-prompt-progress .batch-help { margin: 6px 0 0; }
 .batch-row-title { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; min-width: 0; padding: 12px 0; line-height: 1.5; }
 .batch-row-title strong { overflow-wrap: anywhere; }
 .batch-role-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; font-weight: normal; }
 :deep(.el-collapse-item__header) { height: auto; min-height: 48px; }
 .batch-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; }
-.batch-category { margin-bottom: 16px; padding: 14px; border: 1px solid var(--panel-border); border-radius: 8px; }
+.batch-category { margin-bottom: 16px; padding: 14px; border: 1px solid var(--c-border); border-radius: 8px; }
 .batch-category-heading, .batch-size-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 10px; }
 .batch-category-heading { justify-content: space-between; }
 .batch-role-options { margin-top: 10px; }
 .batch-size-row strong { min-width: 95px; }
-.batch-owner-options { margin-top: 16px; padding: 14px; border: 1px solid var(--panel-border); border-radius: 8px; }
+.batch-owner-options { margin-top: 16px; padding: 14px; border: 1px solid var(--c-border); border-radius: 8px; }
 .batch-owner-options > strong { display: block; margin-bottom: 12px; overflow-wrap: anywhere; }
 .batch-owner-options .el-form-item:last-child { margin-bottom: 0; }
 .batch-summary { margin-bottom: 14px; text-align: left; }
-.batch-footer-summary { margin-right: auto; color: var(--text-soft); font-size: 13px; line-height: 1.6; text-align: left; }
+.batch-footer-summary { margin-right: auto; color: var(--c-ink-muted); font-size: 13px; line-height: 1.6; text-align: left; }
 .batch-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .batch-footer .el-button + .el-button { margin-left: 0; }
 @media (max-width: 640px) {
