@@ -6,21 +6,28 @@
 
 ```text
 frontend/src/
-├── api/          # 按业务域拆分的 HTTP/SSE 客户端与 errors.ts 统一错误解析
+├── api/          # http.ts 统一请求封装、jobs.ts 后台任务契约、按业务域拆分的 HTTP/SSE 客户端与 errors.ts 错误解析
 ├── components/   # 布局壳 AppShell/SidebarNav/TopBar 与可复用业务组件/弹窗
-├── composables/  # 复用组合式函数（如 usePromptLanguage.ts）
+├── composables/  # 复用组合式函数（useJob.ts 后台 Job 订阅与多目标观察器、usePromptLanguage.ts）
 ├── i18n/         # messages.ts 中英文 UI 文案与进度时间线文案
 ├── router/       # index.ts 路由定义（/outline /scripts /visual-settings /image-specs /image-generation /settings）
-├── stores/       # Pinia 全局状态（projectContext.ts 当前项目上下文、activityCenter.ts 后台任务中心）
-├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动流工具
+├── runs/         # 后台 Job 事件流的纯函数 reducer（types.ts、referenceGeneration.ts、consistencyEvaluation.ts）
+├── stores/       # Pinia 全局状态（projectContext.ts 当前项目、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
+├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动路由与唯一状态归一化入口
 └── views/        # 6 大工作台视图 + ProjectListView.vue
 ```
 
 ### 前端核心约定
 
-- **`KeepAlive` 保护**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 对 `ScriptWorkspaceView` 使用了 `<KeepAlive include="ScriptWorkspaceView">`，用于在路由切换时保持长 SSE 连接与内存进度；**不要随意移除或改名该组件缓存**。
+- **统一 HTTP 客户端（[`frontend/src/api/http.ts`](../frontend/src/api/http.ts)）**：业务 API 模块统一复用 `request<T>`（支持查询参数拼接、204/空响应、`FormData` 自动跳过 `Content-Type`、`AbortSignal` 透传、语言头注入与稳定错误码解析），禁止在各业务 `api/*.ts` 中重复编写 `request`/`requestJson` 封装。
+- **后台 Job 注册表与引用计数订阅（[`frontend/src/stores/jobs.ts`](../frontend/src/stores/jobs.ts)、[`frontend/src/composables/useJob.ts`](../frontend/src/composables/useJob.ts)）**：
+  - 以 `jobId` 为键缓存 `BackgroundJob` 快照与按 `seq` 排序的已收事件，通过引用计数共享原生 `EventSource`；引用归零关闭连接但保留 `lastSeq` 缓冲，再次进入页面自动携带 `?last_event_id=<lastSeq>` 续传，断网重连不丢事件。
+  - 应用启动、窗口获焦及切换项目时（[`frontend/src/components/layout/TopBar.vue`](../frontend/src/components/layout/TopBar.vue)）自动调用 `GET /api/jobs?active=true` 找回运行中任务，并对离页期间结束的任务拉取终态。
+  - [`frontend/src/stores/activityCenter.ts`](../frontend/src/stores/activityCenter.ts) 由 `stores/jobs` 实时派生并与本地元数据快照合并；所有工作台统一使用 [`frontend/src/utils/workspaceActivity.ts`](../frontend/src/utils/workspaceActivity.ts) 的 `normalizeActivityStatus()`，禁止在视图中重复定义状态归一化函数。
+  - 视图侧通过 `useJob()` / `useTargetJobWatchers()` 搭配 `frontend/src/runs/*.ts` 纯函数 reducer 消费事件（参考图生成与一致性评测已接入；刷新或切页后自动恢复进度）。
+- **`KeepAlive` 保护（过渡期）**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 当前仍对尚未迁移到 `backend/jobs` 的 `ScriptWorkspaceView` 保留 `<KeepAlive include="ScriptWorkspaceView">`（待阶段 7 脚本链路迁入后台 Job 后移除）。
 - **富文本安全渲染**：大纲、脚本等 LLM 输出按 Markdown 展示时使用 `markdown-it` 等成熟库，默认关闭原始 HTML 解析（`html: false`），禁止将模型输出当可执行 HTML 渲染。
-- **后台任务导航与流隔离**：切项目/切任务时避免旧 SSE 流串写到新视图状态；任务变更需同步 `activityCenter` 状态，具体单测位于 `frontend/tests/*.test.cjs`。
+- **后台任务导航与流隔离**：切项目/切任务时避免旧流串写到新视图状态；任务变更需同步 `activityCenter` 状态，具体单测位于 `frontend/tests/*.test.cjs`。
 - **依赖与工具链**：新增 npm 包必须同步更新 `frontend/package.json` 与 `frontend/package-lock.json`；改动后运行 `npm run type-check` 与 `npm run lint`（oxlint + eslint）验证。
 
 ## 2. API 与错误响应契约
@@ -59,8 +66,9 @@ frontend/src/
   - `GET /api/jobs/{id}`：查询单个后台 Job 状态快照。
   - `GET /api/jobs/{id}/events`：基于数据库 `job_event` 的可重放 SSE 流，支持原生 `EventSource` 自动携带 `Last-Event-ID` 断点续传；服务端先补发增量事件，再等待 `EventNotifier` 唤醒（每 2s 兜底轮询），终态推送 `done` 并关闭连接；事件内容仅包含结构化数据与错误码，不依赖 locale。
   - `POST /api/jobs/{id}/suspend`：`queued` 任务直接转 `suspended` 并同步业务表；`running` 任务置位 `cancel_requested` 并即时唤醒进程内取消令牌；终态返回 `409 job.state_invalid`。
-- **统一 202 启动契约（已迁移任务）**：
+- **统一 202 启动契约与前端订阅（已迁移任务）**：
   - 参考图生成（`POST /api/references/projects/{id}/generation-tasks`、`/batch`、`/generation-tasks/{id}/continue`）与一致性评测（`POST /api/consistency-evaluations/batches/{id}`）均在单事务内完成校验、冻结快照、建业务任务与建 `background_job`，失败同步返回 4xx（同一活跃目标重复提交返回 `409 job.already_active`），成功返回 `202 { job, task }`（批量为 `{ items: [{ job, task }, ...] }`）。旧的 `/api/references/generation-tasks/{id}/events`、`/suspend` 与 `/api/consistency-evaluations/tasks/{id}/events` 已移除。
+  - 前端 `api/jobs.ts` 将事件流建模为 `status` / `progress` / `error` / `done` 可辨识联合类型；参考图库、画面设定与一致性评测视图均通过 `stores/jobs.ts`、`composables/useJob.ts` 及 `runs/referenceGeneration.ts`、`runs/consistencyEvaluation.ts` 订阅进度并统一通过 `POST /api/jobs/{id}/suspend` 暂停（不再使用定时轮询或临时任务级监听封装）。
 - **尚未迁移的流式接口**：
   - 大纲流式对话（交互式逐 token）、分页脚本批量生成/复审、ImageSpec 编译、漫画出图及参考图提示词批量准备仍按既有 SSE 契约运行（将在后续阶段按计划迁移至 `backend/jobs`）。
   - 批量脚本生成中，逐页初稿通过结构校验后即落库为待审并推送 `page` 事件；Supervisor 退回时推送 `review` 事件；整段通过后推送 `section_pages` 做兜底同步。

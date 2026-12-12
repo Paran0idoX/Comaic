@@ -1,4 +1,5 @@
 import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type OutlineVersion = {
   version_id: number
@@ -55,27 +56,14 @@ type SseEvent = {
   data: string
 }
 
-const requestJson = async <T>(url: string, options: RequestInit): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-
-  if (!response.ok) {
-    throw await parseApiErrorResponse(response)
-  }
-
-  return (await response.json()) as T
-}
-
 export const resolveOutlineSession = (projectId: number): Promise<OutlineSession> =>
-  requestJson<OutlineSession>('/api/outline/sessions/resolve', {
+  request<OutlineSession>('/api/outline/sessions/resolve', {
     method: 'POST',
     body: JSON.stringify({ project_id: projectId }),
   })
 
 export const confirmOutlineVersion = (versionId: number): Promise<OutlineVersion> =>
-  requestJson<OutlineVersion>(`/api/outline/versions/${versionId}/confirm`, {
+  request<OutlineVersion>(`/api/outline/versions/${versionId}/confirm`, {
     method: 'POST',
   })
 

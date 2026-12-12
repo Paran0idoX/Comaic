@@ -1,4 +1,4 @@
-import { apiHeaders, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type Project = {
   id: number
@@ -17,24 +17,6 @@ export type CreateProjectPayload = {
 
 export type UpdateProjectPayload = {
   title: string
-}
-
-// 统一封装项目 API 请求，让页面只关心业务数据和交互状态。
-const request = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-
-  if (!response.ok) {
-    throw await parseApiErrorResponse(response)
-  }
-
-  if (response.status === 204) {
-    return undefined as T
-  }
-
-  return (await response.json()) as T
 }
 
 export const listProjects = async (): Promise<Project[]> => {

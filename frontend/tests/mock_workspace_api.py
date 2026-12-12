@@ -4,6 +4,7 @@ import argparse
 import base64
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
@@ -87,12 +88,18 @@ def visual_profiles(project_id, data):
 
 
 REFERENCE_TASKS = []
+CONSISTENCY_TASKS = []
+JOBS = []
+JOB_EVENTS = {}
+JOB_LOCK = threading.RLock()
+ACTIVE_JOB_STATUSES = {"queued", "running"}
+TERMINAL_JOB_STATUSES = {"succeeded", "failed", "suspended"}
 REFERENCE_ROLES = {"character": ["identity_face", "identity_full_body", "identity_side", "identity_back"],
                    "scene": ["scene_master"], "prop": ["prop_reference"]}
-REF_TASK = dict(id=801, project_id=1, outline_character_id=11, character_name="林夏", tool_id=1,
+REF_TASK = dict(id=801, project_id=1, outline_character_id=11, character_name="林夏", tool_preset_id=1,
                 tool_name="模拟生图工具", status="succeeded", candidate_count=1,
                 prompt_type="natural_language", prompts={}, progress={"completed": 3, "failed": 0, "total": 3},
-                approved_candidate_index=None, error_code=None, error_message=None, heartbeat_at=NOW,
+                approved_candidate_index=None, error_code=None,
                 finished_at=NOW, candidates=[], **STAMP)
 REFERENCE_TASKS.append(dict(REF_TASK, entity_type="character", entity_id=11, entity_key="hero", reference_subject_id=None,
                            outfit_variant_id=None, selected_roles=REFERENCE_ROLES["character"][:3], source_asset_ids=[], subject_name="林夏"))
@@ -163,33 +170,246 @@ def set_reference_asset_status(asset, status):
                 run["review_status"] = "approved" if any(image["promoted_asset_status"] == "approved" for image in run["images"]) else "draft"
 
 
-def create_reference_mock_task(project_id, data):
-    """单张和批量验收共用内存候选，不访问真实 Provider。"""
+def append_mock_job_event(job_id, event_type, data):
+    with JOB_LOCK:
+        events = JOB_EVENTS.setdefault(job_id, [])
+        event = dict(seq=len(events) + 1, type=event_type, data=data)
+        events.append(event)
+        return event
+
+
+def create_mock_job(*, kind, lane, project_id, target_type, target_id, status="succeeded", events=None):
+    with JOB_LOCK:
+        job_id = 5000 + len(JOBS) + 1
+        job = dict(
+            id=job_id,
+            kind=kind,
+            lane=lane,
+            project_id=project_id,
+            target_type=target_type,
+            target_id=target_id,
+            status=status,
+            cancel_requested=False,
+            error_code=None,
+            error_params={},
+            attempt=1 if status != "queued" else 0,
+            started_at=NOW if status != "queued" else None,
+            finished_at=NOW if status in TERMINAL_JOB_STATUSES else None,
+            **STAMP,
+        )
+        JOBS.insert(0, job)
+        JOB_EVENTS[job_id] = []
+        for event_type, payload in (events or []):
+            append_mock_job_event(job_id, event_type, payload)
+        return job
+
+
+def create_reference_mock_task(project_id, data, *, job_delay=0.0):
+    """单张和批量验收共用内存候选，返回与真实后端一致的 (task, job) 二元组。"""
     subject = next((item for item in SUBJECTS if item["id"] == data.get("reference_subject_id")), None)
     name = subject["name"] if subject else CHARACTER["name"]
     sources = data.get("source_asset_ids", []) if data.get("source_mode") == "manual" else []
-    task_id = 1800+len(REFERENCE_TASKS)
+    task_id = 1800 + len(REFERENCE_TASKS)
     candidates = []
-    for index in range(1, data["candidate_count"]+1):
+    run_items = []
+    for index in range(1, data["candidate_count"] + 1):
         roles = {}
         for offset, role in enumerate(data["roles"]):
-            image_id = task_id*100+index*10+offset
-            image = dict(id=image_id, artifact_index=0, object_id=image_id, object_url=f"/api/objects/{image_id}/content",
+            image_id = task_id * 100 + index * 10 + offset
+            image = dict(id=image_id, artifact_index=1, object_id=image_id, object_url=f"/api/objects/{image_id}/content",
                          sha256="mock", width=1, height=1, promoted_asset_id=None)
+            run_status = "pending" if job_delay > 0 else "succeeded"
             roles[role] = dict(id=image_id, candidate_index=index, role=role, seed=index, provider="openai_images_compatible",
                                prompt_type="natural_language", positive_prompt=data["prompts"][role]["positive"], negative_prompt=data["prompts"][role]["negative"],
-                               status="succeeded", review_status="draft", seed_applied=False, external_request_id="mock", degradations=[], error_code=None,
-                               images=[image], primary_image=image, finished_at=NOW, **STAMP)
-        candidates.append(dict(candidate_index=index, seed=index, status="succeeded", roles=roles))
-    total = len(data["roles"])*data["candidate_count"]
+                               status=run_status, review_status="draft", seed_applied=False, external_request_id="mock", degradations=[], error_code=None,
+                               images=[] if job_delay > 0 else [image], primary_image=None if job_delay > 0 else image, finished_at=None if job_delay > 0 else NOW, **STAMP)
+            run_items.append((index, role, roles[role], image))
+        candidates.append(dict(candidate_index=index, seed=index, status="pending" if job_delay > 0 else "succeeded", roles=roles))
+    total = len(data["roles"]) * data["candidate_count"]
+    initial_status = "pending" if job_delay > 0 else "succeeded"
     task = dict(id=task_id, project_id=project_id, entity_type=data["entity_type"], entity_id=data.get("entity_id"),
                 entity_key=subject["key"] if subject else "hero", reference_subject_id=data.get("reference_subject_id"),
                 outfit_variant_id=data.get("outfit_variant_id"), outline_character_id=data.get("entity_id") if data["entity_type"] == "character" else None,
-                subject_name=name, tool_preset_id=1, tool_name=TOOL["name"], status="succeeded", candidate_count=data["candidate_count"],
+                subject_name=name, tool_preset_id=1, tool_name=TOOL["name"], status=initial_status, candidate_count=data["candidate_count"],
                 selected_roles=data["roles"], source_asset_ids=sources, prompt_type="natural_language", prompts=data["prompts"],
-                progress=dict(completed=total, failed=0, total=total), error_code=None, candidates=candidates, **STAMP)
+                progress=dict(completed=0 if job_delay > 0 else total, failed=0, total=total), error_code=None, candidates=candidates, **STAMP)
     REFERENCE_TASKS.insert(0, task)
-    return task
+    if job_delay <= 0:
+        job = create_mock_job(
+            kind="reference_generation",
+            lane="render",
+            project_id=project_id,
+            target_type="reference_generation_task",
+            target_id=task_id,
+            status="succeeded",
+            events=[
+                ("status", {"status": "running", "attempt": 1}),
+                ("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": task_id, "progress": task["progress"]}}),
+            ],
+        )
+        return task, job
+
+    job = create_mock_job(
+        kind="reference_generation",
+        lane="render",
+        project_id=project_id,
+        target_type="reference_generation_task",
+        target_id=task_id,
+        status="queued",
+    )
+
+    def _run_reference_job():
+        time.sleep(job_delay)
+        with JOB_LOCK:
+            if job["status"] != "queued" or job["cancel_requested"]:
+                return
+            job["status"] = "running"
+            job["attempt"] = 1
+            job["started_at"] = NOW
+            task["status"] = "running"
+            append_mock_job_event(job["id"], "status", {"status": "running", "attempt": 1})
+        completed = 0
+        for candidate_index, role, run, image in run_items:
+            with JOB_LOCK:
+                if job["cancel_requested"]:
+                    job["status"] = "suspended"
+                    job["finished_at"] = NOW
+                    task["status"] = "suspended"
+                    append_mock_job_event(job["id"], "status", {"status": "suspended", "error_code": None, "error_params": {}})
+                    return
+            time.sleep(job_delay)
+            with JOB_LOCK:
+                run["status"] = "succeeded"
+                run["images"] = [image]
+                run["primary_image"] = image
+                run["finished_at"] = NOW
+                completed += 1
+                task["progress"] = dict(completed=completed, failed=0, total=total)
+                append_mock_job_event(
+                    job["id"],
+                    "progress",
+                    {
+                        "task_id": task_id,
+                        "run_id": run["id"],
+                        "candidate_index": candidate_index,
+                        "role": role,
+                        "error_code": None,
+                        "progress": dict(task["progress"]),
+                    },
+                )
+        with JOB_LOCK:
+            for candidate in candidates:
+                candidate["status"] = "succeeded"
+            task["status"] = "succeeded"
+            job["status"] = "succeeded"
+            job["finished_at"] = NOW
+            append_mock_job_event(
+                job["id"],
+                "status",
+                {
+                    "status": "succeeded",
+                    "error_code": None,
+                    "error_params": {},
+                    "result": {"task_id": task_id, "progress": dict(task["progress"])},
+                },
+            )
+
+    threading.Thread(target=_run_reference_job, daemon=True).start()
+    return task, job
+
+
+def create_consistency_mock_task(batch_task_id, *, job_delay=0.0):
+    task_id = 2600 + len(CONSISTENCY_TASKS) + 1
+    initial_status = "pending" if job_delay > 0 else "succeeded"
+    track = dict(
+        id=task_id * 10 + 1,
+        evaluation_task_id=task_id,
+        candidate_index=1,
+        status="pending" if job_delay > 0 else "passed",
+        passed=job_delay <= 0,
+        image_ids={"1001": 10001, "1002": 10002},
+        metrics={"cids_cross": 0.82, "cids_self": 0.85, "csd_cross": 0.78, "csd_self": 0.8, "occm": 95.0, "copy_paste": 0.12} if job_delay <= 0 else {},
+        details={},
+        error_code=None,
+        error_message=None,
+        adopted_at=None,
+        **STAMP,
+    )
+    task = dict(
+        id=task_id,
+        batch_task_id=batch_task_id,
+        script_task_id=BATCH["script_task_id"],
+        status=initial_status,
+        source_hash="mock",
+        thresholds=dict(cids_cross_min=0.5, cids_self_min=0.5, csd_cross_min=0.5, csd_self_min=0.5, occm_min=0.5, copy_paste_max=0.5),
+        metric_version="mock",
+        progress={"phase": "completed", "completed_tracks": 1, "total_tracks": 1} if job_delay <= 0 else {"phase": "waiting_comfyui", "completed": 0},
+        error_code=None,
+        error_message=None,
+        finished_at=NOW if job_delay <= 0 else None,
+        tracks=[track],
+        **STAMP,
+    )
+    CONSISTENCY_TASKS.insert(0, task)
+    job = create_mock_job(
+        kind="consistency_evaluation",
+        lane="eval",
+        project_id=BATCH["project_id"],
+        target_type="consistency_evaluation_task",
+        target_id=task_id,
+        status="queued" if job_delay > 0 else "succeeded",
+        events=[] if job_delay > 0 else [
+            ("status", {"status": "running", "attempt": 1}),
+            ("progress", {"task_id": task_id, "phase": "vistorybench", "completed": 1, "total": 1}),
+            ("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": task_id, "progress": task["progress"]}}),
+        ],
+    )
+    if job_delay > 0:
+        def _run_eval_job():
+            time.sleep(job_delay)
+            with JOB_LOCK:
+                if job["status"] != "queued" or job["cancel_requested"]:
+                    return
+                job["status"] = "running"
+                job["attempt"] = 1
+                job["started_at"] = NOW
+                task["status"] = "waiting_resource"
+                append_mock_job_event(job["id"], "status", {"status": "running", "attempt": 1})
+                append_mock_job_event(job["id"], "progress", {"task_id": task_id, "phase": "waiting_comfyui", "completed": 0})
+            time.sleep(job_delay)
+            with JOB_LOCK:
+                if job["cancel_requested"]:
+                    job["status"] = "suspended"
+                    job["finished_at"] = NOW
+                    task["status"] = "suspended"
+                    task["progress"] = {"phase": "suspended"}
+                    append_mock_job_event(job["id"], "status", {"status": "suspended", "error_code": None, "error_params": {}})
+                    return
+                task["status"] = "running"
+                task["progress"] = {"phase": "vistorybench", "completed": 0, "total": 1}
+                append_mock_job_event(job["id"], "progress", {"task_id": task_id, **task["progress"]})
+            time.sleep(job_delay)
+            with JOB_LOCK:
+                if job["cancel_requested"]:
+                    job["status"] = "suspended"
+                    job["finished_at"] = NOW
+                    task["status"] = "suspended"
+                    task["progress"] = {"phase": "suspended"}
+                    append_mock_job_event(job["id"], "status", {"status": "suspended", "error_code": None, "error_params": {}})
+                    return
+                track["status"] = "passed"
+                track["passed"] = True
+                track["metrics"] = {"cids_cross": 0.82, "cids_self": 0.85, "csd_cross": 0.78, "csd_self": 0.8, "occm": 95.0, "copy_paste": 0.12}
+                task["status"] = "succeeded"
+                task["finished_at"] = NOW
+                task["progress"] = {"phase": "completed", "completed_tracks": 1, "total_tracks": 1}
+                job["status"] = "succeeded"
+                job["finished_at"] = NOW
+                append_mock_job_event(job["id"], "progress", {"task_id": task_id, **task["progress"]})
+                append_mock_job_event(job["id"], "status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": task_id, "progress": dict(task["progress"])}})
+
+        threading.Thread(target=_run_eval_job, daemon=True).start()
+    return task, job
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -246,8 +466,70 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 for future in futures: future.cancel()
 
+    def stream_job_events(self, job_id, last_event_id):
+        with JOB_LOCK:
+            job = next((item for item in JOBS if item["id"] == job_id), None)
+        if job is None:
+            return self.send({"detail": {"code": "job.not_found", "message": "BackgroundJob not found"}}, 404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        last_seq = max(0, last_event_id)
+        try:
+            while True:
+                with JOB_LOCK:
+                    events = [ev for ev in JOB_EVENTS.get(job_id, []) if ev["seq"] > last_seq]
+                    snapshot = dict(job)
+                for ev in events:
+                    frame = f"id: {ev['seq']}\nevent: {ev['type']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
+                    self.wfile.write(frame.encode())
+                    self.wfile.flush()
+                    last_seq = ev["seq"]
+                if snapshot["status"] in TERMINAL_JOB_STATUSES:
+                    done_frame = f"id: {last_seq}\nevent: done\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                    self.wfile.write(done_frame.encode())
+                    self.wfile.flush()
+                    return
+                time.sleep(0.05)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query_map = {key: values[0] for key, values in parse_qs(parsed.query).items() if values}
+        if path == "/api/jobs":
+            with JOB_LOCK:
+                items = [dict(item) for item in JOBS]
+            if "project_id" in query_map:
+                items = [item for item in items if item["project_id"] == int(query_map["project_id"])]
+            if "target_type" in query_map:
+                items = [item for item in items if item["target_type"] == query_map["target_type"]]
+            if "target_id" in query_map:
+                items = [item for item in items if item["target_id"] == int(query_map["target_id"])]
+            if "kind" in query_map:
+                items = [item for item in items if item["kind"] == query_map["kind"]]
+            if "active" in query_map:
+                want_active = query_map["active"].lower() in ("1", "true", "yes")
+                allowed = ACTIVE_JOB_STATUSES if want_active else TERMINAL_JOB_STATUSES
+                items = [item for item in items if item["status"] in allowed]
+            limit = int(query_map.get("limit", "200"))
+            return self.send({"items": items[:limit]})
+        if match := re.fullmatch(r"/api/jobs/(\d+)", path):
+            with JOB_LOCK:
+                job = next((dict(item) for item in JOBS if item["id"] == int(match[1])), None)
+            if job is None:
+                return self.send({"detail": {"code": "job.not_found", "message": "BackgroundJob not found"}}, 404)
+            return self.send(job)
+        if match := re.fullmatch(r"/api/jobs/(\d+)/events", path):
+            header_last = self.headers.get("Last-Event-ID")
+            raw_last = header_last if header_last is not None and header_last.strip() else query_map.get("last_event_id", "0")
+            try:
+                last_seq = int(raw_last)
+            except ValueError:
+                return self.send({"detail": {"code": "common.validation_error", "message": "Invalid last_event_id"}}, 422)
+            return self.stream_job_events(int(match[1]), last_seq)
         if path == "/api/references/catalog":
             return self.send({"categories": [dict(entity_type=kind, roles=[dict(role=role, label_key=f"visualSettings.roleLabels.{role}") for role in roles])
                                              for kind, roles in REFERENCE_ROLES.items()]})
@@ -332,7 +614,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"ready": False, "batch_task_id": 901, "metric_version": "mock",
                               "errors": [], "warnings": [], "runtime": None, "track_count": 0,
                               "incomplete_tracks": [], "source_hash": "mock", "reference_baseline": None})
-        if path.startswith("/api/consistency-evaluations/") and path.endswith("/tasks"): return self.send({"items": []})
+        if match := re.fullmatch(r"/api/consistency-evaluations/batches/(\d+)/tasks", path):
+            batch_id = int(match[1])
+            return self.send({"items": [item for item in CONSISTENCY_TASKS if item["batch_task_id"] == batch_id]})
+        if match := re.fullmatch(r"/api/consistency-evaluations/tasks/(\d+)", path):
+            task = next((item for item in CONSISTENCY_TASKS if item["id"] == int(match[1])), None)
+            if task is not None:
+                return self.send(task)
+            return self.send({"detail": {"code": "consistency.task_not_found", "message": "Consistency task not found"}}, 404)
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
 
     def do_POST(self):
@@ -355,12 +644,37 @@ class Handler(BaseHTTPRequestHandler):
             ASSETS.insert(0, asset)
             return self.send(asset)
         data = json.loads(raw or "{}")
+        if match := re.fullmatch(r"/api/jobs/(\d+)/suspend", path):
+            job_id = int(match[1])
+            with JOB_LOCK:
+                job = next((item for item in JOBS if item["id"] == job_id), None)
+                if job is None:
+                    return self.send({"detail": {"code": "job.not_found", "message": "BackgroundJob not found"}}, 404)
+                if job["status"] in TERMINAL_JOB_STATUSES:
+                    return self.send({"detail": {"code": "job.state_invalid", "message": "Job is already terminal"}}, 409)
+                job["cancel_requested"] = True
+                if job["status"] == "queued":
+                    job["status"] = "suspended"
+                    job["finished_at"] = NOW
+                    if job["target_type"] == "reference_generation_task":
+                        ref_task = next((item for item in REFERENCE_TASKS if item["id"] == job["target_id"]), None)
+                        if ref_task: ref_task["status"] = "suspended"
+                    elif job["target_type"] == "consistency_evaluation_task":
+                        eval_task = next((item for item in CONSISTENCY_TASKS if item["id"] == job["target_id"]), None)
+                        if eval_task:
+                            eval_task["status"] = "suspended"
+                            eval_task["progress"] = {"phase": "suspended"}
+                    append_mock_job_event(job_id, "status", {"status": "suspended"})
+                snapshot = dict(job)
+            return self.send(snapshot)
         if match := re.fullmatch(r"/api/references/projects/(\d+)/subjects", path):
             subject = dict(data, id=100+len(SUBJECTS), project_id=int(match[1]), key=data.get("key") or f"subject-{len(SUBJECTS)}", **STAMP)
             SUBJECTS.append(subject)
             return self.send(subject)
         if match := re.fullmatch(r"/api/references/projects/(\d+)/generation-tasks/batch", path):
-            return self.send({"items": [create_reference_mock_task(int(match[1]), item) for item in data["items"]]})
+            job_delay = getattr(self.server, "job_delay", 0.0)
+            pairs = [create_reference_mock_task(int(match[1]), item, job_delay=job_delay) for item in data["items"]]
+            return self.send({"items": [{"job": job, "task": task} for task, job in pairs]}, 202)
         if match := re.fullmatch(r"/api/references/projects/(\d+)/prompt-preview/batch", path):
             return self.stream_reference_previews(int(match[1]), data["items"])
         if match := re.fullmatch(r"/api/references/projects/(\d+)/(prompt-preview|generation-tasks)", path):
@@ -370,7 +684,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(self.prepare_reference_preview(project_id, data))
                 except ValueError:
                     return self.send({"detail": {"code": "reference.profile_extraction_failed", "message": "模拟提炼失败，请重试。"}}, 422)
-            return self.send(create_reference_mock_task(project_id, data))
+            task, job = create_reference_mock_task(project_id, data, job_delay=getattr(self.server, "job_delay", 0.0))
+            return self.send({"job": job, "task": task}, 202)
+        if match := re.fullmatch(r"/api/references/generation-tasks/(\d+)/continue", path):
+            task_id = int(match[1])
+            task = next((item for item in REFERENCE_TASKS if item["id"] == task_id), None)
+            if task is None:
+                return self.send({"detail": {"code": "reference_generation.task_not_found", "message": "Reference task not found"}}, 404)
+            task["status"] = "succeeded"
+            job = create_mock_job(
+                kind="reference_generation",
+                lane="render",
+                project_id=task["project_id"],
+                target_type="reference_generation_task",
+                target_id=task_id,
+                status="succeeded",
+                events=[
+                    ("status", {"status": "running", "attempt": 1}),
+                    ("status", {"status": "succeeded", "error_code": None, "error_params": {}, "result": {"task_id": task_id, "progress": task["progress"]}}),
+                ],
+            )
+            return self.send({"job": job, "task": task}, 202)
+        if match := re.fullmatch(r"/api/consistency-evaluations/batches/(\d+)", path):
+            task, job = create_consistency_mock_task(int(match[1]), job_delay=getattr(self.server, "job_delay", 0.0))
+            return self.send({"job": job, "task": task}, 202)
         if match := re.fullmatch(r"/api/references/images/(\d+)/approve", path):
             image_id = int(match[1])
             for task in REFERENCE_TASKS:
@@ -441,10 +778,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--prompt-delay", type=float, default=0, help="模拟 Prompt 请求耗时（秒）")
+    parser.add_argument("--job-delay", type=float, default=0, help="模拟后台 Job 每个步骤耗时（秒）")
     parser.add_argument("--fail-first-prop-preview", action="store_true", help="模拟首个物品 Prompt 请求失败")
     args = parser.parse_args()
     print(f"Mock workspace API: http://127.0.0.1:{args.port} (in-memory only)", flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.prompt_delay = max(0, args.prompt_delay)
+    server.job_delay = max(0, args.job_delay)
     server.fail_prop_once = args.fail_first_prop_preview
     server.serve_forever()

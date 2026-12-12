@@ -988,6 +988,7 @@ export const messages = {
         evaluate: '开始一致性评测',
         evaluateAgain: '按当前快照重新评测',
         evaluated: '当前快照已评测',
+        suspend: '暂停评测',
         manualHint: '评测会等待 ComfyUI 空闲后释放显存。可逐页选图，也可人工采用整套候选，分数不限制选择。',
         noEvaluation: '当前批次尚未执行一致性评测。',
         notApplicable: 'N/A',
@@ -1023,6 +1024,7 @@ export const messages = {
         },
         messages: {
           started: '一致性评测已提交',
+          suspended: '已请求暂停一致性评测',
           adopted: '已采用漫画候选套组 {candidate} 的全部页面图片',
         },
         errors: {
@@ -1031,6 +1033,7 @@ export const messages = {
           loadBatches: '图片生成批次加载失败',
           notReady: '当前批次尚未通过评测预检',
           start: '一致性评测启动失败',
+          suspend: '一致性评测暂停失败',
           adopt: '整轨采用失败',
         },
       },
@@ -2774,6 +2777,7 @@ export const messages = {
         evaluate: 'Start Consistency Evaluation',
         evaluateAgain: 'Evaluate Current Snapshot',
         evaluated: 'Current Snapshot Evaluated',
+        suspend: 'Pause Evaluation',
         manualHint:
           'Evaluation waits for ComfyUI to become idle before releasing GPU memory. Select images per page or manually adopt a candidate set regardless of scores.',
         noEvaluation: 'This batch has not been evaluated yet.',
@@ -2810,6 +2814,7 @@ export const messages = {
         },
         messages: {
           started: 'Consistency evaluation submitted',
+          suspended: 'Pause requested for consistency evaluation',
           adopted: 'All page images from candidate track {candidate} were adopted',
         },
         errors: {
@@ -2818,6 +2823,7 @@ export const messages = {
           loadBatches: 'Failed to load image generation batches',
           notReady: 'The selected batch has not passed evaluation preflight',
           start: 'Failed to start consistency evaluation',
+          suspend: 'Failed to pause consistency evaluation',
           adopt: 'Failed to adopt the whole track',
         },
       },

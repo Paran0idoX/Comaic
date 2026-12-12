@@ -1,3 +1,5 @@
+import type { BackgroundJob, JobKind, JobProgressEventData } from '@/api/jobs'
+
 export type ActivityKind =
   | 'script'
   | 'imageSpec'
@@ -15,6 +17,7 @@ export type WorkspaceActivity = {
   progress: number | null
   route: string
   projectId: number | null
+  jobId?: number
   scriptTaskId?: number
   batchId?: number
   characterId?: number
@@ -61,7 +64,7 @@ export const hasExactActivityLocation = (activity: WorkspaceActivity): boolean =
   const ids = activityLocator(activity)
   if (!ids.projectId) return false
   if (activity.kind === 'script') return ids.scriptTaskId !== null
-  if (activity.kind === 'referenceImage') return !!ids.referenceTaskId && (!!ids.characterId || !!ids.referenceSubjectId)
+  if (activity.kind === 'referenceImage') return !!ids.referenceTaskId
   if (activity.kind === 'imageSpec') return !!ids.scriptTaskId && !!ids.compilationId
   if (activity.kind === 'imageGeneration') return !!ids.scriptTaskId && !!ids.batchId
   return !!ids.scriptTaskId && !!ids.batchId && !!ids.evaluationTaskId
@@ -80,8 +83,12 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
   const params = new URLSearchParams()
   if (ids.projectId) params.set('project_id', String(ids.projectId))
   const original = new URL(activity.route, 'http://workspace.local')
-  const defaultTab = activity.kind === 'referenceImage' ? 'references'
-    : activity.kind === 'consistencyEvaluation' ? 'consistency' : null
+  const defaultTab =
+    activity.kind === 'referenceImage'
+      ? 'references'
+      : activity.kind === 'consistencyEvaluation'
+        ? 'consistency'
+        : null
   const tab = original.searchParams.get('tab') ?? defaultTab
   if (tab) params.set('tab', tab)
   if (activity.kind === 'referenceImage') params.set('reference_task_kind', 'referenceImage')
@@ -97,17 +104,141 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
   return `${pathByKind[activity.kind]}?${params}`
 }
 
+/** 全局唯一活动状态归一化入口：统一映射后端任务与 BackgroundJob 状态，避免各工作台各自漂移。 */
 export const normalizeActivityStatus = (status: string): ActivityStatus => {
   if (status === 'waiting_resource' || status === 'queued') return 'pending'
-  if (status === 'pending' || status === 'running' || status === 'suspended'
-    || status === 'failed' || status === 'succeeded') return status
+  if (
+    status === 'pending' ||
+    status === 'running' ||
+    status === 'suspended' ||
+    status === 'failed' ||
+    status === 'succeeded'
+  ) {
+    return status
+  }
   // 未知状态不应误报任务已完成。
   return 'pending'
 }
 
-export const taskProgressPercent = (progress: Record<string, unknown>): number | null => {
-  const total = Number(progress.total ?? progress.total_tracks ?? 0)
-  const completed = Number(progress.completed ?? progress.completed_tracks ?? 0)
-  return total > 0 && Number.isFinite(completed)
-    ? Math.max(0, Math.min(100, Math.round(completed / total * 100))) : null
+export const taskProgressPercent = (progress: Record<string, unknown> | null | undefined): number | null => {
+  if (!progress || typeof progress !== 'object') return null
+  const nested =
+    progress.progress && typeof progress.progress === 'object' && !Array.isArray(progress.progress)
+      ? (progress.progress as Record<string, unknown>)
+      : progress
+  const total = Number(nested.total ?? nested.total_tracks ?? 0)
+  const completed = Number(nested.completed ?? nested.completed_tracks ?? 0)
+  const failed = Number(nested.failed ?? 0)
+  const processed = completed + (Number.isFinite(failed) ? failed : 0)
+  return total > 0 && Number.isFinite(processed)
+    ? Math.max(0, Math.min(100, Math.round((processed / total) * 100)))
+    : null
+}
+
+export const activityKindForJobKind = (kind: JobKind): ActivityKind | null => {
+  if (kind === 'reference_generation') return 'referenceImage'
+  if (kind === 'consistency_evaluation') return 'consistencyEvaluation'
+  if (kind === 'script_generation' || kind === 'script_review') return 'script'
+  if (kind === 'image_spec_compile') return 'imageSpec'
+  if (kind === 'image_generation') return 'imageGeneration'
+  return null
+}
+
+export const activityIdForJob = (job: Pick<BackgroundJob, 'kind' | 'target_id'>): string | null => {
+  if (job.kind === 'reference_generation') return `reference-image-${job.target_id}`
+  if (job.kind === 'consistency_evaluation') return `consistency-${job.target_id}`
+  if (job.kind === 'script_generation' || job.kind === 'script_review') return `script-${job.target_id}`
+  if (job.kind === 'image_spec_compile') return `image-spec-${job.target_id}`
+  if (job.kind === 'image_generation') return `image-generation-${job.target_id}`
+  return null
+}
+
+export const defaultRouteForJob = (job: Pick<BackgroundJob, 'kind' | 'project_id' | 'target_id'>): string => {
+  const params = new URLSearchParams()
+  if (job.project_id !== null) params.set('project_id', String(job.project_id))
+  if (job.kind === 'reference_generation') {
+    params.set('reference_task_id', String(job.target_id))
+    params.set('reference_task_kind', 'referenceImage')
+    params.set('tab', 'references')
+    return `/visual-settings?${params}`
+  }
+  if (job.kind === 'consistency_evaluation') {
+    params.set('evaluation_task_id', String(job.target_id))
+    params.set('tab', 'consistency')
+    return `/image-generation?${params}`
+  }
+  if (job.kind === 'image_generation') {
+    params.set('batch_id', String(job.target_id))
+    params.set('tab', 'results')
+    return `/image-generation?${params}`
+  }
+  if (job.kind === 'image_spec_compile') {
+    params.set('compilation_id', String(job.target_id))
+    params.set('tab', 'results')
+    return `/image-specs?${params}`
+  }
+  params.set('script_task_id', String(job.target_id))
+  return `/scripts?${params}`
+}
+
+/** 将 BackgroundJob 与可选的本地元数据快照合并为任务中心展示项。 */
+export const deriveActivityFromJob = (
+  job: BackgroundJob,
+  lastProgress: JobProgressEventData | null,
+  existing?: WorkspaceActivity,
+): WorkspaceActivity | null => {
+  const kind = activityKindForJobKind(job.kind)
+  const canonicalId = activityIdForJob(job)
+  if (!kind || !canonicalId) return null
+
+  const jobStatus = normalizeActivityStatus(job.status)
+  const jobUpdatedMs = Date.parse(job.updated_at)
+  const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : Number.NaN
+  const jobIsActive = job.status === 'queued' || job.status === 'running'
+  const existingIsNewer =
+    !jobIsActive &&
+    existing !== undefined &&
+    Number.isFinite(existingUpdatedMs) &&
+    (!Number.isFinite(jobUpdatedMs) || existingUpdatedMs > jobUpdatedMs)
+
+  const progressFromJob = taskProgressPercent(lastProgress)
+  const resolvedStatus = existingIsNewer ? existing.status : jobStatus
+  const resolvedProgress =
+    resolvedStatus === 'succeeded'
+      ? 100
+      : existingIsNewer
+        ? existing.progress
+        : progressFromJob ?? existing?.progress ?? null
+  const resolvedUpdatedAt = existingIsNewer ? existing.updatedAt : job.updated_at
+
+  return {
+    id: existing?.id ?? canonicalId,
+    kind,
+    label: existing?.label || `#${job.target_id}`,
+    status: resolvedStatus,
+    progress: resolvedProgress,
+    route: existing?.route || defaultRouteForJob(job),
+    projectId: existing?.projectId ?? job.project_id,
+    jobId: job.id,
+    scriptTaskId:
+      existing?.scriptTaskId ??
+      (kind === 'script' ? job.target_id : undefined),
+    batchId:
+      existing?.batchId ??
+      (kind === 'imageGeneration' ? job.target_id : undefined),
+    characterId: existing?.characterId,
+    referenceTaskId:
+      existing?.referenceTaskId ??
+      (kind === 'referenceImage' ? job.target_id : undefined),
+    referenceSubjectId: existing?.referenceSubjectId,
+    entityType: existing?.entityType,
+    compilationId:
+      existing?.compilationId ??
+      (kind === 'imageSpec' ? job.target_id : undefined),
+    evaluationTaskId:
+      existing?.evaluationTaskId ??
+      (kind === 'consistencyEvaluation' ? job.target_id : undefined),
+    updatedAt: resolvedUpdatedAt,
+    refreshFailed: existing?.refreshFailed,
+  }
 }

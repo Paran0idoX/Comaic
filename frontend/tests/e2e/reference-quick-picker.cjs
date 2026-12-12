@@ -41,12 +41,13 @@ async function request(route, data, method = 'POST') {
 }
 async function createTask(category, ownerId, count = 4, scope = null, roles, outfitId = 601) {
   roles ||= category === 'character' ? ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'] : [category === 'scene' ? 'scene_master' : 'prop_reference']
-  return request('/api/references/projects/1/generation-tasks', {
+  const submission = await request('/api/references/projects/1/generation-tasks', {
     entity_type: category, entity_id: category === 'character' ? ownerId : scope,
     reference_subject_id: category === 'character' ? null : ownerId, outfit_variant_id: category === 'character' ? outfitId : null,
     tool_preset_id: 1, roles, candidate_count: count,
     prompts: Object.fromEntries(roles.map(role => [role, { positive: 'Offline fixture', negative: '' }])),
   })
+  return submission.task ?? submission
 }
 const dialog = () => page.locator('.reference-quick-dialog:visible')
 const cards = () => dialog().locator('.quick-image')

@@ -6,6 +6,7 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
 
 const sourcePath = path.resolve(__dirname, '../src/views/VisualSettingsWorkspaceView.vue')
 const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
@@ -27,11 +28,13 @@ const fixtureOutfit = (projectId = 1) => ({
 
 // 执行真实 setup/watch；所有接口均使用内存 fixture，不请求模型、图片服务或真实数据库。
 const harness = (query = { project_id: '1', script_task_id: '11' }) => {
+  const { FakeEventSource, instances: eventSources } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
   const route = vue.reactive({ path: '/visual-settings', query })
   const selectedProjectId = vue.ref(1)
   const lifecycle = {}
   const activities = new Map()
-  const callbacks = new Map()
   const saved = { outfits: [], scenes: [], assets: [], bindings: [], removals: [], statuses: [] }
   const confirmations = []
   let confirmation = async () => {}
@@ -48,6 +51,51 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     status, updated_at: '2026-10-01T00:00:00Z', candidates: [],
   })
   const referenceLists = new Map([100, 120, 200].map((id) => [id, [referenceTask(id, id + 3, 'succeeded'), referenceTask(id, id + 2, 'failed'), referenceTask(id, id + 1, 'running')]]))
+  const makeJob = (task) => ({
+    id: 5000 + task.id,
+    kind: 'reference_generation',
+    lane: 'render',
+    project_id: task.project_id,
+    target_type: 'reference_generation_task',
+    target_id: task.id,
+    status: task.status === 'pending' ? 'queued' : task.status,
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: task.status === 'running' ? 1 : 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: task.updated_at,
+  })
+  const jobList = [...referenceLists.values()].flat().filter((item) => item.status === 'running').map(makeJob)
+  const jobsApi = {
+    isActiveJobStatus: (status) => status === 'queued' || status === 'running',
+    isTerminalJobStatus: (status) => status === 'succeeded' || status === 'failed' || status === 'suspended',
+    jobEventsUrl: (jobId, lastSeq) => lastSeq > 0 ? `/api/jobs/${jobId}/events?last_event_id=${lastSeq}` : `/api/jobs/${jobId}/events`,
+    listJobs: async (params = {}) => jobList.filter((item) =>
+      (params.projectId == null || item.project_id === params.projectId) &&
+      (!params.targetType || item.target_type === params.targetType) &&
+      (params.targetId == null || item.target_id === params.targetId) &&
+      (params.active === undefined || (params.active ? ['queued', 'running'].includes(item.status) : !['queued', 'running'].includes(item.status)))),
+    getJob: async (jobId) => jobList.find((item) => item.id === jobId) ?? makeJob(referenceTask(100, jobId - 5000, 'running')),
+    suspendJob: async (jobId) => ({ ...jobList.find((item) => item.id === jobId), id: jobId, status: 'suspended', cancel_requested: true }),
+  }
+  let jobsSingleton = null
+  const srcLoader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = srcLoader.load('stores/jobs.ts')
+  const useJobMod = srcLoader.load('composables/useJob.ts')
+  const refRunMod = srcLoader.load('runs/referenceGeneration.ts')
+  const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const jobsStore = jobsStoreMod.useJobsStore()
   const outfits = [fixtureOutfit(1), fixtureOutfit(2)]
   let pendingCharacters = null
   const scene = { id: 1100, project_id: 1, script_scene_id: 110, version: 1, landmarks: ['灯塔'], spatial_relations: { path: ['港口', '灯塔'] }, camera_presets: [{ lens: 35 }], object_states: {}, color_palette: ['灰'], lighting_state: {}, status: 'approved' }
@@ -77,7 +125,8 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     'vue-i18n': { useI18n: () => ({ t: (key) => key }) },
     'element-plus': { ElMessage: { error() {}, warning(message) { warnings.push(message) }, success() {}, info() {} }, ElMessageBox: { confirm: async (...args) => { confirmations.push(args); await confirmation() } } },
     '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_error, _t, fallback) => fallback },
+    '@/api/errors': srcLoader.load('api/errors.ts'),
+    '@/api/jobs': jobsApi,
     '@/api/scripts': {
       listProjectScriptTasks: async (projectId) => tasks.filter((item) => item.project_id === projectId),
       listScriptTaskCharacters: async (taskId) => pendingCharacters?.taskId === taskId ? pendingCharacters.promise : [character(taskId)],
@@ -87,16 +136,19 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
       listProjectReferenceCharacters: async (projectId) => (projectId === 1 ? [100, 120] : [200]).map(outlineCharacter),
       listOutlineReferenceCharacters: async (versionId) => [outlineCharacter(characterIds[versionId / 10])],
       listReferenceTasks: async (_projectId, filters) => referenceLists.get(filters?.entityId) || [],
-      watchReferenceTask: (id, nextCallbacks) => { callbacks.set(id, nextCallbacks); return () => {} },
+      getReferenceTask: async (taskId) => [...referenceLists.values()].flat().find((item) => item.id === taskId) ?? referenceTask(100, taskId, 'succeeded'),
     },
     '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
     '@/api/visualSettings': visualApi,
     '@/stores/projectContext': { useProjectContextStore: () => ({ selectedProjectId }) },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },
+    '@/stores/jobs': jobsStoreMod,
+    '@/composables/useJob': useJobMod,
+    '@/runs/referenceGeneration': refRunMod,
     '@/components/workspace/WorkflowReadiness.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
     '@/components/referenceLibrary/ReferenceLibrary.vue': {},
-    '@/utils/workspaceActivity': { positiveId: (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null },
+    '@/utils/workspaceActivity': workspaceActivityMod,
   }
   const runtime = new Module(sourcePath, module)
   runtime.filename = sourcePath
@@ -106,10 +158,10 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 10; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, tasks, activities, callbacks, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, flush, visualApi, confirmations,
+  return { state, route, selectedProjectId, tasks, activities, eventSources, jobsStore, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, flush, visualApi, confirmations,
     setConfirmation(fn) { confirmation = fn },
     holdCharacters(taskId) { pendingCharacters = { taskId, ...deferred() }; return pendingCharacters },
-    close() { lifecycle.unmounted?.(); scope.stop() },
+    close() { lifecycle.unmounted?.(); scope.stop(); jobsStore.disposeAll(); global.EventSource = originalEventSource },
   }
 }
 
@@ -249,7 +301,7 @@ test('通用参考图深链交给素材库，旧人物套组不会报失效或�
   try {
     await h.lifecycle.mounted(); await h.flush()
     assert.deepEqual(h.warnings, []); assert.equal(h.state.expandedReferenceCharacter.value, null)
-    assert.equal(h.callbacks.size, 0); assert.equal(h.activities.size, 0)
+    assert.equal(h.eventSources.length, 0); assert.equal(h.activities.size, 0)
     h.route.query = { ...h.route.query, reference_task_id: '1802' }; await h.flush()
     await h.state.loadProjectData(); await h.flush()
     assert.deepEqual(h.warnings, []); assert.equal(h.route.query.reference_task_id, '1802')
@@ -267,10 +319,12 @@ test('旧任务读取和后台回调不得串入新任务或新项目', async ()
     held.resolve([{ id: 999, outline_character_id: 100 }])
     await oldRead; await h.flush()
     assert.equal(h.state.characters.value[0].outline_character_id, 120)
-    const oldCallback = h.callbacks.get(101)
+    const project1Source = h.eventSources.find((src) => src.url === '/api/jobs/5101/events')
+    assert.ok(project1Source)
     h.route.query = { project_id: '2', script_task_id: '21' }
     await h.flush()
-    oldCallback.onTask(h.referenceTask(100, 101, 'succeeded'), true)
+    assert.equal(project1Source.closed, true, '切换项目时立即释放原项目 Job SSE 订阅')
+    h.state.updateReferenceTask(h.referenceTask(100, 101, 'succeeded'))
     assert.equal(h.activities.get('reference-image-101').projectId, 1)
     assert.equal(h.activities.get('reference-image-101').status, 'succeeded')
     assert.equal(h.state.referenceTasks.value[100], undefined)

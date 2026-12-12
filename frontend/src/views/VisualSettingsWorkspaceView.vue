@@ -23,18 +23,18 @@ import {
   approveReferenceCandidateSet,
   continueReferenceTask as continueReferenceTaskApi,
   createReferenceTask,
+  getReferenceTask,
   listOutlineReferenceCharacters,
   listProjectReferenceCharacters,
   listReferenceTasks,
   previewReferencePrompts,
-  suspendReferenceTask as suspendReferenceTaskApi,
-  watchReferenceTask as watchReferenceTaskApi,
   type ReferenceCandidateSet,
   type ReferenceCharacter,
   type ReferenceRole,
   type ReferenceRun,
   type ReferenceTask,
 } from '@/api/references'
+import type { BackgroundJob } from '@/api/jobs'
 import { listImageGenerationTools, type ImageGenerationTool } from '@/api/imageGeneration'
 import {
   listProjectScriptTasks,
@@ -67,19 +67,27 @@ import {
   type VisualEntityType,
 } from '@/api/visualSettings'
 import { useProjectContextStore } from '@/stores/projectContext'
-import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
+import { useActivityCenterStore } from '@/stores/activityCenter'
+import { useJobsStore } from '@/stores/jobs'
+import { useTargetJobWatchers } from '@/composables/useJob'
+import {
+  applyReferenceRunToTask,
+  createReferenceGenerationRunState,
+  reduceReferenceGenerationEvent,
+} from '@/runs/referenceGeneration'
 import WorkflowReadiness, {
   type ReadinessItem,
 } from '@/components/workspace/WorkflowReadiness.vue'
 import VisualSettingDetails from '@/components/workspace/VisualSettingDetails.vue'
 import ReferenceLibrary from '@/components/referenceLibrary/ReferenceLibrary.vue'
-import { positiveId as queryId } from '@/utils/workspaceActivity'
+import { normalizeActivityStatus, positiveId as queryId } from '@/utils/workspaceActivity'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const projectContext = useProjectContextStore()
 const activityCenter = useActivityCenterStore()
+const jobsStore = useJobsStore()
 const { selectedProjectId } = storeToRefs(projectContext)
 const tasks = ref<ScriptTask[]>([])
 const characters = ref<ScriptCharacter[]>([])
@@ -154,7 +162,9 @@ const referenceRoles: DefaultCharacterRole[] = [
   'identity_face',
   'identity_full_body',
 ]
-const referenceStreamStops = new Map<number, () => void>()
+const knownReferenceTasks = new Map<number, ReferenceTask>()
+const referenceRefreshSequences = new Map<number, number>()
+let viewDisposed = false
 
 const emptyReferencePrompts = () => ({
   identity_face: { positive: '', negative: '' },
@@ -367,9 +377,10 @@ const syncReferenceImageActivity = (task: ReferenceTask, scriptTaskId: number | 
     scene_visual_version_id: task.entity_type === 'scene' && task.entity_id ? String(task.entity_id) : undefined,
     reference_task_id: String(task.id), reference_task_kind: 'referenceImage', reference_category: task.entity_type, tab: 'references' }
   activityCenter.upsertActivity({ id: `reference-image-${task.id}`, kind: 'referenceImage',
-    label: task.subject_name || task.character_name || t('referenceLibrary.title'), status: task.status,
+    label: task.subject_name || task.character_name || t('referenceLibrary.title'), status: normalizeActivityStatus(task.status),
     progress: task.progress.total ? Math.min(100, Math.round(((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total * 100)) : 0,
     route: router.resolve({ path: '/visual-settings', query }).fullPath, projectId: task.project_id,
+    jobId: jobsStore.getLatestJobForTarget('reference_generation_task', task.id)?.id,
     scriptTaskId: originalScriptTaskId ?? undefined, characterId: task.entity_type === 'character' ? task.entity_id ?? undefined : undefined,
     referenceSubjectId: task.reference_subject_id ?? undefined, entityType: task.entity_type,
     referenceTaskId: task.id, updatedAt: task.updated_at })
@@ -549,14 +560,6 @@ const copySettingVersion = () => {
   detailsDialog.value = false
 }
 
-const normalizeActivityStatus = (status: ReferenceTask['status']): ActivityStatus => {
-  if (status === 'succeeded') return 'succeeded'
-  if (status === 'failed') return 'failed'
-  if (status === 'suspended') return 'suspended'
-  if (status === 'running') return 'running'
-  return 'pending'
-}
-
 const referenceTasksFor = (characterId: number) => referenceTasks.value[characterId] ?? []
 
 const displayedReferenceTask = (characterId: number) => {
@@ -625,6 +628,7 @@ const syncReferenceActivity = (task: ReferenceTask, scriptTaskId: number | null)
 }
 
 const updateReferenceTask = (task: ReferenceTask, scriptTaskId: number | null = null, select = false) => {
+  knownReferenceTasks.set(task.id, task)
   syncReferenceActivity(task, scriptTaskId)
   const characterId = task.outline_character_id ?? task.entity_id ?? 0
   // 后台任务属于创建时的项目，跨项目切换后只刷新任务中心，不能污染当前工作区。
@@ -640,6 +644,50 @@ const updateReferenceTask = (task: ReferenceTask, scriptTaskId: number | null = 
   if (select || selectedReferenceTaskIds[characterId] == null) selectedReferenceTaskIds[characterId] = task.id
 }
 
+const refreshWatchedReferenceTask = async (taskId: number, terminal: boolean) => {
+  const sequence = (referenceRefreshSequences.get(taskId) ?? 0) + 1
+  referenceRefreshSequences.set(taskId, sequence)
+  try {
+    const updated = await getReferenceTask(taskId)
+    if (viewDisposed || referenceRefreshSequences.get(taskId) !== sequence) return
+    updateReferenceTask(updated, referenceTaskScriptContexts.get(taskId) ?? null)
+  } catch (error) {
+    if (!viewDisposed && referenceRefreshSequences.get(taskId) === sequence && terminal) {
+      ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.stream')))
+    }
+  }
+}
+
+const referenceWatchers = useTargetJobWatchers('reference_generation_task', {
+  reducer: reduceReferenceGenerationEvent,
+  initialState: (taskId) => createReferenceGenerationRunState(knownReferenceTasks.get(taskId) ?? null),
+  onEvent: (taskId, event, runState) => {
+    const existing = knownReferenceTasks.get(taskId)
+    if (existing) {
+      updateReferenceTask(
+        applyReferenceRunToTask(existing, runState),
+        referenceTaskScriptContexts.get(taskId) ?? null,
+      )
+    }
+    if (event.type === 'progress') {
+      void refreshWatchedReferenceTask(taskId, false)
+    }
+  },
+  onDone: (taskId, _job, runState) => {
+    const existing = knownReferenceTasks.get(taskId)
+    if (existing) {
+      updateReferenceTask(
+        applyReferenceRunToTask(existing, runState),
+        referenceTaskScriptContexts.get(taskId) ?? null,
+      )
+    }
+    void refreshWatchedReferenceTask(taskId, true)
+  },
+  onError: (_taskId, error) => {
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.stream')))
+  },
+})
+
 const loadReferenceTasks = async () => {
   // 通用参考图由素材库定位和刷新；旧人物套组逻辑不能接管相同的任务参数。
   if (route.query.reference_task_kind === 'referenceImage') return
@@ -647,17 +695,23 @@ const loadReferenceTasks = async () => {
   if (projectId === null) return
   const taskId = selectedTaskId.value
   const requestId = ++referenceLoadSequence
-  const entries = await Promise.all(
-    outlineCharacterOptions.value.map(async (character) => {
-      const characterTasks = await listReferenceTasks(projectId, {
-        entityType: 'character',
-        entityId: character.id,
-      })
-      return [character.id, characterTasks] as const
-    }),
-  )
+  const [entries] = await Promise.all([
+    Promise.all(
+      outlineCharacterOptions.value.map(async (character) => {
+        const characterTasks = await listReferenceTasks(projectId, {
+          entityType: 'character',
+          entityId: character.id,
+        })
+        return [character.id, characterTasks] as const
+      }),
+    ),
+    jobsStore.fetchActiveJobs({ projectId, targetType: 'reference_generation_task' }).catch(() => []),
+  ])
   if (route.query.reference_task_kind === 'referenceImage') return
-  entries.flatMap(([, items]) => items).forEach((task) => syncReferenceActivity(task, taskId))
+  entries.flatMap(([, items]) => items).forEach((task) => {
+    knownReferenceTasks.set(task.id, task)
+    syncReferenceActivity(task, taskId)
+  })
   if (requestId !== referenceLoadSequence || projectId !== selectedProjectId.value || taskId !== selectedTaskId.value) return
   entries.forEach(([characterId, items]) => {
     if (!items.some((task) => task.id === selectedReferenceTaskIds[characterId])) selectedReferenceTaskIds[characterId] = items[0]?.id ?? null
@@ -666,24 +720,20 @@ const loadReferenceTasks = async () => {
   applyReferenceLocation()
   entries
     .flatMap(([, tasksForCharacter]) => tasksForCharacter)
-    .filter((task) => task.status === 'pending' || task.status === 'running')
-    .forEach(watchReferenceTask)
+    .filter(
+      (task) =>
+        task.status === 'pending' ||
+        task.status === 'running' ||
+        jobsStore.getActiveJobForTarget('reference_generation_task', task.id) !== null,
+    )
+    .forEach((task) =>
+      watchReferenceTask(task, jobsStore.getActiveJobForTarget('reference_generation_task', task.id)),
+    )
 }
 
-const watchReferenceTask = (task: ReferenceTask) => {
-  const scriptTaskId = referenceTaskScriptContexts.get(task.id) ?? null
-  referenceStreamStops.get(task.id)?.()
-  const stop = watchReferenceTaskApi(task.id, {
-    onTask: (updated, terminal) => {
-      updateReferenceTask(updated, scriptTaskId)
-      if (terminal) referenceStreamStops.delete(updated.id)
-    },
-    onError: (error) => {
-      ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.stream')))
-      referenceStreamStops.delete(task.id)
-    },
-  })
-  referenceStreamStops.set(task.id, stop)
+const watchReferenceTask = (task: ReferenceTask, explicitJob?: BackgroundJob | null) => {
+  knownReferenceTasks.set(task.id, task)
+  referenceWatchers.watch(task.id, explicitJob)
 }
 
 const loadProjectData = async () => {
@@ -1086,7 +1136,7 @@ const submitReferenceTask = async () => {
   const scriptTaskId = referenceEditorScriptTaskId.value
   referenceSubmitting.value = true
   try {
-    const task = await createReferenceTask(projectId, {
+    const { job, task } = await createReferenceTask(projectId, {
       entity_type: 'character',
       entity_id: characterId,
       tool_preset_id: referenceForm.tool_preset_id,
@@ -1097,8 +1147,9 @@ const submitReferenceTask = async () => {
         identity_full_body: { ...referenceForm.prompts.identity_full_body },
       },
     })
+    jobsStore.upsertJob(job)
     updateReferenceTask(task, scriptTaskId, true)
-    watchReferenceTask(task)
+    watchReferenceTask(task, job)
     if (task.project_id === selectedProjectId.value) await router.replace({ query: { ...workspaceQuery.value, tab: 'references', character_id: String(characterId), reference_task_id: String(task.id) } })
     referenceDialog.value = false
     ElMessage.success(t('visualSettings.references.messages.started'))
@@ -1113,7 +1164,8 @@ const suspendReferenceTask = async (task: ReferenceTask) => {
   const actionId = `suspend-${task.id}`
   referenceActionIds.value = [...referenceActionIds.value, actionId]
   try {
-    updateReferenceTask(await suspendReferenceTaskApi(task.id))
+    await referenceWatchers.suspend(task.id)
+    updateReferenceTask(await getReferenceTask(task.id))
     ElMessage.success(t('visualSettings.references.messages.suspended'))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.suspend')))
@@ -1126,9 +1178,10 @@ const continueReferenceTask = async (task: ReferenceTask) => {
   const actionId = `continue-${task.id}`
   referenceActionIds.value = [...referenceActionIds.value, actionId]
   try {
-    const updated = await continueReferenceTaskApi(task.id)
+    const { job, task: updated } = await continueReferenceTaskApi(task.id)
+    jobsStore.upsertJob(job)
     updateReferenceTask(updated)
-    watchReferenceTask(updated)
+    watchReferenceTask(updated, job)
     ElMessage.success(t('visualSettings.references.messages.continued'))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.continue')))
@@ -1206,8 +1259,7 @@ const handleReferenceExpanded = (characterId: unknown) => {
 watch(selectedProjectId, () => {
   taskLoadSequence += 1
   referenceLoadSequence += 1
-  referenceStreamStops.forEach((stop) => stop())
-  referenceStreamStops.clear()
+  referenceWatchers.stopAll()
   tasks.value = []
   characters.value = []
   scenes.value = []
@@ -1271,8 +1323,8 @@ onMounted(async () => {
   else await loadProjectData()
 })
 onBeforeUnmount(() => {
-  referenceStreamStops.forEach((stop) => stop())
-  referenceStreamStops.clear()
+  viewDisposed = true
+  referenceWatchers.stopAll()
 })
 </script>
 

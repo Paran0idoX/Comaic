@@ -6,6 +6,8 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader } = require('./helpers/ts-runtime.cjs')
+const workspaceActivity = createSrcLoader().load('utils/workspaceActivity.ts')
 
 const sourcePath = path.resolve(__dirname, '../src/views/ScriptWorkspaceView.vue')
 const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
@@ -79,6 +81,7 @@ const harness = () => {
     '@/api/errors': { ApiError: class extends Error {}, apiErrorMessage: (_error, _t, fallback) => fallback },
     '@/api/scripts': api,
     '@/utils/datetime': { formatLocalDateTime: () => '', formatLocalNowTime: () => '' },
+    '@/utils/workspaceActivity': workspaceActivity,
     '@/stores/projectContext': { useProjectContextStore: () => ({ selectedProjectId, projects, loadingProjects, refreshProjects: async () => {} }) },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },
   }

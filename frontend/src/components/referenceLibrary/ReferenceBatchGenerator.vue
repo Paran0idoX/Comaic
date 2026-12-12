@@ -10,6 +10,8 @@ import { createReferenceBatch, previewReferencePrompts, previewReferencePromptBa
   type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceTask,
   type ReferenceRequest, type ReferenceRole, type ReferenceSize, type ReferenceSubject,
   type ReferenceTaskRequest, type ReferencePromptPreview, type VisualProfile, visualProfileRefs } from '@/api/references'
+import type { BackgroundJob } from '@/api/jobs'
+import { useJobsStore } from '@/stores/jobs'
 import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
 import VisualProfileEditor from './VisualProfileEditor.vue'
 
@@ -20,8 +22,9 @@ const props = defineProps<{
   scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>; sceneVersions: SceneVisualVersion[]
   taskUpdates?: ReferenceTask[]
 }>()
-const emit = defineEmits<{ close: []; submitted: [tasks: ReferenceTask[]] }>()
+const emit = defineEmits<{ close: []; submitted: [tasks: ReferenceTask[], jobs?: BackgroundJob[]] }>()
 const { t } = useI18n()
+const jobsStore = useJobsStore()
 const supportsSize = (tool: ImageGenerationTool) => tool.provider === 'openai_images_compatible' ||
   ['render.width', 'render.height'].every(source => tool.bindings?.bindings?.some(binding => binding.source === source))
 const form = reactive({
@@ -304,11 +307,14 @@ const submit = async () => {
   try {
     // 冻结本次输入，后来返回修改不会写入正在生成或已完成的任务。
     const items: ReferenceTaskRequest[] = JSON.parse(currentInput.value)
-    const tasks = await createReferenceBatch(props.projectId, items)
+    const submissions = await createReferenceBatch(props.projectId, items)
+    const jobs = submissions.map(entry => entry.job)
+    const tasks = submissions.map(entry => entry.task)
+    jobsStore.upsertJobs(jobs)
     submittedInput.value = JSON.stringify(items)
     createdTasks.value.push(...tasks)
     stage.value = 2
-    emit('submitted', tasks)
+    emit('submitted', tasks, jobs)
     ElMessage.success(t('referenceLibrary.batch.submitted', { count: tasks.length }))
   } catch (error) { ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.generate'))) }
   finally { submitting.value = false }

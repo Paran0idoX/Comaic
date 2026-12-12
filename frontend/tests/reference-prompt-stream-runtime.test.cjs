@@ -8,10 +8,21 @@ const ts = require('typescript')
 class ApiError extends Error { constructor(message, options = {}) { super(message); Object.assign(this, options) } }
 const file = path.resolve(__dirname, '../src/api/references.ts')
 const runtime = new Module(file, module)
-runtime.require = id => id === './errors' ? {
-  ApiError, apiHeaders: () => ({}), normalizeBackendError: payload => payload,
-  parseApiErrorResponse: async response => new ApiError('HTTP error', { status: response.status }),
-} : require(id)
+runtime.require = id => {
+  if (id === './errors') {
+    return {
+      ApiError, apiHeaders: () => ({}), normalizeBackendError: payload => payload,
+      parseApiErrorResponse: async response => new ApiError('HTTP error', { status: response.status }),
+    }
+  }
+  if (id === './http') {
+    return { request: async () => ({}) }
+  }
+  if (id === './jobs') {
+    return {}
+  }
+  return require(id)
+}
 runtime._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText, file)

@@ -63,8 +63,16 @@ import {
   type VisualEntityType,
 } from '@/api/visualSettings'
 import { formatLocalNowTime } from '@/utils/datetime'
+import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import { useProjectContextStore } from '@/stores/projectContext'
-import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
+import { useActivityCenterStore } from '@/stores/activityCenter'
+import { useJobsStore } from '@/stores/jobs'
+import { useJob } from '@/composables/useJob'
+import {
+  applyConsistencyRunToTask,
+  createConsistencyEvaluationRunState,
+  reduceConsistencyEvaluationEvent,
+} from '@/runs/consistencyEvaluation'
 import WorkflowReadiness, {
   type ReadinessItem,
 } from '@/components/workspace/WorkflowReadiness.vue'
@@ -85,6 +93,7 @@ const route = useRoute()
 const router = useRouter()
 const projectContext = useProjectContextStore()
 const activityCenter = useActivityCenterStore()
+const jobsStore = useJobsStore()
 const { selectedProjectId, projects } = storeToRefs(projectContext)
 
 const tasks = ref<ScriptTask[]>([])
@@ -129,6 +138,7 @@ const consistencyReadiness = ref<ConsistencyReadiness | null>(null)
 const consistencyTask = ref<ConsistencyEvaluationTask | null>(null)
 const consistencyLoading = ref(false)
 const consistencySubmitting = ref(false)
+const consistencySuspending = ref(false)
 const adoptingTrackId = ref<number | null>(null)
 const activeGenerationTab = ref<'consistency' | 'results'>(
   ['consistency', 'results'].includes(String(route.query.tab))
@@ -139,7 +149,7 @@ const pageSearch = ref(localStorage.getItem('comaic-image-page-search') ?? '')
 const pageStatusFilter = ref<'all' | 'ready' | 'missing' | 'generated' | 'selected'>('all')
 const pageTablePage = ref(1)
 const pageTablePageSize = ref(20)
-let consistencyPollToken = 0
+let consistencyLoadToken = 0
 let projectLoadToken = 0
 let pageLoadToken = 0
 let batchLoadToken = 0
@@ -734,35 +744,60 @@ const refreshExternalBatchOnFocus = () => {
 }
 
 const clearConsistencyState = () => {
-  consistencyPollToken += 1
+  consistencyLoadToken += 1
+  consistencyJob.stop()
   consistencyReadiness.value = null
   consistencyTask.value = null
 }
 
-const pollConsistencyTask = async (taskId: number, token: number) => {
-  try {
-    while (token === consistencyPollToken) {
-      await new Promise((resolve) => window.setTimeout(resolve, 1000))
-      if (token !== consistencyPollToken) return
-      const next = await getConsistencyEvaluation(taskId)
-      if (token !== consistencyPollToken) return
-      consistencyTask.value = next
-      if (!['pending', 'waiting_resource', 'running'].includes(next.status)) return
-    }
-  } catch (error) {
-    if (token === consistencyPollToken) {
-      ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.loadTask')))
-    }
-  }
-}
+const consistencyJob = useJob(
+  'consistency_evaluation_task',
+  computed(() => consistencyTask.value?.id ?? null),
+  {
+    enabled: consistencyRunning,
+    reducer: reduceConsistencyEvaluationEvent,
+    initialState: () => createConsistencyEvaluationRunState(consistencyTask.value),
+    onEvent: (event, _job, runState) => {
+      if (!consistencyTask.value) return
+      if (event.type === 'progress' || event.type === 'status' || event.type === 'error') {
+        consistencyTask.value = applyConsistencyRunToTask(consistencyTask.value, runState)
+      }
+    },
+    onDone: async (doneJob, runState) => {
+      const targetId = doneJob.target_id
+      const token = consistencyLoadToken
+      if (consistencyTask.value?.id === targetId) {
+        consistencyTask.value = applyConsistencyRunToTask(consistencyTask.value, runState)
+      }
+      try {
+        const refreshed = await getConsistencyEvaluation(targetId)
+        if (!viewMounted || token !== consistencyLoadToken) return
+        if (consistencyTask.value?.id === targetId) {
+          consistencyTask.value = refreshed
+        }
+      } catch (error) {
+        if (viewMounted && token === consistencyLoadToken && consistencyTask.value?.id === targetId) {
+          ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.loadTask')))
+        }
+      }
+    },
+    onError: (error) => {
+      if (viewMounted && consistencyTask.value !== null) {
+        ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.loadTask')))
+      }
+    },
+  },
+)
 
 const loadConsistencyState = async () => {
   if (activeGenerationTab.value !== 'consistency') return
   const batchId = selectedBatchId.value
   const scriptTaskId = selectedTaskId.value
-  consistencyPollToken += 1
-  const token = consistencyPollToken
+  const projectId = selectedProjectId.value
+  consistencyLoadToken += 1
+  const token = consistencyLoadToken
   if (batchId === null || scriptTaskId === null) {
+    consistencyJob.stop()
     consistencyReadiness.value = null
     consistencyTask.value = null
     return
@@ -772,24 +807,26 @@ const loadConsistencyState = async () => {
     const [readiness, taskItems] = await Promise.all([
       getConsistencyReadiness(batchId),
       listConsistencyEvaluations(batchId),
+      projectId !== null
+        ? jobsStore
+            .fetchActiveJobs({ projectId, targetType: 'consistency_evaluation_task' })
+            .catch(() => [])
+        : Promise.resolve([]),
     ])
-    if (token !== consistencyPollToken) return
+    if (token !== consistencyLoadToken) return
     consistencyReadiness.value = readiness
     consistencyTask.value =
       taskItems.find((item) => item.id === queryId(route.query.evaluation_task_id)) ?? [...taskItems].sort(
         (left, right) => Date.parse(right.created_at) - Date.parse(left.created_at),
       )[0] ?? null
-    if (consistencyTask.value !== null && consistencyRunning.value) {
-      void pollConsistencyTask(consistencyTask.value.id, token)
-    }
   } catch (error) {
-    if (token === consistencyPollToken) {
+    if (token === consistencyLoadToken) {
       consistencyReadiness.value = null
       consistencyTask.value = null
       ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.load')))
     }
   } finally {
-    if (token === consistencyPollToken) consistencyLoading.value = false
+    if (token === consistencyLoadToken) consistencyLoading.value = false
   }
 }
 
@@ -988,30 +1025,57 @@ const continueBatch = async () => {
 const evaluateConsistency = async () => {
   const batchId = selectedBatchId.value
   const projectId = selectedProjectId.value
-  const token = consistencyPollToken
+  const token = consistencyLoadToken
   if (batchId === null || !canEvaluateConsistency.value) {
     ElMessage.warning(t('imageGeneration.consistency.errors.notReady'))
     return
   }
   consistencySubmitting.value = true
   try {
-    const task = await createConsistencyEvaluation(batchId)
-    if (projectId !== selectedProjectId.value || batchId !== selectedBatchId.value || token !== consistencyPollToken) {
+    const { job, task } = await createConsistencyEvaluation(batchId)
+    if (job !== null) {
+      jobsStore.upsertJob(job)
+    }
+    if (projectId !== selectedProjectId.value || batchId !== selectedBatchId.value || token !== consistencyLoadToken) {
       activityCenter.upsertActivity({ id: `consistency-${task.id}`, kind: 'consistencyEvaluation', label: `#${task.id}`, status: normalizeActivityStatus(task.status), progress: null,
         route: `/image-generation?project_id=${projectId}&script_task_id=${task.script_task_id}&batch_id=${batchId}&evaluation_task_id=${task.id}&tab=consistency`,
-        projectId, scriptTaskId: task.script_task_id, batchId, evaluationTaskId: task.id, updatedAt: task.updated_at })
+        projectId, jobId: job?.id, scriptTaskId: task.script_task_id, batchId, evaluationTaskId: task.id, updatedAt: task.updated_at })
       return
     }
     consistencyTask.value = task
-    if (['pending', 'waiting_resource', 'running'].includes(task.status)) {
-      consistencyPollToken += 1
-      void pollConsistencyTask(task.id, consistencyPollToken)
+    if (job !== null) {
+      consistencyJob.attach(job)
     }
     ElMessage.success(t('imageGeneration.consistency.messages.started'))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.start')))
   } finally {
     consistencySubmitting.value = false
+  }
+}
+
+const suspendConsistencyEvaluation = async () => {
+  const task = consistencyTask.value
+  if (task === null || !consistencyRunning.value || consistencySuspending.value) return
+  const token = consistencyLoadToken
+  consistencySuspending.value = true
+  try {
+    const updatedJob = await consistencyJob.suspend()
+    if (updatedJob && updatedJob.status === 'suspended') {
+      const refreshed = await getConsistencyEvaluation(task.id)
+      if (viewMounted && token === consistencyLoadToken && consistencyTask.value?.id === task.id) {
+        consistencyTask.value = refreshed
+      }
+    }
+    if (viewMounted) {
+      ElMessage.info(t('imageGeneration.consistency.messages.suspended'))
+    }
+  } catch (error) {
+    if (viewMounted) {
+      ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.suspend')))
+    }
+  } finally {
+    consistencySuspending.value = false
   }
 }
 
@@ -1175,14 +1239,6 @@ const openPromote = async (image: GeneratedImage) => {
   } catch (error) { ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.promoteFailed'))) }
 }
 
-const normalizeActivityStatus = (status: string): ActivityStatus => {
-  if (status === 'succeeded') return 'succeeded'
-  if (status === 'failed') return 'failed'
-  if (status === 'suspended') return 'suspended'
-  if (status === 'running' || status === 'waiting_resource') return 'running'
-  return 'pending'
-}
-
 const syncGenerationActivity = (batch: GenerationTask, pageCount: number) => {
   const total = Math.max(1, batch.progress ? batch.batch_size : pageCount)
   const completed = batch.status === 'succeeded' ? total : batch.progress?.completed_candidates ?? (selectedBatchId.value === batch.id ? generatedPageCount.value : 0)
@@ -1204,8 +1260,8 @@ const syncConsistencyActivity = () => {
   const task = consistencyTask.value
   if (!task) return
   const projectId = batches.value.find((item) => item.id === task.batch_task_id)?.project_id ?? selectedProjectId.value
-  const completed = Number(task.progress.completed_tracks ?? 0)
-  const total = Number(task.progress.total_tracks ?? task.tracks.length ?? 0)
+  const completed = Number(task.progress.completed_tracks ?? task.progress.completed ?? 0)
+  const total = Number(task.progress.total_tracks ?? task.progress.total ?? task.tracks.length ?? 0)
   activityCenter.upsertActivity({
     id: `consistency-${task.id}`,
     kind: 'consistencyEvaluation',
@@ -1214,6 +1270,7 @@ const syncConsistencyActivity = () => {
     progress: total > 0 ? (completed / total) * 100 : null,
     route: `/image-generation?project_id=${projectId}&script_task_id=${task.script_task_id}&batch_id=${task.batch_task_id}&evaluation_task_id=${task.id}&tab=consistency`,
     projectId,
+    jobId: consistencyJob.job.value?.id,
     scriptTaskId: task.script_task_id,
     batchId: task.batch_task_id,
     evaluationTaskId: task.id,
@@ -1404,7 +1461,8 @@ onBeforeUnmount(() => {
   ++projectLoadToken
   ++pageLoadToken
   ++batchLoadToken
-  consistencyPollToken += 1
+  consistencyLoadToken += 1
+  consistencyJob.stop()
 })
 </script>
 
@@ -1643,6 +1701,16 @@ onBeforeUnmount(() => {
                     : t('imageGeneration.consistency.evaluate')
               }}
             </el-button>
+            <el-button
+              v-if="consistencyRunning"
+              type="warning"
+              :icon="VideoPause"
+              :loading="consistencySuspending"
+              :disabled="consistencySuspending"
+              @click="suspendConsistencyEvaluation"
+            >
+              {{ t('imageGeneration.consistency.suspend') }}
+            </el-button>
             <InfoTip :content="t('imageGeneration.consistency.manualHint')" :label="t('imageGeneration.consistency.evaluate')" />
           </div>
 
@@ -1658,7 +1726,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <el-alert
-            v-if="consistencyTask?.error_message"
+            v-if="consistencyTask?.error_code || consistencyTask?.error_message"
             type="error"
             :closable="false"
             :title="
@@ -1694,7 +1762,7 @@ onBeforeUnmount(() => {
                   {{ t('imageGeneration.consistency.adoptTrack') }}
                 </el-button>
               </header>
-              <p v-if="track.error_message" class="track-error">{{ consistencyIssueText({ code: track.error_code, message: track.error_message }) }}</p>
+              <p v-if="track.error_code || track.error_message" class="track-error">{{ consistencyIssueText({ code: track.error_code, message: track.error_message }) }}</p>
               <div class="consistency-metrics">
                 <div v-for="metric in consistencyMetricKeys" :key="metric" class="consistency-metric">
                   <el-tooltip :content="t(`imageGeneration.consistency.metricHelp.${metric}`)" placement="top">

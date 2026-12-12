@@ -43,6 +43,7 @@ import {
   type SceneConditions,
 } from '@/api/scripts'
 import { formatLocalDateTime, formatLocalNowTime } from '@/utils/datetime'
+import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
 
@@ -276,14 +277,6 @@ const canContinueBatch = computed(
     !continuingBatch.value &&
     !reviewingPages.value,
 )
-
-const normalizeTaskActivityStatus = (status: string): ActivityStatus => {
-  if (status === 'succeeded') return 'succeeded'
-  if (status === 'failed') return 'failed'
-  if (status === 'suspended') return 'suspended'
-  if (status === 'running') return 'running'
-  return 'pending'
-}
 
 const formatDateTime = (value: string) => {
   return formatLocalDateTime(value, locale.value, {
@@ -954,7 +947,7 @@ const refreshFinishedRun = async (context: ScriptRunContext) => {
     // 即使用户正在别的项目中浏览，也按捕获的项目读取真实终态并刷新任务中心。
     const items = await listProjectScriptTasks(context.projectId).catch(() => [])
     const task = items.find((item) => item.id === context.taskId)
-    if (task) context.status = normalizeTaskActivityStatus(task.status)
+    if (task) context.status = normalizeActivityStatus(task.status)
     updateRunActivity(context)
   }
   if (!runIsVisible(context)) return
@@ -1527,7 +1520,7 @@ watch(
       id: `script-${task.id}`,
       kind: 'script',
       label: `#${task.id} · ${completedPageCount.value}/${taskTotalPages.value}`,
-      status: normalizeTaskActivityStatus(task.status),
+      status: normalizeActivityStatus(task.status),
       progress: completionPercentage.value,
       route: `/scripts?project_id=${task.project_id}&script_task_id=${task.id}`,
       projectId: task.project_id,

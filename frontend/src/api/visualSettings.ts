@@ -1,4 +1,4 @@
-import { apiHeaders, currentApiLocale, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type ApprovalStatus = 'draft' | 'approved' | 'archived'
 export type CharacterVisualType = 'realistic_human' | 'stylized_human' | 'non_human'
@@ -86,14 +86,8 @@ export type VisualAsset = {
   updated_at: string
 }
 
-const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, { ...options, headers: apiHeaders(options.headers) })
-  if (!response.ok) throw await parseApiErrorResponse(response)
-  return (await response.json()) as T
-}
-
 export const listOutfits = (projectId: number): Promise<OutfitVariant[]> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/outfits`)
+  request(`/api/visual-settings/projects/${projectId}/outfits`)
 
 export const createOutfit = (
   projectId: number,
@@ -101,13 +95,13 @@ export const createOutfit = (
     apply_to?: { script_character_id: number; script_task_id: number; expected_outfit_variant_id: number | null }
   },
 ): Promise<OutfitVariant> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/outfits`, {
+  request(`/api/visual-settings/projects/${projectId}/outfits`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
 export const listSceneVersions = (projectId: number): Promise<SceneVisualVersion[]> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/scene-versions`)
+  request(`/api/visual-settings/projects/${projectId}/scene-versions`)
 
 export const createSceneVersion = (
   projectId: number,
@@ -115,7 +109,7 @@ export const createSceneVersion = (
     apply_to?: { script_task_id: number; expected_visual_version_id: number | null }
   },
 ): Promise<SceneVisualVersion> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/scene-versions`, {
+  request(`/api/visual-settings/projects/${projectId}/scene-versions`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -125,23 +119,23 @@ export const setConfigurationStatus = (
   id: number,
   status: ApprovalStatus,
 ): Promise<{ id: number; status: ApprovalStatus }> =>
-  requestJson(`/api/visual-settings/configurations/${kind}/${id}/status`, {
+  request(`/api/visual-settings/configurations/${kind}/${id}/status`, {
     method: 'POST',
     body: JSON.stringify({ status }),
   })
 
 export const getConfigurationUsage = (kind: 'outfit' | 'scene', id: number): Promise<{
   id: number; status: ApprovalStatus; binding_count: number; bindings: { id: number; name: string }[]
-}> => requestJson(`/api/visual-settings/configurations/${kind}/${id}/usage`)
+}> => request(`/api/visual-settings/configurations/${kind}/${id}/usage`)
 
 export const deleteConfigurationDraft = (kind: 'outfit' | 'scene', id: number): Promise<{ id: number }> =>
-  requestJson(`/api/visual-settings/configurations/${kind}/${id}`, { method: 'DELETE' })
+  request(`/api/visual-settings/configurations/${kind}/${id}`, { method: 'DELETE' })
 
 export const assignOutfitVariant = (
   scriptCharacterId: number,
   outfitVariantId: number | null,
 ): Promise<{ id: number; outfit_variant_id: number | null }> =>
-  requestJson(`/api/visual-settings/script-characters/${scriptCharacterId}/outfit`, {
+  request(`/api/visual-settings/script-characters/${scriptCharacterId}/outfit`, {
     method: 'PUT',
     body: JSON.stringify({ outfit_variant_id: outfitVariantId }),
   })
@@ -150,7 +144,7 @@ export const updateOutlineCharacterVisualType = (
   characterId: number,
   visualType: CharacterVisualType,
 ): Promise<{ id: number; visual_type: CharacterVisualType }> =>
-  requestJson(`/api/visual-settings/outline-characters/${characterId}/visual-type`, {
+  request(`/api/visual-settings/outline-characters/${characterId}/visual-type`, {
     method: 'PUT',
     body: JSON.stringify({ visual_type: visualType }),
   })
@@ -159,26 +153,19 @@ export const selectSceneVisualVersion = (
   scriptSceneId: number,
   sceneVisualVersionId: number | null,
 ): Promise<{ id: number; selected_visual_version_id: number | null }> =>
-  requestJson(`/api/visual-settings/script-scenes/${scriptSceneId}/visual-version`, {
+  request(`/api/visual-settings/script-scenes/${scriptSceneId}/visual-version`, {
     method: 'PUT',
     body: JSON.stringify({ scene_visual_version_id: sceneVisualVersionId }),
   })
 
 export const listVisualAssets = (projectId: number): Promise<VisualAsset[]> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/assets`)
+  request(`/api/visual-settings/projects/${projectId}/assets`)
 
-export const uploadVisualAsset = async (projectId: number, form: FormData): Promise<VisualAsset> => {
-  const response = await fetch(`/api/visual-settings/projects/${projectId}/assets/upload`, {
+export const uploadVisualAsset = (projectId: number, form: FormData): Promise<VisualAsset> =>
+  request<VisualAsset>(`/api/visual-settings/projects/${projectId}/assets/upload`, {
     method: 'POST',
     body: form,
-    headers: {
-      'X-Locale': currentApiLocale(),
-      'Accept-Language': currentApiLocale(),
-    },
   })
-  if (!response.ok) throw await parseApiErrorResponse(response)
-  return (await response.json()) as VisualAsset
-}
 
 export const registerVisualAsset = (
   projectId: number,
@@ -192,7 +179,7 @@ export const registerVisualAsset = (
     approve: boolean
   },
 ): Promise<VisualAsset> =>
-  requestJson(`/api/visual-settings/projects/${projectId}/assets/register`, {
+  request(`/api/visual-settings/projects/${projectId}/assets/register`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -201,7 +188,7 @@ export const setVisualAssetStatus = (
   id: number,
   status: ApprovalStatus,
 ): Promise<VisualAsset> =>
-  requestJson(`/api/visual-settings/assets/${id}/status`, {
+  request(`/api/visual-settings/assets/${id}/status`, {
     method: 'POST',
     body: JSON.stringify({ status }),
   })
@@ -218,7 +205,7 @@ export const promoteGeneratedImage = (
     approve: boolean
   },
 ): Promise<VisualAsset> =>
-  requestJson(`/api/visual-settings/images/${imageId}/promote`, {
+  request(`/api/visual-settings/images/${imageId}/promote`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })

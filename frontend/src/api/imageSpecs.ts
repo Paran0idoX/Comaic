@@ -1,4 +1,5 @@
 import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type ImagePromptType = 'tag' | 'natural_language' | 'hybrid'
 export type ImageSpecPresetKind = 'shot_planner_system_prompt' | 'negative_prompt'
@@ -67,23 +68,16 @@ export type CompileImageSpecsPayload = {
   resume_existing: boolean
 }
 
-const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, { ...options, headers: apiHeaders(options.headers) })
-  if (!response.ok) throw await parseApiErrorResponse(response)
-  if (response.status === 204) return undefined as T
-  return (await response.json()) as T
-}
-
 export const listImageSpecs = (taskId: number): Promise<ImageSpec[]> =>
-  requestJson(`/api/image-specs/script-tasks/${taskId}`)
+  request(`/api/image-specs/script-tasks/${taskId}`)
 
 export const listImageSpecPresets = (): Promise<ImageSpecPreset[]> =>
-  requestJson('/api/image-specs/presets')
+  request('/api/image-specs/presets')
 
 export const createImageSpecPreset = (
   payload: ImageSpecPresetPayload,
 ): Promise<ImageSpecPreset> =>
-  requestJson('/api/image-specs/presets', {
+  request('/api/image-specs/presets', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -92,16 +86,16 @@ export const updateImageSpecPreset = (
   id: number,
   payload: ImageSpecPresetPayload,
 ): Promise<ImageSpecPreset> =>
-  requestJson(`/api/image-specs/presets/${id}`, {
+  request(`/api/image-specs/presets/${id}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
 export const deleteImageSpecPreset = (id: number): Promise<void> =>
-  requestJson(`/api/image-specs/presets/${id}`, { method: 'DELETE' })
+  request(`/api/image-specs/presets/${id}`, { method: 'DELETE' })
 
 export const listImageSpecCompilations = (taskId: number): Promise<ImageSpecCompilation[]> =>
-  requestJson(`/api/image-specs/script-tasks/${taskId}/compilations`)
+  request(`/api/image-specs/script-tasks/${taskId}/compilations`)
 
 export const streamCompileImageSpecs = async (
   taskId: number,

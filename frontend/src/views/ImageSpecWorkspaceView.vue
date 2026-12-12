@@ -26,7 +26,8 @@ import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
 import ReferenceImagePlan from '@/components/workspace/ReferenceImagePlan.vue'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { usePromptLanguage } from '@/composables/usePromptLanguage'
-import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
+import { useActivityCenterStore } from '@/stores/activityCenter'
+import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import WorkflowReadiness, {
   type ReadinessItem,
 } from '@/components/workspace/WorkflowReadiness.vue'
@@ -510,14 +511,6 @@ const removePreset = async (preset: ImageSpecPreset) => {
   }
 }
 
-const normalizeCompilationStatus = (status: string): ActivityStatus => {
-  if (status === 'succeeded') return 'succeeded'
-  if (status === 'failed') return 'failed'
-  if (status === 'suspended') return 'suspended'
-  if (status === 'running') return 'running'
-  return 'pending'
-}
-
 const syncCompilationActivity = (compilation: ImageSpecCompilation, projectId: number | null) => {
   if (projectId === null) return
   const total = Math.max(1, compilation.total_specs)
@@ -525,7 +518,7 @@ const syncCompilationActivity = (compilation: ImageSpecCompilation, projectId: n
     id: `image-spec-${compilation.id}`,
     kind: 'imageSpec',
     label: `#${compilation.id} · ${compilation.completed_specs}/${compilation.total_specs}`,
-    status: compilation.status === 'succeeded' && compilation.failed_pages.length > 0 ? 'failed' : normalizeCompilationStatus(compilation.status),
+    status: compilation.status === 'succeeded' && compilation.failed_pages.length > 0 ? 'failed' : normalizeActivityStatus(compilation.status),
     progress: (compilation.completed_specs / total) * 100,
     route: `/image-specs?project_id=${projectId}&script_task_id=${compilation.task_id}&compilation_id=${compilation.id}&tab=results`,
     projectId,

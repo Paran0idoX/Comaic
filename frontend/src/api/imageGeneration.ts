@@ -1,5 +1,6 @@
 import type { ScriptTask } from './scripts'
 import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type ImageGenerationTool = {
   id: number
@@ -152,32 +153,15 @@ export type ImageGenerationStreamCallbacks = {
   onError: (error: ApiError) => void
 }
 
-const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-
-  if (!response.ok) {
-    throw await parseApiErrorResponse(response)
-  }
-
-  if (response.status === 204) {
-    return undefined as T
-  }
-
-  return (await response.json()) as T
-}
-
 export const listImageGenerationTools = async (): Promise<ImageGenerationTool[]> => {
-  const result = await requestJson<{ items: ImageGenerationTool[] }>('/api/image-generation/tools')
+  const result = await request<{ items: ImageGenerationTool[] }>('/api/image-generation/tools')
   return result.items
 }
 
 export const createImageGenerationTool = (
   payload: ImageGenerationToolPayload,
 ): Promise<ImageGenerationTool> =>
-  requestJson<ImageGenerationTool>('/api/image-generation/tools', {
+  request<ImageGenerationTool>('/api/image-generation/tools', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -186,13 +170,13 @@ export const updateImageGenerationTool = (
   toolId: number,
   payload: ImageGenerationToolPayload,
 ): Promise<ImageGenerationTool> =>
-  requestJson<ImageGenerationTool>(`/api/image-generation/tools/${toolId}`, {
+  request<ImageGenerationTool>(`/api/image-generation/tools/${toolId}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
 export const deleteImageGenerationTool = (toolId: number): Promise<void> =>
-  requestJson<void>(`/api/image-generation/tools/${toolId}`, {
+  request<void>(`/api/image-generation/tools/${toolId}`, {
     method: 'DELETE',
   })
 
@@ -202,24 +186,22 @@ export const listImageGenerationPages = async (
     promptType?: 'tag' | 'natural_language' | 'hybrid'
   } = {},
 ): Promise<ImageGenerationPage[]> => {
-  const params = new URLSearchParams()
-  if (options.promptType) params.set('prompt_type', options.promptType)
-  const query = params.size ? `?${params.toString()}` : ''
-  const result = await requestJson<{ items: ImageGenerationPage[] }>(
-    `/api/image-generation/script-tasks/${taskId}/pages${query}`,
+  const result = await request<{ items: ImageGenerationPage[] }>(
+    `/api/image-generation/script-tasks/${taskId}/pages`,
+    { query: { prompt_type: options.promptType } },
   )
   return result.items
 }
 
 export const listGenerationBatches = async (taskId: number): Promise<GenerationTask[]> => {
-  const result = await requestJson<{ items: GenerationTask[] }>(
+  const result = await request<{ items: GenerationTask[] }>(
     `/api/image-generation/script-tasks/${taskId}/batches`,
   )
   return result.items
 }
 
 export const suspendImageGenerationTask = (taskId: number): Promise<GenerationTask> =>
-  requestJson<GenerationTask>(`/api/image-generation/tasks/${taskId}/suspend`, {
+  request<GenerationTask>(`/api/image-generation/tasks/${taskId}/suspend`, {
     method: 'POST',
   })
 
@@ -227,12 +209,12 @@ export const selectGeneratedImage = (
   pageId: number,
   imageId: number,
 ): Promise<ImageGenerationPage> =>
-  requestJson<ImageGenerationPage>(`/api/image-generation/pages/${pageId}/images/${imageId}/select`, {
+  request<ImageGenerationPage>(`/api/image-generation/pages/${pageId}/images/${imageId}/select`, {
     method: 'POST',
   })
 
 export const getGenerationRun = (runId: number): Promise<GenerationRun> =>
-  requestJson<GenerationRun>(`/api/image-generation/runs/${runId}`)
+  request<GenerationRun>(`/api/image-generation/runs/${runId}`)
 
 export const streamGenerateImagesForTask = (
   taskId: number,

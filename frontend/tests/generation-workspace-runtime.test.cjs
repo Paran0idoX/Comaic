@@ -6,6 +6,7 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
 
 const deferred = () => {
   let resolve
@@ -15,6 +16,9 @@ const deferred = () => {
 
 // 运行实际组件的 setup 和 Vue watch，接口只返回本地 fixture，绝不调用生图服务。
 const harness = (kind = 'image', query = {}) => {
+  const { FakeEventSource, instances: eventSources } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
   const filename = kind === 'image' ? 'ImageGenerationWorkspaceView.vue' : 'ImageSpecWorkspaceView.vue'
   const sourcePath = kind === 'tools' ? path.resolve(__dirname, '../src/components/settings/ImageToolManager.vue') : path.resolve(__dirname, '../src/views', filename)
   const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
@@ -32,6 +36,7 @@ const harness = (kind = 'image', query = {}) => {
   const notifications = []
   const translations = {}
   const suspended = []
+  const suspendedJobs = []
   const lifecycle = {}
   const tasks = [11, 12, 21].map((id) => ({ id, project_id: id < 20 ? 1 : 2, total_pages: 1, status: 'succeeded', mode: 'batch' }))
   const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_task_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
@@ -48,6 +53,39 @@ const harness = (kind = 'image', query = {}) => {
   const compilationItems = tasks.flatMap((task) => [compilation(task.id, task.id * 10 + 2), compilation(task.id)])
   let callbacks = null
   let pendingPages = null
+  const jobList = []
+  const jobsApi = {
+    isActiveJobStatus: (status) => status === 'queued' || status === 'running',
+    isTerminalJobStatus: (status) => status === 'succeeded' || status === 'failed' || status === 'suspended',
+    jobEventsUrl: (jobId, lastSeq) => lastSeq > 0 ? `/api/jobs/${jobId}/events?last_event_id=${lastSeq}` : `/api/jobs/${jobId}/events`,
+    listJobs: async (params = {}) => jobList.filter((item) =>
+      (params.projectId == null || item.project_id === params.projectId) &&
+      (!params.targetType || item.target_type === params.targetType) &&
+      (params.targetId == null || item.target_id === params.targetId) &&
+      (params.active === undefined || (params.active ? ['queued', 'running'].includes(item.status) : !['queued', 'running'].includes(item.status)))),
+    getJob: async (jobId) => jobList.find((item) => item.id === jobId) ?? { id: jobId, kind: 'consistency_evaluation', lane: 'eval', project_id: 1, target_type: 'consistency_evaluation_task', target_id: jobId - 7000, status: 'running', cancel_requested: false, error_code: null, error_params: {}, attempt: 1, started_at: null, finished_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' },
+    suspendJob: async (jobId) => {
+      suspendedJobs.push(jobId)
+      const found = jobList.find((item) => item.id === jobId)
+      if (found) { found.cancel_requested = true; if (found.status === 'queued') found.status = 'suspended'; return { ...found } }
+      return { id: jobId, kind: 'consistency_evaluation', lane: 'eval', project_id: 1, target_type: 'consistency_evaluation_task', target_id: jobId - 7000, status: 'suspended', cancel_requested: true, error_code: null, error_params: {}, attempt: 1, started_at: null, finished_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }
+    },
+  }
+  let jobsSingleton = null
+  const srcLoader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = srcLoader.load('stores/jobs.ts')
+  const useJobMod = srcLoader.load('composables/useJob.ts')
+  const evalRunMod = srcLoader.load('runs/consistencyEvaluation.ts')
+  const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const jobsStore = jobsStoreMod.useJobsStore()
   const imageApi = {
     listImageGenerationTools: async () => [{ id: 1, name: '模拟工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, bindings: { schema_version: 1, bindings: [{ source: 'render.seed', node_id: '1', input_name: 'seed' }] } }],
     listGenerationBatches: async (taskId) => batches.filter((item) => item.script_task_id === taskId),
@@ -88,14 +126,19 @@ const harness = (kind = 'image', query = {}) => {
       const key = `backendErrors.${error?.code}`
       return error?.code && translate(key) !== key ? translate(key) : fallback
     } },
+    '@/api/jobs': jobsApi,
     '@/api/imageGeneration': imageApi,
     '@/api/imageSpecs': specApi,
     '@/api/references': {},
     '@/api/visualSettings': {},
     '@/api/consistencyEvaluation': consistencyApi,
     '@/utils/datetime': { formatLocalNowTime: () => '' },
+    '@/utils/workspaceActivity': workspaceActivityMod,
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },
+    '@/stores/jobs': jobsStoreMod,
+    '@/composables/useJob': useJobMod,
+    '@/runs/consistencyEvaluation': evalRunMod,
     '@/components/workspace/WorkflowReadiness.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},
@@ -108,12 +151,12 @@ const harness = (kind = 'image', query = {}) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 12; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, continued, generated, modeModule, compileRequests, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi,
+  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, suspendedJobs, continued, generated, modeModule, compileRequests, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi, jobsStore, jobList, eventSources,
     get stream() { return stream },
     get callbacks() { return callbacks },
     resetStream() { stream = deferred() },
     holdPages(taskId) { pendingPages = { taskId, ...deferred() }; return pendingPages },
-    close: () => { lifecycle.unmounted?.(); scope.stop() },
+    close: () => { lifecycle.unmounted?.(); scope.stop(); jobsStore.disposeAll(); global.EventSource = originalEventSource },
   }
 }
 
@@ -1193,5 +1236,143 @@ test('无 Seed 绑定时允许新生成和单页重画，冻结批次仍能续�
     await h.state.continueBatch()
     assert.deepEqual(h.continued, [111])
     assert.equal(h.notifications.at(-1).message, 'imageGeneration.errors.selectWorkflow')
+  } finally { h.close() }
+})
+
+test('一致性评测通过 useJob 订阅 SSE 推进阶段并在 done 后回读轨道，支持刷新恢复与暂停', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'consistency' })
+  const baseTask = {
+    id: 501,
+    batch_task_id: 111,
+    script_task_id: 11,
+    status: 'pending',
+    source_hash: 'hash-1',
+    thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
+    metric_version: 'v1',
+    progress: {},
+    error_code: null,
+    error_message: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    tracks: [],
+  }
+  const job = {
+    id: 7501,
+    kind: 'consistency_evaluation',
+    lane: 'eval',
+    project_id: 1,
+    target_type: 'consistency_evaluation_task',
+    target_id: 501,
+    status: 'queued',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  const finishedTask = {
+    ...baseTask,
+    status: 'succeeded',
+    progress: { phase: 'completed', completed_tracks: 1, total_tracks: 1 },
+    tracks: [{ id: 1, evaluation_task_id: 501, candidate_index: 1, status: 'passed', passed: true, image_ids: { 110: 900 }, metrics: { cids_cross: 0.85 }, details: {}, error_code: null, error_message: null, adopted_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }],
+  }
+  h.consistencyApi.getConsistencyReadiness = async () => ({
+    ready: true, batch_task_id: 111, metric_version: 'v1', errors: [], warnings: [],
+    runtime: null, track_count: 1, incomplete_tracks: [], source_hash: 'hash-1', reference_baseline: null,
+  })
+  h.consistencyApi.listConsistencyEvaluations = async () => []
+  h.consistencyApi.createConsistencyEvaluation = async () => {
+    h.jobList.unshift(job)
+    return { job, task: baseTask }
+  }
+  h.consistencyApi.getConsistencyEvaluation = async () => finishedTask
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.evaluateConsistency(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/7501/events')
+
+    h.eventSources[0].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    h.eventSources[0].emitEvent('progress', { task_id: 501, phase: 'waiting_comfyui', completed: 0 }, 2)
+    assert.equal(h.state.consistencyTask.value.status, 'waiting_resource')
+    assert.equal(h.state.consistencyTask.value.progress.phase, 'waiting_comfyui')
+
+    h.eventSources[0].emitEvent('progress', { task_id: 501, phase: 'vistorybench', completed: 0, total: 1 }, 3)
+    assert.equal(h.state.consistencyTask.value.status, 'running')
+    assert.equal(h.state.consistencyTask.value.progress.phase, 'vistorybench')
+
+    // 支持在运行中通过统一 /api/jobs/{id}/suspend 暂停评测
+    await h.state.suspendConsistencyEvaluation()
+    assert.deepEqual(h.suspendedJobs, [7501])
+
+    // 收到 done 事件后自动回读完整轨道指标
+    h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 3)
+    await h.flush()
+    assert.equal(h.state.consistencyTask.value.status, 'succeeded')
+    assert.equal(h.state.consistencyTask.value.tracks.length, 1)
+    assert.equal(h.state.consistencyTask.value.tracks[0].metrics.cids_cross, 0.85)
+  } finally { h.close() }
+})
+
+test('刷新评测页面后自动发现运行中一致性评测 Job 并续接进度', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'consistency' })
+  const runningTask = {
+    id: 502,
+    batch_task_id: 111,
+    script_task_id: 11,
+    status: 'waiting_resource',
+    source_hash: 'hash-2',
+    thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
+    metric_version: 'v1',
+    progress: { phase: 'waiting_comfyui', completed: 0 },
+    error_code: null,
+    error_message: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    tracks: [],
+  }
+  const activeJob = {
+    id: 7502,
+    kind: 'consistency_evaluation',
+    lane: 'eval',
+    project_id: 1,
+    target_type: 'consistency_evaluation_task',
+    target_id: 502,
+    status: 'running',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  h.jobList.unshift(activeJob)
+  h.consistencyApi.getConsistencyReadiness = async () => ({
+    ready: true, batch_task_id: 111, metric_version: 'v1', errors: [], warnings: [],
+    runtime: null, track_count: 2, incomplete_tracks: [], source_hash: 'hash-2', reference_baseline: null,
+  })
+  h.consistencyApi.listConsistencyEvaluations = async () => [runningTask]
+  h.consistencyApi.getConsistencyEvaluation = async () => ({ ...runningTask, status: 'failed', error_code: 'consistency.evaluation_failed' })
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/7502/events')
+
+    h.eventSources[0].emitEvent('progress', { task_id: 502, phase: 'vistorybench', completed: 1, total: 2 }, 1)
+    assert.equal(h.state.consistencyTask.value.status, 'running')
+    assert.equal(h.state.consistencyTask.value.progress.phase, 'vistorybench')
+
+    h.eventSources[0].emitEvent('error', { error_code: 'consistency.evaluation_failed', error_params: {} }, 2)
+    h.eventSources[0].emitEvent('done', { ...activeJob, status: 'failed', error_code: 'consistency.evaluation_failed' }, 2)
+    await h.flush()
+    assert.equal(h.state.consistencyTask.value.status, 'failed')
+    assert.equal(h.state.consistencyTask.value.error_code, 'consistency.evaluation_failed')
   } finally { h.close() }
 })

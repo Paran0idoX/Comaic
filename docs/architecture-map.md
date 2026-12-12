@@ -27,7 +27,7 @@ Comaic/
 │   ├── utils/                # PromptLoader、SystemPrompt 白名单等公共工具
 │   └── tests/                # pytest 自动化测试、fixtures 与显式实测脚本
 ├── frontend/                 # Vue 3 + Vite + Element Plus + Pinia + vue-i18n
-│   ├── src/                  # api / assets / components / composables / i18n / router / stores / utils / views
+│   ├── src/                  # api / assets / components / composables / i18n / router / runs / stores / utils / views
 │   └── tests/                # Node 原生单测、mock_workspace_api.py 与 e2e/ 回归脚本
 ├── docs/                     # 面向开发与 AI Agent 的专题工程文档
 ├── workflows/                # 可选 ComfyUI workflow_api.json 示例与说明
@@ -52,7 +52,7 @@ Comaic/
 | **画面设定与参考原图** | `visual_settings.py` (`/api/visual-settings`)、`references.py` (`/api/references`) | `visual_settings_service.py`、`references/`（`catalog.py`、`prompt_compiler.py`、`profiles.py`、`selection.py`、`generation_service.py`）、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`reference_render_size.py`、`jobs/handlers/reference_generation.py` | `visual_settings_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`reference_generation_repository.py` | `reference_visual_agent.py` | `VisualSettingsWorkspaceView.vue` / `api/visualSettings.ts`、`api/references.ts` |
 | **生图准备 (ImageSpec & 选图)** | `image_specs.py` (`/api/image-specs`) | `image_spec_service.py`、`image_spec_compilers.py`、`references/selection.py`、`reference_inputs.py` | `image_spec_repository.py` | `shot_planner_agent.py` | `ImageSpecWorkspaceView.vue` / `api/imageSpecs.ts` |
 | **漫画出图与旁路评测** | `image_generation.py` (`/api/image-generation`)、`consistency_evaluation.py` (`/api/consistency-evaluations`) | `image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`consistency_evaluation_service.py`、`jobs/handlers/consistency_evaluation.py` | `generation_repository.py`、`consistency_evaluation_repository.py` | `tools/comfyui_client.py`、`evaluation/` | `ImageGenerationWorkspaceView.vue` / `api/imageGeneration.ts`、`api/consistencyEvaluation.ts` |
-| **后台 Job 框架** | `jobs.py` (`/api/jobs`) | `jobs/runner.py`、`jobs/context.py`、`jobs/notifier.py`、`jobs/registry.py`、`jobs/handlers/` | `jobs/repository.py` | — | `/api/jobs` 查询、SSE 事件流与暂停接口 |
+| **后台 Job 框架** | `jobs.py` (`/api/jobs`) | `jobs/runner.py`、`jobs/context.py`、`jobs/notifier.py`、`jobs/registry.py`、`jobs/handlers/` | `jobs/repository.py` | — | `api/jobs.ts`、`stores/jobs.ts`、`composables/useJob.ts`、`runs/*` |
 | **对象存储与二进制访问** | `objects.py` (`/api/objects`) | `storage/ingest.py`、`storage/gc.py` | — | `storage/` (`LocalObjectStore` / `InMemoryObjectStore`) | `object_url` (`/api/objects/{id}/content`) |
 | **系统设置（LLM / Jev / 提示词 / 规则）** | `settings.py` (`/api/settings`) | `settings_service.py`、`jev_settings_service.py`、`script_review_rule_service.py` | `comic_repository.py`、`jev_config_repository.py`、`script_review_rule_repository.py` | `llm_clients/factory.py`、`decision_clients/factory.py`、`utils/system_prompt_catalog.py` | `SettingsView.vue` / `api/settings.ts` |
 

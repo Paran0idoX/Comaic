@@ -1,4 +1,5 @@
 import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type SceneConditions = { time_of_day: string; weather: string; lighting: string; atmosphere: string }
 export type PageCharacterBinding = { id: number; name: string; outline_character_id: number | null; outfit_variant_id: number | null }
@@ -192,75 +193,56 @@ export type ScriptStreamCallbacks = {
   onError: (error: ApiError) => void
 }
 
-const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-
-  if (!response.ok) {
-    throw await parseApiErrorResponse(response)
-  }
-
-  return (await response.json()) as T
-}
-
 export const listProjectPages = async (projectId: number): Promise<ScriptPage[]> => {
-  const result = await requestJson<ScriptPageListResponse>(`/api/projects/${projectId}/pages`)
+  const result = await request<ScriptPageListResponse>(`/api/projects/${projectId}/pages`)
   return result.items
 }
 
 export const listProjectScriptTasks = async (
   projectId: number,
   options: ListProjectScriptTasksOptions = {},
-): Promise<ScriptTask[]> => {
-  const params = new URLSearchParams()
-  if (options.outlineVersionId !== undefined) {
-    params.set('outline_version_id', String(options.outlineVersionId))
-  }
-  if (options.mode !== undefined) {
-    params.set('mode', options.mode)
-  }
-  if (options.status !== undefined) {
-    params.set('status', options.status)
-  }
-  const suffix = params.toString() ? `?${params.toString()}` : ''
-  return requestJson<ScriptTask[]>(`/api/projects/${projectId}/script-tasks${suffix}`)
-}
+): Promise<ScriptTask[]> =>
+  request<ScriptTask[]>(`/api/projects/${projectId}/script-tasks`, {
+    query: {
+      outline_version_id: options.outlineVersionId,
+      mode: options.mode,
+      status: options.status,
+    },
+  })
 
 export const listScriptTaskPages = async (taskId: number): Promise<ScriptPage[]> => {
-  const result = await requestJson<ScriptPageListResponse>(`/api/scripts/tasks/${taskId}/pages`)
+  const result = await request<ScriptPageListResponse>(`/api/scripts/tasks/${taskId}/pages`)
   return result.items
 }
 
 export const listScriptTaskSections = async (taskId: number): Promise<ScriptSection[]> => {
-  const result = await requestJson<ScriptSectionListResponse>(`/api/scripts/tasks/${taskId}/sections`)
+  const result = await request<ScriptSectionListResponse>(`/api/scripts/tasks/${taskId}/sections`)
   return result.items
 }
 
 export const listScriptTaskScenes = async (taskId: number): Promise<ScriptScene[]> => {
-  const result = await requestJson<{ items: ScriptScene[] }>(`/api/scripts/tasks/${taskId}/scenes`)
+  const result = await request<{ items: ScriptScene[] }>(`/api/scripts/tasks/${taskId}/scenes`)
   return result.items
 }
 
 export const listScriptTaskCharacters = async (taskId: number): Promise<ScriptCharacter[]> => {
-  const result = await requestJson<{ items: ScriptCharacter[] }>(`/api/scripts/tasks/${taskId}/characters`)
+  const result = await request<{ items: ScriptCharacter[] }>(`/api/scripts/tasks/${taskId}/characters`)
   return result.items
 }
 
 export const generateSinglePageScript = (
   payload: GenerateSinglePageScriptPayload,
 ): Promise<SinglePageScriptResponse> =>
-  requestJson<SinglePageScriptResponse>('/api/scripts/pages/generate', {
+  request<SinglePageScriptResponse>('/api/scripts/pages/generate', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
 export const getScriptTask = (taskId: number): Promise<ScriptTask> =>
-  requestJson<ScriptTask>(`/api/scripts/tasks/${taskId}`)
+  request<ScriptTask>(`/api/scripts/tasks/${taskId}`)
 
 export const suspendScriptTask = (taskId: number): Promise<ScriptTask> =>
-  requestJson<ScriptTask>(`/api/scripts/tasks/${taskId}/suspend`, {
+  request<ScriptTask>(`/api/scripts/tasks/${taskId}/suspend`, {
     method: 'POST',
   })
 
@@ -268,7 +250,7 @@ export const createPageScript = (
   projectId: number,
   payload: CreatePageScriptPayload,
 ): Promise<ScriptPage> =>
-  requestJson<ScriptPage>(`/api/projects/${projectId}/pages/scripts`, {
+  request<ScriptPage>(`/api/projects/${projectId}/pages/scripts`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -278,7 +260,7 @@ export const updatePageScript = (
   pageNo: number,
   payload: UpdatePageScriptPayload,
 ): Promise<ScriptPage> =>
-  requestJson<ScriptPage>(`/api/projects/${projectId}/pages/${pageNo}/script`, {
+  request<ScriptPage>(`/api/projects/${projectId}/pages/${pageNo}/script`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
@@ -287,20 +269,19 @@ export const clearPageScript = (
   projectId: number,
   pageNo: number,
   taskId?: number,
-): Promise<ScriptPage> => {
-  const suffix = taskId === undefined ? '' : `?task_id=${taskId}`
-  return requestJson<ScriptPage>(`/api/projects/${projectId}/pages/${pageNo}/script${suffix}`, {
+): Promise<ScriptPage> =>
+  request<ScriptPage>(`/api/projects/${projectId}/pages/${pageNo}/script`, {
     method: 'DELETE',
+    query: { task_id: taskId },
   })
-}
 
 export const deleteAllProjectPages = (projectId: number): Promise<ScriptPage[]> =>
-  requestJson<ScriptPageListResponse>(`/api/projects/${projectId}/pages`, {
+  request<ScriptPageListResponse>(`/api/projects/${projectId}/pages`, {
     method: 'DELETE',
   }).then((result) => result.items)
 
 export const deleteScriptTaskSections = (taskId: number): Promise<void> =>
-  requestJson<ScriptSectionListResponse>(`/api/scripts/tasks/${taskId}/sections`, {
+  request<ScriptSectionListResponse>(`/api/scripts/tasks/${taskId}/sections`, {
     method: 'DELETE',
   }).then(() => undefined)
 

@@ -46,8 +46,16 @@ const harness = (overrides = {}) => {
         }
       }))
     },
-    createReferenceBatch: async (projectId, items) => { batches.push({ projectId, items }); return items.map((item, index) => ({ ...item, selected_roles: item.roles, subject_name: `对象 ${index}`, progress: { completed: 0, failed: 0, total: item.roles.length * item.candidate_count }, id: index + batches.length * 100, project_id: projectId, status: 'pending' })) },
+    createReferenceBatch: async (projectId, items) => {
+      batches.push({ projectId, items })
+      return items.map((item, index) => {
+        const task = { ...item, selected_roles: item.roles, subject_name: `对象 ${index}`, progress: { completed: 0, failed: 0, total: item.roles.length * item.candidate_count }, id: index + batches.length * 100, project_id: projectId, status: 'pending' }
+        const job = { id: 5000 + task.id, kind: 'reference_generation', lane: 'render', project_id: projectId, target_type: 'reference_generation_task', target_id: task.id, status: 'queued', cancel_requested: false, error_code: null, error_params: {}, attempt: 0, started_at: null, finished_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }
+        return { job, task }
+      })
+    },
   }
+  const upsertedJobs = []
   const runtime = new Module(file, module)
   runtime.require = id => ({
     './VisualProfileEditor.vue': {},
@@ -56,6 +64,7 @@ const harness = (overrides = {}) => {
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
     '@/api/errors': { ApiError: Error, apiErrorMessage: error => error.message }, '@/api/references': api,
+    '@/stores/jobs': { useJobsStore: () => ({ upsertJobs: (jobs) => upsertedJobs.push(...jobs) }) },
     './referenceLibrary': helper.exports,
   }[id] || require(id))
   runtime._compile(compiled, file)

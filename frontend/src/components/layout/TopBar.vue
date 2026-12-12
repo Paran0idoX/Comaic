@@ -10,6 +10,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { setLocale, type SupportedLocale } from '@/i18n'
 import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
 import type { WorkspaceActivity } from '@/stores/activityCenter'
+import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { createProject, updateProject, deleteProject, type Project } from '@/api/projects'
 import { activityLocator, activityRoute, hasExactActivityLocation, positiveId } from '@/utils/workspaceActivity'
@@ -22,6 +23,7 @@ const { locale, t } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const activityCenter = useActivityCenterStore()
+const jobsStore = useJobsStore()
 const activityDrawerVisible = ref(false)
 const projectContext = useProjectContextStore()
 const { projects, selectedProjectId, loadingProjects } = storeToRefs(projectContext)
@@ -90,12 +92,19 @@ watch(() => route.query.project_id, (value) => {
   if (id) selectedProjectId.value = id
 }, { immediate: true })
 
+watch(selectedProjectId, (projectId) => {
+  if (projectId !== null) {
+    void jobsStore.fetchActiveJobs({ projectId }).catch(() => undefined)
+  }
+})
+
 const refreshOnFocus = () => {
   void refreshProjects()
   void activityCenter.refreshActivities()
 }
 onMounted(() => {
   void refreshProjects()
+  void jobsStore.fetchActiveJobs().catch(() => undefined)
   void activityCenter.refreshActivities()
   window.addEventListener('focus', refreshOnFocus)
 })

@@ -5,6 +5,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
 const vue = require('vue')
+const { createSrcLoader } = require('./helpers/ts-runtime.cjs')
 
 // 使用现有编译器与响应式运行时，所有查询都以注入的 mock 替代。
 function loadTs(file, imports = {}, globals = {}) {
@@ -48,20 +49,49 @@ test('existing query locators are compatible and invalid IDs are rejected', () =
   assert.equal(helpers.normalizeActivityStatus('waiting_resource'), 'pending')
 })
 
-function storeWith(queries = {}, stored = []) {
+function storeWith(queries = {}, stored = [], initialJobs = []) {
   const storage = new Map([['comaic-workspace-activities', JSON.stringify(stored)]])
   const fallback = async () => { throw new Error('Unexpected query') }
-  const imports = {
-    '@/utils/workspaceActivity': helpers,
-    '@/api/scripts': { getScriptTask: queries.getScriptTask ?? fallback },
-    '@/api/references': { getReferenceTask: queries.getReferenceTask ?? fallback },
-    '@/api/imageGeneration': { listGenerationBatches: queries.listGenerationBatches ?? fallback },
-    '@/api/imageSpecs': { listImageSpecCompilations: queries.listImageSpecCompilations ?? fallback },
-    '@/api/consistencyEvaluation': { getConsistencyEvaluation: queries.getConsistencyEvaluation ?? fallback },
+  let jobsSingleton = null
+  const jobsApi = {
+    isActiveJobStatus: (status) => status === 'queued' || status === 'running',
+    isTerminalJobStatus: (status) => status === 'succeeded' || status === 'failed' || status === 'suspended',
+    listJobs: queries.listJobs ?? (async () => initialJobs),
+    getJob: queries.getJob ?? fallback,
+    suspendJob: queries.suspendJob ?? fallback,
+    jobEventsUrl: (id) => `/api/jobs/${id}/events`,
   }
-  return loadTs('stores/activityCenter.ts', imports, { localStorage: {
-    getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value),
-  } }).useActivityCenterStore()
+  const loader = createSrcLoader(
+    {
+      '@/utils/workspaceActivity': helpers,
+      '@/api/jobs': jobsApi,
+      '@/api/scripts': { getScriptTask: queries.getScriptTask ?? fallback },
+      '@/api/references': { getReferenceTask: queries.getReferenceTask ?? fallback },
+      '@/api/imageGeneration': { listGenerationBatches: queries.listGenerationBatches ?? fallback },
+      '@/api/imageSpecs': { listImageSpecCompilations: queries.listImageSpecCompilations ?? fallback },
+      '@/api/consistencyEvaluation': { getConsistencyEvaluation: queries.getConsistencyEvaluation ?? fallback },
+      pinia: {
+        defineStore: (name, setup) => () => {
+          if (name === 'jobs') {
+            if (!jobsSingleton) jobsSingleton = setup()
+            return jobsSingleton
+          }
+          return setup()
+        },
+      },
+    },
+    {
+      localStorage: {
+        getItem: (key) => storage.get(key),
+        setItem: (key, value) => storage.set(key, value),
+      },
+    },
+  )
+  const jobsStore = loader.load('stores/jobs.ts').useJobsStore()
+  if (initialJobs.length > 0) jobsStore.upsertJobs(initialJobs)
+  const activityStore = loader.load('stores/activityCenter.ts').useActivityCenterStore()
+  activityStore.jobsStore = jobsStore
+  return activityStore
 }
 test('opening the center refreshes a reference task that completed while away', async () => {
   const store = storeWith({ getReferenceTask: async (id) => {
@@ -128,4 +158,61 @@ test('project mutation forces a new list after a pending read and preserves sele
   await assert.rejects(store.refreshProjects())
   assert.equal(store.selectedProjectId.value, 2)
   assert.equal(store.projects.value.length, 2)
+})
+
+test('activityCenter derives live activities from stores/jobs even with empty localStorage and respects clearFinished', async () => {
+  const activeJob = {
+    id: 401,
+    kind: 'reference_generation',
+    lane: 'render',
+    project_id: 1,
+    target_type: 'reference_generation_task',
+    target_id: 88,
+    status: 'queued',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  const store = storeWith(
+    {
+      listJobs: async () => [activeJob],
+      getReferenceTask: async (id) => ({
+        id,
+        project_id: 1,
+        entity_type: 'character',
+        entity_id: 11,
+        subject_name: '林夏',
+        status: 'running',
+        progress: { completed: 1, total: 2 },
+        updated_at: '2026-10-01T00:01:00Z',
+      }),
+    },
+    [],
+    [activeJob],
+  )
+
+  assert.equal(store.activities.value.length, 1)
+  assert.equal(store.activities.value[0].id, 'reference-image-88')
+  assert.equal(store.activities.value[0].status, 'pending')
+  assert.equal(helpers.hasExactActivityLocation(store.activities.value[0]), true)
+
+  // 刷新后自动补齐业务标签，且同目标续跑的新 Job 覆盖旧终态 Job
+  await store.refreshActivities()
+  assert.equal(store.activities.value[0].label, '林夏')
+  assert.equal(store.activities.value[0].characterId, 11)
+
+  store.jobsStore.upsertJob({ ...activeJob, status: 'suspended', updated_at: '2026-10-01T00:02:00Z' })
+  store.jobsStore.upsertJob({ ...activeJob, id: 402, status: 'succeeded', updated_at: '2026-10-01T00:03:00Z' })
+  assert.equal(store.activities.value.length, 1)
+  assert.equal(store.activities.value[0].jobId, 402)
+  assert.equal(store.activities.value[0].status, 'succeeded')
+  assert.equal(store.activities.value[0].progress, 100)
+
+  store.clearFinished()
+  assert.equal(store.activities.value.length, 0)
 })

@@ -1,4 +1,5 @@
-import { apiHeaders, parseApiErrorResponse } from './errors'
+import { request } from './http'
+import type { BackgroundJob } from './jobs'
 
 export type ConsistencyMetricKey =
   | 'cids_cross'
@@ -115,54 +116,45 @@ export type ConsistencyEvaluationTask = {
   tracks: ConsistencyTrack[]
 }
 
-const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-  if (!response.ok) throw await parseApiErrorResponse(response)
-  return (await response.json()) as T
+export type ConsistencyEvaluationSubmission = {
+  job: BackgroundJob | null
+  task: ConsistencyEvaluationTask
 }
 
 export const getConsistencySettings = (): Promise<ConsistencySettings> =>
-  requestJson<ConsistencySettings>('/api/settings/consistency-evaluation')
+  request<ConsistencySettings>('/api/settings/consistency-evaluation')
 
 export const updateConsistencySettings = (
   payload: ConsistencyThresholds,
 ): Promise<ConsistencySettings> =>
-  requestJson<ConsistencySettings>('/api/settings/consistency-evaluation', {
+  request<ConsistencySettings>('/api/settings/consistency-evaluation', {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
 export const getConsistencyReadiness = (batchTaskId: number): Promise<ConsistencyReadiness> =>
-  requestJson<ConsistencyReadiness>(`/api/consistency-evaluations/batches/${batchTaskId}/readiness`)
+  request<ConsistencyReadiness>(`/api/consistency-evaluations/batches/${batchTaskId}/readiness`)
 
-export const createConsistencyEvaluation = async (
+export const createConsistencyEvaluation = (
   batchTaskId: number,
-): Promise<ConsistencyEvaluationTask> => {
-  const result = await requestJson<{
-    job: { id: number; status: string } | null
-    task: ConsistencyEvaluationTask
-  }>(`/api/consistency-evaluations/batches/${batchTaskId}`, {
+): Promise<ConsistencyEvaluationSubmission> =>
+  request<ConsistencyEvaluationSubmission>(`/api/consistency-evaluations/batches/${batchTaskId}`, {
     method: 'POST',
   })
-  return result.task
-}
 
 export const listConsistencyEvaluations = async (
   batchTaskId: number,
 ): Promise<ConsistencyEvaluationTask[]> => {
-  const result = await requestJson<{ items: ConsistencyEvaluationTask[] }>(
+  const result = await request<{ items: ConsistencyEvaluationTask[] }>(
     `/api/consistency-evaluations/batches/${batchTaskId}/tasks`,
   )
   return result.items
 }
 
 export const getConsistencyEvaluation = (taskId: number): Promise<ConsistencyEvaluationTask> =>
-  requestJson<ConsistencyEvaluationTask>(`/api/consistency-evaluations/tasks/${taskId}`)
+  request<ConsistencyEvaluationTask>(`/api/consistency-evaluations/tasks/${taskId}`)
 
 export const adoptConsistencyTrack = (trackId: number): Promise<ConsistencyTrack> =>
-  requestJson<ConsistencyTrack>(`/api/consistency-evaluations/tracks/${trackId}/adopt`, {
+  request<ConsistencyTrack>(`/api/consistency-evaluations/tracks/${trackId}/adopt`, {
     method: 'POST',
   })

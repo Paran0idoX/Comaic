@@ -6,6 +6,7 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
 
 const compile = file => ts.transpileModule(compileScript(parse(fs.readFileSync(file, 'utf8')).descriptor, { id: 'reference-library-test' }).content,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
@@ -26,21 +27,93 @@ const referenceTask = (id, subjectId, overrides = {}) => {
       object_id: id * 10 + index, object_url: `/api/objects/${id * 10 + index}/content`, promoted_asset_id: null }] } } })) }
 }
 const harness = (query = {}) => {
+  const { FakeEventSource, instances: eventSources } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
   const props = vue.reactive({ projectId: 1, scriptTaskId: null, characters: [{ id: 11, label: '林夏' }], outfits: [{ id: 51, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'] }],
     scenes: [{ id: 71, name: '脚本场景', reference_subject_id: null }], assets: [asset(1)], tools: [{ id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, capabilities: { features: ['txt2img'] } }, { id: 2, provider: 'openai_images_compatible', name: '图片工具', capabilities: { features: ['txt2img', 'img2img'], reference_images: { max_images: 3, transport: 'multipart' } } }] })
   const route = vue.reactive({ path: '/visual-settings', query: { project_id: '1', ...query } })
-  const lifecycle = {}; const events = []; const calls = { upload: [], previews: [], created: [], approved: [], assetStatuses: [], subjects: [], bindings: [], watchers: new Map(), stopped: [] }
+  const lifecycle = {}; const events = []; const calls = { upload: [], previews: [], created: [], approved: [], assetStatuses: [], subjects: [], bindings: [], suspendedJobs: [], continued: [] }
   let held = null; let taskList = []; const subjects = [subject(21), subject(22, 'prop')]
+  const taskSnapshots = new Map()
+  const makeJob = (task, overrides = {}) => ({
+    id: overrides.id ?? (5000 + task.id),
+    kind: 'reference_generation',
+    lane: 'render',
+    project_id: task.project_id ?? 1,
+    target_type: 'reference_generation_task',
+    target_id: task.id,
+    status: task.status === 'pending' ? 'queued' : (task.status ?? 'queued'),
+    cancel_requested: false,
+    error_code: task.error_code ?? null,
+    error_params: {},
+    attempt: task.status === 'running' ? 1 : 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: task.updated_at ?? '2026-10-01T00:00:00Z',
+    ...overrides,
+  })
+  const jobList = []
+  const jobsApi = {
+    isActiveJobStatus: (status) => status === 'queued' || status === 'running',
+    isTerminalJobStatus: (status) => status === 'succeeded' || status === 'failed' || status === 'suspended',
+    jobEventsUrl: (jobId, lastSeq) => lastSeq > 0 ? `/api/jobs/${jobId}/events?last_event_id=${lastSeq}` : `/api/jobs/${jobId}/events`,
+    listJobs: async (params = {}) => jobList.filter((item) =>
+      (params.projectId == null || item.project_id === params.projectId) &&
+      (!params.targetType || item.target_type === params.targetType) &&
+      (params.targetId == null || item.target_id === params.targetId) &&
+      (params.active === undefined || (params.active ? ['queued', 'running'].includes(item.status) : !['queued', 'running'].includes(item.status)))),
+    getJob: async (jobId) => jobList.find((item) => item.id === jobId) ?? makeJob({ id: jobId - 5000, status: 'running' }, { id: jobId }),
+    suspendJob: async (jobId) => {
+      calls.suspendedJobs.push(jobId)
+      const found = jobList.find((item) => item.id === jobId)
+      if (found) { found.status = 'suspended'; found.cancel_requested = true; return { ...found } }
+      return makeJob({ id: jobId - 5000, status: 'suspended' }, { id: jobId, cancel_requested: true })
+    },
+  }
+  let jobsSingleton = null
+  const srcLoader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = srcLoader.load('stores/jobs.ts')
+  const useJobMod = srcLoader.load('composables/useJob.ts')
+  const refRunMod = srcLoader.load('runs/referenceGeneration.ts')
+  const jobsStore = jobsStoreMod.useJobsStore()
   const api = {
     visualProfileRefs: profiles => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
     listReferenceCategories: async () => Object.entries(roles).map(([entity_type, values]) => ({ entity_type, roles: values.map(role => ({ role, label_key: role })) })),
     listReferenceSubjects: async id => held?.projectId === id ? held.promise : subjects.filter(item => item.project_id === id),
     listReferenceTasks: async () => taskList,
+    getReferenceTask: async (taskId) => taskSnapshots.get(taskId) ?? taskList.find((item) => item.id === taskId) ?? { id: taskId, project_id: 1, entity_type: 'character', entity_id: 11, status: 'succeeded', progress: { completed: 1, total: 1 }, candidates: [], updated_at: '2026-10-01' },
     createReferenceSubject: async (projectId, payload) => { const result = { ...payload, id: 31, project_id: projectId, key: 'created' }; calls.subjects.push(result); subjects.push(result); return result },
     updateReferenceSubject: async (id, payload) => ({ ...subject(id), ...payload }),
     bindSceneReferenceSubject: async (sceneId, subjectId) => { calls.bindings.push({ sceneId, subjectId }); return {} },
     previewReferencePrompts: async (projectId, payload) => { calls.previews.push({ projectId, payload }); return { visual_profiles: [{ id: 1, revision: 1, source_hash: 'a'.repeat(64), kind: 'character', project_id: 1, owner_id: 11, format_version: 1, data: { human: true, facts: [] } }], prompts: Object.fromEntries(payload.roles.map(role => [role, { positive: `生成 ${role}`, negative: '不要拼图' }])) } },
-    createReferenceTask: async (projectId, payload) => { calls.created.push({ projectId, payload }); const task = { ...payload, id: 100, project_id: projectId, status: 'succeeded', updated_at: '2026-10-01', progress: { total: 1, completed: 1 }, candidates: [] }; taskList = [task]; return task },
+    createReferenceTask: async (projectId, payload) => {
+      calls.created.push({ projectId, payload })
+      const task = { ...payload, id: 100, project_id: projectId, status: 'succeeded', updated_at: '2026-10-01', progress: { total: 1, completed: 1 }, candidates: [] }
+      const job = makeJob(task)
+      taskList = [task]
+      taskSnapshots.set(task.id, task)
+      jobList.unshift(job)
+      return { job, task }
+    },
+    continueReferenceTask: async (taskId) => {
+      calls.continued.push(taskId)
+      const base = taskSnapshots.get(taskId) ?? taskList.find((item) => item.id === taskId) ?? { id: taskId, project_id: 1, entity_type: 'character', entity_id: 11, progress: { completed: 0, total: 2 }, candidates: [] }
+      const task = { ...base, status: 'pending', updated_at: '2026-10-02' }
+      const job = makeJob(task, { id: 6000 + calls.continued.length, status: 'queued' })
+      taskSnapshots.set(task.id, task)
+      jobList.unshift(job)
+      return { job, task }
+    },
     approveReferenceImage: async imageId => {
       calls.approved.push(imageId)
       for (const task of taskList) for (const candidate of task.candidates || []) for (const [role, run] of Object.entries(candidate.roles)) {
@@ -53,7 +126,6 @@ const harness = (query = {}) => {
       }
       return asset(imageId)
     },
-    watchReferenceTask: (id, callbacks) => { calls.watchers.set(id, callbacks); return () => calls.stopped.push(id) },
   }
   const visualApi = { uploadVisualAsset: async (projectId, form) => { calls.upload.push({ projectId, form }); return asset(99) },
     setVisualAssetStatus: async (id, status) => { calls.assetStatuses.push({ id, status }); return { ...(props.assets.find(item => item.id === id) || asset(id)), status } } }
@@ -63,18 +135,23 @@ const harness = (query = {}) => {
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     'vue-router': { useRoute: () => route, useRouter: () => ({ replace: async next => { route.query = { ...next.query } } }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async () => {} } }, '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_error, _t, fallback) => fallback }, '@/api/references': api,
+    '@/api/errors': srcLoader.load('api/errors.ts'),
+    '@/api/jobs': jobsApi,
+    '@/api/references': api,
     '@/api/visualSettings': visualApi,
+    '@/stores/jobs': jobsStoreMod,
+    '@/composables/useJob': useJobMod,
+    '@/runs/referenceGeneration': refRunMod,
     './referenceLibrary': helper.exports,
     './ReferenceBatchGenerator.vue': {}, './ReferenceQuickPicker.vue': {}, './VisualProfileEditor.vue': {},
   }
   const runtime = new Module(sourcePath, module); runtime.require = id => Object.hasOwn(stubs, id) ? stubs[id] : require(id); runtime._compile(compiled, sourcePath)
   const scope = vue.effectScope(); const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...args) => events.push(args), expose() {} }))
   const flush = async () => { for (let i = 0; i < 8; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { props, route, state, calls, events, flush, subjects, api, visualApi,
-    setTasks(value) { taskList = value },
+  return { props, route, state, calls, events, flush, subjects, api, visualApi, jobsStore, eventSources, jobList, taskSnapshots, makeJob,
+    setTasks(value) { taskList = value; value.forEach((item) => taskSnapshots.set(item.id, item)) },
     hold(projectId) { let resolve; const promise = new Promise(done => { resolve = done }); held = { projectId, promise }; return { resolve } },
-    close() { lifecycle.unmounted?.(); scope.stop() },
+    close() { lifecycle.unmounted?.(); scope.stop(); jobsStore.disposeAll(); global.EventSource = originalEventSource },
   }
 }
 global.window = { addEventListener() {}, removeEventListener() {} }
@@ -446,21 +523,29 @@ test('批量生成阶段复用素材库订阅，跨项目切换仍更新原批�
   const h = harness()
   try {
     await h.flush(); h.state.openBatchGenerator()
-    const task = { id: 92, project_id: 1, entity_type: 'character', entity_id: 11, status: 'pending' }
-    h.state.batchSubmitted([task])
-    assert.equal(h.calls.watchers.size, 1)
+    const task = { id: 92, project_id: 1, entity_type: 'character', entity_id: 11, status: 'pending', progress: { completed: 0, failed: 0, total: 2 }, candidates: [] }
+    const job = h.makeJob(task, { id: 5092, status: 'queued' })
+    h.taskSnapshots.set(92, task)
+    h.jobList.unshift(job)
+    h.state.batchSubmitted([task], [job])
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/5092/events')
     assert.equal(h.state.batchContext.value.taskUpdates[0].status, 'pending')
     h.props.projectId = 2; await h.flush()
-    assert.equal(h.calls.stopped.includes(92), false)
-    h.calls.watchers.get(92).onTask({ ...task, status: 'running' }, false)
+    assert.equal(h.eventSources[0].closed, false)
+    h.taskSnapshots.set(92, { ...task, status: 'running', progress: { completed: 1, failed: 0, total: 2 } })
+    h.eventSources[0].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    h.eventSources[0].emitEvent('progress', { task_id: 92, run_id: 921, candidate_index: 1, role: 'identity_face', error_code: null, progress: { completed: 1, failed: 0, total: 2 } }, 2)
+    await h.flush()
     assert.equal(h.state.batchContext.value.taskUpdates[0].status, 'running')
     assert.equal(h.state.tasks.value.some(item => item.id === 92), false)
     h.state.receiveTask({ ...task, project_id: 2, status: 'succeeded' }, null)
     assert.equal(h.state.batchContext.value.taskUpdates[0].status, 'running')
     h.state.batchContext.value = null
-    h.calls.watchers.get(92).onTask({ ...task, status: 'succeeded' }, true)
+    h.taskSnapshots.set(92, { ...task, status: 'succeeded', progress: { completed: 2, failed: 0, total: 2 } })
+    h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 2)
+    await h.flush()
     assert.ok(h.events.some(event => event[0] === 'task' && event[1].id === 92 && event[1].status === 'succeeded'))
-    assert.equal(h.calls.stopped.includes(92), false)
   } finally { h.close() }
 })
 
@@ -468,16 +553,60 @@ test('回退修改后提交新一批保留原批次订阅和实时进度', async
   const h = harness()
   try {
     await h.flush(); h.state.openBatchGenerator()
-    const first = { id: 93, project_id: 1, entity_type: 'character', entity_id: 11, status: 'pending' }
+    const first = { id: 93, project_id: 1, entity_type: 'character', entity_id: 11, status: 'pending', progress: { completed: 0, failed: 0, total: 2 }, candidates: [] }
     const second = { ...first, id: 94 }
-    h.state.batchSubmitted([first]); h.state.batchSubmitted([second])
+    const job93 = h.makeJob(first, { id: 5093, status: 'queued' })
+    const job94 = h.makeJob(second, { id: 5094, status: 'queued' })
+    h.taskSnapshots.set(93, first); h.taskSnapshots.set(94, second)
+    h.jobList.unshift(job93, job94)
+    h.state.batchSubmitted([first], [job93]); h.state.batchSubmitted([second], [job94])
     assert.deepEqual(h.state.batchContext.value.taskUpdates.map(task => task.id).sort(), [93, 94])
-    h.calls.watchers.get(93).onTask({ ...first, status: 'succeeded' }, true)
-    h.calls.watchers.get(94).onTask({ ...second, status: 'running' }, false)
+    h.taskSnapshots.set(93, { ...first, status: 'succeeded', progress: { completed: 2, failed: 0, total: 2 } })
+    h.eventSources[0].emitEvent('done', { ...job93, status: 'succeeded' }, 1)
+    h.taskSnapshots.set(94, { ...second, status: 'running', progress: { completed: 1, failed: 0, total: 2 } })
+    h.eventSources[1].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    await h.flush()
     assert.equal(h.state.batchContext.value.taskUpdates.find(task => task.id === 93).status, 'succeeded')
     assert.equal(h.state.batchContext.value.taskUpdates.find(task => task.id === 94).status, 'running')
     h.props.projectId = 2; await h.flush()
-    assert.equal(h.calls.stopped.includes(94), false)
+    assert.equal(h.eventSources[1].closed, false)
+  } finally { h.close() }
+})
+
+test('刷新页面后自动通过 /api/jobs 恢复运行中参考图任务进度，支持暂停与续跑切换新 Job', async () => {
+  const h = harness()
+  try {
+    const runningTask = referenceTask(105, null, {
+      entity_type: 'character', entity_id: 11, status: 'running',
+      selected_roles: ['identity_face'], progress: { completed: 0, failed: 0, total: 2 },
+    })
+    const activeJob = h.makeJob(runningTask, { id: 5105, status: 'running' })
+    h.setTasks([runningTask])
+    h.jobList.unshift(activeJob)
+    await h.state.refresh(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/5105/events')
+
+    // 实时 progress 事件直接经纯 reducer 更新进度
+    h.taskSnapshots.set(105, { ...runningTask, progress: { completed: 1, failed: 0, total: 2 } })
+    h.eventSources[0].emitEvent('progress', {
+      task_id: 105, run_id: 1051, candidate_index: 1, role: 'identity_face',
+      error_code: null, progress: { completed: 1, failed: 0, total: 2 },
+    }, 1)
+    await h.flush()
+    assert.equal(h.state.tasks.value.find((item) => item.id === 105).progress.completed, 1)
+
+    // 暂停通过 /api/jobs/{id}/suspend 执行
+    h.taskSnapshots.set(105, { ...runningTask, status: 'suspended', progress: { completed: 1, failed: 0, total: 2 } })
+    await h.state.taskAction(h.state.tasks.value.find((item) => item.id === 105), false)
+    assert.deepEqual(h.calls.suspendedJobs, [5105])
+    assert.equal(h.state.tasks.value.find((item) => item.id === 105).status, 'suspended')
+
+    // 续跑提交后绑定新 Job ID 并订阅新事件流
+    await h.state.taskAction(h.state.tasks.value.find((item) => item.id === 105), true)
+    await h.flush()
+    assert.deepEqual(h.calls.continued, [105])
+    assert.equal(h.eventSources.at(-1).url, '/api/jobs/6001/events')
   } finally { h.close() }
 })
 

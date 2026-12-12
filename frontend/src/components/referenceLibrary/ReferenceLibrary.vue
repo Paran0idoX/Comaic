@@ -11,13 +11,21 @@ import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visua
 import { setVisualAssetStatus, uploadVisualAsset } from '@/api/visualSettings'
 import {
   approveReferenceImage, bindSceneReferenceSubject, continueReferenceTask,
-  createReferenceTask, createReferenceSubject, listReferenceCategories, listReferenceTasks,
-  listReferenceSubjects, previewReferencePrompts, suspendReferenceTask,
-  updateReferenceSubject, watchReferenceTask,
+  createReferenceTask, createReferenceSubject, getReferenceTask, listReferenceCategories,
+  listReferenceTasks, listReferenceSubjects, previewReferencePrompts,
+  updateReferenceSubject,
   type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceImage, type ReferenceTask,
   type ReferenceRequest, type ReferenceRole, type ReferenceSubject, type ReferenceSize,
   type VisualProfile, visualProfileRefs,
 } from '@/api/references'
+import type { BackgroundJob } from '@/api/jobs'
+import { useTargetJobWatchers } from '@/composables/useJob'
+import {
+  applyReferenceRunToTask,
+  createReferenceGenerationRunState,
+  reduceReferenceGenerationEvent,
+} from '@/runs/referenceGeneration'
+import { useJobsStore } from '@/stores/jobs'
 import { assetImageUrl, autoFaceAsset, defaultReferenceSize, outfitLabel, ownerAssets, sameReferenceSlot, validReferenceRoles, type QuickReferenceImage, type ReferenceOwner } from './referenceLibrary'
 import ReferenceBatchGenerator from './ReferenceBatchGenerator.vue'
 import ReferenceQuickPicker from './ReferenceQuickPicker.vue'
@@ -38,6 +46,7 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const jobsStore = useJobsStore()
 const catalog = ref<ReferenceCategoryDefinition[]>([])
 const categories = computed(() => catalog.value.map(item => item.entity_type))
 const catalogFailed = ref(false)
@@ -91,8 +100,9 @@ const bindSceneId = ref<number | null>(null)
 const inputContextScriptTaskId = ref<number | null>(null)
 let loadSequence = 0
 let promptSequence = 0
-const stops = new Map<number, () => void>()
 const taskScriptContexts = new Map<number, number | null>()
+const knownTasks = new Map<number, ReferenceTask>()
+const taskRefreshSequences = new Map<number, number>()
 const subjectForm = reactive({ entity_type: 'scene' as 'scene' | 'prop', name: '', description: '', negative_constraints: '' })
 const uploadForm = reactive({ role: 'identity_face' as ReferenceRole, outfit_variant_id: null as number | null, scene_scope: 0 })
 const generateForm = reactive({ tool_preset_id: null as number | null, roles: ['identity_face'] as ReferenceRole[],
@@ -197,6 +207,12 @@ const outfitScopeOptions = computed(() => {
 const latestScopedTask = () => scopedTasks.value.find(task => selectedOutfitScope.value >= 0 &&
   (task.outfit_variant_id ?? 0) === selectedOutfitScope.value && taskRoles(task).some(role => role !== 'identity_face')) ?? scopedTasks.value[0]
 const roleLabel = (role: string) => t(catalog.value.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualSettings.roleLabels.${role}`)
+const taskErrorText = (code: string | null) => {
+  if (!code) return ''
+  const key = `backendErrors.${code}`
+  const translated = t(key)
+  return translated === key ? t('referenceLibrary.errors.generate') : translated
+}
 const statusType = (status: string) => status === 'succeeded' || status === 'approved' ? 'success' : status === 'failed' ? 'danger' : 'info'
 const taskProgress = (task: ReferenceTask) => task.progress.total ? Math.min(100, Math.round(((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total * 100)) : 0
 const assetLabel = (asset: VisualAsset) => {
@@ -276,7 +292,14 @@ const applyLocation = () => {
   selectedTaskId.value = requestedTaskId > 0 ? currentTasks.value.some(task => task.id === requestedTaskId) ? requestedTaskId : null
     : latestScopedTask()?.id ?? null
 }
+const findKnownTask = (taskId: number) =>
+  tasks.value.find(item => item.id === taskId) ??
+  batchContext.value?.taskUpdates.find(item => item.id === taskId) ??
+  knownTasks.get(taskId) ??
+  null
+
 const receiveTask = (task: ReferenceTask, scriptTaskId: number | null, terminal = false) => {
+  knownTasks.set(task.id, task)
   if (batchContext.value?.projectId === task.project_id && batchContext.value.taskUpdates.some(item => item.id === task.id)) {
     batchContext.value.taskUpdates = [task, ...batchContext.value.taskUpdates.filter(item => item.id !== task.id)]
   }
@@ -286,15 +309,51 @@ const receiveTask = (task: ReferenceTask, scriptTaskId: number | null, terminal 
     tasks.value = [task, ...tasks.value.filter(item => item.id !== task.id)].sort((a, b) => b.id - a.id)
     if (terminal) emit('changed')
   }
-  if (terminal) stops.delete(task.id)
 }
-const watchTask = (task: ReferenceTask, scriptTaskId = props.scriptTaskId) => {
+
+const refreshWatchedTask = async (taskId: number, terminal: boolean) => {
+  const sequence = (taskRefreshSequences.get(taskId) ?? 0) + 1
+  taskRefreshSequences.set(taskId, sequence)
+  try {
+    const updated = await getReferenceTask(taskId)
+    if (libraryDisposed || taskRefreshSequences.get(taskId) !== sequence) return
+    receiveTask(updated, taskScriptContexts.get(taskId) ?? null, terminal)
+  } catch (error) {
+    if (!libraryDisposed && taskRefreshSequences.get(taskId) === sequence && terminal) {
+      ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.stream')))
+    }
+  }
+}
+
+const referenceWatchers = useTargetJobWatchers('reference_generation_task', {
+  reducer: reduceReferenceGenerationEvent,
+  initialState: taskId => createReferenceGenerationRunState(findKnownTask(taskId)),
+  onEvent: (taskId, event, runState) => {
+    const existing = findKnownTask(taskId)
+    if (existing) {
+      receiveTask(applyReferenceRunToTask(existing, runState), taskScriptContexts.get(taskId) ?? null, false)
+    }
+    // 候选图在单次 progress 后即落库，回读任务快照以展示最新候选图；done 交由 onDone 统一终态同步。
+    if (event.type === 'progress') {
+      void refreshWatchedTask(taskId, false)
+    }
+  },
+  onDone: (taskId, _job, runState) => {
+    const existing = findKnownTask(taskId)
+    if (existing) {
+      receiveTask(applyReferenceRunToTask(existing, runState), taskScriptContexts.get(taskId) ?? null, false)
+    }
+    void refreshWatchedTask(taskId, true)
+  },
+  onError: (_taskId, error) => {
+    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.stream')))
+  },
+})
+
+const watchTask = (task: ReferenceTask, scriptTaskId = props.scriptTaskId, explicitJob?: BackgroundJob | null) => {
+  knownTasks.set(task.id, task)
   taskScriptContexts.set(task.id, scriptTaskId)
-  if (stops.has(task.id)) return
-  stops.set(task.id, watchReferenceTask(task.id, {
-    onTask: (updated, terminal) => receiveTask(updated, taskScriptContexts.get(task.id) ?? null, terminal),
-    onError: error => { stops.delete(task.id); ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.stream'))) },
-  }))
+  referenceWatchers.watch(task.id, explicitJob)
 }
 const refresh = async () => {
   const projectId = props.projectId
@@ -305,8 +364,14 @@ const refresh = async () => {
   if (projectId === null) return
   loading.value = true
   try {
-    const [nextCatalog, nextSubjects, nextTasks] = await Promise.all([listReferenceCategories(), listReferenceSubjects(projectId), listReferenceTasks(projectId)])
+    const [nextCatalog, nextSubjects, nextTasks] = await Promise.all([
+      listReferenceCategories(),
+      listReferenceSubjects(projectId),
+      listReferenceTasks(projectId),
+      jobsStore.fetchActiveJobs({ projectId, targetType: 'reference_generation_task' }).catch(() => []),
+    ])
     nextTasks.forEach(task => {
+      knownTasks.set(task.id, task)
       // 项目级历史列表没有原脚本信息，不能把浏览中的批次写成每项任务的原归属。
       const requestedContext = requestedTaskId === task.id && requestedScriptTaskId > 0 ? requestedScriptTaskId : null
       emit('task', task, taskScriptContexts.has(task.id) ? taskScriptContexts.get(task.id)! : requestedContext)
@@ -314,8 +379,13 @@ const refresh = async () => {
     if (token !== loadSequence || projectId !== props.projectId) return
     catalog.value = nextCatalog; catalogFailed.value = false; subjects.value = nextSubjects; tasks.value = nextTasks
     applyLocation()
-    nextTasks.filter(task => ['pending', 'running'].includes(task.status)).forEach(task => watchTask(task,
-      taskScriptContexts.has(task.id) ? taskScriptContexts.get(task.id)! : requestedTaskId === task.id ? scriptTaskId : null))
+    nextTasks
+      .filter(task => ['pending', 'running'].includes(task.status) || jobsStore.getActiveJobForTarget('reference_generation_task', task.id) !== null)
+      .forEach(task => watchTask(
+        task,
+        taskScriptContexts.has(task.id) ? taskScriptContexts.get(task.id)! : requestedTaskId === task.id ? scriptTaskId : null,
+        jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
+      ))
   } catch (error) {
     if (token === loadSequence && projectId === props.projectId) { catalogFailed.value = true; catalog.value = []; ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.load'))) }
   } finally { if (token === loadSequence) loading.value = false }
@@ -522,15 +592,16 @@ const submitGeneration = async () => {
   const submittedOwner = editorOwner.value ? { ...editorOwner.value } : null
   submitting.value = true
   try {
-    const task = await createReferenceTask(projectId, { ...payload, candidate_count: generateForm.candidate_count,
+    const { job, task } = await createReferenceTask(projectId, { ...payload, candidate_count: generateForm.candidate_count,
       visual_profile_refs: visualProfileRefs(visualProfiles.value),
       prompts: Object.fromEntries(generateForm.roles.map(role => [role, { ...generateForm.prompts[role]! }])) })
+    jobsStore.upsertJob(job)
     receiveTask(task, inputContextScriptTaskId.value)
     if (projectId === props.projectId && selectedOwner.value?.key === submittedOwner?.key) {
       if (task.entity_type === 'scene') selectedSceneScope.value = task.entity_id ?? 0
       selectedTaskId.value = task.id; syncLocation(selectedOwner.value, task.id)
     }
-    if (['pending', 'running'].includes(task.status)) watchTask(task, inputContextScriptTaskId.value)
+    if (['pending', 'running'].includes(task.status)) watchTask(task, inputContextScriptTaskId.value, job)
     generateDialog.value = false
     ElMessage.success(t('referenceLibrary.taskSubmitted'))
   } catch (error) { ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.generate'))) }
@@ -545,13 +616,17 @@ const openBatchGenerator = () => {
     scenes: props.scenes, sceneVersions: props.sceneVersions || [], taskUpdates: [],
   }))
 }
-const batchSubmitted = (createdTasks: ReferenceTask[]) => {
+const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJob[] = []) => {
   const scriptTaskId = batchContext.value?.scriptTaskId ?? null
+  if (createdJobs.length > 0) jobsStore.upsertJobs(createdJobs)
+  const jobByTaskId = new Map(createdJobs.map(job => [job.target_id, job]))
   if (batchContext.value) batchContext.value.taskUpdates = [...batchContext.value.taskUpdates,
     ...createdTasks.filter(task => task.project_id === batchContext.value!.projectId && !batchContext.value!.taskUpdates.some(existing => existing.id === task.id))]
   for (const task of createdTasks) {
     receiveTask(task, scriptTaskId)
-    if (['pending', 'running'].includes(task.status)) watchTask(task, scriptTaskId)
+    if (['pending', 'running'].includes(task.status)) {
+      watchTask(task, scriptTaskId, jobByTaskId.get(task.id) ?? jobsStore.getActiveJobForTarget('reference_generation_task', task.id))
+    }
   }
   // 保持当前人物和造型；新批次只生成其它造型时，不把当前范围定位到不相符的任务。
   const ownerTasks = createdTasks.filter(task => task.entity_type === selectedOwner.value?.category &&
@@ -652,9 +727,16 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
 }
 const taskAction = (task: ReferenceTask, resume: boolean) => runAction(`task-${task.id}`, async () => {
   const scriptTaskId = taskScriptContexts.get(task.id) ?? props.scriptTaskId
-  const result = await (resume ? continueReferenceTask(task.id) : suspendReferenceTask(task.id))
-  receiveTask(result, scriptTaskId)
-  if (resume) watchTask(result, scriptTaskId)
+  if (resume) {
+    const { job, task: updated } = await continueReferenceTask(task.id)
+    jobsStore.upsertJob(job)
+    receiveTask(updated, scriptTaskId)
+    watchTask(updated, scriptTaskId, job)
+    return
+  }
+  await referenceWatchers.suspend(task.id)
+  const updated = await getReferenceTask(task.id)
+  receiveTask(updated, scriptTaskId)
 })
 const bindScene = () => {
   const subjectId = selectedOwner.value?.subjectId; const sceneId = bindSceneId.value
@@ -666,7 +748,7 @@ watch(() => props.projectId, () => {
   loadSequence += 1
   // 已打开的批量弹窗仍属于原项目，只保留其生成订阅，其余列表订阅随项目切换释放。
   const batchIds = new Set(batchContext.value?.taskUpdates.map(task => task.id) || [])
-  stops.forEach((stop, id) => { if (!batchIds.has(id)) { stop(); stops.delete(id) } })
+  referenceWatchers.stopAll(batchIds)
   subjects.value = []; tasks.value = []
   selectedOwnerKey.value = null; selectedTaskId.value = null; void refresh()
 }, { immediate: true })
@@ -685,7 +767,7 @@ const refreshLibrary = async () => {
   await refresh()
 }
 onMounted(() => window.addEventListener('focus', refreshLibrary))
-onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence += 1; promptSequence += 1; stops.forEach(stop => stop()); window.removeEventListener('focus', refreshLibrary) })
+onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence += 1; promptSequence += 1; referenceWatchers.stopAll(); window.removeEventListener('focus', refreshLibrary) })
 </script>
 
 <template>
@@ -750,7 +832,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
               <el-button v-if="['failed', 'suspended'].includes(displayedTask.status)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, true)">{{ t('visualSettings.references.continue') }}</el-button>
             </div>
             <el-progress :percentage="taskProgress(displayedTask)" />
-            <el-alert v-if="displayedTask.error_code" type="warning" :closable="false" :title="t('referenceLibrary.errors.generate')" />
+            <el-alert v-if="displayedTask.error_code" type="warning" :closable="false" :title="taskErrorText(displayedTask.error_code)" />
             <div v-for="candidate in displayedTask.candidates" :key="candidate.candidate_index" class="candidate">
               <strong>{{ t('visualSettings.references.candidate', { index: candidate.candidate_index }) }}</strong>
               <div class="image-grid">

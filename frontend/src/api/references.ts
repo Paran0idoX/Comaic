@@ -1,4 +1,6 @@
 import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
+import { request } from './http'
+import type { BackgroundJob } from './jobs'
 import type { VisualAsset, VisualAssetRole } from './visualSettings'
 
 export type ReferenceCategory = 'character' | 'scene' | 'prop'
@@ -177,10 +179,9 @@ export type ReferencePromptBatchItem = {
   error?: { code?: string; message?: string }
 }
 
-const request = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, { ...options, headers: apiHeaders(options.headers) })
-  if (!response.ok) throw await parseApiErrorResponse(response)
-  return (await response.json()) as T
+export type ReferenceTaskSubmission = {
+  job: BackgroundJob
+  task: ReferenceTask
 }
 
 export const listReferenceCategories = async (): Promise<ReferenceCategoryDefinition[]> =>
@@ -296,69 +297,27 @@ export const updateVisualProfile = (profile: VisualProfile) =>
     body: JSON.stringify({ expected_revision: profile.revision, data: profile.data }),
   })
 
-type BackgroundJobSummary = {
-  id: number
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'suspended'
-  error_code: string | null
-}
-
-type ReferenceTaskJobPayload = {
-  job: BackgroundJobSummary
-  task: ReferenceTask
-}
-
-const referenceTaskJobIds = new Map<number, number>()
-
-const resolveReferenceTaskJobId = async (
-  taskId: number,
-  activeOnly = false,
-): Promise<number | null> => {
-  if (!activeOnly) {
-    const cached = referenceTaskJobIds.get(taskId)
-    if (cached != null) return cached
-  }
-  const params = new URLSearchParams({
-    target_type: 'reference_generation_task',
-    target_id: String(taskId),
-    limit: '1',
-  })
-  if (activeOnly) params.set('active', 'true')
-  const response = await request<{ items: BackgroundJobSummary[] }>(`/api/jobs?${params.toString()}`)
-  const jobId = response.items[0]?.id ?? null
-  if (jobId != null) referenceTaskJobIds.set(taskId, jobId)
-  return jobId
-}
-
-export const createReferenceTask = async (
+export const createReferenceTask = (
   projectId: number,
   payload: ReferenceTaskRequest,
-): Promise<ReferenceTask> => {
-  const result = await request<ReferenceTaskJobPayload>(
-    `/api/references/projects/${projectId}/generation-tasks`,
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    },
-  )
-  referenceTaskJobIds.set(result.task.id, result.job.id)
-  return result.task
-}
+): Promise<ReferenceTaskSubmission> =>
+  request<ReferenceTaskSubmission>(`/api/references/projects/${projectId}/generation-tasks`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 
 export const createReferenceBatch = async (
   projectId: number,
   items: ReferenceTaskRequest[],
-): Promise<ReferenceTask[]> => {
-  const result = await request<{ items: ReferenceTaskJobPayload[] }>(
+): Promise<ReferenceTaskSubmission[]> => {
+  const result = await request<{ items: ReferenceTaskSubmission[] }>(
     `/api/references/projects/${projectId}/generation-tasks/batch`,
     {
       method: 'POST',
       body: JSON.stringify({ items }),
     },
   )
-  for (const entry of result.items) {
-    referenceTaskJobIds.set(entry.task.id, entry.job.id)
-  }
-  return result.items.map((entry) => entry.task)
+  return result.items
 }
 
 export const listReferenceTasks = async (
@@ -368,40 +327,24 @@ export const listReferenceTasks = async (
     entityId?: number
     referenceSubjectId?: number
   },
-): Promise<ReferenceTask[]> => {
-  const params = new URLSearchParams()
-  if (filters?.entityType) params.set('entity_type', filters.entityType)
-  if (filters?.entityId != null) params.set('entity_id', String(filters.entityId))
-  if (filters?.referenceSubjectId != null) {
-    params.set('reference_subject_id', String(filters.referenceSubjectId))
-  }
-  const query = params.toString()
-  const url = `/api/references/projects/${projectId}/generation-tasks${query ? `?${query}` : ''}`
-  return (await request<{ items: ReferenceTask[] }>(url)).items
-}
+): Promise<ReferenceTask[]> =>
+  (
+    await request<{ items: ReferenceTask[] }>(`/api/references/projects/${projectId}/generation-tasks`, {
+      query: {
+        entity_type: filters?.entityType,
+        entity_id: filters?.entityId,
+        reference_subject_id: filters?.referenceSubjectId,
+      },
+    })
+  ).items
 
-export const getReferenceTask = (taskId: number) =>
+export const getReferenceTask = (taskId: number): Promise<ReferenceTask> =>
   request<ReferenceTask>(`/api/references/generation-tasks/${taskId}`)
 
-export const suspendReferenceTask = async (taskId: number): Promise<ReferenceTask> => {
-  const jobId = await resolveReferenceTaskJobId(taskId, true)
-  if (jobId == null) {
-    throw new ApiError('No active background job for reference task', {
-      code: 'reference_generation.task_state_invalid',
-    })
-  }
-  await request<BackgroundJobSummary>(`/api/jobs/${jobId}/suspend`, { method: 'POST' })
-  return getReferenceTask(taskId)
-}
-
-export const continueReferenceTask = async (taskId: number): Promise<ReferenceTask> => {
-  const result = await request<ReferenceTaskJobPayload>(
-    `/api/references/generation-tasks/${taskId}/continue`,
-    { method: 'POST' },
-  )
-  referenceTaskJobIds.set(result.task.id, result.job.id)
-  return result.task
-}
+export const continueReferenceTask = (taskId: number): Promise<ReferenceTaskSubmission> =>
+  request<ReferenceTaskSubmission>(`/api/references/generation-tasks/${taskId}/continue`, {
+    method: 'POST',
+  })
 
 export const approveReferenceCandidateSet = (taskId: number, candidateIndex: number) =>
   request<ReferenceTask>(
@@ -411,70 +354,3 @@ export const approveReferenceCandidateSet = (taskId: number, candidateIndex: num
 
 export const approveReferenceImage = (imageId: number) =>
   request<VisualAsset>(`/api/references/images/${imageId}/approve`, { method: 'POST' })
-
-/** 阶段 5 接入统一 jobs store 前的过渡订阅：通过 /api/jobs/{jobId}/events 监听并回读任务快照。 */
-export const watchReferenceTask = (
-  id: number,
-  callbacks: {
-    onTask: (task: ReferenceTask, terminal: boolean) => void
-    onError: (error: ApiError) => void
-  },
-): (() => void) => {
-  let closed = false
-  let settled = false
-  let source: EventSource | null = null
-  const refresh = async (terminal: boolean) => {
-    try {
-      const task = await getReferenceTask(id)
-      if (closed || (!terminal && settled)) return
-      if (terminal) settled = true
-      callbacks.onTask(task, terminal)
-    } catch (error) {
-      if (!closed && (!settled || terminal)) {
-        callbacks.onError(
-          error instanceof ApiError ? error : new ApiError('Invalid reference task event'),
-        )
-      }
-    }
-  }
-  void resolveReferenceTaskJobId(id)
-    .then((jobId) => {
-      if (closed) return
-      if (jobId == null) {
-        void refresh(true)
-        return
-      }
-      source = new EventSource(`/api/jobs/${jobId}/events`)
-      source.addEventListener('progress', () => {
-        if (!settled) void refresh(false)
-      })
-      source.addEventListener('status', () => {
-        if (!settled) void refresh(false)
-      })
-      source.addEventListener('done', () => {
-        settled = true
-        referenceTaskJobIds.delete(id)
-        source?.close()
-        void refresh(true)
-      })
-      source.onerror = () => {
-        if (closed || settled) return
-        if (source?.readyState === EventSource.CLOSED) {
-          closed = true
-          referenceTaskJobIds.delete(id)
-          callbacks.onError(new ApiError('Reference task stream closed unexpectedly'))
-        }
-      }
-    })
-    .catch((error) => {
-      if (!closed) {
-        callbacks.onError(
-          error instanceof ApiError ? error : new ApiError('Reference task stream error'),
-        )
-      }
-    })
-  return () => {
-    closed = true
-    source?.close()
-  }
-}

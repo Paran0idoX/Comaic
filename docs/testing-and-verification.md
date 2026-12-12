@@ -56,7 +56,7 @@ npm run lint            # oxlint + eslint
 npm run build           # 类型检查 + Vite 生产构建
 ```
 
-离线工作台 UX 联调（不读真实 SQLite、不调真实模型或 ComfyUI）：
+离线工作台 UX 联调（不读真实 SQLite、不调真实模型或 ComfyUI；内置 `/api/jobs/*`、`/api/objects/*` 与可重放 SSE 模拟，可附加 `--job-delay 0.5` 观察流式进度）：
 
 ```bash
 # 从仓库根目录启动纯内存 Mock API
