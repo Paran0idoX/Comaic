@@ -1465,6 +1465,7 @@ export const messages = {
           running: '运行中',
           succeeded: '已完成',
           failed: '部分失败',
+          suspended: '已暂停',
         },
       },
       promptTypes: {
@@ -1531,14 +1532,20 @@ export const messages = {
         empty: '暂无页面输入快照。',
         loadFailed: '历史快照加载失败，当前提示词仍可使用；可刷新重试。',
       },
+      actions: {
+        suspend: '暂停准备',
+      },
       messages: {
         compiled: '生图准备编译完成',
         compiledWithFailures: '部分页面准备失败，成功结果已保留。可查看失败页后重新准备以补齐。',
+        suspended: '生图准备已暂停，已完成页面已保存，可随时继续准备。',
+        suspendRequested: '已发送暂停请求，正在停止剩余页面规划。',
       },
       errors: {
         load: '生图准备加载失败',
         selectRequired: '请选择已完成的脚本任务。',
         compile: '生图准备编译失败',
+        suspend: '暂停生图准备失败',
       },
     },
     backendEvents: {
@@ -1670,6 +1677,9 @@ export const messages = {
         batch_recovery_unsupported: '当前生图 Provider 不支持查询已提交请求，未重新提交。请人工核查原结果后另建批次。',
         batch_configuration_mismatch: '继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。',
         tool_in_use: '该生图工具已被历史或运行中的生成任务引用，无法删除。',
+        partial_failure: '部分页面出图失败；已生成的候选图已保留，可继续补跑未完成页面。',
+        runtime_interrupted: '服务重启或租约超时导致图片生成任务中断，可继续生成剩余页面。',
+        no_batch_to_continue: '当前脚本任务没有可继续的生成批次，请发起新批次。',
       },
       storage: {
         object_not_found: '图片对象不存在。',
@@ -1741,6 +1751,7 @@ export const messages = {
         shot_plan_invalid: '部分页面的镜头计划生成失败；成功页面已保存，可再次编译续跑。',
         compilation_failed: '生图准备编译失败，已保存当前进度。',
         compilation_interrupted: '生图准备编译已中断，已保存当前进度。',
+        compilation_not_found: '生图准备编译记录不存在。',
       },
       workflow: {
         binding_invalid: 'Workflow 绑定配置不合法。',
@@ -3263,6 +3274,7 @@ export const messages = {
           running: 'Running',
           succeeded: 'Succeeded',
           failed: 'Partially failed',
+          suspended: 'Suspended',
         },
       },
       promptTypes: {
@@ -3330,14 +3342,20 @@ export const messages = {
         empty: 'No page input snapshots yet.',
         loadFailed: 'Could not load historical snapshots. Current prompts remain available; refresh to retry.',
       },
+      actions: {
+        suspend: 'Pause Preparation',
+      },
       messages: {
         compiled: 'Prompts prepared',
         compiledWithFailures: 'Some pages failed to prepare. Successful results are preserved; review the failed pages and prepare again to fill the gaps.',
+        suspended: 'Image preparation was paused. Completed pages were saved and can be resumed anytime.',
+        suspendRequested: 'Pause requested. Stopping remaining page planning.',
       },
       errors: {
         load: 'Failed to load prompts',
         selectRequired: 'Select a completed script task.',
         compile: 'Failed to prepare prompts',
+        suspend: 'Failed to pause image preparation',
       },
     },
     backendEvents: {
@@ -3474,6 +3492,12 @@ export const messages = {
           'The tool, mode, seed strategy, and candidate count cannot change while continuing a batch.',
         tool_in_use:
           'This image-generation tool is referenced by existing generation tasks and cannot be deleted.',
+        partial_failure:
+          'Some pages failed to generate. Completed candidates were kept and unfinished pages can be resumed.',
+        runtime_interrupted:
+          'Image generation was interrupted by a service restart or lease timeout. Resume to finish remaining pages.',
+        no_batch_to_continue:
+          'No trackable generation batch exists for this script task. Start a new batch.',
       },
       storage: {
         object_not_found: 'Stored object not found.',
@@ -3556,6 +3580,7 @@ export const messages = {
         compilation_failed: 'ImageSpec compilation failed; current progress was saved.',
         compilation_interrupted:
           'ImageSpec compilation was interrupted; current progress was saved.',
+        compilation_not_found: 'ImageSpec compilation record not found.',
       },
       workflow: {
         binding_invalid: 'The workflow binding configuration is invalid.',

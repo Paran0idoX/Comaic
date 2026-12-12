@@ -39,7 +39,10 @@ import backend.api.image_generation as generation_api
 import backend.api.consistency_evaluation as evaluation_api
 import backend.api.settings as settings_api
 import backend.jobs.handlers.consistency_evaluation as evaluation_handler_module
+import backend.jobs.handlers.image_generation as generation_handler_module
+from backend.jobs.models import BackgroundJob
 from backend.jobs.runner import get_job_runtime
+import backend.services.image_generation_service as generation_service_module
 import backend.services.image_spec_service as spec_module
 import backend.services.renderer_backends as render_module
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
@@ -97,12 +100,16 @@ class E2EClient(FakeComfyClient):
         if CONTROL["pause_next"]:
             CONTROL["pause_next"] = False
             with session_scope() as db:
-                batch = db.scalar(select(GenerationTask).where(
-                    GenerationTask.task_kind == GenerationTaskKind.BATCH,
-                    GenerationTask.status == GenerationTaskStatus.RUNNING,
-                ).order_by(GenerationTask.id.desc()))
-                batch.status = GenerationTaskStatus.SUSPENDED
-                db.commit()
+                job = db.scalar(
+                    select(BackgroundJob)
+                    .where(
+                        BackgroundJob.target_type == "generation_task",
+                        BackgroundJob.active_key.is_not(None),
+                    )
+                    .order_by(BackgroundJob.id.desc())
+                )
+                if job is not None:
+                    get_job_runtime().suspend_job(db, job.id)
         return result
 
 
@@ -112,11 +119,16 @@ render_module.ComfyUIClient = lambda *_args, **_kwargs: CLIENT
 
 
 class E2EGenerationService(ImageGenerationService):
-    def __init__(self, repository):
-        super().__init__(repository, comfy_client=CLIENT)
+    def __init__(self, repository, **kwargs):
+        super().__init__(repository, comfy_client=CLIENT, **kwargs)
 
 
 generation_api.ImageGenerationService = E2EGenerationService
+generation_service_module.ImageGenerationService = E2EGenerationService
+generation_handler_module._default_service_factory = lambda session, store=None: E2EGenerationService(
+    ComicRepository(session),
+    store=store,
+)
 
 
 class E2EEvaluationService(ConsistencyEvaluationService):

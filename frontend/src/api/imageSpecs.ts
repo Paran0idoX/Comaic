@@ -1,5 +1,5 @@
-import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
 import { request } from './http'
+import type { BackgroundJob } from './jobs'
 
 export type ImagePromptType = 'tag' | 'natural_language' | 'hybrid'
 export type ImageSpecPresetKind = 'shot_planner_system_prompt' | 'negative_prompt'
@@ -23,7 +23,7 @@ export type ImageSpecCompilation = {
   id: number
   task_id: number
   source_hash: string
-  status: 'pending' | 'running' | 'succeeded' | 'failed'
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'suspended'
   total_pages: number
   completed_pages: number
   total_specs: number
@@ -31,6 +31,7 @@ export type ImageSpecCompilation = {
   failed_pages: Array<{
     page_id: number
     page_no: number
+    code?: string
     error_type?: string
     message?: string
   }>
@@ -38,6 +39,11 @@ export type ImageSpecCompilation = {
   error_message: string | null
   created_at: string
   updated_at: string
+}
+
+export type ImageSpecCompilationJobResponse = {
+  job: BackgroundJob
+  task: ImageSpecCompilation
 }
 
 export type ImageSpec = {
@@ -97,48 +103,14 @@ export const deleteImageSpecPreset = (id: number): Promise<void> =>
 export const listImageSpecCompilations = (taskId: number): Promise<ImageSpecCompilation[]> =>
   request(`/api/image-specs/script-tasks/${taskId}/compilations`)
 
-export const streamCompileImageSpecs = async (
+export const getImageSpecCompilation = (compilationId: number): Promise<ImageSpecCompilation> =>
+  request(`/api/image-specs/compilations/${compilationId}`)
+
+export const compileImageSpecs = (
   taskId: number,
   payload: CompileImageSpecsPayload,
-  callbacks: {
-    onEvent: (event: string, payload: Record<string, unknown>) => void
-    onError: (error: ApiError) => void
-  },
-): Promise<void> => {
-  const response = await fetch(`/api/image-specs/script-tasks/${taskId}/compile/stream`, {
+): Promise<ImageSpecCompilationJobResponse> =>
+  request<ImageSpecCompilationJobResponse>(`/api/image-specs/script-tasks/${taskId}/compile`, {
     method: 'POST',
-    headers: apiHeaders(),
     body: JSON.stringify(payload),
   })
-  if (!response.ok || response.body === null) throw await parseApiErrorResponse(response)
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-
-  const handleChunk = (chunk: string) => {
-    let event = 'message'
-    const data: string[] = []
-    for (const line of chunk.split('\n')) {
-      if (line.startsWith('event:')) event = line.slice(6).trim()
-      if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
-    }
-    if (data.length === 0) return
-    const parsed = JSON.parse(data.join('\n')) as Record<string, unknown>
-    if (event === 'error') {
-      const normalized = normalizeBackendError(parsed)
-      callbacks.onError(new ApiError(normalized.message || 'ImageSpec stream error', { code: normalized.code, payload: parsed }))
-    } else {
-      callbacks.onEvent(event, parsed)
-    }
-  }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const chunks = buffer.split(/\r?\n\r?\n/)
-    buffer = chunks.pop() ?? ''
-    chunks.forEach(handleChunk)
-  }
-  if (buffer.trim()) handleChunk(buffer)
-}

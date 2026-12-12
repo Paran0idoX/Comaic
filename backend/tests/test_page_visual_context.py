@@ -6,10 +6,12 @@ import pytest
 from sqlalchemy import select
 
 from backend.i18n.errors import AppError
+from backend.jobs.handlers.image_spec_compile import ImageSpecCompileHandler
 from backend.models.comic import ComicPage, OutfitVariant, ScriptCharacter, ScriptScene, ScriptSection, VisualAsset
-from backend.models.enums import ApprovalStatus, PageScriptReviewStatus, ScriptSectionStatus, VisualAssetRole
+from backend.models.enums import ApprovalStatus, JobStatus, PageScriptReviewStatus, ScriptSectionStatus, VisualAssetRole
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
+from backend.tests.job_test_helpers import compile_specs_via_job, run_submitted_job
 from backend.tests.test_image_spec_service import FakeShotPlannerAgent, _seed_project, _session
 
 
@@ -30,10 +32,12 @@ def _context(service, task):
     )
 
 
-def _stream(service, task, **kwargs):
-    return service.stream_compile_task(
+async def _compile(service, task, **kwargs):
+    return await compile_specs_via_job(
+        service,
         task_id=task.id,
-        shot_planner_preset_id=None, negative_prompt_preset_id=None,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
         **kwargs,
     )
 
@@ -179,8 +183,8 @@ async def test_local_visible_state_reaches_three_prompts_without_reference_image
             return plan
 
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", LocalPlanner)
-    events = [event async for event in _stream(service, task)]
-    assert events[-1][0] == "done"
+    _compilation, final_job, _events = await _compile(service, task)
+    assert final_job.status == JobStatus.SUCCEEDED
     specs = service.list_task_specs(task_id=task.id)
     assert len(specs) == 6
     for spec in specs:
@@ -195,8 +199,7 @@ async def test_local_visible_state_reaches_three_prompts_without_reference_image
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("close_generator", [False, True])
-async def test_page_planning_cancel_cleans_up_pending_work(context_service, monkeypatch, close_generator):
+async def test_page_planning_cancel_cleans_up_pending_work(context_service, monkeypatch):
     service, task, _pages = context_service
     started, finished = asyncio.Event(), asyncio.Event()
 
@@ -211,26 +214,28 @@ async def test_page_planning_cancel_cleans_up_pending_work(context_service, monk
             return await super().plan(**kwargs)
 
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", WaitingPlanner)
-    stream = _stream(service, task)
-    if close_generator:
-        async for name, _ in stream:
-            if name == "shot_plan":
-                break
-        await asyncio.wait_for(started.wait(), 1)
-        await stream.aclose()
-    else:
-        async def consume():
-            async for _ in stream:
-                pass
-        consumer = asyncio.create_task(consume())
-        await asyncio.wait_for(started.wait(), 1)
-        consumer.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await consumer
+    _compilation, job = service.submit_compile_task(
+        task_id=task.id,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
+    )
+    cancel_token = asyncio.Event()
+    runner_task = asyncio.create_task(
+        run_submitted_job(
+            service.repository.session,
+            job.id,
+            ImageSpecCompileHandler(),
+            cancel_token=cancel_token,
+        )
+    )
+    await asyncio.wait_for(started.wait(), 1)
+    cancel_token.set()
+    final_job, _events = await asyncio.wait_for(runner_task, 1)
     assert finished.is_set()
+    assert final_job.status == JobStatus.SUSPENDED
     attempt = service.list_image_spec_compilations(task.id)[0]
-    assert attempt["status"] == "failed"
-    assert attempt["error_code"] == "image_spec.compilation_interrupted"
+    assert attempt["status"] == "suspended"
+    assert attempt["error_message"] is None
 
 
 @pytest.mark.asyncio
@@ -244,7 +249,7 @@ async def test_page_edit_recompiles_only_changed_page_and_keeps_other_spec_ids(c
             return await super().plan(**kwargs)
 
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", CountingPlanner)
-    _ = [event async for event in _stream(service, task)]
+    await _compile(service, task)
     original_specs = {(row["page_id"], row["prompt_type"]): row["id"] for row in service.list_task_specs(task_id=task.id)}
     original_hashes = service.current_page_context_hashes(task.id)
     planned.clear()
@@ -253,9 +258,10 @@ async def test_page_edit_recompiles_only_changed_page_and_keeps_other_spec_ids(c
     hashes = service.current_page_context_hashes(task.id)
     assert hashes[pages[0].id] != original_hashes[pages[0].id]
     assert hashes[pages[1].id] == original_hashes[pages[1].id]
-    events = [event async for event in _stream(service, task)]
+    _compilation, final_job, events = await _compile(service, task)
+    assert final_job.status == JobStatus.SUCCEEDED
     assert planned == [pages[0].id]
-    assert next(data for name, data in events if name == "resume")["page_nos"] == [2]
+    assert next(ev.data for ev in events if ev.type == "progress" and ev.data.get("kind") == "resume")["reused_page_nos"] == [2]
     for spec in service.list_task_specs(task_id=task.id):
         assert (spec["id"] == original_specs[(spec["page_id"], spec["prompt_type"])]) == (spec["page_id"] == pages[1].id)
 
@@ -288,11 +294,13 @@ def test_live_hash_changes_only_for_pages_bound_to_changed_settings(context_serv
 @pytest.mark.asyncio
 async def test_compile_subset_then_whole_task_reuses_same_page_input(context_service, monkeypatch):
     service, task, pages = context_service
-    events = [event async for event in _stream(service, task, page_ids=[pages[0].id, pages[0].id])]
-    assert events[0][1]["total_pages"] == 1
+    compilation, final_job, _events = await _compile(service, task, page_ids=[pages[0].id, pages[0].id])
+    assert final_job.status == JobStatus.SUCCEEDED
+    assert compilation.total_pages == 1
     first_specs = {row["id"] for row in service.list_task_specs(task_id=task.id)}
-    events = [event async for event in _stream(service, task)]
-    assert next(data for name, data in events if name == "resume")["page_nos"] == [1]
+    _comp2, job2, events2 = await _compile(service, task)
+    assert job2.status == JobStatus.SUCCEEDED
+    assert next(ev.data for ev in events2 if ev.type == "progress" and ev.data.get("kind") == "resume")["reused_page_nos"] == [1]
     assert first_specs <= {row["id"] for row in service.list_task_specs(task_id=task.id)}
 
     class UnavailablePlanner(FakeShotPlannerAgent):
@@ -300,9 +308,9 @@ async def test_compile_subset_then_whole_task_reuses_same_page_input(context_ser
             raise AssertionError("Unchanged inputs must not initialize an LLM")
 
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", UnavailablePlanner)
-    events = [event async for event in _stream(service, task, page_ids=[pages[1].id])]
-    assert events[-1][0] == "done"
-    assert next(data for name, data in events if name == "resume")["page_nos"] == [2]
+    _comp3, job3, events3 = await _compile(service, task, page_ids=[pages[1].id])
+    assert job3.status == JobStatus.SUCCEEDED
+    assert next(ev.data for ev in events3 if ev.type == "progress" and ev.data.get("kind") == "resume")["reused_page_nos"] == [2]
 
 
 def test_page_hash_query_accepts_unreviewed_pages_but_compilation_still_requires_review(context_service):

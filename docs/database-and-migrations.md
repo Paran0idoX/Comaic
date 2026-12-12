@@ -30,19 +30,19 @@
 - `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图（`reference_image.object_id` 非空；已迁移至 `background_job`，不再保存 `heartbeat_at`）。
 
 ### 生图准备（ImageSpec）
-- `image_spec_compilation`：一次生图准备编译记录与来源 Hash（`failed_pages` 为 `JSONType`）。
+- `image_spec_compilation`：一次生图准备编译记录与来源 Hash（`failed_pages` 为 `JSONType`，状态含 `pending` / `running` / `succeeded` / `failed` / `suspended`；已迁移至 `background_job` 的 `llm` 通道）。
 - `page_shot_plan`：每页共享的镜头规划（`plan`）、按页视觉上下文（`context` / `context_hash`）与参考选图计划。
 - `image_spec`：页面在某次编译下的模型无关生图规格（`spec`、`required_capabilities`、`warnings` 为 `JSONType`，含 `context_hash`），每页分别存 `tag`、`natural_language`、`hybrid` 三条。
 - `image_prompt_preset`：ShotPlanner 与 Negative Prompt 预设。
 
 ### 漫画出图与旁路评测
 - `image_generation_tool_preset`：生图工具配置（`capabilities`、`bindings`、`workflow`、`extra_body` 均为 `JSONType`；被任务/运行记录引用时 `DELETE` 返回 `409 image_generation.tool_in_use`）。
-- `generation_task` / `generation_run`：出图批次状态（含 `heartbeat_at`、`input_snapshot` 冻结快照）与逐候选溯源记录（`workflow`、`bindings`、`resolved_assets`、`degradations`、`applied_spec` 均为 `JSONType`）。
+- `generation_task` / `generation_run`：出图批次状态（含 `input_snapshot` 冻结快照与 `error_code` 稳定错误码；已迁移至 `background_job` 的 `render` 通道，不再保存 `heartbeat_at`）与逐候选溯源记录（`workflow`、`bindings`、`resolved_assets`、`degradations`、`applied_spec` 均为 `JSONType`）。
 - `comic_image`：页面生成的候选图记录（`object_id`、seed、workflow、prompt、是否选中），追加保存不覆盖旧候选。
 - `consistency_evaluation_config` / `consistency_evaluation_task` / `consistency_evaluation_track`：ViStoryBench 旁路评测参考值配置、任务与逐套组结果快照（`thresholds`、`manifest`、`progress`、`image_ids`、`metrics`、`details` 均为 `JSONType`；已迁移至 `background_job`，不再保存 `heartbeat_at`）。
 
 ### 后台 Job 框架
-- `background_job`（定义于 [`backend/jobs/models.py`](../backend/jobs/models.py)）：统一后台任务队列与租约状态表（含 `kind`、`lane`、`project_id`、`target_type`/`target_id`、`active_key`、`status`、`run_token`、`owner_id`、`lease_expires_at`、`cancel_requested`、`params`、`error_code`/`error_params`、`attempt`、`started_at`/`finished_at`）。处于 `queued`/`running` 时 `active_key = "{target_type}:{target_id}"`，终态置 `NULL`，借助普通 `UNIQUE` 约束在 SQLite/PostgreSQL/MySQL 上统一实现同目标活跃互斥；`params` 严禁写入 API Key。
+- `background_job`（定义于 [`backend/jobs/models.py`](../backend/jobs/models.py)）：统一后台任务队列与租约状态表（含 `kind`、`lane`、`project_id`、`target_type`/`target_id`、`active_key`、`status`、`run_token`、`owner_id`、`lease_expires_at`、`cancel_requested`、`params`、`error_code`/`error_params`、`attempt`、`started_at`/`finished_at`）。处于 `queued`/`running` 时 `active_key` 默认为 `"{target_type}:{target_id}"`（可按作用域覆写，如 `image_spec_compile:script_task:{task_id}`），终态置 `NULL`，借助普通 `UNIQUE` 约束在 SQLite/PostgreSQL/MySQL 上统一实现同目标活跃互斥；`params` 严禁写入 API Key。
 - `job_event`（定义于 [`backend/jobs/models.py`](../backend/jobs/models.py)）：联合主键 `(job_id, seq)` 的可重放结构化事件表（`type`、`data`、`created_at`），仅存稳定错误码与结构化进度，与 locale 解耦；终态超过 7 天的 Job 事件会被定期清理。
 
 ### 全局配置

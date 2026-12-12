@@ -22,10 +22,9 @@ ZOMBIE_ERROR_MESSAGE = "任务因心跳超时自动暂停，可继续生成。"
 
 
 class RuntimeTaskType(str, Enum):
-    """尚未迁移到 backend/jobs 的长任务类型（待阶段 6–7 清理）。"""
+    """尚未迁移到 backend/jobs 的长任务类型（待阶段 7 清理）。"""
 
     SCRIPT_GENERATION_TASK = "script_generation_task"
-    GENERATION_TASK = "generation_task"
 
 
 @dataclass(frozen=True)
@@ -68,7 +67,7 @@ class RunningTaskRegistry:
             self._tasks.discard(RunningTaskRef(task_type=task_type, task_id=task_id))
         logger.info("Unregistered running task type=%s id=%s", task_type.value, task_id)
 
-    def snapshot_ids(self) -> tuple[set[int], set[int]]:
+    def snapshot_ids(self) -> tuple[set[int]]:
         """返回当前注册任务 id 快照，避免后台线程持有锁访问数据库。"""
 
         with self._lock:
@@ -78,12 +77,7 @@ class RunningTaskRegistry:
             for ref in refs
             if ref.task_type == RuntimeTaskType.SCRIPT_GENERATION_TASK
         }
-        generation_task_ids = {
-            ref.task_id
-            for ref in refs
-            if ref.task_type == RuntimeTaskType.GENERATION_TASK
-        }
-        return script_task_ids, generation_task_ids
+        return (script_task_ids,)
 
 
 running_task_registry = RunningTaskRegistry()
@@ -140,22 +134,20 @@ class TaskRuntimeController:
 
     @staticmethod
     def _update_registered_task_heartbeats() -> None:
-        script_task_ids, generation_task_ids = running_task_registry.snapshot_ids()
-        if not any((script_task_ids, generation_task_ids)):
+        (script_task_ids,) = running_task_registry.snapshot_ids()
+        if not script_task_ids:
             return
 
         try:
             with session_scope() as session:
                 repo = ComicRepository(session)
-                script_count, generation_count = repo.update_running_task_heartbeats(
+                script_count = repo.update_running_task_heartbeats(
                     script_task_ids=script_task_ids,
-                    generation_task_ids=generation_task_ids,
                     heartbeat_at=utc_now(),
                 )
                 logger.debug(
-                    "Task heartbeat updated script=%s generation=%s",
+                    "Task heartbeat updated script=%s",
                     script_count,
-                    generation_count,
                 )
         except Exception:  # noqa: BLE001 - 后台线程不能因单轮数据库错误退出
             logger.exception("Failed to update task heartbeats")
@@ -166,15 +158,14 @@ class TaskRuntimeController:
         try:
             with session_scope() as session:
                 repo = ComicRepository(session)
-                script_count, generation_count = repo.suspend_stale_running_tasks(
+                script_count = repo.suspend_stale_running_tasks(
                     stale_before=stale_before,
                     error_message=ZOMBIE_ERROR_MESSAGE,
                 )
-                if script_count or generation_count:
+                if script_count:
                     logger.warning(
-                        "Suspended zombie tasks script=%s generation=%s",
+                        "Suspended zombie tasks script=%s",
                         script_count,
-                        generation_count,
                     )
         except Exception:  # noqa: BLE001 - 后台线程不能因单轮数据库错误退出
             logger.exception("Failed to suspend zombie tasks")

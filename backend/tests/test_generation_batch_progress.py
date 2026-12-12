@@ -93,8 +93,6 @@ async def test_progress_deduplicates_recovered_candidate_and_counts_actual_image
     assert progress[empty.id] == {"completed_candidates": 0, "images_count": 0, "latest_image_id": None, "active_runs": 0}
     assert recovered.generation_task_id == old_child.id != wrapper.id
 
-    batch.heartbeat_at = utc_now()
-    old_child.heartbeat_at = utc_now() - timedelta(hours=2)
     wrapper.status = GenerationTaskStatus.FAILED
     session.commit()
     assert GenerationRepository(session).batch_progress(batch_ids)[batch.id] == expected

@@ -376,3 +376,15 @@ msgstr "The background job was interrupted due to a service restart or lease tim
 
 msgid "job.handler_not_found"
 msgstr "No handler is registered for this background job kind."
+
+msgid "image_generation.partial_failure"
+msgstr "Some pages failed to generate. Successful images were saved; continue to generate the missing pages."
+
+msgid "image_generation.runtime_interrupted"
+msgstr "Image generation was interrupted by a service restart or lease timeout and can be continued."
+
+msgid "image_generation.no_batch_to_continue"
+msgstr "No trackable generation batch exists for this script task; start a new batch first."
+
+msgid "image_spec.compilation_not_found"
+msgstr "ImageSpec compilation record not found."

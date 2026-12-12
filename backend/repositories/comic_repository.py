@@ -1014,10 +1014,9 @@ class ComicRepository:
         self,
         *,
         script_task_ids: set[int],
-        generation_task_ids: set[int],
         heartbeat_at: datetime,
-    ) -> tuple[int, int]:
-        """刷新当前进程注册的 running 任务心跳，避免给旧僵尸任务续命。"""
+    ) -> int:
+        """刷新当前进程注册的 running 脚本任务心跳，避免给旧僵尸任务续命。"""
 
         script_count = 0
         if script_task_ids:
@@ -1029,27 +1028,17 @@ class ComicRepository:
                 task.heartbeat_at = heartbeat_at
                 script_count += 1
 
-        generation_count = 0
-        if generation_task_ids:
-            statement = select(GenerationTask).where(
-                GenerationTask.id.in_(generation_task_ids),
-                GenerationTask.status == GenerationTaskStatus.RUNNING,
-            )
-            for task in self.session.scalars(statement):
-                task.heartbeat_at = heartbeat_at
-                generation_count += 1
-
-        if script_count or generation_count:
+        if script_count:
             self.session.commit()
-        return script_count, generation_count
+        return script_count
 
     def suspend_stale_running_tasks(
         self,
         *,
         stale_before: datetime,
         error_message: str,
-    ) -> tuple[int, int]:
-        """把心跳超时的 running 任务改为 suspended，供用户后续继续生成。"""
+    ) -> int:
+        """把心跳超时的 running 脚本任务改为 suspended，供用户后续继续生成。"""
 
         script_statement = select(ScriptGenerationTask).where(
             ScriptGenerationTask.status == ScriptGenerationTaskStatus.RUNNING,
@@ -1064,22 +1053,9 @@ class ComicRepository:
             task.error_message = error_message
             script_count += 1
 
-        generation_statement = select(GenerationTask).where(
-            GenerationTask.status == GenerationTaskStatus.RUNNING,
-            or_(
-                GenerationTask.heartbeat_at.is_(None),
-                GenerationTask.heartbeat_at < stale_before,
-            ),
-        )
-        generation_count = 0
-        for task in self.session.scalars(generation_statement):
-            task.status = GenerationTaskStatus.SUSPENDED
-            task.error_message = error_message
-            generation_count += 1
-
-        if script_count or generation_count:
+        if script_count:
             self.session.commit()
-        return script_count, generation_count
+        return script_count
 
     def list_project_pages(self, project_id: int) -> list[ComicPage]:
         """按页码顺序读取某个项目的全部页面。"""
@@ -1556,7 +1532,7 @@ class ComicRepository:
         )
         return list(self.session.scalars(statement))
 
-    def mark_page_image_ready(self, page_id: int) -> ComicPage:
+    def mark_page_image_ready(self, page_id: int, *, commit: bool = True) -> ComicPage:
         """页面已有生成图片时推进页面状态；已选中最终图时不降级状态。"""
 
         page = self.session.get(ComicPage, page_id)
@@ -1564,8 +1540,11 @@ class ComicRepository:
             raise ValueError(f"ComicPage not found: {page_id}")
         if page.status != ComicPageStatus.IMAGE_SELECTED:
             page.status = ComicPageStatus.IMAGE_READY
-        self.session.commit()
-        self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            self.session.refresh(page)
+        else:
+            self.session.flush()
         return page
 
     def select_image(self, page_id: int, image_id: int) -> ComicPage:
@@ -1602,6 +1581,8 @@ class ComicRepository:
         task_kind: GenerationTaskKind = GenerationTaskKind.LEGACY,
         seed_strategy: SeedStrategy | None = None,
         candidate_count: int = 1,
+        input_snapshot: dict[str, Any] | None = None,
+        commit: bool = True,
     ) -> GenerationTask:
         """记录一次出图任务，后续可根据 comfy_prompt_id 查询任务结果。"""
 
@@ -1617,11 +1598,14 @@ class ComicRepository:
             task_kind=task_kind,
             seed_strategy=seed_strategy,
             candidate_count=candidate_count,
-            heartbeat_at=utc_now() if status == GenerationTaskStatus.RUNNING else None,
+            input_snapshot=deepcopy(input_snapshot) if input_snapshot is not None else None,
         )
         self.session.add(task)
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
     def list_generation_batches(self, script_task_id: int) -> list[GenerationTask]:
@@ -1653,25 +1637,17 @@ class ComicRepository:
 
         return self.session.get(GenerationTask, task_id)
 
-    def get_generation_task_status(self, task_id: int) -> GenerationTaskStatus | None:
-        """刷新读取图片生成任务状态，供 SSE 长连接感知暂停。"""
+    def list_running_child_generation_tasks(self, parent_task_id: int) -> list[GenerationTask]:
+        """读取指定批次下仍处于 RUNNING 状态的页面子任务，供终态或租约对账收敛。"""
 
-        self.session.expire_all()
-        task = self.session.get(GenerationTask, task_id)
-        return None if task is None else task.status
-
-    def suspend_generation_task(self, task_id: int) -> GenerationTask:
-        """暂停图片生成批量任务；非 running 任务保持原状态返回。"""
-
-        task = self.session.get(GenerationTask, task_id)
-        if task is None:
-            raise ValueError(f"GenerationTask not found: {task_id}")
-        if task.status == GenerationTaskStatus.RUNNING:
-            task.status = GenerationTaskStatus.SUSPENDED
-            task.error_message = "任务已暂停。"
-            self.session.commit()
-            self.session.refresh(task)
-        return task
+        return list(
+            self.session.scalars(
+                select(GenerationTask).where(
+                    GenerationTask.parent_task_id == parent_task_id,
+                    GenerationTask.status == GenerationTaskStatus.RUNNING,
+                )
+            )
+        )
 
     def update_generation_task(
         self,
@@ -1679,33 +1655,42 @@ class ComicRepository:
         task_id: int,
         status: GenerationTaskStatus | None = None,
         comfy_prompt_id: str | None = None,
+        error_code: str | None = None,
+        clear_error_code: bool = False,
         error_message: str | None = None,
-        heartbeat_at: datetime | None = None,
+        clear_error_message: bool = False,
+        commit: bool = True,
     ) -> GenerationTask:
-        """更新 ComfyUI 生成任务状态和外部 prompt_id。"""
+        """更新出图任务状态、错误码和外部 prompt_id。"""
 
         task = self.session.get(GenerationTask, task_id)
         if task is None:
             raise ValueError(f"GenerationTask not found: {task_id}")
         if status is not None:
             task.status = status
-            # 重试和成功状态都不应携带历史 ComfyUI 错误；新的失败信息仍由下方
-            # error_message 参数显式覆盖。
+            # 重试和成功状态都不应携带历史错误；新的错误码/信息仍由下方参数显式覆盖。
             if status in {
+                GenerationTaskStatus.PENDING,
                 GenerationTaskStatus.RUNNING,
                 GenerationTaskStatus.SUCCEEDED,
             }:
+                task.error_code = None
                 task.error_message = None
-            if status == GenerationTaskStatus.RUNNING:
-                task.heartbeat_at = heartbeat_at or utc_now()
         if comfy_prompt_id is not None:
             task.comfy_prompt_id = comfy_prompt_id
-        if error_message is not None:
+        if clear_error_code:
+            task.error_code = None
+        elif error_code is not None:
+            task.error_code = error_code
+        if clear_error_message:
+            task.error_message = None
+        elif error_message is not None:
             task.error_message = error_message
-        if heartbeat_at is not None:
-            task.heartbeat_at = heartbeat_at
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
     def get_script_scene(self, scene_id: int) -> ScriptScene | None:
@@ -1730,10 +1715,21 @@ class ComicRepository:
         self,
         task: GenerationTask,
         input_snapshot: dict[str, Any],
+        *,
+        commit: bool = True,
     ) -> GenerationTask:
         task.input_snapshot = deepcopy(input_snapshot)
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
         return task
+
+    def commit(self) -> None:
+        self.session.commit()
+
+    def rollback(self) -> None:
+        self.session.rollback()
 
     def expire_all(self) -> None:
         self.session.expire_all()

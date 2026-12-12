@@ -1,5 +1,6 @@
 """通过模拟 ComfyUI 与临时数据库验证整批预检查及暂停后的冻结输入。"""
 
+import asyncio
 from copy import deepcopy
 import hashlib
 from io import BytesIO
@@ -14,7 +15,7 @@ from backend.models.comic import ComicPage, GenerationRun, GenerationTask, Image
 from backend.models.enums import (
     ApprovalStatus, ComicPageStatus, GenerationTaskKind,
     GenerationTaskStatus, ImageGenerationProvider, ImagePromptType,
-    PageScriptReviewStatus, SeedStrategy, VisualAssetRole, VisualAssetStorageKind,
+    JobStatus, PageScriptReviewStatus, SeedStrategy, VisualAssetRole, VisualAssetStorageKind,
 )
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -23,6 +24,11 @@ from backend.services.image_spec_service import ImageSpecService
 from backend.services.renderer_backends import ComfyUIBackend
 from backend.storage import get_object_store
 from backend.storage.ingest import ImageIngestService
+from backend.tests.job_test_helpers import (
+    compile_specs_via_job,
+    make_image_generation_handler,
+    run_submitted_job,
+)
 from backend.tests.test_image_spec_service import (
     FakeShotPlannerAgent, _seed_project, _session,
 )
@@ -108,8 +114,14 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
     session.add(preset)
     session.commit()
     spec_service = ImageSpecService(ImageSpecRepository(session))
-    events = [item async for item in spec_service.stream_compile_task(task_id=task.id, shot_planner_preset_id=None, negative_prompt_preset_id=None, concurrency=1)]
-    assert events[-1][0] == "done"
+    _comp, spec_job, _spec_events = await compile_specs_via_job(
+        spec_service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
+        concurrency=1,
+    )
+    assert spec_job.status == JobStatus.SUCCEEDED
     client = FakeComfyClient()
     service = ImageGenerationService(ComicRepository(session), comfy_client=client)
     return session, task, pages, preset, client, service
@@ -129,7 +141,7 @@ async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tm
         prop = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.PROP_REFERENCE))
         get_object_store().delete(prop.stored_object.key)
     with pytest.raises((AppError, ValueError)):
-        _events = [item async for item in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)]
+        service.submit_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)
     assert client.uploads == client.queued == []
     assert session.scalars(select(GenerationRun)).all() == []
     assert session.scalars(select(GenerationTask).where(GenerationTask.task_kind == GenerationTaskKind.BATCH)).all() == []
@@ -143,11 +155,12 @@ async def test_stale_context_hash_fails_before_any_submission(tmp_path, monkeypa
         spec.context_hash = "0" * 64
     session.commit()
     with pytest.raises(ValueError, match="ImageSpec is stale"):
-        _events = [item async for item in service._stream_generate_pages(
-            script_task=task, pages=_pages, preset=preset,
-            candidates_per_page=1, poll_interval_seconds=2, wait_timeout_seconds=600,
-            seed_strategy=SeedStrategy.PER_PAGE, existing_batch_task=None,
-        )]
+        service.submit_generate_for_script_task(
+            task_id=task.id,
+            tool_preset_id=preset.id,
+            candidates_per_page=1,
+            seed_strategy=SeedStrategy.PER_PAGE,
+        )
     assert client.uploads == client.queued == []
     assert session.scalars(select(GenerationRun)).all() == []
 
@@ -158,16 +171,26 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     original_tool_id = preset.id
     original_bindings = deepcopy(preset.bindings)
-    batch_id = None
-    events = []
-    async for event, payload in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1):
-        events.append(event)
-        if event == "start":
-            batch_id = payload["task_id"]
-        if event == "page_done":
-            service.suspend_generation_task(batch_id)
-    assert events[-1] == "suspended"
+    cancel_token = asyncio.Event()
+    original_queue = client.queue_prompt
+
+    def queue_then_cancel(workflow):
+        result = original_queue(workflow)
+        cancel_token.set()
+        return result
+
+    monkeypatch.setattr(client, "queue_prompt", queue_then_cancel)
+    batch, job = service.submit_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)
+    batch_id = batch.id
+    final_job, _events = await run_submitted_job(
+        session,
+        job.id,
+        make_image_generation_handler(client),
+        cancel_token=cancel_token,
+    )
+    assert final_job.status == JobStatus.SUSPENDED
     assert len(client.queued) == 1
+    monkeypatch.setattr(client, "queue_prompt", original_queue)
     batch = session.get(GenerationTask, batch_id)
     frozen = deepcopy(batch.input_snapshot)
     if legacy_prompt:
@@ -207,10 +230,17 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     monkeypatch.setattr(ImageSpecService, "current_image_spec_source_hash", no_live_sources)
     monkeypatch.setattr("backend.services.reference_inputs.apply_reference_prompt", no_live_sources)
     monkeypatch.setattr("backend.services.image_spec_compilers.BaseImageSpecCompiler.compile", no_live_sources)
-    continued = [item async for item in service.stream_continue_for_batch(batch_task_id=batch_id, tool_preset_id=original_tool_id, seed_strategy=SeedStrategy.PER_PAGE, candidates_per_page=1)]
-    assert continued[-1][0] == "done"
-    assert continued[-1][1]["total"] == 1
-    assert continued[-1][1]["failed"] == 0
+    _batch2, cont_job = service.submit_continue_for_batch(
+        batch_task_id=batch_id,
+        tool_preset_id=original_tool_id,
+        seed_strategy=SeedStrategy.PER_PAGE,
+        candidates_per_page=1,
+    )
+    final_cont, cont_events = await run_submitted_job(session, cont_job.id, make_image_generation_handler(client))
+    assert final_cont.status == JobStatus.SUCCEEDED
+    final_status = next(ev.data for ev in reversed(cont_events) if ev.type == "status")
+    assert final_status["result"]["total"] == 1
+    assert final_status["result"]["failed"] == 0
     assert len(client.queued) == 2
     assert client.queued[-1]["1"]["inputs"]["text"] == saved_page["spec"]["prompt"]["positive"]
     assert client.queued[-1]["6"]["inputs"]["text"] == saved_page["spec"]["prompt"]["negative"]
@@ -241,24 +271,29 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
         return queue(workflow)
 
     monkeypatch.setattr(client, "queue_prompt", fail_second_submission_once)
-    events = [item async for item in service.stream_generate_for_script_task(
+    batch, job = service.submit_generate_for_script_task(
         task_id=task.id, tool_preset_id=preset.id,
         candidates_per_page=1,
-    )]
-    batch_id = events[0][1]["task_id"]
-    assert events[-1][0] == "done"
-    assert events[-1][1]["status"] == GenerationTaskStatus.FAILED.value
-    assert events[-1][1]["succeeded"] == events[-1][1]["failed"] == 1
+    )
+    batch_id = batch.id
+    final_job, events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
+    assert final_job.status == JobStatus.FAILED
+    final_status = next(ev.data for ev in reversed(events) if ev.type == "status")
+    assert final_status["result"]["succeeded"] == final_status["result"]["failed"] == 1
     assert session.get(GenerationTask, batch_id).status == GenerationTaskStatus.FAILED
+    assert session.get(GenerationTask, batch_id).error_message is None
+    assert session.get(GenerationTask, batch_id).error_code == "image_generation.partial_failure"
     failed_run = session.scalars(select(GenerationRun).where(GenerationRun.page_id == pages[1].id)).one()
 
-    continued = [item async for item in service.stream_continue_for_batch(
+    _batch2, cont_job = service.submit_continue_for_batch(
         batch_task_id=batch_id, tool_preset_id=preset.id,
         seed_strategy=SeedStrategy.PER_PAGE, candidates_per_page=1,
-    )]
-    assert [payload["page_id"] for event, payload in continued if event == "page_done"] == [pages[1].id]
-    assert continued[-1][1]["status"] == GenerationTaskStatus.SUCCEEDED.value
-    assert continued[-1][1]["total"] == 1
+    )
+    final_cont, cont_events = await run_submitted_job(session, cont_job.id, make_image_generation_handler(client))
+    assert [ev.data["page_id"] for ev in cont_events if ev.type == "progress" and ev.data.get("stage") == "page_done"] == [pages[1].id]
+    assert final_cont.status == JobStatus.SUCCEEDED
+    cont_status = next(ev.data for ev in reversed(cont_events) if ev.type == "status")
+    assert cont_status["result"]["total"] == 1
     assert len(client.queued) == 2
     retried_run = session.scalars(select(GenerationRun).order_by(GenerationRun.id.desc())).first()
     assert retried_run.candidate_index == failed_run.candidate_index
@@ -298,19 +333,33 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     monkeypatch.setattr(ImageSpecService, "current_image_spec_source_hash",
                         lambda _self, spec: spec.source_hash)
 
-    batch_id = None
-    completed_pages = []
-    async for event, payload in service.stream_generate_for_script_task(
+    cancel_token = asyncio.Event()
+    original_queue = client.queue_prompt
+
+    def queue_three_then_cancel(workflow):
+        result = original_queue(workflow)
+        if len(client.queued) == 3:
+            cancel_token.set()
+        return result
+
+    monkeypatch.setattr(client, "queue_prompt", queue_three_then_cancel)
+    batch, job = service.submit_generate_for_script_task(
         task_id=task.id, tool_preset_id=preset.id,
         candidates_per_page=1,
-    ):
-        if event == "start":
-            batch_id = payload["task_id"]
-        if event == "page_done":
-            completed_pages.append(payload["page_no"])
-            if len(completed_pages) == 3:
-                service.suspend_generation_task(batch_id)
+    )
+    batch_id = batch.id
+    final_job, first_events = await run_submitted_job(
+        session,
+        job.id,
+        make_image_generation_handler(client),
+        cancel_token=cancel_token,
+    )
+    assert final_job.status == JobStatus.SUSPENDED
+    completed_pages = [
+        ev.data["page_no"] for ev in first_events if ev.type == "progress" and ev.data.get("stage") == "page_done"
+    ]
     assert completed_pages == [1, 2, 3]
+    monkeypatch.setattr(client, "queue_prompt", original_queue)
     batch = session.get(GenerationTask, batch_id)
     snapshot = deepcopy(batch.input_snapshot)
     assert snapshot["page_order"] == [page.id for page in pages]
@@ -323,13 +372,16 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     session.commit()
     before_snapshot = deepcopy(batch.input_snapshot)
 
-    continued = [item async for item in service.stream_continue_for_batch(
+    _batch2, cont_job = service.submit_continue_for_batch(
         batch_task_id=batch_id, tool_preset_id=preset.id,
         seed_strategy=SeedStrategy.PER_PAGE, candidates_per_page=1,
-    )]
-    assert [payload["page_no"] for event, payload in continued if event == "page_done"] == list(range(4, 51))
-    assert continued[-1][1]["total"] == continued[-1][1]["succeeded"] == 47
-    assert continued[-1][1]["failed"] == 0
+    )
+    final_cont, cont_events = await run_submitted_job(session, cont_job.id, make_image_generation_handler(client))
+    assert final_cont.status == JobStatus.SUCCEEDED
+    assert [ev.data["page_no"] for ev in cont_events if ev.type == "progress" and ev.data.get("stage") == "page_done"] == list(range(4, 51))
+    cont_status = next(ev.data for ev in reversed(cont_events) if ev.type == "status")
+    assert cont_status["result"]["total"] == cont_status["result"]["succeeded"] == 47
+    assert cont_status["result"]["failed"] == 0
     assert len(client.queued) == 50
     assert session.get(GenerationTask, batch_id).input_snapshot == before_snapshot
     assert [run.page.page_no for run in session.scalars(select(GenerationRun).order_by(GenerationRun.id))] == list(range(1, 51))

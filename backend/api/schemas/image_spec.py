@@ -3,6 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
     ImagePromptPresetKind,
     ImagePromptType,
@@ -49,6 +50,13 @@ class ImageSpecCompilationResponse(BaseModel):
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class ImageSpecCompilationJobResponse(BaseModel):
+    """ImageSpec 编译启动接口的统一 202 响应：包含后台 Job 与编译任务记录。"""
+
+    job: JobResponse
+    task: ImageSpecCompilationResponse
 
 
 class ImageSpecResponse(BaseModel):

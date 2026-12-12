@@ -4,7 +4,7 @@
 
 ## 1. 生图工具与 Provider 抽象
 
-核心文件：`backend/services/image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`reference_inputs.py`、`backend/tools/comfyui_client.py`。
+核心文件：`backend/services/image_generation_service.py`、`backend/jobs/handlers/image_generation.py`、`renderer_backends.py`、`workflow_compiler.py`、`reference_inputs.py`、`backend/tools/comfyui_client.py`。
 
 - **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui` 与 `openai_images_compatible`，**不得用具体图片模型定义项目级能力**。
 - **统一配置入口**：生图工具（`image_generation_tool_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具。
@@ -32,11 +32,15 @@
   - 暂停续跑直接读取冻结快照，不受后续参考库、工具参数或编译器改动影响；续跑仍校验对象可读且 SHA256 未变。API Key 只从当前本地工具读取，**严禁写入快照**。
   - 历史无快照批次按旧入口兼容，但真实传图顺序须标记为未知，不能伪装成已冻结批次。
 
-## 3. 出图提交、候选保留与暂停约定
+## 3. 后台执行、出图提交、候选保留与暂停约定
 
+- **后台 Job 编排（`render` 通道）**：
+  - `POST /api/image-generation/script-tasks/{id}/generate`、`/script-tasks/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
+  - 所有外部请求提交与等待在无数据库会话状态下执行，全部落库动作经 `ctx.db_if_lease_active` + `run_token` 租约检查在短会话内提交；数据库仅落稳定错误码（`generation_task.error_code` / `generation_run.error_code`），不落原文或本地化报错。
+  - 租约过期对账将批次及运行中页子任务置为 `suspended`（`image_generation.runtime_interrupted`）并保留遗留 `generation_run`；下次续跑先向 Provider 探测队列与历史记录，若原请求仍在执行或无法确认状态则返回对应保护错误码（`batch_busy` / `batch_recovery_unavailable` / `batch_recovery_unsupported`）并保持原批次可续跑状态，绝不重复提交。
 - **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一经 `ImageIngestService` 写入 `ObjectStore` 并以 `object_id` 追加保存到 `comic_image`，**绝不自动删除旧候选图**。
 - **默认生成范围**：工作台默认仅生成尚无任何候选图的页面，也支持勾选指定页面追加重画（没有选定最终图不等于缺图）。
-- **暂停语义**：图片生成暂停只停止提交后续页面，**不调用 ComfyUI interrupt**，不中断已提交的当前任务；当前页完成后仍正常保存。
+- **暂停语义**：统一通过 `POST /api/jobs/{id}/suspend` 暂停：`queued` 批次立即转为 `suspended`；`running` 批次仅阻止后续页面或候选提交，**不调用 ComfyUI interrupt**，不中断已提交的当前请求，当前页完成后正常保存并转入 `suspended`。
 
 ## 4. 旁路一致性评测（ViStoryBench）
 

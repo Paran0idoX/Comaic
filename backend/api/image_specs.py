@@ -1,20 +1,21 @@
 from fastapi import APIRouter, Depends, Request, Response, status
-from sqlalchemy.orm import Session, sessionmaker
-from sse_starlette.sse import EventSourceResponse
+from sqlalchemy.orm import Session
 
 from backend.api.schemas.image_spec import (
     CompileImageSpecsRequest,
+    ImageSpecCompilationJobResponse,
     ImageSpecCompilationResponse,
     ImageSpecPresetRequest,
     ImageSpecPresetResponse,
     ImageSpecResponse,
 )
-from backend.api.scripts import SSE_HEADERS, sse_event
-from backend.db.session import get_session, get_session_factory
-from backend.i18n.errors import http_exception, sse_error_payload
+from backend.api.schemas.jobs import job_to_response
+from backend.db.session import get_session
+from backend.i18n.errors import AppError, http_exception
 from backend.i18n.locale import request_locale
+from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import ImagePromptPreset
-from backend.models.enums import ImagePromptPresetKind, ImagePromptType
+from backend.models.enums import ImagePromptPresetKind, ImagePromptType, JobLane
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
 
@@ -135,25 +136,52 @@ def list_image_spec_compilations(
     return [ImageSpecCompilationResponse.model_validate(item) for item in items]
 
 
-@router.post("/script-tasks/{task_id}/compile/stream")
-def compile_task_stream(
+@router.get(
+    "/compilations/{compilation_id}",
+    response_model=ImageSpecCompilationResponse,
+)
+def get_image_spec_compilation(
+    compilation_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ImageSpecCompilationResponse:
+    """按主键读取单条 ImageSpec 编译记录，供任务中心和断点续连定位。"""
+
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        item = service.get_image_spec_compilation(compilation_id)
+    except (ValueError, AppError) as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return ImageSpecCompilationResponse.model_validate(item)
+
+
+@router.post(
+    "/script-tasks/{task_id}/compile",
+    response_model=ImageSpecCompilationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def compile_task(
     task_id: int,
     payload: CompileImageSpecsRequest,
     request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-) -> EventSourceResponse:
-    locale = request_locale(request)
+    session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> ImageSpecCompilationJobResponse:
+    """单事务同步校验、冻结页面快照并提交后台 llm 通道编译 Job，立即返回 202。"""
 
-    async def event_generator():
-        with session_factory() as session:
-            service = ImageSpecService(ImageSpecRepository(session))
-            try:
-                async for event, data in service.stream_compile_task(
-                    task_id=task_id,
-                    **payload.model_dump(),
-                ):
-                    yield sse_event(event, data)
-            except Exception as exc:
-                yield sse_event("error", sse_error_payload(exc, locale))
-
-    return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        compilation, job = service.submit_compile_task(
+            task_id=task_id,
+            **payload.model_dump(),
+        )
+        result = ImageSpecCompilationJobResponse(
+            job=job_to_response(job),
+            task=ImageSpecCompilationResponse.model_validate(
+                service._image_spec_compilation_payload(compilation)
+            ),
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    runtime.wake_lane(JobLane.LLM)
+    return result

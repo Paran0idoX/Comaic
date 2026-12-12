@@ -3,6 +3,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field
 
+from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
     ImageGenerationProvider,
     ImagePromptType,
@@ -151,10 +152,18 @@ class GenerationTaskResponse(BaseModel):
     comfy_prompt_id: str | None
     status: str
     batch_size: int
+    error_code: str | None = None
     error_message: str | None
     created_at: datetime
     updated_at: datetime
     progress: GenerationBatchProgress | None = None
+
+
+class GenerationTaskJobResponse(BaseModel):
+    """漫画出图启动与续跑接口的统一 202 响应：包含后台 Job 与生成批次任务。"""
+
+    job: JobResponse
+    task: GenerationTaskResponse
 
 
 class GenerationBatchListResponse(BaseModel):

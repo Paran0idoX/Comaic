@@ -94,6 +94,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_recovery_unavailable": "无法确认原生图请求的状态，已保留原请求。请检查生图服务与历史记录后再继续。",
         "image_generation.batch_recovery_unsupported": "当前生图服务不支持查询已提交请求，无法安全自动续跑。请先核对原请求的结果。",
         "image_generation.batch_configuration_mismatch": "继续生成时不能修改原批次的工具、Seed 策略或候选数。",
+        "image_generation.partial_failure": "部分页面生成失败，已保存成功图片，可继续补齐缺失页面。",
+        "image_generation.runtime_interrupted": "服务重启或租约超时导致图片生成中断，可继续补齐缺失页面。",
+        "image_generation.no_batch_to_continue": "当前脚本任务还没有可续跑的图片生成批次，请先发起新的生成。",
+        "image_spec.compilation_not_found": "视觉规格编译记录不存在。",
         "visual_settings.config_not_found": "视觉配置不存在。",
         "visual_settings.asset_not_found": "视觉资产不存在。",
         "visual_settings.image_not_found": "候选图片文件不存在。",
@@ -222,6 +226,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_recovery_unavailable": "The original image request status could not be confirmed. It was preserved. Check the image service and its history before continuing.",
         "image_generation.batch_recovery_unsupported": "This image service cannot query submitted requests, so automatic continuation is unavailable. Check the original request result first.",
         "image_generation.batch_configuration_mismatch": "The tool, seed strategy, and candidate count cannot change while continuing a batch.",
+        "image_generation.partial_failure": "Some pages failed to generate. Successful images were saved; continue to generate the missing pages.",
+        "image_generation.runtime_interrupted": "Image generation was interrupted by a service restart or lease timeout and can be continued.",
+        "image_generation.no_batch_to_continue": "No trackable generation batch exists for this script task; start a new batch first.",
+        "image_spec.compilation_not_found": "ImageSpec compilation record not found.",
         "visual_settings.config_not_found": "Visual configuration not found.",
         "visual_settings.asset_not_found": "Visual asset not found.",
         "visual_settings.image_not_found": "Candidate image file not found.",
@@ -520,6 +528,8 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "script.section_pages_invalid", 400
     if "script pages not found" in lowered:
         return "script.pages_not_found", 404
+    if "imagespeccompilation not found" in lowered:
+        return "image_spec.compilation_not_found", 404
     if "imagepromptpreset" in lowered and "kind must be" in lowered:
         return "image_spec.preset_kind_invalid", 400
     if "imagepromptpreset not found" in lowered:

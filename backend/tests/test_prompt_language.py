@@ -9,13 +9,17 @@ from sqlalchemy import select
 
 from backend.api.schemas.image_spec import CompileImageSpecsRequest
 from backend.models.comic import ImageSpec, GenerationTask
-from backend.models.enums import PromptLanguage
+from backend.models.enums import JobStatus, PromptLanguage
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
 from backend.services.reference_inputs import prepare_renderer_spec
+from backend.tests.job_test_helpers import (
+    compile_specs_via_job,
+    make_image_generation_handler,
+    run_submitted_job,
+)
 from backend.tests.test_image_spec_service import FakeShotPlannerAgent, _seed_project, _session
 from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, _setup_batch
-from backend.i18n.errors import AppError
 
 
 TRANSLATIONS = {
@@ -62,12 +66,15 @@ def language_planner(monkeypatch):
     return LanguagePlanner
 
 
-async def compile_task(service, task, language):
-    return [item async for item in service.stream_compile_task(
-        task_id=task.id, shot_planner_preset_id=None,
+async def compile_task(service, task, language, **extra):
+    return await compile_specs_via_job(
+        service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
         negative_prompt_preset_id=None,
         prompt_language=language,
-    )]
+        **extra,
+    )
 
 
 @pytest.mark.asyncio
@@ -75,13 +82,15 @@ async def test_language_change_reuses_shots_and_translates_four_components_once_
     with _session() as session:
         task, pages = _seed_project(session)
         service = ImageSpecService(ImageSpecRepository(session))
-        await compile_task(service, task, PromptLanguage.ORIGINAL)
+        _c0, j0, _e0 = await compile_task(service, task, PromptLanguage.ORIGINAL)
+        assert j0.status == JobStatus.SUCCEEDED
         assert len(language_planner.plans) == 2
         assert not language_planner.translations
         baseline = {spec.page_id: spec.shot_plan_id for spec in service.repository.list_latest_specs(task_id=task.id)}
         for language in (PromptLanguage.CHINESE, PromptLanguage.ENGLISH):
-            events = await compile_task(service, task, language)
-            assert len([1 for event, _ in events if event == "image_spec"]) == 6
+            compilation, job, _events = await compile_task(service, task, language)
+            assert job.status == JobStatus.SUCCEEDED
+            assert compilation.completed_specs == 6
             for spec in service.repository.list_latest_specs(task_id=task.id):
                 data = spec.spec
                 assert data["prompt_language"] == language.value
@@ -96,8 +105,9 @@ async def test_language_change_reuses_shots_and_translates_four_components_once_
         assert len(language_planner.plans) == 2
         assert len(language_planner.translations) == 4
         assert all("wet clothing" in source["natural_language_text"] and "door is open" in source["natural_language_text"] for source, _ in language_planner.translations)
-        events = await compile_task(service, task, PromptLanguage.ENGLISH)
-        assert any(event == "resume" for event, _ in events)
+        _c_resume, j_resume, events = await compile_task(service, task, PromptLanguage.ENGLISH)
+        assert j_resume.status == JobStatus.SUCCEEDED
+        assert any(ev.type == "progress" and ev.data.get("kind") == "resume" for ev in events)
         assert len(language_planner.translations) == 4
 
 
@@ -106,9 +116,14 @@ async def test_translation_failure_saves_no_partial_prompts(language_planner):
     with _session() as session:
         task, _ = _seed_project(session)
         language_planner.fail_translation = True
-        with pytest.raises(AppError) as exc:
-            await compile_task(ImageSpecService(ImageSpecRepository(session)), task, PromptLanguage.CHINESE)
-        assert exc.value.code == "image_spec.prompt_language_failed"
+        compilation, job, _events = await compile_task(
+            ImageSpecService(ImageSpecRepository(session)),
+            task,
+            PromptLanguage.CHINESE,
+        )
+        assert job.status == JobStatus.FAILED
+        assert job.error_code == "image_spec.prompt_language_failed"
+        assert compilation.error_code == "image_spec.prompt_language_failed"
         assert not session.scalars(select(ImageSpec)).all()
 
 
@@ -120,19 +135,23 @@ async def test_generation_consumes_prepared_language_without_converting_again(tm
     monkeypatch.setattr(BatchShotPlanner, "translate_prompt_components", LanguagePlanner.translate_prompt_components, raising=False)
     BatchShotPlanner.translations, BatchShotPlanner.fail_translation = [], False
     spec_service = ImageSpecService(ImageSpecRepository(session))
-    _prepared = [item async for item in spec_service.stream_compile_task(
-        task_id=task.id, page_ids=[pages[1].id],
-        shot_planner_preset_id=None, negative_prompt_preset_id=None,
-        prompt_language=language,
-    )]
+    _comp, spec_job, _spec_events = await compile_task(
+        spec_service, task, language, page_ids=[pages[1].id]
+    )
+    assert spec_job.status == JobStatus.SUCCEEDED
     BatchShotPlanner.fail_translation = True
     common = dict(tool_preset_id=preset.id)
-    stream = service.stream_generate_for_page(page_id=pages[1].id, **common) if single_page else service.stream_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **common)
-    events = [item async for item in stream]
-    assert not any(event.startswith("preparation_") for event, _ in events)
+    batch, job = (
+        service.submit_generate_for_page(page_id=pages[1].id, **common)
+        if single_page
+        else service.submit_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **common)
+    )
+    final_job, events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
+    assert final_job.status == JobStatus.SUCCEEDED
+    assert not any((ev.data.get("stage") or "").startswith("preparation_") for ev in events)
     assert len(BatchShotPlanner.translations) == 1
     assert len(client.queued) == 1
-    batch = session.scalar(select(GenerationTask).where(GenerationTask.parent_task_id.is_(None)))
+    batch = session.get(GenerationTask, batch.id)
     frozen = batch.input_snapshot
     assert frozen["page_order"] == [pages[1].id]
     spec = frozen["pages"][str(pages[1].id)]["spec"]

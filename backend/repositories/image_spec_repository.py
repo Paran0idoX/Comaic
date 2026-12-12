@@ -109,11 +109,13 @@ class ImageSpecRepository:
     def get_prompt_preset(
         self,
         preset_id: int | None,
-        expected_kind: ImagePromptPresetKind,
+        expected_kind: ImagePromptPresetKind | None = None,
     ) -> ImagePromptPreset | None:
         if preset_id is None:
             return None
         preset = self.session.get(ImagePromptPreset, preset_id)
+        if expected_kind is None:
+            return preset
         if preset is None:
             raise ValueError(f"ImagePromptPreset not found: {preset_id}")
         if preset.kind != expected_kind:
@@ -220,6 +222,7 @@ class ImageSpecRepository:
         plan_hash: str,
         planner_model: str | None,
         prompt_version: str,
+        commit: bool = True,
     ) -> PageShotPlan:
         item = PageShotPlan(
             page_id=page_id,
@@ -232,8 +235,11 @@ class ImageSpecRepository:
             prompt_version=prompt_version,
         )
         self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
         return item
 
     def add_image_spec(
@@ -253,6 +259,7 @@ class ImageSpecRepository:
         spec_hash: str,
         compiler_key: str,
         compiler_version: str,
+        commit: bool = True,
     ) -> ImageSpec:
         item = ImageSpec(
             page_id=page_id,
@@ -271,11 +278,14 @@ class ImageSpecRepository:
             compiler_version=compiler_version,
         )
         self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
         return item
 
-    def mark_pages_spec_ready(self, page_ids: list[int]) -> None:
+    def mark_pages_spec_ready(self, page_ids: list[int], *, commit: bool = True) -> None:
         """三种规格全部落库后再推进页面状态，避免半成品被生成链路读取。"""
 
         from backend.models.enums import ComicPageStatus
@@ -285,7 +295,10 @@ class ImageSpecRepository:
             if page is None:
                 raise ValueError(f"ComicPage not found: {page_id}")
             page.status = ComicPageStatus.SPEC_READY
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def list_latest_specs(
         self,
@@ -311,6 +324,9 @@ class ImageSpecRepository:
         return list(latest.values())
 
     # ImageSpec batch compilation ------------------------------------
+    def get_image_spec_compilation(self, compilation_id: int) -> ImageSpecCompilation | None:
+        return self.session.get(ImageSpecCompilation, compilation_id)
+
     def create_image_spec_compilation(
         self,
         *,
@@ -318,20 +334,27 @@ class ImageSpecRepository:
         source_hash: str,
         total_pages: int,
         total_specs: int,
+        completed_pages: int = 0,
+        completed_specs: int = 0,
+        status: CompilationStatus = CompilationStatus.PENDING,
+        commit: bool = True,
     ) -> ImageSpecCompilation:
         item = ImageSpecCompilation(
             script_task_id=task_id,
             source_hash=source_hash,
-            status=CompilationStatus.RUNNING,
+            status=status,
             total_pages=total_pages,
-            completed_pages=0,
+            completed_pages=completed_pages,
             total_specs=total_specs,
-            completed_specs=0,
+            completed_specs=completed_specs,
             failed_pages=[],
         )
         self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
         return item
 
     def list_shot_plans(
@@ -360,20 +383,74 @@ class ImageSpecRepository:
         completed_pages: int,
         completed_specs: int,
         failed_pages: list[dict[str, Any]] | None = None,
+        commit: bool = True,
     ) -> None:
         item.completed_pages = completed_pages
         item.completed_specs = completed_specs
         item.failed_pages = deepcopy(failed_pages) if failed_pages is not None else []
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
-    def complete_image_spec_compilation(self, item: ImageSpecCompilation) -> None:
+    def sync_image_spec_compilation_status(
+        self,
+        compilation_id: int,
+        *,
+        status: CompilationStatus,
+        error_code: str | None = None,
+        completed_pages: int | None = None,
+        completed_specs: int | None = None,
+        failed_pages: list[dict[str, Any]] | None = None,
+        commit: bool = True,
+    ) -> ImageSpecCompilation | None:
+        """由后台 Job 生命周期钩子同步编译状态，仅写错误码不落库文案。"""
+
+        item = self.session.get(ImageSpecCompilation, compilation_id)
+        if item is None:
+            return None
+        item.status = status
+        if completed_pages is not None:
+            item.completed_pages = completed_pages
+        if completed_specs is not None:
+            item.completed_specs = completed_specs
+        if failed_pages is not None:
+            item.failed_pages = deepcopy(failed_pages)
+        if status == CompilationStatus.SUCCEEDED:
+            item.completed_pages = item.total_pages
+            item.completed_specs = item.total_specs
+            item.failed_pages = []
+            item.error_code = None
+            item.error_message = None
+        elif status == CompilationStatus.RUNNING:
+            item.error_code = None
+            item.error_message = None
+        else:
+            item.error_code = error_code
+            item.error_message = None
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
+        return item
+
+    def complete_image_spec_compilation(
+        self,
+        item: ImageSpecCompilation,
+        *,
+        commit: bool = True,
+    ) -> None:
         item.status = CompilationStatus.SUCCEEDED
         item.completed_pages = item.total_pages
         item.completed_specs = item.total_specs
         item.failed_pages = []
         item.error_code = None
         item.error_message = None
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def fail_image_spec_compilation(
         self,
@@ -383,7 +460,8 @@ class ImageSpecRepository:
         completed_specs: int,
         failed_pages: list[dict[str, Any]],
         error_code: str,
-        error_message: str,
+        error_message: str | None = None,
+        commit: bool = True,
     ) -> None:
         item.status = CompilationStatus.FAILED
         item.completed_pages = completed_pages
@@ -391,7 +469,10 @@ class ImageSpecRepository:
         item.failed_pages = deepcopy(failed_pages)
         item.error_code = error_code
         item.error_message = error_message
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def list_image_spec_compilations(self, task_id: int) -> list[ImageSpecCompilation]:
         return list(
@@ -408,9 +489,6 @@ class ImageSpecRepository:
             .where(ImageSpec.id == spec_id)
             .options(selectinload(ImageSpec.shot_plan))
         )
-
-    def get_prompt_preset(self, preset_id: int) -> ImagePromptPreset | None:
-        return self.session.get(ImagePromptPreset, preset_id)
 
     def ensure_default_prompt_preset(
         self,
@@ -438,6 +516,9 @@ class ImageSpecRepository:
         self.session.commit()
         self.session.refresh(item)
         return item
+
+    def commit(self) -> None:
+        self.session.commit()
 
     def rollback(self) -> None:
         self.session.rollback()

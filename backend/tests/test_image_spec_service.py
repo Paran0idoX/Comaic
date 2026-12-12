@@ -44,6 +44,8 @@ from backend.repositories.comic_repository import ComicRepository
 from backend.services.image_spec_service import ImageSpecService
 from backend.services.script_service import ScriptService
 from backend.i18n.errors import AppError
+from backend.models.enums import JobStatus
+from backend.tests.job_test_helpers import compile_specs_via_job
 
 
 class FakeShotPlannerAgent:
@@ -386,18 +388,17 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
     task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
 
-    events = [
-        item
-        async for item in service.stream_compile_task(
-            task_id=task.id,
-            shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
-            concurrency=2,
-        )
-    ]
+    compilation, final_job, events = await compile_specs_via_job(
+        service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
+        concurrency=2,
+    )
 
-    assert events[-1][0] == "done"
-    assert events[-1][1]["total_specs"] == 6
+    assert final_job.status == JobStatus.SUCCEEDED
+    assert compilation.total_specs == 6
+    assert compilation.completed_specs == 6
     specs = service.list_task_specs(task_id=task.id)
     assert len(specs) == 6
     page_two_specs = [item for item in specs if item["page_no"] == 2]
@@ -432,7 +433,7 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
     assert shot_plans[1]["page_script"]["summary"] == pages[0].summary
     assert shot_plans[1]["characters"][0]["identity"] == shot_plans[2]["characters"][0]["identity"]
     assert shot_plans[2]["characters"][0]["held_props"] == []
-    assert not {"continuity", "continuity_progress"} & {name for name, _ in events}
+    assert not {"continuity", "continuity_progress"} & {ev.data.get("kind") for ev in events}
     assert all("amber eyes and a small left-eyebrow scar" in item["positive_prompt"] for item in specs)
 
 
@@ -444,11 +445,13 @@ async def test_spec_list_reports_current_pages_and_stale_reasons(monkeypatch) ->
     session = _session()
     task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
-    async for _event in service.stream_compile_task(
-        task_id=task.id, shot_planner_preset_id=None,
+    _compilation, final_job, _events = await compile_specs_via_job(
+        service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
         negative_prompt_preset_id=None,
-    ):
-        pass
+    )
+    assert final_job.status == JobStatus.SUCCEEDED
     original = service.list_task_specs(task_id=task.id)
     assert len(original) == 6
     assert all(not item["spec_stale"] and not item["stale_reasons"] for item in original)
@@ -556,40 +559,40 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(monkeyp
     task, _pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
 
-    first_events = []
-    with pytest.raises(AppError, match="ImageSpec compilation"):
-        async for item in service.stream_compile_task(
-            task_id=task.id,
-            shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
-            concurrency=2,
-        ):
-            first_events.append(item)
+    _first_comp, first_job, first_events = await compile_specs_via_job(
+        service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
+        concurrency=2,
+    )
+    assert first_job.status == JobStatus.FAILED
+    assert first_job.error_code == "image_spec.shot_plan_invalid"
     assert len(service.list_task_specs(task_id=task.id)) == 3
     first_attempt = service.list_image_spec_compilations(task.id)[0]
     assert first_attempt["status"] == "failed"
+    assert first_attempt["error_message"] is None
     assert first_attempt["completed_pages"] == 1
     assert [item["page_no"] for item in first_attempt["failed_pages"]] == [2]
-    assert any(event == "page_error" for event, _payload in first_events)
+    assert any(ev.type == "progress" and ev.data.get("kind") == "page_error" for ev in first_events)
 
     monkeypatch.setattr(
         "backend.services.image_spec_service.ShotPlannerAgent",
         CountingShotPlanner,
     )
-    second_events = [
-        item
-        async for item in service.stream_compile_task(
-            task_id=task.id,
-            shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
-            concurrency=2,
-        )
-    ]
+    _second_comp, second_job, second_events = await compile_specs_via_job(
+        service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
+        concurrency=2,
+    )
 
+    assert second_job.status == JobStatus.SUCCEEDED
     assert CountingShotPlanner.calls == [2]
     assert any(
-        event == "resume" and payload["page_nos"] == [1]
-        for event, payload in second_events
+        ev.type == "progress" and ev.data.get("kind") == "resume" and ev.data.get("reused_page_nos") == [1]
+        for ev in second_events
     )
     assert len(service.list_task_specs(task_id=task.id)) == 6
     assert service.list_image_spec_compilations(task.id)[0]["status"] == "succeeded"
@@ -612,30 +615,32 @@ async def test_unchanged_inputs_reuse_prepared_prompts_without_replanning(monkey
     task, _pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
 
-    async for _event in service.stream_compile_task(
+    _c1, j1, _e1 = await compile_specs_via_job(
+        service,
         task_id=task.id,
         shot_planner_preset_id=None,
         negative_prompt_preset_id=None,
-    ):
-        pass
+    )
+    assert j1.status == JobStatus.SUCCEEDED
     assert sorted(CountingShotPlanner.calls) == [1, 2]
     CountingShotPlanner.calls.clear()
 
-    second_events = [
-        item
-        async for item in service.stream_compile_task(
-            task_id=task.id,
-            shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
-        )
-    ]
+    _c2, j2, second_events = await compile_specs_via_job(
+        service,
+        task_id=task.id,
+        shot_planner_preset_id=None,
+        negative_prompt_preset_id=None,
+    )
 
+    assert j2.status == JobStatus.SUCCEEDED
     assert CountingShotPlanner.calls == []
-    reused_plans = [
-        payload for event, payload in second_events if event == "shot_plan"
+    page_done_events = [
+        ev.data for ev in second_events if ev.type == "progress" and ev.data.get("kind") == "page_done"
     ]
-    assert reused_plans == []
-    resume = next(payload for event, payload in second_events if event == "resume")
+    assert page_done_events == []
+    resume = next(
+        ev.data for ev in second_events if ev.type == "progress" and ev.data.get("kind") == "resume"
+    )
     assert resume["completed_specs"] == 6
 
 

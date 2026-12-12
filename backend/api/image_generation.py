@@ -1,14 +1,14 @@
 import json
 
 from fastapi import APIRouter, Depends, Request, Response, status
-from sqlalchemy.orm import Session, sessionmaker
-from sse_starlette.sse import EventSourceResponse
+from sqlalchemy.orm import Session
 
 from backend.api.schemas.image_generation import (
     ComicImageResponse,
     GenerateImagesRequest,
     GenerationBatchListResponse,
     GenerationRunResponse,
+    GenerationTaskJobResponse,
     GenerationTaskResponse,
     ImageGenerationPageListResponse,
     ImageGenerationPageResponse,
@@ -16,12 +16,13 @@ from backend.api.schemas.image_generation import (
     ImageGenerationToolPresetRequest,
     ImageGenerationToolPresetResponse,
 )
-from backend.api.scripts import SSE_HEADERS, sse_event
-from backend.db.session import get_session, get_session_factory
-from backend.i18n.errors import AppError, http_exception, sse_error_payload
+from backend.api.schemas.jobs import job_to_response
+from backend.db.session import get_session
+from backend.i18n.errors import AppError, http_exception
 from backend.i18n.locale import request_locale
+from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import ComicImage, ComicPage, GenerationRun, GenerationTask, ImageGenerationToolPreset
-from backend.models.enums import ImagePromptType
+from backend.models.enums import ImagePromptType, JobLane
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -156,6 +157,7 @@ def task_to_response(
         comfy_prompt_id=task.comfy_prompt_id,
         status=task.status.value,
         batch_size=task.batch_size,
+        error_code=task.error_code,
         error_message=task.error_message,
         created_at=task.created_at,
         updated_at=task.updated_at,
@@ -312,145 +314,169 @@ def list_generation_batches(
     )
 
 
-@router.post("/script-tasks/{task_id}/generate/stream")
-def stream_generate_for_script_task(
-    task_id: int,
-    request: GenerateImagesRequest,
-    http_request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-) -> EventSourceResponse:
-    """使用已准备好的提示词生成所选页面；未传页码时兼容整批生成。"""
-
-    locale = request_locale(http_request)
-
-    async def event_generator():
-        with session_factory() as db_session:
-            service = ImageGenerationService(ComicRepository(db_session))
-            try:
-                async for event, payload in service.stream_generate_for_script_task(
-                    task_id=task_id,
-                    page_ids=request.page_ids,
-                    width=request.width,
-                    height=request.height,
-                    tool_preset_id=request.tool_preset_id,
-                    poll_interval_seconds=request.poll_interval_seconds,
-                    wait_timeout_seconds=request.wait_timeout_seconds,
-                    candidates_per_page=request.candidates_per_page,
-                    seed_strategy=request.seed_strategy,
-                ):
-                    yield sse_event(event, payload)
-            except Exception as exc:
-                yield sse_event("error", sse_error_payload(exc, locale))
-
-    return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
-
-
-@router.post("/script-tasks/{task_id}/continue/stream")
-def stream_continue_for_script_task(
-    task_id: int,
-    request: GenerateImagesRequest,
-    http_request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-) -> EventSourceResponse:
-    """继续批量生成脚本任务下缺少候选图的页面，并用 SSE 返回进度。"""
-
-    locale = request_locale(http_request)
-
-    async def event_generator():
-        with session_factory() as db_session:
-            service = ImageGenerationService(ComicRepository(db_session))
-            try:
-                async for event, payload in service.stream_continue_for_script_task(
-                    task_id=task_id,
-                    tool_preset_id=request.tool_preset_id,
-                    poll_interval_seconds=request.poll_interval_seconds,
-                    wait_timeout_seconds=request.wait_timeout_seconds,
-                    candidates_per_page=request.candidates_per_page,
-                    seed_strategy=request.seed_strategy,
-                ):
-                    yield sse_event(event, payload)
-            except Exception as exc:
-                yield sse_event("error", sse_error_payload(exc, locale))
-
-    return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
-
-
-@router.post("/batches/{batch_task_id}/continue/stream")
-def stream_continue_for_batch(
+@router.get(
+    "/batches/{batch_task_id}",
+    response_model=GenerationTaskResponse,
+)
+def get_generation_batch(
     batch_task_id: int,
-    request: GenerateImagesRequest,
-    http_request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-) -> EventSourceResponse:
-    """只在指定批次内补齐候选，防止续生成跨批次拼接。"""
-
-    locale = request_locale(http_request)
-
-    async def event_generator():
-        with session_factory() as db_session:
-            service = ImageGenerationService(ComicRepository(db_session))
-            try:
-                async for event, payload in service.stream_continue_for_batch(
-                    batch_task_id=batch_task_id,
-                    tool_preset_id=request.tool_preset_id,
-                    poll_interval_seconds=request.poll_interval_seconds,
-                    wait_timeout_seconds=request.wait_timeout_seconds,
-                    candidates_per_page=request.candidates_per_page,
-                    seed_strategy=request.seed_strategy,
-                ):
-                    yield sse_event(event, payload)
-            except Exception as exc:
-                yield sse_event("error", sse_error_payload(exc, locale))
-
-    return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
-
-
-@router.post("/pages/{page_id}/generate/stream")
-def stream_generate_for_page(
-    page_id: int,
-    request: GenerateImagesRequest,
-    http_request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-) -> EventSourceResponse:
-    """单页追加生成图片候选。"""
-
-    locale = request_locale(http_request)
-
-    async def event_generator():
-        with session_factory() as db_session:
-            service = ImageGenerationService(ComicRepository(db_session))
-            try:
-                async for event, payload in service.stream_generate_for_page(
-                    page_id=page_id,
-                    width=request.width,
-                    height=request.height,
-                    tool_preset_id=request.tool_preset_id,
-                    poll_interval_seconds=request.poll_interval_seconds,
-                    wait_timeout_seconds=request.wait_timeout_seconds,
-                    candidates_per_page=request.candidates_per_page,
-                    seed_strategy=request.seed_strategy,
-                ):
-                    yield sse_event(event, payload)
-            except Exception as exc:
-                yield sse_event("error", sse_error_payload(exc, locale))
-
-    return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
-
-
-@router.post("/tasks/{task_id}/suspend", response_model=GenerationTaskResponse)
-def suspend_generation_task(
-    task_id: int,
     http_request: Request,
     db_session: Session = Depends(get_session),
 ) -> GenerationTaskResponse:
-    """暂停图片生成任务：停止提交后续页面，不 interrupt 当前 ComfyUI prompt。"""
+    """按主键读取单个图片生成批次及其轻量进度，供任务中心和断点续连定位。"""
 
     service = ImageGenerationService(ComicRepository(db_session))
     try:
-        task = service.suspend_generation_task(task_id)
-    except ValueError as exc:
+        batch = service.get_generation_batch(batch_task_id)
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return task_to_response(task)
+    progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
+    return task_to_response(batch, progress=progress)
+
+
+@router.post(
+    "/script-tasks/{task_id}/generate",
+    response_model=GenerationTaskJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def generate_for_script_task(
+    task_id: int,
+    request: GenerateImagesRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> GenerationTaskJobResponse:
+    """同步校验并冻结所选页面输入快照，单事务建批次并入队 render 通道后台 Job。"""
+
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        batch, job = service.submit_generate_for_script_task(
+            task_id=task_id,
+            page_ids=request.page_ids,
+            width=request.width,
+            height=request.height,
+            tool_preset_id=request.tool_preset_id,
+            poll_interval_seconds=request.poll_interval_seconds,
+            wait_timeout_seconds=request.wait_timeout_seconds,
+            candidates_per_page=request.candidates_per_page,
+            seed_strategy=request.seed_strategy,
+        )
+        progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
+        result = GenerationTaskJobResponse(
+            job=job_to_response(job),
+            task=task_to_response(batch, progress=progress),
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    runtime.wake_lane(JobLane.RENDER)
+    return result
+
+
+@router.post(
+    "/script-tasks/{task_id}/continue",
+    response_model=GenerationTaskJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def continue_for_script_task(
+    task_id: int,
+    request: GenerateImagesRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> GenerationTaskJobResponse:
+    """继续脚本任务最近批次的缺失候选，单事务新建 render 通道后台 Job 并返回 202。"""
+
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        batch, job = service.submit_continue_for_script_task(
+            task_id=task_id,
+            tool_preset_id=request.tool_preset_id,
+            poll_interval_seconds=request.poll_interval_seconds,
+            wait_timeout_seconds=request.wait_timeout_seconds,
+            candidates_per_page=request.candidates_per_page,
+            seed_strategy=request.seed_strategy,
+        )
+        progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
+        result = GenerationTaskJobResponse(
+            job=job_to_response(job),
+            task=task_to_response(batch, progress=progress),
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    runtime.wake_lane(JobLane.RENDER)
+    return result
+
+
+@router.post(
+    "/batches/{batch_task_id}/continue",
+    response_model=GenerationTaskJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def continue_for_batch(
+    batch_task_id: int,
+    request: GenerateImagesRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> GenerationTaskJobResponse:
+    """只在指定批次内补齐缺失候选，防止续生成跨批次拼接；已有活跃 Job 返回 409。"""
+
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        batch, job = service.submit_continue_for_batch(
+            batch_task_id=batch_task_id,
+            tool_preset_id=request.tool_preset_id,
+            poll_interval_seconds=request.poll_interval_seconds,
+            wait_timeout_seconds=request.wait_timeout_seconds,
+            candidates_per_page=request.candidates_per_page,
+            seed_strategy=request.seed_strategy,
+        )
+        progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
+        result = GenerationTaskJobResponse(
+            job=job_to_response(job),
+            task=task_to_response(batch, progress=progress),
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    runtime.wake_lane(JobLane.RENDER)
+    return result
+
+
+@router.post(
+    "/pages/{page_id}/generate",
+    response_model=GenerationTaskJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def generate_for_page(
+    page_id: int,
+    request: GenerateImagesRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> GenerationTaskJobResponse:
+    """单页追加生成图片候选：单事务冻结快照并入队 render 通道后台 Job。"""
+
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        batch, job = service.submit_generate_for_page(
+            page_id=page_id,
+            width=request.width,
+            height=request.height,
+            tool_preset_id=request.tool_preset_id,
+            poll_interval_seconds=request.poll_interval_seconds,
+            wait_timeout_seconds=request.wait_timeout_seconds,
+            candidates_per_page=request.candidates_per_page,
+            seed_strategy=request.seed_strategy,
+        )
+        progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
+        result = GenerationTaskJobResponse(
+            job=job_to_response(job),
+            task=task_to_response(batch, progress=progress),
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    runtime.wake_lane(JobLane.RENDER)
+    return result
 
 
 @router.post("/pages/{page_id}/images/{image_id}/select", response_model=ImageGenerationPageResponse)

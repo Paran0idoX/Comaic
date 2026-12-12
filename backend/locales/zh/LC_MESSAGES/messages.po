@@ -370,3 +370,15 @@ msgstr "服务重启或租约超时导致后台任务中断，请重新提交或
 
 msgid "job.handler_not_found"
 msgstr "未找到对应的后台任务处理器。"
+
+msgid "image_generation.partial_failure"
+msgstr "部分页面生成失败，已保存成功图片，可继续补齐缺失页面。"
+
+msgid "image_generation.runtime_interrupted"
+msgstr "服务重启或租约超时导致图片生成中断，可继续补齐缺失页面。"
+
+msgid "image_generation.no_batch_to_continue"
+msgstr "当前脚本任务还没有可续跑的图片生成批次，请先发起新的生成。"
+
+msgid "image_spec.compilation_not_found"
+msgstr "视觉规格编译记录不存在。"

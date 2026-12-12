@@ -11,8 +11,10 @@ from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import GenerationRun, GenerationTask, ImageSpec, ImagePromptPreset
 from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, _setup_batch
 from backend.api.image_generation import page_to_response
+from backend.models.enums import JobStatus
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
+from backend.tests.job_test_helpers import make_image_generation_handler, run_submitted_job
 
 
 async def deny_planning(*_args, **_kwargs):
@@ -31,13 +33,12 @@ async def test_missing_or_stale_prompts_fail_before_upload_without_model_calls(t
     session.commit()
     before = session.scalars(select(ImageSpec.id)).all()
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
-    stream = service.stream_generate_for_page(page_id=pages[1].id, tool_preset_id=preset.id) if single_page else service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id)
-    events = []
     with pytest.raises(ValueError) as exc:
-        async for item in stream:
-            events.append(item)
+        if single_page:
+            service.submit_generate_for_page(page_id=pages[1].id, tool_preset_id=preset.id)
+        else:
+            service.submit_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id)
     assert app_error_from_exception(exc.value).code == ("image_spec.not_found" if missing else "image_spec.stale")
-    assert not events
     assert client.queued == client.uploads == []
     assert session.scalars(select(ImageSpec.id)).all() == before
     assert not session.scalars(select(GenerationRun)).all()
@@ -50,11 +51,13 @@ async def test_prepared_subset_generates_without_modifying_any_prompt(tmp_path, 
     session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     before = {spec.id: deepcopy(spec.spec) for spec in session.scalars(select(ImageSpec))}
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
-    events = [item async for item in service.stream_generate_for_script_task(
+    _batch, job = service.submit_generate_for_script_task(
         task_id=task.id, tool_preset_id=preset.id,
         page_ids=[pages[1].id],
-    )]
-    assert not any(event.startswith("preparation_") for event, _ in events)
+    )
+    final_job, events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
+    assert final_job.status == JobStatus.SUCCEEDED
+    assert not any((event.data.get("stage") or "").startswith("preparation_") for event in events)
     assert len(client.queued) == 1
     assert {spec.id: spec.spec for spec in session.scalars(select(ImageSpec))} == before
     session.close()
@@ -90,9 +93,9 @@ async def test_page_response_marks_existing_outdated_prompts_without_preparing(t
 async def test_invalid_page_scope_rejected(tmp_path, monkeypatch, page_ids):
     session, task, _, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     with pytest.raises(AppError) as exc:
-        _events = [item async for item in service.stream_generate_for_script_task(
+        service.submit_generate_for_script_task(
             task_id=task.id, tool_preset_id=preset.id, page_ids=page_ids,
-        )]
+        )
     assert exc.value.code == "image_generation.page_scope_invalid"
     assert client.queued == client.uploads == []
     session.close()
@@ -130,11 +133,15 @@ async def test_requested_comic_size_is_applied_and_frozen(tmp_path, monkeypatch,
     preset.workflow, preset.bindings = workflow, bindings
     session.commit()
     kwargs = dict(tool_preset_id=preset.id, width=768, height=1024)
-    stream = service.stream_generate_for_page(page_id=pages[1].id, **kwargs) if single_page else service.stream_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **kwargs)
-    events = [item async for item in stream]
-    assert events[-1][0] == "done"
+    batch, job = (
+        service.submit_generate_for_page(page_id=pages[1].id, **kwargs)
+        if single_page
+        else service.submit_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **kwargs)
+    )
+    final_job, _events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
+    assert final_job.status == JobStatus.SUCCEEDED
     assert client.queued[0]["7"]["inputs"] == {"width": 768, "height": 1024}
-    batch = session.scalar(select(GenerationTask).where(GenerationTask.input_snapshot.is_not(None)))
+    batch = session.get(GenerationTask, batch.id)
     frozen = batch.input_snapshot["pages"][str(pages[1].id)]["spec"]
     assert frozen["render"] == {"width": 768, "height": 1024}
     assert {spec.id: spec.spec for spec in session.scalars(select(ImageSpec))} == before

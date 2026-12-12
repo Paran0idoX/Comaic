@@ -2,8 +2,6 @@
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import ComicQuickPicker from '@/components/workspace/ComicQuickPicker.vue'
 import {
-  Delete,
-  EditPen,
   MoreFilled,
   Picture,
   Search,
@@ -11,29 +9,27 @@ import {
   VideoPause,
   View,
 } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
+  continueImagesForBatch,
+  generateImagesForPage,
+  generateImagesForTask,
+  getGenerationBatch,
   getGenerationRun,
   listGenerationBatches,
   listImageGenerationTools,
   listImageGenerationPages,
   selectGeneratedImage,
-  streamContinueImagesForBatch,
-  streamGenerateImagesForPage,
-  streamGenerateImagesForTask,
-  suspendImageGenerationTask,
-  type GenerateImagesPayload,
   type ImageGenerationTool,
   type GeneratedImage,
   type GenerationRun,
   type GenerationTask,
   type ImageGenerationPage,
-  type ImageGenerationStreamCallbacks,
 } from '@/api/imageGeneration'
 import {
   adoptConsistencyTrack,
@@ -74,6 +70,12 @@ import {
   createConsistencyEvaluationRunState,
   reduceConsistencyEvaluationEvent,
 } from '@/runs/consistencyEvaluation'
+import {
+  applyImageGenerationRunToBatch,
+  createImageGenerationRunState,
+  GENERATION_RECOVERY_GUARD_CODES,
+  reduceImageGenerationEvent,
+} from '@/runs/imageGeneration'
 import WorkflowReadiness, {
   type ReadinessItem,
 } from '@/components/workspace/WorkflowReadiness.vue'
@@ -107,7 +109,6 @@ const pageRangeStart = ref<number | null>(null)
 const pageRangeEnd = ref<number | null>(null)
 const selectedBatchId = ref<number | null>(null)
 const selectedWorkflowId = ref<number | null>(null)
-const currentGenerationTaskId = ref<number | null>(null)
 const loading = ref(false)
 const loadingTasks = ref(false)
 const loadingPages = ref(false)
@@ -117,8 +118,8 @@ const quickPageId = ref<number | null>(null)
 const quickPageIds = ref<number[]>([])
 const quickReachedEnd = ref(false)
 let quickSession = 0
-const generating = ref(false)
-const continuing = ref(false)
+const submittingAction = ref<'generate' | 'continue' | null>(null)
+const lastGenerationAction = ref<'generate' | 'continue'>('generate')
 const suspending = ref(false)
 const detailImage = ref<GeneratedImage | null>(null)
 const detailVisible = ref(false)
@@ -133,8 +134,6 @@ const promotionSubjects = ref<ReferenceSubject[]>([])
 const promotionCatalog = ref<ReferenceCategoryDefinition[]>([])
 const promotionOutfits = ref<OutfitVariant[]>([])
 const promoting = ref(false)
-const progressEvents = ref<ProgressEvent[]>([])
-const eventSequence = ref(1)
 const consistencyReadiness = ref<ConsistencyReadiness | null>(null)
 const consistencyTask = ref<ConsistencyEvaluationTask | null>(null)
 const consistencyLoading = ref(false)
@@ -156,22 +155,7 @@ let pageLoadToken = 0
 let batchLoadToken = 0
 let viewMounted = true
 let restoringProject = false
-type ExternalBatchPoll = {
-  projectId: number
-  scriptTaskId: number
-  batchId: number
-  token: number
-  signature: string
-  lastPagesAt: number
-  pausedAt: number | null
-  hasProgress: boolean
-  inFlight: boolean
-}
-let externalBatchPoll: ExternalBatchPoll | null = null
-let externalBatchPollTimer: ReturnType<typeof setTimeout> | null = null
-let externalBatchPollToken = 0
-type GenerationContext = { projectId: number; scriptTaskId: number; batchId: number | null; completed: number; total: number }
-const runningGeneration = ref<GenerationContext | null>(null)
+let generationRunBaseline: GenerationTask | null = null
 const progressDrawerOpen = ref(false)
 const taskLocationUnavailable = ref(false)
 const batchLocationUnavailable = ref(false)
@@ -180,10 +164,6 @@ const queryId = (value: unknown) => {
   const id = Number(value)
   return Number.isInteger(id) && id > 0 ? id : null
 }
-const generationContextVisible = (context: GenerationContext) => viewMounted &&
-  context.projectId === selectedProjectId.value && context.scriptTaskId === selectedTaskId.value &&
-  (context.batchId === null || context.batchId === selectedBatchId.value)
-const visibleGenerationRunning = computed(() => runningGeneration.value !== null && generationContextVisible(runningGeneration.value) && generationRunning.value)
 const legacyActivityLocation = computed(() => route.query.activity_legacy === '1')
 
 const generationForm = reactive({
@@ -214,10 +194,26 @@ const selectedWorkflow = computed(
 const selectedBatch = computed(
   () => batches.value.find((batch) => batch.id === selectedBatchId.value) ?? null,
 )
+const generationBatchActive = computed(() =>
+  ['pending', 'running'].includes(selectedBatch.value?.status ?? ''),
+)
+const generating = computed(
+  () =>
+    submittingAction.value === 'generate' ||
+    (generationBatchActive.value && lastGenerationAction.value !== 'continue'),
+)
+const continuing = computed(
+  () =>
+    submittingAction.value === 'continue' ||
+    (generationBatchActive.value && lastGenerationAction.value === 'continue'),
+)
+const generationRunning = computed(
+  () => submittingAction.value !== null || generationBatchActive.value,
+)
+const visibleGenerationRunning = computed(() => generationRunning.value)
 const sortedPages = computed(() =>
   [...pages.value].sort((left, right) => left.page_no - right.page_no),
 )
-const generationRunning = computed(() => generating.value || continuing.value)
 const maxPageNumber = computed(() => sortedPages.value.at(-1)?.page_no ?? 0)
 const pageRangeValid = computed(() =>
   pageRangeStart.value !== null && pageRangeEnd.value !== null &&
@@ -560,19 +556,161 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
   return String(payload.message ?? payload.status ?? '')
 }
 
-const addProgressEvent = (event: string, payload: Record<string, unknown> = {}) => {
-  // 编译细节仍可在准备页查看，主流程只展示能说明进度或失败的事件。
-  const titleKey = `imageGeneration.events.${event === 'done' && generationHasFailures(payload) ? 'doneWithFailures' : event}`
-  const translated = t(titleKey)
-  progressEvents.value.unshift({
-    id: eventSequence.value,
-    title: translated === titleKey ? event : translated,
-    content: describePayload(event, payload),
-    timestamp: nowLabel(),
-    type: eventType(event, payload),
-  })
-  eventSequence.value += 1
+const syncGenerationBaseline = (items: GenerationTask[], batchId: number | null) => {
+  const current = items.find((item) => item.id === batchId) ?? null
+  generationRunBaseline = current ? { ...current } : null
 }
+
+const replaceBatch = (next: GenerationTask, options: { updateBaseline?: boolean } = {}) => {
+  const index = batches.value.findIndex((item) => item.id === next.id)
+  if (index >= 0) {
+    const updated = [...batches.value]
+    updated.splice(index, 1, next)
+    batches.value = updated
+  } else {
+    batches.value = [next, ...batches.value]
+  }
+  if (options.updateBaseline && selectedBatchId.value === next.id) {
+    generationRunBaseline = { ...next }
+  }
+}
+
+const upsertImagePayload = (payload: Record<string, unknown>) => {
+  // 页码在不同项目里会重复，图片必须按页面主键匹配。
+  const page = pages.value.find((item) => item.page_id === Number(payload.page_id))
+  if (page === undefined) {
+    return
+  }
+  const image = payload as unknown as GeneratedImage
+  const index = page.images.findIndex((item) => item.id === image.id)
+  if (index >= 0) {
+    page.images.splice(index, 1, image)
+  } else {
+    page.images.unshift(image)
+  }
+}
+
+const generationJob = useJob(
+  'generation_task',
+  computed(() => selectedBatch.value?.id ?? null),
+  {
+    enabled: generationBatchActive,
+    reducer: reduceImageGenerationEvent,
+    initialState: () =>
+      createImageGenerationRunState(
+        generationRunBaseline && generationRunBaseline.id === selectedBatch.value?.id
+          ? generationRunBaseline
+          : null,
+      ),
+    onEvent: (event, job, runState) => {
+      if (!job) return
+      const targetId = job.target_id
+      const current = batches.value.find((item) => item.id === targetId)
+      if (!current) return
+      if (event.type === 'status' && isTerminalJobStatus(event.data.status)) {
+        // 后端先发终态 status 再发 done；等待 done 到达后再切换终态并回读完整页面与批次，
+        // 避免提前关闭 generationBatchActive 导致 EventSource 在 done 前断连。
+        const completedCandidates = Math.max(
+          current.progress?.completed_candidates ?? 0,
+          runState.completedCandidates,
+        )
+        replaceBatch({
+          ...current,
+          progress:
+            current.progress || runState.totalCandidates > 0 || completedCandidates > 0
+              ? {
+                  completed_candidates: completedCandidates,
+                  images_count: Math.max(current.progress?.images_count ?? 0, runState.images.length),
+                  latest_image_id:
+                    runState.images.at(-1)?.id ?? current.progress?.latest_image_id ?? null,
+                  active_runs: current.progress?.active_runs ?? 1,
+                }
+              : current.progress,
+        })
+        return
+      }
+      if (event.type === 'progress' || event.type === 'status' || event.type === 'error') {
+        const updated = applyImageGenerationRunToBatch(current, runState)
+        replaceBatch(updated)
+        if (
+          viewMounted &&
+          selectedBatchId.value === targetId &&
+          event.type === 'progress' &&
+          event.data.stage === 'image' &&
+          event.data.image &&
+          typeof event.data.image === 'object'
+        ) {
+          upsertImagePayload(event.data.image as Record<string, unknown>)
+        }
+        const isRecoveryGuard =
+          event.type === 'error' && GENERATION_RECOVERY_GUARD_CODES.has(event.data.error_code)
+        if (!isRecoveryGuard) {
+          syncGenerationActivity(updated, pages.value.length, job.id)
+        }
+      }
+    },
+    onDone: async (doneJob, runState) => {
+      const targetId = doneJob.target_id
+      const token = batchLoadToken
+      const current = batches.value.find((item) => item.id === targetId)
+      if (current) {
+        replaceBatch(applyImageGenerationRunToBatch(current, runState))
+      }
+      let refreshed: GenerationTask | null = null
+      try {
+        refreshed = await getGenerationBatch(targetId)
+        syncGenerationActivity(refreshed, pages.value.length, doneJob.id)
+      } catch {
+        // 回读失败时保留已归约的终态，随后由常规刷新补齐。
+      }
+      if (!viewMounted || token !== batchLoadToken || selectedBatchId.value !== targetId) return
+      if (refreshed !== null) {
+        replaceBatch(refreshed, { updateBaseline: true })
+      }
+      await Promise.all([loadPages({ silent: true }), loadBatches()])
+      const errorCode = doneJob.error_code ?? runState.errorCode
+      if (doneJob.status === 'failed' && errorCode && GENERATION_RECOVERY_GUARD_CODES.has(errorCode)) {
+        const key = `backendErrors.${errorCode}`
+        const translated = t(key)
+        ElMessage.warning(translated !== key ? translated : t('imageGeneration.errors.continueFailed'))
+        return
+      }
+      if (doneJob.status === 'suspended' || refreshed?.status === 'suspended') {
+        ElMessage.warning(t('imageGeneration.messages.suspended'))
+        return
+      }
+      activeGenerationTab.value = 'results'
+      if (doneJob.status === 'failed' || refreshed?.status === 'failed' || runState.failedPages > 0) {
+        ElMessage.warning(t('imageGeneration.messages.generatedWithFailures'))
+      } else {
+        ElMessage.success(t('imageGeneration.messages.generated'))
+      }
+    },
+    onError: (error) => {
+      if (viewMounted && generationBatchActive.value) {
+        ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.generateFailed')))
+      }
+    },
+  },
+)
+
+const progressEvents = computed<ProgressEvent[]>(() => {
+  const entries = generationJob.state.value.timeline
+  const timestamp = nowLabel()
+  return [...entries].reverse().map((entry, idx) => {
+    const titleKey = `imageGeneration.events.${
+      entry.kind === 'done' && generationHasFailures(entry.payload) ? 'doneWithFailures' : entry.kind
+    }`
+    const translated = t(titleKey)
+    return {
+      id: entry.seq > 0 ? entry.seq * 10 + idx : idx + 1,
+      title: translated === titleKey ? entry.kind : translated,
+      content: describePayload(entry.kind, entry.payload),
+      timestamp,
+      type: eventType(entry.kind, entry.payload),
+    }
+  })
+})
 
 const streamPayload = () => ({
   width: generationForm.width,
@@ -659,89 +797,9 @@ const loadPages = async ({ silent = false, isCurrent = () => true }: { silent?: 
   }
 }
 
-const batchProgressSignature = (batch: GenerationTask) => JSON.stringify([
-  batch.status, batch.progress?.completed_candidates, batch.progress?.images_count, batch.progress?.latest_image_id,
-])
-
-const stopExternalBatchPolling = () => {
-  externalBatchPollToken += 1
-  if (externalBatchPollTimer !== null) clearTimeout(externalBatchPollTimer)
-  externalBatchPollTimer = null
-  externalBatchPoll = null
-}
-
-const externalBatchPollCurrent = (context: ExternalBatchPoll) => viewMounted &&
-  context.token === externalBatchPollToken && context.projectId === selectedProjectId.value &&
-  context.scriptTaskId === selectedTaskId.value && context.batchId === selectedBatchId.value && !visibleGenerationRunning.value
-
-// 无本页 SSE 时只轮询摘要；旧后端最多每 30 秒拉一次完整页面，避免反复传输长篇 Prompt。
-const pollExternalBatch = async () => {
-  const context = externalBatchPoll
-  if (context === null || context.inFlight || !externalBatchPollCurrent(context)) return
-  if (externalBatchPollTimer !== null) clearTimeout(externalBatchPollTimer)
-  externalBatchPollTimer = null
-  context.inFlight = true
-  let keepPolling = true
-  let nextDelay = 5000
-  try {
-    const items = await listGenerationBatches(context.scriptTaskId)
-    if (!externalBatchPollCurrent(context)) return
-    const next = items.find(item => item.id === context.batchId && item.project_id === context.projectId)
-    if (!next) { keepPolling = false; return }
-    context.hasProgress = Boolean(next.progress)
-    const now = Date.now()
-    const signature = batchProgressSignature(next)
-    if (signature !== context.signature || (!next.progress && now - context.lastPagesAt >= 30000)) {
-      if (loadingPages.value) return
-      const loaded = await loadPages({ silent: true, isCurrent: () => externalBatchPollCurrent(context) })
-      if (!externalBatchPollCurrent(context)) return
-      if (!loaded) { nextDelay = 30000; return }
-      context.signature = signature
-      context.lastPagesAt = now
-    }
-    batches.value = batches.value.map(item => item.id === next.id ? next : item)
-    syncGenerationActivity(next, pages.value.length)
-    if (next.status === 'suspended') {
-      context.pausedAt ??= now
-      // 已知当前请求未结束时持续跟进；只有旧后端无法确认活动请求时才限制收尾窗口。
-      keepPolling = next.progress ? next.progress.active_runs > 0 : now - context.pausedAt < 90000
-    } else {
-      context.pausedAt = null
-      keepPolling = ['pending', 'running'].includes(next.status)
-    }
-  } catch {
-    // 短暂断网时保留已显示的候选；后台刷新不连续弹错，降低频率后重试。
-    nextDelay = 30000
-  } finally {
-    context.inFlight = false
-    if (externalBatchPollCurrent(context)) {
-      if (context.pausedAt !== null && Date.now() - context.pausedAt >= 90000) {
-        if (!context.hasProgress) keepPolling = false
-        // 慢任务或远端孤儿请求可持续存在，暂停较久后降低只读查询频率。
-        else nextDelay = Math.max(nextDelay, 15000)
-      }
-      if (keepPolling) externalBatchPollTimer = setTimeout(() => void pollExternalBatch(), nextDelay)
-      else stopExternalBatchPolling()
-    }
-  }
-}
-
-const startExternalBatchPolling = (force = false) => {
-  stopExternalBatchPolling()
-  const batch = selectedBatch.value
-  if (!viewMounted || visibleGenerationRunning.value || selectedProjectId.value === null || selectedTaskId.value === null || batch === null) return
-  if (!force && !(['pending', 'running'].includes(batch.status) || (batch.status === 'suspended' && (!batch.progress || batch.progress.active_runs > 0)))) return
-  externalBatchPoll = {
-    projectId: selectedProjectId.value, scriptTaskId: selectedTaskId.value, batchId: batch.id,
-    token: externalBatchPollToken, signature: batchProgressSignature(batch), lastPagesAt: Date.now(),
-    pausedAt: batch.status === 'suspended' ? Date.now() : null, hasProgress: Boolean(batch.progress), inFlight: false,
-  }
-  externalBatchPollTimer = setTimeout(() => void pollExternalBatch(), 5000)
-}
-
-const refreshExternalBatchOnFocus = () => {
-  startExternalBatchPolling(true)
-  void pollExternalBatch()
+const refreshOnFocus = () => {
+  if (!viewMounted || selectedProjectId.value === null || selectedTaskId.value === null) return
+  void loadBatches()
 }
 
 let consistencyRunBaseline: ConsistencyEvaluationTask | null = null
@@ -858,6 +916,8 @@ const loadBatches = async () => {
   const projectId = selectedProjectId.value
   const token = ++batchLoadToken
   if (taskId === null) {
+    generationJob.stop()
+    generationRunBaseline = null
     batches.value = []
     selectedBatchId.value = null
     clearConsistencyState()
@@ -865,7 +925,14 @@ const loadBatches = async () => {
   }
   const previous = selectedBatchId.value
   try {
-    const items = await listGenerationBatches(taskId)
+    const [items] = await Promise.all([
+      listGenerationBatches(taskId),
+      projectId !== null
+        ? jobsStore
+            .fetchActiveJobs({ projectId, targetType: 'generation_task' })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ])
     if (token !== batchLoadToken || taskId !== selectedTaskId.value || projectId !== selectedProjectId.value) return
     batches.value = items
     const requested = queryId(route.query.batch_id)
@@ -875,11 +942,16 @@ const loadBatches = async () => {
       ? previous
       : (batches.value[0]?.id ?? null)
     selectedBatchId.value = next
+    syncGenerationBaseline(items, next)
     syncContextQuery()
-    for (const batch of items) syncGenerationActivity(batch, pages.value.length)
+    for (const batch of items) {
+      const activeJob = jobsStore.getActiveJobForTarget('generation_task', batch.id)
+      syncGenerationActivity(batch, pages.value.length, activeJob?.id)
+    }
     if (next === previous) await loadConsistencyState()
   } catch (error) {
     if (token !== batchLoadToken) return
+    generationRunBaseline = null
     batches.value = []
     selectedBatchId.value = null
     clearConsistencyState()
@@ -900,107 +972,43 @@ const refreshAll = async () => {
   }
 }
 
-const upsertImage = (context: GenerationContext, payload: Record<string, unknown>) => {
-  if (!generationContextVisible(context)) return
-  // 页码在不同项目里会重复，图片必须按页面主键匹配。
-  const page = pages.value.find((item) => item.page_id === Number(payload.page_id))
-  if (page === undefined) {
-    return
-  }
-  const image = payload as unknown as GeneratedImage
-  const index = page.images.findIndex((item) => item.id === image.id)
-  if (index >= 0) {
-    page.images.splice(index, 1, image)
-  } else {
-    page.images.unshift(image)
-  }
-}
-
-const streamCallbacks = (context: GenerationContext, failureKey: string): ImageGenerationStreamCallbacks => ({
-  onEvent: (event, payload) => {
-    if (event === 'start') {
-      if (typeof payload.batch_size === 'number') { context.total = payload.batch_size; context.completed = 0 }
-      const batchId = queryId(payload.task_id)
-      if (batchId !== null) {
-        context.batchId = batchId
-        currentGenerationTaskId.value = batchId
-        if (viewMounted && selectedProjectId.value === context.projectId && selectedTaskId.value === context.scriptTaskId) {
-          selectedBatchId.value = batchId
-          void loadBatches()
-        }
-      }
-    }
-    if (event === 'image') context.completed += 1
-    if (context.batchId !== null) {
-      activityCenter.upsertActivity({
-        id: `image-generation-${context.batchId}`, kind: 'imageGeneration', label: `#${context.batchId} · ${context.completed}/${context.total}`,
-        status: event === 'done' ? (generationHasFailures(payload) ? 'failed' : 'succeeded') : event === 'suspended' ? 'suspended' : event === 'error' ? 'failed' : 'running',
-        progress: context.total > 0 ? Math.min(100, context.completed / context.total * 100) : null,
-        route: `/image-generation?project_id=${context.projectId}&script_task_id=${context.scriptTaskId}&batch_id=${context.batchId}&tab=results`,
-        projectId: context.projectId, scriptTaskId: context.scriptTaskId, batchId: context.batchId, updatedAt: new Date().toISOString(),
-      })
-    }
-    if (!generationContextVisible(context)) return
-    addProgressEvent(event, payload)
-    if (event === 'image') upsertImage(context, payload)
-    if (event === 'done' || event === 'suspended') {
-      void loadPages()
-      void loadBatches()
-      if (event === 'done') {
-        activeGenerationTab.value = 'results'
-        if (generationHasFailures(payload)) {
-          ElMessage.warning(t('imageGeneration.messages.generatedWithFailures'))
-        } else ElMessage.success(t('imageGeneration.messages.generated'))
-      } else ElMessage.warning(t('imageGeneration.messages.suspended'))
-    }
-  },
-  onError: (error) => {
-    // 排他锁或恢复保护只拒绝本次继续，不代表原批次生成失败，也没有重新提交外部请求。
-    if (['image_generation.batch_busy', 'image_generation.batch_recovery_unavailable', 'image_generation.batch_recovery_unsupported'].includes(error.code ?? '')) {
-      if (generationContextVisible(context)) {
-        const message = apiErrorMessage(error, t, t(failureKey))
-        addProgressEvent(error.code === 'image_generation.batch_busy' ? 'busy' : 'recovery_blocked', { code: error.code, message })
-        ElMessage.warning(message)
-      }
+const submitGenerationJob = async (
+  action: 'generate' | 'continue',
+  projectId: number,
+  scriptTaskId: number,
+  submit: () => Promise<{ job: import('@/api/jobs').BackgroundJob; task: GenerationTask }>,
+) => {
+  const failureKey =
+    action === 'continue'
+      ? 'imageGeneration.errors.continueFailed'
+      : 'imageGeneration.errors.generateFailed'
+  const token = batchLoadToken
+  submittingAction.value = action
+  lastGenerationAction.value = action
+  activeGenerationTab.value = 'results'
+  try {
+    const { job, task } = await submit()
+    jobsStore.upsertJob(job)
+    syncGenerationActivity(task, pages.value.length, job.id)
+    if (
+      !viewMounted ||
+      token !== batchLoadToken ||
+      projectId !== selectedProjectId.value ||
+      scriptTaskId !== selectedTaskId.value
+    ) {
       return
     }
-    if (context.batchId !== null) {
-      activityCenter.upsertActivity({
-        id: `image-generation-${context.batchId}`, kind: 'imageGeneration', label: `#${context.batchId}`, status: 'failed', progress: null,
-        route: `/image-generation?project_id=${context.projectId}&script_task_id=${context.scriptTaskId}&batch_id=${context.batchId}&tab=results`,
-        projectId: context.projectId, scriptTaskId: context.scriptTaskId, batchId: context.batchId, updatedAt: new Date().toISOString(),
-      })
-    }
-    if (!generationContextVisible(context)) return
-    const message = apiErrorMessage(error, t, t(failureKey))
-    addProgressEvent('error', { code: error.code, message })
-    ElMessage.error(message)
-  },
-})
-
-const executeGeneration = async (context: GenerationContext, operation: (callbacks: ImageGenerationStreamCallbacks) => Promise<void>, continuingBatch = false) => {
-  runningGeneration.value = context
-  currentGenerationTaskId.value = context.batchId
-  progressEvents.value = []
-  activeGenerationTab.value = 'results'
-  generating.value = !continuingBatch
-  continuing.value = continuingBatch
-  const failureKey = continuingBatch ? 'imageGeneration.errors.continueFailed' : 'imageGeneration.errors.generateFailed'
-  try {
-    await operation(streamCallbacks(context, failureKey))
-    const items = await listGenerationBatches(context.scriptTaskId)
-    for (const item of items) syncGenerationActivity(item, context.total)
-    if (generationContextVisible(context)) await Promise.all([loadPages(), loadBatches()])
+    batchLocationUnavailable.value = false
+    selectedBatchId.value = task.id
+    replaceBatch(task, { updateBaseline: true })
+    syncContextQuery()
+    generationJob.attach(job)
   } catch (error) {
-    if (generationContextVisible(context)) ElMessage.error(apiErrorMessage(error, t, t(failureKey)))
-  } finally {
-    if (runningGeneration.value === context) {
-      generating.value = false
-      continuing.value = false
-      suspending.value = false
-      runningGeneration.value = null
-      currentGenerationTaskId.value = null
+    if (viewMounted && projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
+      ElMessage.error(apiErrorMessage(error, t, t(failureKey)))
     }
+  } finally {
+    submittingAction.value = null
   }
 }
 
@@ -1014,10 +1022,13 @@ const generateBatch = async () => {
     return
   }
   if (selectedProjectId.value === null) return
+  const projectId = selectedProjectId.value
+  const scriptTaskId = selectedTaskId.value
   const pageIds = targetPages.value.map(page => page.page_id)
-  const context = reactive({ projectId: selectedProjectId.value, scriptTaskId: selectedTaskId.value, batchId: null as number | null, completed: 0, total: pageIds.length * generationForm.candidates_per_page })
   const payload = { ...streamPayload(), page_ids: pageIds }
-  await executeGeneration(context, (callbacks) => streamGenerateImagesForTask(context.scriptTaskId, payload, callbacks))
+  await submitGenerationJob('generate', projectId, scriptTaskId, () =>
+    generateImagesForTask(scriptTaskId, payload),
+  )
 }
 
 const continueBatch = async () => {
@@ -1040,9 +1051,10 @@ const continueBatch = async () => {
     return
   }
   if (batch.script_task_id === null) return
-  const context = reactive({ projectId: batch.project_id, scriptTaskId: batch.script_task_id, batchId: batch.id as number | null, completed: 0, total: Math.max(0, (batch.batch_size ?? pages.value.length * batch.candidate_count) - (batch.progress?.completed_candidates ?? 0)) })
   const payload = continuationPayload(batch)
-  await executeGeneration(context, (callbacks) => streamContinueImagesForBatch(batch.id, payload, callbacks), true)
+  await submitGenerationJob('continue', batch.project_id, batch.script_task_id, () =>
+    continueImagesForBatch(batch.id, payload),
+  )
 }
 
 const evaluateConsistency = async () => {
@@ -1141,30 +1153,54 @@ const generatePage = async (page: ImageGenerationPage) => {
     return
   }
   if (selectedProjectId.value === null || selectedTaskId.value === null) return
-  const context = reactive({ projectId: selectedProjectId.value, scriptTaskId: selectedTaskId.value, batchId: null as number | null, completed: 0, total: generationForm.candidates_per_page })
+  const projectId = selectedProjectId.value
+  const scriptTaskId = selectedTaskId.value
   const payload = streamPayload()
-  await executeGeneration(context, (callbacks) => streamGenerateImagesForPage(page.page_id, payload, callbacks))
+  await submitGenerationJob('generate', projectId, scriptTaskId, () =>
+    generateImagesForPage(page.page_id, payload),
+  )
 }
 
 const suspendGeneration = async () => {
-  const taskId = visibleGenerationRunning.value ? runningGeneration.value?.batchId ?? null : (selectedBatch.value?.status === 'running' ? selectedBatch.value.id : null)
-  if (taskId === null) {
+  const batch = selectedBatch.value
+  if (batch === null || !generationBatchActive.value) {
     ElMessage.warning(t('imageGeneration.errors.noCurrentTask'))
     return
   }
   const projectId = selectedProjectId.value
   const scriptTaskId = selectedTaskId.value
+  const token = batchLoadToken
   suspending.value = true
   try {
-    await suspendImageGenerationTask(taskId)
-    if (projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
-      ElMessage.info(t('imageGeneration.messages.suspendRequested'))
-      await loadBatches()
+    if (!generationJob.job.value && projectId !== null) {
+      await jobsStore
+        .fetchActiveJobs({ projectId, targetType: 'generation_task' })
+        .catch(() => [])
     }
-  } catch {
-    ElMessage.error(t('imageGeneration.errors.suspendFailed'))
+    const updatedJob = await generationJob.suspend()
+    if (updatedJob === null) {
+      if (viewMounted && projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
+        ElMessage.warning(t('imageGeneration.errors.noCurrentTask'))
+      }
+      return
+    }
+    if (updatedJob.status === 'suspended') {
+      const refreshed = await getGenerationBatch(batch.id)
+      syncGenerationActivity(refreshed, pages.value.length, updatedJob.id)
+      if (viewMounted && token === batchLoadToken && selectedBatchId.value === batch.id) {
+        replaceBatch(refreshed, { updateBaseline: true })
+        ElMessage.info(t('imageGeneration.messages.suspended'))
+      }
+      return
+    }
+    if (viewMounted && projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
+      ElMessage.info(t('imageGeneration.messages.suspendRequested'))
+    }
+  } catch (error) {
+    if (viewMounted) {
+      ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.suspendFailed')))
+    }
   } finally {
-    // 刷新或第二个标签页可能没有本地 SSE，不能依赖流结束来清除请求加载状态。
     suspending.value = false
   }
 }
@@ -1262,7 +1298,7 @@ const openPromote = async (image: GeneratedImage) => {
   } catch (error) { ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.promoteFailed'))) }
 }
 
-const syncGenerationActivity = (batch: GenerationTask, pageCount: number) => {
+const syncGenerationActivity = (batch: GenerationTask, pageCount: number, jobId?: number) => {
   const total = Math.max(1, batch.progress ? batch.batch_size : pageCount)
   const completed = batch.status === 'succeeded' ? total : batch.progress?.completed_candidates ?? (selectedBatchId.value === batch.id ? generatedPageCount.value : 0)
   activityCenter.upsertActivity({
@@ -1271,8 +1307,9 @@ const syncGenerationActivity = (batch: GenerationTask, pageCount: number) => {
     label: batchLabel(batch),
     status: normalizeActivityStatus(batch.status),
     progress: batch.status === 'running' && completed === 0 ? null : (completed / total) * 100,
-    route: `/image-generation?project_id=${batch.project_id}&script_task_id=${batch.script_task_id ?? ''}&batch_id=${batch.id}&tab=${batch.status === 'succeeded' ? 'results' : 'generate'}`,
+    route: `/image-generation?project_id=${batch.project_id}&script_task_id=${batch.script_task_id ?? ''}&batch_id=${batch.id}&tab=results`,
     projectId: batch.project_id,
+    jobId: jobId ?? (generationJob.job.value?.target_id === batch.id ? generationJob.job.value.id : undefined),
     scriptTaskId: batch.script_task_id ?? undefined,
     batchId: batch.id,
     updatedAt: batch.updated_at,
@@ -1368,7 +1405,7 @@ const applyRouteContext = () => {
     return
   }
   const batchId = queryId(route.query.batch_id)
-  if (batchId !== null && selectedTaskId.value !== null && !batches.value.some((item) => item.id === batchId) && runningGeneration.value?.batchId !== batchId) {
+  if (batchId !== null && selectedTaskId.value !== null && !batches.value.some((item) => item.id === batchId)) {
     batchLocationUnavailable.value = true
     selectedBatchId.value = null
     pages.value = []
@@ -1391,11 +1428,12 @@ watch(selectedProjectId, () => {
   batchLocationUnavailable.value = false
   ++pageLoadToken
   ++batchLoadToken
+  generationJob.stop()
+  generationRunBaseline = null
   tasks.value = []
   pages.value = []
   batches.value = []
   selectedBatchId.value = null
-  progressEvents.value = []
   if (queryId(route.query.project_id) !== selectedProjectId.value) {
     void router.replace({ query: { ...route.query, project_id: selectedProjectId.value?.toString(), script_task_id: undefined, batch_id: undefined, evaluation_task_id: undefined } })
   }
@@ -1411,8 +1449,9 @@ watch(selectedTaskId, () => {
   batchLocationUnavailable.value = false
   ++pageLoadToken
   ++batchLoadToken
+  generationJob.stop()
+  generationRunBaseline = null
   pages.value = []
-  progressEvents.value = []
   batches.value = []
   selectedBatchId.value = queryId(route.query.script_task_id) === selectedTaskId.value ? queryId(route.query.batch_id) : null
   syncContextQuery()
@@ -1425,6 +1464,7 @@ watch(selectedTaskId, () => {
 watch([selectedBatchId, () => selectedBatch.value?.id ?? null], () => {
   if (selectedBatchId.value !== null && queryId(route.query.batch_id) !== selectedBatchId.value) batchLocationUnavailable.value = false
   const batch = selectedBatch.value
+  syncGenerationBaseline(batches.value, selectedBatchId.value)
   if (batch !== null) {
     if (batch.tool_preset_id !== null) selectedWorkflowId.value = batch.tool_preset_id
     if (batch.seed_strategy !== null) generationForm.seed_strategy = batch.seed_strategy
@@ -1466,25 +1506,24 @@ watch([() => filteredPages.value.length, pageTablePageSize], () => {
 
 watch([selectedBatch, generatedPageCount], () => { if (selectedBatch.value) syncGenerationActivity(selectedBatch.value, pages.value.length) })
 watch(consistencyTask, syncConsistencyActivity, { deep: true })
-watch([selectedProjectId, selectedTaskId, selectedBatchId, () => selectedBatch.value?.status, visibleGenerationRunning], () => startExternalBatchPolling())
 
 onMounted(async () => {
   const requestedProject = queryId(route.query.project_id)
   if (requestedProject !== null) selectedProjectId.value = requestedProject
   await refreshAll()
   applyRouteContext()
-  if (typeof window !== 'undefined') window.addEventListener('focus', refreshExternalBatchOnFocus)
+  if (typeof window !== 'undefined') window.addEventListener('focus', refreshOnFocus)
 })
 
 onBeforeUnmount(() => {
   viewMounted = false
   closeQuickPicker()
-  stopExternalBatchPolling()
-  if (typeof window !== 'undefined') window.removeEventListener('focus', refreshExternalBatchOnFocus)
+  if (typeof window !== 'undefined') window.removeEventListener('focus', refreshOnFocus)
   ++projectLoadToken
   ++pageLoadToken
   ++batchLoadToken
   consistencyLoadToken += 1
+  generationJob.stop()
   consistencyJob.stop()
 })
 </script>
@@ -1504,7 +1543,7 @@ onBeforeUnmount(() => {
       <div class="generation-actions">
         <el-button class="ai-gradient-button" type="primary" :icon="Picture" :loading="visibleGenerationRunning && generating" :disabled="!canGenerate" @click="generateBatch">{{ t('imageGeneration.actions.generate') }}</el-button>
         <el-button v-if="batchCanContinue" type="primary" plain :icon="Picture" :loading="visibleGenerationRunning && continuing" :disabled="!canContinueGeneration" @click="continueBatch">{{ t('imageGeneration.actions.continue') }}</el-button>
-        <el-button v-if="visibleGenerationRunning || selectedBatch?.status === 'running'" type="warning" :icon="VideoPause" :loading="suspending" :disabled="suspending || (visibleGenerationRunning && runningGeneration?.batchId === null)" @click="suspendGeneration">{{ t('imageGeneration.actions.suspend') }}</el-button>
+        <el-button v-if="generationBatchActive" type="warning" :icon="VideoPause" :loading="suspending" :disabled="suspending" @click="suspendGeneration">{{ t('imageGeneration.actions.suspend') }}</el-button>
         <el-button @click="progressDrawerOpen = true">{{ t('imageGeneration.progress.title') }}</el-button>
       </div>
     </div>
@@ -1610,7 +1649,7 @@ onBeforeUnmount(() => {
 
       <el-drawer v-model="progressDrawerOpen" :title="t('imageGeneration.progress.title')" direction="rtl" size="min(480px, 96vw)" append-to-body>
         <el-empty
-          v-if="progressEvents.length === 0 || (runningGeneration !== null && !generationContextVisible(runningGeneration))"
+          v-if="progressEvents.length === 0"
           :description="t('imageGeneration.progress.empty')"
         />
         <el-timeline v-else>

@@ -17,14 +17,25 @@ from backend.main import app, health
 from backend.db.engine import get_engine
 
 paths = {route.path for route in app.routes}
-assert '/api/image-specs/script-tasks/{task_id}/compile/stream' in paths
+assert '/api/image-specs/script-tasks/{task_id}/compile' in paths
+assert '/api/image-specs/script-tasks/{task_id}/compile/stream' not in paths
+assert '/api/image-specs/compilations/{compilation_id}' in paths
 assert '/api/image-specs/presets' in paths
 assert '/api/visual-settings/projects/{project_id}/assets/upload' in paths
 assert '/api/visual-settings/configurations/{kind}/{item_id}/status' in paths
 assert '/api/visual-settings/assets/{asset_id}/status' in paths
 assert '/api/image-generation/runs/{run_id}' in paths
 assert '/api/image-generation/script-tasks/{task_id}/batches' in paths
-assert '/api/image-generation/batches/{batch_task_id}/continue/stream' in paths
+assert '/api/image-generation/batches/{batch_task_id}' in paths
+assert '/api/image-generation/script-tasks/{task_id}/generate' in paths
+assert '/api/image-generation/script-tasks/{task_id}/continue' in paths
+assert '/api/image-generation/batches/{batch_task_id}/continue' in paths
+assert '/api/image-generation/pages/{page_id}/generate' in paths
+assert '/api/image-generation/script-tasks/{task_id}/generate/stream' not in paths
+assert '/api/image-generation/script-tasks/{task_id}/continue/stream' not in paths
+assert '/api/image-generation/batches/{batch_task_id}/continue/stream' not in paths
+assert '/api/image-generation/pages/{page_id}/generate/stream' not in paths
+assert '/api/image-generation/tasks/{task_id}/suspend' not in paths
 assert '/api/consistency-evaluations/batches/{batch_task_id}/readiness' in paths
 assert '/api/consistency-evaluations/batches/{batch_task_id}' in paths
 assert '/api/consistency-evaluations/tracks/{track_id}/adopt' in paths
@@ -88,6 +99,11 @@ async def smoke():
         } <= reference_task_columns
         assert 'heartbeat_at' not in reference_task_columns
         assert 'style_profile_id' not in reference_task_columns
+        generation_task_columns = {
+            item['name'] for item in inspector.get_columns('generation_task')
+        }
+        assert 'heartbeat_at' not in generation_task_columns
+        assert 'error_code' in generation_task_columns
 
 asyncio.run(smoke())
 """

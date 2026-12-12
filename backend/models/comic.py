@@ -869,12 +869,8 @@ class GenerationTask(TimestampMixin, Base):
         default=GenerationTaskStatus.PENDING,
     )
     batch_size: Mapped[int] = mapped_column(Integer, default=1)
+    error_code: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # 由当前应用进程的后台线程定期刷新，用来识别异常退出后遗留的 running 任务。
-    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(
-        AwareUTCDateTime(),
-        nullable=True,
-    )
 
     project: Mapped["ComicProject"] = relationship(back_populates="tasks")
     page: Mapped[Optional["ComicPage"]] = relationship(back_populates="tasks")

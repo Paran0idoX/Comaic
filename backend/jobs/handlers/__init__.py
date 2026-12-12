@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from backend.jobs.handlers.consistency_evaluation import ConsistencyEvaluationHandler
+from backend.jobs.handlers.image_generation import ImageGenerationHandler
+from backend.jobs.handlers.image_spec_compile import ImageSpecCompileHandler
 from backend.jobs.handlers.reference_generation import ReferenceGenerationHandler
 from backend.jobs.registry import JobRegistry
 
@@ -12,10 +14,14 @@ def register_builtin_handlers(registry: JobRegistry) -> None:
 
     registry.register(ReferenceGenerationHandler())
     registry.register(ConsistencyEvaluationHandler())
+    registry.register(ImageSpecCompileHandler())
+    registry.register(ImageGenerationHandler())
 
 
 __all__ = [
     "ConsistencyEvaluationHandler",
+    "ImageGenerationHandler",
+    "ImageSpecCompileHandler",
     "ReferenceGenerationHandler",
     "register_builtin_handlers",
 ]

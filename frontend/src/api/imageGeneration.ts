@@ -1,6 +1,6 @@
 import type { ScriptTask } from './scripts'
-import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
 import { request } from './http'
+import type { BackgroundJob } from './jobs'
 
 export type ImageGenerationTool = {
   id: number
@@ -11,8 +11,27 @@ export type ImageGenerationTool = {
   comfy_base_url: string | null
   workflow_json: string | null
   is_default: boolean
-  capabilities: { features?: string[]; limits?: Record<string, number>; reference_images?: { max_images: number; label_format: 'image_N' | 'picture_N' | 'bracket_N'; requires_canvas: boolean; transport: 'none' | 'multipart' | 'json_data_url'; edit_endpoint_path?: string | null; image_field_name: string } }
-  bindings: { schema_version?: number; bindings?: Array<{ source: string; node_id: string; input_name: string }>; reference_slots?: Array<{ node_id: string; input_name: string; disconnect: Array<{ node_id: string; input_name: string }> }> }
+  capabilities: {
+    features?: string[]
+    limits?: Record<string, number>
+    reference_images?: {
+      max_images: number
+      label_format: 'image_N' | 'picture_N' | 'bracket_N'
+      requires_canvas: boolean
+      transport: 'none' | 'multipart' | 'json_data_url'
+      edit_endpoint_path?: string | null
+      image_field_name: string
+    }
+  }
+  bindings: {
+    schema_version?: number
+    bindings?: Array<{ source: string; node_id: string; input_name: string }>
+    reference_slots?: Array<{
+      node_id: string
+      input_name: string
+      disconnect: Array<{ node_id: string; input_name: string }>
+    }>
+  }
   api_base_url: string | null
   endpoint_path: string | null
   api_key: string | null
@@ -132,6 +151,7 @@ export type GenerationTask = {
   comfy_prompt_id: string | null
   status: string
   batch_size: number
+  error_code?: string | null
   error_message: string | null
   created_at: string
   updated_at: string
@@ -143,14 +163,9 @@ export type GenerationTask = {
   } | null
 }
 
-type SseEvent = {
-  event: string
-  data: string
-}
-
-export type ImageGenerationStreamCallbacks = {
-  onEvent: (event: string, payload: Record<string, unknown>) => void
-  onError: (error: ApiError) => void
+export type GenerationTaskJobResponse = {
+  job: BackgroundJob
+  task: GenerationTask
 }
 
 export const listImageGenerationTools = async (): Promise<ImageGenerationTool[]> => {
@@ -200,10 +215,8 @@ export const listGenerationBatches = async (taskId: number): Promise<GenerationT
   return result.items
 }
 
-export const suspendImageGenerationTask = (taskId: number): Promise<GenerationTask> =>
-  request<GenerationTask>(`/api/image-generation/tasks/${taskId}/suspend`, {
-    method: 'POST',
-  })
+export const getGenerationBatch = (batchTaskId: number): Promise<GenerationTask> =>
+  request<GenerationTask>(`/api/image-generation/batches/${batchTaskId}`)
 
 export const selectGeneratedImage = (
   pageId: number,
@@ -216,124 +229,40 @@ export const selectGeneratedImage = (
 export const getGenerationRun = (runId: number): Promise<GenerationRun> =>
   request<GenerationRun>(`/api/image-generation/runs/${runId}`)
 
-export const streamGenerateImagesForTask = (
+export const generateImagesForTask = (
   taskId: number,
   payload: GenerateImagesPayload,
-  callbacks: ImageGenerationStreamCallbacks,
-): Promise<void> =>
-  streamSse(`/api/image-generation/script-tasks/${taskId}/generate/stream`, payload, callbacks)
-
-export const streamContinueImagesForTask = (
-  taskId: number,
-  payload: GenerateImagesPayload,
-  callbacks: ImageGenerationStreamCallbacks,
-): Promise<void> =>
-  streamSse(`/api/image-generation/script-tasks/${taskId}/continue/stream`, payload, callbacks)
-
-export const streamContinueImagesForBatch = (
-  batchTaskId: number,
-  payload: GenerateImagesPayload,
-  callbacks: ImageGenerationStreamCallbacks,
-): Promise<void> =>
-  streamSse(`/api/image-generation/batches/${batchTaskId}/continue/stream`, payload, callbacks)
-
-export const streamGenerateImagesForPage = (
-  pageId: number,
-  payload: GenerateImagesPayload,
-  callbacks: ImageGenerationStreamCallbacks,
-): Promise<void> =>
-  streamSse(`/api/image-generation/pages/${pageId}/generate/stream`, payload, callbacks)
-
-const streamSse = async (
-  url: string,
-  payload: GenerateImagesPayload,
-  callbacks: ImageGenerationStreamCallbacks,
-): Promise<void> => {
-  const response = await fetch(url, {
+): Promise<GenerationTaskJobResponse> =>
+  request<GenerationTaskJobResponse>(`/api/image-generation/script-tasks/${taskId}/generate`, {
     method: 'POST',
-    headers: apiHeaders(),
     body: JSON.stringify(payload),
   })
 
-  if (!response.ok || response.body === null) {
-    throw await parseApiErrorResponse(response)
-  }
+export const continueImagesForTask = (
+  taskId: number,
+  payload: GenerateImagesPayload,
+): Promise<GenerationTaskJobResponse> =>
+  request<GenerationTaskJobResponse>(`/api/image-generation/script-tasks/${taskId}/continue`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
+export const continueImagesForBatch = (
+  batchTaskId: number,
+  payload: GenerateImagesPayload,
+): Promise<GenerationTaskJobResponse> =>
+  request<GenerationTaskJobResponse>(`/api/image-generation/batches/${batchTaskId}/continue`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 
-  const handleEvent = (event: SseEvent) => {
-    const parsedPayload = event.data ? JSON.parse(event.data) : {}
-    if (event.event === 'error') {
-      const backendError = normalizeBackendError(parsedPayload)
-      callbacks.onError(
-        new ApiError(backendError.message || 'Image generation stream error', {
-          code: backendError.code,
-          payload: parsedPayload,
-        }),
-      )
-      return
-    }
-    callbacks.onEvent(event.event, parsedPayload as Record<string, unknown>)
-  }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) {
-      break
-    }
-
-    buffer += decoder.decode(value, { stream: true })
-    const chunks = buffer.split(/\r?\n\r?\n/)
-    buffer = chunks.pop() ?? ''
-
-    for (const chunk of chunks) {
-      const event = parseSseChunk(chunk)
-      if (event !== null) {
-        handleEvent(event)
-      }
-    }
-  }
-
-  const tail = parseSseChunk(buffer)
-  if (tail !== null) {
-    handleEvent(tail)
-  }
-}
-
-const parseSseChunk = (chunk: string): SseEvent | null => {
-  const lines = chunk
-    .split('\n')
-    .map((line) => line.trimEnd())
-    .filter((line) => line.length > 0)
-
-  if (lines.length === 0) {
-    return null
-  }
-
-  let event = 'message'
-  const dataLines: string[] = []
-
-  for (const line of lines) {
-    if (line.startsWith(':')) {
-      continue
-    }
-    if (line.startsWith('event:')) {
-      event = line.slice('event:'.length).trim()
-    } else if (line.startsWith('data:')) {
-      dataLines.push(line.slice('data:'.length).trimStart())
-    }
-  }
-
-  if (dataLines.length === 0) {
-    return null
-  }
-
-  return {
-    event,
-    data: dataLines.join('\n'),
-  }
-}
+export const generateImagesForPage = (
+  pageId: number,
+  payload: GenerateImagesPayload,
+): Promise<GenerationTaskJobResponse> =>
+  request<GenerationTaskJobResponse>(`/api/image-generation/pages/${pageId}/generate`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 
 export type { ScriptTask }

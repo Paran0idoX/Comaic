@@ -61,7 +61,7 @@
 
 ## 5. ImageSpec 编译与失效机制
 
-核心文件：`backend/services/image_spec_service.py`、`backend/services/image_spec_compilers.py`。
+核心文件：`backend/services/image_spec_service.py`、`backend/services/image_spec_compilers.py`、`backend/jobs/handlers/image_spec_compile.py`。
 
 - **三类模型无关 Prompt**：统一使用 `ImagePromptType`（`tag`、`natural_language`、`hybrid`），**不得以具体图片模型、checkpoint 或模型家族做业务分支**。
   - 每页共享同一个 `ShotPlan`，分别生成 3 条 `ImageSpec`；同页同类型只保留 1 条当前有效规格。
@@ -77,4 +77,8 @@
 - **逐页来源 Hash 与局部失效**：
   - 脚本文本、绑定角色/场景、本页 `scene_conditions`、素材确认/撤回/版本/归属/造型关联/目录绑定/metadata 变化均进入逐页来源 Hash。
   - 变更仅使受影响页的准备过期并取消其旧最终选图，保留既有候选图，且不影响已冻结出图批次；再次准备时，来源 Hash 相同的页面复用已有 ShotPlan 与规格。
+- **后台执行与并发安全**：
+  - ImageSpec 编译通过 `backend/jobs` 的 `llm` 通道执行（`ImageSpecCompileHandler`）：`POST /api/image-specs/script-tasks/{id}/compile` 在单事务内校验脚本审查状态与预设、冻结页面快照与预设快照（严禁写入 API Key）、按 `active_key = "image_spec_compile:script_task:{task_id}"` 互斥建 Job 并返回 `202 { job, task }`（重复提交返回 `409 job.already_active` 且不残留孤儿编译记录）。
+  - 并发镜头规划（`plan_page_from_snapshot`）只操作不可变快照字典，绝不共享 SQLAlchemy `Session`；每页编译落库经 `ctx.db_if_lease_active` 打开独立短会话并检查 `run_token` 租约。
+  - 调用 `POST /api/jobs/{id}/suspend` 可在 `<1s` 内取消在途 LLM 规划任务并将编译状态置为 `suspended`，已完成页面保留供后续续跑；租约过期对账转为 `suspended`（`image_spec.compilation_interrupted`），不写入本地化原文。
 - **底模与采样器边界**：底模、LoRA、采样器完全交由 ComfyUI workflow 管理，不进入项目数据模型或资产角色枚举。

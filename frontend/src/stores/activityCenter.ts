@@ -2,8 +2,8 @@ import { computed, ref, unref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { getScriptTask } from '@/api/scripts'
 import { getReferenceTask } from '@/api/references'
-import { listGenerationBatches } from '@/api/imageGeneration'
-import { listImageSpecCompilations } from '@/api/imageSpecs'
+import { getGenerationBatch, listGenerationBatches } from '@/api/imageGeneration'
+import { getImageSpecCompilation, listImageSpecCompilations } from '@/api/imageSpecs'
 import { getConsistencyEvaluation } from '@/api/consistencyEvaluation'
 import { isActiveJobStatus } from '@/api/jobs'
 import { useJobsStore, type JobRecord } from '@/stores/jobs'
@@ -223,23 +223,72 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
         referenceSubjectId: activity.referenceSubjectId ?? result.reference_subject_id ?? undefined,
         entityType: activity.entityType ?? result.entity_type,
       }
-    } else if (activity.kind === 'imageGeneration' && ids.scriptTaskId && ids.batchId) {
-      if (!batches.has(ids.scriptTaskId)) {
-        batches.set(ids.scriptTaskId, listGenerationBatches(ids.scriptTaskId))
+    } else if (activity.kind === 'imageGeneration' && ids.batchId) {
+      let result: Awaited<ReturnType<typeof getGenerationBatch>> | undefined
+      if (ids.scriptTaskId) {
+        if (!batches.has(ids.scriptTaskId)) {
+          batches.set(ids.scriptTaskId, listGenerationBatches(ids.scriptTaskId))
+        }
+        result = (await batches.get(ids.scriptTaskId))?.find(
+          (item) => item.id === ids.batchId && (ids.projectId === null || item.project_id === ids.projectId),
+        )
+      } else {
+        result = await getGenerationBatch(ids.batchId)
+        if (ids.projectId !== null && result.project_id !== ids.projectId) {
+          throw new Error('Project mismatch')
+        }
       }
-      task = (await batches.get(ids.scriptTaskId))?.find(
-        (item) => item.id === ids.batchId && item.project_id === ids.projectId,
-      )
-    } else if (activity.kind === 'imageSpec' && ids.scriptTaskId && ids.compilationId) {
-      if (!compilations.has(ids.scriptTaskId)) {
-        compilations.set(ids.scriptTaskId, listImageSpecCompilations(ids.scriptTaskId))
-      }
-      const result = (await compilations.get(ids.scriptTaskId))?.find(
-        (item) => item.id === ids.compilationId,
-      )
       task = result
       if (result) {
-        progress = result.total_pages > 0 ? Math.round((result.completed_pages / result.total_pages) * 100) : null
+        if (result.progress && result.batch_size > 0) {
+          progress = Math.max(
+            0,
+            Math.min(100, Math.round((result.progress.completed_candidates / result.batch_size) * 100)),
+          )
+        }
+        const scriptTaskId = result.script_task_id ?? ids.scriptTaskId ?? undefined
+        enriched = {
+          projectId: result.project_id,
+          scriptTaskId,
+          batchId: result.id,
+          route:
+            ids.scriptTaskId !== null
+              ? activity.route
+              : `/image-generation?project_id=${result.project_id}${scriptTaskId ? `&script_task_id=${scriptTaskId}` : ''}&batch_id=${result.id}&tab=results`,
+        }
+      }
+    } else if (activity.kind === 'imageSpec' && ids.compilationId) {
+      let result: Awaited<ReturnType<typeof getImageSpecCompilation>> | undefined
+      if (ids.scriptTaskId) {
+        if (!compilations.has(ids.scriptTaskId)) {
+          compilations.set(ids.scriptTaskId, listImageSpecCompilations(ids.scriptTaskId))
+        }
+        result = (await compilations.get(ids.scriptTaskId))?.find(
+          (item) => item.id === ids.compilationId,
+        )
+      } else {
+        result = await getImageSpecCompilation(ids.compilationId)
+      }
+      task = result
+      if (result) {
+        progress =
+          result.total_specs > 0
+            ? Math.max(0, Math.min(100, Math.round((result.completed_specs / result.total_specs) * 100)))
+            : result.total_pages > 0
+              ? Math.max(0, Math.min(100, Math.round((result.completed_pages / result.total_pages) * 100)))
+              : null
+        const projectId = ids.projectId
+        enriched = {
+          scriptTaskId: result.task_id,
+          compilationId: result.id,
+          label: activity.label.startsWith('#')
+            ? `#${result.id} · ${result.completed_specs}/${result.total_specs}`
+            : activity.label,
+          route:
+            ids.scriptTaskId !== null
+              ? activity.route
+              : `/image-specs?project_id=${projectId ?? ''}&script_task_id=${result.task_id}&compilation_id=${result.id}&tab=results`,
+        }
       }
     } else if (activity.kind === 'consistencyEvaluation' && ids.evaluationTaskId) {
       const result = await getConsistencyEvaluation(ids.evaluationTaskId)

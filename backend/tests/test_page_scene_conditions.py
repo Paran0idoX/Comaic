@@ -12,13 +12,13 @@ from backend.api.schemas.script import UpdatePageScriptRequest
 from backend.api.scripts import page_to_response
 from backend.i18n.errors import AppError
 from backend.models.comic import ComicImage, ComicProject, ScriptCharacter, ScriptGenerationTask, ScriptScene, ScriptSection, StoredObject
-from backend.models.enums import PageScriptReviewStatus, ScriptGenerationMode, ScriptSectionStatus, VisualEntityType
+from backend.models.enums import JobStatus, PageScriptReviewStatus, ScriptGenerationMode, ScriptSectionStatus, VisualEntityType
 from backend.models.scene_conditions import page_scene_conditions
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
 from backend.services.references.catalog import ReferenceSubjectService
 from backend.services.script_service import ScriptService
-from backend.tests.test_page_visual_context import context_service, _context, _stream
+from backend.tests.test_page_visual_context import context_service, _context, _compile
 
 
 DAY = {"time_of_day": "day", "weather": "clear", "lighting": "diffuse daylight", "atmosphere": "quiet"}
@@ -58,8 +58,8 @@ async def test_same_fixed_location_shares_reference_but_has_different_conditions
     assert contexts[0]["scene"]["light_states"] == {}
     assert contexts[0]["scene"]["object_states"] == {}
     assert contexts[0]["scene"]["time"] == contexts[0]["scene"]["weather"] == contexts[0]["scene"]["lighting"] == ""
-    events = [event async for event in _stream(service, task)]
-    assert events[-1][0] == "done"
+    _comp, final_job, _events = await _compile(service, task)
+    assert final_job.status == JobStatus.SUCCEEDED
     refs = []
     for page, conditions in zip(pages, (DAY, NIGHT)):
         specs = [spec for spec in service.repository.list_latest_specs(task_id=task.id) if spec.page_id == page.id]
@@ -78,8 +78,8 @@ async def test_numeric_time_and_color_temperature_survive_all_prompt_forms(conte
     conditions = {**DAY, "time_of_day": "18:30", "lighting": "2700 K desk light"}
     pages[0].scene_conditions = conditions
     service.repository.session.commit()
-    events = [event async for event in _stream(service, task)]
-    assert events[-1][0] == "done"
+    _comp, final_job, _events = await _compile(service, task)
+    assert final_job.status == JobStatus.SUCCEEDED
     specs = [spec for spec in service.repository.list_latest_specs(task_id=task.id) if spec.page_id == pages[0].id]
     assert len(specs) == 3
     for spec in specs:

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import InfoTip from '@/components/workspace/InfoTip.vue'
-import { Delete, EditPen, MagicStick, MoreFilled, Plus, Refresh, Search, Setting, View } from '@element-plus/icons-vue'
+import { Delete, EditPen, MagicStick, MoreFilled, Plus, Refresh, Search, Setting, VideoPause, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -9,12 +9,13 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { apiErrorMessage } from '@/api/errors'
 import {
+  compileImageSpecs,
   createImageSpecPreset,
   deleteImageSpecPreset,
+  getImageSpecCompilation,
   listImageSpecCompilations,
   listImageSpecPresets,
   listImageSpecs,
-  streamCompileImageSpecs,
   updateImageSpecPreset,
   type ImagePromptType,
   type ImageSpec,
@@ -22,11 +23,19 @@ import {
   type ImageSpecPreset,
   type ImageSpecPresetKind,
 } from '@/api/imageSpecs'
+import { isTerminalJobStatus } from '@/api/jobs'
 import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
 import ReferenceImagePlan from '@/components/workspace/ReferenceImagePlan.vue'
+import { useJob } from '@/composables/useJob'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { usePromptLanguage } from '@/composables/usePromptLanguage'
 import { useActivityCenterStore } from '@/stores/activityCenter'
+import { useJobsStore } from '@/stores/jobs'
+import {
+  applyImageSpecCompileRunToCompilation,
+  createImageSpecCompileRunState,
+  reduceImageSpecCompileEvent,
+} from '@/runs/imageSpecCompile'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import WorkflowReadiness, {
   type ReadinessItem,
@@ -37,6 +46,7 @@ const route = useRoute()
 const router = useRouter()
 const projectContext = useProjectContextStore()
 const activityCenter = useActivityCenterStore()
+const jobsStore = useJobsStore()
 const { selectedProjectId, projects } = storeToRefs(projectContext)
 
 const tasks = ref<ScriptTask[]>([])
@@ -48,7 +58,8 @@ const shotPresetId = ref<number | null>(null)
 const negativePresetId = ref<number | null>(null)
 const promptLanguage = usePromptLanguage(selectedTaskId)
 const concurrency = ref(8)
-const compiling = ref(false)
+const compileSubmitting = ref(false)
+const compileSuspending = ref(false)
 const selectedCompilationId = ref<number | null>(null)
 const configurationOpen = ref(true)
 const taskLocationUnavailable = ref(false)
@@ -57,18 +68,7 @@ const targetUnavailable = computed(() => taskLocationUnavailable.value || compil
 let projectLoadToken = 0
 let taskLoadToken = 0
 let viewMounted = true
-type CompilationRuntime = {
-  projectId: number
-  scriptTaskId: number
-  compilationId: number | null
-  phase: 'specs'
-  startedAt: number
-  reportedElapsedSeconds: number
-  totalPages: number
-  completedSpecs: number
-  totalSpecs: number
-}
-const runningCompilation = ref<CompilationRuntime | null>(null)
+let compileRunBaseline: ImageSpecCompilation | null = null
 type CompilationFailure = { code: string | null; message: string; completedSpecs: number; failedPages: number[] }
 const sortedFailedPageNumbers = (items: ReadonlyArray<{ page_no: unknown }>) =>
   items.map(item => Number(item.page_no)).filter(page => Number.isInteger(page) && page > 0).sort((left, right) => left - right)
@@ -85,20 +85,22 @@ const compileFailureMessage = computed(() => {
   return failure.message || t('imageSpecs.errors.compile')
 })
 const compileClock = ref(Date.now())
+const compileClockStartedAt = ref(Date.now())
 let compileClockTimer: ReturnType<typeof setInterval> | null = null
 const stopCompileClock = () => {
   if (compileClockTimer !== null) clearInterval(compileClockTimer)
   compileClockTimer = null
 }
-const visibleCompilation = computed(() => {
-  const context = runningCompilation.value
-  return context?.projectId === selectedProjectId.value && context.scriptTaskId === selectedTaskId.value ? context : null
-})
-const compilationElapsedSeconds = computed(() => {
-  const context = visibleCompilation.value
-  return context === null ? 0 : Math.max(context.reportedElapsedSeconds, Math.floor((compileClock.value - context.startedAt) / 1000), 0)
-})
-const compilationElapsedTime = computed(() => `${Math.floor(compilationElapsedSeconds.value / 60)}:${String(compilationElapsedSeconds.value % 60).padStart(2, '0')}`)
+const startCompileClock = (startedAt?: number) => {
+  const start = startedAt && Number.isFinite(startedAt) ? startedAt : Date.now()
+  compileClockStartedAt.value = start
+  compileClock.value = Math.max(Date.now(), start)
+  if (compileClockTimer === null) {
+    compileClockTimer = setInterval(() => {
+      compileClock.value = Date.now()
+    }, 1000)
+  }
+}
 const queryId = (value: unknown) => {
   const id = Number(value)
   return Number.isInteger(id) && id > 0 ? id : null
@@ -131,6 +133,176 @@ const presetForm = reactive({
 const promptTypeOrder: ImagePromptType[] = ['tag', 'natural_language', 'hybrid']
 const latestSpecCompilation = computed(() =>
   compilationLocationUnavailable.value ? null : specCompilations.value.find((item) => item.id === selectedCompilationId.value) ?? specCompilations.value[0] ?? null,
+)
+const compilationActive = computed(() =>
+  ['pending', 'running'].includes(latestSpecCompilation.value?.status ?? ''),
+)
+const compiling = computed(() => compileSubmitting.value || compilationActive.value)
+
+const syncCompileBaseline = (items: ImageSpecCompilation[], compilationId: number | null) => {
+  const current = items.find((item) => item.id === compilationId) ?? items[0] ?? null
+  compileRunBaseline = current ? { ...current } : null
+}
+
+const replaceCompilation = (
+  next: ImageSpecCompilation,
+  options: { updateBaseline?: boolean } = {},
+) => {
+  const index = specCompilations.value.findIndex((item) => item.id === next.id)
+  if (index >= 0) {
+    const updated = [...specCompilations.value]
+    updated.splice(index, 1, next)
+    specCompilations.value = updated
+  } else {
+    specCompilations.value = [next, ...specCompilations.value]
+  }
+  if (
+    options.updateBaseline &&
+    (selectedCompilationId.value === null || selectedCompilationId.value === next.id)
+  ) {
+    compileRunBaseline = { ...next }
+  }
+}
+
+const compileJob = useJob(
+  'image_spec_compilation',
+  computed(() => latestSpecCompilation.value?.id ?? null),
+  {
+    enabled: compilationActive,
+    reducer: reduceImageSpecCompileEvent,
+    initialState: () =>
+      createImageSpecCompileRunState(
+        compileRunBaseline && compileRunBaseline.id === latestSpecCompilation.value?.id
+          ? compileRunBaseline
+          : null,
+      ),
+    onEvent: (event, job, runState) => {
+      if (!job) return
+      const targetId = job.target_id
+      const current = specCompilations.value.find((item) => item.id === targetId)
+      if (!current) return
+      if (event.type === 'status' && isTerminalJobStatus(event.data.status)) {
+        // 后端先发终态 status 再发 done；等待 done 到达后再切换终态并回读完整规格，
+        // 避免提前关闭 compilationActive 导致 EventSource 在 done 前断连。
+        replaceCompilation({
+          ...current,
+          total_pages: runState.totalPages > 0 ? runState.totalPages : current.total_pages,
+          completed_pages: Math.max(current.completed_pages, runState.completedPages),
+          total_specs: runState.totalSpecs > 0 ? runState.totalSpecs : current.total_specs,
+          completed_specs: Math.max(current.completed_specs, runState.completedSpecs),
+          failed_pages: runState.failedPages.length > 0 ? runState.failedPages : current.failed_pages,
+        })
+        return
+      }
+      if (event.type === 'progress' || event.type === 'status' || event.type === 'error') {
+        const updated = applyImageSpecCompileRunToCompilation(current, runState)
+        replaceCompilation(updated)
+        syncCompilationActivity(updated, job.project_id ?? selectedProjectId.value, job.id)
+      }
+    },
+    onDone: async (doneJob, runState) => {
+      const targetId = doneJob.target_id
+      const token = taskLoadToken
+      const current = specCompilations.value.find((item) => item.id === targetId)
+      if (current) {
+        replaceCompilation(applyImageSpecCompileRunToCompilation(current, runState))
+      }
+      let refreshed: ImageSpecCompilation | null = null
+      try {
+        refreshed = await getImageSpecCompilation(targetId)
+        syncCompilationActivity(refreshed, doneJob.project_id ?? selectedProjectId.value, doneJob.id)
+      } catch (error) {
+        if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === targetId) {
+          ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+        }
+      }
+      if (!viewMounted || token !== taskLoadToken) return
+      const finalComp = refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
+      if (finalComp === null || finalComp.task_id !== selectedTaskId.value) return
+      replaceCompilation(finalComp, { updateBaseline: true })
+      try {
+        const [specItems, compilationItems] = await Promise.all([
+          listImageSpecs(finalComp.task_id),
+          listImageSpecCompilations(finalComp.task_id),
+        ])
+        if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.task_id) {
+          specs.value = specItems
+          specCompilations.value = compilationItems
+          syncCompileBaseline(compilationItems, selectedCompilationId.value)
+        }
+      } catch (error) {
+        if (viewMounted && token === taskLoadToken) {
+          ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+        }
+      }
+      if (doneJob.status === 'suspended' || finalComp.status === 'suspended') {
+        compileFailure.value = null
+        ElMessage.info(t('imageSpecs.messages.suspended'))
+        return
+      }
+      const hasFailures =
+        doneJob.status === 'failed' ||
+        finalComp.status === 'failed' ||
+        finalComp.failed_pages.length > 0
+      if (hasFailures) {
+        const code = finalComp.error_code ?? doneJob.error_code ?? runState.errorCode ?? null
+        compileFailure.value = {
+          code,
+          message: finalComp.error_message ?? t('imageSpecs.errors.compile'),
+          completedSpecs: Math.max(finalComp.completed_specs, runState.completedSpecs),
+          failedPages: sortedFailedPageNumbers(finalComp.failed_pages),
+        }
+        if (finalComp.completed_specs > 0) {
+          ElMessage.warning(t('imageSpecs.messages.compiledWithFailures'))
+        } else {
+          ElMessage.error(compileFailureMessage.value)
+        }
+        return
+      }
+      compileFailure.value = null
+      activeSpecTab.value = 'results'
+      configurationOpen.value = false
+      ElMessage.success(t('imageSpecs.messages.compiled'))
+    },
+    onError: (error) => {
+      if (viewMounted && compilationActive.value) {
+        ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.compile')))
+      }
+    },
+  },
+)
+
+const visibleCompilation = computed(() => {
+  const comp = latestSpecCompilation.value
+  if (!comp || !['pending', 'running'].includes(comp.status)) return null
+  const run = compileJob.state.value
+  const totalPages =
+    run.totalPages > 0 ? run.totalPages : comp.total_pages || selectedTask.value?.total_pages || 0
+  const totalSpecs =
+    run.totalSpecs > 0 ? run.totalSpecs : comp.total_specs || totalPages * promptTypeOrder.length
+  const completedSpecs = Math.max(comp.completed_specs, run.completedSpecs)
+  const parsedCreated = Date.parse(comp.created_at)
+  const startedAt = Number.isFinite(parsedCreated) ? parsedCreated : compileClockStartedAt.value
+  return {
+    projectId: selectedProjectId.value,
+    scriptTaskId: comp.task_id,
+    compilationId: comp.id,
+    phase: 'specs' as const,
+    startedAt,
+    reportedElapsedSeconds: 0,
+    totalPages,
+    completedSpecs,
+    totalSpecs,
+  }
+})
+const compilationElapsedSeconds = computed(() => {
+  const context = visibleCompilation.value
+  return context === null
+    ? 0
+    : Math.max(context.reportedElapsedSeconds, Math.floor((compileClock.value - context.startedAt) / 1000), 0)
+})
+const compilationElapsedTime = computed(
+  () => `${Math.floor(compilationElapsedSeconds.value / 60)}:${String(compilationElapsedSeconds.value % 60).padStart(2, '0')}`,
 )
 const shotPresets = computed(() =>
   presets.value.filter((item) => item.kind === 'shot_planner_system_prompt'),
@@ -291,6 +463,8 @@ const loadTask = async () => {
   const projectId = selectedProjectId.value
   const token = ++taskLoadToken
   if (taskId === null) {
+    compileJob.stop()
+    compileRunBaseline = null
     specs.value = []
     specCompilations.value = []
     return
@@ -299,17 +473,30 @@ const loadTask = async () => {
     const [specItems, compilationItems] = await Promise.all([
       listImageSpecs(taskId),
       listImageSpecCompilations(taskId),
+      projectId !== null
+        ? jobsStore
+            .fetchActiveJobs({ projectId, targetType: 'image_spec_compilation' })
+            .catch(() => [])
+        : Promise.resolve([]),
     ])
     if (token !== taskLoadToken || taskId !== selectedTaskId.value || projectId !== selectedProjectId.value) return
     specs.value = specItems
     specCompilations.value = compilationItems
     const requested = queryId(route.query.compilation_id)
     compilationLocationUnavailable.value = requested !== null && !compilationItems.some((item) => item.id === requested)
-    selectedCompilationId.value = compilationLocationUnavailable.value ? null : compilationItems.some((item) => item.id === requested) ? requested : compilationItems[0]?.id ?? null
+    selectedCompilationId.value = compilationLocationUnavailable.value
+      ? null
+      : compilationItems.some((item) => item.id === requested)
+        ? requested
+        : compilationItems[0]?.id ?? null
+    syncCompileBaseline(compilationItems, selectedCompilationId.value)
     if (compilationLocationUnavailable.value) specs.value = []
     configurationOpen.value = latestSpecCompilation.value?.status !== 'succeeded'
     syncContextQuery()
-    for (const compilation of compilationItems) syncCompilationActivity(compilation, projectId)
+    for (const compilation of compilationItems) {
+      const activeJob = jobsStore.getActiveJobForTarget('image_spec_compilation', compilation.id)
+      syncCompilationActivity(compilation, projectId, activeJob?.id)
+    }
   } catch (error) {
     if (token === taskLoadToken) ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   }
@@ -317,122 +504,77 @@ const loadTask = async () => {
 
 const compile = async () => {
   if (!canCompile.value || selectedTaskId.value === null || selectedProjectId.value === null) return
-  // 流式回调始终属于提交时的项目和脚本，浏览器切换项目不会改变任务归属。
-  const context = reactive<CompilationRuntime>({
-    projectId: selectedProjectId.value, scriptTaskId: selectedTaskId.value, compilationId: null,
-    phase: 'specs', startedAt: Date.now(), reportedElapsedSeconds: 0,
-    totalPages: selectedTask.value?.total_pages ?? 0, completedSpecs: 0, totalSpecs: 0,
-  })
-  runningCompilation.value = context
-  const visible = () => viewMounted && selectedProjectId.value === context.projectId && selectedTaskId.value === context.scriptTaskId
+  const projectId = selectedProjectId.value
+  const scriptTaskId = selectedTaskId.value
+  const token = taskLoadToken
   compileFailure.value = null
-  const retainFailure = (error?: unknown, payload: Record<string, unknown> = {}) => {
-    if (!visible()) return
-    const errorCode = error !== null && typeof error === 'object' && 'code' in error ? error.code : null
-    const code = errorCode ?? payload.error_code ?? payload.code
-    const previous = compileFailure.value
-    compileFailure.value = {
-      code: typeof code === 'string' ? code : previous?.code ?? null,
-      message: error ? apiErrorMessage(error, t, t('imageSpecs.errors.compile')) : previous?.message ?? t('imageSpecs.errors.compile'),
-      completedSpecs: Math.max(context.completedSpecs, Number(payload.completed_specs) || 0, previous?.completedSpecs ?? 0),
-      failedPages: Array.isArray(payload.failed_pages)
-        ? sortedFailedPageNumbers(payload.failed_pages)
-        : previous?.failedPages ?? [],
-    }
-  }
-  compiling.value = true
-  compileClock.value = context.startedAt
-  stopCompileClock()
-  compileClockTimer = setInterval(() => { compileClock.value = Date.now() }, 1000)
-  let failed = false
-  let errorShown = false
-  let receivedDone = false
+  compileSubmitting.value = true
   try {
-    await streamCompileImageSpecs(
-      context.scriptTaskId,
-      {
-        shot_planner_preset_id: shotPresetId.value,
-        negative_prompt_preset_id: negativePresetId.value,
-        prompt_language: promptLanguage.value,
-        concurrency: concurrency.value,
-        resume_existing: true,
-      },
-      {
-        onEvent: (event, payload) => {
-          // 连续性编译和 ImageSpec 编译使用不同的表，不能复用前者的 compilation_id。
-          const id = queryId(payload.image_spec_compilation_id ?? (
-            event === 'compilation' || event === 'failed' ? payload.id
-              : event === 'progress' || event === 'resume' ? payload.compilation_id : null
-          ))
-          if (id !== null) context.compilationId = id
-          if (event === 'start' || event === 'continuity_progress') {
-            context.totalPages = Number(payload.total_pages) || context.totalPages
-            context.reportedElapsedSeconds = Math.max(context.reportedElapsedSeconds, Math.floor(Number(payload.elapsed_seconds) || 0))
-          }
-          if (event === 'compilation' || event === 'resume') {
-            context.completedSpecs = Number(payload.completed_specs) || 0
-            context.totalSpecs = Number(payload.total_specs) || context.totalPages * promptTypeOrder.length
-          }
-          if (event === 'progress') {
-            context.completedSpecs = Number(payload.completed) || 0
-            context.totalSpecs = Number(payload.total) || context.totalSpecs
-          }
-          if (event === 'failed' || event === 'page_error' || payload.status === 'failed' || (Array.isArray(payload.failed_pages) && payload.failed_pages.length > 0)) failed = true
-          if (event === 'done') receivedDone = true
-          if (event === 'failed' || (event === 'done' && failed)) retainFailure(undefined, payload)
-          if (event === 'compilation' && visible() && id !== null) {
-            compilationLocationUnavailable.value = false
-            selectedCompilationId.value = id
-            syncContextQuery()
-          }
-          if (context.compilationId !== null) {
-            activityCenter.upsertActivity({
-              id: `image-spec-${context.compilationId}`, kind: 'imageSpec', label: `#${context.compilationId}`,
-              status: event === 'done' ? (failed ? 'failed' : 'succeeded') : event === 'error' || event === 'failed' ? 'failed' : 'running',
-              progress: event === 'done' && !failed ? 100 : context.totalSpecs > 0 ? Math.min(100, context.completedSpecs / context.totalSpecs * 100) : null,
-              route: `/image-specs?project_id=${context.projectId}&script_task_id=${context.scriptTaskId}&compilation_id=${context.compilationId}&tab=results`,
-              projectId: context.projectId, scriptTaskId: context.scriptTaskId, compilationId: context.compilationId, updatedAt: new Date().toISOString(),
-            })
-          }
-        },
-        onError: (error) => {
-          failed = true
-          retainFailure(error)
-          if (context.compilationId !== null) {
-            activityCenter.upsertActivity({
-              id: `image-spec-${context.compilationId}`, kind: 'imageSpec', label: `#${context.compilationId}`,
-              status: 'failed', progress: null,
-              route: `/image-specs?project_id=${context.projectId}&script_task_id=${context.scriptTaskId}&compilation_id=${context.compilationId}&tab=results`,
-              projectId: context.projectId, scriptTaskId: context.scriptTaskId, compilationId: context.compilationId, updatedAt: new Date().toISOString(),
-            })
-          }
-          if (visible()) {
-            errorShown = true
-            ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.compile')))
-          }
-        },
-      },
-    )
-    const completed = await listImageSpecCompilations(context.scriptTaskId)
-    for (const item of completed) syncCompilationActivity(item, context.projectId)
-    const finalCompilation = completed.find(item => item.id === context.compilationId)
-    if (finalCompilation?.status === 'failed' || (finalCompilation?.failed_pages.length ?? 0) > 0) failed = true
-    if (visible()) {
-      await loadTask()
-      if (failed) retainFailure(undefined, finalCompilation as unknown as Record<string, unknown> | undefined)
-      if (!failed && (receivedDone || finalCompilation?.status === 'succeeded')) {
-        activeSpecTab.value = 'results'
-        configurationOpen.value = false
-        ElMessage.success(t('imageSpecs.messages.compiled'))
-      } else if (failed && !errorShown) ElMessage.warning(t('imageSpecs.messages.compiledWithFailures'))
+    const { job, task: compilation } = await compileImageSpecs(scriptTaskId, {
+      shot_planner_preset_id: shotPresetId.value,
+      negative_prompt_preset_id: negativePresetId.value,
+      prompt_language: promptLanguage.value,
+      concurrency: concurrency.value,
+      resume_existing: true,
+    })
+    jobsStore.upsertJob(job)
+    syncCompilationActivity(compilation, projectId, job.id)
+    if (!viewMounted || token !== taskLoadToken || projectId !== selectedProjectId.value || scriptTaskId !== selectedTaskId.value) {
+      return
     }
+    compilationLocationUnavailable.value = false
+    selectedCompilationId.value = compilation.id
+    replaceCompilation(compilation, { updateBaseline: true })
+    syncContextQuery()
+    compileJob.attach(job)
   } catch (error) {
-    retainFailure(error)
-    if (visible()) ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.compile')))
+    if (viewMounted && projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
+      const code =
+        error !== null && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : null
+      compileFailure.value = {
+        code,
+        message: apiErrorMessage(error, t, t('imageSpecs.errors.compile')),
+        completedSpecs: 0,
+        failedPages: [],
+      }
+      ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.compile')))
+    }
   } finally {
-    stopCompileClock()
-    compiling.value = false
-    runningCompilation.value = null
+    compileSubmitting.value = false
+  }
+}
+
+const suspendCompile = async () => {
+  const compilation = latestSpecCompilation.value
+  if (!compilation || !compilationActive.value || compileSuspending.value) return
+  const projectId = selectedProjectId.value
+  const token = taskLoadToken
+  compileSuspending.value = true
+  try {
+    if (!compileJob.job.value && projectId !== null) {
+      await jobsStore
+        .fetchActiveJobs({ projectId, targetType: 'image_spec_compilation' })
+        .catch(() => [])
+    }
+    const updatedJob = await compileJob.suspend()
+    if (updatedJob && updatedJob.status === 'suspended') {
+      const refreshed = await getImageSpecCompilation(compilation.id)
+      syncCompilationActivity(refreshed, projectId, updatedJob.id)
+      if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === compilation.id) {
+        replaceCompilation(refreshed, { updateBaseline: true })
+      }
+      if (viewMounted) ElMessage.info(t('imageSpecs.messages.suspended'))
+      return
+    }
+    if (viewMounted) ElMessage.info(t('imageSpecs.messages.suspendRequested'))
+  } catch (error) {
+    if (viewMounted) {
+      ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.suspend')))
+    }
+  } finally {
+    compileSuspending.value = false
   }
 }
 
@@ -511,7 +653,11 @@ const removePreset = async (preset: ImageSpecPreset) => {
   }
 }
 
-const syncCompilationActivity = (compilation: ImageSpecCompilation, projectId: number | null) => {
+const syncCompilationActivity = (
+  compilation: ImageSpecCompilation,
+  projectId: number | null,
+  jobId?: number,
+) => {
   if (projectId === null) return
   const total = Math.max(1, compilation.total_specs)
   activityCenter.upsertActivity({
@@ -522,6 +668,7 @@ const syncCompilationActivity = (compilation: ImageSpecCompilation, projectId: n
     progress: (compilation.completed_specs / total) * 100,
     route: `/image-specs?project_id=${projectId}&script_task_id=${compilation.task_id}&compilation_id=${compilation.id}&tab=results`,
     projectId,
+    jobId: jobId ?? (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
     scriptTaskId: compilation.task_id,
     compilationId: compilation.id,
     updatedAt: compilation.updated_at,
@@ -563,7 +710,7 @@ const applyRouteContext = async () => {
     selectedTaskId.value = taskId
   }
   const compilationId = queryId(route.query.compilation_id)
-  if (compilationId !== null && selectedTaskId.value !== null && !specCompilations.value.some((item) => item.id === compilationId) && runningCompilation.value?.compilationId !== compilationId) {
+  if (compilationId !== null && selectedTaskId.value !== null && !specCompilations.value.some((item) => item.id === compilationId)) {
     compilationLocationUnavailable.value = true
     selectedCompilationId.value = null
     specs.value = []
@@ -573,6 +720,7 @@ const applyRouteContext = async () => {
     const previouslyUnavailable = compilationLocationUnavailable.value
     compilationLocationUnavailable.value = false
     selectedCompilationId.value = compilationId
+    syncCompileBaseline(specCompilations.value, compilationId)
     if (previouslyUnavailable) void loadTask()
   }
   if (['compile', 'presets', 'results'].includes(String(route.query.tab))) activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
@@ -580,6 +728,7 @@ const applyRouteContext = async () => {
 
 watch(selectedProjectId, () => {
   compileFailure.value = null
+  compileRunBaseline = null
   taskLocationUnavailable.value = false
   compilationLocationUnavailable.value = false
   selectedCompilationId.value = null
@@ -590,6 +739,7 @@ watch(selectedProjectId, () => {
 })
 watch(selectedTaskId, () => {
   compileFailure.value = null
+  compileRunBaseline = null
   if (selectedTaskId.value !== null && queryId(route.query.script_task_id) !== selectedTaskId.value) taskLocationUnavailable.value = false
   compilationLocationUnavailable.value = false
   selectedCompilationId.value = queryId(route.query.script_task_id) === selectedTaskId.value ? queryId(route.query.compilation_id) : null
@@ -620,9 +770,23 @@ onMounted(async () => {
   }
 })
 
+watch(
+  compilationActive,
+  (active) => {
+    if (active) {
+      const created = Date.parse(latestSpecCompilation.value?.created_at ?? '')
+      startCompileClock(Number.isFinite(created) ? created : Date.now())
+    } else {
+      stopCompileClock()
+    }
+  },
+  { immediate: true },
+)
+
 onBeforeUnmount(() => {
   viewMounted = false
   stopCompileClock()
+  compileJob.stop()
   ++projectLoadToken
   ++taskLoadToken
 })
@@ -642,6 +806,9 @@ onBeforeUnmount(() => {
       </el-button>
       <el-button v-if="activeSpecTab === 'compile'" class="ai-gradient-button" type="primary" :icon="MagicStick" :loading="compiling" :disabled="!canCompile" @click="compile">
         {{ t('imageSpecs.compileAllTypes') }}
+      </el-button>
+      <el-button v-if="activeSpecTab === 'compile' && compilationActive" type="warning" :icon="VideoPause" :loading="compileSuspending" :disabled="compileSuspending" @click="suspendCompile">
+        {{ t('imageSpecs.actions.suspend') }}
       </el-button>
     </div>
 

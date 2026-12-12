@@ -62,6 +62,7 @@ class GenerationRepository:
         resolved_assets: list[Any],
         degradations: list[Any],
         applied_spec: dict[str, Any],
+        commit: bool = True,
     ) -> GenerationRun:
         run = GenerationRun(
             generation_task_id=generation_task_id,
@@ -81,8 +82,11 @@ class GenerationRepository:
             applied_spec=deepcopy(applied_spec),
         )
         self.session.add(run)
-        self.session.commit()
-        self.session.refresh(run)
+        if commit:
+            self.session.commit()
+            self.session.refresh(run)
+        else:
+            self.session.flush()
         return run
 
     def update_run(
@@ -99,6 +103,8 @@ class GenerationRepository:
         resolved_assets: list[Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
+        clear_error_message: bool = False,
+        commit: bool = True,
     ) -> GenerationRun:
         run = self.session.get(GenerationRun, run_id)
         if run is None:
@@ -123,10 +129,15 @@ class GenerationRepository:
         }.items():
             if value is not None:
                 setattr(run, field_name, value)
+        if clear_error_message:
+            run.error_message = None
         if status in {GenerationRunStatus.SUCCEEDED, GenerationRunStatus.FAILED}:
             run.finished_at = utc_now()
-        self.session.commit()
-        self.session.refresh(run)
+        if commit:
+            self.session.commit()
+            self.session.refresh(run)
+        else:
+            self.session.flush()
         return run
 
     def add_image(
@@ -143,6 +154,7 @@ class GenerationRepository:
         width: int | None,
         height: int | None,
         artifact_index: int = 1,
+        commit: bool = True,
     ) -> ComicImage:
         image = ComicImage(
             generation_run_id=run_id,
@@ -158,8 +170,11 @@ class GenerationRepository:
             height=height,
         )
         self.session.add(image)
-        self.session.commit()
-        self.session.refresh(image)
+        if commit:
+            self.session.commit()
+            self.session.refresh(image)
+        else:
+            self.session.flush()
         return image
 
     def get_run(self, run_id: int) -> GenerationRun | None:

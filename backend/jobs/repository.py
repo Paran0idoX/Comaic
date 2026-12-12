@@ -36,7 +36,19 @@ class JobRepository:
     def get_active_job(self, target_type: str, target_id: int) -> BackgroundJob | None:
         return self.session.scalar(
             select(BackgroundJob)
-            .where(BackgroundJob.active_key == make_active_key(target_type, target_id))
+            .where(
+                BackgroundJob.target_type == target_type,
+                BackgroundJob.target_id == target_id,
+                BackgroundJob.status.in_(ACTIVE_JOB_STATUSES),
+            )
+            .order_by(BackgroundJob.id.desc())
+            .limit(1)
+        )
+
+    def get_active_job_by_key(self, active_key: str) -> BackgroundJob | None:
+        return self.session.scalar(
+            select(BackgroundJob)
+            .where(BackgroundJob.active_key == active_key)
             .limit(1)
         )
 
@@ -92,19 +104,21 @@ class JobRepository:
         project_id: int | None,
         target_type: str,
         target_id: int,
+        active_key: str | None = None,
         params: dict[str, Any] | None = None,
         commit: bool = True,
     ) -> BackgroundJob:
-        """创建 queued 状态 Job；同一 target 已有活跃任务时抛出 409 job.already_active。"""
+        """创建 queued 状态 Job；同一互斥键已有活跃任务时抛出 409 job.already_active。"""
 
         now = utc_now()
+        resolved_active_key = active_key or make_active_key(target_type, target_id)
         job = BackgroundJob(
             kind=kind,
             lane=lane,
             project_id=project_id,
             target_type=target_type,
             target_id=target_id,
-            active_key=make_active_key(target_type, target_id),
+            active_key=resolved_active_key,
             status=JobStatus.QUEUED,
             cancel_requested=False,
             params=deepcopy(params or {}),
@@ -128,7 +142,7 @@ class JobRepository:
             is_active_conflict = "active_key" in str(exc.orig or exc).lower()
             if not is_active_conflict:
                 try:
-                    is_active_conflict = self.get_active_job(target_type, target_id) is not None
+                    is_active_conflict = self.get_active_job_by_key(resolved_active_key) is not None
                 except Exception:
                     is_active_conflict = False
             if is_active_conflict:
@@ -136,7 +150,7 @@ class JobRepository:
                     code="job.already_active",
                     status_code=409,
                     debug_message=(
-                        f"Active background job already exists for {target_type}:{target_id}"
+                        f"Active background job already exists for {resolved_active_key}"
                     ),
                 ) from exc
             raise

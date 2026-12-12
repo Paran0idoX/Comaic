@@ -153,7 +153,10 @@ export const activityIdForJob = (job: Pick<BackgroundJob, 'kind' | 'target_id'>)
   return null
 }
 
-export const defaultRouteForJob = (job: Pick<BackgroundJob, 'kind' | 'project_id' | 'target_id'>): string => {
+export const defaultRouteForJob = (
+  job: Pick<BackgroundJob, 'kind' | 'project_id' | 'target_id'>,
+  scriptTaskId?: number | null,
+): string => {
   const params = new URLSearchParams()
   if (job.project_id !== null) params.set('project_id', String(job.project_id))
   if (job.kind === 'reference_generation') {
@@ -163,16 +166,19 @@ export const defaultRouteForJob = (job: Pick<BackgroundJob, 'kind' | 'project_id
     return `/visual-settings?${params}`
   }
   if (job.kind === 'consistency_evaluation') {
+    if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
     params.set('evaluation_task_id', String(job.target_id))
     params.set('tab', 'consistency')
     return `/image-generation?${params}`
   }
   if (job.kind === 'image_generation') {
+    if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
     params.set('batch_id', String(job.target_id))
     params.set('tab', 'results')
     return `/image-generation?${params}`
   }
   if (job.kind === 'image_spec_compile') {
+    if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
     params.set('compilation_id', String(job.target_id))
     params.set('tab', 'results')
     return `/image-specs?${params}`
@@ -216,18 +222,26 @@ export const deriveActivityFromJob = (
         : progressFromJob ?? existing?.progress ?? null
   const resolvedUpdatedAt = existingIsNewer ? existing.updatedAt : job.updated_at
 
+  const progressScriptTaskId =
+    kind === 'imageSpec'
+      ? positiveId(lastProgress?.task_id)
+      : kind === 'imageGeneration' || kind === 'consistencyEvaluation'
+        ? positiveId(lastProgress?.script_task_id)
+        : null
+  const resolvedScriptTaskId =
+    existing?.scriptTaskId ??
+    (kind === 'script' ? job.target_id : progressScriptTaskId ?? undefined)
+
   return {
     id: existing?.id ?? canonicalId,
     kind,
     label: existing?.label || `#${job.target_id}`,
     status: resolvedStatus,
     progress: resolvedProgress,
-    route: existing?.route || defaultRouteForJob(job),
+    route: existing?.route || defaultRouteForJob(job, resolvedScriptTaskId ?? null),
     projectId: existing?.projectId ?? job.project_id,
     jobId: job.id,
-    scriptTaskId:
-      existing?.scriptTaskId ??
-      (kind === 'script' ? job.target_id : undefined),
+    scriptTaskId: resolvedScriptTaskId,
     batchId:
       existing?.batchId ??
       (kind === 'imageGeneration' ? job.target_id : undefined),

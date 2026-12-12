@@ -67,8 +67,14 @@ function storeWith(queries = {}, stored = [], initialJobs = []) {
       '@/api/jobs': jobsApi,
       '@/api/scripts': { getScriptTask: queries.getScriptTask ?? fallback },
       '@/api/references': { getReferenceTask: queries.getReferenceTask ?? fallback },
-      '@/api/imageGeneration': { listGenerationBatches: queries.listGenerationBatches ?? fallback },
-      '@/api/imageSpecs': { listImageSpecCompilations: queries.listImageSpecCompilations ?? fallback },
+      '@/api/imageGeneration': {
+        listGenerationBatches: queries.listGenerationBatches ?? fallback,
+        getGenerationBatch: queries.getGenerationBatch ?? fallback,
+      },
+      '@/api/imageSpecs': {
+        listImageSpecCompilations: queries.listImageSpecCompilations ?? fallback,
+        getImageSpecCompilation: queries.getImageSpecCompilation ?? fallback,
+      },
       '@/api/consistencyEvaluation': { getConsistencyEvaluation: queries.getConsistencyEvaluation ?? fallback },
       pinia: {
         defineStore: (name, setup) => () => {
@@ -274,4 +280,99 @@ test('clearFinished during in-flight refreshActivities does not resurrect cleare
   resolveRef({ id: 88, project_id: 1, status: 'succeeded', progress: { completed: 2, total: 2 }, updated_at: '2026-10-01T00:01:00Z' })
   await refreshing
   assert.equal(store.activities.value.length, 0)
+})
+
+test('activityCenter hydrates cold-discovered image_spec_compile and image_generation jobs via single-item endpoints', async () => {
+  const compileJob = {
+    id: 501,
+    kind: 'image_spec_compile',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'image_spec_compilation',
+    target_id: 301,
+    status: 'running',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:05Z',
+  }
+  const genJob = {
+    id: 502,
+    kind: 'image_generation',
+    lane: 'render',
+    project_id: 1,
+    target_type: 'generation_task',
+    target_id: 401,
+    status: 'running',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:06Z',
+  }
+  const store = storeWith(
+    {
+      listJobs: async () => [compileJob, genJob],
+      getImageSpecCompilation: async (id) => ({
+        id,
+        task_id: 11,
+        source_hash: 'h',
+        status: 'running',
+        total_pages: 2,
+        completed_pages: 1,
+        total_specs: 6,
+        completed_specs: 3,
+        failed_pages: [],
+        error_code: null,
+        error_message: null,
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:01:00Z',
+      }),
+      getGenerationBatch: async (id) => ({
+        id,
+        project_id: 1,
+        page_id: null,
+        script_task_id: 11,
+        tool_preset_id: 1,
+        parent_task_id: null,
+        task_kind: 'batch',
+        seed_strategy: 'per_page',
+        candidate_count: 2,
+        comfy_prompt_id: null,
+        status: 'running',
+        batch_size: 4,
+        error_code: null,
+        error_message: null,
+        progress: { completed_candidates: 1, images_count: 1, latest_image_id: 900, active_runs: 1 },
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:01:00Z',
+      }),
+    },
+    [],
+    [],
+  )
+
+  await store.refreshActivities()
+  const compileItem = store.activities.value.find((item) => item.id === 'image-spec-301')
+  const genItem = store.activities.value.find((item) => item.id === 'image-generation-401')
+  assert.ok(compileItem)
+  assert.equal(compileItem.scriptTaskId, 11)
+  assert.equal(compileItem.compilationId, 301)
+  assert.equal(compileItem.progress, 50)
+  assert.equal(helpers.hasExactActivityLocation(compileItem), true)
+  assert.match(compileItem.route, /script_task_id=11&compilation_id=301/)
+
+  assert.ok(genItem)
+  assert.equal(genItem.scriptTaskId, 11)
+  assert.equal(genItem.batchId, 401)
+  assert.equal(genItem.progress, 25)
+  assert.equal(helpers.hasExactActivityLocation(genItem), true)
+  assert.match(genItem.route, /script_task_id=11&batch_id=401/)
 })
