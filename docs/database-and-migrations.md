@@ -1,0 +1,77 @@
+# 数据库模型与 Alembic 迁移规范
+
+数据库入口位于 [`backend/models/database.py`](../backend/models/database.py)，默认连接 `sqlite:///data/comaic.sqlite3`（从项目根目录运行时写入根目录 `data/`，可通过 `.env` 的 `DATABASE_URL` 覆盖）。
+
+## 1. 核心数据表分组总览
+
+所有 ORM 模型定义在 [`backend/models/comic.py`](../backend/models/comic.py)，按业务域分组如下：
+
+### 项目、会话与大纲
+- `comic_project`：项目标题与时间戳。**不保存**状态、总页数、prompt、大纲文本或 `thread_id`。
+- `session`：通用业务会话，通过 `purpose` 区分场景，以 `thread_id` 关联 LangGraph `AsyncSqliteSaver` 记忆。
+- `outline_version`：大纲版本快照，归属具体会话（每会话仅保留最近 5 个版本）。
+- `outline_character`：大纲级角色基准设定（名称、身份、背景、固定样貌、禁止改写项及默认造型）。
+
+### 分页脚本与分段设定
+- `script_generation_task`：脚本生成任务（含 `status`、`mode`、`total_pages`、`section_plan`、`scene_definition_version`、`heartbeat_at`）。
+- `script_section`：故事节奏分段（页码范围、状态、错误信息）。
+- `script_scene`：任务/批次级场景设定（版本 2 只描述固定地点，通过 `reference_subject_id` 绑定目录场景）。
+- `script_character`：分段级角色细化设定（归属 `script_section`，通过 `outline_character_id` 回溯大纲基准）。
+- `comic_page`：页面结构化脚本（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）、`scene_conditions_json`、`scene_id`、页面状态、逐页审查状态与 `selected_image_id`。
+- `comic_page_character`：页面与 `script_character` 的多对多绑定表。
+
+### 画面设定与参考原图
+- `outfit_variant`：角色服装造型版本（`DRAFT` / `APPROVED` 等）。
+- `scene_visual_version`：场景视觉版本（新版本只保留固定空间与固有色；历史版本保留旧光照/氛围）。
+- `reference_subject`：场景与物品的参考对象目录。
+- `visual_asset`：独立参考原图资产与元数据（类别、用途、适用范围、SHA256、审批状态等）。
+- `reference_visual_profile`：参考图缓存的英文视觉摘要（cached visual summary）。
+- `character_reference_generation_task` / `character_reference_generation_run` / `character_reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图。
+- `style_profile`：历史画风表（只读审计，新准备不再消费）。
+
+### 生图准备（ImageSpec）
+- `image_spec_compilation`：一次生图准备编译记录与来源 Hash。
+- `page_shot_plan`：每页共享的镜头规划（ShotPlan）与参考选图计划。
+- `image_spec`：页面在某次编译下的模型无关生图规格，每页分别存 `tag`、`natural_language`、`hybrid` 三条。
+- `image_prompt_preset`：ShotPlanner 与 Negative Prompt 预设。
+- `continuity_compilation` / `continuity_event` / `visual_state_snapshot`：历史兼容表，新记录仅存按页上下文快照与空事件列表。
+
+### 漫画出图与旁路评测
+- `image_generation_tool_preset`：生图工具配置（`comfyui` 保存 workflow/binding/capabilities；`openai_images_compatible` 保存接口配置）。
+- `generation_task` / `generation_run`：出图批次状态（含 `heartbeat_at`、`input_snapshot_json` 冻结快照）与逐候选溯源记录。
+- `comic_image`：页面生成的候选图记录（本地/远程路径、seed、workflow、prompt、是否选中），追加保存不覆盖旧候选。
+- `consistency_evaluation_config` / `consistency_evaluation_task` / `consistency_evaluation_track`：ViStoryBench 旁路评测参考值配置、任务与逐套组结果快照。
+
+### 全局配置
+- `llm_config`：多组 LLM API 配置（含 `model_names`、`default_model`、`api_key` 及 `model_system_prompts_json` / `model_system_prompt_defaults_json`）。
+- `jev_config`：独立的 Jev 决策服务连接、Key、开关与自动放行阈值配置。
+- `app_settings`：全局并发数、`system_prompts_json`（任务提示词覆盖）、`script_review_rules_json`（可配置脚本审查规则覆盖）。
+
+## 2. 枚举与时间约定
+
+- **枚举**：所有固定可选值（状态、类型、来源、Provider、内置规则、上下文类别等）统一放在 [`backend/models/enums.py`](../backend/models/enums.py)，ORM 字段使用 SQLAlchemy `Enum` 持久化 `.value`，业务代码中一律使用枚举成员而非裸字符串。
+- **时间**：统一通过 [`backend/models/time.py`](../backend/models/time.py) 处理，数据库中以 UTC ISO8601 字符串（带 `+00:00`）存储，由前端转换到本地时区展示。
+
+## 3. Alembic 迁移规范（SQLite）
+
+应用启动调用 `init_db()` 时，会通过 [`backend/migrations/bootstrap.py`](../backend/migrations/bootstrap.py) 自动执行 `alembic upgrade head`（对受支持的旧未纳管库会先通过 SQLite backup API 生成 `.pre-alembic-*.bak` 备份再打上 `0001_baseline`）。
+
+### 改动表结构时的必做步骤
+
+1. **禁止只改 ORM 不写迁移**：凡在 `backend/models/comic.py` 新增表、列、索引或修改约束，必须在 `backend/migrations/versions/` 新增顺序编号的迁移脚本（如 `0016_<short_topic>.py`），并正确设置 `down_revision` 指向当前 head。
+2. **遵循 SQLite Batch 变更**：[`backend/migrations/env.py`](../backend/migrations/env.py) 已开启 `render_as_batch=True` 且通过 `compare_type` 将 SQLite 的 `VARCHAR` 与 `sa.Enum` 视为兼容。在 `upgrade()` / `downgrade()` 中涉及删除列、修改列类型或约束时，必须使用 `with op.batch_alter_table(...) as batch:`。
+3. **保留历史数据语义**：数据回填或默认字段初始化应幂等，不破坏已有项目、已冻结快照或历史记录（例如新增字段优先 `nullable=True` 或显式给出安全默认值）。
+4. **验证两条路径**：
+   - **空库建表**：指向 `.codex-artifacts/` 下全新 SQLite 路径运行 `init_db()`，确认迁移能从空库升至 `head` 且 ORM metadata 与库结构一致。
+   - **旧库升级**：从前一个 revision（或测试 fixture 旧库）执行 `upgrade` 到 `head`，确认既有数据可读且无报错（如有必要同时验证 `downgrade`）。
+
+### 常用检查命令
+
+```powershell
+# 查看当前 head 与历史（从仓库根目录）
+alembic heads
+alembic history
+
+# 空库初始化检查（避免污染真实 data/comaic.sqlite3，建议在独立测试或临时 DATABASE_URL 下验证）
+python -c "from backend.models.database import init_db; init_db(); print('db ready')"
+```

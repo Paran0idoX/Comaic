@@ -1,0 +1,58 @@
+# 前端架构与前后端契约
+
+## 1. 前端目录与状态架构
+
+前端位于 `frontend/`，技术栈为 **Vue 3 + TypeScript + Vite + Element Plus + Pinia + vue-i18n**。
+
+```text
+frontend/src/
+├── api/          # 按业务域拆分的 HTTP/SSE 客户端与 errors.ts 统一错误解析
+├── components/   # 布局壳 AppShell/SidebarNav/TopBar 与可复用业务组件/弹窗
+├── composables/  # 复用组合式函数（如 usePromptLanguage.ts）
+├── i18n/         # messages.ts 中英文 UI 文案与进度时间线文案
+├── router/       # index.ts 路由定义（/outline /scripts /visual-bible /image-specs /image-generation /settings）
+├── stores/       # Pinia 全局状态（projectContext.ts 当前项目上下文、activityCenter.ts 后台任务中心）
+├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动流工具
+└── views/        # 6 大工作台视图 + ProjectListView.vue
+```
+
+### 前端核心约定
+
+- **`KeepAlive` 保护**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 对 `ScriptWorkspaceView` 使用了 `<KeepAlive include="ScriptWorkspaceView">`，用于在路由切换时保持长 SSE 连接与内存进度；**不要随意移除或改名该组件缓存**。
+- **富文本安全渲染**：大纲、脚本等 LLM 输出按 Markdown 展示时使用 `markdown-it` 等成熟库，默认关闭原始 HTML 解析（`html: false`），禁止将模型输出当可执行 HTML 渲染。
+- **后台任务导航与流隔离**：切项目/切任务时避免旧 SSE 流串写到新视图状态；任务变更需同步 `activityCenter` 状态，具体单测位于 `frontend/tests/*.test.cjs`。
+- **依赖与工具链**：新增 npm 包必须同步更新 `frontend/package.json` 与 `frontend/package-lock.json`；改动后运行 `npm run type-check` 与 `npm run lint`（oxlint + eslint）验证。
+
+## 2. API 与错误响应契约
+
+- 所有后端业务路由挂载在 `/api/*` 前缀下，开发环境由 Vite 代理（`5173 -> 8000`）转发；健康检查为 `/health`。
+- **HTTP 错误结构**：后端 API 层通过 `backend/i18n/errors.py` 的 `http_exception()` 及 [`backend/main.py`](../backend/main.py) 的全局中间件/校验处理器，统一返回：
+  ```json
+  {
+    "detail": {
+      "code": "domain.error_code",
+      "message": "面向用户的本地化文案"
+    }
+  }
+  ```
+- **SSE 错误事件**：通过 `sse_error_payload()` 输出稳定 `code` 与本地化 `message`。
+- **前端错误处理**：统一通过 [`frontend/src/api/errors.ts`](../frontend/src/api/errors.ts) 的 `parseApiErrorResponse()`、`normalizeBackendError()` 与 `apiErrorMessage()` 消费，优先用稳定 `code` 映射 `backendErrors.<code>`，**不得解析后端英文异常字符串**。
+- **禁止泄漏原始外部错误**：Service/Repository 可以抛出业务异常，但 API 层不得把第三方原始异常栈或包含密钥的报文直接作为用户主文案暴露。
+
+## 3. 国际化（i18n）约定
+
+- **语言传递**：前端请求头自动携带 `X-Locale` 和 `Accept-Language`（源自 `localStorage.getItem('comaic-locale') || 'zh'`，见 `apiHeaders()`）。Element Plus 随 `App.vue` 同步切换中英文语言包。
+- **前端文案**：UI 文案、弹窗提示、状态标签、进度时间线与 `backendErrors.*` 统一维护在 `frontend/src/i18n/messages.ts`（同时维护中英文键值）。
+- **后端文案**：用户可见文案集中管理在 `backend/i18n/` 与 `backend/locales/`（Babel/gettext catalog，运行时可回退内置中英文表）。新增或修改后端可翻译文案后，执行：
+  ```bash
+  pybabel extract -F backend/babel.cfg -o backend/locales/messages.pot backend
+  pybabel update -i backend/locales/messages.pot -d backend/locales
+  pybabel compile -d backend/locales
+  ```
+- **不纳入 UI 国际化的内容**：Agent 输出、用户输入、Prompt 文件、后端日志与代码注释。
+
+## 4. SSE 长任务流约定
+
+- 大纲流式对话、分页脚本批量生成/复审、参考图提示词准备等长耗时流程通过 SSE 向前端推送结构化事件。
+- 批量脚本生成中，逐页初稿通过结构校验后即落库为待审并推送 `page` 事件；Supervisor 退回时推送 `review` 事件；整段通过后推送 `section_pages` 做兜底同步。
+- HTTP 详情接口与 SSE 事件共用一致的页面关联字段（场景条目 ID/名称、`character_bindings`、`scene_conditions` 等），避免刷新前后的前端状态不一致。

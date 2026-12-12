@@ -1,0 +1,80 @@
+# 业务域规范：画面设定、参考原图与 ImageSpec
+
+本文档覆盖脚本视觉设定派生、独立参考原图库、参考图提示词流水线、确定性按页选图及三类 ImageSpec 编译约定。
+
+## 1. 脚本视觉设定自动派生与画面设定审批
+
+核心文件：`backend/services/visual_bible_service.py`、`backend/services/script_service.py`。
+
+- **自动草稿派生**：
+  - 分段角色的当前服装、配件与大纲默认色彩自动派生 `OutfitVariant(DRAFT)`；相同角色的相同造型按内容 key 复用；无法回溯到 `outline_character` 的分段角色不自动创建服装版本。
+  - 新固定场景的空间与固有色彩自动派生 `SceneVisualVersion(DRAFT)`，**不保存光照或临时物件状态**（历史版本保留旧条件）；重试与继续生成不得重复创建相同内容。
+  - 自动草稿可绑定到 `script_character` / `script_scene` 供前端审核，但**只有 `APPROVED` 版本才能进入最终 ImageSpec**。
+  - 已有人工绑定不得被自动派生覆盖。
+- **“保存并应用” vs “仅存草稿”**：
+  - 从具体分段角色或场景编辑时，“保存并应用”在同一事务内新增已确认版本并绑定到明确目标；须校验编辑时的原绑定，冲突则整体回滚。
+  - 从素材库复制或选择“仅存草稿”不修改绑定，也不自动应用到其它分段。
+- **历史画风边界**：历史 `StyleProfile` 仅保留审计，新生图准备与参考图流程不再消费画风，画风改动也不影响新准备的来源 Hash。
+
+## 2. 独立参考原图与目录模型
+
+核心文件：`backend/services/reference_image_service.py`、`reference_subject_service.py`、`reference_catalog.py`、`character_reference_service.py`。
+
+- **存储原则**：只保存独立原图，**不生成拼板（collage）**。
+- **内置三类（代码中集中声明，不做用户自定义分类管理）**：
+  - **人物**：归属 `OutlineCharacter`；用途为 `脸部`、`全身`、`侧面`、`背面`（`半身`仅保留历史读取，不再生成、上传或选用）；身体图可用 `outfit_variant_id` 标注当前造型。
+  - **场景**：使用 `ReferenceSubject` 目录，`ScriptScene.reference_subject_id` 显式绑定目录场景。版本 2 场景参考图直接归属场景目录条目，`entity_id` 必须为 `NULL`；生成/上传/批量生成/快速选图均取消版本范围选择，只描述固定建筑、布局、材质、陈设与固有色，不消费页面条件或场景版本。历史场景资产的 `entity_id` 仍指向 `SceneVisualVersion`，不得重解释为目录 ID。
+  - **物品**：使用 `ReferenceSubject` 目录。
+- **互斥确认规则**：
+  - 同一项目、对象、用途及适用范围下，最多允许 **1 张** 已确认参考图。
+  - 确认新图时，同槽旧图在同一事务中退回 `DRAFT` 候选（不删除、不归档）；再次确认旧生成图时复用已有素材，不重复转存。
+  - 互斥维度：人物脸部按“人物 + 用途”互斥，人物身体图额外按造型互斥；场景通用范围与历史版本专用范围独立；物品按目录对象互斥。
+  - `promoted_asset_id` 仅表达转存关联，候选是否已确认必须读取关联素材的当前状态。
+
+## 3. 参考图提示词流水线（Cached Visual Summary）
+
+核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/reference_visual_profile_service.py`、`reference_visual_prompt_compiler.py`、`reference_prompt_service.py`、`character_reference_prompt_service.py`。
+
+- **流水线**：`source settings → cached visual summary → per-view compilation → manual review → frozen generation`。
+- 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。
+- 源设定或格式变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
+- 单次与批量参考图任务的创建、执行和续跑都消费冻结的摘要与编辑后提示词，**运行期间不再调用语言模型**；不应用历史画风。
+
+## 4. 按页选图规则（ShotPlanner & ReferenceSelectionService）
+
+核心文件：`backend/agents/shot_planner_agent.py`、`backend/services/reference_selection_service.py`。
+
+- **职责分离**：`ShotPlanner` 只输出人物 `reference_view` / `reference_framing` / `visible_prop_keys` 和场景 `background_visible` / `visible_prop_keys`，**不挑选 `asset_id`，不增加逐图视觉 AI**。可见物品 key 必须属于输入目录，不入镜的持有物不自动选图。
+- **用途回退顺序**（先匹配类别，再取最新确认版本）：
+  - 脸部：`[脸, 全身]`
+  - 半身镜头 & 全身/未知：`[全身, 脸]`（半身仅作镜头景别，不对应独立参考图用途）
+  - 侧面：`[侧面, 全身, 脸]`
+  - 背面：`[背面, 全身, 侧面, 脸]`
+- **造型与场景隔离**：
+  - 明确属于不同造型的身体图必须排除；未标造型的身体图仅作身份/视角参考，不能覆盖本页确认服装。
+  - 每个人物最多选 **1 张主图 + 1 张辅助图**；**背面镜头不加脸部辅助图**。
+  - 历史场景中，选用场景版本的专用图优先于目录通用图；通用图的 `entity_id` 必须为 `NULL`，版本专用图必须匹配当前选用版本且 `reference_subject_id` 为 `NULL`（旧数据）或当前绑定条目 ID；重新绑定条目后不得使用旧条目的版本专用图。
+- **统一排序与 `reference_plan`**：
+  - 排序顺序：先按 ShotPlan `depth_order`、`character_key` 排全部人物主图 → 人物辅助图 → 入镜场景 → 按 key 排列的可见物品。
+  - 每页三类 Prompt 共用一份 `reference_plan`，记录 `asset_id/version`、原图 metadata、owner、purpose、`reason/reason_code`、priority、`is_primary/is_required` 以及 omitted/fallbacks/warnings；中文界面通过稳定 `reason_code` 翻译，Provider 侧使用自然语言 `reason`。
+- **可选增强原则**：不提供普通/严格模式选择；缺少参考图时发出警告并保留文字生成，不要求四类人物图齐备或独立服装图。但实际入选发送的原图在提交前必须校验文件可读且 SHA256 未变。
+
+## 5. ImageSpec 编译与失效机制
+
+核心文件：`backend/services/image_spec_service.py`、`backend/services/image_spec_compilers.py`。
+
+- **三类模型无关 Prompt**：统一使用 `ImagePromptType`（`tag`、`natural_language`、`hybrid`），**不得以具体图片模型、checkpoint 或模型家族做业务分支**。
+  - 每页共享同一个 `ShotPlan`，分别生成 3 条 `ImageSpec`；同页同类型只保留 1 条当前有效规格。
+  - `hybrid` 同时保存 tag 与自然语言组件，正/负向 Prompt 组合顺序均为 **“自然语言 + 换行 + tag”**。
+  - Negative Prompt preset 分别维护 tag 与自然语言内容；ShotPlanner 与 Negative preset 均在生图准备页管理。
+- **确定性逐页上下文**：
+  - 组合大纲级 `outline_character`、分段级 `script_character`、任务级 `script_scene`、已批准视觉资产、单页结构化脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
+  - **不再调用跨页事件提取 Agent 或重放连续性状态机**；动作、表情、湿衣/破损等本页变化由页面脚本直接表达。`ContinuityCompilation` / `VisualStateSnapshot` 仅保留表兼容与按页快照记录。
+- **输出语言与显式准备边界**：
+  - 最终提示词输出语言（原文 / 中文 / 英文）只在生图准备中显式选择，显式语言转换每页翻译 4 个正/负向组件一次，三类格式共用，不修改源脚本和设定。
+  - 三类 `ImageSpec` 全部成功后，页面状态更新为 `ComicPageStatus.SPEC_READY`。
+  - **漫画出图只消费已有且未过期的 ImageSpec**，绝不自动调 LLM 补齐、翻译或重新准备。
+- **逐页来源 Hash 与局部失效**：
+  - 脚本文本、绑定角色/场景、本页 `scene_conditions`、素材确认/撤回/版本/归属/造型关联/目录绑定/metadata 变化均进入逐页来源 Hash。
+  - 变更仅使受影响页的准备过期并取消其旧最终选图，保留既有候选图，且不影响已冻结出图批次；再次准备时，来源 Hash 相同的页面复用已有 ShotPlan 与规格。
+- **LoRA 边界**：历史 LoRA 仅归档审计；新业务不创建、不提升、不绑定 LoRA，底模/LoRA/采样器完全交由 ComfyUI workflow 管理。

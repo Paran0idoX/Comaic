@@ -36,7 +36,8 @@ logs/
 !/.codex/*.example.*
 /.git-rewrite/
 
-# Local Codex browser, E2E, pytest, and smoke-test artifacts
+# Local agent/Codex browser, E2E, pytest, and smoke-test artifacts
+/.agent-dev-artifacts/
 /.codex-artifacts/
 /.codex-*.png
 /.codex-*.html
