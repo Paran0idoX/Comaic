@@ -15,7 +15,7 @@ _engine: Engine | None = None
 
 
 def _attach_sqlite_pragmas(engine: Engine, *, is_memory: bool) -> None:
-    """仅为 SQLite 连接挂载 PRAGMA，开启外键约束、忙等待与 WAL 日志。"""
+    """仅为 SQLite 连接挂载 PRAGMA 与保存点外层事务保护，开启外键约束、忙等待与 WAL 日志。"""
 
     @event.listens_for(engine, "connect")
     def _on_sqlite_connect(dbapi_connection, _connection_record) -> None:
@@ -27,6 +27,16 @@ def _attach_sqlite_pragmas(engine: Engine, *, is_memory: bool) -> None:
                 cursor.execute("PRAGMA journal_mode=WAL")
         finally:
             cursor.close()
+
+    @event.listens_for(engine, "savepoint")
+    def _ensure_sqlite_outer_transaction(connection, _name) -> None:
+        # pysqlite 默认 isolation_level="" 不会在 SAVEPOINT 前自动发 BEGIN；
+        # 若 savepoint 是事务首条写操作，RELEASE SAVEPOINT 会直接落盘导致外层 rollback 失效。
+        # 在尚未进入事务时显式开启 BEGIN IMMEDIATE（尊重 busy_timeout），确保嵌套保存点随外层回滚。
+        fairy = connection.connection
+        raw_connection = getattr(fairy, "dbapi_connection", fairy)
+        if not getattr(raw_connection, "in_transaction", True):
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
 def create_db_engine(

@@ -314,27 +314,38 @@ class LaneRunner:
         """校验租约仍处于 RUNNING 后同步业务启动态；若认领到启动窗口内已被暂停则直接返回取消信号。"""
 
         session_factory = self._session_factory_getter()
-        with session_factory() as session:
-            repo = JobRepository(session)
-            job = repo.get_job(job_snapshot["id"])
-            if (
-                job is None
-                or job.status != JobStatus.RUNNING
-                or job.run_token != job_snapshot["run_token"]
-            ):
-                return False, True
-            if job.cancel_requested:
-                return True, True
-            handler.on_start(session, job)
-            repo.append_event(
-                job.id,
-                event_type="status",
-                data={"status": JobStatus.RUNNING.value, "attempt": job.attempt},
-                commit=False,
-            )
-            session.commit()
-        self._notifier.notify(job_snapshot["id"])
-        return True, False
+        for attempt in range(3):
+            try:
+                with session_factory() as session:
+                    repo = JobRepository(session)
+                    job = repo.get_job(job_snapshot["id"])
+                    if (
+                        job is None
+                        or job.status != JobStatus.RUNNING
+                        or job.run_token != job_snapshot["run_token"]
+                    ):
+                        return False, True
+                    if job.cancel_requested:
+                        return True, True
+                    handler.on_start(session, job)
+                    appended = repo.append_event(
+                        job.id,
+                        event_type="status",
+                        data={"status": JobStatus.RUNNING.value, "attempt": job.attempt},
+                        commit=False,
+                        expected_run_token=job_snapshot["run_token"],
+                    )
+                    if appended is None:
+                        session.rollback()
+                        return False, True
+                    session.commit()
+                self._notifier.notify(job_snapshot["id"])
+                return True, False
+            except OperationalError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+        return False, True
 
     def _finalize_job(
         self,

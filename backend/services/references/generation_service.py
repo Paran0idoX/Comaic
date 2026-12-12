@@ -9,7 +9,7 @@ import secrets
 import time
 from typing import Any
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
@@ -335,13 +335,14 @@ class ReferenceGenerationService:
     ) -> tuple[ReferenceGenerationTask, BackgroundJob]:
         """单事务完成校验、冻结快照、建参考图任务与建后台 Job。"""
 
+        job_repo = JobRepository(self.repository.session)
         try:
             task = self.create_reference_task(
                 project_id=project_id,
                 commit=False,
                 **payload,
             )
-            job = JobRepository(self.repository.session).create_job(
+            job = job_repo.create_job(
                 kind=JobKind.REFERENCE_GENERATION,
                 lane=JobLane.RENDER,
                 project_id=task.project_id,
@@ -350,8 +351,10 @@ class ReferenceGenerationService:
                 params={"task_id": task.id},
                 commit=False,
             )
+            task_id = task.id
+            job_id = job.id
             self.repository.commit()
-            return self.get_task(task.id), job
+            return self.get_task(task_id), job_repo.get_job(job_id)  # type: ignore[return-value]
         except Exception:
             self.repository.rollback()
             raise
@@ -374,7 +377,7 @@ class ReferenceGenerationService:
             slots.update(selected)
         job_repo = JobRepository(self.repository.session)
         try:
-            pairs: list[tuple[int, BackgroundJob]] = []
+            pairs: list[tuple[int, int]] = []
             for item in items:
                 task = self.create_reference_task(
                     project_id=project_id,
@@ -390,9 +393,12 @@ class ReferenceGenerationService:
                     params={"task_id": task.id},
                     commit=False,
                 )
-                pairs.append((task.id, job))
+                pairs.append((task.id, job.id))
             self.repository.commit()
-            return [(self.get_task(task_id), job) for task_id, job in pairs]
+            return [
+                (self.get_task(task_id), job_repo.get_job(job_id))  # type: ignore[misc]
+                for task_id, job_id in pairs
+            ]
         except Exception:
             self.repository.rollback()
             raise
@@ -686,6 +692,10 @@ class ReferenceGenerationService:
             except AppError:
                 self.repository.rollback()
                 raise
+            except IntegrityError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
             except OperationalError:
                 self.repository.rollback()
                 if attempt == 4:

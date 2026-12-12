@@ -2217,3 +2217,423 @@ def test_concurrent_reference_continue_returns_one_success_and_409_conflict(
             assert len(active_jobs) == 1
     finally:
         engine.dispose()
+
+
+def test_consistency_evaluation_submit_racing_with_completion_rolls_back_uncommitted_job(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """评测提交与任务完成竞态，或建任务后建 Job 失败时，SQLite 保存点回滚必须彻底撤销未提交行。"""
+
+    from backend.repositories.consistency_evaluation_repository import (
+        ConsistencyEvaluationRepository,
+    )
+
+    # 1) 已有 RUNNING 评测在 find_same_evaluation 与 create_job 之间转为 SUCCEEDED：
+    #    未提交的 BackgroundJob 必须被外层 rollback 真正撤销，绝不能把孤儿 queued Job 落盘。
+    engine1, factory1 = _file_session_factory(tmp_path, "eval-race-succeeded-rollback.sqlite3")
+    ids1 = _seed_evaluation_project(factory1)
+    try:
+        with factory1() as session:
+            service = ConsistencyEvaluationService(
+                ConsistencyEvaluationRepository(session),
+                work_dir=tmp_path / "eval-work-race",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            first_task, first_job, created = service.submit_task(ids1["batch_id"])
+            assert created is True and first_job is not None
+            task_id, first_job_id = first_task.id, first_job.id
+            job_repo = JobRepository(session)
+            claimed = job_repo.claim_next(JobLane.EVAL, owner_id="w1", lease_seconds=30.0)
+            assert claimed is not None and claimed.id == first_job_id
+            run_token = str(claimed.run_token)
+            ConsistencyEvaluationRepository(session).update_task(
+                task_id=task_id,
+                status=ConsistencyEvaluationStatus.RUNNING,
+            )
+
+        with factory1() as session:
+            repo = ConsistencyEvaluationRepository(session)
+            orig_find = repo.find_same_evaluation
+            raced = [False]
+
+            def _complete_after_find(*args, **kwargs):
+                found = orig_find(*args, **kwargs)
+                if not raced[0]:
+                    raced[0] = True
+                    with factory1() as worker_session:
+                        assert JobRepository(worker_session).finish_job(
+                            first_job_id,
+                            run_token=run_token,
+                            status=JobStatus.SUCCEEDED,
+                        )
+                        ConsistencyEvaluationRepository(worker_session).update_task(
+                            task_id=task_id,
+                            status=ConsistencyEvaluationStatus.SUCCEEDED,
+                        )
+                return found
+
+            repo.find_same_evaluation = _complete_after_find  # type: ignore[method-assign]
+            service = ConsistencyEvaluationService(
+                repo,
+                work_dir=tmp_path / "eval-work-race",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            settled, latest_job, created_new = service.submit_task(ids1["batch_id"])
+            assert created_new is False
+            assert settled.id == task_id
+            assert settled.status == ConsistencyEvaluationStatus.SUCCEEDED
+            assert latest_job is not None
+            assert latest_job.id == first_job_id
+            assert latest_job.status == JobStatus.SUCCEEDED
+
+        with factory1() as session:
+            assert JobRepository(session).list_jobs(active=True) == []
+            all_jobs = JobRepository(session).list_jobs()
+            assert [job.id for job in all_jobs] == [first_job_id]
+    finally:
+        engine1.dispose()
+
+    # 2) 新建 ConsistencyEvaluationTask(commit=False) 后若 create_job 失败，外层 rollback 必须撤销新建任务。
+    engine2, factory2 = _file_session_factory(tmp_path, "eval-new-task-rollback.sqlite3")
+    ids2 = _seed_evaluation_project(factory2)
+    try:
+        def _boom_create_job(*args, **kwargs):
+            raise RuntimeError("injected create_job failure")
+
+        monkeypatch.setattr(JobRepository, "create_job", _boom_create_job)
+        with factory2() as session:
+            service = ConsistencyEvaluationService(
+                ConsistencyEvaluationRepository(session),
+                work_dir=tmp_path / "eval-work-race-2",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            with pytest.raises(RuntimeError, match="injected create_job failure"):
+                service.submit_task(ids2["batch_id"])
+
+        with factory2() as session:
+            assert list(session.scalars(select(ConsistencyEvaluationTask))) == []
+            assert list(session.scalars(select(BackgroundJob))) == []
+    finally:
+        monkeypatch.undo()
+        engine2.dispose()
+
+
+def test_consistency_evaluation_submit_conflict_recovery_handles_concurrent_transitions(
+    tmp_path: Path,
+) -> None:
+    """并发唯一冲突回收已有任务后，若任务转为 FAILED 必须重置轨道，若已 SUCCEEDED 必须释放事务锁。"""
+
+    from backend.models.enums import ConsistencyTrackStatus
+    from backend.repositories.consistency_evaluation_repository import (
+        ConsistencyEvaluationRepository,
+    )
+
+    engine, factory = _file_session_factory(tmp_path, "eval-conflict-transitions.sqlite3")
+    ids = _seed_evaluation_project(factory)
+    try:
+        with factory() as session:
+            service = ConsistencyEvaluationService(
+                ConsistencyEvaluationRepository(session),
+                work_dir=tmp_path / "eval-work-conflict",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            first_task, first_job, _ = service.submit_task(ids["batch_id"])
+            assert first_job is not None
+            task_id, first_job_id = first_task.id, first_job.id
+            claimed = JobRepository(session).claim_next(
+                JobLane.EVAL, owner_id="w1", lease_seconds=30.0
+            )
+            assert claimed is not None
+            run_token = str(claimed.run_token)
+            ConsistencyEvaluationRepository(session).update_task(
+                task_id=task_id,
+                status=ConsistencyEvaluationStatus.RUNNING,
+            )
+
+        # 1) 首次预检未见任务 -> create_task_or_existing 命中唯一冲突回收 RUNNING 任务 ->
+        #    释放外层冲突事务后 worker 刚落库 FAILED（带脏轨道状态）-> 必须完整重置任务与轨道再提交新 Job。
+        with factory() as session:
+            repo = ConsistencyEvaluationRepository(session)
+            orig_find = repo.find_same_evaluation
+            orig_rollback = repo.rollback
+            find_calls = [0]
+            rollback_calls = [0]
+
+            def _miss_first_find(*args, **kwargs):
+                find_calls[0] += 1
+                if find_calls[0] == 1:
+                    return None
+                return orig_find(*args, **kwargs)
+
+            def _fail_before_claim_job():
+                orig_rollback()
+                rollback_calls[0] += 1
+                if rollback_calls[0] == 3:
+                    with factory() as worker_session:
+                        assert JobRepository(worker_session).finish_job(
+                            first_job_id,
+                            run_token=run_token,
+                            status=JobStatus.FAILED,
+                            error_code="consistency.evaluation_failed",
+                        )
+                        worker_repo = ConsistencyEvaluationRepository(worker_session)
+                        worker_repo.update_task(
+                            task_id=task_id,
+                            status=ConsistencyEvaluationStatus.FAILED,
+                            error_code="consistency.evaluation_failed",
+                        )
+                        stored = worker_repo.get_task(task_id)
+                        assert stored is not None
+                        for track in stored.tracks:
+                            worker_repo.update_track(
+                                track_id=track.id,
+                                status=ConsistencyTrackStatus.ERROR,
+                                error_code="consistency.worker_result_missing",
+                            )
+
+            repo.find_same_evaluation = _miss_first_find  # type: ignore[method-assign]
+            repo.rollback = _fail_before_claim_job  # type: ignore[method-assign]
+            service = ConsistencyEvaluationService(
+                repo,
+                work_dir=tmp_path / "eval-work-conflict",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            retried_task, second_job, created_new = service.submit_task(ids["batch_id"])
+            assert created_new is True
+            assert second_job is not None and second_job.id != first_job_id
+            assert retried_task.id == task_id
+            assert retried_task.status == ConsistencyEvaluationStatus.PENDING
+            assert retried_task.error_code is None
+            assert retried_task.tracks
+            assert all(
+                track.status == ConsistencyTrackStatus.PENDING and track.error_code is None
+                for track in retried_task.tracks
+            )
+
+        # 2) 任务最终 SUCCEEDED 后，若首次预检错失并经唯一冲突回收 SUCCEEDED 任务，
+        #    必须幂等返回且释放底层 SQLite 写事务锁（in_transaction=False）。
+        with factory() as session:
+            claimed2 = JobRepository(session).claim_next(
+                JobLane.EVAL, owner_id="w2", lease_seconds=30.0
+            )
+            assert claimed2 is not None and claimed2.id == second_job.id
+            assert JobRepository(session).finish_job(
+                second_job.id,
+                run_token=str(claimed2.run_token),
+                status=JobStatus.SUCCEEDED,
+            )
+            ConsistencyEvaluationRepository(session).update_task(
+                task_id=task_id,
+                status=ConsistencyEvaluationStatus.SUCCEEDED,
+            )
+
+        with factory() as session:
+            repo = ConsistencyEvaluationRepository(session)
+            orig_find = repo.find_same_evaluation
+            calls = [0]
+
+            def _miss_first_then_find(*args, **kwargs):
+                calls[0] += 1
+                if calls[0] == 1:
+                    return None
+                return orig_find(*args, **kwargs)
+
+            repo.find_same_evaluation = _miss_first_then_find  # type: ignore[method-assign]
+            service = ConsistencyEvaluationService(
+                repo,
+                work_dir=tmp_path / "eval-work-conflict",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+            )
+            settled, latest_job, created_new = service.submit_task(ids["batch_id"])
+            assert created_new is False
+            assert settled.status == ConsistencyEvaluationStatus.SUCCEEDED
+            assert latest_job is not None and latest_job.id == second_job.id
+            assert session.connection().connection.dbapi_connection.in_transaction is False
+    finally:
+        engine.dispose()
+
+
+def test_reference_continue_racing_with_completion_rolls_back_uncommitted_job(
+    tmp_path: Path,
+) -> None:
+    """参考图续跑在抢占 active_key 后发现任务已转为 SUCCEEDED 时，返回 409 且绝不残留孤儿 Job。"""
+
+    from backend.models.enums import ReferenceSourceMode
+    from backend.repositories.reference_generation_repository import (
+        ReferenceGenerationRepository,
+    )
+    from backend.services.references.generation_service import ReferenceGenerationService
+
+    engine, factory = _file_session_factory(tmp_path, "ref-continue-rollback.sqlite3")
+    ids = _seed_reference_project(factory)
+    try:
+        with factory() as session:
+            task, first_job = ReferenceGenerationService(
+                ReferenceGenerationRepository(session)
+            ).submit_reference_task(
+                project_id=ids["project_id"],
+                entity_type=VisualEntityType.CHARACTER,
+                entity_id=ids["character_id"],
+                tool_preset_id=ids["tool_id"],
+                roles=[VisualAssetRole.IDENTITY_FACE],
+                source_mode=ReferenceSourceMode.NONE,
+                candidate_count=1,
+                prompts={"identity_face": {"positive": "face", "negative": ""}},
+            )
+            task_id, first_job_id = task.id, first_job.id
+            job_repo = JobRepository(session)
+            claimed = job_repo.claim_next(JobLane.RENDER, owner_id="w1", lease_seconds=30.0)
+            assert claimed is not None and claimed.id == first_job_id
+            assert job_repo.finish_job(
+                first_job_id,
+                run_token=str(claimed.run_token),
+                status=JobStatus.SUSPENDED,
+            )
+            ReferenceGenerationRepository(session).update_task(
+                task_id,
+                status=GenerationTaskStatus.SUSPENDED,
+            )
+
+        with factory() as session:
+            repo = ReferenceGenerationRepository(session)
+            orig_rollback = repo.rollback
+            raced = [False]
+
+            def _complete_before_create_job():
+                orig_rollback()
+                if not raced[0]:
+                    raced[0] = True
+                    with factory() as other_session:
+                        ReferenceGenerationRepository(other_session).update_task(
+                            task_id,
+                            status=GenerationTaskStatus.SUCCEEDED,
+                        )
+
+            repo.rollback = _complete_before_create_job  # type: ignore[method-assign]
+            service = ReferenceGenerationService(repo)
+            with pytest.raises(AppError) as exc_info:
+                service.submit_continue_task(task_id)
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.code == "reference_generation.task_state_invalid"
+
+        with factory() as session:
+            assert JobRepository(session).list_jobs(active=True) == []
+            all_jobs = JobRepository(session).list_jobs()
+            assert [job.id for job in all_jobs] == [first_job_id]
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_consistency_evaluation_update_config_and_commit_true_create_task_wal_recovery(
+    tmp_path: Path,
+) -> None:
+    """并发 update_config 与 commit=True create_task 在持有 WAL 只读快照时均须安全恢复。"""
+
+    from backend.evaluation.runtime import METRIC_VERSION
+    from backend.repositories.consistency_evaluation_repository import (
+        ConsistencyEvaluationRepository,
+    )
+
+    # 1) 并发 update_config 持有显式 BEGIN 只读快照，后写入者不得因 SQLITE_BUSY_SNAPSHOT 失败。
+    engine1, factory1 = _file_session_factory(tmp_path, "concurrent-update-config-wal.sqlite3")
+    with factory1() as session:
+        ConsistencyEvaluationRepository(session).get_config()
+    barrier1 = threading.Barrier(2)
+    t0_updated = threading.Event()
+    try:
+        def _update_cfg(idx: int) -> float:
+            with factory1() as session:
+                repo = ConsistencyEvaluationRepository(session)
+                orig_get = repo.get_config
+                hooked = [False]
+
+                def _synced_get():
+                    if not hooked[0]:
+                        hooked[0] = True
+                        session.execute(text("BEGIN"))
+                        cfg = orig_get()
+                        barrier1.wait(timeout=5.0)
+                        if idx == 1:
+                            assert t0_updated.wait(timeout=5.0)
+                        return cfg
+                    return orig_get()
+
+                repo.get_config = _synced_get  # type: ignore[method-assign]
+                updated = repo.update_config(cids_cross_min=0.5 + idx * 0.1)
+                if idx == 0:
+                    t0_updated.set()
+                return round(updated.cids_cross_min, 2)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            updated_values = list(pool.map(_update_cfg, range(2)))
+        assert updated_values == [0.5, 0.6]
+    finally:
+        engine1.dispose()
+
+    # 2) 并发 ConsistencyEvaluationRepository.create_task(..., commit=True) 持有显式 BEGIN 只读快照，
+    #    必须由 OperationalError / IntegrityError 重试路径收敛到同一评测任务。
+    engine2, factory2 = _file_session_factory(tmp_path, "concurrent-create-task-wal.sqlite3")
+    ids2 = _seed_evaluation_project(factory2)
+    with factory2() as session:
+        readiness = ConsistencyEvaluationService(
+            ConsistencyEvaluationRepository(session),
+            work_dir=tmp_path / "eval-work-create",
+            comfy_client=EvalFakeComfyClient(),
+            runtime_probe=_ready_runtime,
+            process_runner=PassingRunner(),
+        ).batch_readiness(ids2["batch_id"])
+        assert readiness["ready"] is True
+        manifest = readiness["manifest"]
+        source_hash = readiness["source_hash"]
+        assert manifest is not None and source_hash is not None
+
+    barrier2 = threading.Barrier(2)
+    t0_created = threading.Event()
+    try:
+        def _create_direct(idx: int) -> int:
+            with factory2() as session:
+                repo = ConsistencyEvaluationRepository(session)
+                session.execute(text("BEGIN"))
+                # 先执行一次只读查询把 WAL 快照钉在旧帧，再并发进入 create_task(commit=True)。
+                assert repo.find_same_evaluation(
+                    batch_task_id=ids2["batch_id"],
+                    source_hash=source_hash,
+                    metric_version=METRIC_VERSION,
+                ) is None
+                barrier2.wait(timeout=5.0)
+                if idx == 1:
+                    assert t0_created.wait(timeout=5.0)
+                task = repo.create_task(
+                    batch_task_id=ids2["batch_id"],
+                    script_task_id=int(manifest["script_task_id"]),
+                    source_hash=source_hash,
+                    thresholds=manifest["thresholds"],
+                    manifest=manifest,
+                    metric_version=METRIC_VERSION,
+                    commit=True,
+                )
+                if idx == 0:
+                    t0_created.set()
+                return task.id
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            task_ids = list(pool.map(_create_direct, range(2)))
+
+        assert len(set(task_ids)) == 1
+        with factory2() as session:
+            assert len(list(session.scalars(select(ConsistencyEvaluationTask)))) == 1
+    finally:
+        engine2.dispose()

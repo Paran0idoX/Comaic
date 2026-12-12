@@ -1,6 +1,6 @@
 # 数据库模型与 Alembic 迁移规范
 
-数据库入口位于 [`backend/db/`](../backend/db/)（由 [`backend/config.py`](../backend/config.py) 的 `Settings` 统一提供配置），默认连接锚定到仓库根目录的 `sqlite:///<repo>/data/comaic.sqlite3`（不依赖当前工作目录，可通过 `.env` 的 `DATABASE_URL` 覆盖）。SQLite 连接自动开启 `WAL`、`busy_timeout=5000` 与 `foreign_keys=ON`；API 层通过 `Depends(get_session)` / `Depends(get_session_factory)` 注入会话，后台代码通过 `session_scope()` 打开短会话。
+数据库入口位于 [`backend/db/`](../backend/db/)（由 [`backend/config.py`](../backend/config.py) 的 `Settings` 统一提供配置），默认连接锚定到仓库根目录的 `sqlite:///<repo>/data/comaic.sqlite3`（不依赖当前工作目录，可通过 `.env` 的 `DATABASE_URL` 覆盖）。SQLite 连接自动开启 `WAL`、`busy_timeout=5000` 与 `foreign_keys=ON`，并在触发 `SAVEPOINT`（`session.begin_nested()`）且尚未进入外层事务时显式开启 `BEGIN IMMEDIATE`，避免 `RELEASE SAVEPOINT` 提前落盘导致外层 `rollback()` 失效；API 层通过 `Depends(get_session)` / `Depends(get_session_factory)` 注入会话，后台代码通过 `session_scope()` 打开短会话。
 
 ## 1. 核心数据表分组总览
 
