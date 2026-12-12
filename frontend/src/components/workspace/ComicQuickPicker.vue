@@ -109,6 +109,7 @@ const handleConfirm = (key: string) => {
         <el-select
           :model-value="pageId"
           filterable
+          popper-class="unified-quick-select-popper"
           :disabled="locked"
           :aria-label="t('imageGeneration.quick.page')"
           @change="emit('page', $event)"

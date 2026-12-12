@@ -46,12 +46,16 @@ const { t } = useI18n()
 const summary = computed(() => summarizeStageItems(props.items))
 const expanded = ref(summary.value.hasAttention)
 
-// 存在待办/阻塞/过期时自动展开，全部就绪时自动收折；期间仍允许用户手动展开核查明细。
+// 存在待办/阻塞/过期时自动展开，全部就绪时自动收折；若从非阻塞升级为出现阻塞也重新展开，其余场景尊重用户手动收折。
 watch(
-  () => summary.value.hasAttention,
-  (hasAttention, previous) => {
-    if (hasAttention !== previous) {
+  () => [summary.value.hasAttention, summary.value.blockedCount > 0] as const,
+  ([hasAttention, hasBlocked], [prevAttention, prevBlocked]) => {
+    if (hasAttention !== prevAttention) {
       expanded.value = hasAttention
+      return
+    }
+    if (hasBlocked && !prevBlocked) {
+      expanded.value = true
     }
   },
 )
@@ -63,37 +67,65 @@ const toneIcon = (tone: StageStatusTone) => {
   return InfoFilled
 }
 
-const summaryHeadline = computed(() => {
-  if (summary.value.allReady) {
-    return props.title?.trim() || t('stageStatus.allReady')
-  }
-  if (props.title?.trim()) {
-    return props.title.trim()
-  }
+type AttentionBadge = {
+  key: 'blocked' | 'stale' | 'pending'
+  tone: 'blocked' | 'stale' | 'pending'
+  text: string
+}
+
+const rawAttentionBuckets = computed<AttentionBadge[]>(() => {
+  const list: AttentionBadge[] = []
   if (summary.value.blockedCount > 0) {
-    return t('stageStatus.blockedSummary', { count: summary.value.blockedCount })
+    list.push({
+      key: 'blocked',
+      tone: 'blocked',
+      text: t('stageStatus.blockedSummary', { count: summary.value.blockedCount }),
+    })
   }
   if (summary.value.staleCount > 0) {
-    return t('stageStatus.staleSummary', { count: summary.value.staleCount })
+    list.push({
+      key: 'stale',
+      tone: 'stale',
+      text: t('stageStatus.staleSummary', { count: summary.value.staleCount }),
+    })
   }
-  if (summary.value.attentionCount > 0) {
-    return t('stageStatus.attentionSummary', { count: summary.value.attentionCount })
+  if (summary.value.pendingCount > 0) {
+    list.push({
+      key: 'pending',
+      tone: 'pending',
+      text: t('stageStatus.pendingSummary', { count: summary.value.pendingCount }),
+    })
   }
-  return t('stageStatus.allReady')
+  return list
 })
 
-const attentionBadgeText = computed(() => {
-  if (summary.value.blockedCount > 0) {
-    return t('stageStatus.blockedSummary', { count: summary.value.blockedCount })
+const customTitle = computed(() => props.title?.trim() || '')
+
+const summaryHeadline = computed(() => {
+  if (customTitle.value) {
+    return customTitle.value
   }
-  if (summary.value.staleCount > 0) {
-    return t('stageStatus.staleSummary', { count: summary.value.staleCount })
+  if (summary.value.allReady) {
+    return t('stageStatus.allReady')
   }
-  if (summary.value.attentionCount > 0) {
+  if (rawAttentionBuckets.value.length === 1) {
+    return rawAttentionBuckets.value[0]!.text
+  }
+  if (rawAttentionBuckets.value.length > 1) {
     return t('stageStatus.attentionSummary', { count: summary.value.attentionCount })
   }
-  return ''
+  return t('stageStatus.overview')
 })
+
+// 无自定义标题且仅存在单类待处理项时，标题本身已给出该摘要，不再并排重复渲染同文案胶囊。
+const attentionBadges = computed<AttentionBadge[]>(() => {
+  if (customTitle.value) {
+    return rawAttentionBuckets.value
+  }
+  return rawAttentionBuckets.value.length > 1 ? rawAttentionBuckets.value : []
+})
+
+const showReadyNote = computed(() => summary.value.allReady && Boolean(customTitle.value))
 
 const itemDetailText = (item: StageStatusItem) =>
   item.detail?.trim() || t(`stageStatus.statuses.${item.status}`)
@@ -125,7 +157,6 @@ const handlePrimaryAction = async () => {
   <section
     class="stage-strip sheet"
     :class="`stage-strip--${summary.overallTone}`"
-    aria-live="polite"
   >
     <div class="stage-strip__bar">
       <button
@@ -138,15 +169,16 @@ const handlePrimaryAction = async () => {
         <el-icon class="stage-strip__lead-icon" aria-hidden="true">
           <component :is="toneIcon(summary.overallTone)" />
         </el-icon>
-        <span class="stage-strip__headline">{{ summaryHeadline }}</span>
+        <span class="stage-strip__headline" aria-live="polite">{{ summaryHeadline }}</span>
         <span
-          v-if="summary.attentionCount > 0"
+          v-for="badge in attentionBadges"
+          :key="badge.key"
           class="stage-strip__pill tabular"
-          :class="`stage-strip__pill--${summary.overallTone}`"
+          :class="`stage-strip__pill--${badge.tone}`"
         >
-          {{ attentionBadgeText }}
+          {{ badge.text }}
         </span>
-        <span v-else-if="summary.allReady" class="stage-strip__ready-note">
+        <span v-if="showReadyNote" class="stage-strip__ready-note">
           {{ t('stageStatus.statuses.ready') }}
         </span>
         <el-icon v-if="items.length > 0" class="stage-strip__chevron" aria-hidden="true">

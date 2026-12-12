@@ -77,12 +77,20 @@ export const buildSettingsTabLocation = (
   }
 }
 
+const hasControlCharacter = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
 /** 校验并解析 return_to 查询参数，仅允许返回本站 5 个工作台路由，防止开放重定向或回到 /settings 死循环。 */
 export const resolveReturnToLocation = (raw: unknown): ResolvedReturnTarget | null => {
   const candidate = Array.isArray(raw) ? raw[0] : raw
   if (typeof candidate !== 'string') return null
   const trimmed = candidate.trim()
-  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || /[\r\n]/.test(trimmed)) {
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || hasControlCharacter(trimmed)) {
     return null
   }
   const [rawPath] = trimmed.split(/[?#]/)
@@ -94,8 +102,9 @@ export const resolveReturnToLocation = (raw: unknown): ResolvedReturnTarget | nu
   if (!titleKey) {
     return null
   }
+  const suffix = rawPath ? trimmed.slice(rawPath.length) : ''
   return {
-    fullPath: trimmed,
+    fullPath: `${normalizedPath}${suffix}`,
     path: normalizedPath,
     titleKey,
   }

@@ -117,9 +117,8 @@ test('useUnsavedGuard 按脏态懒绑定 beforeunload、拦截路由离开、支
     assert.equal(await routeLeaveGuard(), true)
     assert.equal(confirmCalls, 0)
 
-    // 变为脏态后挂载 beforeunload 并拦截刷新
+    // 变为脏态后同步挂载 beforeunload（无需等待微任务）并拦截刷新
     isDirty.value = true
-    await flush()
     assert.equal(listeners.get('beforeunload')?.size, 1)
     const unloadDirty = fakeWindow.dispatchBeforeUnload()
     assert.equal(unloadDirty.defaultPrevented, true)
@@ -150,15 +149,37 @@ test('useUnsavedGuard 按脏态懒绑定 beforeunload、拦截路由离开、支
     resolveConfirm.reject('close')
     assert.equal(await afterBypass, false)
 
-    // 恢复干净状态立即卸载 beforeunload
+    // 未消费的 bypassNextLeave 在恢复干净态后自动清空，重新修改后必须继续拦截
+    guard.bypassNextLeave()
     isDirty.value = false
-    await flush()
     assert.equal(listeners.get('beforeunload')?.size ?? 0, 0)
-
-    // 再次置脏后销毁作用域，监听器必须清理干净
     isDirty.value = true
-    await flush()
     assert.equal(listeners.get('beforeunload')?.size, 1)
+    const reEditedLeave = routeLeaveGuard()
+    assert.equal(confirmCalls, 4)
+    resolveConfirm.reject('cancel')
+    assert.equal(await reEditedLeave, false)
+
+    // dispose 后同时停用 beforeunload 与已注册的 onBeforeRouteLeave
+    guard.dispose()
+    assert.equal(listeners.get('beforeunload')?.size ?? 0, 0)
+    assert.equal(await routeLeaveGuard(), true)
+    assert.equal(confirmCalls, 4)
+
+    // 自定义 confirmLeave 抛异常时安全拦截为 false，不产生未处理 rejection
+    const guardWithThrowingConfirm = scope.run(() =>
+      useUnsavedGuard({
+        isDirty: vue.ref(true),
+        enableRouteGuard: false,
+        confirmLeave: async () => {
+          throw new Error('confirm failed')
+        },
+      }),
+    )
+    assert.equal(await guardWithThrowingConfirm.confirmDiscard(), false)
+    guardWithThrowingConfirm.dispose()
+
+    // 销毁作用域自动清理剩余监听器
     scope.stop()
     assert.equal(listeners.get('beforeunload')?.size ?? 0, 0)
   } finally {
@@ -233,14 +254,16 @@ test('JobInlineBanner 正确组合 5 态、运行只读锁、防重入暂停与�
     state.handlePause()
     assert.equal(emitted.length, 1)
 
-    // 切为 failed：只读锁自动消失、暂停按钮隐藏、错误码本地化并透传参数
+    // 切为 failed 且 percentage 为 NaN 时不渲染进度条
     props.status = 'failed'
+    props.percentage = Number.NaN
     props.cancelRequested = false
     props.errorCode = 'llm.timeout'
     props.errorParams = { seconds: 30 }
     await flush()
     assert.equal(state.showLockNote.value, false)
     assert.equal(state.showPauseButton.value, false)
+    assert.equal(state.shouldRenderProgress.value, false)
     assert.equal(state.resolvedError.value, '模型超时 30')
 
     // 未知错误码回退到显式 errorMessage 或通用兜底，绝不暴露裸键名
@@ -274,6 +297,12 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
     path: '/outline',
     titleKey: 'routeTitles.outline',
   })
+  // 尾部多余斜杠须规范化，确保 vue-router 能精确匹配工作台路径
+  assert.deepEqual(nav.resolveReturnToLocation('/outline///?project_id=1#top'), {
+    fullPath: '/outline?project_id=1#top',
+    path: '/outline',
+    titleKey: 'routeTitles.outline',
+  })
 
   // 非法或恶意地址全部拒绝
   for (const invalid of [
@@ -283,11 +312,13 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
     '   ',
     'https://evil.example/outline',
     '//evil.example/outline',
+    '/\\evil.example/outline',
     'javascript:alert(1)',
     '/settings',
     '/settings?tab=api',
     '/unknown-route',
     '/outline\r\nSet-Cookie: bad=1',
+    '/outline\0?project_id=1',
   ]) {
     assert.equal(nav.resolveReturnToLocation(invalid), null, `Expected rejection for ${String(invalid)}`)
   }
@@ -309,6 +340,7 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
   const route = vue.reactive({ query: { return_to: '/image-specs?project_id=5' } })
   const pushed = []
   const emitted = []
+  let abortNextNavigation = false
   const comp = compileSfcSetup('components/layout/ReturnToWorkspaceBar.vue', {
     '@element-plus/icons-vue': {},
     'vue-i18n': {
@@ -318,7 +350,16 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
     },
     'vue-router': {
       useRoute: () => route,
-      useRouter: () => ({ push: async (target) => pushed.push(target) }),
+      useRouter: () => ({
+        push: async (target) => {
+          pushed.push(target)
+          if (abortNextNavigation) {
+            abortNextNavigation = false
+            return { type: 4, from: { path: '/settings' }, to: { path: String(target) } }
+          }
+          return undefined
+        },
+      }),
     },
     '@/components/layout/shellNavigation': nav,
   })
@@ -337,6 +378,12 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
     await state.handleReturn()
     assert.deepEqual(pushed, ['/image-specs?project_id=5'])
     assert.deepEqual(emitted, [['return', '/image-specs?project_id=5']])
+
+    // 导航被未保存拦截取消时不得误派发 return 事件
+    abortNextNavigation = true
+    await state.handleReturn()
+    assert.equal(pushed.length, 2)
+    assert.equal(emitted.length, 1)
 
     // 非法 return_to 且无 fallback 时隐藏返回栏
     route.query = { return_to: '//evil.com' }
@@ -460,7 +507,7 @@ test('StageStatusStrip 全部就绪自动收折，存在阻塞/待办/过期自�
     state.toggleExpanded()
     assert.equal(state.expanded.value, false)
 
-    // 出现过期页时自动展开
+    // 出现过期页时自动展开，且无自定义标题的单类待办不重复渲染同文案胶囊
     const staleItem = {
       key: 'specs',
       label: '生图准备',
@@ -475,6 +522,30 @@ test('StageStatusStrip 全部就绪自动收折，存在阻塞/待办/过期自�
     await flush()
     assert.equal(state.expanded.value, true)
     assert.equal(state.summary.value.overallTone, 'stale')
+    assert.equal(state.summaryHeadline.value, 'stageStatus.staleSummary:{"count":1}')
+    assert.equal(state.attentionBadges.value.length, 0)
+
+    // 手动收折后若升级为出现阻塞，必须重新展开，且混合多类待办时主摘要与分类胶囊清晰分工
+    state.toggleExpanded()
+    assert.equal(state.expanded.value, false)
+    props.items = [
+      ...props.items,
+      { key: 'tool', label: '生图工具', status: 'blocked' },
+    ]
+    await flush()
+    assert.equal(state.expanded.value, true)
+    assert.equal(state.summaryHeadline.value, 'stageStatus.attentionSummary:{"count":2}')
+    assert.deepEqual(
+      state.attentionBadges.value.map((b) => b.key),
+      ['blocked', 'stale'],
+    )
+
+    // 空列表或仅含 notStarted 时绝不得误报 allReady
+    props.items = [{ key: 'outline', label: '大纲', status: 'notStarted' }]
+    await flush()
+    assert.equal(state.summary.value.allReady, false)
+    assert.equal(state.summaryHeadline.value, 'stageStatus.overview')
+    assert.equal(state.expanded.value, false)
 
     // 行内动作同时执行回调、派发事件与路由跳转
     await state.handleItemAction(staleItem)
@@ -487,6 +558,8 @@ test('StageStatusStrip 全部就绪自动收折，存在阻塞/待办/过期自�
     props.items = [{ key: 'specs', label: '生图准备', status: 'ready' }]
     await flush()
     assert.equal(state.expanded.value, false)
+    assert.equal(state.summaryHeadline.value, 'stageStatus.allReady')
+    assert.equal(state.showReadyNote.value, false)
 
     // 顶部主动作
     await state.handlePrimaryAction()
@@ -528,9 +601,14 @@ test('PageFolioBadge 与 formatPageFolio 正确格式化等宽页码并安全降
   const state = scope.run(() =>
     comp.setup({ pageNo: 4, prefix: 'P', padWidth: 2, tone: 'default', size: 'md' }, { expose() {} }),
   )
+  const sectionState = scope.run(() =>
+    comp.setup({ pageNo: 3, prefix: 'S', padWidth: 2, tone: 'default', size: 'md' }, { expose() {} }),
+  )
   try {
     assert.equal(state.formatted.value, 'P04')
     assert.equal(state.resolvedAriaLabel.value, 'imageGeneration.pages.pageLabel:4')
+    assert.equal(sectionState.formatted.value, 'S03')
+    assert.equal(sectionState.resolvedAriaLabel.value, 'S03')
   } finally {
     scope.stop()
   }
@@ -600,23 +678,58 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
     quickPicker.resolveQuickPickerKeyAction({ key: ' ' }, { ...baseState, highlightedKey: 'img-4' }).item.key,
     'img-4',
   )
-  // Esc 优先关闭放大层，其次放行已展开下拉框，最后在非保存态关闭弹窗
+  // Esc 优先关闭放大层，其次仅放行已展开的下拉框/组合框，普通折叠面板 aria-expanded="true" 仍允许 Esc 关闭弹窗
   assert.deepEqual(
     quickPicker.resolveQuickPickerKeyAction({ key: 'Escape' }, { ...baseState, viewerOpen: true }),
     { type: 'closeViewer' },
   )
   assert.deepEqual(
     quickPicker.resolveQuickPickerKeyAction(
-      { key: 'Escape', target: { getAttribute: (name) => (name === 'aria-expanded' ? 'true' : null) } },
+      {
+        key: 'Escape',
+        target: {
+          getAttribute: (name) =>
+            name === 'aria-expanded' ? 'true' : name === 'role' ? 'combobox' : null,
+        },
+      },
       baseState,
     ),
     { type: 'none' },
+  )
+  assert.deepEqual(
+    quickPicker.resolveQuickPickerKeyAction(
+      {
+        key: 'Escape',
+        target: {
+          tagName: 'BUTTON',
+          getAttribute: (name) => (name === 'aria-expanded' ? 'true' : null),
+        },
+      },
+      baseState,
+    ),
+    { type: 'closeDialog' },
   )
   assert.deepEqual(quickPicker.resolveQuickPickerKeyAction({ key: 'Escape' }, baseState), {
     type: 'closeDialog',
   })
   assert.deepEqual(
     quickPicker.resolveQuickPickerKeyAction({ key: 'Escape' }, { ...baseState, busy: true }),
+    { type: 'none' },
+  )
+  // 长按 repeat、中文输入法 isComposing 及分段控件焦点内均不得误触发快捷键
+  assert.deepEqual(
+    quickPicker.resolveQuickPickerKeyAction({ key: '1', repeat: true }, baseState),
+    { type: 'none' },
+  )
+  assert.deepEqual(
+    quickPicker.resolveQuickPickerKeyAction({ key: '1', isComposing: true }, baseState),
+    { type: 'none' },
+  )
+  assert.deepEqual(
+    quickPicker.resolveQuickPickerKeyAction(
+      { key: 'ArrowRight', target: { getAttribute: (name) => (name === 'role' ? 'radio' : null) } },
+      baseState,
+    ),
     { type: 'none' },
   )
   // Space 在普通按钮焦点下不得劫持原生点击；在图片触发器焦点下优先放大该张候选图
@@ -769,12 +882,31 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
     await flush()
     assert.equal(state.activeHighlightedKey.value, null)
 
-    // 再次按 Esc 关闭弹窗
+    // 重复内容寻址 URL 时放大预览按 item.key 定位准确索引
+    props.sections = [
+      {
+        key: 'dup',
+        items: [
+          makeItem(1, { key: 'dup-a', imageUrl: '/api/objects/same/content' }),
+          makeItem(2, { key: 'dup-b', imageUrl: '/api/objects/same/content' }),
+        ],
+      },
+    ]
+    await flush()
+    state.openPreview(props.sections[0].items[1])
+    assert.equal(state.previewIndex.value, 1)
+    state.closePreview()
+
+    // 再次按 Esc 关闭弹窗且阻止冒泡
+    let closeStopped = false
     keydownHandler({
       key: 'Escape',
       preventDefault: () => {},
-      stopPropagation: () => {},
+      stopPropagation: () => {
+        closeStopped = true
+      },
     })
+    assert.equal(closeStopped, true)
     assert.deepEqual(emitted.at(-1), ['close', undefined])
 
     unmountCb()
@@ -794,9 +926,12 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
   assert.doesNotMatch(comicSource, /<article[^>]*role="button"/)
   assert.doesNotMatch(refSource, /<article[^>]*role="button"/)
   assert.match(unifiedSource, /--c-lightbox-bg/)
+  assert.match(unifiedSource, /unified-quick-select-popper/)
   assert.match(unifiedSource, /class="quick-image-trigger"/)
   assert.match(comicSource, /<UnifiedQuickPicker/)
+  assert.match(comicSource, /popper-class="unified-quick-select-popper"/)
   assert.match(refSource, /<UnifiedQuickPicker/)
+  assert.match(refSource, /popper-class="unified-quick-select-popper"/)
 
   // 验证 ComicQuickPicker 与 ReferenceQuickPicker 包装组件 setup 映射与事件透传
   const comicEmits = []
@@ -998,26 +1133,84 @@ test('ComicStripPreviewModal 按 P01→Pn 排序、高亮空缺页、支持筛�
       ['P02', 'P03'],
     )
 
+    // 从 missing 筛选点击已选页快跳时，先切回 all 并等待 nextTick 后再滚动定位
+    let scrolledPageId = null
+    state.stripContainer.value = {
+      querySelector: (selector) => {
+        if (state.filterMode.value !== 'all') return null
+        const m = selector.match(/data-strip-page-id="(\d+)"/)
+        return m
+          ? {
+              scrollIntoView: () => {
+                scrolledPageId = Number(m[1])
+              },
+            }
+          : null
+      },
+    }
+    await state.handleFolioJump(10)
+    assert.equal(state.filterMode.value, 'all')
+    assert.equal(scrolledPageId, 10)
+
     state.handleSelectPage(20)
     assert.deepEqual(emitted, [['selectPage', 20]])
 
-    // 放大选中图后按 Esc 仅关闭放大层，再次按 Esc 关闭整本连看弹窗
-    state.openZoom(state.entries.value[0])
-    assert.equal(state.viewerIndex.value, 0)
-    state.handleKeydown({ key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} })
+    // 重复内容寻址 URL 时放大预览按 pageId 定位准确索引
+    const dupPage4 = {
+      page_id: 40,
+      page_no: 4,
+      selected_image_id: 401,
+      images: [{ id: 401, object_url: '/api/objects/101/content' }],
+    }
+    props.pages = [...unsortedPages, dupPage4]
+    await flush()
+    state.openZoom(state.entries.value.find((entry) => entry.pageId === 40))
+    assert.equal(state.viewerIndex.value, 1)
+
+    // 放大选中图后按 Esc 仅关闭放大层，再次按 Esc 关闭整本连看弹窗且阻止冒泡
+    let stripStopped = false
+    state.handleKeydown({
+      key: 'Escape',
+      preventDefault: () => {},
+      stopPropagation: () => {
+        stripStopped = true
+      },
+    })
+    assert.equal(stripStopped, true)
     assert.equal(state.viewerIndex.value, null)
     assert.equal(emitted.some(([ev]) => ev === 'update:modelValue'), false)
+
+    // 若上层已叠加 UnifiedQuickPicker，连看弹窗不得截走 Esc
+    const originalDoc = globalThis.document
+    globalThis.document = {
+      querySelector: (sel) => (sel.includes('.unified-quick-dialog') ? {} : null),
+    }
+    try {
+      state.handleKeydown({ key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} })
+      assert.equal(emitted.some(([ev]) => ev === 'update:modelValue'), false)
+    } finally {
+      if (originalDoc === undefined) delete globalThis.document
+      else globalThis.document = originalDoc
+    }
 
     state.handleKeydown({ key: 'Escape', preventDefault: () => {}, stopPropagation: () => {} })
     assert.deepEqual(emitted.at(-1), ['update:modelValue', false])
 
     // 当空缺全部补齐后，筛选自动回退为全部页面
+    state.filterMode.value = 'missing'
     props.pages = [unsortedPages[1]]
     await flush()
     assert.equal(state.filterMode.value, 'all')
   } finally {
     scope.stop()
   }
+
+  // 结构核查：未生图（missing）页顶部操作栏不出现矛盾的“立即选图”按钮
+  const stripModalSource = fs.readFileSync(
+    path.join(SRC_ROOT, 'components/workspace/ComicStripPreviewModal.vue'),
+    'utf8',
+  )
+  assert.match(stripModalSource, /v-if="entry\.state !== 'missing'"/)
 })
 
 test('EmptyGuidance 针对缺 LLM 与缺生图工具自动直链对应设置页并携带 return_to', async () => {
@@ -1191,6 +1384,9 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
     ['stageStatus.attentionSummary', (n) => [{ count: n }], /^1 item needs attention$/, /^2 items need attention$/],
     ['stageStatus.blockedSummary', (n) => [{ count: n }], /^1 blocker$/, /^2 blockers$/],
     ['stageStatus.staleSummary', (n) => [{ count: n }], /^1 outdated item$/, /^2 outdated items$/],
+    ['stageStatus.pendingSummary', (n) => [{ count: n }], /^1 pending item$/, /^2 pending items$/],
+    ['scripts.config.pagesCount', (n) => [{ count: n }], /^1 page$/, /^2 pages$/],
+    ['imageGeneration.generation.pagesUnit', (n) => [n], /^page$/, /^pages$/],
     ['comicStrip.progressSummary', (n) => [{ selected: 1, total: n }, n], /^1 \/ 1 page finalized$/, /^1 \/ 2 pages finalized$/],
     ['comicStrip.missingCount', (n) => [{ count: n }], /^1 page missing$/, /^2 pages missing$/],
     ['comicStrip.unselectedHint', (n) => [{ count: n }], /^1 candidate available/, /^2 candidates available/],
@@ -1205,6 +1401,12 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
     assert.match(out2, pluralRe, `Plural(2) failed for ${key}: "${out2}"`)
     assert.doesNotMatch(out0, /\b1\s+[a-z]+s\b/i, `Zero failed for ${key}: "${out0}"`)
   }
+  // 缺失数字时传入复数兜底档 2 不得误报 “1 page”
+  assert.equal(tEn('imageGeneration.events.startText', { taskId: '9', total: '-' }, 2), 'Task #9 started, - pages')
+  assert.equal(
+    tEn('backendEvents.script.section.validated', { sectionNo: '1', count: '-' }, 2),
+    'Section 1 passed validation. Saving - pages',
+  )
 
   // 2. 术语统一校验：道具/Prop、已确认/Approved、待确认/Pending、已暂停/Paused
   const flattenValues = (obj, prefix = '') =>

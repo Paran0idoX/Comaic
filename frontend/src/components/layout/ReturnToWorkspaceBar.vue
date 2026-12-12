@@ -48,10 +48,16 @@ const actionLabel = computed(() => {
 
 const hintText = computed(() => props.hint?.trim() || t('returnBar.hint'))
 
+const isNavigationAborted = (result: unknown): boolean =>
+  Boolean(result && typeof result === 'object' && 'type' in result && 'from' in result && 'to' in result)
+
 const handleReturn = async () => {
   if (!targetLocation.value) return
-  emit('return', targetLocation.value)
-  await router.push(targetLocation.value)
+  const target = targetLocation.value
+  const result = await router.push(target)
+  if (!isNavigationAborted(result)) {
+    emit('return', target)
+  }
 }
 </script>
 

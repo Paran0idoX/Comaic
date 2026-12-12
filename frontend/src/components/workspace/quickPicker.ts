@@ -39,6 +39,8 @@ export type QuickPickerKeyEventLike = {
   metaKey?: boolean
   altKey?: boolean
   shiftKey?: boolean
+  repeat?: boolean
+  isComposing?: boolean
   target?: unknown
 }
 
@@ -76,30 +78,48 @@ export const isEditableTarget = (target: unknown): boolean => {
   if (el.isContentEditable) return true
   if (typeof el.getAttribute === 'function') {
     const role = el.getAttribute('role')
-    if (role === 'combobox' || role === 'textbox' || role === 'searchbox' || role === 'listbox') {
+    if (
+      role === 'combobox' ||
+      role === 'textbox' ||
+      role === 'searchbox' ||
+      role === 'listbox' ||
+      role === 'radio' ||
+      role === 'tab' ||
+      role === 'option' ||
+      role === 'menuitem'
+    ) {
       return true
     }
   }
   if (typeof el.closest === 'function') {
-    if (el.closest('.el-select-dropdown, .el-select__wrapper, [contenteditable="true"]')) {
+    if (el.closest('.el-select-dropdown, .el-select__wrapper, .el-segmented, [contenteditable="true"]')) {
       return true
     }
   }
   return false
 }
 
-/** 判断当前目标是否位于已展开的下拉框/组合框内，以便 Esc 先收起下拉菜单而非直接关闭整个弹窗。 */
+/** 判断当前目标是否位于已展开的下拉框/组合框内，避免把普通折叠面板按钮误判为弹出菜单而阻断 Esc 关闭弹窗。 */
 export const isExpandedPopupTarget = (target: unknown): boolean => {
   if (!target || typeof target !== 'object') return false
   const el = target as {
     getAttribute?: (name: string) => string | null
     closest?: (selector: string) => unknown
   }
-  if (typeof el.getAttribute === 'function' && el.getAttribute('aria-expanded') === 'true') {
-    return true
+  if (typeof el.getAttribute === 'function') {
+    const expanded = el.getAttribute('aria-expanded') === 'true'
+    const role = el.getAttribute('role')
+    const hasPopup = Boolean(el.getAttribute('aria-haspopup'))
+    if (expanded && (role === 'combobox' || hasPopup)) {
+      return true
+    }
   }
   if (typeof el.closest === 'function') {
-    if (el.closest('[aria-expanded="true"], .el-select-dropdown')) {
+    if (
+      el.closest(
+        '[role="combobox"][aria-expanded="true"], [aria-haspopup][aria-expanded="true"], .el-select [aria-expanded="true"], .el-select-dropdown',
+      )
+    ) {
       return true
     }
   }
@@ -139,7 +159,14 @@ export const resolveQuickPickerKeyAction = (
   event: QuickPickerKeyEventLike,
   state: QuickPickerKeyState,
 ): QuickPickerKeyAction => {
-  if (event.ctrlKey || event.metaKey || event.altKey) {
+  if (
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    event.isComposing ||
+    event.key === 'Process' ||
+    event.repeat
+  ) {
     return { type: 'none' }
   }
 

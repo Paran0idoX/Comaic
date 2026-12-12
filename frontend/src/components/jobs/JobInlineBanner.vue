@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import type { JobLane, JobStatus } from '@/api/jobs'
 import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
 import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
-import { normalizeJobUiStatus, resolveJobErrorMessage } from '@/components/jobs/jobUi'
+import { clampProgress, normalizeJobUiStatus, resolveJobErrorMessage } from '@/components/jobs/jobUi'
 
 // 顶部内联后台任务横幅：统一组合 5 态徽标、整轨渐变进度条、运行只读锁提示、暂停按钮与稳定错误码译文。
 const props = withDefaults(
@@ -84,10 +84,12 @@ const resolvedError = computed<string | null>(() => {
   )
 })
 
+const clampedPercentage = computed<number | null>(() => clampProgress(props.percentage))
+
 const shouldRenderProgress = computed(() => {
   if (props.showProgress === false) return false
   if (props.showProgress === true) return true
-  return isActive.value || props.percentage !== null
+  return isActive.value || clampedPercentage.value !== null
 })
 
 const showPauseButton = computed(() => props.canPause && isActive.value)
@@ -110,11 +112,11 @@ const handlePause = () => {
   <section
     class="job-inline-banner"
     :class="`job-inline-banner--${normalizedStatus}`"
-    role="status"
-    aria-live="polite"
+    role="region"
+    :aria-label="resolvedTitle"
   >
     <div class="job-inline-banner__top">
-      <div class="job-inline-banner__identity">
+      <div class="job-inline-banner__identity" role="status" aria-live="polite">
         <JobStatusBadge :status="normalizedStatus" size="sm" />
         <span v-if="lane" class="job-inline-banner__lane" :class="`job-inline-banner__lane--${lane}`">
           {{ t(`jobs.lanes.${lane}`) }}
@@ -150,10 +152,10 @@ const handlePause = () => {
 
     <div v-if="shouldRenderProgress" class="job-inline-banner__progress">
       <JobProgressBar
-        :percentage="percentage"
+        :percentage="clampedPercentage"
         :status="normalizedStatus"
         :label="resolvedTitle"
-        :show-text="showPercentage && percentage !== null"
+        :show-text="showPercentage && clampedPercentage !== null"
       />
     </div>
 

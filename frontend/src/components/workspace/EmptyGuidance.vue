@@ -100,11 +100,15 @@ const resolvedActionTo = computed<RouteLocationRaw | null>(() => {
   if (props.kind === 'missing-image-tool') {
     return buildSettingsTabLocation('image-tools', route.path, route.fullPath, route.query.return_to)
   }
+  const rawProjectId = Array.isArray(route.query.project_id)
+    ? route.query.project_id[0]
+    : route.query.project_id
+  const projectQuery = rawProjectId ? { project_id: rawProjectId } : undefined
   if (props.kind === 'missing-outline') {
-    return { path: '/outline', query: route.query.project_id ? { project_id: route.query.project_id } : undefined }
+    return { path: '/outline', query: projectQuery }
   }
   if (props.kind === 'missing-script') {
-    return { path: '/scripts', query: route.query.project_id ? { project_id: route.query.project_id } : undefined }
+    return { path: '/scripts', query: projectQuery }
   }
   return null
 })

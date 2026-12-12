@@ -29,9 +29,11 @@ const formatted = computed(() => formatPageFolio(props.pageNo, props.prefix, pro
 
 const resolvedAriaLabel = computed(() => {
   if (props.ariaLabel) return props.ariaLabel
-  const numeric = typeof props.pageNo === 'number' ? props.pageNo : Number(props.pageNo)
-  if (Number.isInteger(numeric) && numeric > 0) {
-    return t('imageGeneration.pages.pageLabel', { page: numeric })
+  if (props.prefix === 'P') {
+    const numeric = typeof props.pageNo === 'number' ? props.pageNo : Number(props.pageNo)
+    if (Number.isInteger(numeric) && numeric > 0) {
+      return t('imageGeneration.pages.pageLabel', { page: numeric })
+    }
   }
   return formatted.value
 })

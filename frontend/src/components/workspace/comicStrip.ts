@@ -40,7 +40,7 @@ export const buildComicStripEntries = (pages: readonly ComicStripPage[]): ComicS
     .map((page) => {
       const images = Array.isArray(page.images) ? page.images : []
       const selected =
-        page.selected_image_id !== null
+        page.selected_image_id != null
           ? images.find((img) => img.id === page.selected_image_id && Boolean(img.object_url)) ??
             null
           : null

@@ -137,6 +137,13 @@ const handleNext = async () => {
   color: var(--c-accent-hover);
 }
 
+.workspace-context-bar__handoff:disabled,
+.workspace-context-bar__handoff.is-disabled {
+  border-color: var(--c-border);
+  background: var(--c-disabled-bg);
+  color: var(--c-disabled-fg);
+}
+
 .workspace-context-bar__handoff-icon {
   margin-left: 4px;
   font-size: 14px;

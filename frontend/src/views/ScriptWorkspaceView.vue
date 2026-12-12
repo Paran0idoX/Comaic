@@ -544,7 +544,7 @@ const taskModeLabel = (mode: string) => {
 }
 
 const scriptTaskLabel = (task: ScriptTask) =>
-  `#${task.id} · ${taskModeLabel(task.mode)} · ${taskStatusLabel(task.status)} · ${task.total_pages} ${t('scripts.config.pagesUnit')} · ${formatDateTime(task.updated_at)}`
+  `#${task.id} · ${taskModeLabel(task.mode)} · ${taskStatusLabel(task.status)} · ${t('scripts.config.pagesCount', { count: task.total_pages })} · ${formatDateTime(task.updated_at)}`
 
 const sectionPageRange = (section: ScriptSection) =>
   `${t('scripts.pages.pageNoPrefix')}${section.page_start}-${section.page_end}${t('scripts.pages.pageNoSuffix')}`
@@ -563,19 +563,26 @@ const firstMissingPageNo = () => {
   return Math.min(total + 1, 300)
 }
 
+const parseFiniteInteger = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim())
+  return null
+}
+
 // SSE 事件数据来源不完全一致，这里统一提取最有用的信息写入时间线。
 const describePayload = (event: string, payload: Record<string, unknown>) => {
   if (typeof payload.code === 'string') {
     const key = `backendEvents.${payload.code}`
-    const numericCount =
-      typeof payload.count === 'number' && Number.isFinite(payload.count) ? payload.count : null
+    const numericCount = parseFiniteInteger(payload.count)
+    const numericOutfitCount = parseFiniteInteger(payload.outfit_count)
+    const numericSceneCount = parseFiniteInteger(payload.scene_count)
     const outfitCount =
-      typeof payload.outfit_count === 'number' && Number.isFinite(payload.outfit_count)
-        ? t('backendEvents.script.visual_settings.outfitCount', { count: payload.outfit_count })
+      numericOutfitCount !== null
+        ? t('backendEvents.script.visual_settings.outfitCount', { count: numericOutfitCount })
         : String(payload.outfit_count ?? '-')
     const sceneCount =
-      typeof payload.scene_count === 'number' && Number.isFinite(payload.scene_count)
-        ? t('backendEvents.script.visual_settings.sceneCount', { count: payload.scene_count })
+      numericSceneCount !== null
+        ? t('backendEvents.script.visual_settings.sceneCount', { count: numericSceneCount })
         : String(payload.scene_count ?? '-')
     const eventParams = {
       attempt: String(payload.attempt ?? '-'),
@@ -587,8 +594,8 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
       outfitCount,
       sceneCount,
     }
-    const translated =
-      numericCount !== null ? t(key, eventParams, numericCount) : t(key, eventParams)
+    // count 缺失时显式传复数档 2，防止 vue-i18n 在英文管道文案中回退为单数 “1 page”。
+    const translated = t(key, eventParams, numericCount ?? 2)
     if (translated !== key) {
       return translated
     }

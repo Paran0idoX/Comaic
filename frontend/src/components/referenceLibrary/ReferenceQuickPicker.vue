@@ -150,6 +150,7 @@ const resetScrollKey = computed(() => [
           <el-select
             :model-value="ownerKey"
             filterable
+            popper-class="unified-quick-select-popper"
             :disabled="locked"
             :aria-label="t('referenceLibrary.owner')"
             @change="emit('owner', $event)"
@@ -166,6 +167,7 @@ const resetScrollKey = computed(() => [
           <span>{{ t('referenceLibrary.history') }}</span>
           <el-select
             :model-value="taskId"
+            popper-class="unified-quick-select-popper"
             :disabled="locked || tasks.length === 0"
             :placeholder="t('referenceLibrary.quick.noRecords')"
             :aria-label="t('referenceLibrary.history')"
@@ -185,6 +187,7 @@ const resetScrollKey = computed(() => [
             <el-select
               :model-value="outfitScope"
               filterable
+              popper-class="unified-quick-select-popper"
               :disabled="locked"
               :aria-label="t('referenceLibrary.applicability')"
               @change="emit('outfitScope', $event)"
@@ -225,6 +228,7 @@ const resetScrollKey = computed(() => [
           <span>{{ t('referenceLibrary.sceneScope') }}</span>
           <el-select
             :model-value="sceneScope"
+            popper-class="unified-quick-select-popper"
             :disabled="locked"
             :aria-label="t('referenceLibrary.sceneScope')"
             @change="emit('sceneScope', $event)"
@@ -302,6 +306,14 @@ const resetScrollKey = computed(() => [
   border-color: #475569;
   background: #1e293b;
   color: var(--c-ink-inverse);
+}
+
+.quick-outfit-btn:disabled,
+.quick-outfit-btn.is-disabled {
+  border-color: var(--c-lightbox-border);
+  background: var(--c-lightbox-bg);
+  color: var(--c-ink-muted);
+  opacity: 0.55;
 }
 
 @media (max-width: 767.98px) {

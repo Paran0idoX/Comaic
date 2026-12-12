@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Picture, Warning, ZoomIn } from '@element-plus/icons-vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
@@ -50,11 +50,14 @@ const displayedEntries = computed(() =>
     : entries.value,
 )
 
-const selectedImageUrls = computed(() =>
-  entries.value
-    .map((entry) => entry.imageUrl)
-    .filter((url): url is string => Boolean(url)),
+const selectedEntries = computed(() =>
+  entries.value.filter(
+    (entry): entry is ComicStripEntry & { imageUrl: string } =>
+      entry.state === 'selected' && Boolean(entry.imageUrl),
+  ),
 )
+
+const selectedImageUrls = computed(() => selectedEntries.value.map((entry) => entry.imageUrl))
 
 const resolvedTitle = computed(() => props.title?.trim() || t('comicStrip.title'))
 
@@ -68,7 +71,7 @@ const progressText = computed(() =>
 
 const openZoom = (entry: ComicStripEntry) => {
   if (!entry.imageUrl) return
-  const index = selectedImageUrls.value.indexOf(entry.imageUrl)
+  const index = selectedEntries.value.findIndex((item) => item.pageId === entry.pageId)
   if (index >= 0) {
     viewerIndex.value = index
   }
@@ -79,8 +82,25 @@ const closeZoom = () => {
 }
 
 const jumpToPage = (pageId: number) => {
-  const target = stripContainer.value?.querySelector<HTMLElement>(`[data-strip-page-id="${pageId}"]`)
+  const target = stripContainer.value?.querySelector<HTMLElement>(
+    `[data-strip-page-id="${pageId}"]`,
+  )
   target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+// 仅看空缺页时点击已选页签需先切回全部并等待 DOM 刷新，再滚动定位到目标页。
+const handleFolioJump = async (pageId: number) => {
+  if (filterMode.value !== 'all') {
+    filterMode.value = 'all'
+    await nextTick()
+  }
+  jumpToPage(pageId)
+}
+
+const handleDialogOpened = () => {
+  if (props.initialPageId !== null) {
+    jumpToPage(props.initialPageId)
+  }
 }
 
 const handleSelectPage = (pageId: number) => {
@@ -92,8 +112,14 @@ const handleClose = () => {
   visible.value = false
 }
 
+const hasHigherOverlay = (): boolean => {
+  if (typeof document === 'undefined') return false
+  return Boolean(document.querySelector('.unified-quick-dialog, .el-message-box__wrapper'))
+}
+
 const handleKeydown = (event: KeyboardEvent) => {
-  if (!props.modelValue || event.key !== 'Escape') return
+  if (!props.modelValue || event.key !== 'Escape' || event.repeat || event.isComposing) return
+  if (hasHigherOverlay()) return
   if (viewerIndex.value !== null) {
     event.preventDefault()
     event.stopPropagation()
@@ -101,18 +127,35 @@ const handleKeydown = (event: KeyboardEvent) => {
     return
   }
   event.preventDefault()
+  event.stopPropagation()
   handleClose()
+}
+
+let keydownBound = false
+const bindKeydown = () => {
+  if (keydownBound || typeof window === 'undefined') return
+  window.addEventListener('keydown', handleKeydown, true)
+  keydownBound = true
+}
+
+const unbindKeydown = () => {
+  if (!keydownBound || typeof window === 'undefined') return
+  window.removeEventListener('keydown', handleKeydown, true)
+  keydownBound = false
 }
 
 watch(
   () => props.modelValue,
-  (open) => {
+  async (open) => {
     if (!open) {
+      unbindKeydown()
       closeZoom()
       return
     }
+    bindKeydown()
     filterMode.value = 'all'
     if (props.initialPageId !== null) {
+      await nextTick()
       jumpToPage(props.initialPageId)
     }
   },
@@ -128,16 +171,8 @@ watch(
   },
 )
 
-onMounted(() => {
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', handleKeydown, true)
-  }
-})
-
 onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleKeydown, true)
-  }
+  unbindKeydown()
 })
 </script>
 
@@ -149,6 +184,7 @@ onBeforeUnmount(() => {
     append-to-body
     :title="resolvedTitle"
     :close-on-press-escape="false"
+    @opened="handleDialogOpened"
     @close="handleClose"
   >
     <template #header>
@@ -214,10 +250,7 @@ onBeforeUnmount(() => {
             class="comic-strip-folio-btn tabular"
             :class="`comic-strip-folio-btn--${entry.state}`"
             :aria-label="t('comicStrip.jumpTo', { folio: entry.folio })"
-            @click="
-              filterMode = 'all';
-              jumpToPage(entry.pageId)
-            "
+            @click="handleFolioJump(entry.pageId)"
           >
             {{ entry.folio }}
           </button>
@@ -259,6 +292,7 @@ onBeforeUnmount(() => {
                 {{ t('imageGeneration.quick.preview') }}
               </el-button>
               <el-button
+                v-if="entry.state !== 'missing'"
                 class="comic-strip-dark-btn"
                 size="small"
                 @click="handleSelectPage(entry.pageId)"
@@ -635,6 +669,14 @@ onBeforeUnmount(() => {
   border-color: #475569;
   background: #1e293b;
   color: var(--c-ink-inverse);
+}
+
+.comic-strip-dark-btn:disabled,
+.comic-strip-dark-btn.is-disabled {
+  border-color: var(--c-lightbox-border);
+  background: var(--c-lightbox-bg);
+  color: var(--c-ink-muted);
+  opacity: 0.55;
 }
 
 .comic-strip-footer {

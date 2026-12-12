@@ -135,19 +135,19 @@ const handleConfirm = (item: QuickPickerItem) => {
 
 const openPreview = (item: QuickPickerItem) => {
   if (!item.imageUrl) return
-  const urls = flatItems.value
-    .map((entry) => entry.imageUrl)
-    .filter((url): url is string => Boolean(url))
-  const index = urls.indexOf(item.imageUrl)
-  previewUrls.value = urls.length > 0 ? urls : [item.imageUrl]
+  const previewItems = flatItems.value.filter(
+    (entry): entry is QuickPickerItem & { imageUrl: string } => Boolean(entry.imageUrl),
+  )
+  const index = previewItems.findIndex((entry) => entry.key === item.key)
+  previewUrls.value =
+    previewItems.length > 0 ? previewItems.map((entry) => entry.imageUrl) : [item.imageUrl]
   previewIndex.value = index >= 0 ? index : 0
 }
 
-const openReferencePreview = (url: string) => {
-  const refs = props.contextSummary?.references ?? []
-  const urls = refs.map((item) => item.url).filter(Boolean)
-  const index = urls.indexOf(url)
-  previewUrls.value = urls.length > 0 ? urls : [url]
+const openReferencePreview = (refKey: string, url: string) => {
+  const refs = (props.contextSummary?.references ?? []).filter((item) => Boolean(item.url))
+  const index = refs.findIndex((item) => item.key === refKey)
+  previewUrls.value = refs.length > 0 ? refs.map((item) => item.url) : [url]
   previewIndex.value = index >= 0 ? index : 0
 }
 
@@ -182,6 +182,7 @@ const handleKeydown = (event: KeyboardEvent) => {
     return
   }
   if (action.type === 'closeDialog') {
+    event.stopPropagation()
     emit('close')
     return
   }
@@ -316,7 +317,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="quick-context__ref-thumb"
                     :aria-label="refItem.label"
-                    @click="openReferencePreview(refItem.url)"
+                    @click="openReferencePreview(refItem.key, refItem.url)"
                   >
                     <el-image :src="refItem.url" :alt="refItem.label" fit="cover" lazy />
                     <span>{{ refItem.label }}</span>
@@ -553,6 +554,41 @@ onBeforeUnmount(() => {
 
 :global(.unified-quick-dialog .el-empty__description p) {
   color: #cbd5e1;
+}
+
+/* 暗室下拉浮层：el-select 默认 teleport 到 body，通过 popper-class 继承暗室配色。 */
+:global(.unified-quick-select-popper.el-popper) {
+  border-color: var(--c-lightbox-border) !important;
+  background: var(--c-lightbox-surface) !important;
+  color: var(--c-ink-inverse);
+  --el-bg-color-overlay: var(--c-lightbox-surface);
+  --el-fill-color-light: #1e293b;
+  --el-border-color-light: var(--c-lightbox-border);
+  --el-text-color-regular: #cbd5e1;
+  --el-text-color-secondary: #94a3b8;
+}
+
+:global(.unified-quick-select-popper .el-popper__arrow::before) {
+  border-color: var(--c-lightbox-border) !important;
+  background: var(--c-lightbox-surface) !important;
+}
+
+:global(.unified-quick-select-popper .el-select-dropdown__item) {
+  color: #cbd5e1;
+}
+
+:global(.unified-quick-select-popper .el-select-dropdown__item.is-hovering) {
+  background: #1e293b;
+  color: var(--c-ink-inverse);
+}
+
+:global(.unified-quick-select-popper .el-select-dropdown__item.is-selected) {
+  color: #60a5fa;
+  font-weight: 600;
+}
+
+:global(.unified-quick-select-popper .el-select-dropdown__empty) {
+  color: #94a3b8;
 }
 
 .unified-quick-header {
@@ -910,6 +946,18 @@ onBeforeUnmount(() => {
   border-color: #475569;
   background: #1e293b;
   color: var(--c-ink-inverse);
+}
+
+.quick-preview-btn:disabled,
+.quick-preview-btn.is-disabled,
+.quick-nav-btn:disabled,
+.quick-nav-btn.is-disabled,
+.quick-close-btn:disabled,
+.quick-close-btn.is-disabled {
+  border-color: var(--c-lightbox-border);
+  background: var(--c-lightbox-bg);
+  color: var(--c-ink-muted);
+  opacity: 0.55;
 }
 
 .quick-footer {

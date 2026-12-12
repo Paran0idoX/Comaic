@@ -360,10 +360,12 @@ export const messages = {
       hint: '保存配置后可一键返回原工作台',
     },
     stageStatus: {
+      overview: '阶段状态',
       allReady: '本阶段全部就绪',
       attentionSummary: '{count} 项待处理',
       blockedSummary: '{count} 项阻塞',
       staleSummary: '{count} 项已过期',
+      pendingSummary: '{count} 项待确认',
       expand: '展开详情',
       collapse: '收起详情',
       statuses: {
@@ -674,6 +676,7 @@ export const messages = {
         emptyTasks: '当前大纲版本还没有脚本任务，可以直接批量生成新任务。',
         totalPages: '总页数',
         pagesUnit: '页',
+        pagesCount: '{count} 页',
         singlePageNo: '单页页码',
         requirement: '补充要求',
         requirementPlaceholder: '例如：前 3 页节奏更慢，突出主角第一次听见机器声音。',
@@ -2329,10 +2332,12 @@ export const messages = {
       hint: 'Return to your workspace once settings are saved',
     },
     stageStatus: {
+      overview: 'Stage status',
       allReady: 'Ready to proceed',
       attentionSummary: '1 item needs attention | {count} items need attention',
       blockedSummary: '1 blocker | {count} blockers',
       staleSummary: '1 outdated item | {count} outdated items',
+      pendingSummary: '1 pending item | {count} pending items',
       expand: 'Show details',
       collapse: 'Hide details',
       statuses: {
@@ -2663,6 +2668,7 @@ export const messages = {
         emptyTasks: 'This outline version has no script tasks yet. Generate a batch to create one.',
         totalPages: 'Total Pages',
         pagesUnit: 'pages',
+        pagesCount: '1 page | {count} pages',
         singlePageNo: 'Single Page',
         requirement: 'Extra Requirements',
         requirementPlaceholder:
@@ -3081,7 +3087,7 @@ export const messages = {
         perPageSeed: 'Per Page',
         sharedCandidateSeed: 'Shared Candidate (experimental)',
         toolPromptType: '{provider} · {promptType}',
-        pagesUnit: 'pages',
+        pagesUnit: 'page | pages',
         scopePages: 'Target Pages',
         missingScope: 'Fill the 1 page without candidate images by default. | Fill the {count} pages without candidate images by default.', selectedScope: 'Generate only 1 selected page and keep existing candidates. | Generate only {count} selected pages and keep existing candidates.',
         allHaveImages: 'Every page has candidates. Select pages in Candidate Images when you want new versions.',

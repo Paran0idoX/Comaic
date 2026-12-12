@@ -2,6 +2,7 @@ import { ElMessageBox } from 'element-plus'
 import {
   computed,
   getCurrentInstance,
+  getCurrentScope,
   onScopeDispose,
   toValue,
   watch,
@@ -55,6 +56,7 @@ export const useUnsavedGuard = (options: UseUnsavedGuardOptions): UseUnsavedGuar
 
   let bypassOnce = false
   let beforeUnloadBound = false
+  let disposed = false
   let pendingConfirm: Promise<boolean> | null = null
 
   const resolveCopy = (
@@ -72,14 +74,14 @@ export const useUnsavedGuard = (options: UseUnsavedGuardOptions): UseUnsavedGuar
   }
 
   const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-    if (!dirty.value || bypassOnce) return
+    if (disposed || !dirty.value || bypassOnce) return
     event.preventDefault()
     // 兼容主流浏览器触发系统级离页确认弹窗。
     event.returnValue = ''
   }
 
   const attachBeforeUnload = () => {
-    if (beforeUnloadBound || typeof window === 'undefined') return
+    if (disposed || beforeUnloadBound || typeof window === 'undefined') return
     window.addEventListener('beforeunload', handleBeforeUnload)
     beforeUnloadBound = true
   }
@@ -93,22 +95,29 @@ export const useUnsavedGuard = (options: UseUnsavedGuardOptions): UseUnsavedGuar
   const stopWatch = watch(
     dirty,
     (isDirtyNow) => {
+      if (disposed) return
       if (isDirtyNow) {
         attachBeforeUnload()
       } else {
+        // 恢复干净态时清除未消费的一次性放行标记，防止后续再次修改时误跳过离页确认。
+        bypassOnce = false
         detachBeforeUnload()
       }
     },
-    { immediate: true },
+    { immediate: true, flush: 'sync' },
   )
 
   const confirmDiscard = async (): Promise<boolean> => {
-    if (!dirty.value) return true
+    if (disposed || !dirty.value) return true
     if (pendingConfirm) return pendingConfirm
 
     const run = async (): Promise<boolean> => {
       if (options.confirmLeave) {
-        return Boolean(await options.confirmLeave())
+        try {
+          return Boolean(await options.confirmLeave())
+        } catch {
+          return false
+        }
       }
       try {
         await ElMessageBox.confirm(
@@ -147,6 +156,7 @@ export const useUnsavedGuard = (options: UseUnsavedGuardOptions): UseUnsavedGuar
 
   if (options.enableRouteGuard !== false) {
     onBeforeRouteLeave(async () => {
+      if (disposed) return true
       if (bypassOnce) {
         bypassOnce = false
         return true
@@ -157,16 +167,20 @@ export const useUnsavedGuard = (options: UseUnsavedGuardOptions): UseUnsavedGuar
   }
 
   const bypassNextLeave = () => {
+    if (disposed) return
     bypassOnce = true
   }
 
   const dispose = () => {
+    disposed = true
     stopWatch()
     detachBeforeUnload()
     bypassOnce = false
   }
 
-  onScopeDispose(dispose)
+  if (getCurrentScope()) {
+    onScopeDispose(dispose)
+  }
 
   return {
     dirty,

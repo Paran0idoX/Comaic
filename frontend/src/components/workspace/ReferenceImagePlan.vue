@@ -28,10 +28,22 @@ const reason = (item: ReferencePlanItem) => {
   return item.reason_code && te(key) ? t(key, item.reason_params ?? {}) : item.reason ?? ''
 }
 
+const purposeText = (purpose?: string) => {
+  const normalized = purpose || 'identity'
+  const key = `referenceInputs.${normalized}`
+  return te(key) ? t(key) : normalized
+}
+
+const roleText = (role?: string) => {
+  if (!role) return undefined
+  const key = `visualSettings.roleLabels.${role}`
+  return te(key) ? t(key) : role
+}
+
 const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
   buildReferencePlanAlt(item, orderNumber, {
-    purposeLabel: t(`referenceInputs.${item.purpose || 'identity'}`),
-    roleLabel: item.role ? t(`visualSettings.roleLabels.${item.role}`) : undefined,
+    purposeLabel: purposeText(item.purpose),
+    roleLabel: roleText(item.role),
     orderLabel: t('referenceInputs.order', { order: orderNumber }),
   })
 </script>
@@ -70,9 +82,9 @@ const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
             </el-tag>
             <strong>{{ entry.item.owner?.name || entry.item.owner?.key }}</strong>
             <p>
-              {{ t(`referenceInputs.${entry.item.purpose || 'identity'}`)
+              {{ purposeText(entry.item.purpose)
               }}<template v-if="entry.item.role">
-                · {{ t(`visualSettings.roleLabels.${entry.item.role}`) }}
+                · {{ roleText(entry.item.role) }}
               </template>
             </p>
             <p v-if="reason(entry.item)">{{ reason(entry.item) }}</p>

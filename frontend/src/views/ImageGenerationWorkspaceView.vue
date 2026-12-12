@@ -411,7 +411,7 @@ const imagePreviewUrls = (images: GeneratedImage[]) =>
   images.map((item) => item.object_url || '').filter((url) => url.length > 0)
 
 const taskLabel = (task: ScriptTask) =>
-  `#${task.id} · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit')}`
+  `#${task.id} · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
 
 const batchLabel = (batch: GenerationTask) =>
   `#${batch.id} · ${t(
@@ -520,15 +520,19 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
     }
   }
   if (event === 'start') {
+    const rawTotal = payload.total
     const numericTotal =
-      typeof payload.total === 'number' && Number.isFinite(payload.total) ? payload.total : null
+      typeof rawTotal === 'number' && Number.isFinite(rawTotal)
+        ? rawTotal
+        : typeof rawTotal === 'string' && /^\d+$/.test(rawTotal.trim())
+          ? Number(rawTotal.trim())
+          : null
     const startParams = {
       taskId: String(payload.task_id ?? '-'),
       total: numericTotal ?? String(payload.total ?? '-'),
     }
-    return numericTotal !== null
-      ? t('imageGeneration.events.startText', startParams, numericTotal)
-      : t('imageGeneration.events.startText', startParams)
+    // total 缺失时传复数档 2，防止英文管道文案误退为单数 “1 page”。
+    return t('imageGeneration.events.startText', startParams, numericTotal ?? 2)
   }
   if (event === 'page_task') {
     return t('imageGeneration.events.pageTaskText', {
