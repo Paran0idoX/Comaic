@@ -525,14 +525,23 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
   }
   if (event === 'review') {
     const pageNo = payload.page_no
+    const source = payload.review_source === 'jev' ? t('scripts.events.reviewJev')
+      : payload.review_source === 'llm' ? t('scripts.events.reviewLlm')
+        : payload.review_source === 'structural' ? t('scripts.events.reviewStructural') : ''
+    const sourcePrefix = source ? `[${source}] ` : ''
+    const summary = payload.summary_code === 'script.review.jev_passed'
+      ? t('scripts.events.jevPassed') : payload.summary_code === 'script.review.semantic_disabled'
+        ? t('scripts.events.semanticDisabled') : payload.summary_code === 'script.review.llm_uncertain'
+          ? t('scripts.events.llmUncertain') : payload.summary_code === 'script.review.llm_passed'
+            ? t('reviewRules.llmPassed') : String(payload.summary ?? t('scripts.events.reviewDone'))
     const suggestions = Array.isArray(payload.revision_suggestions)
       ? payload.revision_suggestions.map((item) => String(item)).filter(Boolean).join('；')
       : ''
     if (pageNo !== undefined && suggestions) {
-      return `${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}：${suggestions}`
+      return `${sourcePrefix}${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}：${suggestions}`
     }
     if (pageNo !== undefined) {
-      return `${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}：${String(payload.summary ?? t('scripts.events.reviewDone'))}`
+      return `${sourcePrefix}${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}：${summary}`
     }
     return String(payload.message ?? payload.result ?? payload.comment ?? payload.summary ?? t('scripts.events.reviewDone'))
   }
@@ -912,7 +921,10 @@ const acceptRunEvent = (context: ScriptRunContext, event: string, payload: Recor
   const page = payload.page as ScriptPage | undefined
   const receivedPages = Array.isArray(payload.pages) ? payload.pages as ScriptPage[] : page ? [page] : []
   for (const item of receivedPages) {
-    if (item.project_id === context.projectId && item.task_id === context.taskId && item.script_review_status === 'passed') context.completedPageIds.add(item.id)
+    if (item.project_id === context.projectId && item.task_id === context.taskId) {
+      if (item.script_review_status === 'passed') context.completedPageIds.add(item.id)
+      else context.completedPageIds.delete(item.id)
+    }
   }
   if (event === 'done') context.status = 'succeeded'
   if (event === 'suspended') context.status = 'suspended'
@@ -948,6 +960,16 @@ const refreshFinishedRun = async (context: ScriptRunContext) => {
   if (!runIsVisible(context)) return
   await loadScriptTasks(context.taskId)
   if (runIsVisible(context)) await Promise.all([loadPages(), loadSections(), loadVisualSettings()])
+}
+
+/** 打开新任务配置；实际创建仍由批量生成提交，历史任务保留在选择列表中。 */
+const startNewScriptTask = () => {
+  if (!canGenerate.value) return
+  selectedTaskId.value = null
+  unavailableTaskId.value = null
+  clearTaskView()
+  showGenerationConfiguration.value = true
+  syncProjectQuery()
 }
 
 const generateBatch = async () => {
@@ -1603,9 +1625,14 @@ onDeactivated(() => {
             </el-form-item>
 
       </el-form>
-      <div v-if="currentTask" class="script-context__actions">
-        <span>{{ t('ux.currentBatch') }} #{{ currentTask.id }}</span>
-        <el-tag effect="light">{{ taskStatusLabel(currentTask.status) }}</el-tag>
+      <div class="script-context__actions">
+        <template v-if="currentTask">
+          <span>{{ t('ux.currentBatch') }} #{{ currentTask.id }}</span>
+          <el-tag effect="light">{{ taskStatusLabel(currentTask.status) }}</el-tag>
+        </template>
+        <el-button type="primary" plain :icon="Plus" :disabled="generationDisabled" @click="startNewScriptTask">
+          {{ t('scripts.actions.newTask') }}
+        </el-button>
       </div>
     </section>
 

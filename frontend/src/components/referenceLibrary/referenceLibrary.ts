@@ -1,5 +1,9 @@
 import type { ReferenceCategory, ReferenceRole } from '@/api/referenceImages'
-import type { VisualAsset } from '@/api/visualBible'
+import type { OutfitVariant, VisualAsset } from '@/api/visualBible'
+
+/** 同名服装可能拥有不同配件；选择时展示差异，不按名称合并独立造型。 */
+export const outfitLabel = (outfit: OutfitVariant): string =>
+  [outfit.name, `v${outfit.version}`, ...(outfit.accessories || []).filter(value => typeof value === 'string')].join(' · ')
 
 export const REFERENCE_ROLES: Record<ReferenceCategory, ReferenceRole[]> = {
   character: ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'],

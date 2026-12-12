@@ -3,6 +3,7 @@
 import asyncio
 import json
 from functools import partial
+from threading import Lock
 
 from fastapi import APIRouter, Request, status
 from fastapi.responses import FileResponse
@@ -131,7 +132,19 @@ async def preview_batch(project_id: int, payload: ReferencePromptBatchPreviewReq
     locale = request_locale(request)
     async def generator():
         yield sse_event("accepted", {"project_id": project_id, "total": len(payload.items), "concurrency": REFERENCE_PROMPT_WORKERS})
-        operations = [partial(prepare_preview, project_id, item) for item in payload.items]
+        # 同人物的多个造型共用身份摘要，串行准备以免首次提炼互相覆盖；其它对象仍并发。
+        owner_locks = {}
+        def prepare_item(item):
+            owner = (item.entity_type, item.entity_id if item.entity_type == VisualEntityType.CHARACTER
+                else item.reference_subject_id or item.entity_id)
+            with owner_locks[owner]:
+                return prepare_preview(project_id, item)
+
+        for item in payload.items:
+            owner = (item.entity_type, item.entity_id if item.entity_type == VisualEntityType.CHARACTER
+                else item.reference_subject_id or item.entity_id)
+            owner_locks.setdefault(owner, Lock())
+        operations = [partial(prepare_item, item) for item in payload.items]
         completed = failed = 0
         async for index, state, value in reference_prompt_runtime.stream(operations):
             event = {"project_id": project_id, "index": index, "status": state.value}

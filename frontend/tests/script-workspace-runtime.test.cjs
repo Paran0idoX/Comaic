@@ -31,6 +31,7 @@ const harness = () => {
   const replacements = []
   const suspended = []
   const continued = []
+  const generated = []
   const lifecycle = {}
   const tasks = [
     { id: 12, project_id: 1, outline_version_id: 102, status: 'succeeded', mode: 'batch', total_pages: 2 },
@@ -54,7 +55,7 @@ const harness = () => {
     listScriptTaskSections: async () => [],
     listScriptTaskScenes: async () => [],
     listScriptTaskCharacters: async () => [],
-    streamBatchScriptGeneration: async (_payload, callbacks) => { streamCallbacks = callbacks; await stream.promise },
+    streamBatchScriptGeneration: async (payload, callbacks) => { generated.push(payload); streamCallbacks = callbacks; await stream.promise },
     streamContinueScriptGeneration: async (id, _payload, callbacks) => { continued.push(id); streamCallbacks = callbacks; await stream.promise },
     suspendScriptTask: async (id) => { suspended.push(id) },
     clearPageScript: async (projectId, pageNo, taskId) => { cleared.push({ projectId, pageNo, taskId }); return page(taskId) },
@@ -89,12 +90,64 @@ const harness = () => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 8; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, projects, tasks, activities, suspended, continued, replacements, lifecycle, stream, confirm, cleared, saved, api, page,
+  return { state, route, selectedProjectId, projects, tasks, activities, suspended, continued, generated, replacements, lifecycle, stream, confirm, cleared, saved, api, page,
     get callbacks() { return streamCallbacks },
     holdPages(taskId) { pendingPages = { taskId, ...deferred() }; return pendingPages },
     flush, close: () => scope.stop(),
   }
 }
+
+test('已完成批次可打开新任务配置，旧页面慢响应不回填，新提交使用当前大纲且保留历史批次', async () => {
+  const h = harness()
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    assert.equal(h.state.currentTask.value.id, 11)
+    assert.equal(h.state.configurationExpanded.value, false)
+    const oldRead = h.holdPages(11)
+    const loading = h.state.loadPages()
+    h.state.startNewScriptTask(); await h.flush()
+    assert.equal(h.state.currentTask.value, null)
+    assert.equal(h.state.configurationExpanded.value, true)
+    assert.equal(h.state.selectedOutlineVersionId.value, 101)
+    assert.equal(h.route.query.script_task_id, undefined)
+    assert.equal(h.state.pages.value.length, 0)
+    assert.equal(h.generated.length, 0)
+    oldRead.resolve([h.page(11, 999)]); await loading
+    assert.equal(h.state.pages.value.length, 0)
+    h.state.totalPages.value = 5
+    h.state.userRequirement.value = '  合成要求  '
+    const running = h.state.generateBatch(); await h.flush()
+    assert.deepEqual({ ...h.generated[0] }, { project_id: 1, outline_version_id: 101, total_pages: 5, user_requirement: '合成要求' })
+    h.tasks.push({ id: 13, project_id: 1, outline_version_id: 101, status: 'running', mode: 'batch', total_pages: 5 })
+    h.callbacks.onEvent('task', { task_id: 13 }); await h.flush()
+    h.state.startNewScriptTask(); await h.flush()
+    assert.equal(h.state.selectedTaskId.value, 13)
+    h.tasks.find(task => task.id === 13).status = 'succeeded'
+    h.callbacks.onEvent('done', {}); h.stream.resolve(); await running
+    assert.equal(h.tasks.find(task => task.id === 11).status, 'succeeded')
+    assert.ok(h.state.scriptTasks.value.some(task => task.id === 11))
+  } finally { h.stream.resolve(); h.close() }
+})
+
+test('空任务列表和失效深链接仍可打开新任务配置，大纲未确认时不离开当前任务', async () => {
+  const h = harness()
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    h.state.outlineVersions.value.find(version => version.version_id === 101).confirmed_at = null
+    h.state.startNewScriptTask(); await h.flush()
+    assert.equal(h.state.selectedTaskId.value, 11)
+    h.state.outlineVersions.value.find(version => version.version_id === 101).confirmed_at = 'yes'
+    h.tasks.length = 0
+    await h.state.loadScriptTasks(); await h.flush()
+    assert.equal(h.state.unavailableTaskId.value, 11)
+    h.state.startNewScriptTask(); await h.flush()
+    assert.equal(h.state.unavailableTaskId.value, null)
+    assert.equal(h.route.query.script_task_id, undefined)
+    assert.equal(h.state.canGenerate.value, true)
+    assert.equal(h.state.configurationExpanded.value, true)
+    assert.equal(h.generated.length, 0)
+  } finally { h.close() }
+})
 
 test('脚本关联名称、详情和环境条件回填后一起保存，人物选择只包含当前分段', async () => {
   const h = harness()
@@ -127,6 +180,23 @@ test('脚本关联名称、详情和环境条件回填后一起保存，人物�
   } finally { h.close() }
 })
 
+test('监督时间线显示 Jev/LLM 来源并翻译稳定结论文案，保留局部修改建议', () => {
+  const h = harness()
+  try {
+    const jev = h.state.describePayload('review', { page_no: 1, review_source: 'jev', summary_code: 'script.review.jev_passed', summary: 'raw' })
+    assert.ok(jev.includes('scripts.events.reviewJev'))
+    assert.ok(jev.includes('scripts.events.jevPassed'))
+    const structural = h.state.describePayload('review', { page_no: 1, review_source: 'structural', summary_code: 'script.review.semantic_disabled', summary: 'raw' })
+    assert.ok(structural.includes('scripts.events.reviewStructural') && structural.includes('scripts.events.semanticDisabled'))
+    assert.equal(jev.includes('raw'), false)
+    const llm = h.state.describePayload('review', { page_no: 2, review_source: 'llm', revision_suggestions: ['保持眼镜已戴好'] })
+    assert.ok(llm.includes('scripts.events.reviewLlm') && llm.includes('保持眼镜已戴好'))
+    const uncertain = h.state.describePayload('review', { page_no: 2, review_source: 'llm',
+      summary_code: 'script.review.llm_uncertain', summary: 'raw', revision_suggestions: [] })
+    assert.ok(uncertain.includes('scripts.events.llmUncertain') && !uncertain.includes('raw'))
+  } finally { h.close() }
+})
+
 test('路由离页后长连接继续接收页面关联名称和条件，返回时保持内存结果', async () => {
   const h = harness()
   try {
@@ -143,6 +213,31 @@ test('路由离页后长连接继续接收页面关联名称和条件，返回�
     assert.equal(h.state.pageSceneName(received), '教学楼储物间')
     assert.deepEqual({ ...h.state.pageConditions(received) }, conditions)
     assert.equal(h.state.pageCharacterBindings(received)[0].name, '林')
+    h.tasks.find(task => task.id === 13).status = 'succeeded'
+    h.callbacks.onEvent('done', {}); h.stream.resolve(); await running
+  } finally { h.stream.resolve(); h.close() }
+})
+
+test('通过页的输入变化后复审会回退进度，局部修订和重复事件不会多计通过页', async () => {
+  const h = harness()
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    const running = h.state.generateBatch(); await h.flush()
+    h.tasks.push({ id: 13, project_id: 1, outline_version_id: 101, status: 'running', mode: 'batch', total_pages: 2 })
+    h.callbacks.onEvent('task', { task_id: 13 }); await h.flush()
+    const passed = h.page(13)
+    h.callbacks.onEvent('page', { page: passed })
+    const progress = h.activities.get('script-13').progress
+    assert.ok(progress > 0)
+    assert.equal(h.state.runContext.value.completedPageIds.size, 1)
+    h.callbacks.onEvent('page', { page: { ...passed, script_review_status: 'reviewing' } })
+    assert.equal(h.activities.get('script-13').progress, 0)
+    assert.equal(h.state.runContext.value.completedPageIds.size, 0)
+    h.callbacks.onEvent('page', { page: passed })
+    h.callbacks.onEvent('section_pages', { pages: [passed, { ...h.page(13, 131), page_no: 2, script_review_status: 'reviewing' }] })
+    h.callbacks.onEvent('page', { page: { ...h.page(12), script_review_status: 'reviewing' } })
+    assert.equal(h.activities.get('script-13').progress, progress)
+    assert.equal(h.state.runContext.value.completedPageIds.size, 1)
     h.tasks.find(task => task.id === 13).status = 'succeeded'
     h.callbacks.onEvent('done', {}); h.stream.resolve(); await running
   } finally { h.stream.resolve(); h.close() }

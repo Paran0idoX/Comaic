@@ -155,3 +155,68 @@ export const testLLMConfig = (payload: TestLLMConfigPayload): Promise<{ ok: bool
     method: 'POST',
     body: JSON.stringify(payload),
   })
+
+export type JevConfig = {
+  base_url: string
+  model: string
+  api_key: string | null
+  api_key_set: boolean
+  script_supervisor_enabled: boolean
+  pass_threshold: number
+  updated_at: string | null
+}
+
+export type JevConfigPayload = Partial<Omit<JevConfig, 'api_key_set' | 'updated_at'>> & { clear_api_key?: boolean }
+
+export const getJevConfig = (): Promise<JevConfig> => requestJson('/api/settings/jev')
+
+export const updateJevConfig = (payload: JevConfigPayload): Promise<JevConfig> =>
+  requestJson('/api/settings/jev', { method: 'PUT', body: JSON.stringify(payload) })
+
+export const testJevConfig = (
+  payload: Partial<Pick<JevConfigPayload, 'base_url' | 'model' | 'api_key' | 'clear_api_key'>> = {},
+): Promise<{ ok: boolean; model: string }> =>
+  requestJson('/api/settings/jev/test', { method: 'POST', body: JSON.stringify(payload) })
+
+export type ScriptReviewContextSource = 'outline' | 'section_plan' | 'page_plan' | 'bound_scene'
+  | 'bound_character_baselines' | 'bound_characters' | 'page_conditions'
+  | 'section_scenes' | 'section_characters' | 'outline_characters'
+export type ScriptReviewRule = {
+  id: string
+  name: string
+  criterion: string
+  allowed_examples: string
+  blocked_examples: string
+  enabled: boolean
+  jev_context_sources: ScriptReviewContextSource[]
+}
+export type ScriptReviewRules = { rules: ScriptReviewRule[]; defaults: ScriptReviewRule[]
+  context_options: ScriptReviewContextSource[]; updated_at: string | null }
+export type ScriptTrialCheck = {
+  rule_id: string; choice: 'pass' | 'blocked' | 'uncertain' | null
+  decision?: 'pass' | 'blocked' | 'uncertain' | null
+  evidence?: { source_path: string; quote: string }[]; revision_suggestions?: string[]
+  probabilities: Record<string, number> | null; passed: boolean | null; reason: string | null
+  status: 'skipped' | 'completed' | 'failed' | null; reason_code: string | null
+  context_sources: ScriptReviewContextSource[]; missing_context_sources: ScriptReviewContextSource[]
+  model: string | null; usage: { input_tokens: number; output_tokens: number } | null
+  queue_ms: number | null; elapsed_ms: number | null; request_bytes: number | null
+}
+export type ScriptTrialStage = {
+  status: 'skipped' | 'completed' | 'failed'; reason_code: string | null; model: string | null
+  elapsed_ms: number | null; usage: { input_tokens: number; output_tokens: number } | null; rule_results: ScriptTrialCheck[]
+}
+export type ScriptReviewTrial = {
+  page_id: number; elapsed_ms: number
+  review: { page_no: number; passed: boolean; summary: string; summary_code: string | null
+    revision_suggestions: string[]; violated_rule_ids: string[]; review_source: 'jev' | 'llm' | 'structural' }
+  structural: ScriptTrialStage; jev: ScriptTrialStage; llm: ScriptTrialStage
+}
+export const getScriptReviewRules = (): Promise<ScriptReviewRules> => requestJson('/api/settings/script-review-rules')
+export const updateScriptReviewRules = (rules: ScriptReviewRule[]): Promise<ScriptReviewRules> =>
+  requestJson('/api/settings/script-review-rules', { method: 'PUT', body: JSON.stringify({ rules }) })
+export const testScriptReviewRules = (
+  pageId: number, rules: ScriptReviewRule[], signal: AbortSignal,
+): Promise<ScriptReviewTrial> => requestJson('/api/settings/script-review-rules/test', {
+  method: 'POST', body: JSON.stringify({ page_id: pageId, rules }), signal,
+})

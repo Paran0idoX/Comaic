@@ -1,6 +1,66 @@
 from enum import Enum
 
 
+class DecisionQuestionType(str, Enum):
+    """决策接口的问题类型，与聊天模型的文本生成协议独立。"""
+
+    CHOICE = "choice"
+    NOUL = "noul"
+    SCORE = "score"
+
+
+class ScriptReviewSource(str, Enum):
+    """逐页监督结论的实际来源。"""
+
+    JEV = "jev"
+    LLM = "llm"
+    STRUCTURAL = "structural"
+
+
+class ScriptReviewBuiltinRule(str, Enum):
+    """内置规则身份稳定；名称和判定内容允许用户修改。"""
+
+    SINGLE_SPACE = "single_space"
+    SINGLE_MOMENT = "single_moment"
+    CONSISTENT_STATE = "consistent_state"
+    VISIBLE_BINDINGS = "visible_bindings"
+    CHARACTER_CONSTRAINTS = "character_constraints"
+    SCENE_CONSTRAINTS = "scene_constraints"
+    SCENE_CONDITIONS = "scene_conditions"
+    CORE_STORY = "core_story"
+
+
+class ScriptReviewStageStatus(str, Enum):
+    """只读试审各阶段的执行状态。"""
+
+    SKIPPED = "skipped"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class ScriptReviewContextSource(str, Enum):
+    """Jev 单条规则可选择的事实类别；页面脚本始终提供。"""
+
+    OUTLINE = "outline"
+    SECTION_PLAN = "section_plan"
+    PAGE_PLAN = "page_plan"
+    BOUND_SCENE = "bound_scene"
+    BOUND_CHARACTER_BASELINES = "bound_character_baselines"
+    BOUND_CHARACTERS = "bound_characters"
+    PAGE_CONDITIONS = "page_conditions"
+    SECTION_SCENES = "section_scenes"
+    SECTION_CHARACTERS = "section_characters"
+    OUTLINE_CHARACTERS = "outline_characters"
+
+
+class ScriptReviewDecision(str, Enum):
+    """Jev 只负责初筛，阻断和不确定均交给生成式监督复核。"""
+
+    PASS = "pass"
+    BLOCKED = "blocked"
+    UNCERTAIN = "uncertain"
+
+
 class SystemPromptKey(str, Enum):
     """设置页允许维护的任务提示词，业务协议仍由代码和只读模板约束。"""
 

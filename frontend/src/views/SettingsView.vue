@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import InfoTip from '@/components/workspace/InfoTip.vue'
+import JevSettingsCard from '@/components/settings/JevSettingsCard.vue'
+import ScriptReviewRuleManager from '@/components/settings/ScriptReviewRuleManager.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -58,16 +60,16 @@ const selectedConfigId = ref<number | null>(null)
 const isCreating = ref(false)
 const modelDraft = ref('')
 const providerManuallySelected = ref(false)
-const activeSettingsTab = ref<'general' | 'api' | 'image-tools' | 'prompts'>(
-  ['general', 'api', 'image-tools', 'prompts'].includes(String(route.query.tab))
-    ? String(route.query.tab) as 'general' | 'api' | 'image-tools' | 'prompts' : 'general',
+const activeSettingsTab = ref<'general' | 'api' | 'image-tools' | 'prompts' | 'review-rules'>(
+  ['general', 'api', 'image-tools', 'prompts', 'review-rules'].includes(String(route.query.tab))
+    ? String(route.query.tab) as 'general' | 'api' | 'image-tools' | 'prompts' | 'review-rules' : 'general',
 )
 watch(() => route.query.tab, (tab) => {
-  if (tab === 'general' || tab === 'api' || tab === 'image-tools' || tab === 'prompts') activeSettingsTab.value = tab
+  if (tab === 'general' || tab === 'api' || tab === 'image-tools' || tab === 'prompts' || tab === 'review-rules') activeSettingsTab.value = tab
 })
 const consistencyAdvancedSections = ref<string[]>([])
 const appSettings = reactive({
-  script_section_max_concurrency: 3,
+  script_section_max_concurrency: 10,
 })
 const recommendedConsistencyThresholds: ConsistencyThresholds = {
   cids_cross_min: 0.45,
@@ -437,9 +439,16 @@ onMounted(() => {
         <button type="button" class="settings-nav__item"
           :class="{ 'settings-nav__item--active': activeSettingsTab === 'prompts' }"
           @click="activeSettingsTab = 'prompts'">{{ t('systemPrompts.title') }}</button>
+        <button type="button" class="settings-nav__item"
+          :class="{ 'settings-nav__item--active': activeSettingsTab === 'review-rules' }"
+          @click="activeSettingsTab = 'review-rules'">{{ t('reviewRules.title') }}</button>
       </aside>
 
       <div class="settings-content">
+        <template v-if="activeSettingsTab === 'review-rules'">
+          <JevSettingsCard mode="supervision" />
+          <ScriptReviewRuleManager />
+        </template>
         <SystemPromptManager v-if="activeSettingsTab === 'prompts'" />
         <ImageToolManager v-if="activeSettingsTab === 'image-tools'" />
         <template v-if="activeSettingsTab === 'general'">
@@ -835,6 +844,7 @@ onMounted(() => {
               </footer>
             </section>
           </div>
+          <JevSettingsCard />
         </template>
       </div>
     </div>

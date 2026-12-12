@@ -234,10 +234,10 @@ msgid "visual.configuration_deleted"
 msgstr "该设定草稿已删除，不能再次确认或修改状态。"
 
 msgid "reference.batch_invalid"
-msgstr "请选择 1–100 个参考素材对象。"
+msgstr "请选择 1–100 个参考图任务，人物的不同造型分别计数。"
 
 msgid "reference.batch_duplicate"
-msgstr "同一对象在批量任务中只能选择一次。"
+msgstr "同一对象、造型和用途不能在批量任务中重复选择；脸部参考由人物共用。"
 
 msgid "reference.profile_model_missing"
 msgstr "请先在设置中配置可用的语言模型及 API Key，再准备视觉摘要。"
@@ -295,3 +295,63 @@ msgstr "任务系统提示词不能为空。"
 
 msgid "settings.prompt_model_invalid"
 msgstr "请选择当前 API 配置中的有效模型。"
+
+msgid "jev.key_missing"
+msgstr "请先在 API 设置中配置 Jev API Key。"
+
+msgid "jev.config_invalid"
+msgstr "Jev 配置无效，请检查 Base URL、模型、Key 和阈值。"
+
+msgid "jev.authentication_failed"
+msgstr "Jev 认证失败，请检查 API Key。"
+
+msgid "jev.rate_limited"
+msgstr "Jev 请求受限，请稍后重试。"
+
+msgid "jev.timeout"
+msgstr "Jev 请求超时，请稍后重试。"
+
+msgid "jev.connection_failed"
+msgstr "无法连接 Jev，请检查 Base URL 和网络。"
+
+msgid "jev.request_invalid"
+msgstr "Jev 请求无效，请检查模型和输入配置。"
+
+msgid "jev.response_invalid"
+msgstr "Jev 返回的决策不完整或格式无效。"
+
+msgid "jev.service_unavailable"
+msgstr "Jev 服务暂不可用，请稍后重试。"
+
+msgid "jev.sdk_unavailable"
+msgstr "Jev LangChain 集成不可用，请安装后端依赖。"
+
+msgid "script.review.jev_passed"
+msgstr "全部启用规则均达到自动通过阈值。"
+
+msgid "script.rules_invalid"
+msgstr "监督规则无效，请检查标准、规则 ID 和内置规则完整性。"
+
+msgid "script.trial.page_not_found"
+msgstr "试审页面不存在，请重新选择。"
+
+msgid "script.trial.context_missing"
+msgstr "此页缺少原任务大纲或锁定分段设定，无法试审。"
+
+msgid "script.trial.structure_invalid"
+msgstr "页面结构或绑定校验未通过，请先修正脚本与绑定。"
+
+msgid "script.review.semantic_disabled"
+msgstr "语义监督已关闭，结构校验通过。"
+
+msgid "script.review.llm_passed"
+msgstr "启用规则审查通过。"
+
+msgid "script.review.llm_blocked"
+msgstr "发现明确违反启用规则的内容。"
+
+msgid "script.review.llm_uncertain"
+msgstr "未发现明确违规，部分规则依据不足。"
+
+msgid "script.review.response_invalid"
+msgstr "监督结果未通过规则覆盖或原文证据校验，请重试。"

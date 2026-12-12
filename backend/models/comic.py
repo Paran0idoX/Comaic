@@ -5,6 +5,7 @@ from enum import Enum
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     Enum as SqlEnum,
     Float,
@@ -221,16 +222,35 @@ class LLMConfig(TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
 
 
+class JevConfig(TimestampMixin, Base):
+    """本地决策 API 单例配置；不会改变默认聊天模型或进入任务快照。"""
+
+    __tablename__ = "jev_config"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_jev_config_singleton"),
+        CheckConstraint("pass_threshold >= 0 AND pass_threshold <= 1", name="ck_jev_pass_threshold"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    base_url: Mapped[str] = mapped_column(String(1024), default="https://api.typesafe.ai")
+    model: Mapped[str] = mapped_column(String(255), default="jev-1.13.0")
+    api_key: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    script_supervisor_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    pass_threshold: Mapped[float] = mapped_column(Float, default=0.98)
+
+
 class AppSettings(TimestampMixin, Base):
     """应用级配置表：保存不属于单个模型 API 组的全局运行参数。"""
 
     __tablename__ = "app_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    # 分页脚本生成按 section 并发执行时的最高 worker 数。
-    script_section_max_concurrency: Mapped[int] = mapped_column(Integer, default=3)
+    # 生成和审查分别使用此上限，各自独立领取名额。
+    script_section_max_concurrency: Mapped[int] = mapped_column(Integer, default=10)
     # 仅保存任务提示词覆盖，恢复默认时删除对应 key，继续读取仓库 Markdown。
     system_prompts_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # 空值读取文件默认规则；显式全关闭与未配置分开表达。
+    script_review_rules_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
 class Session(TimestampMixin, Base):

@@ -10,6 +10,9 @@ const ts = require('typescript')
 const file = path.resolve(__dirname, '../src/components/referenceLibrary/ReferenceBatchGenerator.vue')
 const compiled = ts.transpileModule(compileScript(parse(fs.readFileSync(file, 'utf8')).descriptor, { id: 'reference-batch-test' }).content,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+const helperPath = path.resolve(__dirname, '../src/components/referenceLibrary/referenceLibrary.ts')
+const helper = new Module(helperPath, module)
+helper._compile(ts.transpileModule(fs.readFileSync(helperPath, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, helperPath)
 const roles = { character: ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'], scene: ['scene_master'], prop: ['prop_reference'] }
 const harness = (overrides = {}) => {
   const events = [], previews = [], batches = [], promptBatches = [], lifecycle = {}, confirmation = { allow: true, calls: [] }
@@ -18,7 +21,7 @@ const harness = (overrides = {}) => {
     subjects: [{ id: 21, entity_type: 'scene', name: '车站' }, { id: 22, entity_type: 'prop', name: '怀表' }],
     catalog: Object.entries(roles).map(([entity_type, list]) => ({ entity_type, roles: list.map(role => ({ role, label_key: role })) })),
     tools: [{ id: 1, name: '工具', provider: 'openai_images_compatible', is_default: true, capabilities: { features: ['txt2img'] } }],
-    outfits: [{ id: 51, outline_character_id: 11, status: 'approved' }, { id: 52, outline_character_id: 11, status: 'draft' }],
+    outfits: [{ id: 51, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'], status: 'approved' }, { id: 52, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['胸针'], status: 'draft' }],
     currentCharacters: [{ outline_character_id: 11, outfit_variant_id: 51 }],
     scenes: [{ id: 31, reference_subject_id: 21, name: '车站' }],
     sceneVersions: [{ id: 61, script_scene_id: 31, status: 'approved' }, { id: 62, script_scene_id: 31, status: 'archived' }],
@@ -53,7 +56,7 @@ const harness = (overrides = {}) => {
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
     '@/api/errors': { ApiError: Error, apiErrorMessage: error => error.message }, '@/api/referenceImages': api,
-    './referenceLibrary': { defaultReferenceSize: role => role === 'identity_face' ? { width: 768, height: 768 } : ['identity_full_body', 'identity_side', 'identity_back'].includes(role) ? { width: 512, height: 768 } : { width: 1024, height: 1024 } },
+    './referenceLibrary': helper.exports,
   }[id] || require(id))
   runtime._compile(compiled, file)
   const scope = vue.effectScope()
@@ -99,6 +102,105 @@ test('混合多选按对象创建请求，用途、尺寸、服装、场景和�
     assert.equal(items[0].prompts.identity_back.positive, '用户编辑的背面描述')
     assert.deepEqual(h.events.map(event => event[0]), ['submitted'])
     assert.equal(h.state.stage.value, 2)
+  } finally { h.close() }
+})
+
+test('同人物多造型身体图独立生成，脸部只生成一组，审核和任务键互不覆盖', async () => {
+  const h = harness()
+  try {
+    h.state.form.keys.character = ['character:11']
+    h.state.selections['character:11'].outfitIds = [52, 51]
+    h.state.form.roles.character = roles.character
+    assert.equal(h.state.selectionValid.value, true)
+    assert.equal(h.state.requestCount.value, 14)
+    await h.state.prepare()
+    assert.deepEqual(h.previews.map(item => item.request.outfit_variant_id), [null, 51, 52])
+    assert.deepEqual(h.previews[0].request.roles, ['identity_face'])
+    assert.deepEqual(h.previews[1].request.roles, ['identity_full_body', 'identity_side', 'identity_back'])
+    assert.equal(new Set(h.state.rows.value.map(row => row.key)).size, 3)
+    assert.match(h.state.rowLabel(h.state.rows.value[1]), /围巾/)
+    assert.match(h.state.rowLabel(h.state.rows.value[2]), /胸针/)
+    h.state.rows.value[1].request.prompts.identity_side.positive = '围巾造型侧面'
+    h.state.rows.value[2].request.prompts.identity_side.positive = '胸针造型侧面'
+    await h.state.submit()
+    const items = h.batches[0].items
+    assert.equal(items.length, 3)
+    assert.equal(items.flatMap(item => item.roles).filter(role => role === 'identity_face').length, 1)
+    assert.equal(items[1].prompts.identity_side.positive, '围巾造型侧面')
+    assert.equal(items[2].prompts.identity_side.positive, '胸针造型侧面')
+    assert.deepEqual(Object.keys(items[0].sizes), ['identity_face'])
+    assert.deepEqual(Object.keys(items[1].sizes), ['identity_full_body', 'identity_side', 'identity_back'])
+  } finally { h.close() }
+})
+
+test('多分段造型要求明确多选，全选排除归档和其它人物造型，通用图可单独选入', async () => {
+  const h = harness({ currentCharacters: [{ outline_character_id: 11, outfit_variant_id: 51 }, { outline_character_id: 11, outfit_variant_id: 52 }] })
+  try {
+    h.props.outfits.push({ id: 53, outline_character_id: 11, status: 'archived' }, { id: 54, outline_character_id: 12, status: 'approved' })
+    h.state.form.keys.character = ['character:11']
+    assert.equal(h.state.selectionValid.value, false)
+    h.state.selectAllOutfits(h.state.selectedOwners.value[0])
+    assert.deepEqual(h.state.selections['character:11'].outfitIds, [51, 52])
+    assert.equal(h.state.selectionValid.value, true)
+    h.state.form.roles.character = ['identity_full_body']
+    h.state.selections['character:11'].outfitIds = [0, 51]
+    await h.state.prepare(); await h.state.submit()
+    assert.deepEqual(h.batches[0].items.map(item => item.outfit_variant_id), [null, 51])
+    await h.state.back()
+    h.state.selections['character:11'].outfitIds = [54]
+    assert.equal(h.state.selectionValid.value, false)
+    h.state.selections['character:11'].outfitIds = [53]
+    assert.equal(h.state.selectionValid.value, false)
+  } finally { h.close() }
+})
+
+test('只生成脸部不按造型重复准备，任务上限按展开后的造型计数', async () => {
+  const h = harness()
+  try {
+    h.props.outfits = Array.from({ length: 100 }, (_, index) => ({ id: index + 51, outline_character_id: 11, status: 'approved' }))
+    h.state.form.keys.character = ['character:11']
+    h.state.selectAllOutfits(h.state.selectedOwners.value[0])
+    assert.equal(h.state.plannedTasks.value.length, 101)
+    assert.equal(h.state.selectionValid.value, false)
+    await h.state.prepare(); assert.equal(h.promptBatches.length, 0)
+    h.state.form.roles.character = ['identity_face']
+    assert.equal(h.state.plannedTasks.value.length, 1)
+    assert.equal(h.state.requestCount.value, 2)
+    await h.state.prepare(); await h.state.submit()
+    assert.equal(h.batches[0].items.length, 1)
+    assert.equal(h.batches[0].items[0].outfit_variant_id, null)
+  } finally { h.close() }
+})
+
+test('多造型方案取消再选回保留各自编辑，共用身份摘要更新使旧方案待重新准备', async () => {
+  const h = harness()
+  try {
+    h.state.form.keys.character = ['character:11']
+    h.state.form.roles.character = ['identity_full_body']
+    h.state.selections['character:11'].outfitIds = [51, 52]
+    await h.state.prepare()
+    const first = h.state.rows.value[0], second = h.state.rows.value[1]
+    first.request.prompts.identity_full_body.positive = '造型一编辑'
+    second.request.prompts.identity_full_body.positive = '造型二编辑'
+    await h.state.back(); h.state.selections['character:11'].outfitIds = [52]; await h.state.prepare()
+    assert.equal(h.state.rows.value[0], second)
+    await h.state.back(); h.state.selections['character:11'].outfitIds = [51, 52]; await h.state.prepare()
+    assert.equal(h.state.rows.value[0], first)
+    assert.equal(first.request.prompts.identity_full_body.positive, '造型一编辑')
+    assert.equal(second.request.prompts.identity_full_body.positive, '造型二编辑')
+    assert.equal(h.promptBatches.length, 1)
+    const original = h.api.previewReferencePrompts
+    h.api.previewReferencePrompts = async (...args) => {
+      const result = await original(...args)
+      return { ...result, visual_profiles: result.visual_profiles.map(profile => ({ ...profile, revision: 2 })) }
+    }
+    await h.state.retryRow(first)
+    assert.equal(second.ready, false)
+    assert.equal(second.request.prompts.identity_full_body.positive, '造型二编辑')
+    assert.equal(h.state.ready.value, false)
+    await h.state.submit(); assert.equal(h.batches.length, 0)
+    await h.state.retryRow(second)
+    assert.equal(h.state.ready.value, true)
   } finally { h.close() }
 })
 
@@ -528,7 +630,7 @@ test('返回选择和 Prompt 保留输入、手改文字、摘要编辑状态和
     assert.equal(h.state.stage.value, 0)
     assert.equal(h.state.selectionLocked.value, true)
     assert.deepEqual(h.state.form.keys.character, ['character:11'])
-    assert.equal(h.state.selections['character:11'].outfitId, 51)
+    assert.deepEqual(h.state.selections['character:11'].outfitIds, [51])
     await h.state.goToStage(1)
     assert.equal(h.state.rows.value[0], row)
     assert.equal(row.request.prompts.identity_face.positive, '手改脸部')
@@ -572,10 +674,10 @@ test('调整数量和尺寸保留手改 Prompt，切换服装方案后可恢复�
     assert.equal(original.request.candidate_count, 3)
     assert.deepEqual(original.request.sizes.identity_full_body, { width: 640, height: 960 })
     assert.equal(h.promptBatches.length, 1)
-    await h.state.back(); h.state.selections['character:11'].outfitId = 52; await h.state.prepare()
+    await h.state.back(); h.state.selections['character:11'].outfitIds = [52]; await h.state.prepare()
     assert.equal(h.promptBatches.length, 2)
     assert.notEqual(h.state.rows.value[0], original)
-    await h.state.back(); h.state.selections['character:11'].outfitId = 51; await h.state.prepare()
+    await h.state.back(); h.state.selections['character:11'].outfitIds = [51]; await h.state.prepare()
     assert.equal(h.state.rows.value[0], original)
     assert.equal(original.request.prompts.identity_face.positive, '原方案脸部编辑')
     assert.equal(h.promptBatches.length, 2)

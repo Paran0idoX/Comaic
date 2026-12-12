@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, Request, Response, status
 
 from backend.api.schemas.settings import (
@@ -13,6 +14,14 @@ from backend.api.schemas.settings import (
     SystemPromptResponse,
     UpdateSystemPromptRequest,
     UpdateModelSystemPromptRequest,
+    JevConfigResponse,
+    UpdateJevConfigRequest,
+    TestJevConfigRequest,
+    TestJevConfigResponse,
+    ScriptReviewRulesResponse,
+    UpdateScriptReviewRulesRequest,
+    TestScriptReviewRulesRequest,
+    ScriptReviewTrialResponse,
 )
 from backend.models.enums import SystemPromptKey
 from backend.api.schemas.consistency_evaluation import (
@@ -30,9 +39,97 @@ from backend.repositories.consistency_evaluation_repository import (
 )
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
 from backend.services.settings_service import SettingsService
+from backend.services.jev_settings_service import JevSettingsService
+from backend.repositories.jev_config_repository import JevConfigRepository
+from backend.repositories.script_review_rule_repository import ScriptReviewRuleRepository
+from backend.services.script_review_rule_service import ScriptReviewRuleService
+from backend.services.script_service import ScriptService
 
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+
+@router.get("/script-review-rules", response_model=ScriptReviewRulesResponse)
+def get_script_review_rules(http_request: Request):
+    """规则是全局设置，读取默认值不隐式写库。"""
+    with SessionLocal() as session:
+        try:
+            return ScriptReviewRuleService(ScriptReviewRuleRepository(session)).get_config()
+        except Exception as exc:
+            raise http_exception(exc, request_locale(http_request)) from exc
+
+
+@router.put("/script-review-rules", response_model=ScriptReviewRulesResponse)
+def update_script_review_rules(request: UpdateScriptReviewRulesRequest, http_request: Request):
+    with SessionLocal() as session:
+        try:
+            return ScriptReviewRuleService(ScriptReviewRuleRepository(session)).save_config(request.rules)
+        except Exception as exc:
+            raise http_exception(exc, request_locale(http_request)) from exc
+
+
+@router.post("/script-review-rules/test", response_model=ScriptReviewTrialResponse)
+async def test_script_review_rules(request: TestScriptReviewRulesRequest, http_request: Request):
+    """普通 HTTP 的断连也要取消模型任务，避免用户取消后继续付费调用。"""
+    with SessionLocal() as session:
+        pending = None
+        disconnected = None
+        try:
+            rules = ScriptReviewRuleService(ScriptReviewRuleRepository(session))
+            snapshot = rules.snapshot(request.rules if request.rules is not None else rules.get_config()["rules"])
+            pending = asyncio.create_task(ScriptService(ComicRepository(session)).trial_review_page(
+                page_id=request.page_id, rules_snapshot=snapshot))
+            async def wait_disconnect():
+                # 请求正文已由 FastAPI 解析；阻塞等待 ASGI 消息兼容 BaseHTTPMiddleware，
+                # is_disconnected 的立即取消式轮询可能在接收消息前就被中间件打断。
+                while True:
+                    if (await http_request.receive())["type"] == "http.disconnect":
+                        return
+            disconnected = asyncio.create_task(wait_disconnect())
+            done, _ = await asyncio.wait({pending, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                return Response(status_code=204)
+            return await pending
+        except Exception as exc:
+            raise http_exception(exc, request_locale(http_request)) from exc
+        finally:
+            tasks = [task for task in (pending, disconnected) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@router.get("/jev", response_model=JevConfigResponse)
+def get_jev_config(http_request: Request):
+    """决策配置与聊天模型独立，未配置不阻塞启动。"""
+    with SessionLocal() as session:
+        try:
+            return JevSettingsService(JevConfigRepository(session)).get_config()
+        except Exception as exc:
+            raise http_exception(exc, request_locale(http_request)) from exc
+
+
+@router.put("/jev", response_model=JevConfigResponse)
+def update_jev_config(request: UpdateJevConfigRequest, http_request: Request):
+    """原子更新本次提供的配置字段，避免连接设置覆盖监督策略。"""
+    with SessionLocal() as session:
+        try:
+            return JevSettingsService(JevConfigRepository(session)).save_config(**request.model_dump(exclude_unset=True))
+        except Exception as exc:
+            raise http_exception(exc, request_locale(http_request)) from exc
+
+
+@router.post("/jev/test", response_model=TestJevConfigResponse)
+async def test_jev_config(request: TestJevConfigRequest, http_request: Request):
+    """测试当前表单或已保存配置，不写入数据库。"""
+    with SessionLocal() as session:
+        try:
+            model = await JevSettingsService(JevConfigRepository(session)).test_config(**request.model_dump())
+            return TestJevConfigResponse(ok=True, model=model)
+        except Exception as exc:
+            raise http_exception(exc, request_locale(http_request)) from exc
 
 
 @router.get("/system-prompts", response_model=list[SystemPromptResponse])

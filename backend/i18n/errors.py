@@ -292,8 +292,8 @@ _REFERENCE_ERROR_MESSAGES = {
     "reference.profile_invalid": ("视觉摘要无效，请保留来源依据、英文描述和适用视角。", "Invalid visual summary. Keep source evidence, English descriptions and valid views."),
     "reference.profile_not_found": ("视觉摘要不存在，请重新准备。", "Visual summary not found. Prepare it again."),
     "reference.profile_rebuilt": ("来源或提炼格式已变化，视觉摘要已重新提炼。", "The source or extraction format changed; the visual summary was rebuilt."),
-    "reference.batch_invalid": ("请选择 1–100 个参考素材对象。", "Select between 1 and 100 reference subjects."),
-    "reference.batch_duplicate": ("同一对象在批量任务中只能选择一次。", "Each subject can only be selected once per batch."),
+    "reference.batch_invalid": ("请选择 1–100 个参考图任务，人物的不同造型分别计数。", "Select between 1 and 100 reference tasks. Each character outfit counts separately."),
+    "reference.batch_duplicate": ("同一对象、造型和用途不能在批量任务中重复选择；脸部参考由人物共用。", "A subject, outfit and purpose can only be selected once per batch; face references are shared by the character."),
     "reference.project_not_found": ("当前项目不存在。", "The project was not found."),
     "reference.subject_not_found": ("参考素材条目不存在。", "The reference subject was not found."),
     "reference.subject_type_invalid": ("请选择人物、场景或物品参考类型。", "Choose a character, scene, or object reference category."),
@@ -318,6 +318,32 @@ _REFERENCE_ERROR_MESSAGES = {
     "reference.auto.text_only_no_face": ("还没有已确认的脸部参考图，本轮仅使用文字生成。", "No approved face reference is available. This request uses text only."),
 }
 for _code, (_zh_message, _en_message) in _REFERENCE_ERROR_MESSAGES.items():
+    ERROR_MESSAGES["zh"][_code] = _zh_message
+    ERROR_MESSAGES["en"][_code] = _en_message
+
+_JEV_MESSAGES = {
+    "jev.key_missing": ("请先在 API 设置中配置 Jev API Key。", "Configure a Jev API key in API settings first."),
+    "jev.config_invalid": ("Jev 配置无效，请检查 Base URL、模型、Key 和阈值。", "Invalid Jev configuration. Check the base URL, model, key and threshold."),
+    "jev.authentication_failed": ("Jev 认证失败，请检查 API Key。", "Jev authentication failed. Check the API key."),
+    "jev.rate_limited": ("Jev 请求受限，请稍后重试。", "Jev rate limit reached. Try again later."),
+    "jev.timeout": ("Jev 请求超时，请稍后重试。", "Jev request timed out. Try again later."),
+    "jev.connection_failed": ("无法连接 Jev，请检查 Base URL 和网络。", "Cannot connect to Jev. Check the base URL and network."),
+    "jev.request_invalid": ("Jev 请求无效，请检查模型和输入配置。", "Invalid Jev request. Check the model and input configuration."),
+    "jev.response_invalid": ("Jev 返回的决策不完整或格式无效。", "Jev returned incomplete or invalid decisions."),
+    "jev.service_unavailable": ("Jev 服务暂不可用，请稍后重试。", "Jev is temporarily unavailable. Try again later."),
+    "jev.sdk_unavailable": ("Jev LangChain 集成不可用，请安装后端依赖。", "Jev LangChain integration is unavailable. Install the backend dependencies."),
+    "script.review.jev_passed": ("全部启用规则均达到自动通过阈值。", "All enabled rules met the automatic pass threshold."),
+    "script.review.llm_passed": ("启用规则审查通过。", "Enabled rules passed review."),
+    "script.review.llm_blocked": ("发现明确违反启用规则的内容。", "A clear violation of an enabled rule was found."),
+    "script.review.llm_uncertain": ("未发现明确违规，部分规则依据不足。", "No clear violation found; some rules have insufficient evidence."),
+    "script.review.response_invalid": ("监督结果未通过规则覆盖或原文证据校验，请重试。", "The review failed rule coverage or source evidence validation. Please retry."),
+    "script.rules_invalid": ("监督规则无效，请检查标准、规则 ID 和内置规则完整性。", "Invalid review rules. Check criteria, IDs and built-in rule coverage."),
+    "script.trial.page_not_found": ("试审页面不存在，请重新选择。", "The trial page no longer exists. Select another page."),
+    "script.trial.context_missing": ("此页缺少原任务大纲或锁定分段设定，无法试审。", "This page lacks its original outline or locked section context."),
+    "script.trial.structure_invalid": ("页面结构或绑定校验未通过，请先修正脚本与绑定。", "Page structure or bindings are invalid. Correct them before reviewing."),
+    "script.review.semantic_disabled": ("语义监督已关闭，结构校验通过。", "Semantic review is disabled; structural validation passed."),
+}
+for _code, (_zh_message, _en_message) in _JEV_MESSAGES.items():
     ERROR_MESSAGES["zh"][_code] = _zh_message
     ERROR_MESSAGES["en"][_code] = _en_message
 

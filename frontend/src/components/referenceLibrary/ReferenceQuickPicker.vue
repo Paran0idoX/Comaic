@@ -14,6 +14,8 @@ const props = defineProps<{
   sceneScope: number
   showSceneScope?: boolean
   sceneScopeOptions: Array<{ id: number; label: string }>
+  outfitScope: number
+  outfitScopeOptions: Array<{ id: number; label: string; approvedCount: number }>
   tasks: ReferenceImageTask[]
   taskId: number | null
   candidates: QuickReferenceImage[]
@@ -29,6 +31,8 @@ const emit = defineEmits<{
   category: [value: ReferenceCategory]
   owner: [key: string]
   sceneScope: [id: number]
+  outfitScope: [id: number]
+  moveOutfit: [direction: -1 | 1]
   task: [id: number]
   select: [key: string]
   move: [direction: -1 | 1]
@@ -43,11 +47,20 @@ const sections = computed(() => [
   { key: 'assets', title: t('referenceLibrary.images'), images: props.assets },
 ])
 const locked = computed(() => props.busy || props.loading)
+const outfitIndex = computed(() => [0, ...props.outfitScopeOptions.map(option => option.id)].indexOf(props.outfitScope))
+const taskLabel = (task: ReferenceImageTask) => {
+  const label = `#${task.id} · ${task.tool_name} · ${t(`visualBible.references.status.${task.status}`)}`
+  if (props.category !== 'character') return label
+  const applicability = task.selected_roles.some(role => role !== 'identity_face')
+    ? props.outfitScopeOptions.find(option => option.id === task.outfit_variant_id)?.label || t('referenceLibrary.anyOutfit')
+    : t('referenceLibrary.quick.sharedFace')
+  return `${label} · ${applicability}`
+}
 const selectImage = (key: string) => {
   if (!locked.value) emit('select', key)
 }
 watch(
-  () => [props.category, props.ownerKey, props.sceneScope, props.taskId],
+  () => [props.category, props.ownerKey, props.sceneScope, props.outfitScope, props.taskId],
   () => {
     previewUrl.value = null
     // 每个对象从首排候选开始，避免沿用上一对象的图片滚动位置。
@@ -121,9 +134,23 @@ watch(
               v-for="task in tasks"
               :key="task.id"
               :value="task.id"
-              :label="`#${task.id} · ${task.tool_name} · ${t(`visualBible.references.status.${task.status}`)}`"
+              :label="taskLabel(task)"
             />
           </el-select>
+        </label>
+        <label v-if="category === 'character'" class="quick-field quick-scope">
+          <span>{{ t('referenceLibrary.applicability') }}</span>
+          <div class="quick-outfit-controls">
+            <el-select :model-value="outfitScope" filterable :disabled="locked" :aria-label="t('referenceLibrary.applicability')" @change="emit('outfitScope', $event)">
+              <el-option :value="-1" :label="t('referenceLibrary.allOutfits')" />
+              <el-option :value="0" :label="t('referenceLibrary.anyOutfit')" />
+              <el-option v-for="option in outfitScopeOptions" :key="option.id" :value="option.id" :label="`${option.label} · ${t('referenceLibrary.confirmedCount', { count: option.approvedCount })}`" />
+            </el-select>
+            <div class="quick-outfit-navigation">
+              <el-button :icon="ArrowLeft" :disabled="locked || outfitIndex <= 0" @click="emit('moveOutfit', -1)">{{ t('referenceLibrary.quick.previousOutfit') }}</el-button>
+              <el-button :icon="ArrowRight" :disabled="locked || outfitIndex >= outfitScopeOptions.length" @click="emit('moveOutfit', 1)">{{ t('referenceLibrary.quick.nextOutfit') }}</el-button>
+            </div>
+          </div>
         </label>
         <label v-if="category === 'scene' && showSceneScope !== false" class="quick-field quick-scope">
           <span>{{ t('referenceLibrary.sceneScope') }}</span>
@@ -335,6 +362,23 @@ h3 span,
 .quick-field .el-select {
   width: 100%;
 }
+.quick-outfit-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.quick-outfit-controls .el-select {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.quick-outfit-navigation {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.quick-outfit-navigation .el-button + .el-button {
+  margin-left: 0;
+}
 .quick-section + .quick-section {
   margin-top: 22px;
 }
@@ -429,6 +473,15 @@ h3 span,
   margin-left: 0;
 }
 @media (max-width: 600px) {
+  .quick-outfit-navigation {
+    width: 100%;
+  }
+  .quick-outfit-navigation .el-button {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 8px;
+    font-size: 12px;
+  }
   .quick-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;

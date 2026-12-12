@@ -1,5 +1,6 @@
 import logging
 import asyncio
+import re
 from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
@@ -27,6 +28,7 @@ async def ainvoke_structured_with_retries(
     config: RunnableConfig | None = None,
     validator: Callable[[ResponseT], None] | None = None,
     input_mode: str = "agent_state",
+    safe_errors: bool = False,
 ) -> ResponseT:
     """调用使用 response_format 的 Agent，并在结构化结果不可用时自动重试。
 
@@ -75,30 +77,38 @@ async def ainvoke_structured_with_retries(
         except asyncio.CancelledError:
             raise
         except (StructuredOutputError, ValidationError, ValueError, TypeError) as exc:
-            last_error = exc
+            last_error = _safe_exception(exc) if safe_errors else exc
             logger.warning(
                 "Structured output failed operation=%s model=%s attempt=%s/%s error=%s",
                 operation,
                 response_model.__name__,
                 attempt,
                 max_retries,
-                exc,
+                last_error,
             )
         except Exception as exc:
-            last_error = exc
+            last_error = _safe_exception(exc) if safe_errors else exc
             logger.warning(
                 "Structured output invocation failed operation=%s model=%s attempt=%s/%s error=%s",
                 operation,
                 response_model.__name__,
                 attempt,
                 max_retries,
-                exc,
+                last_error,
             )
 
     raise StructuredOutputError(
         f"{operation} failed to return valid {response_model.__name__} "
         f"after {max_retries} attempts: {last_error}"
     )
+
+
+def _safe_exception(exc: Exception) -> ValueError:
+    """监督请求只保留稳定协议标识或异常类型，防止外部错误回显故事与凭据。"""
+    detail = str(exc)
+    if not re.fullmatch(r"script\.review\.[a-z_]+", detail):
+        detail = type(exc).__name__
+    return ValueError(detail)
 
 
 def _parse_structured_response(

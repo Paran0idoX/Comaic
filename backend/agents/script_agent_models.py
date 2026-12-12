@@ -1,4 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
+from backend.models.enums import ScriptReviewDecision
+from backend.models.script_review_rules import ScriptReviewEvidence
 from backend.models.scene_conditions import SceneConditions
 
 
@@ -65,7 +67,7 @@ class StoryPacingResponse(BaseModel):
 
 
 class PageScriptItem(BaseModel):
-    """单页脚本的各画面字段描述同一瞬间，允许动作但不串联先后动作。"""
+    """单页字段结构；画面语义由本次启用的规则列表决定。"""
 
     section_no: int = Field(description="当前页面所属分段编号。", gt=0)
     page_no: int = Field(description="整部漫画中的全局绝对页码。", gt=0)
@@ -75,13 +77,13 @@ class PageScriptItem(BaseModel):
         default_factory=list,
         description="本页出现的中心化角色 key 列表，必须能在 characters 中找到。",
     )
-    summary: str = Field(description="本页选定瞬间的可见画面与核心剧情落点，不串联先后动作，不写创作说明。")
-    characters: str = Field(description="选定瞬间的出场人物、身份、表情和状态，不描述先后变化。")
-    clothing: str = Field(description="选定瞬间实际穿戴的服装、发型、配件、辨识特征和临时状态，不描述穿脱过程。")
-    scene: str = Field(description="选定瞬间的单一地点、时间、环境元素、氛围和物件当前状态，不描述变化过程。")
-    composition: str = Field(description="选定瞬间整张漫画页的统一构图、视角、景别、光线和空间关系，不切换镜头或时刻。")
-    character_action: str = Field(description="选定瞬间各人物可同时成立的动作、姿态、交互、接触点和动势，不能包含先后动作或动作前后状态。")
-    dialogue: str = Field(description="与选定瞬间对应的少量对白或旁白，不压入完整多轮对话或动作过程；无文字时写“无”。")
+    summary: str = Field(description="本页画面与剧情内容；语义要求按启用规则。")
+    characters: str = Field(description="本页人物、身份、表情和身体状态；语义要求按启用规则。")
+    clothing: str = Field(description="本页服装、发型、配件、辨识特征和局部状态；语义要求按启用规则。")
+    scene: str = Field(description="本页地点、环境和物件状态；语义要求按启用规则。")
+    composition: str = Field(description="本页构图、视角、景别、光线和空间关系；语义要求按启用规则。")
+    character_action: str = Field(description="本页人物动作、姿态、交互、接触点和动势；语义要求按启用规则。")
+    dialogue: str = Field(description="本页对白或旁白；无文字时写“无”。语义要求按启用规则。")
     is_revision: bool = Field(default=False, description="是否为监督意见后的修订脚本。")
     revision_note: str = Field(default="", description="修订脚本对应的监督校正意见。")
 
@@ -96,11 +98,12 @@ class ScriptReviewItem(BaseModel):
     """监督子 Agent 针对单页脚本输出的审查意见。"""
 
     page_no: int = Field(description="被审查的全局绝对页码。", gt=0)
-    passed: bool = Field(description="没有明确阻断画面成立、固定设定或核心剧情的错误时为 true；措辞优化、可选细节和假设风险不能作为不通过依据。")
-    summary: str = Field(description="简洁的审查结论；不通过时指出具体字段、原文与阻断错误，不罗列已经正确的内容或假设问题。")
+    violated_rule_ids: list[str] = Field(default_factory=list, description="不通过时关联本次启用的违规规则 id；通过时为空。")
+    passed: bool = Field(description="没有明确违反本次启用的监督规则时为 true；不得根据已关闭或未配置规则退回。")
+    summary: str = Field(description="简洁的审查结论；不通过时指出具体字段、原文与违反的启用规则，不罗列正确内容或假设问题。")
     revision_suggestions: list[str] = Field(
         default_factory=list,
-        description="只列出消除明确阻断错误的最小修改；通过时为空，不把编辑偏好作为重试要求。",
+        description="只列消除启用规则明确违规所需的最小修改；通过时为空，不添加未配置的要求。",
     )
 
 
@@ -108,3 +111,44 @@ class ScriptSupervisorResponse(BaseModel):
     """监督子 Agent 的结构化输出。"""
 
     reviews: list[ScriptReviewItem] = Field(description="按单页组织的结构化审查意见列表。")
+
+
+class ScriptRuleAssessment(BaseModel):
+    """生产与试审共用三类语义结果；兼容 passed 不参与模型判定。"""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    rule_id: str
+    decision: ScriptReviewDecision = Field(description="满足且足以判断为 pass；明确违规为 blocked；必要材料不足为 uncertain。")
+    reason: str = Field(min_length=1, max_length=300, description="中文简短最终说明，仅依据当前规则和事实。")
+    evidence: list[ScriptReviewEvidence] = Field(default_factory=list, description="blocked 必须引用可验证原文，至少一项来自当前待审页；其它结论可为空。")
+    revision_suggestions: list[str] = Field(default_factory=list, description="blocked 时给出最小修订；pass/uncertain 时必须为空。")
+
+    @computed_field
+    @property
+    def passed(self) -> bool:
+        """旧客户端布尔字段表示未发现明确违规，不把依据不足伪装成确认满足。"""
+        return self.decision != ScriptReviewDecision.BLOCKED
+
+
+class ScriptAssessmentPage(BaseModel):
+    """模型只给逐项结论，页面 passed 与违规 ID 由程序计算。"""
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    page_no: int = Field(gt=0)
+    rule_results: list[ScriptRuleAssessment]
+
+
+class ScriptSupervisorAssessmentResponse(BaseModel):
+    """所有监督调用使用同一模型输出协议，不随诊断开关变化。"""
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    reviews: list[ScriptAssessmentPage]
+
+
+# 历史导入名继续可用，试审和生产使用同一逐项模型。
+ScriptTrialRuleResult = ScriptRuleAssessment
+
+
+class ScriptTrialReviewItem(ScriptReviewItem):
+    rule_results: list[ScriptTrialRuleResult]
+
+
+ScriptSupervisorTrialResponse = ScriptSupervisorAssessmentResponse

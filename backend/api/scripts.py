@@ -1,6 +1,7 @@
 import json
 import logging
 
+from anyio import CancelScope
 from fastapi import APIRouter, Request
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
@@ -237,13 +238,14 @@ def stream_batch_script_generation(
     async def event_generator():
         with SessionLocal() as db_session:
             service = ScriptService(ComicRepository(db_session))
+            stream = service.stream_batch_script_generation(
+                project_id=request.project_id,
+                total_pages=request.total_pages,
+                outline_version_id=request.outline_version_id,
+                user_requirement=request.user_requirement,
+            )
             try:
-                async for event, payload in service.stream_batch_script_generation(
-                    project_id=request.project_id,
-                    total_pages=request.total_pages,
-                    outline_version_id=request.outline_version_id,
-                    user_requirement=request.user_requirement,
-                ):
+                async for event, payload in stream:
                     yield sse_event(event, payload)
             except Exception as exc:
                 logger.exception(
@@ -253,6 +255,10 @@ def stream_batch_script_generation(
                     request.total_pages,
                 )
                 yield sse_event("error", sse_error_payload(exc, locale))
+            finally:
+                # 断连时先等待业务子任务收尾，再关闭它们仍需使用的数据库会话。
+                with CancelScope(shield=True):
+                    await stream.aclose()
 
     return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
 
@@ -270,15 +276,19 @@ def stream_continue_batch_script_generation(
     async def event_generator():
         with SessionLocal() as db_session:
             service = ScriptService(ComicRepository(db_session))
+            stream = service.stream_continue_batch_script_generation(
+                task_id=task_id,
+                user_requirement=request.user_requirement,
+            )
             try:
-                async for event, payload in service.stream_continue_batch_script_generation(
-                    task_id=task_id,
-                    user_requirement=request.user_requirement,
-                ):
+                async for event, payload in stream:
                     yield sse_event(event, payload)
             except Exception as exc:
                 logger.exception("Unhandled script continue SSE error task_id=%s", task_id)
                 yield sse_event("error", sse_error_payload(exc, locale))
+            finally:
+                with CancelScope(shield=True):
+                    await stream.aclose()
 
     return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
 
@@ -296,15 +306,16 @@ def stream_review_script_pages(
     async def event_generator():
         with SessionLocal() as db_session:
             service = ScriptService(ComicRepository(db_session))
+            stream = service.stream_review_script_pages(task_id=task_id, page_nos=request.page_nos)
             try:
-                async for event, payload in service.stream_review_script_pages(
-                    task_id=task_id,
-                    page_nos=request.page_nos,
-                ):
+                async for event, payload in stream:
                     yield sse_event(event, payload)
             except Exception as exc:
                 logger.exception("Unhandled script review SSE error task_id=%s", task_id)
                 yield sse_event("error", sse_error_payload(exc, locale))
+            finally:
+                with CancelScope(shield=True):
+                    await stream.aclose()
 
     return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
 

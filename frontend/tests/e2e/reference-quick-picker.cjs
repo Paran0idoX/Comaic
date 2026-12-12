@@ -37,11 +37,11 @@ async function request(route, data, method = 'POST') {
   assert.ok(response.ok, `${method} ${route}: ${response.status}`)
   return response.json()
 }
-async function createTask(category, ownerId, count = 4, scope = null, roles) {
+async function createTask(category, ownerId, count = 4, scope = null, roles, outfitId = 601) {
   roles ||= category === 'character' ? ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'] : [category === 'scene' ? 'scene_master' : 'prop_reference']
   return request('/api/reference-images/projects/1/tasks', {
     entity_type: category, entity_id: category === 'character' ? ownerId : scope,
-    reference_subject_id: category === 'character' ? null : ownerId, outfit_variant_id: category === 'character' ? 601 : null,
+    reference_subject_id: category === 'character' ? null : ownerId, outfit_variant_id: category === 'character' ? outfitId : null,
     tool_preset_id: 1, roles, candidate_count: count,
     prompts: Object.fromEntries(roles.map(role => [role, { positive: 'Offline fixture', negative: '' }])),
   })
@@ -93,6 +93,10 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   start(process.env.COMAIC_TEST_PYTHON || 'python', [path.join(root, 'frontend/tests/mock_workspace_api.py'), '--port', '18124'], 'backend')
   start(process.execPath, [path.join(root, 'frontend/node_modules/vite/bin/vite.js'), 'preview', '--config', path.join(__dirname, 'vite.config.mjs')], 'frontend')
   await Promise.all([waitFor(`${api}/api/projects`), waitFor(base)])
+  const secondOutfit = await request('/api/visual-bible/projects/1/outfits', {
+    outline_character_id: 11, key: 'rain-outfit', name: '雨天外套', garment_components: ['绿色雨衣'],
+    layer_order: [], colors: ['绿色'], materials: [], patterns: [], accessories: ['雨伞'], trigger_tokens: [], negative_constraints: '',
+  })
   const scenes = []
   for (let i = 0; i < 40; i++) {
     scenes.push(await request('/api/reference-images/projects/1/subjects', { entity_type: 'scene', name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, description: '离线测试场景', negative_constraints: '' }))
@@ -185,7 +189,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   await check('人物确认后停留，其他视角与造型可见，物品末尾停留及关闭重开', async () => {
     await dialog().getByText('人物', { exact: true }).click(); await ready()
     assert.equal(await cards().count(), 16)
-    assert.ok(await dialog().getByText('维修工作服', { exact: true }).count() > 0)
+    assert.ok(await dialog().getByText('维修工作服 · v1 · 工具包', { exact: true }).count() > 0)
     await confirm(cards().first()).click(); await ready()
     assert.equal(new URL(page.url()).searchParams.get('character_id'), '11')
     assert.equal(await dialog().locator('.quick-image.is-selected').count(), 0)
@@ -212,6 +216,50 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     assert.equal(new URL(page.url()).searchParams.get('reference_category'), 'prop')
     assert.equal(await dialog().locator('.quick-image.is-selected').count(), 0)
   })
+  await check('同人物多造型批量生成，脸部一组、身体分组，并逐造型快速确认', async () => {
+    await dialog().getByRole('button', { name: '关闭', exact: true }).click()
+    await page.getByRole('button', { name: '批量生成', exact: true }).click()
+    const batch = page.locator('.reference-batch-dialog:visible')
+    await batch.locator('.batch-category').first().locator('.el-select__wrapper').click()
+    await page.locator('.el-select-dropdown:visible').getByText('林夏', { exact: true }).click()
+    await batch.locator('.batch-dialog-heading').click()
+    const options = batch.locator('.batch-owner-options').filter({ hasText: '林夏' })
+    await options.locator('.el-select__wrapper').first().click()
+    await page.locator('.el-select-dropdown:visible').getByText(`雨天外套 · v${secondOutfit.version} · 雨伞`, { exact: true }).click()
+    await batch.locator('.batch-dialog-heading').click()
+    await batch.getByText('已选 1 个对象，拆分为 3 个任务，共 6 次出图请求。', { exact: true }).waitFor()
+    await batch.getByRole('button', { name: '准备提示词', exact: true }).click()
+    await batch.getByRole('button', { name: '提交整批生成', exact: true }).waitFor()
+    assert.equal(await batch.locator('.el-collapse-item').filter({ hasText: '生成中' }).count(), 0)
+    await batch.getByRole('button', { name: '提交整批生成', exact: true }).click()
+    await batch.getByText('图片生成进度：6 / 6 已完成', { exact: true }).waitFor()
+    await page.screenshot({ path: path.join(artifacts, 'multi-outfit-batch.png') })
+    const history = (await (await fetch(`${api}/api/reference-images/projects/1/tasks`)).json()).items.slice(0, 3)
+    assert.equal(history.filter(task => task.selected_roles.includes('identity_face')).length, 1)
+    assert.deepEqual(history.filter(task => task.selected_roles.includes('identity_full_body')).map(task => task.outfit_variant_id).sort((a, b) => a - b), [601, secondOutfit.id])
+    await batch.getByRole('button', { name: '关闭', exact: true }).click()
+    await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
+    await dialog().getByText('人物', { exact: true }).click(); await ready()
+    await choose('适用造型', '维修工作服 · v1 · 工具包 · 已确认 0 张')
+    const body = history.find(task => task.outfit_variant_id === 601)
+    const bodyId = body.candidates[0].roles.identity_full_body.images[0].id
+    await confirm(dialog().locator(`[data-image-key="image-${bodyId}"]`)).click(); await ready()
+    assert.equal(new URL(page.url()).searchParams.get('reference_outfit_id'), '601')
+    // 顺序由目录决定，直接搜索另一个造型，再验证导航能回到前一个范围。
+    await choose('适用造型', `雨天外套 · v${secondOutfit.version} · 雨伞 · 已确认 0 张`, '雨天')
+    const secondBody = history.find(task => task.outfit_variant_id === secondOutfit.id)
+    const secondBodyId = secondBody.candidates[0].roles.identity_full_body.images[0].id
+    assert.equal(await dialog().locator(`[data-image-key="image-${bodyId}"]`).count(), 0)
+    await confirm(dialog().locator(`[data-image-key="image-${secondBodyId}"]`)).click(); await ready()
+    const assets = await (await fetch(`${api}/api/visual-bible/projects/1/assets`)).json()
+    assert.deepEqual(assets.filter(asset => asset.role === 'identity_full_body' && asset.status === 'approved').map(asset => asset.outfit_variant_id).sort((a, b) => a - b), [601, secondOutfit.id])
+    await capture('multi-outfit-desktop')
+    await page.setViewportSize({ width: 390, height: 600 }); await capture('multi-outfit-mobile')
+    await page.setViewportSize({ width: 360, height: 640 }); await capture('multi-outfit-mobile-narrow')
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await dialog().getByRole('button', { name: '下一个造型', exact: true }).click(); await ready()
+    assert.equal(new URL(page.url()).searchParams.get('reference_outfit_id'), '601')
+  })
   await check('上传草稿确认同步主页面，刷新保持对象，英文窄屏翻译完整', async () => {
     await dialog().getByText('场景', { exact: true }).click(); await ready()
     await choose('参考对象', '雾港维修店 · 已确认 1 张', '雾港')
@@ -229,6 +277,9 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     await dialog().locator('.el-dialog__body').evaluate(el => { el.scrollTop = 0 })
     await page.setViewportSize({ width: 390, height: 844 }); await capture('english-mobile')
     await page.setViewportSize({ width: 360, height: 640 }); await capture('english-mobile-narrow')
+    await dialog().getByText('Characters', { exact: true }).click(); await ready()
+    await choose('Outfit applicability', `雨天外套 · v${secondOutfit.version} · 雨伞 · 1 confirmed`, '雨天')
+    await capture('english-multi-outfit-mobile')
   })
   assert.deepEqual(errors, [])
 })().catch(error => { errors.push(error.stack || String(error)); process.exitCode = 1 }).finally(async () => {

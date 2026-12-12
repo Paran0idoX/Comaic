@@ -699,6 +699,74 @@ def test_reference_batch_creates_independent_pending_tasks_with_frozen_inputs(ca
     assert len({task.id for task in tasks}) == 3
 
 
+def _outfit_batch_items(fixture):
+    """同人物的两个合成造型和一组共用脸图，所有模型输出均使用测试替身。"""
+    outfits = [OutfitVariant(project_id=fixture["project"].id, outline_character_id=fixture["character"].id,
+        key=f"look-{index}", version=1, name=f"Look {index}",
+        garment_components_json=json.dumps([clothing]), status=ApprovalStatus.APPROVED)
+        for index, clothing in enumerate(("red coat", "green raincoat"))]
+    fixture["session"].add_all(outfits); fixture["session"].commit()
+    selections = [_selection(fixture, roles=[VisualAssetRole.IDENTITY_FACE], source_mode=ReferenceSourceMode.NONE),
+        *[_selection(fixture, roles=[VisualAssetRole.IDENTITY_FULL_BODY, VisualAssetRole.IDENTITY_SIDE],
+            outfit_variant_id=outfit.id, source_mode=ReferenceSourceMode.NONE) for outfit in outfits]]
+    result = []
+    for selection in selections:
+        preview = fixture["service"].preview_reference_prompts(**selection)
+        result.append({key: value for key, value in {**selection, "candidate_count": 2,
+            "prompts": preview["prompts"]}.items() if key != "project_id"})
+    return outfits, result
+
+
+def test_multi_outfit_batch_freezes_correct_prompts_and_approves_each_scope_independently(catalog_fixture, monkeypatch):
+    fixture = catalog_fixture
+    outfits, items = _outfit_batch_items(fixture)
+    tasks = fixture["service"].create_reference_tasks(project_id=fixture["project"].id, items=items)
+    assert [task.outfit_variant_id for task in tasks] == [None, outfits[0].id, outfits[1].id]
+    assert [len(task.runs) for task in tasks] == [2, 4, 4]
+    assert "red coat" in tasks[1].runs[0].positive_prompt
+    assert "green raincoat" in tasks[2].runs[0].positive_prompt
+    frozen = [task.runs[0].applied_spec_json for task in tasks]
+    outfits[0].garment_components_json = '["white shirt"]'
+    fixture["session"].commit()
+    renderer = FakeRenderer()
+    monkeypatch.setattr(runtime_module, "backend_for_preset", lambda *args, **kwargs: renderer)
+    approved = []
+    for task in tasks:
+        result = asyncio.run(fixture["service"].run_task(task.id))
+        assert result.status == GenerationTaskStatus.SUCCEEDED
+        assert result.runs[0].applied_spec_json == frozen[tasks.index(task)]
+        approved.append(fixture["service"].approve_image(result.runs[0].images[0].id))
+    assert all(asset.status == ApprovalStatus.APPROVED for asset in approved)
+    assert [asset.outfit_variant_id for asset in approved] == [None, outfits[0].id, outfits[1].id]
+    assert "red coat" in renderer.submissions[2][0]["prompt"]["positive"]
+    replacement = fixture["service"].approve_image(tasks[1].runs[2].images[0].id)
+    assert approved[1].status == ApprovalStatus.DRAFT
+    assert approved[0].status == ApprovalStatus.APPROVED and approved[2].status == ApprovalStatus.APPROVED
+    assert replacement.outfit_variant_id == outfits[0].id
+
+
+@pytest.mark.parametrize("duplicate_face", [False, True])
+def test_multi_outfit_batch_rejects_overlapping_body_purposes_and_shared_faces(catalog_fixture, duplicate_face):
+    fixture = catalog_fixture
+    outfits, items = _outfit_batch_items(fixture)
+    duplicate = dict(items[0] if duplicate_face else items[1])
+    if duplicate_face:
+        duplicate["outfit_variant_id"] = outfits[1].id
+    with pytest.raises(AppError, match="reference.batch_duplicate"):
+        fixture["service"].create_reference_tasks(project_id=fixture["project"].id,
+            items=[items[0], items[1], items[2], duplicate])
+    assert fixture["service"].list_project_tasks(fixture["project"].id) == []
+
+
+def test_multi_outfit_batch_wrong_owner_rolls_back_every_task(catalog_fixture):
+    fixture = catalog_fixture
+    _, items = _outfit_batch_items(fixture)
+    items[2]["entity_id"] = fixture["unused_character"].id
+    with pytest.raises(AppError, match="reference.outfit_invalid"):
+        fixture["service"].create_reference_tasks(project_id=fixture["project"].id, items=items)
+    assert fixture["service"].list_project_tasks(fixture["project"].id) == []
+
+
 def test_reference_batch_rolls_back_earlier_tasks_when_later_input_is_invalid(catalog_fixture):
     from sqlalchemy import func, select
     from backend.models.comic import CharacterReferenceGenerationTask, CharacterReferenceGenerationRun

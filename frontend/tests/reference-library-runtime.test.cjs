@@ -26,7 +26,7 @@ const referenceTask = (id, subjectId, overrides = {}) => {
       image_url: 'fixture.png', promoted_asset_id: null }] } } })) }
 }
 const harness = (query = {}) => {
-  const props = vue.reactive({ projectId: 1, scriptTaskId: null, characters: [{ id: 11, label: '林夏' }], outfits: [{ id: 51, outline_character_id: 11, name: '旅行装' }],
+  const props = vue.reactive({ projectId: 1, scriptTaskId: null, characters: [{ id: 11, label: '林夏' }], outfits: [{ id: 51, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'] }],
     scenes: [{ id: 71, name: '脚本场景', reference_subject_id: null }], assets: [asset(1)], tools: [{ id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, capabilities: { features: ['txt2img'] } }, { id: 2, provider: 'openai_images_compatible', name: '图片工具', capabilities: { features: ['txt2img', 'img2img'], reference_images: { max_images: 3, transport: 'multipart' } } }] })
   const route = vue.reactive({ path: '/visual-bible', query: { project_id: '1', ...query } })
   const lifecycle = {}; const events = []; const calls = { upload: [], previews: [], created: [], approved: [], assetStatuses: [], subjects: [], bindings: [], watchers: new Map(), stopped: [] }
@@ -615,7 +615,7 @@ test('人物确认后停留，可继续确认其他视角，造型标签完整�
     await prepareQuickPicker(h)
     assert.deepEqual(h.state.quickCandidates.value.map(item => item.target.id), [1000, 1001])
     assert.equal(h.state.quickCandidates.value[0].applicability, null)
-    assert.equal(h.state.quickCandidates.value[1].applicability, '旅行装')
+    assert.equal(h.state.quickCandidates.value[1].applicability, '旅行装 · v1 · 围巾')
     h.state.quickSelectImage('image-1002'); assert.equal(h.state.quickSelectedImageKey.value, null)
     h.state.quickSelectImage('image-1000'); await h.state.confirmQuickImage(); await h.flush()
     assert.equal(h.state.selectedOwnerKey.value, 'character:11'); assert.equal(h.state.quickSelectedImageKey.value, null)
@@ -623,6 +623,105 @@ test('人物确认后停留，可继续确认其他视角，造型标签完整�
     h.state.quickSelectImage('image-1001'); await h.state.confirmQuickImage(); await h.flush()
     assert.equal(h.state.selectedOwnerKey.value, 'character:11'); assert.deepEqual(h.calls.approved, [1000, 1001])
     await h.state.moveQuickOwner(1); await h.flush(); assert.equal(h.state.selectedOwnerKey.value, 'character:12')
+  } finally { h.close() }
+})
+
+test('快速选图按人物造型隔离身体候选与素材，脸部共用且各造型可连续切换确认', async () => {
+  const h = harness()
+  try {
+    h.props.outfits.push({ id: 52, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['胸针'] })
+    h.props.assets = [asset(1), asset(2, { role: 'identity_full_body', outfit_variant_id: 51 }),
+      asset(3, { role: 'identity_full_body', outfit_variant_id: 52 }), asset(4, { role: 'identity_side', outfit_variant_id: null })]
+    h.setTasks([
+      referenceTask(100, null, { entity_type: 'character', entity_id: 11, selected_roles: ['identity_face'] }),
+      referenceTask(101, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 51, selected_roles: ['identity_full_body', 'identity_side'] }),
+      referenceTask(102, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 52, selected_roles: ['identity_full_body'] }),
+    ])
+    await prepareQuickPicker(h)
+    await h.state.quickChangeOutfit(51); await h.flush()
+    assert.equal(h.state.selectedTaskId.value, 101)
+    assert.equal(h.route.query.reference_outfit_id, '51')
+    assert.deepEqual(h.state.scopedTasks.value.map(task => task.id), [101, 100])
+    assert.deepEqual(h.state.quickCandidates.value.map(item => item.target.id), [1010, 1011])
+    assert.deepEqual(h.state.quickAssets.value.map(item => item.target.id).sort(), [1, 2])
+    assert.equal(h.state.outfitScopeOptions.value[1].label, '旅行装 · v1 · 胸针')
+    await h.state.confirmQuickImage('image-1020')
+    assert.deepEqual(h.calls.approved, [])
+    await h.state.confirmQuickImage('image-1010'); await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, 51)
+    assert.equal(h.state.outfitScopeOptions.value[0].approvedCount, 1)
+    assert.equal(h.state.outfitScopeOptions.value[1].approvedCount, 1)
+    await h.state.moveQuickOutfit(1); await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, 52)
+    assert.equal(h.state.selectedTaskId.value, 102)
+    assert.deepEqual(h.state.quickAssets.value.map(item => item.target.id).sort(), [1, 3])
+    await h.state.confirmQuickImage('image-1020'); await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, 52)
+    assert.deepEqual(h.calls.approved, [1010, 1020])
+    assert.equal(h.state.availableAssets.value.filter(item => item.status === 'approved' && item.role === 'identity_full_body').length, 2)
+    await h.state.quickChangeTask(100); await h.flush()
+    assert.deepEqual(h.state.quickCandidates.value.map(item => item.target.id), [1000])
+    await h.state.confirmQuickImage('image-1000'); await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, 52)
+    await h.state.quickChangeOutfit(0); await h.flush()
+    assert.equal(h.state.quickAssets.value.filter(item => item.applicability).length, 1)
+    assert.equal(h.state.quickAssets.value.find(item => item.target.id === 4).applicability, 'referenceLibrary.anyOutfit')
+    await h.state.quickChangeOutfit(-1); await h.flush()
+    assert.equal(h.state.quickAssets.value.filter(item => item.approved).length, 4)
+    assert.equal(h.route.query.reference_outfit_id, undefined)
+  } finally { h.close() }
+})
+
+test('造型深链接保留筛选，选图时不能切造型，切人物重置范围，缺失造型不误确认', async () => {
+  const h = harness({ character_id: '11', reference_outfit_id: '51' })
+  try {
+    h.props.characters.push({ id: 12, label: '其他人物' })
+    h.props.outfits.push({ id: 52, outline_character_id: 11, name: '雨衣', version: 1, accessories: [] })
+    h.setTasks([referenceTask(101, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 51, selected_roles: ['identity_side'] })])
+    await prepareQuickPicker(h)
+    assert.equal(h.state.selectedOutfitScope.value, 51)
+    const original = h.api.approveReferenceImage
+    let resolve
+    h.api.approveReferenceImage = async id => { await new Promise(done => { resolve = done }); return original(id) }
+    const pending = h.state.confirmQuickImage('image-1010'); await h.flush()
+    await h.state.quickChangeOutfit(52); await h.state.moveQuickOutfit(1)
+    assert.equal(h.state.selectedOutfitScope.value, 51)
+    resolve(); await pending; await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, 51)
+    await h.state.refresh(); await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, 51)
+    h.state.openGenerator('identity_back'); await h.flush()
+    assert.equal(h.state.generateForm.outfit_variant_id, 51)
+    await h.state.quickChangeOwner('character:12'); await h.flush()
+    assert.equal(h.state.selectedOutfitScope.value, -1)
+    assert.equal(h.route.query.reference_outfit_id, undefined)
+    h.route.query = { project_id: '1', character_id: '11', reference_outfit_id: '999' }; await h.flush()
+    assert.equal(h.state.locationUnavailable.value, true)
+    await h.state.confirmQuickImage('asset-1')
+    assert.equal(h.calls.assetStatuses.length, 0)
+  } finally { h.close() }
+})
+
+test('批量提交后保留当前造型定位，优先同造型身体任务，不跳到其它造型', async () => {
+  const h = harness({ character_id: '11', reference_outfit_id: '51' })
+  try {
+    h.props.outfits.push({ id: 52, outline_character_id: 11, name: '雨衣', version: 1, accessories: [] })
+    h.setTasks([referenceTask(201, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 51, selected_roles: ['identity_side'] })])
+    await prepareQuickPicker(h)
+    h.state.batchSubmitted([referenceTask(301, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 52, selected_roles: ['identity_side'] })])
+    await h.flush()
+    assert.equal(h.state.selectedTaskId.value, 201)
+    assert.equal(h.state.selectedOutfitScope.value, 51)
+    assert.equal(h.state.locationUnavailable.value, false)
+    h.state.batchSubmitted([
+      referenceTask(401, null, { entity_type: 'character', entity_id: 11, selected_roles: ['identity_face'] }),
+      referenceTask(402, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 51, selected_roles: ['identity_full_body'] }),
+      referenceTask(403, null, { entity_type: 'character', entity_id: 11, outfit_variant_id: 52, selected_roles: ['identity_full_body'] }),
+    ])
+    await h.flush()
+    assert.equal(h.state.selectedTaskId.value, 402)
+    assert.equal(h.route.query.reference_outfit_id, '51')
+    assert.equal(h.route.query.reference_task_id, '402')
   } finally { h.close() }
 })
 
