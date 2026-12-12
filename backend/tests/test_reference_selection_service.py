@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from backend.services.reference_selection_service import ReferenceSelectionService
+from backend.services.references.selection import ReferenceSelectionService
 
 
 def _asset(asset_id: int, role: str, *, version: int = 1, outfit_variant_id=None) -> dict:

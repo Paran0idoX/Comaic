@@ -1,23 +1,23 @@
-"""人物参考图任务的数据访问层；不调用 Renderer 或业务 Service。"""
+"""参考图生成任务的数据访问层；不调用 Renderer 或业务 Service。"""
 
 from __future__ import annotations
 
-from datetime import datetime
 from copy import deepcopy
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
-    CharacterReferenceGenerationRun,
-    CharacterReferenceGenerationTask,
-    CharacterReferenceImage,
     ComicProject,
     ImageGenerationToolPreset,
     OutlineCharacter,
     OutlineVersion,
     OutfitVariant,
+    ReferenceGenerationRun,
+    ReferenceGenerationTask,
+    ReferenceImage,
     ReferenceSubject,
     SceneVisualVersion,
     StyleProfile,
@@ -32,15 +32,15 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.models.time import utc_now
-from backend.services.reference_catalog import DEFAULT_CHARACTER_REFERENCE_ROLES
+from backend.services.references.catalog import DEFAULT_CHARACTER_ROLES
 from backend.utils.json_utils import canonical_json
 
 
-REFERENCE_ROLES = DEFAULT_CHARACTER_REFERENCE_ROLES
+REFERENCE_ROLES = DEFAULT_CHARACTER_ROLES
 
 
-class CharacterReferenceRepository:
-    """保存参考图任务、逐角色运行记录及本地产物。"""
+class ReferenceGenerationRepository:
+    """保存参考图任务、逐视角运行记录及本地产物。"""
 
     def __init__(self, session: Session):
         self.session = session
@@ -109,8 +109,8 @@ class CharacterReferenceRepository:
         subject_snapshot: dict | None = None,
         specs: dict[str, dict] | None = None,
         commit: bool = True,
-    ) -> CharacterReferenceGenerationTask:
-        task = CharacterReferenceGenerationTask(
+    ) -> ReferenceGenerationTask:
+        task = ReferenceGenerationTask(
             project_id=project_id,
             outline_character_id=character_id,
             entity_type=entity_type,
@@ -151,7 +151,7 @@ class CharacterReferenceRepository:
                     spec = deepcopy(specs[role.value])
                 spec["render"]["seed"] = seed
                 self.session.add(
-                    CharacterReferenceGenerationRun(
+                    ReferenceGenerationRun(
                         task_id=task.id,
                         candidate_index=candidate_index,
                         role=role,
@@ -175,39 +175,37 @@ class CharacterReferenceRepository:
             self.session.flush()
         return self.get_task(task.id)  # type: ignore[return-value]
 
-    def get_task(self, task_id: int) -> CharacterReferenceGenerationTask | None:
+    def get_task(self, task_id: int) -> ReferenceGenerationTask | None:
         return self.session.scalar(
-            select(CharacterReferenceGenerationTask)
-            .where(CharacterReferenceGenerationTask.id == task_id)
+            select(ReferenceGenerationTask)
+            .where(ReferenceGenerationTask.id == task_id)
             .options(
-                selectinload(CharacterReferenceGenerationTask.outline_character),
-                selectinload(CharacterReferenceGenerationTask.tool_preset),
-                selectinload(CharacterReferenceGenerationTask.style_profile),
-                selectinload(CharacterReferenceGenerationTask.runs).selectinload(
-                    CharacterReferenceGenerationRun.images
+                selectinload(ReferenceGenerationTask.outline_character),
+                selectinload(ReferenceGenerationTask.tool_preset),
+                selectinload(ReferenceGenerationTask.style_profile),
+                selectinload(ReferenceGenerationTask.runs).selectinload(
+                    ReferenceGenerationRun.images
                 ),
             )
         )
 
     def list_character_tasks(
         self, character_id: int
-    ) -> list[CharacterReferenceGenerationTask]:
+    ) -> list[ReferenceGenerationTask]:
         statement = (
-            select(CharacterReferenceGenerationTask)
-            .where(
-                CharacterReferenceGenerationTask.outline_character_id == character_id
-            )
+            select(ReferenceGenerationTask)
+            .where(ReferenceGenerationTask.outline_character_id == character_id)
             .options(
-                selectinload(CharacterReferenceGenerationTask.outline_character),
-                selectinload(CharacterReferenceGenerationTask.tool_preset),
-                selectinload(CharacterReferenceGenerationTask.style_profile),
-                selectinload(CharacterReferenceGenerationTask.runs).selectinload(
-                    CharacterReferenceGenerationRun.images
+                selectinload(ReferenceGenerationTask.outline_character),
+                selectinload(ReferenceGenerationTask.tool_preset),
+                selectinload(ReferenceGenerationTask.style_profile),
+                selectinload(ReferenceGenerationTask.runs).selectinload(
+                    ReferenceGenerationRun.images
                 ),
             )
             .order_by(
-                CharacterReferenceGenerationTask.created_at.desc(),
-                CharacterReferenceGenerationTask.id.desc(),
+                ReferenceGenerationTask.created_at.desc(),
+                ReferenceGenerationTask.id.desc(),
             )
         )
         return list(self.session.scalars(statement).unique())
@@ -217,14 +215,11 @@ class CharacterReferenceRepository:
 
         return list(
             self.session.scalars(
-                select(CharacterReferenceGenerationTask.id)
-                .where(
-                    CharacterReferenceGenerationTask.status
-                    == GenerationTaskStatus.PENDING
-                )
+                select(ReferenceGenerationTask.id)
+                .where(ReferenceGenerationTask.status == GenerationTaskStatus.PENDING)
                 .order_by(
-                    CharacterReferenceGenerationTask.created_at,
-                    CharacterReferenceGenerationTask.id,
+                    ReferenceGenerationTask.created_at,
+                    ReferenceGenerationTask.id,
                 )
             )
         )
@@ -233,10 +228,10 @@ class CharacterReferenceRepository:
         self,
         task_id: int,
         **values: Any,
-    ) -> CharacterReferenceGenerationTask:
-        task = self.session.get(CharacterReferenceGenerationTask, task_id)
+    ) -> ReferenceGenerationTask:
+        task = self.session.get(ReferenceGenerationTask, task_id)
         if task is None:
-            raise ValueError(f"CharacterReferenceGenerationTask not found: {task_id}")
+            raise ValueError(f"ReferenceGenerationTask not found: {task_id}")
         for key, value in values.items():
             setattr(task, key, value)
         self.session.commit()
@@ -246,10 +241,10 @@ class CharacterReferenceRepository:
         self,
         run_id: int,
         **values: Any,
-    ) -> CharacterReferenceGenerationRun:
-        run = self.session.get(CharacterReferenceGenerationRun, run_id)
+    ) -> ReferenceGenerationRun:
+        run = self.session.get(ReferenceGenerationRun, run_id)
         if run is None:
-            raise ValueError(f"CharacterReferenceGenerationRun not found: {run_id}")
+            raise ValueError(f"ReferenceGenerationRun not found: {run_id}")
         for key, value in values.items():
             setattr(run, key, value)
         self.session.commit()
@@ -266,8 +261,8 @@ class CharacterReferenceRepository:
         sha256: str,
         width: int | None,
         height: int | None,
-    ) -> CharacterReferenceImage:
-        image = CharacterReferenceImage(
+    ) -> ReferenceImage:
+        image = ReferenceImage(
             run_id=run_id,
             artifact_index=artifact_index,
             local_path=local_path,
@@ -281,13 +276,13 @@ class CharacterReferenceRepository:
         self.session.refresh(image)
         return image
 
-    def get_image(self, image_id: int) -> CharacterReferenceImage | None:
+    def get_image(self, image_id: int) -> ReferenceImage | None:
         return self.session.scalar(
-            select(CharacterReferenceImage)
-            .where(CharacterReferenceImage.id == image_id)
+            select(ReferenceImage)
+            .where(ReferenceImage.id == image_id)
             .options(
-                selectinload(CharacterReferenceImage.run).selectinload(
-                    CharacterReferenceGenerationRun.task
+                selectinload(ReferenceImage.run).selectinload(
+                    ReferenceGenerationRun.task
                 )
             )
         )
@@ -301,10 +296,10 @@ class CharacterReferenceRepository:
         if not task_ids:
             return 0
         result = self.session.execute(
-            update(CharacterReferenceGenerationTask)
+            update(ReferenceGenerationTask)
             .where(
-                CharacterReferenceGenerationTask.id.in_(task_ids),
-                CharacterReferenceGenerationTask.status == GenerationTaskStatus.RUNNING,
+                ReferenceGenerationTask.id.in_(task_ids),
+                ReferenceGenerationTask.status == GenerationTaskStatus.RUNNING,
             )
             .values(heartbeat_at=heartbeat_at)
         )
@@ -318,15 +313,15 @@ class CharacterReferenceRepository:
         error_message: str,
     ) -> int:
         result = self.session.execute(
-            update(CharacterReferenceGenerationTask)
+            update(ReferenceGenerationTask)
             .where(
-                CharacterReferenceGenerationTask.status == GenerationTaskStatus.RUNNING,
-                CharacterReferenceGenerationTask.heartbeat_at.is_not(None),
-                CharacterReferenceGenerationTask.heartbeat_at < stale_before,
+                ReferenceGenerationTask.status == GenerationTaskStatus.RUNNING,
+                ReferenceGenerationTask.heartbeat_at.is_not(None),
+                ReferenceGenerationTask.heartbeat_at < stale_before,
             )
             .values(
                 status=GenerationTaskStatus.SUSPENDED,
-                error_code="character_reference.runtime_interrupted",
+                error_code="reference_generation.runtime_interrupted",
                 error_message=error_message,
                 finished_at=utc_now(),
             )
@@ -376,20 +371,20 @@ class CharacterReferenceRepository:
         reference_subject_id: int | None = None,
         limit: int = 200,
     ) -> list[int]:
-        query = select(CharacterReferenceGenerationTask.id).where(
-            CharacterReferenceGenerationTask.project_id == project_id
+        query = select(ReferenceGenerationTask.id).where(
+            ReferenceGenerationTask.project_id == project_id
         )
         if entity_type is not None:
-            query = query.where(CharacterReferenceGenerationTask.entity_type == entity_type)
+            query = query.where(ReferenceGenerationTask.entity_type == entity_type)
         if entity_id is not None:
-            query = query.where(CharacterReferenceGenerationTask.entity_id == entity_id)
+            query = query.where(ReferenceGenerationTask.entity_id == entity_id)
         if reference_subject_id is not None:
             query = query.where(
-                CharacterReferenceGenerationTask.reference_subject_id == reference_subject_id
+                ReferenceGenerationTask.reference_subject_id == reference_subject_id
             )
         return list(
             self.session.scalars(
-                query.order_by(CharacterReferenceGenerationTask.id.desc()).limit(limit)
+                query.order_by(ReferenceGenerationTask.id.desc()).limit(limit)
             )
         )
 

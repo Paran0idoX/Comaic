@@ -133,7 +133,7 @@ class ComicProject(TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     # 通用会话用于承载大纲对话、后续脚本生成等不同业务上下文。
-    sessions: Mapped[list["Session"]] = relationship(
+    sessions: Mapped[list["ConversationSession"]] = relationship(
         back_populates="project",
         cascade="all, delete-orphan",
     )
@@ -253,10 +253,10 @@ class AppSettings(TimestampMixin, Base):
     script_review_rules_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
-class Session(TimestampMixin, Base):
+class ConversationSession(TimestampMixin, Base):
     """通用会话表：用 purpose 区分大纲、脚本等不同业务场景。"""
 
-    __tablename__ = "session"
+    __tablename__ = "conversation_session"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("comic_project.id"), index=True)
@@ -281,7 +281,7 @@ class OutlineVersion(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("comic_project.id"), index=True)
-    session_id: Mapped[int] = mapped_column(ForeignKey("session.id"), index=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("conversation_session.id"), index=True)
     version_no: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
     status: Mapped[OutlineVersionStatus] = enum_column(
@@ -295,7 +295,7 @@ class OutlineVersion(Base):
     )
 
     project: Mapped["ComicProject"] = relationship(back_populates="outline_versions")
-    session: Mapped["Session"] = relationship(back_populates="outline_versions")
+    session: Mapped["ConversationSession"] = relationship(back_populates="outline_versions")
     characters: Mapped[list["OutlineCharacter"]] = relationship(
         back_populates="outline_version",
         cascade="all, delete-orphan",
@@ -531,10 +531,10 @@ class VisualAsset(TimestampMixin, Base):
     )
 
 
-class CharacterReferenceGenerationTask(TimestampMixin, Base):
-    """人物/场景/物品参考图后台任务；复用历史表名，与分页图片任务分离。"""
+class ReferenceGenerationTask(TimestampMixin, Base):
+    """人物/场景/物品参考图后台生成任务，与分页图片任务分离。"""
 
-    __tablename__ = "character_reference_generation_task"
+    __tablename__ = "reference_generation_task"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("comic_project.id"), index=True)
@@ -587,32 +587,32 @@ class CharacterReferenceGenerationTask(TimestampMixin, Base):
     reference_subject: Mapped[Optional["ReferenceSubject"]] = relationship()
     tool_preset: Mapped["ImageGenerationToolPreset"] = relationship()
     style_profile: Mapped[Optional["StyleProfile"]] = relationship()
-    runs: Mapped[list["CharacterReferenceGenerationRun"]] = relationship(
+    runs: Mapped[list["ReferenceGenerationRun"]] = relationship(
         back_populates="task",
         cascade="all, delete-orphan",
         order_by=(
-            "CharacterReferenceGenerationRun.candidate_index, "
-            "CharacterReferenceGenerationRun.role"
+            "ReferenceGenerationRun.candidate_index, "
+            "ReferenceGenerationRun.role"
         ),
     )
 
 
-class CharacterReferenceGenerationRun(TimestampMixin, Base):
-    """三件套中的单个角色构图请求，保存完整 Provider 与 Prompt 溯源。"""
+class ReferenceGenerationRun(TimestampMixin, Base):
+    """参考图任务中的单个视角构图请求，保存完整 Provider 与 Prompt 溯源。"""
 
-    __tablename__ = "character_reference_generation_run"
+    __tablename__ = "reference_generation_run"
     __table_args__ = (
         UniqueConstraint(
             "task_id",
             "candidate_index",
             "role",
-            name="uq_character_reference_run_candidate_role",
+            name="uq_reference_generation_run_candidate_role",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     task_id: Mapped[int] = mapped_column(
-        ForeignKey("character_reference_generation_task.id"), index=True
+        ForeignKey("reference_generation_task.id"), index=True
     )
     candidate_index: Mapped[int] = mapped_column(Integer)
     role: Mapped[VisualAssetRole] = enum_column(VisualAssetRole, index=True)
@@ -648,31 +648,31 @@ class CharacterReferenceGenerationRun(TimestampMixin, Base):
         AwareUTCDateTime(), nullable=True
     )
 
-    task: Mapped["CharacterReferenceGenerationTask"] = relationship(
+    task: Mapped["ReferenceGenerationTask"] = relationship(
         back_populates="runs"
     )
-    images: Mapped[list["CharacterReferenceImage"]] = relationship(
+    images: Mapped[list["ReferenceImage"]] = relationship(
         back_populates="run",
         cascade="all, delete-orphan",
-        order_by="CharacterReferenceImage.artifact_index",
+        order_by="ReferenceImage.artifact_index",
     )
 
 
-class CharacterReferenceImage(TimestampMixin, Base):
-    """参考图候选原图；人工单图确认或兼容整套批准后提升为 VisualAsset。"""
+class ReferenceImage(TimestampMixin, Base):
+    """参考图候选原图；人工单图确认或整套批准后提升为 VisualAsset。"""
 
-    __tablename__ = "character_reference_image"
+    __tablename__ = "reference_image"
     __table_args__ = (
         UniqueConstraint(
             "run_id",
             "artifact_index",
-            name="uq_character_reference_image_artifact",
+            name="uq_reference_image_artifact",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[int] = mapped_column(
-        ForeignKey("character_reference_generation_run.id"), index=True
+        ForeignKey("reference_generation_run.id"), index=True
     )
     artifact_index: Mapped[int] = mapped_column(Integer, default=1)
     local_path: Mapped[str] = mapped_column(Text)
@@ -684,7 +684,7 @@ class CharacterReferenceImage(TimestampMixin, Base):
         ForeignKey("visual_asset.id"), nullable=True, unique=True
     )
 
-    run: Mapped["CharacterReferenceGenerationRun"] = relationship(
+    run: Mapped["ReferenceGenerationRun"] = relationship(
         back_populates="images"
     )
     promoted_asset: Mapped[Optional["VisualAsset"]] = relationship()

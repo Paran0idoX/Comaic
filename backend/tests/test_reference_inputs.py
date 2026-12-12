@@ -11,7 +11,7 @@ from backend.i18n.errors import AppError
 from backend.models.comic import ImageGenerationToolPreset
 from backend.models.enums import GenerationMode, ImageGenerationProvider, ImagePromptType
 from backend.services.reference_inputs import prepare_renderer_spec, validate_renderer_spec
-from backend.services.reference_selection_service import ReferenceSelectionService
+from backend.services.references.selection import ReferenceSelectionService
 from backend.services.renderer_backends import ComfyUIBackend, OpenAIImagesBackend
 
 

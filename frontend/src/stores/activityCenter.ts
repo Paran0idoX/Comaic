@@ -1,8 +1,7 @@
 import { ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { getScriptTask } from '@/api/scripts'
-import { getCharacterReferenceTask } from '@/api/characterReference'
-import { getReferenceImageTask } from '@/api/referenceImages'
+import { getReferenceTask } from '@/api/references'
 import { listGenerationBatches } from '@/api/imageGeneration'
 import { listImageSpecCompilations } from '@/api/imageSpecs'
 import { getConsistencyEvaluation } from '@/api/consistencyEvaluation'
@@ -24,7 +23,7 @@ const readStoredActivities = (): WorkspaceActivity[] => {
         typeof item === 'object' &&
         typeof (item as WorkspaceActivity).id === 'string' &&
         typeof (item as WorkspaceActivity).route === 'string' &&
-        ['script', 'imageSpec', 'characterReference', 'referenceImage', 'imageGeneration', 'consistencyEvaluation']
+        ['script', 'imageSpec', 'referenceImage', 'imageGeneration', 'consistencyEvaluation']
           .includes((item as WorkspaceActivity).kind),
     )
   } catch {
@@ -83,8 +82,8 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
           const result = await getScriptTask(ids.scriptTaskId)
           if (result.project_id !== ids.projectId) throw new Error('Project mismatch')
           task = result
-        } else if ((activity.kind === 'characterReference' || activity.kind === 'referenceImage') && ids.referenceTaskId) {
-          const result = activity.kind === 'referenceImage' ? await getReferenceImageTask(ids.referenceTaskId) : await getCharacterReferenceTask(ids.referenceTaskId)
+        } else if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
+          const result = await getReferenceTask(ids.referenceTaskId)
           if (result.project_id !== ids.projectId) throw new Error('Project mismatch')
           task = result
           progress = taskProgressPercent(result.progress)

@@ -6,8 +6,8 @@ import pytest
 from pydantic import ValidationError
 from backend.models.enums import ImagePromptType as T, VisualAssetRole as R
 from backend.models.reference_visual import ReferenceVisualData
-from backend.services.reference_visual_profile_service import validate_data
-from backend.services.character_reference_prompt_service import CharacterReferencePromptService
+from backend.services.references.profiles import validate_data
+from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.tests.reference_visual_fakes import fact, profile, VIEWS
 
 ROLES = tuple(R(value) for value in VIEWS)
@@ -33,7 +33,7 @@ def character_profile():
 
 @pytest.mark.parametrize("role", ROLES)
 def test_three_expressions_project_selected_facts_and_keep_hybrid_order(role):
-    compiler = CharacterReferencePromptService()
+    compiler = ReferencePromptCompiler()
     base = character_profile()
     outfit_fact = fact("garment_components_json", "green coat", "A green raincoat and brown boots.", "clothing", VIEWS[1:])
     outfit_fact["attribute"] = "garments"
@@ -73,7 +73,7 @@ def test_scene_specific_state_overrides_corresponding_attribute_only():
     absent = fact("negative_constraints", "no screens", "Modern screens.", "environment", ["scene_master"], "forbidden")
     profiles = [profile("scene_subject", [wall, daylight, absent]), profile("scene_version", [night], owner_id=2)]
     for expression in T:
-        result = CharacterReferencePromptService().compile(profiles=profiles, prompt_type=expression, roles=(R.SCENE_MASTER,))["scene_master"]
+        result = ReferencePromptCompiler().compile(profiles=profiles, prompt_type=expression, roles=(R.SCENE_MASTER,))["scene_master"]
         assert "Brick walls" in result["positive"] and "Warm lamps at night" in result["positive"]
         assert "Daylight" not in result["positive"] and "Modern screens" not in result["positive"]
         assert "Modern screens" in result["negative"]
@@ -82,7 +82,7 @@ def test_scene_specific_state_overrides_corresponding_attribute_only():
 def test_single_prop_preserves_exterior_and_does_not_invent_internal_contents():
     exterior = fact("description", "closed bronze case", "A closed bronze watch case.", "shape", ["prop_reference"])
     p = profile("prop_subject", [exterior])
-    result = CharacterReferencePromptService().compile(profiles=[p], prompt_type=T.HYBRID, roles=(R.PROP_REFERENCE,))["prop_reference"]
+    result = ReferencePromptCompiler().compile(profiles=[p], prompt_type=T.HYBRID, roles=(R.PROP_REFERENCE,))["prop_reference"]
     assert "closed bronze watch case" in result["positive"] and "one object" in result["positive"]
     assert "gears" not in result["positive"] and "people" not in result["positive"]
     assert "invented interior contents" in result["negative"]
@@ -91,7 +91,7 @@ def test_single_prop_preserves_exterior_and_does_not_invent_internal_contents():
 @pytest.mark.parametrize("description", ["A silver quadruped robot.", "A fox with orange fur."])
 def test_nonhuman_characters_keep_natural_structure(description):
     p = profile("character", [fact("appearance", description, description)], human=False)
-    prompts = CharacterReferencePromptService().compile(profiles=[p], prompt_type=T.NATURAL_LANGUAGE, roles=ROLES)
+    prompts = ReferencePromptCompiler().compile(profiles=[p], prompt_type=T.NATURAL_LANGUAGE, roles=ROLES)
     assert "head-and-shoulders" not in prompts["identity_face"]["positive"]
     for pair in prompts.values():
         assert "standing" not in pair["positive"] and "both feet" not in pair["positive"]
@@ -100,7 +100,7 @@ def test_nonhuman_characters_keep_natural_structure(description):
 
 def test_duplicates_and_empty_fields_are_omitted_and_sources_unchanged():
     p = character_profile(); p["data"]["facts"].append(deepcopy(p["data"]["facts"][4])); original = deepcopy(p)
-    result = CharacterReferencePromptService().compile(profiles=[p], prompt_type=T.NATURAL_LANGUAGE)["identity_face"]
+    result = ReferencePromptCompiler().compile(profiles=[p], prompt_type=T.NATURAL_LANGUAGE)["identity_face"]
     assert result["positive"].count("A neat low ponytail.") == 1
     assert "Style:" not in result["positive"] and "not specified" not in result["positive"]
     assert p == original
@@ -120,7 +120,7 @@ def test_long_chinese_setting_uses_only_visual_evidence():
     facts[2]["attribute"] = "hair_style"; facts[3]["attribute"] = "hair_color"
     data = ReferenceVisualData.model_validate({"human": True, "facts": facts})
     validate_data(data, source, extracted=True)
-    result = CharacterReferencePromptService().compile(profiles=[profile("character", facts)], prompt_type=T.HYBRID, roles=ROLES)
+    result = ReferencePromptCompiler().compile(profiles=[profile("character", facts)], prompt_type=T.HYBRID, roles=ROLES)
     face = result["identity_face"]["positive"]
     assert "woman in her early thirties" in face and "low ponytail" in face and "Black hair" in face
     for forbidden in ("沈砚", "第四阶", "第五阶", "结尾", "名册", "钢笔", "腕表", "门卡", "short bob", "brown hair", "taller", "later", "or "):
@@ -148,7 +148,7 @@ def test_explicit_default_is_allowed_and_selected_once():
     data = character_profile()["data"]
     hair = data["facts"][4]; hair.update(default_is_explicit=True, default_index=1, selected=1)
     p = profile("character", data["facts"])
-    prompts = CharacterReferencePromptService().compile(profiles=[p], prompt_type=T.TAG, roles=ROLES)
+    prompts = ReferencePromptCompiler().compile(profiles=[p], prompt_type=T.TAG, roles=ROLES)
     assert all("short bob" in pair["positive"] and "low ponytail" not in pair["positive"] for pair in prompts.values())
 
 
@@ -160,7 +160,7 @@ def test_same_attribute_can_have_required_and_forbidden_facts():
     data = ReferenceVisualData.model_validate({"human": True, "facts": [required, forbidden]})
     validate_data(data, {"kind": "character", "owner_id": 51,
         "fields": {"appearance": "adult man", "negative_constraints": "no minors"}}, extracted=True)
-    pairs = CharacterReferencePromptService().compile(profiles=[profile("character", [required, forbidden])],
+    pairs = ReferencePromptCompiler().compile(profiles=[profile("character", [required, forbidden])],
         prompt_type=T.NATURAL_LANGUAGE, roles=ROLES)
     for pair in pairs.values():
         assert "An adult man." in pair["positive"]
@@ -174,7 +174,7 @@ def test_visible_skin_and_neck_body_facts_are_allowed_in_face_crop(attribute):
     item["attribute"] = attribute
     validate_data(ReferenceVisualData.model_validate({"facts": [item]}),
         {"kind": "character", "fields": {"appearance": "cool skin and long neck"}}, extracted=True)
-    pair = CharacterReferencePromptService().compile(profiles=[profile("character", [item])],
+    pair = ReferencePromptCompiler().compile(profiles=[profile("character", [item])],
         prompt_type=T.NATURAL_LANGUAGE, roles=(R.IDENTITY_FACE,))["identity_face"]
     assert "Cool-toned skin" in pair["positive"]
 
@@ -201,7 +201,7 @@ def test_outfit_positive_override_preserves_same_attribute_negative_constraint()
     absent = fact("negative_constraints", "no torn coat", "A torn coat.", "clothing", VIEWS[1:], "forbidden")
     replacement = fact("garment_components_json", "green coat", "A green coat.", "clothing", VIEWS[1:])
     for item in (base_coat, absent, replacement): item["attribute"] = "torso_garment"
-    pair = CharacterReferencePromptService().compile(profiles=[profile("character", [base_coat, absent]),
+    pair = ReferencePromptCompiler().compile(profiles=[profile("character", [base_coat, absent]),
         profile("outfit", [replacement], owner_id=2)], prompt_type=T.NATURAL_LANGUAGE,
         roles=(R.IDENTITY_FULL_BODY,))["identity_full_body"]
     assert "A green coat." in pair["positive"] and "A blue coat." not in pair["positive"]

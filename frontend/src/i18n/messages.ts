@@ -303,7 +303,6 @@ export const messages = {
       kinds: {
         script: '分页脚本',
         imageSpec: '生图准备',
-        characterReference: '人物参考图',
         referenceImage: '参考图',
         imageGeneration: '漫画出图',
         consistencyEvaluation: '一致性评估',
@@ -319,7 +318,7 @@ export const messages = {
     nav: {
       outline: '故事大纲',
       scripts: '分页脚本',
-      visualBible: '画面设定',
+      visualSettings: '画面设定',
       imageSpecs: '生图准备',
       imageGeneration: '漫画出图',
     },
@@ -823,7 +822,7 @@ export const messages = {
     routeTitles: {
       outline: '故事大纲',
       scripts: '分页脚本',
-      visualBible: '画面设定',
+      visualSettings: '画面设定',
       imageSpecs: '生图准备',
       imageGeneration: '漫画出图',
       settings: '设置',
@@ -1148,7 +1147,7 @@ export const messages = {
         promoteFailed: '参考图保存失败',
       },
     },
-    visualBible: {
+    visualSettings: {
       entityLabels: {
         "character": "人物",
         "outfit": "服装",
@@ -1560,7 +1559,7 @@ export const messages = {
           retry: '分段计划校验失败，正在第 {attempt} 次重试',
           locked: '分段计划已锁定，正在生成页面脚本',
         },
-        visual_bible: {
+        visual_settings: {
           drafts_ready: '画面设定草稿已同步：{outfitCount} 个角色造型、{sceneCount} 个场景设定',
         },
         sections: {
@@ -1679,30 +1678,30 @@ export const messages = {
         batch_recovery_unsupported: '当前生图 Provider 不支持查询已提交请求，未重新提交。请人工核查原结果后另建批次。',
         batch_configuration_mismatch: '继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。',
       },
-      visual_bible: {
+      visual_settings: {
         config_not_found: '视觉配置不存在。',
         asset_not_found: '参考素材不存在。',
         image_not_found: '候选图片文件不存在。',
         asset_invalid: '参考素材文件或归属不合法。',
       },
-      character_reference: {
+      reference_generation: {
         character_not_found: '大纲角色不存在。',
-        task_not_found: '人物参考图任务不存在。',
+        task_not_found: '参考图任务不存在。',
         tool_not_found: '生图工具不存在。',
         style_not_approved: '所选风格不存在、未确认或不属于当前项目。',
         txt2img_required: '所选工具没有声明 txt2img 能力。',
         tool_invalid: '所选生图工具配置不完整。',
         candidate_count_invalid: '候选套数必须在 1–4 之间。',
-        prompts_invalid: '脸部和全身参考图 Prompt 必须完整且正向文本不能为空。',
+        prompts_invalid: '参考图 Prompt 必须完整且正向文本不能为空。',
         task_state_invalid: '当前任务状态不允许执行此操作。',
         no_image: '生图工具没有返回可用图片。',
-        partial_failure: '部分人物参考图生成失败；已完成图片会保留，可继续补生成。',
-        candidate_incomplete: '只有脸部和全身主图全部成功后才能确认可用整套。',
+        partial_failure: '部分参考图生成失败；已完成图片会保留，可继续补生成。',
+        candidate_incomplete: '所选候选参考图主图全部成功后才能确认可用整套。',
         already_approved: '该任务已经确认可用了其他候选套组。',
-        image_not_found: '人物参考图产物不存在。',
-        image_missing: '人物参考图文件缺失或不可安全读取。',
+        image_not_found: '参考图产物不存在。',
+        image_missing: '参考图文件缺失或不可安全读取。',
         invalid_image: '生图工具返回了无效或不支持的图片。',
-        runtime_interrupted: '服务重启导致人物参考图任务中断，请继续任务。',
+        runtime_interrupted: '服务重启导致参考图任务中断，请继续任务。',
       },
       consistency: {
         runtime_not_ready: 'ViStoryBench 依赖、固定权重或 CUDA 尚未就绪。',
@@ -2066,7 +2065,6 @@ export const messages = {
       kinds: {
         script: 'Page Scripts',
         imageSpec: 'Image Preparation',
-        characterReference: 'Character References',
         referenceImage: 'Reference images',
         imageGeneration: 'Comic Images',
         consistencyEvaluation: 'Consistency Evaluation',
@@ -2082,7 +2080,7 @@ export const messages = {
     nav: {
       outline: 'Story Outline',
       scripts: 'Page Scripts',
-      visualBible: 'Visual Settings',
+      visualSettings: 'Visual Settings',
       imageSpecs: 'Image Preparation',
       imageGeneration: 'Comic Images',
     },
@@ -2609,7 +2607,7 @@ export const messages = {
     routeTitles: {
       outline: 'Story Outline',
       scripts: 'Page Scripts',
-      visualBible: 'Visual Settings',
+      visualSettings: 'Visual Settings',
       imageSpecs: 'Image Preparation',
       imageGeneration: 'Comic Images',
       settings: 'Settings',
@@ -2942,7 +2940,7 @@ export const messages = {
         promoteFailed: 'Failed to promote the candidate image',
       },
     },
-    visualBible: {
+    visualSettings: {
       entityLabels: {
         "character": "Character",
         "outfit": "Outfit",
@@ -3360,7 +3358,7 @@ export const messages = {
           retry: 'Section plan validation failed. Retry {attempt}',
           locked: 'Section plan locked. Generating page scripts',
         },
-        visual_bible: {
+        visual_settings: {
           drafts_ready:
             'Visual Settings drafts synced: {outfitCount} character looks and {sceneCount} scene settings',
         },
@@ -3483,15 +3481,15 @@ export const messages = {
         batch_configuration_mismatch:
           'The tool, mode, seed strategy, and candidate count cannot change while continuing a batch.',
       },
-      visual_bible: {
+      visual_settings: {
         config_not_found: 'Visual configuration not found.',
         asset_not_found: 'Visual asset not found.',
         image_not_found: 'Candidate image file not found.',
         asset_invalid: 'The visual asset file or owner is invalid.',
       },
-      character_reference: {
+      reference_generation: {
         character_not_found: 'Outline character not found.',
-        task_not_found: 'Character reference task not found.',
+        task_not_found: 'Reference image task not found.',
         tool_not_found: 'Image generation tool not found.',
         style_not_approved:
           'The selected style is missing, unapproved, or belongs to another project.',
@@ -3499,19 +3497,19 @@ export const messages = {
         tool_invalid: 'The selected image generation tool is incomplete.',
         candidate_count_invalid: 'Candidate set count must be between 1 and 4.',
         prompts_invalid:
-          'Face and full-body character-reference prompts are required and positive prompts cannot be empty.',
+          'Reference prompts are required and positive prompts cannot be empty.',
         task_state_invalid: 'This operation is not allowed in the task’s current state.',
         no_image: 'The image generation tool returned no usable image.',
         partial_failure:
-          'Some character references failed. Completed images were retained and the task can be resumed.',
+          'Some reference images failed. Completed images were retained and the task can be resumed.',
         candidate_incomplete:
-          'Face and full-body primary images must both succeed before whole-set approval.',
+          'Primary reference images must succeed before whole-set approval.',
         already_approved: 'Another candidate set from this task has already been approved.',
-        image_not_found: 'Character reference artifact not found.',
-        image_missing: 'The character reference file is missing or cannot be read safely.',
+        image_not_found: 'Reference image artifact not found.',
+        image_missing: 'The reference image file is missing or cannot be read safely.',
         invalid_image: 'The image generation tool returned an invalid or unsupported image.',
         runtime_interrupted:
-          'A service restart interrupted character reference generation. Resume the task.',
+          'A service restart interrupted reference image generation. Resume the task.',
       },
       consistency: {
         runtime_not_ready: 'ViStoryBench dependencies, pinned weights, or CUDA are not ready.',

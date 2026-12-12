@@ -6,7 +6,7 @@ const test = require('node:test')
 const ts = require('typescript')
 
 class ApiError extends Error { constructor(message, options = {}) { super(message); Object.assign(this, options) } }
-const file = path.resolve(__dirname, '../src/api/referenceImages.ts')
+const file = path.resolve(__dirname, '../src/api/references.ts')
 const runtime = new Module(file, module)
 runtime.require = id => id === './errors' ? {
   ApiError, apiHeaders: () => ({}), normalizeBackendError: payload => payload,
@@ -39,7 +39,7 @@ test('整批一次 POST，无前端并发限制，逐项消费乱序状态和中
   try {
     await previewReferencePromptBatch(9, items, item => events.push(item), controller.signal)
     assert.equal(calls.length, 1)
-    assert.equal(calls[0][0], '/api/reference-images/projects/9/prompt-preview/batch')
+    assert.equal(calls[0][0], '/api/references/projects/9/prompt-preview/batch')
     assert.deepEqual(JSON.parse(calls[0][1].body).items, items)
     assert.equal(calls[0][1].signal, controller.signal)
     assert.deepEqual(events.map(event => [event.index, event.status]), [[7, 'running'], [7, 'succeeded'], [3, 'failed']])

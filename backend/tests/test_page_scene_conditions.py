@@ -16,7 +16,7 @@ from backend.models.enums import PageScriptReviewStatus, ScriptGenerationMode, S
 from backend.models.scene_conditions import page_scene_conditions
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-from backend.services.reference_subject_service import ReferenceSubjectService
+from backend.services.references.catalog import ReferenceSubjectService
 from backend.services.script_service import ScriptService
 from backend.tests.test_page_visual_context import context_service, _context, _stream
 

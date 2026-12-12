@@ -149,7 +149,7 @@ async function prepare(query, { language: value } = {}) {
     assert.equal(await page.getByRole('button', { name: '新增生图工具', exact: true }).count(), 0)
     assert.equal(await page.getByRole('tab', { name: '生图工具', exact: true }).count(), 0)
     assert.equal(await page.getByText('严格', { exact: true }).count(), 0)
-    await open(`/visual-bible?${query}&tab=references`)
+    await open(`/visual-settings?${query}&tab=references`)
     assert.equal(await page.getByRole('link', { name: '管理工具', exact: true }).getAttribute('href'), '/settings?tab=image-tools')
     await page.getByRole('button', { name: '批量生成', exact: true }).click()
     const batchDialog = page.getByRole('dialog', { name: '批量生成', exact: true })
@@ -224,13 +224,13 @@ async function prepare(query, { language: value } = {}) {
     assert.ok(frozen.prompt.negative.includes('避免'))
   })
   await check('编辑造型保存并应用，一次批准并绑定', async () => {
-    await open(`/visual-bible?${query}&tab=assignments`)
+    await open(`/visual-settings?${query}&tab=assignments`)
     await page.getByRole('button', { name: '复制并修改', exact: true }).first().click()
     const dialog = page.getByRole('dialog', { name: '复制并修改', exact: true })
     await dialog.locator('.el-form-item').filter({ hasText: '名称' }).locator('input').fill('E2E green outfit')
     await dialog.getByRole('button', { name: '保存并应用', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
-    const outfits = await (await fetch(`${backend}/api/visual-bible/projects/${fixture.project_id}/outfits`)).json()
+    const outfits = await (await fetch(`${backend}/api/visual-settings/projects/${fixture.project_id}/outfits`)).json()
     assert.equal(outfits[0].name, 'E2E green outfit')
     assert.equal(outfits[0].status, 'approved')
     const characters = (await (await fetch(`${backend}/api/scripts/tasks/${fixture.task_id}/characters`)).json()).items
@@ -243,7 +243,7 @@ async function prepare(query, { language: value } = {}) {
     let dialog = page.getByRole('dialog', { name: '复制并修改', exact: true })
     await dialog.getByRole('button', { name: '保存并应用', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
-    const url = `${backend}/api/visual-bible/projects/${fixture.project_id}/scene-versions`
+    const url = `${backend}/api/visual-settings/projects/${fixture.project_id}/scene-versions`
     const approved = (await (await fetch(url)).json())[0]
     assert.equal(approved.status, 'approved')
     await page.getByRole('button', { name: '复制并修改', exact: true }).first().click()

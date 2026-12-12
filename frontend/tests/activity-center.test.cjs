@@ -20,13 +20,13 @@ function loadTs(file, imports = {}, globals = {}) {
   return exports
 }
 const helpers = loadTs('utils/workspaceActivity.ts')
-const activity = (overrides = {}) => ({ id: 'reference-7', kind: 'characterReference', label: 'Hero',
-  status: 'running', progress: 30, route: '/visual-bible?tab=references', projectId: 1,
+const activity = (overrides = {}) => ({ id: 'reference-7', kind: 'referenceImage', label: 'Hero',
+  status: 'running', progress: 30, route: '/visual-settings?tab=references', projectId: 1,
   characterId: 4, referenceTaskId: 7, updatedAt: '2026-10-01T00:00:00Z', ...overrides })
 
 test('activity deep link restores project A and exact character/task from project B', () => {
   const result = new URL(helpers.activityRoute(activity()), 'http://local')
-  assert.equal(result.pathname, '/visual-bible')
+  assert.equal(result.pathname, '/visual-settings')
   assert.equal(result.searchParams.get('project_id'), '1')
   assert.equal(result.searchParams.get('character_id'), '4')
   assert.equal(result.searchParams.get('reference_task_id'), '7')
@@ -54,8 +54,7 @@ function storeWith(queries = {}, stored = []) {
   const imports = {
     '@/utils/workspaceActivity': helpers,
     '@/api/scripts': { getScriptTask: queries.getScriptTask ?? fallback },
-    '@/api/characterReference': { getCharacterReferenceTask: queries.getCharacterReferenceTask ?? fallback },
-    '@/api/referenceImages': { getReferenceImageTask: queries.getReferenceImageTask ?? fallback },
+    '@/api/references': { getReferenceTask: queries.getReferenceTask ?? fallback },
     '@/api/imageGeneration': { listGenerationBatches: queries.listGenerationBatches ?? fallback },
     '@/api/imageSpecs': { listImageSpecCompilations: queries.listImageSpecCompilations ?? fallback },
     '@/api/consistencyEvaluation': { getConsistencyEvaluation: queries.getConsistencyEvaluation ?? fallback },
@@ -65,7 +64,7 @@ function storeWith(queries = {}, stored = []) {
   } }).useActivityCenterStore()
 }
 test('opening the center refreshes a reference task that completed while away', async () => {
-  const store = storeWith({ getCharacterReferenceTask: async (id) => {
+  const store = storeWith({ getReferenceTask: async (id) => {
     assert.equal(id, 7)
     return { id, project_id: 1, status: 'succeeded', progress: { completed: 3, total: 3 }, updated_at: '2026-10-01T01:00:00Z' }
   } }, [activity()])
@@ -81,19 +80,19 @@ test('scene reference activity restores its own project and subject and refreshe
   assert.equal(url.searchParams.get('reference_subject_id'), '18')
   assert.equal(url.searchParams.get('entity_type'), 'scene')
   assert.equal(url.searchParams.get('reference_task_kind'), 'referenceImage')
-  const store = storeWith({ getReferenceImageTask: async () => ({ project_id: 1, reference_subject_id: 18, status: 'succeeded', progress: { completed: 2, total: 2 }, updated_at: '2026-10-01T01:00:00Z' }) }, [sceneActivity])
+  const store = storeWith({ getReferenceTask: async () => ({ project_id: 1, reference_subject_id: 18, status: 'succeeded', progress: { completed: 2, total: 2 }, updated_at: '2026-10-01T01:00:00Z' }) }, [sceneActivity])
   await store.refreshActivities()
   assert.equal(store.activities.value[0].status, 'succeeded')
 })
 test('refresh never replaces a newer stream update or a foreign project snapshot', async () => {
   let resolve
-  const store = storeWith({ getCharacterReferenceTask: () => new Promise((r) => { resolve = r }) }, [activity()])
+  const store = storeWith({ getReferenceTask: () => new Promise((r) => { resolve = r }) }, [activity()])
   const refreshing = store.refreshActivities()
   store.upsertActivity(activity({ status: 'succeeded', progress: 100, updatedAt: '2026-10-01T02:00:00Z' }))
   resolve({ project_id: 1, status: 'running', progress: { total: 3, completed: 1 }, updated_at: '2026-10-01T01:00:00Z' })
   await refreshing
   assert.equal(store.activities.value[0].status, 'succeeded')
-  const foreign = storeWith({ getCharacterReferenceTask: async () => ({ project_id: 2, status: 'succeeded' }) }, [activity()])
+  const foreign = storeWith({ getReferenceTask: async () => ({ project_id: 2, status: 'succeeded' }) }, [activity()])
   await foreign.refreshActivities()
   assert.equal(foreign.activities.value[0].status, 'running')
   assert.equal(foreign.activities.value[0].refreshFailed, true)

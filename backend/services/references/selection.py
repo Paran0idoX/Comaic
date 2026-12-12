@@ -75,6 +75,7 @@ class ReferenceSelectionService:
             "items": [], "omitted": [], "fallbacks": [], "warnings": [],
         }
         plans = {item["character_key"]: item for item in shot_plan.get("subjects", [])}
+
         def character_order(key: str) -> tuple[int, str]:
             return int(plans.get(key, {}).get("depth_order") or 0), key
 
@@ -88,7 +89,6 @@ class ReferenceSelectionService:
             framing = cls.normalize_framing(subject, shot_plan.get("camera") or {})
             framing_role = {
                 SubjectReferenceFraming.FACE: VisualAssetRole.IDENTITY_FACE.value,
-                # 半身仍是合法漫画镜头范围，参考身份与造型改用全身图。
                 SubjectReferenceFraming.HALF_BODY: VisualAssetRole.IDENTITY_FULL_BODY.value,
                 SubjectReferenceFraming.FULL_BODY: VisualAssetRole.IDENTITY_FULL_BODY.value,
                 SubjectReferenceFraming.UNKNOWN: VisualAssetRole.IDENTITY_FULL_BODY.value,
@@ -106,7 +106,7 @@ class ReferenceSelectionService:
                     cls._omit(result, asset, owner, "reference.selection.outfit_mismatch")
                 else:
                     usable.append(asset)
-            # 先按已约定视角回退表匹配，再按确认版本/id取最新；衣服归属不明确不会改变回退表。
+
             def rank(asset: dict[str, Any]) -> tuple[int, int, int]:
                 role = asset["role"]
                 score = ROLE_FALLBACKS[wanted].index(role)
@@ -181,7 +181,6 @@ class ReferenceSelectionService:
         visible = set((shot_plan.get("scene") or {}).get("visible_prop_keys", []))
         for subject in shot_plan.get("subjects", []):
             visible.update(subject.get("visible_prop_keys", []))
-        # 旧 ShotPlan 没有显式可见列表，只对确实存在于目录的持有物做兼容回退。
         if "visible_prop_keys" not in (shot_plan.get("scene") or {}) and not any("visible_prop_keys" in item for item in shot_plan.get("subjects", [])):
             visible.update(key for character in snapshot.get("characters", []) for key in character.get("held_props", []) if key in props)
         for key in sorted(visible):
@@ -199,7 +198,7 @@ class ReferenceSelectionService:
                         cls._omit(result, asset, owner, "reference.selection.not_needed")
             else:
                 cls._warning(result, "image_spec.prop_asset_missing", owner)
-        # 所有主人物图先于辅助图，使容量有限时仍有机会覆盖本页每个人物。
+
         def input_order(item: dict[str, Any]) -> tuple[Any, ...]:
             category = item["owner"]["category"]
             if category == VisualEntityType.CHARACTER.value:

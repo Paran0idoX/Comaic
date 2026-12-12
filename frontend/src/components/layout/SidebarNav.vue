@@ -41,10 +41,10 @@ const activePath = computed(() => route.path)
         <el-icon><Tickets /></el-icon>
         <span>{{ t('nav.scripts') }}</span>
       </el-menu-item>
-      <el-menu-item index="/visual-bible">
+      <el-menu-item index="/visual-settings">
         <span class="sidebar-nav__step">3</span>
         <el-icon><Collection /></el-icon>
-        <span>{{ t('nav.visualBible') }}</span>
+        <span>{{ t('nav.visualSettings') }}</span>
       </el-menu-item>
       <el-menu-item index="/image-specs">
         <span class="sidebar-nav__step">4</span>

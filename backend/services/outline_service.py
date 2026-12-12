@@ -3,7 +3,7 @@ from uuid import uuid4
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
 from backend.llm_clients.factory import get_active_chat_config_snapshot
-from backend.models.comic import ComicProject, OutlineCharacter, OutlineVersion, Session
+from backend.models.comic import ComicProject, ConversationSession, OutlineCharacter, OutlineVersion
 from backend.models.enums import OutlineVersionStatus, SessionPurpose
 from backend.repositories.comic_repository import ComicRepository
 
@@ -16,7 +16,7 @@ class OutlineService:
 
         self.repository = repository
 
-    def create_outline_session(self, *, project_id: int) -> Session:
+    def create_outline_session(self, *, project_id: int) -> ConversationSession:
         """为项目创建大纲业务会话，并生成 LangGraph 使用的 thread_id。"""
 
         self._get_project(project_id)
@@ -26,7 +26,7 @@ class OutlineService:
             purpose=SessionPurpose.OUTLINE,
         )
 
-    def get_or_create_outline_session(self, *, project_id: int) -> Session:
+    def get_or_create_outline_session(self, *, project_id: int) -> ConversationSession:
         """复用项目最近的大纲会话；没有会话时再创建新的会话。"""
 
         self._get_project(project_id)

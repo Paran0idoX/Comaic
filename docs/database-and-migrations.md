@@ -8,7 +8,7 @@
 
 ### 项目、会话与大纲
 - `comic_project`：项目标题与时间戳。**不保存**状态、总页数、prompt、大纲文本或 `thread_id`。
-- `session`：通用业务会话，通过 `purpose` 区分场景，以 `thread_id` 关联 LangGraph `AsyncSqliteSaver` 记忆。
+- `conversation_session`：通用业务会话，通过 `purpose` 区分场景，以 `thread_id` 关联 LangGraph Checkpointer 记忆。
 - `outline_version`：大纲版本快照，归属具体会话（每会话仅保留最近 5 个版本）。
 - `outline_character`：大纲级角色基准设定（名称、身份、背景、固定样貌、禁止改写项及默认造型）。
 
@@ -26,7 +26,7 @@
 - `reference_subject`：场景与物品的参考对象目录。
 - `visual_asset`：独立参考原图资产与元数据（类别、用途、适用范围、SHA256、审批状态等）。
 - `reference_visual_profile`：参考图缓存的英文视觉摘要（cached visual summary）。
-- `character_reference_generation_task` / `character_reference_generation_run` / `character_reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图。
+- `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图。
 - `style_profile`：历史画风表（只读审计，新准备不再消费）。
 
 ### 生图准备（ImageSpec）
@@ -54,7 +54,7 @@
 
 ## 3. Alembic 迁移规范（SQLite）
 
-应用启动调用 `init_db()` 时，会通过 [`backend/migrations/bootstrap.py`](../backend/migrations/bootstrap.py) 自动执行 `alembic upgrade head`（对受支持的旧未纳管库会先通过 SQLite backup API 生成 `.pre-alembic-*.bak` 备份再打上 `0001_baseline`）。
+应用启动调用 `init_db()` 时，会通过 [`backend/migrations/bootstrap.py`](../backend/migrations/bootstrap.py) 自动执行 `alembic upgrade head`（初始基线为 `0001_initial`）。
 
 ### 改动表结构时的必做步骤
 

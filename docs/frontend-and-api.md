@@ -10,7 +10,7 @@ frontend/src/
 ├── components/   # 布局壳 AppShell/SidebarNav/TopBar 与可复用业务组件/弹窗
 ├── composables/  # 复用组合式函数（如 usePromptLanguage.ts）
 ├── i18n/         # messages.ts 中英文 UI 文案与进度时间线文案
-├── router/       # index.ts 路由定义（/outline /scripts /visual-bible /image-specs /image-generation /settings）
+├── router/       # index.ts 路由定义（/outline /scripts /visual-settings /image-specs /image-generation /settings）
 ├── stores/       # Pinia 全局状态（projectContext.ts 当前项目上下文、activityCenter.ts 后台任务中心）
 ├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动流工具
 └── views/        # 6 大工作台视图 + ProjectListView.vue

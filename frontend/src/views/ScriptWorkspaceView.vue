@@ -2006,7 +2006,7 @@ onDeactivated(() => {
                   </span>
                 </template>
                 <details class="script-technical-details">
-                  <summary>{{ t('visualBible.review.technicalDetails') }}</summary>
+                  <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
                   <p>{{ t('scripts.visual.characterKeys') }} · {{ group.character_key }}</p>
                 </details>
                 <article
@@ -2031,7 +2031,7 @@ onDeactivated(() => {
                 <strong>{{ scene.name }}</strong>
                 <p>{{ scene.environment_details }}</p>
                 <details class="script-technical-details">
-                  <summary>{{ t('visualBible.review.technicalDetails') }}</summary>
+                  <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
                   <p>{{ t('scripts.visual.sceneKey') }} · {{ scene.scene_key }}</p>
                 </details>
               </article>
@@ -2127,7 +2127,7 @@ onDeactivated(() => {
           <p>{{ selectedPage.dialogue }}</p>
         </section>
         <details :key="selectedPage.id" class="script-technical-details">
-          <summary>{{ t('visualBible.review.technicalDetails') }}</summary>
+          <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
           <section class="script-detail__block">
             <strong>{{ t('scripts.visual.sceneKey') }}</strong>
             <p>{{ selectedPage.scene_key || '-' }}</p>

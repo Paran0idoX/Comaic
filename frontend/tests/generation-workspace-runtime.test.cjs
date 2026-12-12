@@ -91,9 +91,8 @@ const harness = (kind = 'image', query = {}) => {
     } },
     '@/api/imageGeneration': imageApi,
     '@/api/imageSpecs': specApi,
-    '@/api/characterReference': {},
-    '@/api/referenceImages': {},
-    '@/api/visualBible': { listStyles: async (projectId) => [{ id: projectId * 10, name: '画风', status: 'approved' }, { id: projectId * 10 + 1, name: '草稿', status: 'draft' }] },
+    '@/api/references': {},
+    '@/api/visualSettings': { listStyles: async (projectId) => [{ id: projectId * 10, name: '画风', status: 'approved' }, { id: projectId * 10 + 1, name: '草稿', status: 'draft' }] },
     '@/api/consistencyEvaluation': consistencyApi,
     '@/utils/datetime': { formatLocalNowTime: () => '' },
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
@@ -713,7 +712,7 @@ test('继续生成提交所选历史批次，离页期间完成仍保存准确�
     const continuing = h.state.continueBatch(); await h.flush()
     assert.deepEqual(h.continued, [111])
     h.lifecycle.unmounted()
-    h.route.path = '/visual-bible'; h.route.query = { project_id: '2' }
+    h.route.path = '/visual-settings'; h.route.query = { project_id: '2' }
     h.selectedProjectId.value = 2
     h.callbacks.onEvent('image', { id: 901, page_id: 110, page_no: 1 }); await h.flush()
     h.batches.find((item) => item.id === 111).status = 'succeeded'
@@ -722,7 +721,7 @@ test('继续生成提交所选历史批次，离页期间完成仍保存准确�
     assert.equal(activity.status, 'succeeded')
     assert.equal(activity.projectId, 1)
     assert.equal(activity.batchId, 111)
-    assert.equal(h.route.path, '/visual-bible')
+    assert.equal(h.route.path, '/visual-settings')
   } finally { h.close() }
 })
 

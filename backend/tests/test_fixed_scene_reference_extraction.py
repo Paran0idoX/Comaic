@@ -9,8 +9,8 @@ from pydantic import ValidationError
 from backend.agents.reference_visual_agent import ReferenceVisualAgent
 from backend.models.enums import ImagePromptType, VisualAssetRole
 from backend.models.reference_visual import FixedSceneVisualExtraction, ReferenceVisualExtraction
-from backend.services.reference_visual_profile_service import validate_data, validate_extraction
-from backend.services.reference_visual_prompt_compiler import ReferenceVisualPromptCompiler
+from backend.services.references.profiles import validate_data, validate_extraction
+from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.tests.reference_visual_fakes import fact, profile
 
 
@@ -42,7 +42,7 @@ def test_fixed_details_and_real_exclusions_compile_without_page_conditions(scene
     """灯具与旧刻痕保留，定义范围说明不进入任何正负 Prompt。"""
     result = FixedSceneVisualExtraction.model_validate(scene_output())
     validate_extraction(result, [scene_source])
-    pair = ReferenceVisualPromptCompiler().compile(
+    pair = ReferencePromptCompiler().compile(
         profiles=[profile("scene_subject", result.profiles[0].data.model_dump(mode="json")["facts"], human=False)],
         roles=[VisualAssetRole.SCENE_MASTER], prompt_type=prompt_type)["scene_master"]
     assert "Carved marks" in pair["positive"]

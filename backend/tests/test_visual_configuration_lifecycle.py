@@ -11,10 +11,10 @@ from backend.i18n.errors import AppError
 from backend.models.comic import OutfitVariant, SceneVisualVersion, ScriptCharacter, ScriptScene
 from backend.models.enums import ApprovalStatus, VisualEntityType
 from backend.repositories.comic_repository import ComicRepository
-from backend.repositories.visual_bible_repository import VisualBibleRepository
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.services.script_service import ScriptService
-from backend.services.visual_bible_service import VisualBibleService
-from backend.tests.test_visual_bible_service import (
+from backend.services.visual_settings_service import VisualSettingsService
+from backend.tests.test_visual_settings_service import (
     _session, _seed_script_context, _scene_payload, _character_payload,
 )
 
@@ -27,7 +27,7 @@ def context():
         task_id=task.id, section_id=section.id, outline_version_id=outline.id,
         scenes=[_scene_payload()], characters=[_character_payload()],
     )
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     yield session, project, task, section, service
     session.close()
 
@@ -113,28 +113,28 @@ def test_approved_versions_archive_and_cannot_be_deleted(context, kind, model, b
 
 
 def test_delete_api_is_idempotent_and_rejects_status_resurrection(context):
-    from backend.api import visual_bible
+    from backend.api import visual_settings
     from backend.db.session import get_session_factory
     session, project, _, _, _ = context
     @contextmanager
     def session_scope():
         yield session
     app = FastAPI()
-    app.include_router(visual_bible.router)
+    app.include_router(visual_settings.router)
     app.dependency_overrides[get_session_factory] = lambda: session_scope
     with TestClient(app) as client:
         item = session.scalar(select(OutfitVariant))
-        url = f"/api/visual-bible/configurations/outfit/{item.id}"
+        url = f"/api/visual-settings/configurations/outfit/{item.id}"
         assert client.get(url + "/usage").json()["binding_count"] == 1
         assert client.delete(url).status_code == 200
         assert client.delete(url).status_code == 200
-        assert client.get(f"/api/visual-bible/projects/{project.id}/outfits").json() == []
+        assert client.get(f"/api/visual-settings/projects/{project.id}/outfits").json() == []
         error = client.post(url + "/status", json={"status": "approved"}, headers={"X-Locale": "en"})
         assert error.status_code == 409
         assert error.json()["detail"]["code"] == "visual.configuration_deleted"
         assert client.post(url + "/status", json={"status": "deleted"}).status_code == 422
-        assert client.delete("/api/visual-bible/configurations/style/1").status_code == 422
-        assert client.delete("/api/visual-bible/configurations/scene/999").status_code == 404
+        assert client.delete("/api/visual-settings/configurations/style/1").status_code == 422
+        assert client.delete("/api/visual-settings/configurations/scene/999").status_code == 404
 
 
 def test_deleting_shared_outfit_clears_bindings_in_other_tasks(context):

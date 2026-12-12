@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Check, ZoomIn } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
-import type { ReferenceCategory, ReferenceImageTask } from '@/api/referenceImages'
+import type { ReferenceCategory, ReferenceTask } from '@/api/references'
 import type { QuickReferenceImage, ReferenceOwner } from './referenceLibrary'
 
 // 对象与图片选择由素材库统一维护；弹窗只处理预览和用户操作。
@@ -16,7 +16,7 @@ const props = defineProps<{
   sceneScopeOptions: Array<{ id: number; label: string }>
   outfitScope: number
   outfitScopeOptions: Array<{ id: number; label: string; approvedCount: number }>
-  tasks: ReferenceImageTask[]
+  tasks: ReferenceTask[]
   taskId: number | null
   candidates: QuickReferenceImage[]
   assets: QuickReferenceImage[]
@@ -48,8 +48,8 @@ const sections = computed(() => [
 ])
 const locked = computed(() => props.busy || props.loading)
 const outfitIndex = computed(() => [0, ...props.outfitScopeOptions.map(option => option.id)].indexOf(props.outfitScope))
-const taskLabel = (task: ReferenceImageTask) => {
-  const label = `#${task.id} · ${task.tool_name} · ${t(`visualBible.references.status.${task.status}`)}`
+const taskLabel = (task: ReferenceTask) => {
+  const label = `#${task.id} · ${task.tool_name} · ${t(`visualSettings.references.status.${task.status}`)}`
   if (props.category !== 'character') return label
   const applicability = task.selected_roles.some(role => role !== 'identity_face')
     ? props.outfitScopeOptions.find(option => option.id === task.outfit_variant_id)?.label || t('referenceLibrary.anyOutfit')
@@ -177,7 +177,7 @@ watch(
         v-if="unavailable"
         type="warning"
         :closable="false"
-        :title="t('visualBible.errors.targetUnavailable')"
+        :title="t('visualSettings.errors.targetUnavailable')"
       />
       <el-empty
         v-else-if="candidates.length + assets.length === 0"
@@ -218,7 +218,7 @@ watch(
                   lazy
                 />
                 <div v-else class="quick-placeholder">
-                  {{ t('visualBible.assets.noLocalPreview') }}
+                  {{ t('visualSettings.assets.noLocalPreview') }}
                 </div>
                 <el-button
                   v-if="!image.approved"
@@ -231,7 +231,7 @@ watch(
                   @click.stop="emit('confirm', image.key)"
                   @keydown.stop
                 >
-                  {{ t('visualBible.approve') }}
+                  {{ t('visualSettings.approve') }}
                 </el-button>
               </div>
               <strong>{{ image.label }}</strong>
@@ -240,7 +240,7 @@ watch(
               }}</span>
               <div class="quick-image-actions">
                 <el-tag :type="image.approved ? 'success' : 'info'">{{
-                  t(image.approved ? 'visualBible.status.approved' : 'visualBible.status.draft')
+                  t(image.approved ? 'visualSettings.status.approved' : 'visualSettings.status.draft')
                 }}</el-tag>
                 <el-button
                   v-if="image.imageUrl"

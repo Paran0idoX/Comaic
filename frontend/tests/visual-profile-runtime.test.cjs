@@ -19,7 +19,7 @@ const harness = () => {
   const api = { updateVisualProfile: async profile => { updates.push(JSON.parse(JSON.stringify(profile))); return { ...profile, revision: profile.revision + 1 } } }
   const stubs = { vue, '@/components/workspace/InfoTip.vue': {},
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
-    'element-plus': { ElMessage: { error: error => errors.push(error) } }, '@/api/errors': { apiErrorMessage: error => error.message }, '@/api/referenceImages': api }
+    'element-plus': { ElMessage: { error: error => errors.push(error) } }, '@/api/errors': { apiErrorMessage: error => error.message }, '@/api/references': api }
   const runtime = new Module(file, module); runtime.require = id => Object.hasOwn(stubs, id) ? stubs[id] : require(id); runtime._compile(compiled, file)
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...event) => events.push(event), expose() {} }))

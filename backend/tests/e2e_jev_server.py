@@ -25,7 +25,7 @@ import uvicorn
 from sqlalchemy import select
 from backend.main import app
 from backend.db.session import init_db, session_scope
-from backend.models.comic import ComicProject, Session, OutlineVersion, OutlineCharacter, ScriptGenerationTask
+from backend.models.comic import ComicProject, ConversationSession, OutlineVersion, OutlineCharacter, ScriptGenerationTask
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.decision_clients.jev import JevClient
@@ -159,7 +159,7 @@ with session_scope() as db:
     project = ComicProject(title="Jev 合成验收")
     db.add(project)
     db.flush()
-    conversation = Session(project_id=project.id, thread_id="jev-e2e-synthetic")
+    conversation = ConversationSession(project_id=project.id, thread_id="jev-e2e-synthetic")
     db.add(conversation)
     db.flush()
     outline = OutlineVersion(project_id=project.id, session_id=conversation.id, version_no=1,

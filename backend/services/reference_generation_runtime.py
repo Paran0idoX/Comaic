@@ -1,4 +1,4 @@
-"""串行执行人物参考图任务，避免同一进程并发挤占本地 Renderer。"""
+"""串行执行参考图生成任务，避免同一进程并发挤占本地 Renderer。"""
 
 from __future__ import annotations
 
@@ -8,16 +8,16 @@ from queue import Queue
 import threading
 
 from backend.db.session import session_scope
-from backend.repositories.character_reference_repository import (
-    CharacterReferenceRepository,
+from backend.repositories.reference_generation_repository import (
+    ReferenceGenerationRepository,
 )
-from backend.services.reference_image_service import ReferenceImageService
+from backend.services.references.generation_service import ReferenceGenerationService
 
 
 logger = logging.getLogger(__name__)
 
 
-class CharacterReferenceRuntime:
+class ReferenceGenerationRuntime:
     """进程内串行队列；任务、Prompt 和进度始终以数据库为准。"""
 
     def __init__(self) -> None:
@@ -32,18 +32,18 @@ class CharacterReferenceRuntime:
                 return
             self._thread = threading.Thread(
                 target=self._worker,
-                name="comaic-character-reference-generation",
+                name="comaic-reference-generation",
                 daemon=True,
             )
             self._thread.start()
         # 数据库初始化先于 runtime.start；恢复 pending 不会自动恢复失败或暂停任务。
         try:
             with session_scope() as session:
-                pending_ids = CharacterReferenceRepository(
+                pending_ids = ReferenceGenerationRepository(
                     session
                 ).list_pending_task_ids()
         except Exception:  # noqa: BLE001 - 恢复失败不能阻止应用启动
-            logger.exception("Failed to restore pending character reference tasks")
+            logger.exception("Failed to restore pending reference generation tasks")
             return
         for task_id in pending_ids:
             self.submit(task_id)
@@ -73,13 +73,13 @@ class CharacterReferenceRuntime:
             try:
                 with session_scope() as session:
                     asyncio.run(
-                        ReferenceImageService(
-                            CharacterReferenceRepository(session)
+                        ReferenceGenerationService(
+                            ReferenceGenerationRepository(session)
                         ).run_task(task_id)
                     )
             except Exception:  # noqa: BLE001 - 单个任务不能终止后台队列
                 logger.exception(
-                    "Character reference worker crashed task_id=%s", task_id
+                    "Reference generation worker crashed task_id=%s", task_id
                 )
             finally:
                 with self._lock:
@@ -87,4 +87,4 @@ class CharacterReferenceRuntime:
                 self._queue.task_done()
 
 
-character_reference_runtime = CharacterReferenceRuntime()
+reference_generation_runtime = ReferenceGenerationRuntime()

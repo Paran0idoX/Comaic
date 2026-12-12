@@ -1,5 +1,5 @@
-import type { ReferenceCategory, ReferenceRole } from '@/api/referenceImages'
-import type { OutfitVariant, VisualAsset } from '@/api/visualBible'
+import type { ReferenceCategory, ReferenceRole } from '@/api/references'
+import type { OutfitVariant, VisualAsset } from '@/api/visualSettings'
 
 /** 同名服装可能拥有不同配件；选择时展示差异，不按名称合并独立造型。 */
 export const outfitLabel = (outfit: OutfitVariant): string =>
@@ -55,7 +55,7 @@ export const autoFaceAsset = (assets: VisualAsset[], owner: ReferenceOwner, proj
   ownerAssets(assets, owner, projectId).find(asset => asset.role === 'identity_face' && asset.status === 'approved' && Boolean(asset.local_path)) ?? null
 
 export const assetImageUrl = (asset: VisualAsset): string | null =>
-  asset.local_path ? `/api/visual-bible/assets/${asset.id}/file` : null
+  asset.local_path ? `/api/visual-settings/assets/${asset.id}/file` : null
 
 export const validReferenceRoles = (category: ReferenceCategory, roles: ReferenceRole[]): ReferenceRole[] =>
   REFERENCE_ROLES[category].filter(role => roles.includes(role))

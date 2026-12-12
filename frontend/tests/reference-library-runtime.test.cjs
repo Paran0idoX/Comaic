@@ -28,19 +28,19 @@ const referenceTask = (id, subjectId, overrides = {}) => {
 const harness = (query = {}) => {
   const props = vue.reactive({ projectId: 1, scriptTaskId: null, characters: [{ id: 11, label: '林夏' }], outfits: [{ id: 51, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'] }],
     scenes: [{ id: 71, name: '脚本场景', reference_subject_id: null }], assets: [asset(1)], tools: [{ id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, capabilities: { features: ['txt2img'] } }, { id: 2, provider: 'openai_images_compatible', name: '图片工具', capabilities: { features: ['txt2img', 'img2img'], reference_images: { max_images: 3, transport: 'multipart' } } }] })
-  const route = vue.reactive({ path: '/visual-bible', query: { project_id: '1', ...query } })
+  const route = vue.reactive({ path: '/visual-settings', query: { project_id: '1', ...query } })
   const lifecycle = {}; const events = []; const calls = { upload: [], previews: [], created: [], approved: [], assetStatuses: [], subjects: [], bindings: [], watchers: new Map(), stopped: [] }
   let held = null; let taskList = []; const subjects = [subject(21), subject(22, 'prop')]
   const api = {
     visualProfileRefs: profiles => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
     listReferenceCategories: async () => Object.entries(roles).map(([entity_type, values]) => ({ entity_type, roles: values.map(role => ({ role, label_key: role })) })),
     listReferenceSubjects: async id => held?.projectId === id ? held.promise : subjects.filter(item => item.project_id === id),
-    listReferenceImageTasks: async () => taskList,
+    listReferenceTasks: async () => taskList,
     createReferenceSubject: async (projectId, payload) => { const result = { ...payload, id: 31, project_id: projectId, key: 'created' }; calls.subjects.push(result); subjects.push(result); return result },
     updateReferenceSubject: async (id, payload) => ({ ...subject(id), ...payload }),
     bindSceneReferenceSubject: async (sceneId, subjectId) => { calls.bindings.push({ sceneId, subjectId }); return {} },
     previewReferencePrompts: async (projectId, payload) => { calls.previews.push({ projectId, payload }); return { visual_profiles: [{ id: 1, revision: 1, source_hash: 'a'.repeat(64), kind: 'character', project_id: 1, owner_id: 11, format_version: 1, data: { human: true, facts: [] } }], prompts: Object.fromEntries(payload.roles.map(role => [role, { positive: `生成 ${role}`, negative: '不要拼图' }])) } },
-    createReferenceImageTask: async (projectId, payload) => { calls.created.push({ projectId, payload }); const task = { ...payload, id: 100, project_id: projectId, status: 'succeeded', updated_at: '2026-10-01', progress: { total: 1, completed: 1 }, candidates: [] }; taskList = [task]; return task },
+    createReferenceTask: async (projectId, payload) => { calls.created.push({ projectId, payload }); const task = { ...payload, id: 100, project_id: projectId, status: 'succeeded', updated_at: '2026-10-01', progress: { total: 1, completed: 1 }, candidates: [] }; taskList = [task]; return task },
     approveReferenceImage: async imageId => {
       calls.approved.push(imageId)
       for (const task of taskList) for (const candidate of task.candidates || []) for (const [role, run] of Object.entries(candidate.roles)) {
@@ -53,7 +53,7 @@ const harness = (query = {}) => {
       }
       return asset(imageId)
     },
-    watchReferenceImageTask: (id, callbacks) => { calls.watchers.set(id, callbacks); return () => calls.stopped.push(id) },
+    watchReferenceTask: (id, callbacks) => { calls.watchers.set(id, callbacks); return () => calls.stopped.push(id) },
   }
   const visualApi = { uploadVisualAsset: async (projectId, form) => { calls.upload.push({ projectId, form }); return asset(99) },
     setVisualAssetStatus: async (id, status) => { calls.assetStatuses.push({ id, status }); return { ...(props.assets.find(item => item.id === id) || asset(id)), status } } }
@@ -63,8 +63,8 @@ const harness = (query = {}) => {
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     'vue-router': { useRoute: () => route, useRouter: () => ({ replace: async next => { route.query = { ...next.query } } }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async () => {} } }, '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_error, _t, fallback) => fallback }, '@/api/referenceImages': api,
-    '@/api/visualBible': visualApi,
+    '@/api/errors': { apiErrorMessage: (_error, _t, fallback) => fallback }, '@/api/references': api,
+    '@/api/visualSettings': visualApi,
     './referenceLibrary': helper.exports,
     './ReferenceBatchGenerator.vue': {}, './ReferenceQuickPicker.vue': {}, './VisualProfileEditor.vue': {},
   }

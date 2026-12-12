@@ -17,7 +17,7 @@ from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.i18n.errors import AppError
 from backend.tests.script_review_mock import assessment_page
 from backend.api import settings as settings_api
-from backend.models.comic import (AppSettings, JevConfig, LLMConfig, ComicProject, Session, OutlineVersion,
+from backend.models.comic import (AppSettings, JevConfig, LLMConfig, ComicProject, ConversationSession, OutlineVersion,
     OutlineCharacter, ScriptGenerationTask, ScriptSection, ScriptScene, ScriptCharacter, ComicPage)
 from backend.db.base import Base
 from backend.db.engine import reset_engine
@@ -64,7 +64,7 @@ def seed_page(sessions):
     ctx = review_context()
     with sessions() as db:
         project = ComicProject(title="合成试审"); db.add(project); db.flush()
-        conversation = Session(project_id=project.id, thread_id="rule-trial"); db.add(conversation); db.flush()
+        conversation = ConversationSession(project_id=project.id, thread_id="rule-trial"); db.add(conversation); db.flush()
         outline = OutlineVersion(project_id=project.id, session_id=conversation.id, version_no=1,
                                  content=ctx["outline"], confirmed_at=utc_now()); db.add(outline); db.flush()
         baseline = OutlineCharacter(outline_version_id=outline.id, **ctx["outline_characters"][0]); db.add(baseline); db.flush()

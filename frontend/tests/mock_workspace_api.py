@@ -141,7 +141,7 @@ def planned_references():
 
 def mock_comic_image(page_id):
     return dict(id=page_id+9000, page_id=page_id, generation_run_id=1901, artifact_index=1,
-        image_url="/api/visual-bible/assets/1200/file", local_path="mock.png", seed=1,
+        image_url="/api/visual-settings/assets/1200/file", local_path="mock.png", seed=1,
         workflow_name=TOOL["name"], prompt="模拟结果", negative_prompt="", score=None, sha256="mock",
         width=1, height=1, is_selected=False, created_at=NOW)
 
@@ -180,7 +180,7 @@ def create_reference_mock_task(project_id, data):
         roles = {}
         for offset, role in enumerate(data["roles"]):
             image_id = task_id*100+index*10+offset
-            image = dict(id=image_id, artifact_index=0, image_url=f"/api/reference-images/images/{image_id}/file",
+            image = dict(id=image_id, artifact_index=0, image_url=f"/api/references/images/{image_id}/file",
                          sha256="mock", width=1, height=1, promoted_asset_id=None)
             roles[role] = dict(id=image_id, candidate_index=index, role=role, seed=index, provider="openai_images_compatible",
                                prompt_type="natural_language", positive_prompt=data["prompts"][role]["positive"], negative_prompt=data["prompts"][role]["negative"],
@@ -254,14 +254,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/api/reference-images/catalog":
-            return self.send({"categories": [dict(entity_type=kind, roles=[dict(role=role, label_key=f"visualBible.roleLabels.{role}") for role in roles])
+        if path == "/api/references/catalog":
+            return self.send({"categories": [dict(entity_type=kind, roles=[dict(role=role, label_key=f"visualSettings.roleLabels.{role}") for role in roles])
                                              for kind, roles in REFERENCE_ROLES.items()]})
-        if match := re.fullmatch(r"/api/reference-images/projects/(\d+)/subjects", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/subjects", path):
             return self.send({"items": [item for item in SUBJECTS if item["project_id"] == int(match[1])]})
-        if match := re.fullmatch(r"/api/reference-images/projects/(\d+)/tasks", path):
-            return self.send({"items": [item for item in REFERENCE_TASKS if item["project_id"] == int(match[1])]})
-        if match := re.fullmatch(r"/api/reference-images/tasks/(\d+)", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/generation-tasks", path):
+            query_params = dict(part.split("=", 1) for part in urlparse(self.path).query.split("&") if "=" in part)
+            items = [item for item in REFERENCE_TASKS if item["project_id"] == int(match[1])]
+            if query_params.get("entity_type") == "character" and query_params.get("entity_id") == "11":
+                items = items or [REF_TASK]
+            return self.send({"items": items})
+        if match := re.fullmatch(r"/api/references/generation-tasks/(\d+)", path):
             task = next((item for item in REFERENCE_TASKS if item["id"] == int(match[1])), None)
             if task: return self.send(task)
             if match[1] == "801":
@@ -280,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
                 metric_version="mock", runtime=dict(ready=False, python_executable="mock-python", source_root="mock-source", pretrain_root="mock-weights",
                     missing_modules=[], missing_source_files=[], missing_weights=[], invalid_source_files=[], invalid_weights=[],
                     onnx_cuda_available=False, arcface_provider="cpu", torch_version=None, cuda_available=False, cuda_device=None, detail=None, metric_version="mock")))
-        if (path.startswith("/api/visual-bible/assets/") or path.startswith("/api/reference-images/images/")) and path.endswith("/file"):
+        if (path.startswith("/api/visual-settings/assets/") or path.startswith("/api/references/images/")) and path.endswith("/file"):
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(PNG)))
@@ -296,15 +300,13 @@ class Handler(BaseHTTPRequestHandler):
                              description="林夏发现线索", status="completed", error_message=None, pages=PAGES, **STAMP)]
             data = {"pages": PAGES, "sections": sections, "characters": [SCRIPT_CHARACTER], "scenes": [SCENE]}
             return self.send({"items": data[match[2]] if match[1] == "101" else []})
-        if match := re.fullmatch(r"/api/visual-bible/projects/(\d+)/(outfits|styles|scene-versions|assets)", path):
+        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|styles|scene-versions|assets)", path):
             data = {"outfits": OUTFITS, "styles": STYLES, "scene-versions": SCENE_VERSIONS, "assets": ASSETS}
             if match[2] == "assets": return self.send([asset for asset in ASSETS if asset["project_id"] == int(match[1])])
             return self.send(data[match[2]] if match[1] == "1" else [])
-        if match := re.fullmatch(r"/api/character-references/projects/(\d+)/outline-characters", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/characters", path):
             return self.send({"items": [CHARACTER] if match[1] == "1" else []})
-        if path == "/api/character-references/outline-versions/21/characters": return self.send({"items": [CHARACTER]})
-        if path == "/api/character-references/outline-characters/11/tasks": return self.send({"items": [REF_TASK]})
-        if path == "/api/character-references/tasks/801": return self.send(REF_TASK)
+        if path == "/api/references/outline-versions/21/characters": return self.send({"items": [CHARACTER]})
         if match := re.fullmatch(r"/api/image-specs/script-tasks/(\d+)(/(continuity|compilations))?", path):
             if match[3] == "compilations": return self.send([COMPILATION])
             if match[3] == "continuity":
@@ -368,15 +370,15 @@ class Handler(BaseHTTPRequestHandler):
             ASSETS.insert(0, asset)
             return self.send(asset)
         data = json.loads(raw or "{}")
-        if match := re.fullmatch(r"/api/reference-images/projects/(\d+)/subjects", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/subjects", path):
             subject = dict(data, id=100+len(SUBJECTS), project_id=int(match[1]), key=data.get("key") or f"subject-{len(SUBJECTS)}", **STAMP)
             SUBJECTS.append(subject)
             return self.send(subject)
-        if match := re.fullmatch(r"/api/reference-images/projects/(\d+)/tasks/batch", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/generation-tasks/batch", path):
             return self.send({"items": [create_reference_mock_task(int(match[1]), item) for item in data["items"]]})
-        if match := re.fullmatch(r"/api/reference-images/projects/(\d+)/prompt-preview/batch", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/prompt-preview/batch", path):
             return self.stream_reference_previews(int(match[1]), data["items"])
-        if match := re.fullmatch(r"/api/reference-images/projects/(\d+)/(prompt-preview|tasks)", path):
+        if match := re.fullmatch(r"/api/references/projects/(\d+)/(prompt-preview|generation-tasks)", path):
             project_id = int(match[1])
             if match[2] == "prompt-preview":
                 try:
@@ -384,7 +386,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.send({"detail": {"code": "reference.profile_extraction_failed", "message": "模拟提炼失败，请重试。"}}, 422)
             return self.send(create_reference_mock_task(project_id, data))
-        if match := re.fullmatch(r"/api/reference-images/images/(\d+)/approve", path):
+        if match := re.fullmatch(r"/api/references/images/(\d+)/approve", path):
             image_id = int(match[1])
             for task in REFERENCE_TASKS:
                 for candidate in task["candidates"]:
@@ -407,16 +409,16 @@ class Handler(BaseHTTPRequestHandler):
             pid = data["project_id"]
             return self.send(dict(session_id=pid, project_id=pid, thread_id=f"mock-{pid}", purpose="outline",
                                   outline_versions=[OUTLINE] if pid == 1 else [], messages=[]))
-        if match := re.fullmatch(r"/api/visual-bible/assets/(\d+)/status", path):
+        if match := re.fullmatch(r"/api/visual-settings/assets/(\d+)/status", path):
             asset = next(item for item in ASSETS if item["id"] == int(match[1]))
             set_reference_asset_status(asset, data["status"])
             return self.send(asset)
-        if match := re.fullmatch(r"/api/visual-bible/configurations/(outfit|style|scene)/(\d+)/status", path):
+        if match := re.fullmatch(r"/api/visual-settings/configurations/(outfit|style|scene)/(\d+)/status", path):
             items = {"outfit": OUTFITS, "style": STYLES, "scene": SCENE_VERSIONS}[match[1]]
             item = next(item for item in items if item["id"] == int(match[2]))
             item.update(status=data["status"], approved_at=NOW)
             return self.send({"id": item["id"], "status": item["status"]})
-        if match := re.fullmatch(r"/api/visual-bible/projects/(\d+)/(outfits|styles|scene-versions)", path):
+        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(outfits|styles|scene-versions)", path):
             items = {"outfits": OUTFITS, "styles": STYLES, "scene-versions": SCENE_VERSIONS}[match[2]]
             item = dict(data, id=3000+len(items), project_id=int(match[1]), version=2,
                         status="draft", approved_at=None, **STAMP)
@@ -428,16 +430,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         path = urlparse(self.path).path
         data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
-        if match := re.fullmatch(r"/api/reference-images/visual-profiles/(\d+)", path):
+        if match := re.fullmatch(r"/api/references/visual-profiles/(\d+)", path):
             item = next((profile for profile in VISUAL_PROFILES.values() if profile["id"] == int(match[1])), None)
             if item is None or item["revision"] != data["expected_revision"]:
                 return self.send({"detail": {"code": "reference.profile_conflict", "message": "摘要已更新，请重新准备。"}}, 409)
             item.update(data=data["data"], revision=item["revision"]+1)
             return self.send(item)
-        if match := re.fullmatch(r"/api/reference-images/subjects/(\d+)", path):
+        if match := re.fullmatch(r"/api/references/subjects/(\d+)", path):
             item = next(item for item in SUBJECTS if item["id"] == int(match[1])); item.update(data)
             return self.send(item)
-        if match := re.fullmatch(r"/api/reference-images/script-scenes/(\d+)/subject", path):
+        if match := re.fullmatch(r"/api/references/script-scenes/(\d+)/subject", path):
             SCENE["reference_subject_id"] = data["reference_subject_id"]
             return self.send(dict(id=int(match[1]), **data))
         if path.endswith("/outfit"):

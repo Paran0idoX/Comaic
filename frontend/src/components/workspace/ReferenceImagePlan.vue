@@ -7,7 +7,7 @@ type Plan = { order_known?: boolean; capacity?: number; items?: Reference[]; omi
 const props = defineProps<{ plan: unknown; actual?: boolean }>()
 const { t, te } = useI18n()
 const value = computed<Plan>(() => props.plan && typeof props.plan === 'object' ? props.plan as Plan : {})
-const source = (item: Reference) => `/api/visual-bible/assets/${item.asset_id ?? item.id}/file`
+const source = (item: Reference) => `/api/visual-settings/assets/${item.asset_id ?? item.id}/file`
 const reason = (item: Reference) => {
   const key = `referenceInputs.${item.reason_code?.split('.').pop()}`
   return item.reason_code && te(key) ? t(key, item.reason_params ?? {}) : item.reason ?? ''
@@ -28,7 +28,7 @@ const reason = (item: Reference) => {
           <div>
             <el-tag size="small">{{ t('referenceInputs.order', { order: item.order ?? index + 1 }) }}</el-tag>
             <strong>{{ item.owner?.name || item.owner?.key }}</strong>
-            <p>{{ t(`referenceInputs.${item.purpose || 'identity'}`) }}<template v-if="item.role"> · {{ t(`visualBible.roleLabels.${item.role}`) }}</template></p>
+            <p>{{ t(`referenceInputs.${item.purpose || 'identity'}`) }}<template v-if="item.role"> · {{ t(`visualSettings.roleLabels.${item.role}`) }}</template></p>
             <p>{{ reason(item) }}</p>
           </div>
         </article>

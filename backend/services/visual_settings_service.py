@@ -27,7 +27,7 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.models.scene_conditions import SCENE_DEFINITION_VERSION
-from backend.repositories.visual_bible_repository import VisualBibleRepository
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.utils.json_utils import canonical_json
 
 
@@ -84,8 +84,8 @@ ALLOWED_ASSET_ROLES = {
 
 
 @dataclass
-class VisualBibleDraftSummary:
-    """脚本视觉设定同步到视觉圣经后的结果统计。"""
+class VisualSettingsDraftSummary:
+    """脚本视觉设定同步到画面设定后的结果统计。"""
 
     created_outfits: int = 0
     reused_outfits: int = 0
@@ -97,13 +97,13 @@ class VisualBibleDraftSummary:
 
     @property
     def outfit_count(self) -> int:
-        """返回已绑定到视觉圣经服装版本的分段角色数量。"""
+        """返回已绑定到画面设定服装版本的分段角色数量。"""
 
         return self.created_outfits + self.reused_outfits + self.preserved_outfits
 
     @property
     def scene_count(self) -> int:
-        """返回已绑定到视觉圣经场景版本的脚本场景数量。"""
+        """返回已绑定到画面设定场景版本的脚本场景数量。"""
 
         return self.created_scenes + self.reused_scenes + self.preserved_scenes
 
@@ -119,12 +119,12 @@ class VisualBibleDraftSummary:
         }
 
 
-class VisualBibleService:
-    """视觉圣经业务层：验证版本归属、资产文件和人工批准边界。"""
+class VisualSettingsService:
+    """画面设定业务层：验证版本归属、资产文件和人工批准边界。"""
 
     def __init__(
         self,
-        repository: VisualBibleRepository,
+        repository: VisualSettingsRepository,
         *,
         asset_root: str | Path = "data/visual-assets",
     ):
@@ -137,15 +137,15 @@ class VisualBibleService:
         project_id: int,
         scenes: list[ScriptScene],
         characters: list[ScriptCharacter],
-    ) -> VisualBibleDraftSummary:
+    ) -> VisualSettingsDraftSummary:
         """从已锁定脚本设定派生可审核草稿，并幂等绑定到场景和分段角色。
 
         自动派生只补齐空绑定；人工已经选中的版本不会被脚本续跑覆盖。草稿仍需
-        人工批准后才会进入最终 ImageSpec，因而不会绕过视觉圣经的审核边界。
+        人工批准后才会进入最终 ImageSpec，因而不会绕过画面设定的审核边界。
         """
 
         self._require_project(project_id)
-        summary = VisualBibleDraftSummary()
+        summary = VisualSettingsDraftSummary()
         for character in characters:
             if character.outfit_variant_id is not None:
                 summary.preserved_outfits += 1
@@ -291,7 +291,7 @@ class VisualBibleService:
 
         # 脚本完成即可在目录和生图准备中定位场景，不依赖用户先打开素材页。
         from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-        from backend.services.reference_subject_service import ReferenceSubjectService
+        from backend.services.references.catalog import ReferenceSubjectService
 
         ReferenceSubjectService(ReferenceSubjectRepository(self.repository.session)).sync_script_scenes(project_id)
         return summary

@@ -48,14 +48,20 @@ import {
 } from '@/api/consistencyEvaluation'
 import { apiErrorMessage } from '@/api/errors'
 import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
-import { listProjectCharacterReferenceCharacters, type CharacterReferenceCharacter } from '@/api/characterReference'
-import { listReferenceSubjects, listReferenceCategories, type ReferenceSubject, type ReferenceCategoryDefinition } from '@/api/referenceImages'
+import {
+  listProjectReferenceCharacters,
+  listReferenceSubjects,
+  listReferenceCategories,
+  type ReferenceCharacter,
+  type ReferenceSubject,
+  type ReferenceCategoryDefinition,
+} from '@/api/references'
 import {
   promoteGeneratedImage,
   listOutfits, type OutfitVariant,
   type VisualAssetRole,
   type VisualEntityType,
-} from '@/api/visualBible'
+} from '@/api/visualSettings'
 import { formatLocalNowTime } from '@/utils/datetime'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
@@ -112,7 +118,7 @@ const provenanceLoading = ref(false)
 const promoteImage = ref<GeneratedImage | null>(null)
 const promoteVisible = ref(false)
 const promotionProjectId = ref<number | null>(null)
-const promotionCharacters = ref<CharacterReferenceCharacter[]>([])
+const promotionCharacters = ref<ReferenceCharacter[]>([])
 const promotionSubjects = ref<ReferenceSubject[]>([])
 const promotionCatalog = ref<ReferenceCategoryDefinition[]>([])
 const promotionOutfits = ref<OutfitVariant[]>([])
@@ -1160,7 +1166,7 @@ const openPromote = async (image: GeneratedImage) => {
   promotionCharacters.value = []
   promotionSubjects.value = []
   try {
-    const [characters, subjects, catalog, outfits] = await Promise.all([listProjectCharacterReferenceCharacters(projectId), listReferenceSubjects(projectId), listReferenceCategories(), listOutfits(projectId)])
+    const [characters, subjects, catalog, outfits] = await Promise.all([listProjectReferenceCharacters(projectId), listReferenceSubjects(projectId), listReferenceCategories(), listOutfits(projectId)])
     if (projectId !== selectedProjectId.value || image !== promoteImage.value) return
     promotionCharacters.value = characters
     promotionSubjects.value = subjects
@@ -1918,7 +1924,7 @@ onBeforeUnmount(() => {
         <div class="workflow-node-grid">
           <el-form-item :label="t('imageGeneration.promotion.entityType')">
             <el-select v-model="promoteForm.entity_type">
-              <el-option v-for="item in promotionCatalog" :key="item.entity_type" :label="t(`visualBible.entityLabels.${item.entity_type}`)" :value="item.entity_type" />
+              <el-option v-for="item in promotionCatalog" :key="item.entity_type" :label="t(`visualSettings.entityLabels.${item.entity_type}`)" :value="item.entity_type" />
             </el-select>
           </el-form-item>
           <el-form-item :label="t('imageGeneration.promotion.ownerId')" required>
@@ -1934,7 +1940,7 @@ onBeforeUnmount(() => {
               <el-option
                 v-for="item in promotionRoles"
                 :key="item.role"
-                :label="t(`visualBible.roleLabels.${item.role}`)"
+                :label="t(`visualSettings.roleLabels.${item.role}`)"
                 :value="item.role"
               />
             </el-select>

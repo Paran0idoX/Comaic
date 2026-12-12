@@ -41,36 +41,36 @@ Comaic/
 
 ## 2. 六大业务域代码地图
 
-同一领域可能因演进存在历史命名（如 `visual_bible` 与 `reference_*`），新增或修改功能时按此表定位落点：
+新增或修改功能时按此表定位落点：
 
 | 业务域 | 后端 API (`backend/api/`) | 核心 Service (`backend/services/`) | Repository (`backend/repositories/`) | Agent / Client | 前端 View & API |
 | --- | --- | --- | --- | --- | --- |
 | **项目管理** | `projects.py` | `project_service.py` | `comic_repository.py` | — | `ProjectListView.vue` / `api/projects.ts`、`stores/projectContext.ts` |
 | **故事大纲与角色基准** | `outline.py` (`/api/outline`) | `outline_service.py` | `comic_repository.py` | `outline_agent.py`、`outline_update_agent.py`、`outline_character_agent.py` | `OutlineWorkspaceView.vue` / `api/outline.ts` |
 | **分页脚本与监督审查** | `scripts.py` (`/api/scripts`, `/api/projects`) | `script_service.py`、`script_review_rule_service.py`、`task_runtime.py` | `comic_repository.py`、`script_review_rule_repository.py` | `script_planning_agent.py`、`page_script_writer_agent.py`、`script_supervisor_agent.py`、`script_review_context.py`、`decision_clients/jev.py` | `ScriptWorkspaceView.vue` / `api/scripts.ts` |
-| **画面设定与参考原图** | `visual_bible.py` (`/api/visual-bible`)、`reference_images.py` (`/api/reference-images`)、`character_reference.py` (`/api/character-references`) | `visual_bible_service.py`、`reference_subject_service.py`、`reference_image_service.py`、`reference_catalog.py`、`reference_visual_profile_service.py`、`reference_visual_prompt_compiler.py`、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`character_reference_service.py`、`character_reference_prompt_service.py`、`character_reference_runtime.py`、`reference_render_size.py` | `visual_bible_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`character_reference_repository.py` | `reference_visual_agent.py` | `VisualBibleWorkspaceView.vue` / `api/visualBible.ts`、`api/referenceImages.ts`、`api/characterReference.ts` |
-| **生图准备 (ImageSpec & 选图)** | `image_specs.py` (`/api/image-specs`) | `image_spec_service.py`、`image_spec_compilers.py`、`reference_selection_service.py`、`reference_inputs.py` | `image_spec_repository.py` | `shot_planner_agent.py` | `ImageSpecWorkspaceView.vue` / `api/imageSpecs.ts` |
+| **画面设定与参考原图** | `visual_settings.py` (`/api/visual-settings`)、`references.py` (`/api/references`) | `visual_settings_service.py`、`references/`（`catalog.py`、`prompt_compiler.py`、`profiles.py`、`selection.py`、`generation_service.py`）、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`reference_generation_runtime.py`、`reference_render_size.py` | `visual_settings_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`reference_generation_repository.py` | `reference_visual_agent.py` | `VisualSettingsWorkspaceView.vue` / `api/visualSettings.ts`、`api/references.ts` |
+| **生图准备 (ImageSpec & 选图)** | `image_specs.py` (`/api/image-specs`) | `image_spec_service.py`、`image_spec_compilers.py`、`references/selection.py`、`reference_inputs.py` | `image_spec_repository.py` | `shot_planner_agent.py` | `ImageSpecWorkspaceView.vue` / `api/imageSpecs.ts` |
 | **漫画出图与旁路评测** | `image_generation.py` (`/api/image-generation`)、`consistency_evaluation.py` (`/api/consistency-evaluations`) | `image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`consistency_evaluation_service.py`、`consistency_evaluation_runtime.py` | `generation_repository.py`、`consistency_evaluation_repository.py` | `tools/comfyui_client.py`、`evaluation/` | `ImageGenerationWorkspaceView.vue` / `api/imageGeneration.ts`、`api/consistencyEvaluation.ts` |
 | **系统设置（LLM / Jev / 提示词 / 规则）** | `settings.py` (`/api/settings`) | `settings_service.py`、`jev_settings_service.py`、`script_review_rule_service.py` | `comic_repository.py`、`jev_config_repository.py`、`script_review_rule_repository.py` | `llm_clients/factory.py`、`decision_clients/factory.py`、`utils/system_prompt_catalog.py` | `SettingsView.vue` / `api/settings.ts` |
 
 ### 容易混淆的模块分工说明
 
-- `visual_bible_*`：承接画面设定工作台中的服装版本（`OutfitVariant`）、场景视觉版本（`SceneVisualVersion`）、历史画风及审批绑定逻辑。
-- `reference_subject_*` / `reference_images` / `reference_catalog`：负责人物、场景、物品三类参考目录及独立原图素材管理、上传、互斥确认。
-- `reference_visual_profile_*` / `reference_prompt_*`：负责参考图视觉摘要提取（cached visual summary）、逐视角编译与人工编辑流式/异步准备。
-- `character_reference_*`：历史命名延续至今，承载参考图单次/批量生成任务及其后台执行队列（已覆盖人物与目录对象）。
-- `reference_selection_service.py` & `reference_inputs.py`：负责生图准备阶段的确定性按页选图，以及出图阶段按工具容量裁减并冻结实际传输清单。
+- `visual_settings_*`：承接画面设定工作台中的服装版本（`OutfitVariant`）、场景视觉版本（`SceneVisualVersion`）、历史画风及审批绑定逻辑。
+- `services/references/catalog.py` & `reference_subject_repository.py`：负责人物、场景、物品三类参考目录及独立原图素材管理、上传、互斥确认。
+- `services/references/profiles.py` & `prompt_compiler.py` & `reference_prompt_runtime.py`：负责参考图视觉摘要提取（cached visual summary）、逐视角编译与人工编辑流式/异步准备。
+- `services/references/generation_service.py` & `reference_generation_runtime.py`：承载参考图单次/批量生成任务及其后台执行队列（覆盖人物与目录对象）。
+- `services/references/selection.py` & `reference_inputs.py`：负责生图准备阶段的确定性按页选图，以及出图阶段按工具容量裁减并冻结实际传输清单。
 
 ## 3. 应用生命周期与后台 Runtime
 
 [`backend/main.py`](../backend/main.py) 的 FastAPI `lifespan` 按顺序初始化数据库并启停 4 个后台组件：
 
 1. **`task_runtime` (`backend/services/task_runtime.py`)**：
-   - 维护进程内 `running_task_registry`，覆盖 4 类任务：`script_generation_task`、`generation_task`、`consistency_evaluation_task`、`character_reference_generation_task`。
+   - 维护进程内 `running_task_registry`，覆盖 4 类任务：`script_generation_task`、`generation_task`、`consistency_evaluation_task`、`reference_generation_task`。
    - 启动心跳线程（默认每 5s 刷新注册表内任务 `heartbeat_at`）与僵尸扫描线程（每 5s 扫描，超时 15s 的 `running` 任务自动转为 `suspended`，不自动续跑）。
    - **硬规则**：Service 在任务进入 `running` 后必须注册，退出（完成/失败/暂停/generator 关闭）必须注销；心跳线程绝不能直接刷新数据库里所有 `running` 任务，否则重启后的僵尸任务会被误续命。
 2. **`consistency_evaluation_runtime`**：后台执行旁路 ViStoryBench 评测队列。
-3. **`character_reference_runtime`**：后台执行参考图单次/批量生成任务队列。
+3. **`reference_generation_runtime`**：后台执行参考图单次/批量生成任务队列。
 4. **`reference_prompt_runtime`**：管理参考图提示词准备运行状态，应用退出时停止。
 
 ### 并发与 SQLite 事务边界

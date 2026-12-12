@@ -20,21 +20,21 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { apiErrorMessage } from '@/api/errors'
 import {
-  approveCharacterReferenceSet,
-  continueCharacterReferenceTask,
-  createCharacterReferenceTask,
-  listCharacterReferenceCharacters,
-  listProjectCharacterReferenceCharacters,
-  listCharacterReferenceTasks,
-  previewCharacterReferencePrompts,
-  suspendCharacterReferenceTask,
-  watchCharacterReferenceTask,
-  type CharacterReferenceCandidateSet,
-  type CharacterReferenceCharacter,
-  type CharacterReferenceRole,
-  type CharacterReferenceRun,
-  type CharacterReferenceTask,
-} from '@/api/characterReference'
+  approveReferenceCandidateSet,
+  continueReferenceTask as continueReferenceTaskApi,
+  createReferenceTask,
+  listOutlineReferenceCharacters,
+  listProjectReferenceCharacters,
+  listReferenceTasks,
+  previewReferencePrompts,
+  suspendReferenceTask as suspendReferenceTaskApi,
+  watchReferenceTask as watchReferenceTaskApi,
+  type ReferenceCandidateSet,
+  type ReferenceCharacter,
+  type ReferenceRole,
+  type ReferenceRun,
+  type ReferenceTask,
+} from '@/api/references'
 import { listImageGenerationTools, type ImageGenerationTool } from '@/api/imageGeneration'
 import {
   listProjectScriptTasks,
@@ -68,7 +68,7 @@ import {
   type VisualAsset,
   type VisualAssetRole,
   type VisualEntityType,
-} from '@/api/visualBible'
+} from '@/api/visualSettings'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
 import WorkflowReadiness, {
@@ -76,7 +76,6 @@ import WorkflowReadiness, {
 } from '@/components/workspace/WorkflowReadiness.vue'
 import VisualSettingDetails from '@/components/workspace/VisualSettingDetails.vue'
 import ReferenceLibrary from '@/components/referenceLibrary/ReferenceLibrary.vue'
-import type { ReferenceImageTask } from '@/api/referenceImages'
 import { positiveId as queryId } from '@/utils/workspaceActivity'
 
 const { t } = useI18n()
@@ -93,9 +92,9 @@ const styles = ref<StyleProfile[]>([])
 const sceneVersions = ref<SceneVisualVersion[]>([])
 const assets = ref<VisualAsset[]>([])
 const generationTools = ref<ImageGenerationTool[]>([])
-const outlineCharacters = ref<CharacterReferenceCharacter[]>([])
-const projectOutlineCharacters = ref<CharacterReferenceCharacter[]>([])
-const referenceTasks = ref<Record<number, CharacterReferenceTask[]>>({})
+const outlineCharacters = ref<ReferenceCharacter[]>([])
+const projectOutlineCharacters = ref<ReferenceCharacter[]>([])
+const referenceTasks = ref<Record<number, ReferenceTask[]>>({})
 const selectedReferenceTaskIds = reactive<Record<number, number | null>>({})
 const selectedTaskId = ref<number | null>(null)
 const loading = ref(false)
@@ -114,7 +113,8 @@ const libraryStatusFilter = ref<'draft' | 'approved' | 'archived' | 'all'>('draf
 const removingConfiguration = ref<string | null>(null)
 const assetStatusFilter = ref<'draft' | 'approved' | 'all'>('all')
 const expandedReferenceCharacter = ref<number | null>(null)
-const activeReferenceRole = ref<CharacterReferenceRole>('identity_face')
+type DefaultCharacterRole = Extract<ReferenceRole, 'identity_face' | 'identity_full_body'>
+const activeReferenceRole = ref<DefaultCharacterRole>('identity_face')
 const batchApprovingKind = ref<'outfit' | 'scene' | 'style' | null>(null)
 
 const outfitDialog = ref(false)
@@ -156,7 +156,7 @@ let referenceLoadSequence = 0
 let promptLoadSequence = 0
 const referenceTaskScriptContexts = new Map<number, number | null>()
 
-const referenceRoles: CharacterReferenceRole[] = [
+const referenceRoles: DefaultCharacterRole[] = [
   'identity_face',
   'identity_full_body',
 ]
@@ -256,7 +256,7 @@ const editedArray = (value: string, original?: unknown[]) =>
 
 const parseArray = (value: string) => {
   const parsed: unknown = JSON.parse(value || '[]')
-  if (!Array.isArray(parsed)) throw new Error(t('visualBible.errors.save'))
+  if (!Array.isArray(parsed)) throw new Error(t('visualSettings.errors.save'))
   return parsed
 }
 
@@ -388,7 +388,7 @@ const workspaceQuery = computed(() => ({
 }))
 
 /** 通用参考任务记录固定归属，页面切换后任务中心仍可准确定位到原对象。 */
-const syncReferenceImageActivity = (task: ReferenceImageTask, scriptTaskId: number | null) => {
+const syncReferenceImageActivity = (task: ReferenceTask, scriptTaskId: number | null) => {
   const knownActivity = activityCenter.activities?.find(activity => activity.id === `reference-image-${task.id}` && activity.projectId === task.project_id)
   const originalScriptTaskId = knownActivity?.scriptTaskId ?? scriptTaskId ?? null
   const query = { project_id: String(task.project_id), script_task_id: originalScriptTaskId ? String(originalScriptTaskId) : undefined,
@@ -399,7 +399,7 @@ const syncReferenceImageActivity = (task: ReferenceImageTask, scriptTaskId: numb
   activityCenter.upsertActivity({ id: `reference-image-${task.id}`, kind: 'referenceImage',
     label: task.subject_name || task.character_name || t('referenceLibrary.title'), status: task.status,
     progress: task.progress.total ? Math.min(100, Math.round(((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total * 100)) : 0,
-    route: router.resolve({ path: '/visual-bible', query }).fullPath, projectId: task.project_id,
+    route: router.resolve({ path: '/visual-settings', query }).fullPath, projectId: task.project_id,
     scriptTaskId: originalScriptTaskId ?? undefined, characterId: task.entity_type === 'character' ? task.entity_id ?? undefined : undefined,
     referenceSubjectId: task.reference_subject_id ?? undefined, entityType: task.entity_type,
     referenceTaskId: task.id, updatedAt: task.updated_at })
@@ -411,15 +411,15 @@ const handleReferenceSceneBound = (sceneId: number, subjectId: number | null) =>
 const readinessItems = computed<ReadinessItem[]>(() => [
   {
     key: 'assignments',
-    label: t('visualBible.readiness.assignments'),
+    label: t('visualSettings.readiness.assignments'),
     detail:
       selectedTaskId.value === null
-        ? t('visualBible.readiness.startScripts')
+        ? t('visualSettings.readiness.startScripts')
         : characters.value.length + scenes.value.length === 0
           ? t('ux.notRequired')
           : unresolvedOutfitCount.value + unresolvedSceneCount.value === 0
-        ? t('visualBible.readiness.complete')
-        : t('visualBible.readiness.assignmentPending', {
+        ? t('visualSettings.readiness.complete')
+        : t('visualSettings.readiness.assignmentPending', {
             count: unresolvedOutfitCount.value + unresolvedSceneCount.value,
           }),
     status:
@@ -428,8 +428,8 @@ const readinessItems = computed<ReadinessItem[]>(() => [
           : unresolvedOutfitCount.value + unresolvedSceneCount.value === 0 ? 'ready' : 'blocked',
     to: selectedTaskId.value === null
       ? { path: '/scripts', query: { project_id: selectedProjectId.value ?? undefined } }
-      : { path: '/visual-bible', query: { ...workspaceQuery.value, tab: 'assignments' } },
-    actionLabel: t(selectedTaskId.value === null ? 'scripts.actions.generateBatch' : 'visualBible.readiness.review'),
+      : { path: '/visual-settings', query: { ...workspaceQuery.value, tab: 'assignments' } },
+    actionLabel: t(selectedTaskId.value === null ? 'scripts.actions.generateBatch' : 'visualSettings.readiness.review'),
   },
   {
     key: 'references',
@@ -439,13 +439,13 @@ const readinessItems = computed<ReadinessItem[]>(() => [
     }),
     status: editableAssets.value.length === 0 ? 'notStarted'
       : editableAssets.value.some(asset => asset.status === 'draft') ? 'pending' : 'ready',
-    to: { path: '/visual-bible', query: { ...workspaceQuery.value, tab: 'references' } },
+    to: { path: '/visual-settings', query: { ...workspaceQuery.value, tab: 'references' } },
     actionLabel: t('ux.uploadExisting'),
   },
   {
     key: 'drafts',
-    label: t('visualBible.readiness.drafts'),
-    detail: outfits.value.length + librarySceneVersions.value.length === 0 ? t('ux.notStarted') : t('visualBible.readiness.draftCount', {
+    label: t('visualSettings.readiness.drafts'),
+    detail: outfits.value.length + librarySceneVersions.value.length === 0 ? t('ux.notStarted') : t('visualSettings.readiness.draftCount', {
       count: draftOutfits.value.length + draftScenes.value.length,
     }),
     status:
@@ -455,13 +455,13 @@ const readinessItems = computed<ReadinessItem[]>(() => [
         : 'pending',
     to: selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0
       ? { path: '/scripts', query: { project_id: selectedProjectId.value ?? undefined } }
-      : { path: '/visual-bible', query: { ...workspaceQuery.value, tab: 'library' } },
-    actionLabel: t(selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0 ? 'scripts.actions.generateBatch' : 'visualBible.readiness.review'),
+      : { path: '/visual-settings', query: { ...workspaceQuery.value, tab: 'library' } },
+    actionLabel: t(selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0 ? 'scripts.actions.generateBatch' : 'visualSettings.readiness.review'),
   },
 
 ])
 
-const referencePreviewList = (candidate: CharacterReferenceCandidateSet) =>
+const referencePreviewList = (candidate: ReferenceCandidateSet) =>
   referenceRoles
     .map((role) => getReferenceRun(candidate, role)?.primary_image?.image_url)
     .filter((value): value is string => Boolean(value))
@@ -471,8 +471,8 @@ const sceneVersionLabel = (version: SceneVisualVersion) => {
   return scene ? `${scene.name} · v${version.version}` : `v${version.version}`
 }
 
-const entityLabel = (type: VisualEntityType) => t(`visualBible.entityLabels.${type}`)
-const roleLabel = (role: VisualAssetRole) => t(`visualBible.roleLabels.${role}`)
+const entityLabel = (type: VisualEntityType) => t(`visualSettings.entityLabels.${type}`)
+const roleLabel = (role: VisualAssetRole) => t(`visualSettings.roleLabels.${role}`)
 const assetOwnerLabel = (asset: VisualAsset) => {
   if (asset.entity_type === 'character') {
     return outlineCharacterOptions.value.find((item) => item.id === asset.entity_id)?.label || entityLabel(asset.entity_type)
@@ -485,10 +485,10 @@ const assetOwnerLabel = (asset: VisualAsset) => {
   }
   return asset.entity_key || entityLabel(asset.entity_type)
 }
-const referenceAssetsFor = (characterId: number, role: CharacterReferenceRole) =>
+const referenceAssetsFor = (characterId: number, role: DefaultCharacterRole) =>
   assets.value.filter((asset) => asset.entity_type === 'character' && asset.entity_id === characterId && asset.role === role && asset.status === 'draft')
 
-const openAssetUploader = (character?: { id: number }, role: CharacterReferenceRole = 'identity_face') => {
+const openAssetUploader = (character?: { id: number }, role: DefaultCharacterRole = 'identity_face') => {
   assetEditorProjectId.value = selectedProjectId.value
   assetForm.mode = 'upload'
   assetForm.entity_type = 'character'
@@ -593,7 +593,7 @@ const copySettingVersion = () => {
   detailsDialog.value = false
 }
 
-const normalizeActivityStatus = (status: CharacterReferenceTask['status']): ActivityStatus => {
+const normalizeActivityStatus = (status: ReferenceTask['status']): ActivityStatus => {
   if (status === 'succeeded') return 'succeeded'
   if (status === 'failed') return 'failed'
   if (status === 'suspended') return 'suspended'
@@ -612,7 +612,7 @@ const displayedReferenceTask = (characterId: number) => {
   return tasksForCharacter.find((task) => task.id === selectedId) ?? tasksForCharacter[0] ?? null
 }
 
-const approvedIdentityAsset = (characterId: number, role: CharacterReferenceRole) =>
+const approvedIdentityAsset = (characterId: number, role: DefaultCharacterRole) =>
   assets.value.find(
     (asset) =>
       asset.entity_type === 'character' &&
@@ -622,11 +622,11 @@ const approvedIdentityAsset = (characterId: number, role: CharacterReferenceRole
   )
 
 const getReferenceRun = (
-  candidate: CharacterReferenceCandidateSet,
-  role: CharacterReferenceRole,
-): CharacterReferenceRun | undefined => candidate.roles[role]
+  candidate: ReferenceCandidateSet,
+  role: DefaultCharacterRole,
+): ReferenceRun | undefined => candidate.roles[role]
 
-const referenceProgressPercentage = (task: CharacterReferenceTask) => {
+const referenceProgressPercentage = (task: ReferenceTask) => {
   const total = task.progress.total ?? task.candidate_count * 3
   if (total <= 0) return 0
   return Math.round((((task.progress.completed ?? 0) + (task.progress.failed ?? 0)) / total) * 100)
@@ -644,53 +644,59 @@ const referenceErrorMessage = (code: string | null) => {
   if (!code) return ''
   const key = `backendErrors.${code}`
   const translated = t(key)
-  return translated === key ? t('visualBible.references.errors.task') : translated
+  return translated === key ? t('visualSettings.references.errors.task') : translated
 }
 
-const syncReferenceActivity = (task: CharacterReferenceTask, scriptTaskId: number | null) => {
+const syncReferenceActivity = (task: ReferenceTask, scriptTaskId: number | null) => {
   const contextTaskId = scriptTaskId ?? referenceTaskScriptContexts.get(task.id) ?? null
   referenceTaskScriptContexts.set(task.id, contextTaskId)
+  const characterId = task.outline_character_id ?? task.entity_id ?? 0
   const query = {
     project_id: String(task.project_id),
     script_task_id: contextTaskId === null ? undefined : String(contextTaskId),
-    character_id: String(task.outline_character_id),
+    character_id: String(characterId),
     reference_task_id: String(task.id), tab: 'references',
   }
   activityCenter.upsertActivity({
-    id: `character-reference-${task.id}`, kind: 'characterReference',
-    label: `${task.character_name} · ${task.candidate_count} × 3`,
+    id: `reference-image-${task.id}`, kind: 'referenceImage',
+    label: `${task.character_name || task.subject_name} · ${task.candidate_count} × ${task.selected_roles?.length || 2}`,
     status: normalizeActivityStatus(task.status), progress: referenceProgressPercentage(task),
-    route: router.resolve({ path: '/visual-bible', query }).fullPath,
+    route: router.resolve({ path: '/visual-settings', query }).fullPath,
     projectId: task.project_id, scriptTaskId: contextTaskId ?? undefined,
-    characterId: task.outline_character_id, referenceTaskId: task.id,
+    characterId, referenceTaskId: task.id,
     updatedAt: task.updated_at,
   })
 }
 
-const updateReferenceTask = (task: CharacterReferenceTask, scriptTaskId: number | null = null, select = false) => {
+const updateReferenceTask = (task: ReferenceTask, scriptTaskId: number | null = null, select = false) => {
   syncReferenceActivity(task, scriptTaskId)
+  const characterId = task.outline_character_id ?? task.entity_id ?? 0
   // 后台任务属于创建时的项目，跨项目切换后只刷新任务中心，不能污染当前工作区。
-  if (task.project_id !== selectedProjectId.value || !outlineCharacterOptions.value.some((item) => item.id === task.outline_character_id)) return
-  const current = referenceTasks.value[task.outline_character_id] ?? []
+  if (task.project_id !== selectedProjectId.value || !outlineCharacterOptions.value.some((item) => item.id === characterId)) return
+  const current = referenceTasks.value[characterId] ?? []
   const next = [task, ...current.filter((item) => item.id !== task.id)].sort(
     (left, right) => right.id - left.id,
   )
   referenceTasks.value = {
     ...referenceTasks.value,
-    [task.outline_character_id]: next,
+    [characterId]: next,
   }
-  if (select || selectedReferenceTaskIds[task.outline_character_id] == null) selectedReferenceTaskIds[task.outline_character_id] = task.id
+  if (select || selectedReferenceTaskIds[characterId] == null) selectedReferenceTaskIds[characterId] = task.id
 }
 
 const loadReferenceTasks = async () => {
   // 通用参考图由素材库定位和刷新；旧人物套组逻辑不能接管相同的任务参数。
   if (route.query.reference_task_kind === 'referenceImage') return
   const projectId = selectedProjectId.value
+  if (projectId === null) return
   const taskId = selectedTaskId.value
   const requestId = ++referenceLoadSequence
   const entries = await Promise.all(
     outlineCharacterOptions.value.map(async (character) => {
-      const characterTasks = await listCharacterReferenceTasks(character.id)
+      const characterTasks = await listReferenceTasks(projectId, {
+        entityType: 'character',
+        entityId: character.id,
+      })
       return [character.id, characterTasks] as const
     }),
   )
@@ -708,16 +714,16 @@ const loadReferenceTasks = async () => {
     .forEach(watchReferenceTask)
 }
 
-const watchReferenceTask = (task: CharacterReferenceTask) => {
+const watchReferenceTask = (task: ReferenceTask) => {
   const scriptTaskId = referenceTaskScriptContexts.get(task.id) ?? null
   referenceStreamStops.get(task.id)?.()
-  const stop = watchCharacterReferenceTask(task.id, {
+  const stop = watchReferenceTaskApi(task.id, {
     onTask: (updated, terminal) => {
       updateReferenceTask(updated, scriptTaskId)
       if (terminal) referenceStreamStops.delete(updated.id)
     },
     onError: (error) => {
-      ElMessage.error(apiErrorMessage(error, t, t('visualBible.references.errors.stream')))
+      ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.stream')))
       referenceStreamStops.delete(task.id)
     },
   })
@@ -737,7 +743,7 @@ const loadProjectData = async () => {
       listSceneVersions(projectId),
       listVisualAssets(projectId),
       listImageGenerationTools(),
-      listProjectCharacterReferenceCharacters(projectId),
+      listProjectReferenceCharacters(projectId),
     ])
     if (requestId !== projectLoadSequence || projectId !== selectedProjectId.value) return
     ;[tasks.value, outfits.value, styles.value, sceneVersions.value, assets.value, generationTools.value, outlineCharacters.value] = result
@@ -749,11 +755,11 @@ const loadProjectData = async () => {
       : route.query.activity_legacy === '1' || queryId(route.query.character_id) !== null || queryId(route.query.reference_task_id) !== null
         ? null
         : tasks.value.some((item) => item.id === selectedTaskId.value) ? selectedTaskId.value : tasks.value[0]?.id ?? null
-    if (requestedTaskId !== null && !requestedExists) ElMessage.warning(t('visualBible.errors.targetUnavailable'))
+    if (requestedTaskId !== null && !requestedExists) ElMessage.warning(t('visualSettings.errors.targetUnavailable'))
     if (nextTaskId !== selectedTaskId.value) selectedTaskId.value = nextTaskId
     else await loadTaskVisuals()
   } catch (error) {
-    if (requestId === projectLoadSequence && projectId === selectedProjectId.value) ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.load')))
+    if (requestId === projectLoadSequence && projectId === selectedProjectId.value) ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.load')))
   } finally {
     if (requestId === projectLoadSequence) loading.value = false
   }
@@ -780,14 +786,14 @@ const loadTaskVisuals = async () => {
       listScriptTaskCharacters(taskId),
       listScriptTaskScenes(taskId),
       selectedTask?.outline_version_id
-        ? listCharacterReferenceCharacters(selectedTask.outline_version_id)
+        ? listOutlineReferenceCharacters(selectedTask.outline_version_id)
         : Promise.resolve(outlineCharacters.value),
     ])
     if (requestId !== taskLoadSequence || projectId !== selectedProjectId.value || taskId !== selectedTaskId.value) return
     ;[characters.value, scenes.value, outlineCharacters.value] = result
     await loadReferenceTasks()
   } catch (error) {
-    if (requestId === taskLoadSequence && projectId === selectedProjectId.value) ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.load')))
+    if (requestId === taskLoadSequence && projectId === selectedProjectId.value) ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.load')))
   } finally {
     if (requestId === taskLoadSequence) taskVisualLoading.value = false
   }
@@ -826,9 +832,9 @@ const saveOutfit = async (apply = false) => {
         openSettingDetails('outfit', created)
       }
     }
-    ElMessage.success(t(target ? 'visualBible.details.applied' : 'visualBible.messages.saved'))
+    ElMessage.success(t(target ? 'visualSettings.details.applied' : 'visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   } finally {
     savingConfiguration.value = null
   }
@@ -857,9 +863,9 @@ const saveStyle = async () => {
       libraryStatusFilter.value = 'draft'
       openSettingDetails('style', created)
     }
-    ElMessage.success(t('visualBible.messages.saved'))
+    ElMessage.success(t('visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   } finally {
     savingConfiguration.value = null
   }
@@ -894,9 +900,9 @@ const saveScene = async (apply = false) => {
         openSettingDetails('scene', created)
       }
     }
-    ElMessage.success(t(target ? 'visualBible.details.applied' : 'visualBible.messages.saved'))
+    ElMessage.success(t(target ? 'visualSettings.details.applied' : 'visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   } finally {
     savingConfiguration.value = null
   }
@@ -912,7 +918,7 @@ const saveAsset = async () => {
   savingAsset.value = true
   try {
     if (assetForm.mode === 'upload') {
-      if (selectedFile.value === null) throw new Error(t('visualBible.errors.fileRequired'))
+      if (selectedFile.value === null) throw new Error(t('visualSettings.errors.fileRequired'))
       const form = new FormData()
       form.append('file', selectedFile.value)
       form.append('entity_type', assetForm.entity_type)
@@ -935,9 +941,9 @@ const saveAsset = async () => {
     assetDialog.value = false
     selectedFile.value = null
     if (projectId === selectedProjectId.value) await loadProjectData()
-    ElMessage.success(t('visualBible.messages.saved'))
+    ElMessage.success(t('visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   } finally {
     savingAsset.value = false
   }
@@ -949,9 +955,9 @@ const approveConfig = async (kind: 'outfit' | 'style' | 'scene', id: number) => 
     await setConfigurationStatus(kind, id, 'approved')
     if (detailVersion.value?.id === id && detailKind.value === kind) detailVersion.value.status = 'approved'
     if (projectId === selectedProjectId.value) await loadProjectData()
-    ElMessage.success(t('visualBible.messages.saved'))
+    ElMessage.success(t('visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   }
 }
 
@@ -965,12 +971,12 @@ const removeConfiguration = async (kind: 'outfit' | 'scene', item: OutfitVariant
     if (projectId !== selectedProjectId.value) return
     const name = kind === 'outfit' ? (item as OutfitVariant).name : sceneVersionLabel(item as SceneVisualVersion)
     const impact = usage.binding_count
-      ? t(`visualBible.review.${action}Bindings`, { count: usage.binding_count, names: usage.bindings.map(binding => `${binding.name} (#${binding.id})`).join('、') })
-      : t('visualBible.review.noBindings')
+      ? t(`visualSettings.review.${action}Bindings`, { count: usage.binding_count, names: usage.bindings.map(binding => `${binding.name} (#${binding.id})`).join('、') })
+      : t('visualSettings.review.noBindings')
     await ElMessageBox.confirm(
-      t(`visualBible.review.${action}Confirm`, { name, impact }),
-      t(`visualBible.review.${action}`),
-      { type: 'warning', confirmButtonText: t(`visualBible.review.${action}`), cancelButtonText: t('projects.cancel') },
+      t(`visualSettings.review.${action}Confirm`, { name, impact }),
+      t(`visualSettings.review.${action}`),
+      { type: 'warning', confirmButtonText: t(`visualSettings.review.${action}`), cancelButtonText: t('projects.cancel') },
     )
     if (projectId !== selectedProjectId.value) return
     if (action === 'delete') await deleteConfigurationDraft(kind, item.id)
@@ -978,11 +984,11 @@ const removeConfiguration = async (kind: 'outfit' | 'scene', item: OutfitVariant
     if (projectId === selectedProjectId.value) {
       if (detailKind.value === kind && detailVersion.value?.id === item.id) detailsDialog.value = false
       await loadProjectData()
-      ElMessage.success(t(`visualBible.review.${action}Success`))
+      ElMessage.success(t(`visualSettings.review.${action}Success`))
     }
   } catch (error) {
     if (error !== 'cancel' && error !== 'close' && projectId === selectedProjectId.value) {
-      ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+      ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
     }
   } finally {
     removingConfiguration.value = null
@@ -1002,8 +1008,8 @@ const approveAllDrafts = async (kind: 'outfit' | 'style' | 'scene') => {
   if (items.length === 0) return
   try {
     await ElMessageBox.confirm(
-      t('visualBible.review.approveAllConfirm', { count: items.length }),
-      t('visualBible.review.approveAll'),
+      t('visualSettings.review.approveAllConfirm', { count: items.length }),
+      t('visualSettings.review.approveAll'),
       { type: 'warning' },
     )
   } catch {
@@ -1016,9 +1022,9 @@ const approveAllDrafts = async (kind: 'outfit' | 'style' | 'scene') => {
   try {
     await Promise.all(items.map((item) => setConfigurationStatus(kind, item.id, 'approved')))
     if (projectId === selectedProjectId.value) await loadProjectData()
-    ElMessage.success(t('visualBible.review.approvedCount', { count: items.length }))
+    ElMessage.success(t('visualSettings.review.approvedCount', { count: items.length }))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   } finally {
     batchApprovingKind.value = null
   }
@@ -1029,9 +1035,9 @@ const approveAsset = async (id: number) => {
   try {
     await setVisualAssetStatus(id, 'approved')
     if (projectId === selectedProjectId.value) await loadProjectData()
-    ElMessage.success(t('visualBible.messages.saved'))
+    ElMessage.success(t('visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   }
 }
 
@@ -1039,9 +1045,9 @@ const assignCharacterOutfit = async (character: ScriptCharacter, value: number |
   try {
     await assignOutfitVariant(character.id, value)
     character.outfit_variant_id = value
-    ElMessage.success(t('visualBible.messages.saved'))
+    ElMessage.success(t('visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   }
 }
 
@@ -1049,9 +1055,9 @@ const assignSceneVersion = async (scene: ScriptScene, value: number | null) => {
   try {
     await selectSceneVisualVersion(scene.id, value)
     scene.selected_visual_version_id = value
-    ElMessage.success(t('visualBible.messages.saved'))
+    ElMessage.success(t('visualSettings.messages.saved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.save')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
   }
 }
 
@@ -1075,9 +1081,9 @@ const handleCharacterVisualTypeChange = async (characterId: number, value: unkno
     })
     const outlineCharacter = outlineCharacters.value.find((item) => item.id === characterId)
     if (outlineCharacter) outlineCharacter.visual_type = result.visual_type
-    ElMessage.success(t('visualBible.messages.characterTypeSaved'))
+    ElMessage.success(t('visualSettings.messages.characterTypeSaved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.errors.characterTypeSave')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.characterTypeSave')))
   } finally {
     savingCharacterTypeIds.value = savingCharacterTypeIds.value.filter((id) => id !== characterId)
   }
@@ -1092,7 +1098,7 @@ const refreshReferencePrompts = async () => {
   }
   if (referencePromptBaseline.value && JSON.stringify(referenceForm.prompts) !== referencePromptBaseline.value) {
     try {
-      await ElMessageBox.confirm(t('visualBible.references.replaceEditedPrompts'), t('visualBible.references.resetPrompts'), { type: 'warning' })
+      await ElMessageBox.confirm(t('visualSettings.references.replaceEditedPrompts'), t('visualSettings.references.resetPrompts'), { type: 'warning' })
     } catch { return }
   }
   const requestId = ++promptLoadSequence
@@ -1100,20 +1106,24 @@ const refreshReferencePrompts = async () => {
   const toolId = referenceForm.tool_preset_id
   const styleId = referenceForm.style_profile_id
   referencePromptLoading.value = true
+  const projectId = selectedProjectId.value
+  if (projectId === null) return
   try {
-    const preview = await previewCharacterReferencePrompts(characterId, {
+    const preview = await previewReferencePrompts(projectId, {
+      entity_type: 'character',
+      entity_id: characterId,
       tool_preset_id: toolId,
-      style_profile_id: styleId,
+      roles: ['identity_face', 'identity_full_body'],
     })
     if (requestId !== promptLoadSequence || !referenceDialog.value || characterId !== selectedReferenceCharacter.value?.id || toolId !== referenceForm.tool_preset_id || styleId !== referenceForm.style_profile_id) return
     referenceForm.prompt_type = preview.prompt_type
     referenceRoles.forEach((role) => {
-      referenceForm.prompts[role].positive = preview.prompts[role].positive
-      referenceForm.prompts[role].negative = preview.prompts[role].negative
+      referenceForm.prompts[role].positive = preview.prompts[role]?.positive ?? ''
+      referenceForm.prompts[role].negative = preview.prompts[role]?.negative ?? ''
     })
     referencePromptBaseline.value = JSON.stringify(referenceForm.prompts)
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.references.errors.preview')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.preview')))
   } finally {
     if (requestId === promptLoadSequence) referencePromptLoading.value = false
   }
@@ -1124,7 +1134,7 @@ const handleReferenceConfigurationChange = () => {
   if (referencePromptBaseline.value && JSON.stringify(referenceForm.prompts) !== referencePromptBaseline.value) {
     promptLoadSequence += 1
     referencePromptLoading.value = false
-    ElMessage.info(t('visualBible.references.promptsKept'))
+    ElMessage.info(t('visualSettings.references.promptsKept'))
     return
   }
   void refreshReferencePrompts()
@@ -1132,7 +1142,7 @@ const handleReferenceConfigurationChange = () => {
 
 const openReferenceGenerator = async (character: { id: number; label: string }) => {
   if (txt2imgTools.value.length === 0) {
-    ElMessage.warning(t('visualBible.references.errors.noTool'))
+    ElMessage.warning(t('visualSettings.references.errors.noTool'))
     return
   }
   selectedReferenceCharacter.value = character
@@ -1153,13 +1163,17 @@ const submitReferenceTask = async () => {
   if (selectedReferenceCharacter.value === null || referenceForm.tool_preset_id === null) {
     return
   }
+  const projectId = selectedProjectId.value
+  if (projectId === null) return
   const characterId = selectedReferenceCharacter.value.id
   const scriptTaskId = referenceEditorScriptTaskId.value
   referenceSubmitting.value = true
   try {
-    const task = await createCharacterReferenceTask(characterId, {
+    const task = await createReferenceTask(projectId, {
+      entity_type: 'character',
+      entity_id: characterId,
       tool_preset_id: referenceForm.tool_preset_id,
-      style_profile_id: referenceForm.style_profile_id,
+      roles: ['identity_face', 'identity_full_body'],
       candidate_count: referenceForm.candidate_count,
       prompts: {
         identity_face: { ...referenceForm.prompts.identity_face },
@@ -1170,51 +1184,51 @@ const submitReferenceTask = async () => {
     watchReferenceTask(task)
     if (task.project_id === selectedProjectId.value) await router.replace({ query: { ...workspaceQuery.value, tab: 'references', character_id: String(characterId), reference_task_id: String(task.id) } })
     referenceDialog.value = false
-    ElMessage.success(t('visualBible.references.messages.started'))
+    ElMessage.success(t('visualSettings.references.messages.started'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.references.errors.create')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.create')))
   } finally {
     referenceSubmitting.value = false
   }
 }
 
-const suspendReferenceTask = async (task: CharacterReferenceTask) => {
+const suspendReferenceTask = async (task: ReferenceTask) => {
   const actionId = `suspend-${task.id}`
   referenceActionIds.value = [...referenceActionIds.value, actionId]
   try {
-    updateReferenceTask(await suspendCharacterReferenceTask(task.id))
-    ElMessage.success(t('visualBible.references.messages.suspended'))
+    updateReferenceTask(await suspendReferenceTaskApi(task.id))
+    ElMessage.success(t('visualSettings.references.messages.suspended'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.references.errors.suspend')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.suspend')))
   } finally {
     referenceActionIds.value = referenceActionIds.value.filter((id) => id !== actionId)
   }
 }
 
-const continueReferenceTask = async (task: CharacterReferenceTask) => {
+const continueReferenceTask = async (task: ReferenceTask) => {
   const actionId = `continue-${task.id}`
   referenceActionIds.value = [...referenceActionIds.value, actionId]
   try {
-    const updated = await continueCharacterReferenceTask(task.id)
+    const updated = await continueReferenceTaskApi(task.id)
     updateReferenceTask(updated)
     watchReferenceTask(updated)
-    ElMessage.success(t('visualBible.references.messages.continued'))
+    ElMessage.success(t('visualSettings.references.messages.continued'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.references.errors.continue')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.continue')))
   } finally {
     referenceActionIds.value = referenceActionIds.value.filter((id) => id !== actionId)
   }
 }
 
 const approveReferenceCandidate = async (
-  task: CharacterReferenceTask,
-  candidate: CharacterReferenceCandidateSet,
+  task: ReferenceTask,
+  candidate: ReferenceCandidateSet,
 ) => {
   const actionId = `approve-${task.id}-${candidate.candidate_index}`
   try {
     await ElMessageBox.confirm(
-      t('visualBible.references.approveConfirm', { index: candidate.candidate_index }),
-      t('visualBible.references.approve'),
+      t('visualSettings.references.approveConfirm', { index: candidate.candidate_index }),
+      t('visualSettings.references.approve'),
       { type: 'warning' },
     )
   } catch {
@@ -1222,15 +1236,15 @@ const approveReferenceCandidate = async (
   }
   referenceActionIds.value = [...referenceActionIds.value, actionId]
   try {
-    const updated = await approveCharacterReferenceSet(task.id, candidate.candidate_index)
+    const updated = await approveReferenceCandidateSet(task.id, candidate.candidate_index)
     updateReferenceTask(updated)
     if (task.project_id === selectedProjectId.value) {
       const refreshedAssets = await listVisualAssets(task.project_id)
       if (task.project_id === selectedProjectId.value) assets.value = refreshedAssets
     }
-    ElMessage.success(t('visualBible.references.messages.approved'))
+    ElMessage.success(t('visualSettings.references.messages.approved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualBible.references.errors.approve')))
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.references.errors.approve')))
   } finally {
     referenceActionIds.value = referenceActionIds.value.filter((id) => id !== actionId)
   }
@@ -1243,20 +1257,21 @@ const applyReferenceLocation = () => {
   if (characterId !== null) {
     if (!outlineCharacterOptions.value.some((item) => item.id === characterId)) {
       expandedReferenceCharacter.value = null
-      ElMessage.warning(t('visualBible.errors.targetUnavailable'))
+      ElMessage.warning(t('visualSettings.errors.targetUnavailable'))
       return
     }
     expandedReferenceCharacter.value = characterId
     if (referenceTaskId !== null) {
       selectedReferenceTaskIds[characterId] = referenceTaskId
-      if (!referenceTasksFor(characterId).some((task) => task.id === referenceTaskId)) ElMessage.warning(t('visualBible.errors.targetUnavailable'))
+      if (!referenceTasksFor(characterId).some((task) => task.id === referenceTaskId)) ElMessage.warning(t('visualSettings.errors.targetUnavailable'))
     }
   } else if (referenceTaskId !== null) {
     const task = Object.values(referenceTasks.value).flat().find((item) => item.id === referenceTaskId)
-    if (task) {
-      expandedReferenceCharacter.value = task.outline_character_id
-      selectedReferenceTaskIds[task.outline_character_id] = task.id
-    } else ElMessage.warning(t('visualBible.errors.targetUnavailable'))
+    const targetCharacterId = task?.outline_character_id ?? task?.entity_id ?? null
+    if (task && targetCharacterId !== null) {
+      expandedReferenceCharacter.value = targetCharacterId
+      selectedReferenceTaskIds[targetCharacterId] = task.id
+    } else ElMessage.warning(t('visualSettings.errors.targetUnavailable'))
   }
 }
 const handleScriptTaskSelection = () => {
@@ -1346,7 +1361,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="visual-bible-page" v-loading="loading || taskVisualLoading">
+  <div class="visual-settings-page" v-loading="loading || taskVisualLoading">
     <div class="page-header">
       <div class="selectors">
         <el-select
@@ -1354,11 +1369,11 @@ onBeforeUnmount(() => {
           @change="handleScriptTaskSelection"
           clearable
           filterable
-          :placeholder="t('visualBible.scriptTaskPlaceholder')"
-          :aria-label="t('visualBible.scriptTask')"
+          :placeholder="t('visualSettings.scriptTaskPlaceholder')"
+          :aria-label="t('visualSettings.scriptTask')"
         >
           <template #prefix
-            ><span class="selector-prefix">{{ t('visualBible.scriptTask') }}</span></template
+            ><span class="selector-prefix">{{ t('visualSettings.scriptTask') }}</span></template
           >
           <el-option
             v-for="task in tasks"
@@ -1371,23 +1386,23 @@ onBeforeUnmount(() => {
     </div>
 
     <WorkflowReadiness
-      :title="t('visualBible.readiness.title')"
-      :description="t('visualBible.readiness.description')"
+      :title="t('visualSettings.readiness.title')"
+      :description="t('visualSettings.readiness.description')"
       :items="readinessItems"
     />
 
-    <el-tabs v-model="activeBibleTab" class="workspace-tabs visual-bible-tabs">
+    <el-tabs v-model="activeBibleTab" class="workspace-tabs visual-settings-tabs">
       <el-tab-pane name="assignments">
-        <template #label><el-icon><Setting /></el-icon>{{ t('visualBible.tabs.assignments') }}</template>
+        <template #label><el-icon><Setting /></el-icon>{{ t('visualSettings.tabs.assignments') }}</template>
         <section class="panel">
           <header class="panel__heading">
             <div>
-              <div class="title-with-info"><h2>{{ t('visualBible.assignments.title') }}</h2><InfoTip :content="t('visualBible.assignments.hint')" :label="t('visualBible.assignments.title')" /></div>
+              <div class="title-with-info"><h2>{{ t('visualSettings.assignments.title') }}</h2><InfoTip :content="t('visualSettings.assignments.hint')" :label="t('visualSettings.assignments.title')" /></div>
             </div>
           </header>
           <div class="panel__body">
             <el-tabs v-model="activeAssignmentTab" class="nested-tabs">
-              <el-tab-pane :label="t('visualBible.assignments.characters')" name="characters">
+              <el-tab-pane :label="t('visualSettings.assignments.characters')" name="characters">
                 <div class="character-type-grid">
                   <article
                     v-for="character in outlineCharacterOptions"
@@ -1395,18 +1410,18 @@ onBeforeUnmount(() => {
                     class="character-type-card"
                   >
                     <div>
-                       <strong>{{ character.label }}</strong><InfoTip :content="t('visualBible.assignments.characterTypesHint')" :label="`${character.label} ${t('visualBible.assignments.characterTypes')}`" />
+                       <strong>{{ character.label }}</strong><InfoTip :content="t('visualSettings.assignments.characterTypesHint')" :label="`${character.label} ${t('visualSettings.assignments.characterTypes')}`" />
                     </div>
                     <el-select
                       :model-value="character.visual_type"
-                      :aria-label="`${character.label} ${t('visualBible.assignments.characterTypes')}`"
+                      :aria-label="`${character.label} ${t('visualSettings.assignments.characterTypes')}`"
                       :loading="savingCharacterTypeIds.includes(character.id)"
                       @change="handleCharacterVisualTypeChange(character.id, $event)"
                     >
                       <el-option
                         v-for="value in ['realistic_human', 'stylized_human', 'non_human']"
                         :key="value"
-                        :label="t(`visualBible.characterVisualTypes.${value}`)"
+                        :label="t(`visualSettings.characterVisualTypes.${value}`)"
                         :value="value"
                       />
                     </el-select>
@@ -1414,21 +1429,21 @@ onBeforeUnmount(() => {
                 </div>
 
                 <el-table :data="characters" max-height="480" class="assignment-table">
-                  <el-table-column :label="t('visualBible.character')" min-width="210">
+                  <el-table-column :label="t('visualSettings.character')" min-width="210">
                     <template #default="{ row }">
                        <strong>{{ row.name }}</strong>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualBible.review.section')" width="90">
+                  <el-table-column :label="t('visualSettings.review.section')" width="90">
                     <template #default="{ row }">§{{ row.section_no ?? '-' }}</template>
                   </el-table-column>
-                  <el-table-column :label="t('visualBible.outfits.title')" min-width="320">
+                  <el-table-column :label="t('visualSettings.outfits.title')" min-width="320">
                     <template #default="{ row }">
                       <el-select
                         :model-value="row.outfit_variant_id"
                         clearable
-                        :aria-label="`${row.name} ${t('visualBible.outfits.title')}`"
-                        :placeholder="t('visualBible.assignments.defaultOutfit')"
+                        :aria-label="`${row.name} ${t('visualSettings.outfits.title')}`"
+                        :placeholder="t('visualSettings.assignments.defaultOutfit')"
                         @change="handleCharacterOutfitChange(row, $event)"
                       >
                         <el-option
@@ -1438,7 +1453,7 @@ onBeforeUnmount(() => {
                               (item.status === 'approved' || (item.status === 'draft' && item.id === row.outfit_variant_id)),
                           )"
                           :key="outfit.id"
-                          :label="`${outfit.name} · v${outfit.version} · ${t(`visualBible.status.${outfit.status}`)}`"
+                          :label="`${outfit.name} · v${outfit.version} · ${t(`visualSettings.status.${outfit.status}`)}`"
                           :value="outfit.id"
                         />
                       </el-select>
@@ -1452,20 +1467,20 @@ onBeforeUnmount(() => {
                   </el-table-column>
                 </el-table>
               </el-tab-pane>
-              <el-tab-pane :label="t('visualBible.assignments.scenes')" name="scenes">
+              <el-tab-pane :label="t('visualSettings.assignments.scenes')" name="scenes">
                 <el-table :data="scenes" max-height="560" class="assignment-table">
-                  <el-table-column :label="t('visualBible.scenes.scene')" min-width="260">
+                  <el-table-column :label="t('visualSettings.scenes.scene')" min-width="260">
                     <template #default="{ row }">
                        <strong>{{ row.name }}</strong>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualBible.scenes.title')" min-width="340">
+                  <el-table-column :label="t('visualSettings.scenes.title')" min-width="340">
                     <template #default="{ row }">
                       <el-select
                         :model-value="row.selected_visual_version_id"
                         clearable
-                        :aria-label="`${row.name} ${t('visualBible.scenes.title')}`"
-                        :placeholder="t('visualBible.assignments.noSceneVersion')"
+                        :aria-label="`${row.name} ${t('visualSettings.scenes.title')}`"
+                        :placeholder="t('visualSettings.assignments.noSceneVersion')"
                         @change="handleSceneVersionChange(row, $event)"
                       >
                         <el-option
@@ -1475,7 +1490,7 @@ onBeforeUnmount(() => {
                               (item.status === 'approved' || (item.status === 'draft' && item.id === row.selected_visual_version_id)),
                           )"
                           :key="version.id"
-                          :label="`v${version.version} · ${t(`visualBible.status.${version.status}`)}`"
+                          :label="`v${version.version} · ${t(`visualSettings.status.${version.status}`)}`"
                           :value="version.id"
                         />
                       </el-select>
@@ -1506,7 +1521,7 @@ onBeforeUnmount(() => {
 
       <el-tab-pane name="library">
         <template #label>
-          <el-icon><Collection /></el-icon>{{ t('visualBible.tabs.library') }}
+          <el-icon><Collection /></el-icon>{{ t('visualSettings.tabs.library') }}
           <el-badge
             :value="draftOutfits.length + draftScenes.length"
             :hidden="draftOutfits.length + draftScenes.length === 0"
@@ -1515,33 +1530,33 @@ onBeforeUnmount(() => {
         <section class="panel review-inbox">
           <header class="panel__heading">
             <div>
-              <div class="title-with-info"><h2>{{ t('visualBible.review.title') }}</h2><InfoTip :content="t('visualBible.review.description')" :label="t('visualBible.review.title')" /></div>
+              <div class="title-with-info"><h2>{{ t('visualSettings.review.title') }}</h2><InfoTip :content="t('visualSettings.review.description')" :label="t('visualSettings.review.title')" /></div>
             </div>
             <el-segmented
               v-model="libraryStatusFilter"
               :options="[
-                { label: t('visualBible.review.draft'), value: 'draft' },
-                { label: t('visualBible.review.approved'), value: 'approved' },
-                { label: t('visualBible.status.archived'), value: 'archived' },
-                { label: t('visualBible.review.all'), value: 'all' },
+                { label: t('visualSettings.review.draft'), value: 'draft' },
+                { label: t('visualSettings.review.approved'), value: 'approved' },
+                { label: t('visualSettings.status.archived'), value: 'archived' },
+                { label: t('visualSettings.review.all'), value: 'all' },
               ]"
             />
           </header>
           <div class="panel__body">
             <el-tabs v-model="activeLibraryTab" class="nested-tabs">
-              <el-tab-pane :label="`${t('visualBible.outfits.title')} (${filteredOutfits.length})`" name="outfits">
+              <el-tab-pane :label="`${t('visualSettings.outfits.title')} (${filteredOutfits.length})`" name="outfits">
                 <div class="review-toolbar">
-                  <el-button :icon="Plus" :disabled="selectedProjectId === null" @click="openOutfitEditor()">{{ t('visualBible.add') }}</el-button>
+                  <el-button :icon="Plus" :disabled="selectedProjectId === null" @click="openOutfitEditor()">{{ t('visualSettings.add') }}</el-button>
                   <el-button
                     v-if="draftOutfits.length > 0"
                     type="success"
                     :icon="Check"
                     :loading="batchApprovingKind === 'outfit'"
                     @click="approveAllDrafts('outfit')"
-                  >{{ t('visualBible.review.approveAllCount', { count: draftOutfits.length }) }}</el-button>
+                  >{{ t('visualSettings.review.approveAllCount', { count: draftOutfits.length }) }}</el-button>
                 </div>
                 <div class="review-list">
-                  <el-empty v-if="filteredOutfits.length === 0" :description="t('visualBible.empty')" />
+                  <el-empty v-if="filteredOutfits.length === 0" :description="t('visualSettings.empty')" />
                   <div v-for="item in filteredOutfits" :key="item.id" class="row review-row">
                     <div>
                       <strong>{{ item.name }} · v{{ item.version }}</strong>
@@ -1550,34 +1565,34 @@ onBeforeUnmount(() => {
                       <el-button link type="primary" @click="openOutfitEditor(item)">{{ t('ux.copyAndEdit') }}</el-button>
                       <el-popover placement="bottom-start" :width="360" trigger="click">
                         <template #reference>
-                          <el-button link :icon="InfoFilled">{{ t('visualBible.review.technicalDetails') }}</el-button>
+                          <el-button link :icon="InfoFilled">{{ t('visualSettings.review.technicalDetails') }}</el-button>
                         </template>
                         <span class="technical-detail">{{ item.key }}</span>
                       </el-popover>
                     </div>
                     <div class="review-row-actions">
                     <el-button v-if="item.status === 'draft'" type="success" plain :icon="Check" :disabled="removingConfiguration !== null" @click="approveConfig('outfit', item.id)">
-                      {{ t('visualBible.approve') }}
+                      {{ t('visualSettings.approve') }}
                     </el-button>
-                    <el-tag v-else :type="item.status === 'archived' ? 'info' : 'success'">{{ t(`visualBible.status.${item.status}`) }}</el-tag>
-                    <el-button v-if="item.status !== 'archived'" type="danger" plain :disabled="removingConfiguration !== null || batchApprovingKind !== null" @click="removeConfiguration('outfit', item)">{{ t(`visualBible.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
+                    <el-tag v-else :type="item.status === 'archived' ? 'info' : 'success'">{{ t(`visualSettings.status.${item.status}`) }}</el-tag>
+                    <el-button v-if="item.status !== 'archived'" type="danger" plain :disabled="removingConfiguration !== null || batchApprovingKind !== null" @click="removeConfiguration('outfit', item)">{{ t(`visualSettings.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
                     </div>
                   </div>
                 </div>
               </el-tab-pane>
-              <el-tab-pane :label="`${t('visualBible.scenes.title')} (${filteredSceneVersions.length})`" name="scenes">
+              <el-tab-pane :label="`${t('visualSettings.scenes.title')} (${filteredSceneVersions.length})`" name="scenes">
                 <div class="review-toolbar">
-                  <el-button :icon="Plus" :disabled="selectedProjectId === null" @click="openSceneEditor()">{{ t('visualBible.add') }}</el-button>
+                  <el-button :icon="Plus" :disabled="selectedProjectId === null" @click="openSceneEditor()">{{ t('visualSettings.add') }}</el-button>
                   <el-button
                     v-if="draftScenes.length > 0"
                     type="success"
                     :icon="Check"
                     :loading="batchApprovingKind === 'scene'"
                     @click="approveAllDrafts('scene')"
-                  >{{ t('visualBible.review.approveAllCount', { count: draftScenes.length }) }}</el-button>
+                  >{{ t('visualSettings.review.approveAllCount', { count: draftScenes.length }) }}</el-button>
                 </div>
                 <div class="review-list">
-                  <el-empty v-if="filteredSceneVersions.length === 0" :description="t('visualBible.empty')" />
+                  <el-empty v-if="filteredSceneVersions.length === 0" :description="t('visualSettings.empty')" />
                   <div v-for="item in filteredSceneVersions" :key="item.id" class="row review-row">
                     <div>
                       <strong>{{ sceneVersionLabel(item) }}</strong>
@@ -1585,16 +1600,16 @@ onBeforeUnmount(() => {
                       <el-button link type="primary" @click="openSettingDetails('scene', item)">{{ t('ux.details') }}</el-button>
                       <el-button link type="primary" @click="openSceneEditor(item)">{{ t('ux.copyAndEdit') }}</el-button>
                       <el-popover placement="bottom-start" :width="360" trigger="click">
-                        <template #reference><el-button link :icon="InfoFilled">{{ t('visualBible.review.technicalDetails') }}</el-button></template>
+                        <template #reference><el-button link :icon="InfoFilled">{{ t('visualSettings.review.technicalDetails') }}</el-button></template>
                         <span class="technical-detail">scene #{{ item.script_scene_id }}</span>
                       </el-popover>
                     </div>
                     <div class="review-row-actions">
                     <el-button v-if="item.status === 'draft'" type="success" plain :icon="Check" :disabled="removingConfiguration !== null" @click="approveConfig('scene', item.id)">
-                      {{ t('visualBible.approve') }}
+                      {{ t('visualSettings.approve') }}
                     </el-button>
-                    <el-tag v-else :type="item.status === 'archived' ? 'info' : 'success'">{{ t(`visualBible.status.${item.status}`) }}</el-tag>
-                    <el-button v-if="item.status !== 'archived'" type="danger" plain :disabled="removingConfiguration !== null || batchApprovingKind !== null" @click="removeConfiguration('scene', item)">{{ t(`visualBible.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
+                    <el-tag v-else :type="item.status === 'archived' ? 'info' : 'success'">{{ t(`visualSettings.status.${item.status}`) }}</el-tag>
+                    <el-button v-if="item.status !== 'archived'" type="danger" plain :disabled="removingConfiguration !== null || batchApprovingKind !== null" @click="removeConfiguration('scene', item)">{{ t(`visualSettings.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
                     </div>
                   </div>
                 </div>
@@ -1604,7 +1619,7 @@ onBeforeUnmount(() => {
                 <div class="review-list"><div v-for="item in styles" :key="item.id" class="row">
                   <div><strong>{{ item.name }} · v{{ item.version }}</strong><p>{{ item.positive_natural_language || item.positive_tag }}</p>
                     <el-button link type="primary" @click="openSettingDetails('style', item)">{{ t('ux.details') }}</el-button></div>
-                  <el-tag>{{ t(`visualBible.status.${item.status}`) }}</el-tag>
+                  <el-tag>{{ t(`visualSettings.status.${item.status}`) }}</el-tag>
                 </div></div>
               </el-tab-pane>
             </el-tabs>
@@ -1614,14 +1629,14 @@ onBeforeUnmount(() => {
 
     </el-tabs>
 
-    <el-drawer v-model="detailsDialog" :title="t('visualBible.details.title')" size="min(640px, 96vw)" append-to-body>
+    <el-drawer v-model="detailsDialog" :title="t('visualSettings.details.title')" size="min(640px, 96vw)" append-to-body>
       <template v-if="detailVersion">
         <h3>{{ detailKind === 'scene' ? sceneVersionLabel(detailVersion as SceneVisualVersion) : (detailVersion as OutfitVariant | StyleProfile).name }}</h3>
-        <el-tag :type="referenceStatusTagType(detailVersion.status)">{{ t(`visualBible.status.${detailVersion.status}`) }} · v{{ detailVersion.version }}</el-tag>
+        <el-tag :type="referenceStatusTagType(detailVersion.status)">{{ t(`visualSettings.status.${detailVersion.status}`) }} · v{{ detailVersion.version }}</el-tag>
         <VisualSettingDetails :kind="detailKind" :value="detailVersion" />
         <el-form v-if="detailKind === 'outfit' && detailVersion.status === 'approved'" label-position="top">
-          <el-form-item :label="t('visualBible.details.selectCharacter')">
-            <el-select v-model="bindingCharacterId" :placeholder="t('visualBible.details.selectCharacter')">
+          <el-form-item :label="t('visualSettings.details.selectCharacter')">
+            <el-select v-model="bindingCharacterId" :placeholder="t('visualSettings.details.selectCharacter')">
               <el-option v-for="character in bindingCharacterOptions" :key="character.id" :value="character.id" :label="`${character.name} · ${t('scripts.sections.sectionNo', { sectionNo: character.section_no ?? '?' })}`" />
             </el-select>
           </el-form-item>
@@ -1630,7 +1645,7 @@ onBeforeUnmount(() => {
         <el-collapse>
           <el-collapse-item :title="t('ux.advancedSettings')" name="technical">
             <dl class="setting-technical-details">
-              <dt>{{ t('visualBible.key') }}</dt><dd>{{ 'key' in detailVersion ? detailVersion.key : (detailVersion as SceneVisualVersion).script_scene_id }}</dd>
+              <dt>{{ t('visualSettings.key') }}</dt><dd>{{ 'key' in detailVersion ? detailVersion.key : (detailVersion as SceneVisualVersion).script_scene_id }}</dd>
               <dt>ID</dt><dd>{{ detailVersion.id }}</dd>
             </dl>
           </el-collapse-item>
@@ -1639,18 +1654,18 @@ onBeforeUnmount(() => {
       <template #footer>
         <div class="detail-actions" v-if="detailVersion">
           <el-button v-if="detailKind !== 'style'" @click="copySettingVersion">{{ t('ux.copyAndEdit') }}</el-button>
-          <el-button v-if="detailKind !== 'style' && detailVersion.status === 'draft'" type="success" @click="approveConfig(detailKind, detailVersion.id)">{{ t('visualBible.approve') }}</el-button>
+          <el-button v-if="detailKind !== 'style' && detailVersion.status === 'draft'" type="success" @click="approveConfig(detailKind, detailVersion.id)">{{ t('visualSettings.approve') }}</el-button>
           <el-button v-if="detailKind !== 'style' && detailVersion.status === 'approved'" type="primary" :disabled="!canUseVersion" @click="useSettingVersion">{{ t('ux.useVersion') }}</el-button>
-          <el-button v-if="detailKind !== 'style' && detailVersion.status !== 'archived'" type="danger" :disabled="removingConfiguration !== null" @click="removeConfiguration(detailKind, detailVersion as OutfitVariant | SceneVisualVersion)">{{ t(`visualBible.review.${detailVersion.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
+          <el-button v-if="detailKind !== 'style' && detailVersion.status !== 'archived'" type="danger" :disabled="removingConfiguration !== null" @click="removeConfiguration(detailKind, detailVersion as OutfitVariant | SceneVisualVersion)">{{ t(`visualSettings.review.${detailVersion.status === 'draft' ? 'delete' : 'archive'}`) }}</el-button>
         </div>
       </template>
     </el-drawer>
 
-    <el-dialog v-model="outfitDialog" :title="copiedOutfit ? t('ux.copyAndEdit') : t('visualBible.outfits.add')" width="min(620px, 96vw)">
-      <template #header><div class="title-with-info"><span>{{ copiedOutfit ? t('ux.copyAndEdit') : t('visualBible.outfits.add') }}</span><InfoTip v-if="copiedOutfit" :content="t('visualBible.details.copyHint')" :label="t('visualBible.outfits.add')" /></div></template>
-      <el-alert v-if="outfitEditTarget" :title="canApplyOutfit ? t('visualBible.details.applyTarget', { target: outfitEditTarget.label }) : t('visualBible.details.applyContextChanged')" :type="canApplyOutfit ? 'info' : 'warning'" :closable="false" />
+    <el-dialog v-model="outfitDialog" :title="copiedOutfit ? t('ux.copyAndEdit') : t('visualSettings.outfits.add')" width="min(620px, 96vw)">
+      <template #header><div class="title-with-info"><span>{{ copiedOutfit ? t('ux.copyAndEdit') : t('visualSettings.outfits.add') }}</span><InfoTip v-if="copiedOutfit" :content="t('visualSettings.details.copyHint')" :label="t('visualSettings.outfits.add')" /></div></template>
+      <el-alert v-if="outfitEditTarget" :title="canApplyOutfit ? t('visualSettings.details.applyTarget', { target: outfitEditTarget.label }) : t('visualSettings.details.applyContextChanged')" :type="canApplyOutfit ? 'info' : 'warning'" :closable="false" />
       <el-form label-position="top">
-        <el-form-item :label="t('visualBible.character')"
+        <el-form-item :label="t('visualSettings.character')"
           ><el-select v-model="outfitForm.outline_character_id" :disabled="copiedOutfit !== null || outfitEditTarget !== null"
             ><el-option
               v-for="option in outlineCharacterOptions"
@@ -1659,67 +1674,67 @@ onBeforeUnmount(() => {
               :value="option.id" /></el-select
         ></el-form-item>
         <div>
-          <el-form-item :label="t('visualBible.name')"
+          <el-form-item :label="t('visualSettings.name')"
             ><el-input v-model="outfitForm.name"
           /></el-form-item>
         </div>
-        <el-form-item :label="t('visualBible.outfits.garments')"
+        <el-form-item :label="t('visualSettings.outfits.garments')"
           ><el-input v-model="outfitForm.garments"
         /></el-form-item>
         <div class="form-grid">
-          <el-form-item :label="t('visualBible.outfits.colors')"
+          <el-form-item :label="t('visualSettings.outfits.colors')"
             ><el-input v-model="outfitForm.colors" /></el-form-item
-          ><el-form-item :label="t('visualBible.outfits.materials')"
+          ><el-form-item :label="t('visualSettings.outfits.materials')"
             ><el-input v-model="outfitForm.materials"
           /></el-form-item>
         </div>
-        <el-form-item :label="t('visualBible.outfits.accessories')"
+        <el-form-item :label="t('visualSettings.outfits.accessories')"
           ><el-input v-model="outfitForm.accessories"
         /></el-form-item>
-        <el-form-item :label="t('visualBible.details.negativeConstraints')"><el-input v-model="outfitForm.negative_constraints" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item :label="t('visualSettings.details.negativeConstraints')"><el-input v-model="outfitForm.negative_constraints" type="textarea" :rows="3" /></el-form-item>
         <el-collapse>
           <el-collapse-item :title="t('ux.advancedSettings')" name="advanced">
-            <el-form-item :label="t('visualBible.key')"><el-input v-model="outfitForm.key" :disabled="copiedOutfit !== null" /></el-form-item>
-            <el-form-item :label="t('visualBible.details.layerOrder')"><el-input v-model="outfitForm.layer_order" type="textarea" /></el-form-item>
-            <el-form-item :label="t('visualBible.details.patterns')"><el-input v-model="outfitForm.patterns" type="textarea" /></el-form-item>
-            <el-form-item :label="t('visualBible.details.triggerTokens')"><el-input v-model="outfitForm.trigger_tokens" type="textarea" /></el-form-item>
+            <el-form-item :label="t('visualSettings.key')"><el-input v-model="outfitForm.key" :disabled="copiedOutfit !== null" /></el-form-item>
+            <el-form-item :label="t('visualSettings.details.layerOrder')"><el-input v-model="outfitForm.layer_order" type="textarea" /></el-form-item>
+            <el-form-item :label="t('visualSettings.details.patterns')"><el-input v-model="outfitForm.patterns" type="textarea" /></el-form-item>
+            <el-form-item :label="t('visualSettings.details.triggerTokens')"><el-input v-model="outfitForm.trigger_tokens" type="textarea" /></el-form-item>
           </el-collapse-item>
         </el-collapse>
         </el-form
       ><template #footer
         ><el-button @click="outfitDialog = false">{{ t('projects.cancel') }}</el-button
-        ><el-button :type="outfitEditTarget ? 'default' : 'primary'" :loading="savingConfiguration === 'outfit'" @click="saveOutfit(false)">{{ t('visualBible.details.saveDraft') }}</el-button>
-        <el-button v-if="outfitEditTarget" type="primary" :disabled="!canApplyOutfit" :loading="savingConfiguration === 'outfit'" @click="saveOutfit(true)">{{ t('visualBible.details.saveAndApply') }}</el-button></template
+        ><el-button :type="outfitEditTarget ? 'default' : 'primary'" :loading="savingConfiguration === 'outfit'" @click="saveOutfit(false)">{{ t('visualSettings.details.saveDraft') }}</el-button>
+        <el-button v-if="outfitEditTarget" type="primary" :disabled="!canApplyOutfit" :loading="savingConfiguration === 'outfit'" @click="saveOutfit(true)">{{ t('visualSettings.details.saveAndApply') }}</el-button></template
       >
     </el-dialog>
 
-    <el-dialog v-model="sceneDialog" :title="copiedScene ? t('ux.copyAndEdit') : t('visualBible.scenes.add')" width="min(680px, 96vw)">
-      <template #header><div class="title-with-info"><span>{{ copiedScene ? t('ux.copyAndEdit') : t('visualBible.scenes.add') }}</span><InfoTip v-if="copiedScene" :content="t('visualBible.details.copyHint')" :label="t('visualBible.scenes.add')" /></div></template>
-      <el-alert v-if="sceneEditTarget" :title="canApplyScene ? t('visualBible.details.applyTarget', { target: sceneEditTarget.label }) : t('visualBible.details.applyContextChanged')" :type="canApplyScene ? 'info' : 'warning'" :closable="false" />
+    <el-dialog v-model="sceneDialog" :title="copiedScene ? t('ux.copyAndEdit') : t('visualSettings.scenes.add')" width="min(680px, 96vw)">
+      <template #header><div class="title-with-info"><span>{{ copiedScene ? t('ux.copyAndEdit') : t('visualSettings.scenes.add') }}</span><InfoTip v-if="copiedScene" :content="t('visualSettings.details.copyHint')" :label="t('visualSettings.scenes.add')" /></div></template>
+      <el-alert v-if="sceneEditTarget" :title="canApplyScene ? t('visualSettings.details.applyTarget', { target: sceneEditTarget.label }) : t('visualSettings.details.applyContextChanged')" :type="canApplyScene ? 'info' : 'warning'" :closable="false" />
       <el-form label-position="top"
-        ><el-form-item :label="t('visualBible.scenes.scene')"
+        ><el-form-item :label="t('visualSettings.scenes.scene')"
           ><el-select v-model="sceneForm.script_scene_id" :disabled="copiedScene !== null || sceneEditTarget !== null"
             ><el-option
               v-for="scene in scenes"
               :key="scene.id"
               :label="scene.name"
               :value="scene.id" /></el-select></el-form-item
-        ><el-form-item :label="t('visualBible.scenes.landmarks')"
+        ><el-form-item :label="t('visualSettings.scenes.landmarks')"
           ><el-input v-model="sceneForm.landmarks" /></el-form-item
-        ><el-form-item v-if="!fixedSceneEditor" :label="t('visualBible.objectStates')"
+        ><el-form-item v-if="!fixedSceneEditor" :label="t('visualSettings.objectStates')"
           ><el-input v-model="sceneForm.object_states" type="textarea" /></el-form-item
-        ><el-form-item :label="t('visualBible.spatialRelations')"
+        ><el-form-item :label="t('visualSettings.spatialRelations')"
           ><el-input v-model="sceneForm.spatial_relations" type="textarea" /></el-form-item
-        ><el-form-item v-if="!fixedSceneEditor" :label="t('visualBible.details.lightingState')"><el-input v-model="sceneForm.lighting_state" type="textarea" /></el-form-item>
+        ><el-form-item v-if="!fixedSceneEditor" :label="t('visualSettings.details.lightingState')"><el-input v-model="sceneForm.lighting_state" type="textarea" /></el-form-item>
         <el-collapse><el-collapse-item :title="t('ux.advancedSettings')" name="advanced">
-          <el-form-item :label="t('visualBible.details.cameraPresets')"><el-input v-model="sceneForm.camera_presets" type="textarea" /></el-form-item>
-          <el-form-item :label="t('visualBible.details.colorPalette')"><el-input v-model="sceneForm.color_palette" type="textarea" /></el-form-item>
+          <el-form-item :label="t('visualSettings.details.cameraPresets')"><el-input v-model="sceneForm.camera_presets" type="textarea" /></el-form-item>
+          <el-form-item :label="t('visualSettings.details.colorPalette')"><el-input v-model="sceneForm.color_palette" type="textarea" /></el-form-item>
         </el-collapse-item></el-collapse>
       </el-form>
       <template #footer
         ><el-button @click="sceneDialog = false">{{ t('projects.cancel') }}</el-button
-        ><el-button :type="sceneEditTarget ? 'default' : 'primary'" :loading="savingConfiguration === 'scene'" @click="saveScene(false)">{{ t('visualBible.details.saveDraft') }}</el-button>
-        <el-button v-if="sceneEditTarget" type="primary" :disabled="!canApplyScene" :loading="savingConfiguration === 'scene'" @click="saveScene(true)">{{ t('visualBible.details.saveAndApply') }}</el-button></template
+        ><el-button :type="sceneEditTarget ? 'default' : 'primary'" :loading="savingConfiguration === 'scene'" @click="saveScene(false)">{{ t('visualSettings.details.saveDraft') }}</el-button>
+        <el-button v-if="sceneEditTarget" type="primary" :disabled="!canApplyScene" :loading="savingConfiguration === 'scene'" @click="saveScene(true)">{{ t('visualSettings.details.saveAndApply') }}</el-button></template
       >
     </el-dialog>
 
@@ -1727,7 +1742,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.visual-bible-page {
+.visual-settings-page {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
@@ -1745,14 +1760,14 @@ onBeforeUnmount(() => {
 .setting-technical-details { overflow-wrap: anywhere; }
 .setting-technical-details dd { margin: 5px 0 12px; }
 
-.visual-bible-tabs :deep(.el-tabs__item),
+.visual-settings-tabs :deep(.el-tabs__item),
 .nested-tabs :deep(.el-tabs__item) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
 }
 
-.visual-bible-tabs :deep(.el-badge__content) {
+.visual-settings-tabs :deep(.el-badge__content) {
   transform: translateY(-5px) translateX(6px) scale(0.82);
 }
 

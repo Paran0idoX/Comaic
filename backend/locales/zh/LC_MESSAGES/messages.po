@@ -104,55 +104,55 @@ msgstr "评测进程没有返回该候选轨道的结果。"
 msgid "consistency.runtime_interrupted"
 msgstr "服务重启导致一致性评估中断，请重新提交。"
 
-msgid "character_reference.character_not_found"
+msgid "reference_generation.character_not_found"
 msgstr "角色基准设定不存在。"
 
-msgid "character_reference.task_not_found"
+msgid "reference_generation.task_not_found"
 msgstr "参考图生成任务不存在。"
 
-msgid "character_reference.tool_not_found"
+msgid "reference_generation.tool_not_found"
 msgstr "生图工具不存在。"
 
-msgid "character_reference.style_not_approved"
+msgid "reference_generation.style_not_approved"
 msgstr "所选风格不存在、未确认或不属于当前项目。"
 
-msgid "character_reference.txt2img_required"
+msgid "reference_generation.txt2img_required"
 msgstr "所选工具不支持文生图能力。"
 
-msgid "character_reference.tool_invalid"
+msgid "reference_generation.tool_invalid"
 msgstr "所选生图工具配置不完整。"
 
-msgid "character_reference.candidate_count_invalid"
+msgid "reference_generation.candidate_count_invalid"
 msgstr "每类候选参考图数量必须在 1 到 4 之间。"
 
-msgid "character_reference.prompts_invalid"
+msgid "reference_generation.prompts_invalid"
 msgstr "脸部和全身参考图提示词必须完整且有效。"
 
-msgid "character_reference.task_state_invalid"
+msgid "reference_generation.task_state_invalid"
 msgstr "当前任务状态不允许执行此操作。"
 
-msgid "character_reference.no_image"
+msgid "reference_generation.no_image"
 msgstr "生图工具没有返回参考图片。"
 
-msgid "character_reference.partial_failure"
+msgid "reference_generation.partial_failure"
 msgstr "部分参考图生成失败，可继续补全缺失图片。"
 
-msgid "character_reference.candidate_incomplete"
+msgid "reference_generation.candidate_incomplete"
 msgstr "所选候选参考图尚未生成完整。"
 
-msgid "character_reference.already_approved"
+msgid "reference_generation.already_approved"
 msgstr "该任务已经确认了另一组参考图。"
 
-msgid "character_reference.image_not_found"
+msgid "reference_generation.image_not_found"
 msgstr "候选参考图不存在。"
 
-msgid "character_reference.image_missing"
+msgid "reference_generation.image_missing"
 msgstr "候选参考图文件不存在。"
 
-msgid "character_reference.invalid_image"
+msgid "reference_generation.invalid_image"
 msgstr "生图工具返回了无效的图片文件。"
 
-msgid "character_reference.runtime_interrupted"
+msgid "reference_generation.runtime_interrupted"
 msgstr "服务重启导致参考图生成中断，可继续补全缺失图片。"
 
 msgid "reference.project_not_found"

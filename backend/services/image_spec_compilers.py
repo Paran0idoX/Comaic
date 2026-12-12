@@ -16,7 +16,7 @@ from backend.models.enums import (
 )
 from backend.utils.json_utils import canonical_hash
 from backend.utils.prompt_loader import PromptLoader
-from backend.services.reference_selection_service import IDENTITY_ROLES, ReferenceSelectionService
+from backend.services.references.selection import IDENTITY_ROLES, ReferenceSelectionService
 
 
 IDENTITY_REFERENCE_ROLES = IDENTITY_ROLES

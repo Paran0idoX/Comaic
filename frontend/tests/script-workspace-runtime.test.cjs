@@ -204,7 +204,7 @@ test('路由离页后长连接继续接收页面关联名称和条件，返回�
     const running = h.state.generateBatch(); await h.flush()
     h.tasks.push({ id: 13, project_id: 1, outline_version_id: 101, status: 'running', mode: 'batch', total_pages: 2 })
     h.callbacks.onEvent('task', { task_id: 13 }); await h.flush()
-    h.route.path = '/visual-bible'; h.lifecycle.deactivated?.(); await h.flush()
+    h.route.path = '/visual-settings'; h.lifecycle.deactivated?.(); await h.flush()
     const conditions = { time_of_day: '夜晚', weather: '雨', lighting: '室内灯光', atmosphere: '紧张' }
     h.callbacks.onEvent('page', { page: { ...h.page(13), scene_name: '储物间', reference_subject_name: '教学楼储物间',
       character_bindings: [{ id: 51, name: '林', outline_character_id: 31, outfit_variant_id: 41 }], scene_conditions: conditions } })
@@ -349,13 +349,13 @@ test('过期页面读取不得覆盖新批次；离页后的共享项目变化�
     await loading
     assert.ok(h.state.pages.value.every((item) => item.task_id === 12))
     h.lifecycle.deactivated()
-    h.route.path = '/visual-bible'
+    h.route.path = '/visual-settings'
     h.route.query = {}
     const calls = h.replacements.length
     h.selectedProjectId.value = 2
     await h.flush()
     assert.equal(h.replacements.length, calls)
-    assert.equal(h.route.path, '/visual-bible')
+    assert.equal(h.route.path, '/visual-settings')
   } finally { h.close() }
 })
 

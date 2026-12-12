@@ -36,7 +36,7 @@ from backend.services.image_generation_service import ImageGenerationService
 import backend.api.image_generation as generation_api
 import backend.api.consistency_evaluation as evaluation_api
 import backend.api.settings as settings_api
-import backend.api.visual_bible as visual_api
+import backend.api.visual_settings as visual_api
 import backend.services.image_spec_service as spec_module
 import backend.services.renderer_backends as render_module
 import backend.services.consistency_evaluation_runtime as evaluation_runtime
@@ -48,7 +48,7 @@ from backend.tests.test_image_spec_service import _seed_project
 from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, FakeComfyClient, _png
 from backend.tests.test_reference_inputs import _preset
 from backend.agents.outline_agent import OutlineAgent
-from backend.services.visual_bible_service import VisualBibleService
+from backend.services.visual_settings_service import VisualSettingsService
 from backend.services.workflow_compiler import parse_bindings, parse_capabilities
 
 
@@ -129,12 +129,12 @@ evaluation_runtime.ConsistencyEvaluationService = E2EEvaluationService
 settings_api.ConsistencyEvaluationService = E2EEvaluationService
 
 
-class E2EVisualService(VisualBibleService):
+class E2EVisualService(VisualSettingsService):
     def __init__(self, repository, **kwargs):
         super().__init__(repository, asset_root=ARTIFACTS, **kwargs)
 
 
-visual_api.VisualBibleService = E2EVisualService
+visual_api.VisualSettingsService = E2EVisualService
 init_db()
 with session_scope() as db:
     task, pages, _ = _seed_project(db)

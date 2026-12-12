@@ -16,7 +16,7 @@ from backend.models.comic import (
     ScriptGenerationTask,
     ScriptSection,
     ScriptScene,
-    Session as BusinessSession,
+    ConversationSession,
 )
 from backend.db.base import Base
 from backend.models.enums import (
@@ -30,9 +30,9 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.repositories.comic_repository import ComicRepository
-from backend.services.visual_bible_service import VisualBibleService
+from backend.services.visual_settings_service import VisualSettingsService
 from backend.services.script_service import ScriptService
-from backend.repositories.visual_bible_repository import VisualBibleRepository
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.i18n.errors import AppError
 
 
@@ -59,7 +59,7 @@ def _session():
 
 def _seed_script_context(session):
     project = ComicProject(title="Visual draft integration")
-    conversation = BusinessSession(
+    conversation = ConversationSession(
         project=project,
         thread_id="visual-draft-thread",
         purpose=SessionPurpose.OUTLINE,
@@ -133,7 +133,7 @@ def _character_payload(clothing: str = "深蓝风衣") -> dict[str, str]:
 
 
 def test_asset_roles_are_validated_without_model_family() -> None:
-    service = VisualBibleService(FakeRepository())
+    service = VisualSettingsService(FakeRepository())
     with pytest.raises(ValueError, match="not valid for character"):
         service.register_renderer_asset(
             project_id=1,
@@ -146,7 +146,7 @@ def test_asset_roles_are_validated_without_model_family() -> None:
 
 
 def test_lora_assets_must_live_inside_comfyui_workflows() -> None:
-    service = VisualBibleService(FakeRepository())
+    service = VisualSettingsService(FakeRepository())
     with pytest.raises(ValueError, match="inside the ComfyUI workflow"):
         service.register_renderer_asset(
             project_id=1,
@@ -159,7 +159,7 @@ def test_lora_assets_must_live_inside_comfyui_workflows() -> None:
         )
 
 
-def test_script_visual_settings_create_and_reuse_visual_bible_drafts() -> None:
+def test_script_visual_settings_create_and_reuse_visual_settings_drafts() -> None:
     session = _session()
     project, outline, _outline_character, task, first_section = _seed_script_context(
         session
@@ -283,7 +283,7 @@ def test_continue_backfill_preserves_manual_bindings_and_skips_unmapped_characte
     session.add_all([mapped_character, unmapped_character])
     session.commit()
 
-    summary = ScriptService(ComicRepository(session))._ensure_task_visual_bible_drafts(
+    summary = ScriptService(ComicRepository(session))._ensure_task_visual_settings_drafts(
         task.id
     )
 

@@ -90,27 +90,27 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_recovery_unavailable": "无法确认原生图请求的状态，已保留原请求。请检查生图服务与历史记录后再继续。",
         "image_generation.batch_recovery_unsupported": "当前生图服务不支持查询已提交请求，无法安全自动续跑。请先核对原请求的结果。",
         "image_generation.batch_configuration_mismatch": "继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。",
-        "visual_bible.config_not_found": "视觉配置不存在。",
-        "visual_bible.asset_not_found": "视觉资产不存在。",
-        "visual_bible.image_not_found": "候选图片文件不存在。",
-        "visual_bible.asset_invalid": "视觉资产文件或归属不合法。",
-        "character_reference.character_not_found": "角色基准设定不存在。",
-        "character_reference.task_not_found": "参考图生成任务不存在。",
-        "character_reference.tool_not_found": "生图工具不存在。",
-        "character_reference.style_not_approved": "所选风格不存在、未确认或不属于当前项目。",
-        "character_reference.txt2img_required": "所选工具不支持文生图能力。",
-        "character_reference.tool_invalid": "所选生图工具配置不完整。",
-        "character_reference.candidate_count_invalid": "每类候选参考图数量必须在 1 到 4 之间。",
-        "character_reference.prompts_invalid": "脸部和全身参考图提示词必须完整且有效。",
-        "character_reference.task_state_invalid": "当前任务状态不允许执行此操作。",
-        "character_reference.no_image": "生图工具没有返回参考图片。",
-        "character_reference.partial_failure": "部分参考图生成失败，可继续补全缺失图片。",
-        "character_reference.candidate_incomplete": "所选候选参考图尚未生成完整。",
-        "character_reference.already_approved": "该任务已经确认了另一组参考图。",
-        "character_reference.image_not_found": "候选参考图不存在。",
-        "character_reference.image_missing": "候选参考图文件不存在。",
-        "character_reference.invalid_image": "生图工具返回了无效的图片文件。",
-        "character_reference.runtime_interrupted": "服务重启导致参考图生成中断，可继续补全缺失图片。",
+        "visual_settings.config_not_found": "视觉配置不存在。",
+        "visual_settings.asset_not_found": "视觉资产不存在。",
+        "visual_settings.image_not_found": "候选图片文件不存在。",
+        "visual_settings.asset_invalid": "视觉资产文件或归属不合法。",
+        "reference_generation.character_not_found": "角色基准设定不存在。",
+        "reference_generation.task_not_found": "参考图生成任务不存在。",
+        "reference_generation.tool_not_found": "生图工具不存在。",
+        "reference_generation.style_not_approved": "所选风格不存在、未确认或不属于当前项目。",
+        "reference_generation.txt2img_required": "所选工具不支持文生图能力。",
+        "reference_generation.tool_invalid": "所选生图工具配置不完整。",
+        "reference_generation.candidate_count_invalid": "每类候选参考图数量必须在 1 到 4 之间。",
+        "reference_generation.prompts_invalid": "参考图提示词必须完整且有效。",
+        "reference_generation.task_state_invalid": "当前任务状态不允许执行此操作。",
+        "reference_generation.no_image": "生图工具没有返回参考图片。",
+        "reference_generation.partial_failure": "部分参考图生成失败，可继续补全缺失图片。",
+        "reference_generation.candidate_incomplete": "所选候选参考图尚未生成完整。",
+        "reference_generation.already_approved": "该任务已经确认了另一组参考图。",
+        "reference_generation.image_not_found": "候选参考图不存在。",
+        "reference_generation.image_missing": "候选参考图文件不存在。",
+        "reference_generation.invalid_image": "生图工具返回了无效的图片文件。",
+        "reference_generation.runtime_interrupted": "服务重启导致参考图生成中断，可继续补全缺失图片。",
         "image_spec.not_found": "当前页面没有可用的提示词，请先到生图准备完成准备。",
         "image_spec.stale": "页面提示词已过期，请先到生图准备重新准备。",
         "image_spec.final_conditions_missing": "Final 模式缺少获批视觉条件，无法提交生成。",
@@ -215,27 +215,27 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_recovery_unavailable": "The original image request status could not be confirmed. It was preserved. Check the image service and its history before continuing.",
         "image_generation.batch_recovery_unsupported": "This image service cannot query submitted requests, so automatic continuation is unavailable. Check the original request result first.",
         "image_generation.batch_configuration_mismatch": "The tool, mode, seed strategy, and candidate count cannot change while continuing a batch.",
-        "visual_bible.config_not_found": "Visual configuration not found.",
-        "visual_bible.asset_not_found": "Visual asset not found.",
-        "visual_bible.image_not_found": "Candidate image file not found.",
-        "visual_bible.asset_invalid": "The visual asset file or owner is invalid.",
-        "character_reference.character_not_found": "The character baseline was not found.",
-        "character_reference.task_not_found": "The reference image generation task was not found.",
-        "character_reference.tool_not_found": "The image-generation tool was not found.",
-        "character_reference.style_not_approved": "The selected style is missing, unapproved, or belongs to another project.",
-        "character_reference.txt2img_required": "The selected tool does not support text-to-image generation.",
-        "character_reference.tool_invalid": "The selected image-generation tool is incomplete.",
-        "character_reference.candidate_count_invalid": "The number of candidate reference images per role must be between 1 and 4.",
-        "character_reference.prompts_invalid": "Face and full-body prompts must both be valid.",
-        "character_reference.task_state_invalid": "The task is not in a state that allows this operation.",
-        "character_reference.no_image": "The image-generation tool returned no reference image.",
-        "character_reference.partial_failure": "Some reference images failed; continue to fill the missing images.",
-        "character_reference.candidate_incomplete": "The selected candidate reference images are not complete yet.",
-        "character_reference.already_approved": "Another reference image set from this task has already been confirmed.",
-        "character_reference.image_not_found": "The candidate reference image was not found.",
-        "character_reference.image_missing": "The candidate reference image file is missing.",
-        "character_reference.invalid_image": "The image-generation tool returned an invalid image file.",
-        "character_reference.runtime_interrupted": "Reference image generation was interrupted by a service restart and can be continued.",
+        "visual_settings.config_not_found": "Visual configuration not found.",
+        "visual_settings.asset_not_found": "Visual asset not found.",
+        "visual_settings.image_not_found": "Candidate image file not found.",
+        "visual_settings.asset_invalid": "The visual asset file or owner is invalid.",
+        "reference_generation.character_not_found": "The character baseline was not found.",
+        "reference_generation.task_not_found": "The reference image generation task was not found.",
+        "reference_generation.tool_not_found": "The image-generation tool was not found.",
+        "reference_generation.style_not_approved": "The selected style is missing, unapproved, or belongs to another project.",
+        "reference_generation.txt2img_required": "The selected tool does not support text-to-image generation.",
+        "reference_generation.tool_invalid": "The selected image-generation tool is incomplete.",
+        "reference_generation.candidate_count_invalid": "The number of candidate reference images per role must be between 1 and 4.",
+        "reference_generation.prompts_invalid": "Reference prompts must all be valid.",
+        "reference_generation.task_state_invalid": "The task is not in a state that allows this operation.",
+        "reference_generation.no_image": "The image-generation tool returned no reference image.",
+        "reference_generation.partial_failure": "Some reference images failed; continue to fill the missing images.",
+        "reference_generation.candidate_incomplete": "The selected candidate reference images are not complete yet.",
+        "reference_generation.already_approved": "Another reference image set from this task has already been confirmed.",
+        "reference_generation.image_not_found": "The candidate reference image was not found.",
+        "reference_generation.image_missing": "The candidate reference image file is missing.",
+        "reference_generation.invalid_image": "The image-generation tool returned an invalid image file.",
+        "reference_generation.runtime_interrupted": "Reference image generation was interrupted by a service restart and can be continued.",
         "image_spec.not_found": "No prompts are available for this page. Complete Image Preparation first.",
         "image_spec.stale": "Page prompts are outdated. Prepare them again in Image Preparation.",
         "image_spec.final_conditions_missing": "Final mode is missing approved visual conditions and cannot submit generation.",
@@ -266,9 +266,9 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.characters_missing": "The script task has no structured character bindings.",
         "consistency.reference_missing": "An on-stage character is missing an approved local identity reference.",
         "consistency.generated_file_missing": "A local candidate-track image is missing.",
-        "consistency.reference_file_missing": "A character reference image is missing.",
+        "consistency.reference_file_missing": "A reference image is missing.",
         "consistency.generated_hash_mismatch": "A generated candidate image has changed.",
-        "consistency.reference_hash_mismatch": "A character reference image has changed.",
+        "consistency.reference_hash_mismatch": "A reference image has changed.",
         "consistency.task_not_found": "The consistency evaluation task was not found.",
         "consistency.track_not_found": "The consistency candidate track was not found.",
         "consistency.track_not_ready": "This candidate set has not finished evaluation.",
@@ -527,18 +527,18 @@ def code_from_message(message: str) -> tuple[str, int]:
     if "final image spec is missing canonical conditions" in lowered:
         return "image_spec.final_conditions_missing", 400
     if "visual configuration not found" in lowered:
-        return "visual_bible.config_not_found", 404
+        return "visual_settings.config_not_found", 404
     if "visualasset not found" in lowered or "visualasset file not found" in lowered:
-        return "visual_bible.asset_not_found", 404
+        return "visual_settings.asset_not_found", 404
     if "comicimage file not found" in lowered:
-        return "visual_bible.image_not_found", 404
+        return "visual_settings.image_not_found", 404
     if (
         "visual asset" in lowered
         or "lora assets" in lowered
         or "outfitvariant not found" in lowered
         or "styleprofile not found" in lowered
     ):
-        return "visual_bible.asset_invalid", 400
+        return "visual_settings.asset_invalid", 400
     if (
         "continuity" in lowered
         or "unknown scene_key" in lowered

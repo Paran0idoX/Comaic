@@ -1,12 +1,41 @@
-"""统一参考图目录、生成输入和冻结任务响应。"""
+"""统一参考图目录、视觉摘要、Prompt 预览与参考图生成任务 API Schema。"""
+
+from __future__ import annotations
 
 from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
-from backend.api.schemas.character_reference import CharacterReferencePromptPair, CharacterReferenceTaskResponse
-from backend.models.enums import ReferenceSourceMode, VisualAssetRole, VisualEntityType
-from backend.models.reference_visual import ReferenceProfileRef, ReferenceProfileResponse
+from backend.models.enums import (
+    ApprovalStatus,
+    CharacterVisualType,
+    GenerationRunStatus,
+    GenerationTaskStatus,
+    ImageGenerationProvider,
+    ImagePromptType,
+    ReferenceSourceMode,
+    VisualAssetRole,
+    VisualEntityType,
+)
 from backend.models.reference_selection import reference_selection_slots
+from backend.models.reference_visual import ReferenceProfileRef, ReferenceProfileResponse
+
+
+class ReferencePromptPair(BaseModel):
+    positive: str
+    negative: str = ""
+
+
+class ReferenceCharacterResponse(BaseModel):
+    id: int
+    outline_version_id: int
+    character_key: str
+    name: str
+    visual_type: CharacterVisualType
+
+
+class ReferenceCharacterListResponse(BaseModel):
+    items: list[ReferenceCharacterResponse]
 
 
 class ReferenceSubjectCreate(BaseModel):
@@ -65,12 +94,13 @@ class ReferencePromptPreviewRequest(BaseModel):
 
 class CreateReferenceTaskRequest(ReferencePromptPreviewRequest):
     candidate_count: int = Field(default=2, ge=1, le=4)
-    prompts: dict[str, CharacterReferencePromptPair]
+    prompts: dict[str, ReferencePromptPair]
     visual_profile_refs: list[ReferenceProfileRef] | None = None
 
 
 class ReferencePromptBatchPreviewRequest(BaseModel):
     """整批只提交一次，逐对象准备结果通过 SSE 返回。"""
+
     model_config = ConfigDict(extra="forbid")
     items: list[ReferencePromptPreviewRequest] = Field(min_length=1, max_length=100)
 
@@ -87,6 +117,7 @@ class ReferencePromptBatchPreviewRequest(BaseModel):
 
 class CreateReferenceBatchRequest(BaseModel):
     """每个对象及造型分别冻结输入，类别和用途沿用单任务校验。"""
+
     model_config = ConfigDict(extra="forbid")
     items: list[CreateReferenceTaskRequest] = Field(min_length=1, max_length=100)
 
@@ -104,21 +135,82 @@ class ReferencePromptPreviewResponse(BaseModel):
     source_asset_ids: list[int]
     canvas_asset_id: int | None = None
     warnings: list[str] = Field(default_factory=list)
-    prompts: dict[str, CharacterReferencePromptPair]
+    prompts: dict[str, ReferencePromptPair]
     sizes: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
-class ReferenceTaskResponse(CharacterReferenceTaskResponse):
+class ReferenceImageResponse(BaseModel):
+    id: int
+    artifact_index: int
+    image_url: str
+    sha256: str
+    width: int | None
+    height: int | None
+    promoted_asset_id: int | None
+    promoted_asset_status: ApprovalStatus | None = None
+
+
+class ReferenceRunResponse(BaseModel):
+    id: int
+    candidate_index: int
+    role: VisualAssetRole
+    seed: int
+    provider: ImageGenerationProvider
+    prompt_type: ImagePromptType
+    positive_prompt: str
+    negative_prompt: str
+    status: GenerationRunStatus
+    review_status: ApprovalStatus
+    seed_applied: bool
+    external_request_id: str | None
+    degradations: list[dict]
+    error_code: str | None
+    images: list[ReferenceImageResponse]
+    primary_image: ReferenceImageResponse | None
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+
+
+class ReferenceCandidateSetResponse(BaseModel):
+    candidate_index: int
+    seed: int
+    status: str
+    review_status: ApprovalStatus
+    complete: bool
+    roles: dict[str, ReferenceRunResponse]
+
+
+class ReferenceTaskResponse(BaseModel):
+    visual_profiles: list[ReferenceProfileResponse] = Field(default_factory=list)
+    id: int
+    project_id: int
     outline_character_id: int | None
     entity_type: VisualEntityType
     entity_id: int | None
     entity_key: str | None
     reference_subject_id: int | None
     outfit_variant_id: int | None
+    character_name: str
     subject_name: str
+    tool_preset_id: int
+    tool_name: str
+    style_profile_id: int | None
+    status: GenerationTaskStatus
+    candidate_count: int
+    prompt_type: ImagePromptType
     selected_roles: list[VisualAssetRole]
     source_asset_ids: list[int]
     sizes: dict[str, dict[str, int]] = Field(default_factory=dict)
+    prompts: dict[str, ReferencePromptPair]
+    progress: dict
+    approved_candidate_index: int | None
+    error_code: str | None
+    heartbeat_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    candidates: list[ReferenceCandidateSetResponse]
 
 
 class ReferenceTaskListResponse(BaseModel):

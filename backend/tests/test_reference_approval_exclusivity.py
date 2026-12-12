@@ -8,14 +8,14 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-import backend.services.character_reference_service as runtime_module
-from backend.api.reference_images import reference_task_response
+import backend.services.references.generation_service as runtime_module
+from backend.api.references import reference_task_response
 from backend.models.comic import ComicProject, OutfitVariant, VisualAsset
 from backend.db.base import Base
 from backend.models.enums import ApprovalStatus, ReferenceSourceMode, VisualAssetRole, VisualAssetSource, VisualAssetStorageKind, VisualEntityType
-from backend.repositories.visual_bible_repository import VisualBibleRepository
-from backend.services.reference_selection_service import ReferenceSelectionService
-from backend.tests.test_character_reference_service import reference_fixture, FakeRenderer, _png_bytes
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
+from backend.services.references.selection import ReferenceSelectionService
+from backend.tests.test_reference_generation_service import reference_fixture, FakeRenderer, _png_bytes
 from backend.tests.test_reference_image_service import catalog_fixture, _bound_scene_version, _selection, _task
 
 
@@ -156,7 +156,7 @@ def test_concurrent_confirmation_keeps_exactly_one_approved_slot(tmp_path):
     barrier = Barrier(2)
     def approve(asset_id):
         with sessions() as session:
-            repo = VisualBibleRepository(session); asset = repo.get_asset(asset_id); barrier.wait(timeout=10)
+            repo = VisualSettingsRepository(session); asset = repo.get_asset(asset_id); barrier.wait(timeout=10)
             repo.set_asset_approval_status(asset, ApprovalStatus.APPROVED)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:

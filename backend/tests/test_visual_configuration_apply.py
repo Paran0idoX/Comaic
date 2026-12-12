@@ -11,10 +11,10 @@ from backend.i18n.errors import AppError
 from backend.models.comic import OutfitVariant, SceneVisualVersion, ScriptCharacter, ScriptScene, ScriptSection
 from backend.models.enums import ApprovalStatus
 from backend.repositories.comic_repository import ComicRepository
-from backend.repositories.visual_bible_repository import VisualBibleRepository
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.services.script_service import ScriptService
-from backend.services.visual_bible_service import VisualBibleService
-from backend.tests.test_visual_bible_service import _session, _seed_script_context, _scene_payload, _character_payload
+from backend.services.visual_settings_service import VisualSettingsService
+from backend.tests.test_visual_settings_service import _session, _seed_script_context, _scene_payload, _character_payload
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def context():
         task_id=task.id, section_id=section.id, outline_version_id=outline.id,
         scenes=[_scene_payload()], characters=[_character_payload()],
     )
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     for kind, model in (("outfit", OutfitVariant), ("scene", SceneVisualVersion)):
         item = session.scalar(select(model))
         service.set_configuration_status(kind=kind, item_id=item.id, status=ApprovalStatus.APPROVED)
@@ -152,20 +152,20 @@ def test_commit_failure_rolls_back_new_version_and_binding(context, monkeypatch,
 
 
 def test_create_api_exposes_atomic_apply_and_requires_original_binding(context):
-    from backend.api import visual_bible
+    from backend.api import visual_settings
     from backend.db.session import get_session_factory
     session, project, task, _ = context
     @contextmanager
     def session_scope():
         yield session
     app = FastAPI()
-    app.include_router(visual_bible.router)
+    app.include_router(visual_settings.router)
     app.dependency_overrides[get_session_factory] = lambda: session_scope
     character = session.scalar(select(ScriptCharacter))
     payload = dict(outline_character_id=character.outline_character_id, key="manual", name="应用",
                    apply_to=dict(script_character_id=character.id, script_task_id=task.id))
     with TestClient(app) as client:
-        url = f"/api/visual-bible/projects/{project.id}/outfits"
+        url = f"/api/visual-settings/projects/{project.id}/outfits"
         assert client.post(url, json=payload).status_code == 422
         payload["apply_to"]["expected_outfit_variant_id"] = character.outfit_variant_id
         result = client.post(url, json=payload)

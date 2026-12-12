@@ -5,11 +5,11 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { ApiError, apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
-import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualBible'
-import { createReferenceImageBatch, previewReferencePrompts, previewReferencePromptBatch,
-  type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceImageTask,
+import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualSettings'
+import { createReferenceBatch, previewReferencePrompts, previewReferencePromptBatch,
+  type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceTask,
   type ReferenceRequest, type ReferenceRole, type ReferenceSize, type ReferenceSubject,
-  type ReferenceTaskRequest, type ReferencePromptPreview, type VisualProfile, visualProfileRefs } from '@/api/referenceImages'
+  type ReferenceTaskRequest, type ReferencePromptPreview, type VisualProfile, visualProfileRefs } from '@/api/references'
 import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
 import VisualProfileEditor from './VisualProfileEditor.vue'
 
@@ -18,9 +18,9 @@ const props = defineProps<{
   catalog: ReferenceCategoryDefinition[]; tools: ImageGenerationTool[]; assets: VisualAsset[]
   outfits: OutfitVariant[]; currentCharacters: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
   scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>; sceneVersions: SceneVisualVersion[]
-  taskUpdates?: ReferenceImageTask[]
+  taskUpdates?: ReferenceTask[]
 }>()
-const emit = defineEmits<{ close: []; submitted: [tasks: ReferenceImageTask[]] }>()
+const emit = defineEmits<{ close: []; submitted: [tasks: ReferenceTask[]] }>()
 const { t } = useI18n()
 const supportsSize = (tool: ImageGenerationTool) => tool.provider === 'openai_images_compatible' ||
   ['render.width', 'render.height'].every(source => tool.bindings?.bindings?.some(binding => binding.source === source))
@@ -60,7 +60,7 @@ const selectAllOutfits = (owner: ReferenceOwner) => {
 }
 const sceneOptions = (owner: ReferenceOwner) => (owner.sceneDefinitionVersion ?? 1) >= 2 ? [] : props.sceneVersions.filter(version => version.status !== 'archived' &&
   props.scenes.some(scene => scene.id === version.script_scene_id && scene.reference_subject_id === owner.subjectId))
-const roleLabel = (role: ReferenceRole) => t(props.catalog.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualBible.roleLabels.${role}`)
+const roleLabel = (role: ReferenceRole) => t(props.catalog.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualSettings.roleLabels.${role}`)
 const selectedRoles = computed(() => [...new Set(selectedOwners.value.flatMap(owner => form.roles[owner.category] || []))])
 const plannedTasks = computed(() => requests())
 const requestCount = computed(() => plannedTasks.value.reduce((count, item) => count + item.request.roles.length * form.candidateCount, 0))
@@ -82,7 +82,7 @@ const stage = ref(0)
 const preparing = ref(false)
 const submitting = ref(false)
 const reviewing = computed(() => stage.value === 1)
-const createdTasks = ref<ReferenceImageTask[]>([])
+const createdTasks = ref<ReferenceTask[]>([])
 const submittedInput = ref('')
 const currentInput = computed(() => JSON.stringify(rows.value.map(row => row.request)))
 const draftChanged = computed(() => currentInput.value !== submittedInput.value)
@@ -92,7 +92,7 @@ const generationTasks = computed(() => createdTasks.value.map(task => props.task
   update.id === task.id && update.project_id === props.projectId) || task))
 const generationComplete = computed(() => generationTasks.value.length > 0 && generationTasks.value.every(task => task.status === 'succeeded'))
 const generationAttention = computed(() => generationTasks.value.some(task => ['failed', 'suspended'].includes(task.status)))
-const taskProgress = (task: ReferenceImageTask) => {
+const taskProgress = (task: ReferenceTask) => {
   const total = task.progress?.total ?? task.selected_roles.length * task.candidate_count
   const completed = task.progress?.completed ?? 0, failed = task.progress?.failed ?? 0
   return { total, completed, failed, percentage: total ? Math.min(100, Math.round((completed + failed) / total * 100)) : 0 }
@@ -104,7 +104,7 @@ const generationProgress = computed(() => {
   }, { total: 0, completed: 0, failed: 0 })
   return { ...totals, percentage: totals.total ? Math.min(100, Math.round((totals.completed + totals.failed) / totals.total * 100)) : 0 }
 })
-const taskStatusType = (task: ReferenceImageTask) => task.status === 'succeeded' ? 'success' : task.status === 'failed' ? 'danger' : task.status === 'suspended' ? 'warning' : 'info'
+const taskStatusType = (task: ReferenceTask) => task.status === 'succeeded' ? 'success' : task.status === 'failed' ? 'danger' : task.status === 'suspended' ? 'warning' : 'info'
 const selectionLabel = (name: string, outfitId: number | null | undefined) => {
   const outfit = props.outfits.find(outfit => outfit.id === outfitId)
   return outfit ? `${name} · ${outfitLabel(outfit)}` : `${name} · ${t('referenceLibrary.anyOutfit')}`
@@ -307,7 +307,7 @@ const submit = async () => {
   try {
     // 冻结本次输入，后来返回修改不会写入正在生成或已完成的任务。
     const items: ReferenceTaskRequest[] = JSON.parse(currentInput.value)
-    const tasks = await createReferenceImageBatch(props.projectId, items)
+    const tasks = await createReferenceBatch(props.projectId, items)
     submittedInput.value = JSON.stringify(items)
     createdTasks.value.push(...tasks)
     stage.value = 2
@@ -350,7 +350,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
     <div v-show="stage !== 2">
     <el-form v-show="stage === 0" label-position="top" :disabled="selectionLocked">
       <div class="batch-grid">
-        <el-form-item :label="t('visualBible.references.tool')" required><el-select v-model="form.toolId">
+        <el-form-item :label="t('visualSettings.references.tool')" required><el-select v-model="form.toolId">
           <el-option v-for="tool in tools" :key="tool.id" :value="tool.id" :label="tool.name" />
         </el-select></el-form-item>
         <el-form-item :label="t('referenceLibrary.candidateCount')"><el-input-number v-model="form.candidateCount" :min="1" :max="4" /></el-form-item>
@@ -390,7 +390,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
           </el-select>
         </el-form-item>
         <el-form-item v-if="needsCanvas" :label="t('referenceInputs.canvas')" required>
-          <el-select v-model="selections[owner.key]!.canvasId" clearable :placeholder="t('referenceLibrary.selectCanvas')"><el-option v-for="asset in canvasOptions" :key="asset.id" :value="asset.id" :label="`#${asset.id} · ${t(`visualBible.roleLabels.${asset.role}`)} · v${asset.version}`" /></el-select>
+          <el-select v-model="selections[owner.key]!.canvasId" clearable :placeholder="t('referenceLibrary.selectCanvas')"><el-option v-for="asset in canvasOptions" :key="asset.id" :value="asset.id" :label="`#${asset.id} · ${t(`visualSettings.roleLabels.${asset.role}`)} · v${asset.version}`" /></el-select>
         </el-form-item>
       </div>
       <el-alert v-if="plannedTasks.length > 100" type="warning" :closable="false" :title="t('referenceLibrary.batch.limit')" />

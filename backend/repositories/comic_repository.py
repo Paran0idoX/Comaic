@@ -20,7 +20,7 @@ from backend.models.comic import (
     ScriptScene,
     ScriptSection,
     ScriptGenerationTask,
-    Session as ComicSession,
+    ConversationSession,
 )
 from backend.models.enums import (
     ComicPageStatus,
@@ -311,14 +311,14 @@ class ComicRepository:
         project_id: int,
         thread_id: str,
         purpose: SessionPurpose,
-    ) -> ComicSession:
+    ) -> ConversationSession:
         """为项目创建通用会话，thread_id 用于关联 Agent 记忆。"""
 
         project = self.session.get(ComicProject, project_id)
         if project is None:
             raise ValueError(f"ComicProject not found: {project_id}")
 
-        session = ComicSession(
+        session = ConversationSession(
             project_id=project_id,
             thread_id=thread_id,
             purpose=purpose,
@@ -328,10 +328,10 @@ class ComicRepository:
         self.session.refresh(session)
         return session
 
-    def get_session_by_thread_id(self, thread_id: str) -> ComicSession | None:
+    def get_session_by_thread_id(self, thread_id: str) -> ConversationSession | None:
         """通过公开的 thread_id 查找通用会话。"""
 
-        statement = select(ComicSession).where(ComicSession.thread_id == thread_id)
+        statement = select(ConversationSession).where(ConversationSession.thread_id == thread_id)
         return self.session.scalar(statement)
 
     def get_latest_session(
@@ -339,16 +339,16 @@ class ComicRepository:
         *,
         project_id: int,
         purpose: SessionPurpose,
-    ) -> ComicSession | None:
+    ) -> ConversationSession | None:
         """读取项目下某类业务的最近会话，用于刷新页面后继续上下文。"""
 
         statement = (
-            select(ComicSession)
+            select(ConversationSession)
             .where(
-                ComicSession.project_id == project_id,
-                ComicSession.purpose == purpose,
+                ConversationSession.project_id == project_id,
+                ConversationSession.purpose == purpose,
             )
-            .order_by(ComicSession.updated_at.desc(), ComicSession.id.desc())
+            .order_by(ConversationSession.updated_at.desc(), ConversationSession.id.desc())
             .limit(1)
         )
         return self.session.scalar(statement)
@@ -363,7 +363,7 @@ class ComicRepository:
     ) -> OutlineVersion:
         """在同一事务保存大纲及已校验角色，并保留最近 keep_latest 个版本。"""
 
-        session = self.session.get(ComicSession, session_id)
+        session = self.session.get(ConversationSession, session_id)
         if session is None:
             raise ValueError(f"Session not found: {session_id}")
 

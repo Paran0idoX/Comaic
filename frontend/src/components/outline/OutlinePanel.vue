@@ -121,7 +121,7 @@ const formatDate = (value: string) => {
                   character.default_accessories,
                   character.default_color_palette,
                 ].filter(Boolean).join(' / ') || '-' }}</p>
-                <p><span>{{ t('visualBible.details.negativeConstraints') }}</span>{{ character.negative_constraints || '-' }}</p>
+                <p><span>{{ t('visualSettings.details.negativeConstraints') }}</span>{{ character.negative_constraints || '-' }}</p>
               </article>
             </div>
           </el-scrollbar>

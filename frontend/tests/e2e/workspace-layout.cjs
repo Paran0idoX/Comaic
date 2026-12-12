@@ -48,7 +48,7 @@ async function capture(name, modal = false) {
     if (dialog.footer) assert.ok(dialog.footer.bottom <= size.height, `${name}: footer hidden`)
   }
   const missing = await page.locator('body').innerText()
-  assert.equal(/\b(?:ux|settings|referenceLibrary|visualBible|outline|scripts|imageSpecs|imageGeneration|activityCenter|toolReference|referenceInputs|projects)\.[a-zA-Z]+/.test(missing), false, `${name}: untranslated UI key`)
+  assert.equal(/\b(?:ux|settings|referenceLibrary|visualSettings|outline|scripts|imageSpecs|imageGeneration|activityCenter|toolReference|referenceInputs|projects)\.[a-zA-Z]+/.test(missing), false, `${name}: untranslated UI key`)
 }
 async function widths(name, modal = false) {
   for (const width of [1440, 1280, 390]) {
@@ -122,7 +122,7 @@ async function check(name, fn) {
     await page.getByRole('tab', { name: /分段设定/ }).click(); await widths('03-section-settings')
   })
   await check('画面设定、版本详情、服装与场景弹窗', async () => {
-    await open(`/visual-bible?${query}&tab=assignments`); await widths('04-assignments')
+    await open(`/visual-settings?${query}&tab=assignments`); await widths('04-assignments')
     await page.getByRole('button', { name: '完整详情', exact: true }).first().click(); await widths('04-setting-details')
     await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
     await page.getByRole('button', { name: '复制并修改', exact: true }).first().click()
@@ -133,7 +133,7 @@ async function check(name, fn) {
     await page.getByRole('tab', { name: /待确认设定/ }).click(); await widths('04-setting-library')
   })
   await check('参考素材分类、上传、单个生成、新建对象与批量步骤', async () => {
-    await open(`/visual-bible?${query}&tab=references`); await widths('05-reference-library')
+    await open(`/visual-settings?${query}&tab=references`); await widths('05-reference-library')
     await page.getByRole('button', { name: '上传', exact: true }).first().click(); await widths('05-upload', true); await closeDialog()
     await page.getByRole('button', { name: '生成图片', exact: true }).first().click(); await page.waitForTimeout(300)
     await widths('05-single-reference', true)
@@ -170,10 +170,10 @@ async function check(name, fn) {
     const form = new FormData()
     form.append('file', new Blob([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Z1kAAAAASUVORK5CYII=', 'base64')], { type: 'image/png' }), 'layout.png')
     for (const [key, value] of Object.entries({ entity_type: 'character', entity_id: '11', role: 'identity_face', approve: 'true' })) form.append(key, value)
-    const response = await fetch(`${api}/api/visual-bible/projects/1/assets/upload`, { method: 'POST', body: form })
+    const response = await fetch(`${api}/api/visual-settings/projects/1/assets/upload`, { method: 'POST', body: form })
     assert.ok(response.ok)
     const asset = await response.json()
-    assert.ok((await fetch(`${api}/api/visual-bible/assets/${asset.id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'approved' }) })).ok)
+    assert.ok((await fetch(`${api}/api/visual-settings/assets/${asset.id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'approved' }) })).ok)
     await open(`/image-generation?${query}&tab=generate`); await widths('07-generation')
     await page.getByRole('tab', { name: /一致性评测/ }).click(); await widths('07-evaluation')
     await page.getByRole('tab', { name: /^候选图片/ }).click(); await widths('07-candidates')
@@ -201,7 +201,7 @@ async function check(name, fn) {
     // 页面初始化固定中文，以当前窗口的语言选择器切换后继续导航。
     await page.locator('.top-bar__locale .el-select__wrapper').click()
     await page.getByRole('option', { name: 'English', exact: true }).click()
-    for (const route of [`/scripts?${query}`, `/visual-bible?${query}&tab=references`, `/image-specs?${query}`, `/image-generation?${query}`, '/settings?tab=api']) {
+    for (const route of [`/scripts?${query}`, `/visual-settings?${query}&tab=references`, `/image-specs?${query}`, `/image-generation?${query}`, '/settings?tab=api']) {
       await page.goto(`${base}${route}`); await page.waitForTimeout(300)
       await page.locator('.top-bar__locale .el-select__wrapper').click()
       await page.getByRole('option', { name: 'English', exact: true }).click()

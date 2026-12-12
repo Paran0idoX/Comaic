@@ -4,7 +4,7 @@
 
 ## 1. 脚本视觉设定自动派生与画面设定审批
 
-核心文件：`backend/services/visual_bible_service.py`、`backend/services/script_service.py`。
+核心文件：`backend/services/visual_settings_service.py`、`backend/services/script_service.py`。
 
 - **自动草稿派生**：
   - 分段角色的当前服装、配件与大纲默认色彩自动派生 `OutfitVariant(DRAFT)`；相同角色的相同造型按内容 key 复用；无法回溯到 `outline_character` 的分段角色不自动创建服装版本。
@@ -18,7 +18,7 @@
 
 ## 2. 独立参考原图与目录模型
 
-核心文件：`backend/services/reference_image_service.py`、`reference_subject_service.py`、`reference_catalog.py`、`character_reference_service.py`。
+核心文件：`backend/services/references/generation_service.py`、`backend/services/references/catalog.py`。
 
 - **存储原则**：只保存独立原图，**不生成拼板（collage）**。
 - **内置三类（代码中集中声明，不做用户自定义分类管理）**：
@@ -33,7 +33,7 @@
 
 ## 3. 参考图提示词流水线（Cached Visual Summary）
 
-核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/reference_visual_profile_service.py`、`reference_visual_prompt_compiler.py`、`reference_prompt_service.py`、`character_reference_prompt_service.py`。
+核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/references/profiles.py`、`reference_prompt_service.py`、`backend/services/references/prompt_compiler.py`。
 
 - **流水线**：`source settings → cached visual summary → per-view compilation → manual review → frozen generation`。
 - 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。
@@ -42,7 +42,7 @@
 
 ## 4. 按页选图规则（ShotPlanner & ReferenceSelectionService）
 
-核心文件：`backend/agents/shot_planner_agent.py`、`backend/services/reference_selection_service.py`。
+核心文件：`backend/agents/shot_planner_agent.py`、`backend/services/references/selection.py`。
 
 - **职责分离**：`ShotPlanner` 只输出人物 `reference_view` / `reference_framing` / `visible_prop_keys` 和场景 `background_visible` / `visible_prop_keys`，**不挑选 `asset_id`，不增加逐图视觉 AI**。可见物品 key 必须属于输入目录，不入镜的持有物不自动选图。
 - **用途回退顺序**（先匹配类别，再取最新确认版本）：

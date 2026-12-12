@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.services.reference_prompt_runtime import ReferencePromptRuntime
 from backend.tests.test_reference_image_service import catalog_fixture, _selection
-from backend.tests.test_character_reference_service import reference_fixture
+from backend.tests.test_reference_generation_service import reference_fixture
 
 
 @pytest.mark.asyncio
@@ -63,9 +63,9 @@ async def test_five_workers_refill_on_completion_and_survive_one_failure():
         runtime.stop()
 
 
-def test_both_preview_routes_create_sessions_inside_shared_prompt_pool(catalog_fixture, monkeypatch):
-    """避免把主线程的 Session 传入线程池；新旧接口共用模型缓存。"""
-    from backend.api import reference_images, character_reference
+def test_preview_route_creates_sessions_inside_shared_prompt_pool(catalog_fixture, monkeypatch):
+    """避免把主线程的 Session 传入线程池；多次预览复用模型缓存。"""
+    from backend.api import references
 
     fixture = catalog_fixture
     sessions = []
@@ -79,15 +79,13 @@ def test_both_preview_routes_create_sessions_inside_shared_prompt_pool(catalog_f
     from backend.db.session import get_session_factory
 
     app = FastAPI()
-    app.include_router(reference_images.router)
-    app.include_router(character_reference.router)
+    app.include_router(references.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
     with TestClient(app) as client:
         payload = {key: value for key, value in _selection(fixture).items() if key != "project_id"}
-        response = client.post(f"/api/reference-images/projects/{fixture['project'].id}/prompt-preview", json=payload)
+        response = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview", json=payload)
         assert response.status_code == 200
-        response = client.post(f"/api/character-references/outline-characters/{fixture['character'].id}/prompt-preview",
-            json={"tool_preset_id": fixture["tool"].id})
+        response = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview", json=payload)
         assert response.status_code == 200
     assert len(sessions) == 2 and sessions[0][1] is not sessions[1][1]
     assert all(name.startswith("comaic-reference-prompt") for name, _ in sessions)
@@ -133,7 +131,7 @@ async def test_whole_batch_stream_uses_five_workers_and_emits_real_started_state
 
 
 def test_batch_preview_endpoint_is_one_request_with_isolated_item_errors(catalog_fixture, monkeypatch):
-    from backend.api import reference_images
+    from backend.api import references
     from backend.i18n.errors import AppError
     from types import SimpleNamespace
     import json
@@ -142,24 +140,24 @@ def test_batch_preview_endpoint_is_one_request_with_isolated_item_errors(catalog
         if payload.entity_id == 2: raise AppError("reference.owner_invalid", status_code=422)
         return SimpleNamespace(model_dump=lambda **_: {"prompts": {"identity_face": {"positive": "An adult.", "negative": ""}}})
 
-    monkeypatch.setattr(reference_images, "prepare_preview", prepare)
-    app = FastAPI(); app.include_router(reference_images.router)
+    monkeypatch.setattr(references, "prepare_preview", prepare)
+    app = FastAPI(); app.include_router(references.router)
     items = [{"entity_type": "character", "entity_id": index + 1, "tool_preset_id": 1, "roles": ["identity_face"]} for index in range(8)]
     with TestClient(app) as client:
-        response = client.post("/api/reference-images/projects/1/prompt-preview/batch", json={"items": items})
+        response = client.post("/api/references/projects/1/prompt-preview/batch", json={"items": items})
         assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
         frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
         assert frames[0] == {"project_id": 1, "total": 8, "concurrency": 5}
         assert frames[-1] == {"project_id": 1, "total": 8, "completed": 7, "failed": 1}
         failed = [event for event in frames if event.get("status") == "failed"]
         assert failed[0]["index"] == 1 and failed[0]["error"]["code"] == "reference.owner_invalid"
-        assert client.post("/api/reference-images/projects/1/prompt-preview/batch", json={"items": []}).status_code == 422
-        assert client.post("/api/reference-images/projects/1/prompt-preview/batch", json={"items": [items[0], items[0]]}).status_code == 422
+        assert client.post("/api/references/projects/1/prompt-preview/batch", json={"items": []}).status_code == 422
+        assert client.post("/api/references/projects/1/prompt-preview/batch", json={"items": [items[0], items[0]]}).status_code == 422
 
 
 def test_multi_outfit_preview_serializes_shared_identity_and_rejects_duplicate_face(monkeypatch):
     """同人物新造型不能同时提炼身份，但不同人物仍可使用五线程调度。"""
-    from backend.api import reference_images
+    from backend.api import references
     from types import SimpleNamespace
     import time
     import json
@@ -177,14 +175,14 @@ def test_multi_outfit_preview_serializes_shared_identity_and_rejects_duplicate_f
             active[payload.entity_id] -= 1
         return SimpleNamespace(model_dump=lambda **_: {"outfit_variant_id": payload.outfit_variant_id})
 
-    monkeypatch.setattr(reference_images, "prepare_preview", prepare)
-    app = FastAPI(); app.include_router(reference_images.router)
+    monkeypatch.setattr(references, "prepare_preview", prepare)
+    app = FastAPI(); app.include_router(references.router)
     base = {"entity_type": "character", "entity_id": 1, "tool_preset_id": 1}
     items = [{**base, "roles": ["identity_face"]},
         *[{**base, "outfit_variant_id": index + 1, "roles": ["identity_full_body", "identity_back"]} for index in range(6)],
         {**base, "entity_id": 2, "roles": ["identity_face"]}]
     with TestClient(app) as client:
-        url = "/api/reference-images/projects/1/prompt-preview/batch"
+        url = "/api/references/projects/1/prompt-preview/batch"
         response = client.post(url, json={"items": items})
         assert response.status_code == 200
         frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]

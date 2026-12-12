@@ -23,7 +23,7 @@ from backend.models.comic import (
     ScriptCharacter,
     ScriptGenerationTask,
     ScriptSection,
-    Session as ComicSession,
+    ConversationSession,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -153,7 +153,7 @@ def evaluation_fixture(tmp_path: Path):
     Session = sessionmaker(bind=engine, future=True)
     with Session() as session:
         project = ComicProject(title="Consistency")
-        outline_session = ComicSession(
+        outline_session = ConversationSession(
             project=project,
             thread_id="consistency-test",
             purpose=SessionPurpose.OUTLINE,

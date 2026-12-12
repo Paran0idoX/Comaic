@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
-import { updateVisualProfile, type VisualProfile } from '@/api/referenceImages'
+import { updateVisualProfile, type VisualProfile } from '@/api/references'
 
 const props = defineProps<{ profiles: VisualProfile[]; disabled?: boolean; confirmReplacement: () => Promise<boolean> }>()
 const emit = defineEmits<{ updated: [profiles: VisualProfile[]]; dirty: [value: boolean]; busy: [value: boolean] }>()
@@ -58,7 +58,7 @@ const save = async () => {
           <el-input :model-value="fact.options[fact.selected]!.tags.join(', ')" :disabled="disabled || saving" :aria-label="t('referenceLibrary.visual.tags')"
             @update:model-value="(value: string) => fact.options[fact.selected]!.tags = value.split(',').map((tag: string) => tag.trim()).filter(Boolean)" />
           <el-select v-model="fact.views" multiple :disabled="disabled || saving" :aria-label="t('referenceLibrary.visual.views')">
-            <el-option v-for="view in views.filter(view => profile.kind === 'character' || profile.kind === 'outfit' ? view.startsWith('identity_') : view === (profile.kind === 'prop_subject' ? 'prop_reference' : 'scene_master'))" :key="view" :value="view" :label="t(`visualBible.roleLabels.${view}`)" />
+            <el-option v-for="view in views.filter(view => profile.kind === 'character' || profile.kind === 'outfit' ? view.startsWith('identity_') : view === (profile.kind === 'prop_subject' ? 'prop_reference' : 'scene_master'))" :key="view" :value="view" :label="t(`visualSettings.roleLabels.${view}`)" />
           </el-select>
         </div>
       </section>

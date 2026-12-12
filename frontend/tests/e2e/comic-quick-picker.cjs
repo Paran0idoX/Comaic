@@ -40,7 +40,7 @@ async function capture(name) {
   assert.ok(bounds.top >= 0 && bounds.bottom <= page.viewportSize().height + 1)
   assert.ok(bounds.footer.bottom <= page.viewportSize().height && bounds.bodyHeight > 0)
   assert.ok(bounds.scrollWidth <= bounds.width + 1 && bounds.documentScrollWidth <= bounds.documentWidth + 1)
-  assert.equal(/\b(?:imageGeneration|visualBible)\.[a-zA-Z]+/.test(await dialog().innerText()), false)
+  assert.equal(/\b(?:imageGeneration|visualSettings)\.[a-zA-Z]+/.test(await dialog().innerText()), false)
   for (const button of await dialog().locator('.quick-confirm').all()) {
     assert.ok(await button.evaluate(el => {
       const r = el.getBoundingClientRect(), media = el.closest('.quick-image-media').getBoundingClientRect()

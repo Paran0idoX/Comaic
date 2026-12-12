@@ -19,7 +19,7 @@ from backend.models.comic import (
     ScriptGenerationTask,
     ScriptScene,
     ScriptSection,
-    Session as BusinessSession,
+    ConversationSession,
     StyleProfile,
     VisualAsset,
 )
@@ -101,7 +101,7 @@ def _session():
 
 def _seed_project(session):
     project = ComicProject(title="Consistency")
-    conversation = BusinessSession(
+    conversation = ConversationSession(
         project=project,
         thread_id="thread-1",
         purpose=SessionPurpose.OUTLINE,
@@ -701,15 +701,15 @@ async def test_retired_mode_parameter_reuses_the_same_prepared_prompts(monkeypat
 
 @pytest.mark.parametrize("kind,model", [(VisualEntityType.OUTFIT, OutfitVariant), (VisualEntityType.SCENE, SceneVisualVersion)])
 def test_retiring_selected_settings_invalidates_source_hash_without_removing_images(kind, model):
-    from backend.repositories.visual_bible_repository import VisualBibleRepository
-    from backend.services.visual_bible_service import VisualBibleService
+    from backend.repositories.visual_settings_repository import VisualSettingsRepository
+    from backend.services.visual_settings_service import VisualSettingsService
     session = _session()
     task, pages, _style = _seed_project(session)
     spec_service = ImageSpecService(ImageSpecRepository(session))
     previous = spec_service.current_page_context_source_hash(task.id)
     entity = session.scalar(select(model))
     asset_ids = list(session.scalars(select(VisualAsset.id)))
-    VisualBibleService(VisualBibleRepository(session)).set_configuration_status(
+    VisualSettingsService(VisualSettingsRepository(session)).set_configuration_status(
         kind=kind.value, item_id=entity.id, status=ApprovalStatus.ARCHIVED,
     )
     assert spec_service.current_page_context_source_hash(task.id) != previous

@@ -12,9 +12,9 @@ from backend.models.comic import ComicProject, OutfitVariant, ReferenceVisualPro
 from backend.models.enums import (ReferenceProfileKind as K, VisualAssetRole as R, ApprovalStatus,
     GenerationTaskStatus, VisualEntityType)
 from backend.models.reference_visual import ReferenceVisualData
-from backend.services.reference_visual_profile_service import ReferenceVisualProfileService, validate_data
+from backend.services.references.profiles import ReferenceVisualProfileService, validate_data
 from backend.tests.test_reference_image_service import catalog_fixture, _selection, _bound_scene_version, _face, _image_tool
-from backend.tests.test_character_reference_service import reference_fixture, FakeRenderer
+from backend.tests.test_reference_generation_service import reference_fixture, FakeRenderer
 from backend.tests.reference_visual_fakes import FakeVisualAgent
 from backend.agents.reference_visual_agent import ReferenceVisualAgent as RealReferenceVisualAgent
 
@@ -169,7 +169,7 @@ def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(c
     assert "this page" not in spec["prompt"]["positive"]
     assert "actions, expressions" not in spec["prompt"]["positive"]
     assert spec["prompt"]["positive"].count("owner character:hero") == 1
-    import backend.services.character_reference_service as runtime_module
+    import backend.services.references.generation_service as runtime_module
     renderer = FakeRenderer(on_wait=lambda call: f["service"].suspend_task(task.id) if call == 1 else None)
     monkeypatch.setattr(runtime_module, "backend_for_preset", lambda *a, **k: renderer)
     asyncio.run(f["service"].run_task(task.id))
@@ -242,18 +242,18 @@ def test_scene_cache_is_separate_and_rebinding_invalidates_version(catalog_fixtu
 
 def test_visual_profile_update_api_cas_and_invalid_evidence(catalog_fixture, monkeypatch):
     f = catalog_fixture
-    import backend.api.reference_images as api
+    import backend.api.references as api
     from backend.db.session import get_session_factory
     app = FastAPI(); app.include_router(api.router)
     app.dependency_overrides[get_session_factory] = lambda: sessionmaker(bind=f["session"].bind)
     client = TestClient(app)
     payload = {key: value for key, value in _selection(f).items() if key != "project_id"}
     payload["roles"] = ["identity_side"]
-    result = client.post(f'/api/reference-images/projects/{f["project"].id}/prompt-preview', json=payload)
+    result = client.post(f'/api/references/projects/{f["project"].id}/prompt-preview', json=payload)
     assert result.status_code == 200
     profile = result.json()["visual_profiles"][0]
     update = {"expected_revision": profile["revision"], "data": profile["data"]}
-    url = f'/api/reference-images/visual-profiles/{profile["id"]}'
+    url = f'/api/references/visual-profiles/{profile["id"]}'
     saved = client.put(url, json=update)
     assert saved.status_code == 200 and saved.json()["revision"] == 2
     conflict = client.put(url, json=update)
@@ -304,7 +304,7 @@ def test_concurrent_first_extraction_does_not_replace_new_profile(catalog_fixtur
             with factory() as other:
                 competitor = ReferenceVisualProfileService(other)
                 source = competitor.source(project_id, K.CHARACTER, character_id)
-                from backend.services.reference_visual_profile_service import source_hash
+                from backend.services.references.profiles import source_hash
                 competitor.repo.save(project_id=project_id, kind=K.CHARACTER, owner_id=character_id,
                     source_hash=source_hash(source), data=result.profiles[0].data.model_dump(mode="json"), expected_revision=None)
                 other.commit()

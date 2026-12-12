@@ -19,7 +19,7 @@ from backend.models.enums import PageScriptReviewStatus, ScriptGenerationMode, S
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.script_service import ScriptService, SectionGenerationError
 from backend.services.task_runtime import running_task_registry
-from backend.services.visual_bible_service import VisualBibleDraftSummary
+from backend.services.visual_settings_service import VisualSettingsDraftSummary
 from backend.tests.script_review_mock import assessment_page
 from backend.tests.test_jev_supervisor import Decision, ENABLED, pages_context
 from backend.tests.test_script_review_service import ReviewRepository, _page, _service
@@ -728,7 +728,7 @@ async def test_http_disconnect_waits_for_children_before_closing_session(monkeyp
         service._resolve_outline_version = lambda **kwargs: outline
         service.get_script_task = lambda _task_id: repository.task
         service._outline_characters_context = lambda _outline_id: []
-        service._ensure_task_visual_bible_drafts = lambda _task_id: VisualBibleDraftSummary()
+        service._ensure_task_visual_settings_drafts = lambda _task_id: VisualSettingsDraftSummary()
         repository.create_script_task = lambda **kwargs: repository.task
         repository.get_outline_version = lambda _outline_id: outline
 

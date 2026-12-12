@@ -7,17 +7,17 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
-import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualBible'
-import { setVisualAssetStatus, uploadVisualAsset } from '@/api/visualBible'
+import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualSettings'
+import { setVisualAssetStatus, uploadVisualAsset } from '@/api/visualSettings'
 import {
-  approveReferenceImage, bindSceneReferenceSubject, continueReferenceImageTask,
-  createReferenceImageTask, createReferenceSubject, listReferenceCategories, listReferenceImageTasks,
-  listReferenceSubjects, previewReferencePrompts, suspendReferenceImageTask,
-  updateReferenceSubject, watchReferenceImageTask,
-  type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceImageTask, type ReferenceRequest,
-  type ReferenceRole, type ReferenceSubject, type ReferenceSize, type VisualProfile, visualProfileRefs,
-} from '@/api/referenceImages'
-import type { CharacterReferenceImage } from '@/api/characterReference'
+  approveReferenceImage, bindSceneReferenceSubject, continueReferenceTask,
+  createReferenceTask, createReferenceSubject, listReferenceCategories, listReferenceTasks,
+  listReferenceSubjects, previewReferencePrompts, suspendReferenceTask,
+  updateReferenceSubject, watchReferenceTask,
+  type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceImage, type ReferenceTask,
+  type ReferenceRequest, type ReferenceRole, type ReferenceSubject, type ReferenceSize,
+  type VisualProfile, visualProfileRefs,
+} from '@/api/references'
 import { assetImageUrl, autoFaceAsset, defaultReferenceSize, outfitLabel, ownerAssets, sameReferenceSlot, validReferenceRoles, type QuickReferenceImage, type ReferenceOwner } from './referenceLibrary'
 import ReferenceBatchGenerator from './ReferenceBatchGenerator.vue'
 import ReferenceQuickPicker from './ReferenceQuickPicker.vue'
@@ -32,7 +32,7 @@ const props = defineProps<{
   assets: VisualAsset[]; tools: ImageGenerationTool[]
 }>()
 const emit = defineEmits<{
-  changed: []; task: [task: ReferenceImageTask, scriptTaskId: number | null]
+  changed: []; task: [task: ReferenceTask, scriptTaskId: number | null]
   bound: [sceneId: number, subjectId: number | null]
 }>()
 const { t } = useI18n()
@@ -42,7 +42,7 @@ const catalog = ref<ReferenceCategoryDefinition[]>([])
 const categories = computed(() => catalog.value.map(item => item.entity_type))
 const catalogFailed = ref(false)
 const subjects = ref<ReferenceSubject[]>([])
-const tasks = ref<ReferenceImageTask[]>([])
+const tasks = ref<ReferenceTask[]>([])
 const category = ref<ReferenceCategory>('character')
 const selectedOwnerKey = ref<string | null>(null)
 const statusFilter = ref<'all' | 'draft' | 'approved'>('all')
@@ -65,7 +65,7 @@ const batchContext = ref<{
   subjects: ReferenceSubject[]; catalog: ReferenceCategoryDefinition[]; tools: ImageGenerationTool[]; assets: VisualAsset[]
   outfits: OutfitVariant[]; currentCharacters: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
   scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>; sceneVersions: SceneVisualVersion[]
-  taskUpdates: ReferenceImageTask[]
+  taskUpdates: ReferenceTask[]
 } | null>(null)
 const subjectDialog = ref(false)
 const saving = ref(false)
@@ -123,7 +123,7 @@ const sceneScopeOptions = computed(() => {
     (sceneIds.includes(version.script_scene_id) || historicalVersionIds.includes(version.id))).map(version => ({
       id: version.id, status: version.status, label: t('referenceLibrary.sceneVersion', {
         name: props.scenes.find(scene => scene.id === version.script_scene_id)?.name || selectedOwner.value?.name || '', version: version.version,
-      }) + ` · ${t(`visualBible.status.${version.status}`)}`,
+      }) + ` · ${t(`visualSettings.status.${version.status}`)}`,
     }))
 })
 const sceneScopeAvailable = computed(() => selectedSceneScope.value === 0 || sceneScopeOptions.value.some(option => option.id === selectedSceneScope.value))
@@ -195,7 +195,7 @@ const locationUnavailable = computed(() => !loading.value && (
   Number(route.query.reference_task_id) > 0 && !displayedTask.value || category.value === 'scene' && !sceneScopeAvailable.value ||
   category.value === 'character' && selectedOutfitScope.value > 0 && !outfitScopeOptions.value.some(option => option.id === selectedOutfitScope.value)))
 const approvedCount = (owner: ReferenceOwner) => props.projectId === null ? 0 : ownerAssets(availableAssets.value, owner, props.projectId).filter(asset => asset.status === 'approved').length
-const taskRoles = (task: ReferenceImageTask) => task.selected_roles?.length ? task.selected_roles :
+const taskRoles = (task: ReferenceTask) => task.selected_roles?.length ? task.selected_roles :
   Object.keys(task.prompts || {}) as ReferenceRole[]
 const scopedTasks = computed(() => currentTasks.value.filter(task => category.value !== 'character' || selectedOutfitScope.value < 0 || taskRoles(task).some(role =>
   matchesOutfitScope(role, task.outfit_variant_id))))
@@ -209,10 +209,10 @@ const outfitScopeOptions = computed(() => {
 })
 const latestScopedTask = () => scopedTasks.value.find(task => selectedOutfitScope.value >= 0 &&
   (task.outfit_variant_id ?? 0) === selectedOutfitScope.value && taskRoles(task).some(role => role !== 'identity_face')) ?? scopedTasks.value[0]
-const taskHasRetiredRole = (task: ReferenceImageTask) => taskRoles(task).some(role => role === 'identity_half_body')
-const roleLabel = (role: string) => t(catalog.value.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualBible.roleLabels.${role}`)
+const taskHasRetiredRole = (task: ReferenceTask) => taskRoles(task).some(role => role === 'identity_half_body')
+const roleLabel = (role: string) => t(catalog.value.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualSettings.roleLabels.${role}`)
 const statusType = (status: string) => status === 'succeeded' || status === 'approved' ? 'success' : status === 'failed' ? 'danger' : 'info'
-const taskProgress = (task: ReferenceImageTask) => task.progress.total ? Math.min(100, Math.round(((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total * 100)) : 0
+const taskProgress = (task: ReferenceTask) => task.progress.total ? Math.min(100, Math.round(((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total * 100)) : 0
 const assetLabel = (asset: VisualAsset) => {
   const ownerName = asset.entity_type === 'character' ? props.characters.find(item => item.id === asset.entity_id)?.label
     : subjects.value.find(item => item.id === asset.reference_subject_id)?.name
@@ -228,7 +228,7 @@ const outfitName = (id: number) => {
 
 const quickOwners = computed(() => owners.value.map(owner => ({ ...owner, approvedCount: approvedCount(owner) })))
 // 转存关联不会在撤回时删除；主页面和弹窗都以素材当前状态判断是否已确认。
-const referenceImageStatus = (image: CharacterReferenceImage) => availableAssets.value.find(asset => asset.id === image.promoted_asset_id)?.status
+const referenceImageStatus = (image: ReferenceImage) => availableAssets.value.find(asset => asset.id === image.promoted_asset_id)?.status
   ?? image.promoted_asset_status ?? (image.promoted_asset_id ? 'approved' : 'draft')
 const quickAssets = computed<QuickReferenceImage[]>(() => currentAssets.value
   .filter(asset => categoryRoles(category.value).includes(asset.role as ReferenceRole) && matchesOutfitScope(asset.role, asset.outfit_variant_id))
@@ -254,7 +254,7 @@ const quickCandidates = computed<QuickReferenceImage[]>(() => {
 })
 
 const syncLocation = (owner: ReferenceOwner | null, taskId: number | null = null) => {
-  if (props.projectId === null || route.path !== '/visual-bible') return
+  if (props.projectId === null || route.path !== '/visual-settings') return
   const query = { ...route.query, tab: 'references', reference_category: category.value,
     script_task_id: props.scriptTaskId ? String(props.scriptTaskId) : undefined,
     character_id: owner?.characterId ? String(owner.characterId) : undefined,
@@ -293,7 +293,7 @@ const applyLocation = () => {
   selectedTaskId.value = requestedTaskId > 0 ? currentTasks.value.some(task => task.id === requestedTaskId) ? requestedTaskId : null
     : latestScopedTask()?.id ?? null
 }
-const receiveTask = (task: ReferenceImageTask, scriptTaskId: number | null, terminal = false) => {
+const receiveTask = (task: ReferenceTask, scriptTaskId: number | null, terminal = false) => {
   if (batchContext.value?.projectId === task.project_id && batchContext.value.taskUpdates.some(item => item.id === task.id)) {
     batchContext.value.taskUpdates = [task, ...batchContext.value.taskUpdates.filter(item => item.id !== task.id)]
   }
@@ -305,10 +305,10 @@ const receiveTask = (task: ReferenceImageTask, scriptTaskId: number | null, term
   }
   if (terminal) stops.delete(task.id)
 }
-const watchTask = (task: ReferenceImageTask, scriptTaskId = props.scriptTaskId) => {
+const watchTask = (task: ReferenceTask, scriptTaskId = props.scriptTaskId) => {
   taskScriptContexts.set(task.id, scriptTaskId)
   if (stops.has(task.id)) return
-  stops.set(task.id, watchReferenceImageTask(task.id, {
+  stops.set(task.id, watchReferenceTask(task.id, {
     onTask: (updated, terminal) => receiveTask(updated, taskScriptContexts.get(task.id) ?? null, terminal),
     onError: error => { stops.delete(task.id); ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.stream'))) },
   }))
@@ -322,7 +322,7 @@ const refresh = async () => {
   if (projectId === null) return
   loading.value = true
   try {
-    const [nextCatalog, nextSubjects, nextTasks] = await Promise.all([listReferenceCategories(), listReferenceSubjects(projectId), listReferenceImageTasks(projectId)])
+    const [nextCatalog, nextSubjects, nextTasks] = await Promise.all([listReferenceCategories(), listReferenceSubjects(projectId), listReferenceTasks(projectId)])
     nextTasks.forEach(task => {
       // 项目级历史列表没有原脚本信息，不能把浏览中的批次写成每项任务的原归属。
       const requestedContext = requestedTaskId === task.id && requestedScriptTaskId > 0 ? requestedScriptTaskId : null
@@ -540,7 +540,7 @@ const submitGeneration = async () => {
   const submittedOwner = editorOwner.value ? { ...editorOwner.value } : null
   submitting.value = true
   try {
-    const task = await createReferenceImageTask(projectId, { ...payload, candidate_count: generateForm.candidate_count,
+    const task = await createReferenceTask(projectId, { ...payload, candidate_count: generateForm.candidate_count,
       visual_profile_refs: visualProfileRefs(visualProfiles.value),
       prompts: Object.fromEntries(generateForm.roles.map(role => [role, { ...generateForm.prompts[role]! }])) })
     receiveTask(task, inputContextScriptTaskId.value)
@@ -563,7 +563,7 @@ const openBatchGenerator = () => {
     scenes: props.scenes, sceneVersions: props.sceneVersions || [], taskUpdates: [],
   }))
 }
-const batchSubmitted = (createdTasks: ReferenceImageTask[]) => {
+const batchSubmitted = (createdTasks: ReferenceTask[]) => {
   const scriptTaskId = batchContext.value?.scriptTaskId ?? null
   if (batchContext.value) batchContext.value.taskUpdates = [...batchContext.value.taskUpdates,
     ...createdTasks.filter(task => task.project_id === batchContext.value!.projectId && !batchContext.value!.taskUpdates.some(existing => existing.id === task.id))]
@@ -614,7 +614,7 @@ const persistAssetApproval = async (asset: VisualAsset) => {
   syncAssetApproval(approved)
   return approved
 }
-const persistImageApproval = async (imageId: number, task: ReferenceImageTask) => {
+const persistImageApproval = async (imageId: number, task: ReferenceTask) => {
   const approved = await approveReferenceImage(imageId)
   if (!libraryDisposed && approved.project_id === props.projectId) {
     const current = tasks.value.find(item => item.id === task.id && item.project_id === props.projectId)
@@ -629,7 +629,7 @@ const persistImageApproval = async (imageId: number, task: ReferenceImageTask) =
 const approveAsset = (asset: VisualAsset) => runAction(`asset-${asset.id}`, async () => {
   await persistAssetApproval(asset); if (asset.project_id === props.projectId) emit('changed')
 })
-const approveImage = (imageId: number, task: ReferenceImageTask) => runAction(`image-${imageId}`, async () => {
+const approveImage = (imageId: number, task: ReferenceTask) => runAction(`image-${imageId}`, async () => {
   await persistImageApproval(imageId, task)
   if (task.project_id === props.projectId) { emit('changed'); await refresh() }
 })
@@ -668,9 +668,9 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
     await refresh()
   } finally { if (quickSession === context.session) quickConfirming.value = false }
 }
-const taskAction = (task: ReferenceImageTask, resume: boolean) => runAction(`task-${task.id}`, async () => {
+const taskAction = (task: ReferenceTask, resume: boolean) => runAction(`task-${task.id}`, async () => {
   const scriptTaskId = taskScriptContexts.get(task.id) ?? props.scriptTaskId
-  const result = await (resume ? continueReferenceImageTask(task.id) : suspendReferenceImageTask(task.id))
+  const result = await (resume ? continueReferenceTask(task.id) : suspendReferenceTask(task.id))
   receiveTask(result, scriptTaskId)
   if (resume) watchTask(result, scriptTaskId)
 })
@@ -719,7 +719,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
       <el-button v-if="category !== 'character'" :disabled="projectId === null" :icon="Plus" @click="openSubjectEditor()">{{ t('referenceLibrary.addSubject', { category: t(`referenceLibrary.categories.${category}`) }) }}</el-button>
     </div>
     <el-alert v-if="catalogFailed" type="warning" :closable="false" :title="t('referenceLibrary.catalogFailed')" />
-    <el-alert v-if="locationUnavailable" type="warning" :closable="false" :title="t('visualBible.errors.targetUnavailable')" />
+    <el-alert v-if="locationUnavailable" type="warning" :closable="false" :title="t('visualSettings.errors.targetUnavailable')" />
     <el-empty v-if="owners.length === 0" :description="t(category === 'character' ? 'referenceLibrary.noCharacters' : 'referenceLibrary.noSubjects')" />
     <template v-else>
       <el-select :model-value="selectedOwnerKey" class="owner-selector" :aria-label="t('referenceLibrary.owner')" @change="selectOwner">
@@ -751,38 +751,38 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
             <div><el-button size="small" :disabled="category === 'scene' && !sceneScopeEditable" @click="openUpload(role)">{{ t('referenceLibrary.upload') }}</el-button><el-button size="small" :disabled="tools.length === 0 || category === 'scene' && !sceneScopeEditable" @click="openGenerator(role)">{{ t('referenceLibrary.generate') }}</el-button></div>
           </article>
         </div>
-        <div class="assets-heading"><h3>{{ t('referenceLibrary.images') }}</h3><el-segmented v-model="statusFilter" :options="['all', 'draft', 'approved'].map(value => ({ value, label: t(`visualBible.review.${value}`) }))" /></div>
+        <div class="assets-heading"><h3>{{ t('referenceLibrary.images') }}</h3><el-segmented v-model="statusFilter" :options="['all', 'draft', 'approved'].map(value => ({ value, label: t(`visualSettings.review.${value}`) }))" /></div>
         <div class="image-grid">
           <article v-for="asset in filteredAssets" :key="asset.id" class="asset-card">
             <el-image v-if="assetImageUrl(asset)" :src="assetImageUrl(asset)!" :preview-src-list="[assetImageUrl(asset)!]" :alt="assetLabel(asset)" fit="contain" lazy preview-teleported />
-            <div v-else class="image-placeholder">{{ t('visualBible.assets.noLocalPreview') }}</div>
+            <div v-else class="image-placeholder">{{ t('visualSettings.assets.noLocalPreview') }}</div>
             <strong>{{ roleLabel(asset.role) }} · v{{ asset.version }}</strong>
             <span v-if="category === 'character' && asset.role !== 'identity_face'">{{ applicabilityLabel(asset) }}</span>
-            <el-button v-if="asset.status === 'draft'" type="success" plain :icon="Check" :loading="busyIds.includes(`asset-${asset.id}`)" @click="approveAsset(asset)">{{ t('visualBible.approve') }}</el-button>
-            <el-tag v-else :type="statusType(asset.status)">{{ t(`visualBible.status.${asset.status}`) }}</el-tag>
+            <el-button v-if="asset.status === 'draft'" type="success" plain :icon="Check" :loading="busyIds.includes(`asset-${asset.id}`)" @click="approveAsset(asset)">{{ t('visualSettings.approve') }}</el-button>
+            <el-tag v-else :type="statusType(asset.status)">{{ t(`visualSettings.status.${asset.status}`) }}</el-tag>
           </article>
         </div>
         <el-empty v-if="filteredAssets.length === 0" :image-size="60" :description="t('referenceLibrary.noImages')" />
         <section v-if="scopedTasks.length" class="task-history">
           <h3>{{ t('referenceLibrary.history') }}</h3>
-          <el-select v-model="selectedTaskId" :aria-label="t('referenceLibrary.history')" @change="syncLocation(selectedOwner, $event)"><el-option v-for="task in scopedTasks" :key="task.id" :value="task.id" :label="`#${task.id} · ${task.tool_name} · ${t(`visualBible.references.status.${task.status}`)}`" /></el-select>
+          <el-select v-model="selectedTaskId" :aria-label="t('referenceLibrary.history')" @change="syncLocation(selectedOwner, $event)"><el-option v-for="task in scopedTasks" :key="task.id" :value="task.id" :label="`#${task.id} · ${task.tool_name} · ${t(`visualSettings.references.status.${task.status}`)}`" /></el-select>
           <template v-if="displayedTask">
-            <div class="task-actions"><el-tag :type="statusType(displayedTask.status)">{{ t(`visualBible.references.status.${displayedTask.status}`) }}</el-tag><span>{{ t('referenceLibrary.updatedAt', { time: new Date(displayedTask.updated_at).toLocaleString() }) }}</span>
-              <el-button v-if="['running', 'pending'].includes(displayedTask.status)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, false)">{{ t('visualBible.references.suspend') }}</el-button>
-              <el-button v-if="['failed', 'suspended'].includes(displayedTask.status) && !taskHasRetiredRole(displayedTask)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, true)">{{ t('visualBible.references.continue') }}</el-button>
+            <div class="task-actions"><el-tag :type="statusType(displayedTask.status)">{{ t(`visualSettings.references.status.${displayedTask.status}`) }}</el-tag><span>{{ t('referenceLibrary.updatedAt', { time: new Date(displayedTask.updated_at).toLocaleString() }) }}</span>
+              <el-button v-if="['running', 'pending'].includes(displayedTask.status)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, false)">{{ t('visualSettings.references.suspend') }}</el-button>
+              <el-button v-if="['failed', 'suspended'].includes(displayedTask.status) && !taskHasRetiredRole(displayedTask)" :loading="busyIds.includes(`task-${displayedTask.id}`)" @click="taskAction(displayedTask, true)">{{ t('visualSettings.references.continue') }}</el-button>
             </div>
             <el-progress :percentage="taskProgress(displayedTask)" />
             <el-alert v-if="displayedTask.error_code" type="warning" :closable="false" :title="t('referenceLibrary.errors.generate')" />
             <div v-for="candidate in displayedTask.candidates" :key="candidate.candidate_index" class="candidate">
-              <strong>{{ t('visualBible.references.candidate', { index: candidate.candidate_index }) }}</strong>
+              <strong>{{ t('visualSettings.references.candidate', { index: candidate.candidate_index }) }}</strong>
               <div class="image-grid">
                 <template v-for="role in taskRoles(displayedTask).filter(role => matchesOutfitScope(role, displayedTask!.outfit_variant_id))" :key="role">
                   <article v-for="image in candidate.roles[role]?.images || []" :key="image.id" class="asset-card">
                     <el-image :src="image.image_url" :preview-src-list="[image.image_url]" :alt="roleLabel(role)" fit="contain" lazy preview-teleported /><strong>{{ roleLabel(role) }}</strong>
-                    <el-tag v-if="referenceImageStatus(image) === 'approved'" type="success">{{ t('visualBible.status.approved') }}</el-tag>
-                    <el-button v-else-if="role !== 'identity_half_body' && referenceImageStatus(image) === 'draft'" type="success" plain :loading="busyIds.includes(`image-${image.id}`)" @click="approveImage(image.id, displayedTask)">{{ t('visualBible.approve') }}</el-button>
+                    <el-tag v-if="referenceImageStatus(image) === 'approved'" type="success">{{ t('visualSettings.status.approved') }}</el-tag>
+                    <el-button v-else-if="role !== 'identity_half_body' && referenceImageStatus(image) === 'draft'" type="success" plain :loading="busyIds.includes(`image-${image.id}`)" @click="approveImage(image.id, displayedTask)">{{ t('visualSettings.approve') }}</el-button>
                   </article>
-                  <span v-if="!candidate.roles[role]?.images.length" class="candidate-placeholder">{{ roleLabel(role) }} · {{ t(`visualBible.references.status.${candidate.roles[role]?.status || 'pending'}`) }}</span>
+                  <span v-if="!candidate.roles[role]?.images.length" class="candidate-placeholder">{{ roleLabel(role) }} · {{ t(`visualSettings.references.status.${candidate.roles[role]?.status || 'pending'}`) }}</span>
                 </template>
               </div>
             </div>
@@ -790,7 +790,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
         </section>
       </template>
     </template>
-    <el-collapse v-if="historicalAssets.length" class="historical-materials"><el-collapse-item :title="t('referenceLibrary.historical')" name="historical"><p>{{ t('referenceLibrary.historicalHelp') }}</p><div class="image-grid"><article v-for="asset in historicalAssets" :key="asset.id" class="asset-card"><el-image v-if="assetImageUrl(asset)" :src="assetImageUrl(asset)!" :preview-src-list="[assetImageUrl(asset)!]" fit="contain" lazy preview-teleported /><strong>{{ roleLabel(asset.role) }} · v{{ asset.version }}</strong><el-tag>{{ t(`visualBible.status.${asset.status}`) }}</el-tag></article></div></el-collapse-item></el-collapse>
+    <el-collapse v-if="historicalAssets.length" class="historical-materials"><el-collapse-item :title="t('referenceLibrary.historical')" name="historical"><p>{{ t('referenceLibrary.historicalHelp') }}</p><div class="image-grid"><article v-for="asset in historicalAssets" :key="asset.id" class="asset-card"><el-image v-if="assetImageUrl(asset)" :src="assetImageUrl(asset)!" :preview-src-list="[assetImageUrl(asset)!]" fit="contain" lazy preview-teleported /><strong>{{ roleLabel(asset.role) }} · v{{ asset.version }}</strong><el-tag>{{ t(`visualSettings.status.${asset.status}`) }}</el-tag></article></div></el-collapse-item></el-collapse>
 
     <ReferenceQuickPicker
       v-if="quickDialog" :categories="categories" :category="category" :owners="quickOwners" :owner-key="selectedOwnerKey"
@@ -819,19 +819,19 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
       <el-form label-position="top"><el-form-item :label="t('referenceLibrary.purpose')"><el-select v-model="uploadForm.role"><el-option v-for="role in roleOptions" :key="role" :value="role" :label="roleLabel(role)" /></el-select></el-form-item>
         <el-form-item v-if="editorOwner?.category === 'scene' && (editorOwner.sceneDefinitionVersion ?? 1) < 2" :label="t('referenceLibrary.sceneScope')"><template #label><span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span></template><el-select v-model="uploadForm.scene_scope"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" /><el-option v-for="option in editorSceneScopeOptions" :key="option.id" :value="option.id" :label="option.label" :disabled="option.status === 'archived'" /></el-select></el-form-item>
         <el-form-item v-if="editorOwner?.category === 'character' && uploadForm.role !== 'identity_face'" :label="t('referenceLibrary.applicability')"><template #label><span class="field-with-info">{{ t('referenceLibrary.applicability') }}<InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" /></span></template><el-select v-model="uploadForm.outfit_variant_id" clearable :placeholder="t('referenceLibrary.anyOutfit')"><el-option v-for="outfit in outfitOptions" :key="outfit.id" :value="outfit.id" :label="outfitLabel(outfit)" /></el-select></el-form-item>
-        <el-form-item :label="t('visualBible.image')"><template #label><span class="field-with-info">{{ t('visualBible.image') }}<InfoTip :content="t('referenceLibrary.uploadHelp')" :label="t('visualBible.image')" /></span></template><input :key="fileInputKey" type="file" accept="image/png,image/jpeg,image/webp" multiple :disabled="saving" @change="selectedFiles = Array.from(($event.target as HTMLInputElement).files || [])" /><p v-if="selectedFiles.length" class="help">{{ t('referenceLibrary.pendingUploads', { count: selectedFiles.length }) }}：{{ selectedFiles.map(file => file.name).join('、') }}</p></el-form-item>
+        <el-form-item :label="t('visualSettings.image')"><template #label><span class="field-with-info">{{ t('visualSettings.image') }}<InfoTip :content="t('referenceLibrary.uploadHelp')" :label="t('visualSettings.image')" /></span></template><input :key="fileInputKey" type="file" accept="image/png,image/jpeg,image/webp" multiple :disabled="saving" @change="selectedFiles = Array.from(($event.target as HTMLInputElement).files || [])" /><p v-if="selectedFiles.length" class="help">{{ t('referenceLibrary.pendingUploads', { count: selectedFiles.length }) }}：{{ selectedFiles.map(file => file.name).join('、') }}</p></el-form-item>
       </el-form><template #footer><el-button @click="uploadDialog = false">{{ t('projects.cancel') }}</el-button><el-button type="primary" :loading="saving" :disabled="selectedFiles.length === 0" @click="saveUpload">{{ t('projects.save') }}</el-button></template>
     </el-dialog>
     <el-dialog class="reference-generate-dialog" v-model="generateDialog" :title="t('referenceLibrary.generateTitle', { name: editorOwner?.name || '' })" width="min(980px, calc(100vw - 28px))" top="24px" destroy-on-close>
       <el-form label-position="top">
-        <div class="form-grid"><el-form-item :label="t('visualBible.references.tool')"><el-select v-model="generateForm.tool_preset_id" @change="configurationChanged"><el-option v-for="tool in editorTools" :key="tool.id" :value="tool.id" :label="tool.name" /></el-select></el-form-item><el-form-item :label="t('referenceLibrary.candidateCount')"><el-input-number v-model="generateForm.candidate_count" :min="1" :max="4" /></el-form-item></div>
+        <div class="form-grid"><el-form-item :label="t('visualSettings.references.tool')"><el-select v-model="generateForm.tool_preset_id" @change="configurationChanged"><el-option v-for="tool in editorTools" :key="tool.id" :value="tool.id" :label="tool.name" /></el-select></el-form-item><el-form-item :label="t('referenceLibrary.candidateCount')"><el-input-number v-model="generateForm.candidate_count" :min="1" :max="4" /></el-form-item></div>
         <el-form-item :label="t('referenceLibrary.selectedPurposes')"><el-checkbox-group v-model="generateForm.roles" @change="rolesChanged"><el-checkbox v-for="role in roleOptions" :key="role" :value="role">{{ roleLabel(role) }}</el-checkbox></el-checkbox-group></el-form-item>
         <el-form-item v-if="editorOwner?.category === 'scene' && (editorOwner.sceneDefinitionVersion ?? 1) < 2" :label="t('referenceLibrary.sceneScope')"><template #label><span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span></template><el-select v-model="generateForm.scene_scope" @change="configurationChanged"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" /><el-option v-for="option in editorSceneScopeOptions" :key="option.id" :value="option.id" :label="option.label" :disabled="option.status === 'archived'" /></el-select></el-form-item>
         <el-form-item v-if="editorOwner?.category === 'character' && generateForm.roles.some(role => role !== 'identity_face')" :label="t('referenceLibrary.applicability')"><template #label><span class="field-with-info">{{ t('referenceLibrary.applicability') }}<InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" /></span></template><el-select v-model="generateForm.outfit_variant_id" clearable :placeholder="t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')" @change="configurationChanged"><el-option v-for="outfit in outfitOptions" :key="outfit.id" :value="outfit.id" :label="outfitLabel(outfit)" /></el-select><p v-if="ambiguousOutfits && generateForm.outfit_variant_id === null" class="help">{{ t('referenceLibrary.ambiguousOutfits') }}</p></el-form-item>
         <el-form-item :label="t('referenceLibrary.inputImages')"><el-segmented v-model="generateForm.source_mode" :options="['auto', 'none', 'manual'].map(value => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))" @change="configurationChanged" />
           <p v-if="generateForm.source_mode === 'auto'" class="help">{{ t(editorOwner?.category !== 'character' ? 'referenceLibrary.autoSubjectHelp' : !toolSupportsImages && autoSource ? 'referenceLibrary.autoTextFallback' : autoSource ? 'referenceLibrary.autoFaceHelp' : 'referenceLibrary.noAutoFace', { name: editorOwner?.name || '' }) }}</p>
           <el-select v-if="generateForm.source_mode === 'manual'" v-model="generateForm.source_asset_ids" multiple :placeholder="t('referenceLibrary.selectSources')" @change="configurationChanged"><el-option v-for="asset in sourceOptions" :key="asset.id" :value="asset.id" :label="assetLabel(asset)" /></el-select>
-          <div v-if="effectiveSourceIds.length" class="source-images"><template v-for="id in effectiveSourceIds" :key="id"><el-image v-if="sourcePreview(id)" :src="sourcePreview(id)!" fit="contain" /><span v-else class="help">#{{ id }} · {{ t('visualBible.assets.noLocalPreview') }}</span></template></div>
+          <div v-if="effectiveSourceIds.length" class="source-images"><template v-for="id in effectiveSourceIds" :key="id"><el-image v-if="sourcePreview(id)" :src="sourcePreview(id)!" fit="contain" /><span v-else class="help">#{{ id }} · {{ t('visualSettings.assets.noLocalPreview') }}</span></template></div>
         </el-form-item>
         <el-alert v-if="!sourceSupported" type="warning" :closable="false" :title="t('referenceLibrary.unsupportedSources')" />
         <el-alert v-if="!selectedSourcesAvailable" type="warning" :closable="false" :title="t('referenceLibrary.unavailableSources')" />

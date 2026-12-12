@@ -41,11 +41,11 @@ from backend.models.enums import (
 from backend.models.scene_conditions import SCENE_DEFINITION_VERSION, SceneConditions, page_binding_payload, page_scene_conditions
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
 from backend.repositories.comic_repository import ComicRepository
-from backend.repositories.visual_bible_repository import VisualBibleRepository
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.services.task_runtime import RuntimeTaskType, running_task_registry
-from backend.services.visual_bible_service import (
-    VisualBibleDraftSummary,
-    VisualBibleService,
+from backend.services.visual_settings_service import (
+    VisualSettingsDraftSummary,
+    VisualSettingsService,
 )
 from backend.utils.prompt_loader import PromptLoader
 
@@ -841,15 +841,15 @@ class ScriptService:
                     outline_version_id=outline_version.id,
                     normalized_sections=normalized_sections,
                 )
-            visual_bible_summary = self._ensure_task_visual_bible_drafts(task.id)
+            visual_settings_summary = self._ensure_task_visual_settings_drafts(task.id)
             yield "section_plan", {
                 "sections": [self._section_to_payload(section) for section in persisted_sections]
             }
             for section in persisted_sections:
                 yield "section", self._section_to_payload(section)
             yield "phase", {
-                "code": "script.visual_bible.drafts_ready",
-                **visual_bible_summary.event_payload(),
+                "code": "script.visual_settings.drafts_ready",
+                **visual_settings_summary.event_payload(),
             }
             yield "phase", {"code": "script.planning.locked"}
 
@@ -1905,8 +1905,8 @@ class ScriptService:
         outline_version_id: int,
         scenes: list,
         characters: list,
-    ) -> VisualBibleDraftSummary:
-        """保存锁定视觉设定，并同步生成可审核的视觉圣经草稿。"""
+    ) -> VisualSettingsDraftSummary:
+        """保存锁定视觉设定，并同步生成可审核的画面设定草稿。"""
 
         scene_payloads = [
             self._normalize_scene_payload(scene)
@@ -1958,8 +1958,8 @@ class ScriptService:
             )
             persisted_characters.append(persisted_character)
         task = self.get_script_task(task_id)
-        return VisualBibleService(
-            VisualBibleRepository(self.repository.session)
+        return VisualSettingsService(
+            VisualSettingsRepository(self.repository.session)
         ).derive_script_visual_drafts(
             project_id=task.project_id,
             scenes=persisted_scenes,
@@ -2003,15 +2003,15 @@ class ScriptService:
                 definitions[key] = definition
             section["page_plan"] = self._normalize_section_page_plan(section, required=require_page_plan)
 
-    def _ensure_task_visual_bible_drafts(
+    def _ensure_task_visual_settings_drafts(
         self,
         task_id: int,
-    ) -> VisualBibleDraftSummary:
+    ) -> VisualSettingsDraftSummary:
         """为旧任务续跑补齐草稿；派生服务会保留所有已有人工绑定。"""
 
         task = self.get_script_task(task_id)
-        return VisualBibleService(
-            VisualBibleRepository(self.repository.session)
+        return VisualSettingsService(
+            VisualSettingsRepository(self.repository.session)
         ).derive_script_visual_drafts(
             project_id=task.project_id,
             scenes=self.repository.list_script_scenes(task_id),

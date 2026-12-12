@@ -1,7 +1,6 @@
 export type ActivityKind =
   | 'script'
   | 'imageSpec'
-  | 'characterReference'
   | 'referenceImage'
   | 'imageGeneration'
   | 'consistencyEvaluation'
@@ -62,7 +61,7 @@ export const hasExactActivityLocation = (activity: WorkspaceActivity): boolean =
   const ids = activityLocator(activity)
   if (!ids.projectId) return false
   if (activity.kind === 'script') return ids.scriptTaskId !== null
-  if (activity.kind === 'characterReference' || activity.kind === 'referenceImage') return !!ids.referenceTaskId && (!!ids.characterId || !!ids.referenceSubjectId)
+  if (activity.kind === 'referenceImage') return !!ids.referenceTaskId && (!!ids.characterId || !!ids.referenceSubjectId)
   if (activity.kind === 'imageSpec') return !!ids.scriptTaskId && !!ids.compilationId
   if (activity.kind === 'imageGeneration') return !!ids.scriptTaskId && !!ids.batchId
   return !!ids.scriptTaskId && !!ids.batchId && !!ids.evaluationTaskId
@@ -74,15 +73,14 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
   const pathByKind: Record<ActivityKind, string> = {
     script: '/scripts',
     imageSpec: '/image-specs',
-    characterReference: '/visual-bible',
-    referenceImage: '/visual-bible',
+    referenceImage: '/visual-settings',
     imageGeneration: '/image-generation',
     consistencyEvaluation: '/image-generation',
   }
   const params = new URLSearchParams()
   if (ids.projectId) params.set('project_id', String(ids.projectId))
   const original = new URL(activity.route, 'http://workspace.local')
-  const defaultTab = activity.kind === 'characterReference' || activity.kind === 'referenceImage' ? 'references'
+  const defaultTab = activity.kind === 'referenceImage' ? 'references'
     : activity.kind === 'consistencyEvaluation' ? 'consistency' : null
   const tab = original.searchParams.get('tab') ?? defaultTab
   if (tab) params.set('tab', tab)

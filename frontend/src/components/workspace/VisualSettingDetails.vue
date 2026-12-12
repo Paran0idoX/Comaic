@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type { OutfitVariant, SceneVisualVersion, StyleProfile } from '@/api/visualBible'
+import type { OutfitVariant, SceneVisualVersion, StyleProfile } from '@/api/visualSettings'
 
 const props = defineProps<{
   kind: 'outfit' | 'scene' | 'style'
@@ -50,8 +50,8 @@ const formatValue = (value: unknown): string => {
 <template>
   <dl class="setting-details">
     <div v-for="[field, content] in fields" :key="String(field)">
-      <dt>{{ t(`visualBible.details.${field}`) }}</dt>
-      <dd>{{ formatValue(content) || t('visualBible.details.empty') }}</dd>
+      <dt>{{ t(`visualSettings.details.${field}`) }}</dt>
+      <dd>{{ formatValue(content) || t('visualSettings.details.empty') }}</dd>
     </div>
   </dl>
 </template>

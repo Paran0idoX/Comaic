@@ -35,7 +35,7 @@ from backend.models.enums import (
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_compilers import compiler_for_prompt_type
-from backend.services.reference_selection_service import ReferenceSelectionService
+from backend.services.references.selection import ReferenceSelectionService
 from backend.utils.json_utils import canonical_hash, canonical_json
 from backend.models.scene_conditions import SCENE_DEFINITION_VERSION, page_scene_conditions
 from backend.utils.prompt_loader import PromptLoader

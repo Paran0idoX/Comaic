@@ -7,7 +7,7 @@ const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
 
-const sourcePath = path.resolve(__dirname, '../src/views/VisualBibleWorkspaceView.vue')
+const sourcePath = path.resolve(__dirname, '../src/views/VisualSettingsWorkspaceView.vue')
 const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
 const compiled = ts.transpileModule(compileScript(descriptor, { id: 'visual-settings-runtime-test' }).content, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -27,7 +27,7 @@ const fixtureOutfit = (projectId = 1) => ({
 
 // 执行真实 setup/watch；所有接口均使用内存 fixture，不请求模型、图片服务或真实数据库。
 const harness = (query = { project_id: '1', script_task_id: '11' }) => {
-  const route = vue.reactive({ path: '/visual-bible', query })
+  const route = vue.reactive({ path: '/visual-settings', query })
   const selectedProjectId = vue.ref(1)
   const lifecycle = {}
   const activities = new Map()
@@ -86,14 +86,14 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
       listScriptTaskCharacters: async (taskId) => pendingCharacters?.taskId === taskId ? pendingCharacters.promise : [character(taskId)],
       listScriptTaskScenes: async (taskId) => [{ id: taskId * 10, task_id: taskId, name: `场景 ${taskId}`, selected_visual_version_id: appliedScenes.get(taskId * 10) ?? (taskId === 11 ? scene.id : null) }],
     },
-    '@/api/characterReference': {
-      listProjectCharacterReferenceCharacters: async (projectId) => (projectId === 1 ? [100, 120] : [200]).map(outlineCharacter),
-      listCharacterReferenceCharacters: async (versionId) => [outlineCharacter(characterIds[versionId / 10])],
-      listCharacterReferenceTasks: async (id) => referenceLists.get(id) || [],
-      watchCharacterReferenceTask: (id, nextCallbacks) => { callbacks.set(id, nextCallbacks); return () => {} },
+    '@/api/references': {
+      listProjectReferenceCharacters: async (projectId) => (projectId === 1 ? [100, 120] : [200]).map(outlineCharacter),
+      listOutlineReferenceCharacters: async (versionId) => [outlineCharacter(characterIds[versionId / 10])],
+      listReferenceTasks: async (_projectId, filters) => referenceLists.get(filters?.entityId) || [],
+      watchReferenceTask: (id, nextCallbacks) => { callbacks.set(id, nextCallbacks); return () => {} },
     },
     '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
-    '@/api/visualBible': visualApi,
+    '@/api/visualSettings': visualApi,
     '@/stores/projectContext': { useProjectContextStore: () => ({ selectedProjectId }) },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },
     '@/components/workspace/WorkflowReadiness.vue': {},
@@ -126,7 +126,7 @@ test('空工作区不误报就绪，可进入当前项目脚本或脚本前准�
     assert.ok(h.state.readinessItems.value.every((item) => item.status === 'notStarted'))
     assert.ok(h.state.readinessItems.value.every((item) => Number(item.to.query.project_id) === 1))
     assert.equal(h.state.readinessItems.value.find(item => item.key === 'assignments').to.path, '/scripts')
-    assert.equal(h.state.readinessItems.value.find(item => item.key === 'references').to.path, '/visual-bible')
+    assert.equal(h.state.readinessItems.value.find(item => item.key === 'references').to.path, '/visual-settings')
   } finally { h.close() }
 })
 
@@ -233,14 +233,14 @@ test('精准人物历史深链选中目标任务，含终态的全部任务同�
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.expandedReferenceCharacter.value, 100)
     assert.equal(h.state.displayedReferenceTask(100).id, 102)
-    assert.equal(h.activities.get('character-reference-103').status, 'succeeded')
-    assert.equal(h.activities.get('character-reference-102').status, 'failed')
+    assert.equal(h.activities.get('reference-image-103').status, 'succeeded')
+    assert.equal(h.activities.get('reference-image-102').status, 'failed')
     h.route.query = { project_id: '1', script_task_id: '12', character_id: '120', reference_task_id: '122', tab: 'references' }
     await h.flush()
     assert.equal(h.state.selectedTaskId.value, 12)
     assert.equal(h.state.expandedReferenceCharacter.value, 120)
     assert.equal(h.state.displayedReferenceTask(120).id, 122)
-    const target = h.activities.get('character-reference-122')
+    const target = h.activities.get('reference-image-122')
     assert.equal(target.characterId, 120)
     assert.equal(target.referenceTaskId, 122)
     assert.match(target.route, /project_id=1&script_task_id=12&character_id=120&reference_task_id=122/)
@@ -274,8 +274,8 @@ test('旧任务读取和后台回调不得串入新任务或新项目', async ()
     h.route.query = { project_id: '2', script_task_id: '21' }
     await h.flush()
     oldCallback.onTask(h.referenceTask(100, 101, 'succeeded'), true)
-    assert.equal(h.activities.get('character-reference-101').projectId, 1)
-    assert.equal(h.activities.get('character-reference-101').status, 'succeeded')
+    assert.equal(h.activities.get('reference-image-101').projectId, 1)
+    assert.equal(h.activities.get('reference-image-101').status, 'succeeded')
     assert.equal(h.state.referenceTasks.value[100], undefined)
     assert.equal(h.state.characters.value[0].outline_character_id, 200)
   } finally { h.close() }

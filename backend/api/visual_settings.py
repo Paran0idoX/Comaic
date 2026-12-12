@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from backend.api.schemas.visual_bible import (
+from backend.api.schemas.visual_settings import (
     ApprovalRequest,
     AssignOutfitRequest,
     CharacterVisualTypeResponse,
@@ -34,11 +34,11 @@ from backend.models.enums import (
     VisualAssetRole,
     VisualEntityType,
 )
-from backend.repositories.visual_bible_repository import VisualBibleRepository
-from backend.services.visual_bible_service import MAX_ASSET_BYTES, VisualBibleService
+from backend.repositories.visual_settings_repository import VisualSettingsRepository
+from backend.services.visual_settings_service import MAX_ASSET_BYTES, VisualSettingsService
 
 
-router = APIRouter(prefix="/api/visual-bible", tags=["visual-bible"])
+router = APIRouter(prefix="/api/visual-settings", tags=["visual-settings"])
 
 
 @router.put(
@@ -53,7 +53,7 @@ def update_character_visual_type(
 ) -> CharacterVisualTypeResponse:
     """设置角色在 ViStoryBench CIDS 中使用的人脸或 CLIP 路径。"""
 
-    service = VisualBibleService(VisualBibleRepository(db_session))
+    service = VisualSettingsService(VisualSettingsRepository(db_session))
     try:
         character = service.update_character_visual_type(
             character_id=character_id,
@@ -166,7 +166,7 @@ def list_outfits(
     outline_character_id: int | None = None,
     session: Session = Depends(get_session),
 ) -> list[OutfitVariantResponse]:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         items = service.list_outfits(
             project_id=project_id,
@@ -188,7 +188,7 @@ def create_outfit(
     request: Request,
     session: Session = Depends(get_session),
 ) -> OutfitVariantResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.create_outfit(project_id=project_id, **payload.model_dump())
     except Exception as exc:
@@ -202,7 +202,7 @@ def list_styles(
     request: Request,
     session: Session = Depends(get_session),
 ) -> list[StyleProfileResponse]:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         items = service.list_styles(project_id=project_id)
     except ValueError as exc:
@@ -221,7 +221,7 @@ def create_style(
     request: Request,
     session: Session = Depends(get_session),
 ) -> StyleProfileResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.create_style(project_id=project_id, **payload.model_dump())
     except ValueError as exc:
@@ -239,7 +239,7 @@ def list_scene_versions(
     script_scene_id: int | None = None,
     session: Session = Depends(get_session),
 ) -> list[SceneVisualVersionResponse]:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         items = service.list_scene_versions(
             project_id=project_id,
@@ -261,7 +261,7 @@ def create_scene_version(
     request: Request,
     session: Session = Depends(get_session),
 ) -> SceneVisualVersionResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.create_scene_version(project_id=project_id, **payload.model_dump())
     except Exception as exc:
@@ -277,7 +277,7 @@ def set_configuration_status(
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.set_configuration_status(
             kind=kind,
@@ -297,7 +297,7 @@ def configuration_usage(
     session: Session = Depends(get_session),
 ) -> dict:
     """删除前展示所有任务中的绑定范围。"""
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         return service.configuration_usage(kind=kind, item_id=item_id)
     except Exception as exc:
@@ -312,7 +312,7 @@ def delete_configuration_draft(
     session: Session = Depends(get_session),
 ) -> dict:
     """移除草稿但不删除关联原图和历史运行记录。"""
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         return service.delete_configuration_draft(kind=kind, item_id=item_id)
     except Exception as exc:
@@ -326,7 +326,7 @@ def assign_outfit(
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.assign_outfit(
             script_character_id=character_id,
@@ -344,7 +344,7 @@ def select_scene_version(
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.select_scene_version(
             script_scene_id=scene_id,
@@ -364,7 +364,7 @@ def list_assets(
     approval_status: ApprovalStatus | None = None,
     session: Session = Depends(get_session),
 ) -> list[VisualAssetResponse]:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         items = service.list_assets(
             project_id=project_id,
@@ -397,7 +397,7 @@ async def upload_asset(
     approve: bool = Form(False),
     session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         crop_metadata = json.loads(crop_metadata_json)
         if not isinstance(crop_metadata, dict):
@@ -435,7 +435,7 @@ def register_asset(
     request: Request,
     session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.register_renderer_asset(project_id=project_id, **payload.model_dump())
     except ValueError as exc:
@@ -450,7 +450,7 @@ def set_asset_status(
     request: Request,
     session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.set_asset_status(asset_id=asset_id, status=payload.status)
     except ValueError as exc:
@@ -465,7 +465,7 @@ def promote_image(
     request: Request,
     session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.promote_image(image_id=image_id, **payload.model_dump())
     except ValueError as exc:
@@ -479,7 +479,7 @@ def get_asset_file(
     request: Request,
     session: Session = Depends(get_session),
 ) -> FileResponse:
-    service = VisualBibleService(VisualBibleRepository(session))
+    service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         path, mime_type = service.asset_file(asset_id)
     except ValueError as exc:

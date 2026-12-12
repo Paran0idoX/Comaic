@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 from backend.models.comic import (
     ComicImage,
     ComicProject,
-    CharacterReferenceGenerationRun,
-    CharacterReferenceImage,
+    ReferenceGenerationRun,
+    ReferenceImage,
     OutlineCharacter,
     OutfitVariant,
     ReferenceSubject,
@@ -30,8 +30,8 @@ from backend.models.time import utc_now
 from backend.i18n.errors import AppError
 
 
-class VisualBibleRepository:
-    """视觉圣经数据访问层；只负责实体的查询、版本追加和状态更新。"""
+class VisualSettingsRepository:
+    """画面设定数据访问层；只负责实体的查询、版本追加和状态更新。"""
 
     def __init__(self, session: Session):
         self.session = session
@@ -464,9 +464,9 @@ class VisualBibleRepository:
         elif not previously_approved or asset.approved_at is None:
             asset.approved_at = utc_now()
         self.session.flush()
-        runs = self.session.scalars(select(CharacterReferenceGenerationRun).where(
-            CharacterReferenceGenerationRun.id.in_(select(CharacterReferenceImage.run_id).where(
-                CharacterReferenceImage.promoted_asset_id.in_(changed_ids)))))
+        runs = self.session.scalars(select(ReferenceGenerationRun).where(
+            ReferenceGenerationRun.id.in_(select(ReferenceImage.run_id).where(
+                ReferenceImage.promoted_asset_id.in_(changed_ids)))))
         for run in runs:
             # promoted_asset_id 保留转存关联；是否可用由素材当前状态决定，便于再次确认同一原图。
             run.review_status = ApprovalStatus.APPROVED if any(

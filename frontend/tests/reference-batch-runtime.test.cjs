@@ -46,7 +46,7 @@ const harness = (overrides = {}) => {
         }
       }))
     },
-    createReferenceImageBatch: async (projectId, items) => { batches.push({ projectId, items }); return items.map((item, index) => ({ ...item, selected_roles: item.roles, subject_name: `对象 ${index}`, progress: { completed: 0, failed: 0, total: item.roles.length * item.candidate_count }, id: index + batches.length * 100, project_id: projectId, status: 'pending' })) },
+    createReferenceBatch: async (projectId, items) => { batches.push({ projectId, items }); return items.map((item, index) => ({ ...item, selected_roles: item.roles, subject_name: `对象 ${index}`, progress: { completed: 0, failed: 0, total: item.roles.length * item.candidate_count }, id: index + batches.length * 100, project_id: projectId, status: 'pending' })) },
   }
   const runtime = new Module(file, module)
   runtime.require = id => ({
@@ -55,7 +55,7 @@ const harness = (overrides = {}) => {
     '@/components/workspace/InfoTip.vue': {},
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
-    '@/api/errors': { ApiError: Error, apiErrorMessage: error => error.message }, '@/api/referenceImages': api,
+    '@/api/errors': { ApiError: Error, apiErrorMessage: error => error.message }, '@/api/references': api,
     './referenceLibrary': helper.exports,
   }[id] || require(id))
   runtime._compile(compiled, file)
@@ -232,7 +232,7 @@ test('空选择、缺少用途、非法尺寸和未选择编辑画布不能准�
     h.state.form.sizes.identity_face.width = 768
     h.props.tools[0].capabilities.reference_images = { requires_canvas: true }
     // 生产 props 为响应式；触发本测试 computed 重新读取工具。
-    h.state.form.toolId = null; h.state.selectionValid.value; h.state.form.toolId = 1
+    h.state.form.toolId = null; void h.state.selectionValid.value; h.state.form.toolId = 1
     assert.equal(h.state.selectionValid.value, false)
     h.state.selections['character:11'].canvasId = 81
     assert.equal(h.state.selectionValid.value, true)
@@ -262,7 +262,7 @@ test('前端重复点击只提交一次，后台响应前不能关闭弹窗', as
     await h.state.prepare()
     let resolve
     const wait = new Promise(done => { resolve = done })
-    h.api.createReferenceImageBatch = async () => { h.batches.push({}); await wait; return [] }
+    h.api.createReferenceBatch = async () => { h.batches.push({}); await wait; return [] }
     const first = h.state.submit()
     await h.state.submit(); h.state.close()
     assert.equal(h.batches.length, 1); assert.equal(h.events.length, 0)
@@ -487,11 +487,11 @@ test('阶段从选择到 Prompt 再到图片生成，失败创建保留 Prompt �
     assert.equal(h.state.stage.value, 0)
     h.state.form.keys.character = ['character:11']; await h.state.prepare()
     assert.equal(h.state.stage.value, 1)
-    const original = h.api.createReferenceImageBatch
-    h.api.createReferenceImageBatch = async () => { throw new Error('create failed') }
+    const original = h.api.createReferenceBatch
+    h.api.createReferenceBatch = async () => { throw new Error('create failed') }
     await h.state.submit()
     assert.equal(h.state.stage.value, 1); assert.equal(h.state.ready.value, true)
-    h.api.createReferenceImageBatch = original
+    h.api.createReferenceBatch = original
     await h.state.submit()
     assert.equal(h.state.stage.value, 2); assert.equal(h.state.ready.value, false)
     assert.deepEqual(h.events.map(event => event[0]), ['submitted'])

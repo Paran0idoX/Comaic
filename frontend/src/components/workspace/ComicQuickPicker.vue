@@ -117,7 +117,7 @@ watch(
                 })
               "
             />
-            <div v-else class="quick-placeholder">{{ t('visualBible.assets.noLocalPreview') }}</div>
+            <div v-else class="quick-placeholder">{{ t('visualSettings.assets.noLocalPreview') }}</div>
             <el-button
               v-if="currentPage.selected_image_id !== image.id"
               class="quick-confirm"

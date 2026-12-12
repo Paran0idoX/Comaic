@@ -11,20 +11,20 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-import backend.services.character_reference_service as service_module
-from backend.api.character_reference import task_response
+import backend.services.references.generation_service as service_module
+from backend.api.references import reference_task_response as task_response
 from backend.i18n.errors import AppError
 from backend.models.comic import (
     Base,
-    CharacterReferenceImage,
     ComicImage,
     ComicPage,
     ComicProject,
+    ConversationSession,
     ImageGenerationToolPreset,
     ImageSpec,
     OutlineCharacter,
     OutlineVersion,
-    Session as ComicSession,
+    ReferenceImage,
     StyleProfile,
     VisualAsset,
 )
@@ -43,13 +43,11 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.models.time import utc_now
-from backend.repositories.character_reference_repository import (
-    CharacterReferenceRepository,
+from backend.repositories.reference_generation_repository import (
+    ReferenceGenerationRepository,
 )
-from backend.services.character_reference_prompt_service import (
-    CharacterReferencePromptService,
-)
-from backend.services.character_reference_service import CharacterReferenceService
+from backend.services.references.generation_service import ReferenceGenerationService
+from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.services.renderer_backends import RenderedArtifact, RendererSubmission
 
 
@@ -125,9 +123,9 @@ def reference_fixture(tmp_path: Path, monkeypatch):
     Session = sessionmaker(bind=engine, future=True)
     with Session() as session:
         project = ComicProject(title="Character References")
-        outline_session = ComicSession(
+        outline_session = ConversationSession(
             project=project,
-            thread_id="character-reference-test",
+            thread_id="reference-generation-test",
             purpose=SessionPurpose.OUTLINE,
         )
         outline = OutlineVersion(
@@ -209,8 +207,8 @@ def reference_fixture(tmp_path: Path, monkeypatch):
         )
         session.add_all([style, draft_style, tool, no_txt2img_tool, openai_tool])
         session.commit()
-        service = CharacterReferenceService(
-            CharacterReferenceRepository(session),
+        service = ReferenceGenerationService(
+            ReferenceGenerationRepository(session),
             output_dir=tmp_path / "outputs",
             asset_root=tmp_path / "visual-assets",
         )
@@ -254,15 +252,29 @@ def _create_task(fixture, *, candidate_count: int = 2, prompts=None):
 
 
 def test_new_prompt_preview_and_request_exclude_half_body(reference_fixture):
-    from pydantic import ValidationError
-    from backend.api.schemas.character_reference import CreateCharacterReferenceTaskRequest
+    from backend.api.schemas.references import CreateReferenceTaskRequest
     pairs = _prompts()
     assert set(pairs) == {"identity_face", "identity_full_body"}
-    CreateCharacterReferenceTaskRequest(tool_preset_id=1, prompts=pairs)
-    with pytest.raises(ValidationError):
-        CreateCharacterReferenceTaskRequest(tool_preset_id=1, prompts={**pairs, "identity_half_body": {"positive": "old", "negative": ""}})
+    CreateReferenceTaskRequest(
+        entity_type=VisualEntityType.CHARACTER,
+        entity_id=reference_fixture["character"].id,
+        tool_preset_id=reference_fixture["tool"].id,
+        roles=[VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_FULL_BODY],
+        prompts=pairs,
+    )
+    with pytest.raises(AppError) as task_error:
+        reference_fixture["service"].create_reference_task(
+            project_id=reference_fixture["project"].id,
+            entity_type=VisualEntityType.CHARACTER,
+            entity_id=reference_fixture["character"].id,
+            tool_preset_id=reference_fixture["tool"].id,
+            roles=[VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_HALF_BODY],
+            candidate_count=1,
+            prompts={**pairs, "identity_half_body": {"positive": "old", "negative": ""}},
+        )
+    assert task_error.value.code == "reference.roles_invalid"
     with pytest.raises(AppError) as error:
-        CharacterReferencePromptService().compile(
+        ReferencePromptCompiler().compile(
             profiles=[], prompt_type=ImagePromptType.NATURAL_LANGUAGE,
             roles=(VisualAssetRole.IDENTITY_HALF_BODY,),
         )
@@ -452,7 +464,7 @@ def test_stale_running_task_is_suspended(reference_fixture) -> None:
 
     assert count == 1
     assert suspended.status == GenerationTaskStatus.SUSPENDED
-    assert suspended.error_code == "character_reference.runtime_interrupted"
+    assert suspended.error_code == "reference_generation.runtime_interrupted"
 
     pending = _create_task(reference_fixture, candidate_count=1)
     assert reference_fixture["service"].repository.list_pending_task_ids() == [
@@ -551,7 +563,7 @@ def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candi
         == 2
     )
     assert (
-        session.scalar(select(func.count()).select_from(CharacterReferenceImage)) == 8
+        session.scalar(select(func.count()).select_from(ReferenceImage)) == 8
     )
     assert session.scalar(select(func.count()).select_from(ComicPage)) == 0
     assert session.scalar(select(func.count()).select_from(ComicImage)) == 0
@@ -567,7 +579,7 @@ def test_rejects_unapproved_cross_project_style_and_non_txt2img_tool(
             character_id=reference_fixture["character"].id,
             tool_preset_id=reference_fixture["no_txt2img_tool"].id,
         )
-    assert tool_error.value.code == "character_reference.txt2img_required"
+    assert tool_error.value.code == "reference_generation.txt2img_required"
 
     with pytest.raises(AppError) as draft_style_error:
         service.preview_prompts(
@@ -575,7 +587,7 @@ def test_rejects_unapproved_cross_project_style_and_non_txt2img_tool(
             tool_preset_id=reference_fixture["tool"].id,
             style_profile_id=reference_fixture["draft_style"].id,
         )
-    assert draft_style_error.value.code == "character_reference.style_not_approved"
+    assert draft_style_error.value.code == "reference_generation.style_not_approved"
 
     other_project = ComicProject(title="Other")
     reference_fixture["session"].add(other_project)
@@ -595,7 +607,7 @@ def test_rejects_unapproved_cross_project_style_and_non_txt2img_tool(
             tool_preset_id=reference_fixture["tool"].id,
             style_profile_id=other_style.id,
         )
-    assert style_error.value.code == "character_reference.style_not_approved"
+    assert style_error.value.code == "reference_generation.style_not_approved"
 
 
 def test_openai_compatible_tool_uses_renderer_abstraction_without_network(
@@ -656,10 +668,10 @@ def test_artifact_file_rejects_outside_root_and_missing_files(
 
     with pytest.raises(AppError) as outside_error:
         service.artifact_file(image.id)
-    assert outside_error.value.code == "character_reference.image_missing"
+    assert outside_error.value.code == "reference_generation.image_missing"
 
     image.local_path = str(reference_fixture["tmp_path"] / "outputs" / "missing.png")
     reference_fixture["session"].commit()
     with pytest.raises(AppError) as missing_error:
         service.artifact_file(image.id)
-    assert missing_error.value.code == "character_reference.image_missing"
+    assert missing_error.value.code == "reference_generation.image_missing"
