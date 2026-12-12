@@ -52,6 +52,8 @@ class JobContext:
         self.store = store
         self._session_factory = session_factory
         self._notifier = notifier
+        # 同一 Job 内多个并发协程共用同一 event loop，串行追加事件可避免 job_event.seq 冲突与进度倒挂。
+        self._emit_lock = asyncio.Lock()
 
     @property
     def is_cancelled(self) -> bool:
@@ -117,12 +119,13 @@ class JobContext:
             )
             return event.seq if event is not None else None
 
-        seq = await self.db(_append)
-        if seq is None:
-            self.cancel_token.set()
-            raise JobCancelledError(f"Job {self.job_id} lost its active lease before emitting event")
-        self._notifier.notify(self.job_id)
-        return seq
+        async with self._emit_lock:
+            seq = await self.db(_append)
+            if seq is None:
+                self.cancel_token.set()
+                raise JobCancelledError(f"Job {self.job_id} lost its active lease before emitting event")
+            self._notifier.notify(self.job_id)
+            return seq
 
     async def progress(self, data: dict[str, Any]) -> int:
         """推送标准 progress 事件。"""

@@ -15,19 +15,36 @@ export type StreamSseOptions = {
   onEvent: (frame: SseFrame) => void
 }
 
-/** 解析单个 SSE 事件块：兼容 CRLF/LF/CR 换行、跳过注释心跳帧、拼接多行 data 字段。 */
-export const parseSseChunk = (chunk: string): SseFrame | null => {
-  const normalized = chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-  const lines = normalized.split('\n')
-
+/** 增量 SSE 行/帧解析器：按 WHATWG EventStream 规则处理任意分片边界的 CRLF/LF/CR 换行。 */
+export const createSseParser = (onEvent: (frame: SseFrame) => void) => {
+  let lineBuffer = ''
+  let pendingCr = false
   let event = 'message'
   let id: string | null = null
-  const dataLines: string[] = []
+  let dataLines: string[] = []
   let hasField = false
 
-  for (const line of lines) {
-    if (!line || line.startsWith(':')) {
-      continue
+  const dispatchFrame = () => {
+    if (hasField && dataLines.length > 0) {
+      onEvent({
+        event,
+        id,
+        data: dataLines.join('\n'),
+      })
+    }
+    event = 'message'
+    id = null
+    dataLines = []
+    hasField = false
+  }
+
+  const processLine = (line: string) => {
+    if (line === '') {
+      dispatchFrame()
+      return
+    }
+    if (line.startsWith(':')) {
+      return
     }
     const colonIndex = line.indexOf(':')
     const field = colonIndex === -1 ? line : line.slice(0, colonIndex)
@@ -47,15 +64,56 @@ export const parseSseChunk = (chunk: string): SseFrame | null => {
     }
   }
 
-  if (!hasField || dataLines.length === 0) {
-    return null
+  const feed = (chunk: string) => {
+    let start = 0
+    for (let index = 0; index < chunk.length; index += 1) {
+      const ch = chunk[index]
+      if (pendingCr) {
+        pendingCr = false
+        if (ch === '\n') {
+          start = index + 1
+          continue
+        }
+      }
+      if (ch === '\r' || ch === '\n') {
+        const line = lineBuffer + chunk.slice(start, index)
+        lineBuffer = ''
+        processLine(line)
+        if (ch === '\r') {
+          pendingCr = true
+        }
+        start = index + 1
+      }
+    }
+    if (start < chunk.length) {
+      lineBuffer += chunk.slice(start)
+    }
   }
 
-  return {
-    event,
-    id,
-    data: dataLines.join('\n'),
+  const flush = () => {
+    pendingCr = false
+    if (lineBuffer.length > 0) {
+      const remaining = lineBuffer
+      lineBuffer = ''
+      processLine(remaining)
+    }
+    dispatchFrame()
   }
+
+  return { feed, flush }
+}
+
+/** 解析单个 SSE 事件块：兼容 CRLF/LF/CR 换行、跳过注释心跳帧、拼接多行 data 字段。 */
+export const parseSseChunk = (chunk: string): SseFrame | null => {
+  let result: SseFrame | null = null
+  const parser = createSseParser((frame) => {
+    if (result === null) {
+      result = frame
+    }
+  })
+  parser.feed(chunk)
+  parser.flush()
+  return result
 }
 
 /** 安全解析 SSE 帧中的 JSON 载荷；空载荷返回空对象，非法 JSON 抛出 ApiError。 */
@@ -115,31 +173,17 @@ export const streamSse = async ({
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ''
-
-  const consumeBlock = (block: string) => {
-    const frame = parseSseChunk(block)
-    if (frame !== null) {
-      onEvent(frame)
-    }
-  }
+  const parser = createSseParser(onEvent)
 
   try {
     while (true) {
       const { done, value } = await reader.read()
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
-      const normalized = buffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-      const blocks = normalized.split('\n\n')
-      buffer = blocks.pop() ?? ''
-
-      for (const block of blocks) {
-        consumeBlock(block)
+      const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true })
+      if (decoded) {
+        parser.feed(decoded)
       }
-
       if (done) {
-        if (buffer.trim()) {
-          consumeBlock(buffer)
-        }
+        parser.flush()
         break
       }
     }

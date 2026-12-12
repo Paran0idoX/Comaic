@@ -414,3 +414,86 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
     scope.stop()
   }
 })
+
+test('useJob.attach replays persisted job_event stream even when submitted job is already terminal, and discoverActiveOnly skips historical failures', async () => {
+  const vue = require('vue')
+  const { createFakeEventSource } = require('./helpers/ts-runtime.cjs')
+  const { FakeEventSource, instances } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
+
+  const listCalls = []
+  let jobsSingleton = null
+  const envLoader = createSrcLoader({
+    '@/api/jobs': {
+      isActiveJobStatus: (s) => s === 'queued' || s === 'running',
+      isTerminalJobStatus: (s) => s === 'succeeded' || s === 'failed' || s === 'suspended',
+      listJobs: async (query) => {
+        listCalls.push(query)
+        return []
+      },
+      getJob: async () => { throw new Error('unused') },
+      suspendJob: async () => { throw new Error('unused') },
+      jobEventsUrl: (id, lastSeq) => (lastSeq ? `/api/jobs/${id}/events?last_event_id=${lastSeq}` : `/api/jobs/${id}/events`),
+    },
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const { useJobsStore } = envLoader.load('stores/jobs.ts')
+  const { useJob } = envLoader.load('composables/useJob.ts')
+  const jobsStore = useJobsStore()
+
+  const scope = vue.effectScope()
+  const seenEvents = []
+  const doneJobs = []
+  try {
+    const handle = scope.run(() =>
+      useJob('comic_project', () => 1, {
+        reducer: promptBatchRun.reduceReferencePromptBatchEvent,
+        initialState: () => promptBatchRun.createReferencePromptBatchRunState(1),
+        autoDiscover: true,
+        discoverActiveOnly: true,
+        onEvent: (event) => seenEvents.push(event),
+        onDone: (job) => doneJobs.push(job),
+      }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    // discoverActiveOnly=true 只查询 active=true，不会因历史失败任务误触发 onDone
+    assert.equal(listCalls.length, 1)
+    assert.equal(listCalls[0].active, true)
+    assert.equal(doneJobs.length, 0)
+
+    // 模拟 mock_workspace_api / 缓存秒完场景：202 返回时 job.status 已是 succeeded
+    const terminalJob = makeJob({ id: 5001, status: 'succeeded' })
+    jobsStore.upsertJob(terminalJob)
+    handle.attach(terminalJob)
+
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0].url, '/api/jobs/5001/events')
+
+    const preview = {
+      prompt_type: 'natural_language',
+      prompts: { identity_face: { positive: 'Portrait.', negative: '' } },
+      visual_profiles: [],
+    }
+    instances[0].emitEvent(
+      'progress',
+      { kind: 'item', project_id: 1, index: 0, status: 'succeeded', preview, completed: 1, failed: 0, total: 1 },
+      1,
+    )
+    instances[0].emitEvent('done', terminalJob, 1)
+
+    assert.equal(seenEvents.some((ev) => ev.type === 'progress' && ev.data.preview?.prompts?.identity_face?.positive === 'Portrait.'), true)
+    assert.equal(doneJobs.length, 1)
+    assert.equal(doneJobs[0].status, 'succeeded')
+    assert.equal(instances[0].closed, true)
+  } finally {
+    scope.stop()
+    global.EventSource = originalEventSource
+  }
+})

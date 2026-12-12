@@ -143,6 +143,7 @@ const snapshotJob = useJob<OutlineSnapshotRunState>('conversation_session', sess
   reducer: reduceOutlineSnapshotEvent,
   initialState: () => createOutlineSnapshotRunState(sessionId.value, selectedProjectId.value),
   autoDiscover: true,
+  discoverActiveOnly: true,
   enabled: () => sessionId.value !== null,
   onEvent: (event, currentJob) => {
     if (currentJob && currentJob.project_id !== null && currentJob.project_id !== selectedProjectId.value) {

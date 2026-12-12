@@ -61,6 +61,72 @@ test('streamSse 兼容 CRLF 分片、多字节 UTF-8、跳过心跳注释帧并�
   }
 })
 
+test('streamSse 在 \\r 与 \\n 跨分片边界、1 字节分片、纯 CR 与无尾空行 EOF 下均不丢事件名', async () => {
+  const original = global.fetch
+  const streamChunks = (chunks) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const item of chunks) {
+            controller.enqueue(typeof item === 'string' ? new TextEncoder().encode(item) : item)
+          }
+          controller.close()
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    )
+
+  try {
+    // 1) 精确在 event 行的 \r 与 \n 之间切块 + 在 \r\n\r 与 \n 之间切块
+    const splitFrames = []
+    global.fetch = async () =>
+      streamChunks([
+        'event: token\r',
+        '\ndata: {"text":"第一"}\r\n\r',
+        '\nevent: snapshot_job\r',
+        '\ndata: {"job":{"id":7}}\r\n\r\n',
+      ])
+    await sseMod.streamSse({
+      url: '/api/outline/chat/stream',
+      body: {},
+      onEvent: (parsed) => splitFrames.push(parsed),
+    })
+    assert.deepEqual(
+      splitFrames.map((f) => [f.event, JSON.parse(f.data)]),
+      [
+        ['token', { text: '第一' }],
+        ['snapshot_job', { job: { id: 7 } }],
+      ],
+    )
+
+    // 2) 1 字节逐字节分片 + 纯 CR 换行 + 无尾空行 EOF
+    const byteFrames = []
+    const payloadText =
+      ': ping\r\n\r\n' +
+      'event: token\r\ndata: {"text":"中文分片"}\r\n\r\n' +
+      'event: done\rdata: {"thread_id":"t-cr"}\r\r' +
+      'event: tail\ndata: {"ok":true}'
+    const allBytes = new TextEncoder().encode(payloadText)
+    global.fetch = async () =>
+      streamChunks(Array.from(allBytes, (byte) => new Uint8Array([byte])))
+    await sseMod.streamSse({
+      url: '/api/outline/chat/stream',
+      body: {},
+      onEvent: (parsed) => byteFrames.push(parsed),
+    })
+    assert.deepEqual(
+      byteFrames.map((f) => [f.event, JSON.parse(f.data)]),
+      [
+        ['token', { text: '中文分片' }],
+        ['done', { thread_id: 't-cr' }],
+        ['tail', { ok: true }],
+      ],
+    )
+  } finally {
+    global.fetch = original
+  }
+})
+
 test('streamSse 在 HTTP 错误与非法 JSON 载荷下抛出带状态码的 ApiError', async () => {
   const original = global.fetch
   try {

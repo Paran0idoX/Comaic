@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from threading import current_thread
+from threading import Event, current_thread
 import time
 
 from fastapi import FastAPI
@@ -24,8 +24,27 @@ from backend.jobs.models import BackgroundJob, JobEvent
 from backend.jobs.registry import JobRegistry
 from backend.jobs.repository import JobRepository
 from backend.jobs.runner import JobRuntime, get_job_runtime
-from backend.models.comic import ComicProject, OutlineCharacter, ReferenceVisualProfile
-from backend.models.enums import JobKind, JobLane, JobStatus, JobTargetType
+from backend.models.comic import (
+    ComicProject,
+    ConversationSession,
+    ImageGenerationToolPreset,
+    LLMConfig,
+    OutlineCharacter,
+    OutlineVersion,
+    ReferenceVisualProfile,
+)
+from backend.models.enums import (
+    ImageGenerationProvider,
+    ImagePromptType,
+    JobKind,
+    JobLane,
+    JobStatus,
+    JobTargetType,
+    LLMProvider,
+    OutlineVersionStatus,
+    SessionPurpose,
+)
+from backend.models.time import utc_now
 from backend.services.references.profiles import ReferenceVisualProfileService
 from backend.tests.test_reference_generation_service import reference_fixture  # noqa: F401
 from backend.tests.test_reference_image_service import _selection, catalog_fixture  # noqa: F401
@@ -289,17 +308,30 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
     active_by_owner: dict[int, int] = {}
     overlaps: list[int] = []
     char2_ran_while_char1_busy = False
+    state_events: dict[str, asyncio.Event] = {}
+    char1_held = False
 
     async def fake_prepare_single(self, ctx, *, project_id: int, item):
-        nonlocal char2_ran_while_char1_busy
+        nonlocal char2_ran_while_char1_busy, char1_held
+        if not state_events:
+            state_events["char1_active"] = asyncio.Event()
+            state_events["char2_seen"] = asyncio.Event()
         owner_id = int(item.entity_id)
         active_by_owner[owner_id] = active_by_owner.get(owner_id, 0) + 1
         if active_by_owner[owner_id] > 1:
             overlaps.append(owner_id)
-        if owner_id == 2 and active_by_owner.get(1, 0) >= 1:
-            char2_ran_while_char1_busy = True
         try:
-            await asyncio.sleep(0.03)
+            if owner_id == 1 and not char1_held:
+                char1_held = True
+                state_events["char1_active"].set()
+                await asyncio.wait_for(state_events["char2_seen"].wait(), timeout=5.0)
+            elif owner_id == 2:
+                await asyncio.wait_for(state_events["char1_active"].wait(), timeout=5.0)
+                if active_by_owner.get(1, 0) >= 1:
+                    char2_ran_while_char1_busy = True
+                state_events["char2_seen"].set()
+            else:
+                await asyncio.sleep(0.005)
             return {
                 "entity_type": "character",
                 "entity_id": owner_id,
@@ -356,27 +388,95 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
 
 
 def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
-    catalog_fixture,
     tmp_path: Path,
     monkeypatch,
 ):
     """验证协作暂停即时中止排队与进行中项，且失租后写库围栏阻止落库摘要。"""
 
-    fixture = catalog_fixture
-    project_id = fixture["project"].id
-    character_id = fixture["character"].id
-    tool_id = fixture["tool"].id
-    factory = sessionmaker(bind=fixture["session"].bind, autoflush=False, expire_on_commit=False)
+    engine, factory = _file_db(tmp_path, "prompt_batch_cancel_fence.sqlite3")
+    with factory() as session:
+        project = ComicProject(title="暂停与失租围栏")
+        session.add(project)
+        session.flush()
+        conv = ConversationSession(
+            project_id=project.id,
+            thread_id="prompt-batch-cancel-thread",
+            purpose=SessionPurpose.OUTLINE,
+        )
+        session.add(conv)
+        session.flush()
+        outline = OutlineVersion(
+            project_id=project.id,
+            session_id=conv.id,
+            version_no=1,
+            content="雾港侦探故事",
+            status=OutlineVersionStatus.ACTIVE,
+            confirmed_at=utc_now(),
+        )
+        session.add(outline)
+        session.flush()
+        character = OutlineCharacter(
+            outline_version_id=outline.id,
+            character_key="lin",
+            name="林",
+            role="主角",
+            background="调查员",
+            appearance="短黑发，琥珀色眼睛，高瘦",
+            negative_constraints="不要圆框眼镜",
+            default_hairstyle="利落短发",
+            default_clothing="深蓝长风衣",
+            default_accessories="黄铜怀表",
+            default_color_palette="深蓝、暖灰",
+        )
+        second_character = OutlineCharacter(
+            outline_version_id=outline.id,
+            character_key="chen",
+            name="陈",
+            role="配角",
+            background="记者",
+            appearance="棕色卷发，浅灰眼睛",
+            negative_constraints="",
+            default_hairstyle="齐肩卷发",
+            default_clothing="卡其夹克",
+            default_accessories="笔记本",
+            default_color_palette="卡其、米白",
+        )
+        tool = ImageGenerationToolPreset(
+            name="ComfyUI Prompt Batch Test",
+            provider=ImageGenerationProvider.COMFYUI,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            comfy_base_url="http://127.0.0.1:8188",
+            workflow={"1": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}}},
+            bindings={
+                "bindings": [
+                    {"source": "prompt.positive", "node_id": "1", "input_name": "text"},
+                ]
+            },
+            capabilities={"features": ["txt2img"]},
+            is_default=True,
+        )
+        llm_config = LLMConfig(
+            name="Test LLM",
+            provider=LLMProvider.OPENAI_COMPATIBLE,
+            base_url="http://127.0.0.1:9999/v1",
+            api_key="test-key",
+            model_names=["test-model"],
+            default_model="test-model",
+            is_active=True,
+        )
+        session.add_all([character, second_character, tool, llm_config])
+        session.commit()
+        project_id = project.id
+        character_id = character.id
+        second_character_id = second_character.id
+        tool_id = tool.id
 
     # 1) 协作暂停：在提取期间发出 suspend_job，Job 立即转 suspended 且不落库。
-    entered = asyncio.Event()
-    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
-    release_extract = asyncio.Event()
+    entered = Event()
 
     async def slow_extract(missing, cached, *, llm_config=None, agent_factory=None):
-        loop_holder["loop"] = asyncio.get_running_loop()
         entered.set()
-        await release_extract.wait()
+        await asyncio.get_running_loop().create_future()
         raise AssertionError("Should have been cancelled before resuming")
 
     monkeypatch.setattr(ReferenceVisualProfileService, "extract_profiles", staticmethod(slow_extract))
@@ -400,7 +500,7 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
             },
             {
                 "entity_type": "character",
-                "entity_id": fixture["unused_character"].id,
+                "entity_id": second_character_id,
                 "tool_preset_id": tool_id,
                 "roles": ["identity_face"],
             },
@@ -417,10 +517,7 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
             job_id = job.id
         runtime.wake_lane(JobLane.LLM)
 
-        deadline = time.monotonic() + 5.0
-        while not entered.is_set() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert entered.is_set()
+        assert entered.wait(timeout=5.0)
 
         with factory() as session:
             runtime.suspend_job(session, job_id)
@@ -473,3 +570,4 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
             assert session.scalars(select(ReferenceVisualProfile)).all() == []
     finally:
         runtime.stop()
+        engine.dispose()

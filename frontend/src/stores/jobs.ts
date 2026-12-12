@@ -37,6 +37,8 @@ export type SubscribeJobOptions = {
   onError?: JobErrorListener
   /** 新订阅者接入已存在事件缓冲的 Job 时，是否立即同步重放已有事件。 */
   replay?: boolean
+  /** 若调用方刚拿到已终态的 Job 且尚未消费过其 SSE 事件流，允许打开一次事件流补齐持久化事件与 done。 */
+  replayTerminalStream?: boolean
 }
 
 type SubscriptionEntry = {
@@ -573,6 +575,13 @@ export const useJobsStore = defineStore('jobs', () => {
     if (options.onError) entry.errorListeners.add(options.onError)
 
     const existing = records.value[jobId]
+    const hasStreamDone = existing?.events.some((event) => event.type === 'done') ?? false
+    if (options.replayTerminalStream && entry.doneReceived && !hasStreamDone) {
+      entry.doneReceived = false
+      if (existing) {
+        existing.doneReceived = false
+      }
+    }
     if (options.replay && options.onEvent && existing && existing.events.length > 0) {
       for (const buffered of existing.events) {
         options.onEvent(buffered, existing.job)

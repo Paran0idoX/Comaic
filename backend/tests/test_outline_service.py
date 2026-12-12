@@ -385,6 +385,163 @@ async def test_outline_chat_disconnect_still_enqueues_and_persists_snapshot_job(
         engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_outline_chat_real_asgi_sse_disconnect_closes_db_early_and_wakes_snapshot_job(
+    monkeypatch,
+    tmp_path: Path,
+):
+    """真实 EventSourceResponse/anyio 断连路径：流式开始前已释放 DB 会话，断连后仍落库并唤醒 llm 通道。"""
+
+    db_path = tmp_path / "outline_asgi_disconnect.sqlite3"
+    engine = create_db_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    raw_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    open_sessions = 0
+    sessions_open_during_chat: list[int] = []
+
+    class TrackedSession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            nonlocal open_sessions
+            open_sessions += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, *args):
+            nonlocal open_sessions
+            try:
+                return self._inner.__exit__(*args)
+            finally:
+                open_sessions -= 1
+
+    def tracked_factory():
+        return TrackedSession(raw_factory())
+
+    with raw_factory() as session:
+        repo = ComicRepository(session)
+        project = repo.create_project(title="ASGI 断连验证")
+        business = OutlineService(repo).create_outline_session(project_id=project.id)
+        thread_id = business.thread_id
+        session_id = business.id
+
+    agent, _ = make_agent(
+        monkeypatch,
+        [{"structured_response": {"entities": [candidate(character=character_settings())]}}],
+    )
+    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda **_kw: agent)
+
+    class SlowAfterFirstTokenConversation:
+        def __init__(self, **_kw):
+            self._outline: str | None = None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def chat(self, **kwargs):
+            sessions_open_during_chat.append(open_sessions)
+            self._outline = "ASGI 断连后持久化的新大纲"
+            yield "首段回复"
+            await asyncio.sleep(5.0)
+            yield "永远不会发出的第二段"
+
+        def consume_updated_outline(self):
+            value = self._outline
+            self._outline = None
+            return value
+
+    monkeypatch.setattr("backend.services.outline_service.OutlineAgent", SlowAfterFirstTokenConversation)
+
+    registry = JobRegistry()
+    registry.register(OutlineSnapshotHandler())
+    runtime = JobRuntime(
+        session_factory=raw_factory,
+        registry=registry,
+        poll_interval_seconds=0.05,
+        reconcile_interval_seconds=60.0,
+    )
+    woken_lanes: list[JobLane] = []
+    original_wake = runtime.wake_lane
+
+    def spy_wake(lane: JobLane) -> None:
+        woken_lanes.append(lane)
+        original_wake(lane)
+
+    monkeypatch.setattr(runtime, "wake_lane", spy_wake)
+    runtime.start()
+
+    app = FastAPI()
+    app.include_router(outline_router)
+    app.dependency_overrides[get_session_factory] = lambda: tracked_factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+
+    request_body = json.dumps({"thread_id": thread_id, "message": "更新故事"}).encode("utf-8")
+    body_sent = False
+    disconnect_ready = asyncio.Event()
+    received_chunks: list[bytes] = []
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": request_body, "more_body": False}
+        await disconnect_ready.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                received_chunks.append(chunk)
+                if b"event: token" in b"".join(received_chunks):
+                    disconnect_ready.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/outline/chat/stream",
+        "raw_path": b"/api/outline/chat/stream",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(request_body)).encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    try:
+        await asyncio.wait_for(app(scope, receive, send), timeout=5.0)
+        assert sessions_open_during_chat == [0]
+        assert JobLane.LLM in woken_lanes
+
+        with raw_factory() as session:
+            jobs = JobRepository(session).list_jobs(
+                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_id=session_id,
+                kind=JobKind.OUTLINE_SNAPSHOT,
+            )
+            assert len(jobs) == 1
+            job_id = jobs[0].id
+
+        finished, _ = _wait_for_job(raw_factory, job_id)
+        assert finished.status == JobStatus.SUCCEEDED
+        with raw_factory() as verify:
+            versions = verify.scalars(select(OutlineVersion)).all()
+            assert len(versions) == 1
+            assert versions[0].content == "ASGI 断连后持久化的新大纲"
+    finally:
+        runtime.stop()
+        engine.dispose()
+
+
 def test_outline_chat_prevalidation_and_snapshot_fencing(monkeypatch, tmp_path: Path):
     """验证缺失会话 404、已有活跃快照 409、以及失租围栏阻止落库。"""
 

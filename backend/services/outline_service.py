@@ -8,6 +8,7 @@ import logging
 from typing import Any
 from uuid import uuid4
 
+import anyio
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.agents.outline_agent import OutlineAgent
@@ -207,7 +208,26 @@ class OutlineService:
         llm_config_id: int | None = chat_context.get("llm_config_id")
 
         enqueued = False
+        pending_outline: str | None = None
         agent_ref: Any = None
+
+        async def _enqueue_snapshot(outline_text: str) -> BackgroundJob:
+            nonlocal enqueued
+            # sse_starlette 断连时会取消 anyio.CancelScope；必须用 shield 保护短会话落库与唤醒。
+            with anyio.CancelScope(shield=True):
+                job = await asyncio.to_thread(
+                    cls._submit_snapshot_in_new_session,
+                    session_factory,
+                    thread_id=thread_id,
+                    outline=outline_text,
+                    user_message=message,
+                    llm_config_id=llm_config_id,
+                )
+                enqueued = True
+                if runtime is not None:
+                    runtime.wake_lane(JobLane.LLM)
+                return job
+
         try:
             async with OutlineAgent(llm_config=llm_config) as agent:
                 agent_ref = agent
@@ -217,44 +237,22 @@ class OutlineService:
                     current_outline=current_outline,
                 ):
                     yield ("token", {"text": token})
-                updated_outline = agent.consume_updated_outline()
+                pending_outline = agent.consume_updated_outline()
 
             snapshot_job: BackgroundJob | None = None
-            if updated_outline:
-                snapshot_job = await asyncio.shield(
-                    asyncio.to_thread(
-                        cls._submit_snapshot_in_new_session,
-                        session_factory,
-                        thread_id=thread_id,
-                        outline=updated_outline,
-                        user_message=message,
-                        llm_config_id=llm_config_id,
-                    )
-                )
-                enqueued = True
-                if runtime is not None:
-                    runtime.wake_lane(JobLane.LLM)
+            if pending_outline:
+                snapshot_job = await _enqueue_snapshot(pending_outline)
                 yield ("snapshot_job", snapshot_job)
 
             yield ("done", {"thread_id": thread_id, "snapshot_job": snapshot_job})
         finally:
-            # 若工具已产出新大纲而客户端在流结束前断开，仍要把快照 Job 落库并在后台完成提取保存。
-            if not enqueued and agent_ref is not None:
-                pending_outline = agent_ref.consume_updated_outline()
+            # 若工具已产出新大纲而客户端在流结束前断开，仍要把快照 Job 落库并唤醒 llm 通道完成保存。
+            if not enqueued:
+                if pending_outline is None and agent_ref is not None:
+                    pending_outline = agent_ref.consume_updated_outline()
                 if pending_outline:
                     try:
-                        await asyncio.shield(
-                            asyncio.to_thread(
-                                cls._submit_snapshot_in_new_session,
-                                session_factory,
-                                thread_id=thread_id,
-                                outline=pending_outline,
-                                user_message=message,
-                                llm_config_id=llm_config_id,
-                            )
-                        )
-                        if runtime is not None:
-                            runtime.wake_lane(JobLane.LLM)
+                        await _enqueue_snapshot(pending_outline)
                     except Exception:  # noqa: BLE001 - 断连兜底异常只记日志，不覆盖调用方取消信号
                         logger.exception(
                             "Failed to enqueue outline_snapshot job during stream cleanup thread_id=%s",

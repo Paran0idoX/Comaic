@@ -389,7 +389,7 @@ class JobRepository:
         """按 job_id 递增 seq 追加结构化事件；提供 expected_run_token 时对失租写入做围栏拦截。"""
 
         payload = deepcopy(data)
-        for attempt in range(5):
+        for attempt in range(10):
             try:
                 if expected_run_token is not None and not self.has_active_lease(
                     job_id,
@@ -420,12 +420,14 @@ class JobRepository:
             except IntegrityError:
                 if commit:
                     self.session.rollback()
-                if attempt == 4:
+                if attempt == 9:
                     raise
+                if commit:
+                    time.sleep(0.005 * (attempt + 1))
             except OperationalError:
                 if commit:
                     self.session.rollback()
-                if attempt == 4 or not commit:
+                if attempt == 9 or not commit:
                     raise
                 time.sleep(0.01 * (attempt + 1))
         raise RuntimeError(f"Failed to allocate event sequence for job {job_id}")

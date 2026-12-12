@@ -24,6 +24,8 @@ export type UseJobOptions<State> = {
   initialState?: () => State
   /** 是否在当前目标处于活跃状态但本地尚无 Job 记录时自动查询 /api/jobs 续接。 */
   autoDiscover?: boolean
+  /** 自动发现时是否仅查询活跃 Job（避免在打开页面时对历史终态任务重放 onDone/错误提示）。 */
+  discoverActiveOnly?: boolean
   /** 控制是否启用自动发现/订阅（默认 true）；对历史终态对象可设为 false 避免多余请求。 */
   enabled?: MaybeRefOrGetter<boolean>
   onEvent?: (event: JobStreamEvent, job: BackgroundJob | null, state: State) => void
@@ -110,7 +112,10 @@ export function useJob<State = JobStreamEvent[]>(
     subscribedTargetKey = null
   }
 
-  const subscribeToJob = (targetJob: BackgroundJob) => {
+  const subscribeToJob = (
+    targetJob: BackgroundJob,
+    subscribeOptions: { replayTerminalStream?: boolean } = {},
+  ) => {
     if (subscribedJobId === targetJob.id && unsubscribeCurrent !== null) return
     if (unsubscribeCurrent !== null) {
       unsubscribeCurrent()
@@ -136,6 +141,7 @@ export function useJob<State = JobStreamEvent[]>(
     }
     unsubscribeCurrent = release
     unsubscribe = jobsStore.subscribe(targetJob.id, {
+      replayTerminalStream: subscribeOptions.replayTerminalStream,
       onEvent: (event, currentJob) => {
         if (released || subscribedJobId !== targetJob.id) return
         const nextState = state.value
@@ -202,12 +208,24 @@ export function useJob<State = JobStreamEvent[]>(
     attachedJobId.value = upserted.job.id
     doneNotifiedJobId = null
     if (
-      isEnabled.value &&
-      resolvedTargetType.value === upserted.job.target_type &&
-      resolvedTargetId.value === upserted.job.target_id &&
-      !upserted.doneReceived
+      !isEnabled.value ||
+      resolvedTargetType.value !== upserted.job.target_type ||
+      resolvedTargetId.value !== upserted.job.target_id
     ) {
-      subscribeToJob(upserted.job)
+      return
+    }
+    const hasStreamDone = upserted.events.some((event) => event.type === 'done')
+    if (!upserted.doneReceived || !hasStreamDone) {
+      subscribeToJob(upserted.job, { replayTerminalStream: !hasStreamDone })
+      return
+    }
+    const nextState = state.value
+    for (const buffered of upserted.events) {
+      options.onEvent?.(buffered, upserted.job, nextState)
+    }
+    if (doneNotifiedJobId !== upserted.job.id) {
+      doneNotifiedJobId = upserted.job.id
+      options.onDone?.(upserted.job, nextState)
     }
   }
 
@@ -273,7 +291,7 @@ export function useJob<State = JobStreamEvent[]>(
       if (options.autoDiscover !== false && discoveredTargetKey !== targetKey) {
         // 同一目标在当前激活周期只自动发现一次，避免终态回写时触发重复查询循环。
         discoveredTargetKey = targetKey
-        void discover(false)
+        void discover(Boolean(options.discoverActiveOnly))
       }
     },
     { immediate: true },

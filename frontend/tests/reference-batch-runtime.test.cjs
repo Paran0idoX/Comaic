@@ -197,6 +197,7 @@ const harness = (overrides = {}) => {
   const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...event) => events.push(event), expose() {} }))
   return {
     props, state, api, previews, batches, promptBatches, activities, events, confirmation, jobRuns, currentJobRef, emitToSubscriber,
+    triggerStreamError(error, job) { activeJobHandle?.onError?.(error, job) },
     close() { lifecycle.unmounted?.(); scope.stop() },
   }
 }
@@ -939,5 +940,23 @@ test('准备中可以回退查看，阶段切换不关闭流或重复整批提�
     assert.equal(h.promptBatches.length, 1)
     assert.equal(h.state.rows.value[0].states.identity_face.error, 'keep failed state')
     assert.equal(h.state.ready.value, false)
+  } finally { h.close() }
+})
+
+test('订阅流致命错误时解除 preparing 锁并标记未完成项失败，任务中心标签不写死 0/N', async () => {
+  const h = harness()
+  try {
+    h.state.form.keys.character = ['character:11']
+    h.api.previewReferencePrompts = () => new Promise(() => {})
+    const pending = h.state.prepare()
+    await Promise.resolve()
+    assert.equal(h.state.preparing.value, true)
+    assert.equal(h.activities.length, 1)
+    assert.equal(h.activities[0].label, 'referenceLibrary.batch.activityLabel')
+    h.triggerStreamError(new Error('stream lost'), h.currentJobRef.value)
+    await pending
+    assert.equal(h.state.preparing.value, false)
+    assert.equal(h.state.rows.value[0].states.identity_face.status, 'failed')
+    assert.equal(h.state.rows.value[0].states.identity_face.error, 'stream lost')
   } finally { h.close() }
 })

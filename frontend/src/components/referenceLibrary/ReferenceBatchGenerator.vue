@@ -309,6 +309,26 @@ const handlePromptBatchEvent = (event: JobStreamEvent, currentJob: BackgroundJob
   }
 }
 
+const handlePromptBatchError = (error: ApiError, currentJob: BackgroundJob | null) => {
+  if (!activeBatch || disposed || activeBatch.token !== sequence) return
+  if (currentJob && currentJob.id !== activeBatch.jobId) return
+  const batch = activeBatch
+  activeBatch = null
+  activeBatchJobId.value = null
+  const errorMessage = apiErrorMessage(error, t, t('referenceLibrary.errors.stream'))
+  for (const [index, row] of batch.rows.entries()) {
+    if (!batch.finished.has(index)) {
+      for (const role of row.request.roles) {
+        row.states[role] = { status: 'failed', error: errorMessage }
+      }
+      row.running = false
+      syncRow(row)
+    }
+  }
+  preparing.value = false
+  batch.resolve()
+}
+
 const promptBatchJob = useJob<ReferencePromptBatchRunState>(
   'comic_project',
   () => props.projectId,
@@ -316,8 +336,10 @@ const promptBatchJob = useJob<ReferencePromptBatchRunState>(
     reducer: reduceReferencePromptBatchEvent,
     initialState: () => createReferencePromptBatchRunState(props.projectId),
     autoDiscover: true,
+    discoverActiveOnly: true,
     onEvent: (event, currentJob) => handlePromptBatchEvent(event, currentJob),
     onDone: (job) => finishActiveBatch(job),
+    onError: (error, currentJob) => handlePromptBatchError(error, currentJob),
   },
 )
 
@@ -372,7 +394,7 @@ const prepare = async () => {
     activityCenter.upsertActivity({
       id: `reference-prompt-batch-${job.target_id}`,
       kind: 'referencePromptBatch',
-      label: t('referenceLibrary.batch.promptProgress', { completed: 0, total: batchRows.length }),
+      label: t('referenceLibrary.batch.activityLabel', { total: batchRows.length }),
       status: normalizeActivityStatus(job.status),
       progress: 0,
       route: `/visual-settings?project_id=${props.projectId}&tab=references`,
@@ -389,9 +411,6 @@ const prepare = async () => {
       }
       activeBatchJobId.value = job.id
       promptBatchJob.attach(job)
-      if (!isActiveJobStatus(job.status) && activeBatch?.jobId === job.id) {
-        finishActiveBatch(job)
-      }
     })
   } catch (error) {
     if (!disposed && token === sequence) {

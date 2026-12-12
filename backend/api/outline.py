@@ -57,32 +57,40 @@ def create_outline_session(
 async def resolve_outline_session(
     request: CreateOutlineSessionRequest,
     http_request: Request,
-    db_session: Session = Depends(get_session),
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> ResolveOutlineSessionResponse:
     """复用项目最近的大纲会话；没有会话时创建一个新的。"""
 
     locale = request_locale(http_request)
-    service = OutlineService(ComicRepository(db_session))
     try:
-        session = service.get_or_create_outline_session(project_id=request.project_id)
-        versions = service.list_outline_versions(session_id=session.id)
-        history_messages = await service.load_conversation_messages(
-            thread_id=session.thread_id,
-        )
-
-        return ResolveOutlineSessionResponse(
-            session_id=session.id,
-            project_id=session.project_id,
-            thread_id=session.thread_id,
-            purpose=session.purpose.value,
-            outline_versions=[
+        # 先在短会话内读取或创建会话及版本快照并关闭连接，再异步读取 checkpointer 对话记忆。
+        with session_factory() as db_session:
+            service = OutlineService(ComicRepository(db_session))
+            session = service.get_or_create_outline_session(project_id=request.project_id)
+            versions = service.list_outline_versions(session_id=session.id)
+            session_id = session.id
+            project_id = session.project_id
+            thread_id = session.thread_id
+            purpose = session.purpose.value
+            outline_versions = [
                 outline_version_to_response(version)
                 for version in sorted(
                     versions,
                     key=lambda item: item.version_no,
                     reverse=True,
                 )
-            ],
+            ]
+
+        history_messages = await OutlineService.load_conversation_messages(
+            thread_id=thread_id,
+        )
+
+        return ResolveOutlineSessionResponse(
+            session_id=session_id,
+            project_id=project_id,
+            thread_id=thread_id,
+            purpose=purpose,
+            outline_versions=outline_versions,
             messages=[
                 OutlineMessageResponse(
                     role=message["role"],
@@ -99,7 +107,6 @@ async def resolve_outline_session(
 def stream_outline_chat(
     request: OutlineChatStreamRequest,
     http_request: Request,
-    db_session: Session = Depends(get_session),
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
     runtime: JobRuntime = Depends(get_job_runtime),
 ) -> EventSourceResponse:
@@ -107,9 +114,11 @@ def stream_outline_chat(
 
     locale = request_locale(http_request)
     try:
-        chat_context = OutlineService(ComicRepository(db_session)).prepare_chat_context(
-            thread_id=request.thread_id,
-        )
+        # 短会话完成前置校验与配置快照冻结后立即关闭连接，绝不在 SSE 流期间持有数据库会话。
+        with session_factory() as db_session:
+            chat_context = OutlineService(ComicRepository(db_session)).prepare_chat_context(
+                thread_id=request.thread_id,
+            )
     except Exception as exc:
         raise http_exception(exc, locale) from exc
 
