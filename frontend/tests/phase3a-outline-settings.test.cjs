@@ -1,0 +1,973 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const Module = require('node:module')
+const test = require('node:test')
+const vue = require('vue')
+const { parse, compileScript } = require('@vue/compiler-sfc')
+const ts = require('typescript')
+const { createSrcLoader } = require('./helpers/ts-runtime.cjs')
+
+const SRC_ROOT = path.resolve(__dirname, '../src')
+
+function compileSfcSetup(relPath, stubs = {}) {
+  const fullPath = path.join(SRC_ROOT, relPath)
+  const { descriptor } = parse(fs.readFileSync(fullPath, 'utf8'))
+  const compiled = ts.transpileModule(
+    compileScript(descriptor, { id: `test-${path.basename(relPath)}` }).content,
+    {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        esModuleInterop: true,
+      },
+    },
+  ).outputText
+
+  const runtime = new Module(fullPath, module)
+  runtime.filename = fullPath
+  runtime.paths = module.paths
+  runtime.require = (id) => {
+    if (Object.hasOwn(stubs, id)) return stubs[id]
+    if (id === 'vue') {
+      return (
+        stubs.vue ?? {
+          ...vue,
+          onMounted: () => {},
+          onBeforeUnmount: () => {},
+        }
+      )
+    }
+    if (id === 'pinia') return stubs.pinia ?? { storeToRefs: (store) => store }
+    return require(id)
+  }
+  runtime._compile(compiled, fullPath)
+  return runtime.exports.default
+}
+
+const flush = async () => {
+  for (let i = 0; i < 6; i += 1) {
+    await vue.nextTick()
+    await new Promise(setImmediate)
+  }
+}
+
+test('outlineUi 正确解析 tab、计算 80px 跟底阈值、校验 LLM 就绪与空项目人工确认中性态', () => {
+  const loader = createSrcLoader()
+  const outlineUi = loader.load('components/outline/outlineUi.ts')
+  const stageStatus = loader.load('components/workspace/stageStatus.ts')
+
+  // ?tab= 解析与回退
+  assert.equal(outlineUi.parseOutlineTab('outline'), 'outline')
+  assert.equal(outlineUi.parseOutlineTab('characters'), 'characters')
+  assert.equal(outlineUi.parseOutlineTab('versions'), 'versions')
+  assert.equal(outlineUi.parseOutlineTab(['versions', 'outline']), 'versions')
+  assert.equal(outlineUi.parseOutlineTab('unknown'), 'outline')
+  assert.equal(outlineUi.parseOutlineTab(undefined), 'outline')
+
+  // 80px 跟底边界
+  assert.equal(outlineUi.computeDistanceFromBottom({ scrollHeight: 1000, scrollTop: 600, clientHeight: 400 }), 0)
+  assert.equal(outlineUi.isScrolledAwayFromBottom({ scrollHeight: 1000, scrollTop: 520, clientHeight: 400 }), false)
+  assert.equal(outlineUi.isScrolledAwayFromBottom({ scrollHeight: 1000, scrollTop: 519, clientHeight: 400 }), true)
+  assert.equal(outlineUi.computeDistanceFromBottom({ scrollHeight: Number.NaN, scrollTop: 0, clientHeight: 0 }), 0)
+
+  // LLM 配置就绪判断（含 Ollama 免 Key、OpenAI 兼容强校验 base_url）
+  assert.equal(outlineUi.isActiveLlmConfigReady({ items: [], active_config_id: null }), false)
+  assert.equal(
+    outlineUi.isActiveLlmConfigReady({
+      active_config_id: 1,
+      items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: false, is_active: true }],
+    }),
+    false,
+  )
+  assert.equal(
+    outlineUi.isActiveLlmConfigReady({
+      active_config_id: 1,
+      items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
+    }),
+    true,
+  )
+  assert.equal(
+    outlineUi.isActiveLlmConfigReady({
+      active_config_id: 2,
+      items: [{ id: 2, provider: 'ollama', base_url: '', default_model: 'qwen2.5', api_key_set: false, is_active: true }],
+    }),
+    true,
+  )
+  assert.equal(
+    outlineUi.isActiveLlmConfigReady({
+      active_config_id: 3,
+      items: [{ id: 3, provider: 'openai_compatible', base_url: '   ', default_model: 'gpt-4o', api_key_set: true, is_active: true }],
+    }),
+    false,
+  )
+  assert.equal(
+    outlineUi.isActiveLlmConfigReady({
+      active_config_id: 3,
+      items: [{ id: 3, provider: 'openai_compatible', base_url: 'https://api.example.com/v1', default_model: 'gpt-4o', api_key_set: true, is_active: true }],
+    }),
+    true,
+  )
+
+  // 空项目：人工确认显示中性未生成，不得显示红叉 blocked
+  const t = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key)
+  const emptyItems = outlineUi.buildOutlineStageItems({
+    hasOutline: false,
+    characterCount: 0,
+    isConfirmed: false,
+    confirming: false,
+    t,
+  })
+  const emptyConfirm = emptyItems.find((item) => item.key === 'confirmation')
+  assert.equal(emptyConfirm.status, 'notStarted')
+  assert.equal(emptyConfirm.detail, 'outline.readiness.notGenerated')
+  assert.equal(stageStatus.summarizeStageItems(emptyItems).blockedCount, 0)
+  assert.equal(stageStatus.summarizeStageItems(emptyItems).allReady, false)
+
+  // 已生成未确认：待确认（不显示红叉）并带确认操作
+  let confirmedCalls = 0
+  const pendingItems = outlineUi.buildOutlineStageItems({
+    hasOutline: true,
+    characterCount: 2,
+    isConfirmed: false,
+    confirming: false,
+    onConfirm: () => { confirmedCalls += 1 },
+    t,
+  })
+  const pendingConfirm = pendingItems.find((item) => item.key === 'confirmation')
+  assert.equal(pendingConfirm.status, 'pending')
+  assert.equal(pendingConfirm.actionLabel, 'outline.panel.confirm')
+  pendingConfirm.onAction()
+  assert.equal(confirmedCalls, 1)
+
+  // 已确认：全部就绪（StageStatusStrip 自动收折）
+  const readyItems = outlineUi.buildOutlineStageItems({
+    hasOutline: true,
+    characterCount: 0,
+    isConfirmed: true,
+    confirming: false,
+    t,
+  })
+  assert.equal(stageStatus.summarizeStageItems(readyItems).allReady, true)
+})
+
+test('ConversationPanel 距底超过 80px 暂停自动跟底并显示回到底部按钮，支持取消流式生成', async () => {
+  const loader = createSrcLoader()
+  const outlineUi = loader.load('components/outline/outlineUi.ts')
+  const emitted = []
+  const scrollCalls = []
+
+  const comp = compileSfcSetup('components/outline/ConversationPanel.vue', {
+    '@element-plus/icons-vue': {},
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/components/outline/outlineUi': outlineUi,
+  })
+
+  const props = vue.reactive({
+    messages: [{ id: 1, role: 'agent', content: '初始内容', streaming: true }],
+    threadId: 'thread-1',
+    loading: false,
+    streaming: true,
+    disabled: false,
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (event, payload) => emitted.push([event, payload]),
+      expose() {},
+    }),
+  )
+  try {
+    const fakeContainer = {
+      scrollHeight: 1200,
+      clientHeight: 400,
+      scrollTop: 800,
+      scrollTo(opts) {
+        scrollCalls.push(opts)
+        this.scrollTop = opts.top
+      },
+    }
+    state.scrollContainerRef.value = fakeContainer
+
+    // 向上滚离底部 81px：暂停跟底，显示回到底部
+    fakeContainer.scrollTop = 719
+    state.handleScroll()
+    assert.equal(state.autoFollow.value, false)
+    assert.equal(state.showScrollToBottom.value, true)
+
+    // 新 token 到达不强行拉回底部
+    props.messages = [{ id: 1, role: 'agent', content: '初始内容 + 新增 token', streaming: true }]
+    await flush()
+    assert.equal(scrollCalls.length, 0)
+
+    // 点击回到底部：恢复跟底、隐藏按钮并平滑滚底
+    await state.jumpToBottom()
+    assert.equal(state.autoFollow.value, true)
+    assert.equal(state.showScrollToBottom.value, false)
+    assert.equal(scrollCalls.length, 1)
+    assert.equal(scrollCalls[0].behavior, 'smooth')
+
+    // 再次到达底部 80px 边界：继续跟底
+    fakeContainer.scrollTop = 720
+    state.handleScroll()
+    assert.equal(state.autoFollow.value, true)
+    assert.equal(state.showScrollToBottom.value, false)
+
+    // 流式期间可取消，非流式期间忽略取消
+    state.cancelStreaming()
+    assert.deepEqual(emitted, [['cancel', undefined]])
+    props.streaming = false
+    state.cancelStreaming()
+    assert.equal(emitted.length, 1)
+
+    // 发送消息恢复跟底并派发 send
+    state.autoFollow.value = false
+    state.showScrollToBottom.value = true
+    state.draft.value = '  补充主角设定  '
+    state.sendMessage()
+    assert.equal(state.autoFollow.value, true)
+    assert.equal(state.showScrollToBottom.value, false)
+    assert.deepEqual(emitted[1], ['send', '补充主角设定'])
+
+    // 切换 threadId 重置跟底状态
+    state.autoFollow.value = false
+    state.showScrollToBottom.value = true
+    props.threadId = 'thread-2'
+    await flush()
+    assert.equal(state.autoFollow.value, true)
+    assert.equal(state.showScrollToBottom.value, false)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 LLM 诊断与 AbortController 取消流式对话', async () => {
+  const loader = createSrcLoader()
+  const outlineUi = loader.load('components/outline/outlineUi.ts')
+  const outlineSnapshotRun = loader.load('runs/outlineSnapshot.ts')
+  const activityHelpers = loader.load('utils/workspaceActivity.ts')
+
+  const route = vue.reactive({
+    path: '/outline',
+    fullPath: '/outline?project_id=1&tab=characters',
+    query: { project_id: '1', tab: 'characters' },
+  })
+  const replacements = []
+  const errorMessages = []
+  const selectedProjectId = vue.ref(1)
+  const projects = vue.ref([
+    { id: 1, title: '项目一' },
+    { id: 2, title: '项目二' },
+  ])
+  const loadingProjects = vue.ref(false)
+  let llmResponse = {
+    active_config_id: 1,
+    items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
+  }
+
+  let activeSignal = null
+  let rejectStream = null
+  let mountedHook = null
+  let unmountedHook = null
+
+  const comp = compileSfcSetup('views/OutlineWorkspaceView.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: (fn) => { unmountedHook = fn },
+    },
+    'element-plus': {
+      ElMessage: {
+        success() {},
+        error(msg) { errorMessages.push(msg) },
+      },
+    },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    'vue-router': {
+      useRoute: () => route,
+      useRouter: () => ({
+        replace: async (target) => {
+          replacements.push(target)
+          route.query = { ...target.query }
+        },
+      }),
+    },
+    '@/api/errors': { ApiError: Error, apiErrorMessage: (e, _t, fb) => e?.message || fb },
+    '@/api/outline': {
+      resolveOutlineSession: async (pid) => ({
+        session_id: pid * 10,
+        project_id: pid,
+        thread_id: `thread-${pid}`,
+        purpose: 'outline',
+        outline_versions: [],
+        messages: [],
+      }),
+      confirmOutlineVersion: async (versionId) => ({
+        version_id: versionId,
+        version_no: 1,
+        outline: '# 大纲',
+        status: 'active',
+        created_at: '2026-12-12T00:00:00Z',
+        confirmed_at: '2026-12-12T00:05:00Z',
+        characters: [],
+      }),
+      streamOutlineChat: ({ signal, onToken }) =>
+        new Promise((_resolve, reject) => {
+          activeSignal = signal
+          rejectStream = reject
+          onToken('第一段')
+          signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted')
+            err.name = 'AbortError'
+            reject(err)
+          })
+        }),
+    },
+    '@/api/settings': { listLLMConfigs: async () => llmResponse },
+    '@/components/jobs/JobInlineBanner.vue': {},
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/outline/ConversationPanel.vue': {},
+    '@/components/outline/OutlinePanel.vue': {},
+    '@/components/outline/outlineUi': outlineUi,
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
+    '@/runs/outlineSnapshot': outlineSnapshotRun,
+    '@/utils/workspaceActivity': activityHelpers,
+    '@/stores/projectContext': {
+      useProjectContextStore: () => ({
+        selectedProjectId,
+        projects,
+        loadingProjects,
+        refreshProjects: async () => {},
+      }),
+    },
+    '@/stores/jobs': { useJobsStore: () => ({ upsertJob: () => {} }) },
+    '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: () => {} }) },
+    '@/composables/useJob': {
+      useJob: () => ({
+        job: vue.ref(null),
+        status: vue.ref(null),
+        state: vue.ref(outlineSnapshotRun.createOutlineSnapshotRunState()),
+        isActive: vue.ref(false),
+        attach: () => {},
+        suspend: async () => {},
+      }),
+    },
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup({}, { emit() {}, expose() {} }))
+  try {
+    await mountedHook()
+    // 初始深链 ?tab=characters 保留，不误重置
+    assert.equal(state.activeOutlineTab.value, 'characters')
+    assert.equal(state.llmConfigMissing.value, false)
+    assert.equal(state.scriptsHandoffLocation.value, null)
+
+    // 切换右侧 tab 同步写入 ?tab=
+    state.setOutlineTab('versions')
+    assert.equal(state.activeOutlineTab.value, 'versions')
+    assert.equal(route.query.tab, 'versions')
+
+    // 开始流式对话并主动取消：触发 AbortController，不报错误吐司
+    const pendingSend = state.sendMessage('测试流式取消')
+    await flush()
+    assert.equal(state.streaming.value, true)
+    assert.equal(activeSignal.aborted, false)
+    state.cancelActiveChat()
+    await pendingSend
+    assert.equal(activeSignal.aborted, true)
+    assert.equal(state.streaming.value, false)
+    assert.equal(state.messages.value[1].cancelled, true)
+    assert.equal(state.messages.value[1].streaming, false)
+    assert.equal(errorMessages.length, 0)
+
+    // 确认大纲后出现「进入分页脚本」交接目标
+    state.versions.value = [
+      {
+        version_id: 99,
+        version_no: 1,
+        outline: '# 大纲',
+        status: 'active',
+        created_at: '2026-12-12T00:00:00Z',
+        confirmed_at: null,
+        characters: [],
+      },
+    ]
+    await state.confirmCurrentOutline()
+    assert.deepEqual(state.scriptsHandoffLocation.value, {
+      path: '/scripts',
+      query: { project_id: '1', outline_version_id: '99' },
+    })
+
+    // 再次发起流式对话后切换项目：自动中止旧流、重置 tab 回 outline 并清理 ?tab=
+    const streamBeforeSwitch = state.sendMessage('切项目自动取消')
+    await flush()
+    const signalBeforeSwitch = activeSignal
+    selectedProjectId.value = 2
+    await flush()
+    await streamBeforeSwitch.catch(() => {})
+    assert.equal(signalBeforeSwitch.aborted, true)
+    assert.equal(state.activeOutlineTab.value, 'outline')
+    assert.equal(state.mobilePane.value, 'chat')
+    assert.equal(route.query.tab, undefined)
+    assert.equal(route.query.project_id, '2')
+
+    // 缺失 LLM 配置时标记 llmConfigMissing 并禁用发送
+    llmResponse = { active_config_id: null, items: [] }
+    await state.checkLlmConfig()
+    assert.equal(state.llmConfigMissing.value, true)
+    assert.equal(state.isDisabled.value, true)
+    const beforeCount = state.messages.value.length
+    await state.sendMessage('缺配置不可发送')
+    assert.equal(state.messages.value.length, beforeCount)
+    void rejectStream
+  } finally {
+    unmountedHook?.()
+    scope.stop()
+  }
+})
+
+test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦首错项并使用 apiErrorMessage 精准报错', async () => {
+  const loader = createSrcLoader()
+  const settingsUi = loader.load('components/settings/settingsUi.ts')
+
+  assert.equal(settingsUi.parseSettingsTab('api'), 'api')
+  assert.equal(settingsUi.parseSettingsTab('review-rules'), 'review-rules')
+  assert.equal(settingsUi.parseSettingsTab('bad'), 'general')
+
+  const warnings = []
+  const errors = []
+  const emitted = []
+  const focused = []
+  let shouldFailSave = false
+
+  const comp = compileSfcSetup('components/settings/ImageToolManager.vue', {
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: {
+        warning(msg) { warnings.push(msg) },
+        error(msg) { errors.push(msg) },
+        success() {},
+      },
+      ElMessageBox: { confirm: async () => {} },
+    },
+    'vue-i18n': { useI18n: () => ({ t: (k, params) => (params ? `${k}:${JSON.stringify(params)}` : k) }) },
+    '@/api/errors': {
+      apiErrorMessage: (err, _t, fb) => (err?.code ? `backendErrors.${err.code}` : fb),
+    },
+    '@/api/imageGeneration': {
+      listImageGenerationTools: async () => [],
+      createImageGenerationTool: async () => {
+        if (shouldFailSave) {
+          const err = new Error('boom')
+          err.code = 'workflow.invalid_binding'
+          throw err
+        }
+        return { id: 1 }
+      },
+      updateImageGenerationTool: async () => ({ id: 1 }),
+      deleteImageGenerationTool: async () => {
+        const err = new Error('in use')
+        err.code = 'workflow.in_use'
+        throw err
+      },
+    },
+    '@/components/settings/settingsUi': settingsUi,
+    '@/components/workspace/ReferenceToolConfiguration.vue': {},
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup({}, { emit: (e, v) => emitted.push([e, v]), expose() {} }),
+  )
+  try {
+    state.openCreateWorkflow()
+    assert.equal(state.workflowDialogDirty.value, false)
+
+    // 仅填名称与合法 workflow_json，node-mapping 折叠且缺正向节点：提交自动展开 node-mapping 并聚焦 positiveNodeId
+    state.workflowForm.name = 'Comfy 测试'
+    state.workflowForm.workflow_json = '{"1":{"class_type":"CLIPTextEncode","inputs":{"text":""}}}'
+    state.positiveNodeInputRef.value = {
+      focus: () => focused.push('positiveNodeId'),
+      $el: { scrollIntoView: () => {} },
+    }
+    await flush()
+    assert.equal(state.workflowDialogDirty.value, true)
+    assert.deepEqual(emitted.at(-1), ['dirty-change', true])
+
+    const savedMissingNode = await state.saveWorkflow()
+    assert.equal(savedMissingNode, false)
+    assert.ok(state.workflowAdvancedSections.value.includes('node-mapping'))
+    assert.deepEqual(focused, ['positiveNodeId'])
+    assert.equal(warnings.at(-1), 'imageGeneration.workflows.nodeMappingRequired')
+
+    // OpenAI 工具 extra_body_json 非法且 provider-options 折叠：自动展开 provider-options 并聚焦 extra_body_json
+    state.workflowAdvancedSections.value = []
+    state.workflowForm.provider = 'openai_images_compatible'
+    state.workflowForm.api_base_url = 'https://api.example.com/v1'
+    state.workflowForm.model = 'gpt-image-1'
+    state.workflowForm.extra_body_json = '{bad json'
+    state.extraBodyInputRef.value = {
+      focus: () => focused.push('extra_body_json'),
+      $el: { scrollIntoView: () => {} },
+    }
+    const savedBadExtra = await state.saveWorkflow()
+    assert.equal(savedBadExtra, false)
+    assert.ok(state.workflowAdvancedSections.value.includes('provider-options'))
+    assert.equal(focused.at(-1), 'extra_body_json')
+
+    // 后端报错经 apiErrorMessage 精准映射稳定错误码
+    state.workflowForm.extra_body_json = '{"quality":"high"}'
+    shouldFailSave = true
+    const savedBackendFail = await state.saveWorkflow()
+    assert.equal(savedBackendFail, false)
+    assert.equal(errors.at(-1), 'backendErrors.workflow.invalid_binding')
+
+    await state.removeWorkflow({ id: 9, name: '占用中的工具' })
+    assert.equal(errors.at(-1), 'backendErrors.workflow.in_use')
+
+    // 放弃弹窗修改清除脏态
+    state.discardWorkflowDialog()
+    await flush()
+    assert.equal(state.workflowDialogDirty.value, false)
+    assert.deepEqual(emitted.at(-1), ['dirty-change', false])
+  } finally {
+    scope.stop()
+  }
+})
+
+test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存草稿批量保存/放弃', async () => {
+  const savedCalls = []
+  const emitted = []
+  let mountedHook = null
+
+  const comp = compileSfcSetup('components/settings/SystemPromptManager.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: () => {},
+    },
+    '@element-plus/icons-vue': {},
+    'element-plus': { ElMessage: { success() {}, error() {}, warning() {} } },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/settings': {
+      listSystemPrompts: async () => [
+        { key: 'outline_conversation', content: 'A', default_content: 'A', is_overridden: false, default_files: [] },
+        { key: 'script_writer', content: 'B', default_content: 'B', is_overridden: false, default_files: [] },
+      ],
+      listLLMConfigs: async () => ({ items: [], active_config_id: null }),
+      listModelSystemPrompts: async () => [],
+      updateSystemPrompt: async (key, content) => {
+        savedCalls.push([key, content])
+        return { key, content, default_content: 'B', is_overridden: true, default_files: [] }
+      },
+      updateModelSystemPrompt: async () => ({}),
+    },
+    './SystemPromptEditor.vue': {},
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup({}, { emit: (e, ...args) => emitted.push([e, ...args]), expose() {} }),
+  )
+  try {
+    await mountedHook()
+    assert.equal(state.selectedId.value, 'task-outline_conversation')
+
+    // 文件夹节点不改变选中叶节点，叶节点经 current-change 立即切换
+    state.handleCurrentChange({ id: 'tasks', label: 'tasks', path: [], children: [] })
+    assert.equal(state.selectedId.value, 'task-outline_conversation')
+
+    const writerNode = state.allNodes.value.find((n) => n.id === 'task-script_writer')
+    state.handleCurrentChange(writerNode)
+    assert.equal(state.selectedId.value, 'task-script_writer')
+
+    // 编辑草稿触发脏态 -> saveAll 批量落库 -> 恢复干净
+    state.drafts.value['task-script_writer'] = 'B updated'
+    await flush()
+    assert.equal(state.hasDirty.value, true)
+    assert.equal(state.dirtyCount.value, 1)
+    assert.deepEqual(emitted.at(-1), ['dirty-change', true, 1])
+
+    assert.equal(await state.saveAll(), true)
+    assert.deepEqual(savedCalls, [['script_writer', 'B updated']])
+    await flush()
+    assert.equal(state.hasDirty.value, false)
+
+    // 修改后 discardAll 清空草稿
+    state.drafts.value['task-outline_conversation'] = 'A draft'
+    await flush()
+    assert.equal(state.hasDirty.value, true)
+    state.discardAll()
+    await flush()
+    assert.equal(state.hasDirty.value, false)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页签表单接入 useUnsavedGuard 与底部未保存条', async () => {
+  const loader = createSrcLoader()
+  const settingsUi = loader.load('components/settings/settingsUi.ts')
+
+  const route = vue.reactive({
+    path: '/settings',
+    query: { tab: 'general', return_to: '/outline?project_id=3' },
+  })
+  const replacements = []
+  let confirmResult = false
+  let confirmCalls = 0
+  let routeUpdateGuard = null
+  let mountedHook = null
+  let savedConcurrency = 10
+
+  const comp = compileSfcSetup('views/SettingsView.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: () => {},
+    },
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: { success() {}, error() {}, info() {} },
+      ElMessageBox: { confirm: async () => {} },
+    },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    'vue-router': {
+      useRoute: () => route,
+      useRouter: () => ({
+        replace: async (target) => {
+          replacements.push(target)
+          route.query = { ...target.query }
+        },
+      }),
+      onBeforeRouteUpdate: (fn) => { routeUpdateGuard = fn },
+    },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/consistencyEvaluation': {
+      getConsistencySettings: async () => ({
+        cids_cross_min: 0.45,
+        cids_self_min: 0.6,
+        csd_cross_min: 0.35,
+        csd_self_min: 0.6,
+        occm_min: 70,
+        copy_paste_max: 0.3,
+        runtime: { ready: true, cuda_device: null, torch_version: '2.0', arcface_provider: 'cpu', python_executable: 'python', missing_modules: [], missing_source_files: [], missing_weights: [], invalid_source_files: [], invalid_weights: [] },
+        metric_version: '1.0',
+      }),
+      updateConsistencySettings: async (payload) => ({
+        ...payload,
+        runtime: { ready: true, cuda_device: null, torch_version: '2.0', arcface_provider: 'cpu', python_executable: 'python', missing_modules: [], missing_source_files: [], missing_weights: [], invalid_source_files: [], invalid_weights: [] },
+        metric_version: '1.0',
+      }),
+    },
+    '@/api/settings': {
+      listLLMConfigs: async () => ({
+        active_config_id: 1,
+        items: [{ id: 1, name: 'DeepSeek', provider: 'deepseek', base_url: '', model_names: ['deepseek-chat'], default_model: 'deepseek-chat', api_key: 'sk-1', api_key_set: true, is_active: true, updated_at: '2026-12-12T00:00:00Z' }],
+      }),
+      listLLMProviders: async () => [{ value: 'deepseek', label: 'DeepSeek', requires_base_url: false, model_prefixes: ['deepseek'] }],
+      getAppSettings: async () => ({ script_section_max_concurrency: savedConcurrency }),
+      updateAppSettings: async (payload) => {
+        savedConcurrency = payload.script_section_max_concurrency
+        return { script_section_max_concurrency: savedConcurrency }
+      },
+      createLLMConfig: async () => ({ id: 2 }),
+      updateLLMConfig: async () => ({ id: 1 }),
+      deleteLLMConfig: async () => {},
+      activateLLMConfig: async () => ({ id: 1 }),
+      testLLMConfig: async () => ({ ok: true }),
+    },
+    '@/components/layout/ReturnToWorkspaceBar.vue': {},
+    '@/components/settings/ImageToolManager.vue': {},
+    '@/components/settings/JevSettingsCard.vue': {},
+    '@/components/settings/ScriptReviewRuleManager.vue': {},
+    '@/components/settings/SystemPromptManager.vue': {},
+    '@/components/settings/settingsUi': settingsUi,
+    '@/composables/useUnsavedGuard': {
+      useUnsavedGuard: ({ isDirty }) => ({
+        dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
+        confirmDiscard: async () => {
+          confirmCalls += 1
+          return confirmResult
+        },
+        bypassNextLeave: () => {},
+        dispose: () => {},
+      }),
+    },
+    '@/utils/datetime': { formatLocalDateTime: (v) => v },
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup({}, { emit() {}, expose() {} }))
+  try {
+    mountedHook()
+    await flush()
+    assert.equal(state.activeSettingsTab.value, 'general')
+    assert.equal(state.hasUnsavedChanges.value, false)
+
+    // 修改通用设置并发数 -> 出现未保存状态
+    state.appSettings.script_section_max_concurrency = 6
+    assert.equal(state.appSettingsDirty.value, true)
+    assert.equal(state.hasUnsavedChanges.value, true)
+    assert.equal(state.unsavedChangeCount.value, 1)
+
+    // 切 tab 被取消时留在原 tab 且保留未保存值
+    confirmResult = false
+    await state.selectSettingsTab('api')
+    assert.equal(confirmCalls, 1)
+    assert.equal(state.activeSettingsTab.value, 'general')
+    assert.equal(state.appSettings.script_section_max_concurrency, 6)
+
+    // 浏览器后退引起的同路由 ?tab= 变化同样被 onBeforeRouteUpdate 拦截
+    assert.equal(await routeUpdateGuard({ query: { tab: 'prompts' } }), false)
+    assert.equal(confirmCalls, 2)
+
+    // 点击底部栏保存全部修改 -> 落库并清空脏态
+    await state.saveActiveTabChanges()
+    assert.equal(savedConcurrency, 6)
+    assert.equal(state.hasUnsavedChanges.value, false)
+
+    // 干净态切换 tab 双向同步 ?tab= 并保留 return_to
+    await state.selectSettingsTab('api')
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.deepEqual(replacements.at(-1), {
+      query: { tab: 'api', return_to: '/outline?project_id=3' },
+    })
+
+    // API 页签：LLM 表单 + Jev 连接同时未保存 -> 计数为 2；确认切换则丢弃并切页
+    state.form.name = 'DeepSeek 改名'
+    state.jevConnectionDirty.value = true
+    assert.equal(state.unsavedChangeCount.value, 2)
+    confirmResult = true
+    await state.selectSettingsTab('prompts')
+    assert.equal(state.activeSettingsTab.value, 'prompts')
+    assert.equal(state.form.name, 'DeepSeek')
+    assert.equal(state.hasUnsavedChanges.value, false)
+
+    // 子模块脏态同样汇总至 hasUnsavedChanges（prompts / image-tools / review-rules）
+    state.onSystemPromptsDirtyChange(true, 3)
+    assert.equal(state.hasUnsavedChanges.value, true)
+    assert.equal(state.unsavedChangeCount.value, 3)
+
+    route.query = { tab: 'review-rules', return_to: '/outline?project_id=3' }
+    await flush()
+    assert.equal(state.activeSettingsTab.value, 'review-rules')
+    state.reviewRulesDirty.value = true
+    assert.equal(state.hasUnsavedChanges.value, true)
+
+    route.query = { tab: 'image-tools', return_to: '/outline?project_id=3' }
+    await flush()
+    assert.equal(state.activeSettingsTab.value, 'image-tools')
+    state.imageToolDirty.value = true
+    assert.equal(state.hasUnsavedChanges.value, true)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('JevSettingsCard 与 ScriptReviewRuleManager 正确跟踪脏态、放弃修改并回写快照', async () => {
+  const jevEmitted = []
+  let jevMounted = null
+  let savedJevPayload = null
+  const jevComp = compileSfcSetup('components/settings/JevSettingsCard.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { jevMounted = fn },
+      onBeforeUnmount: () => {},
+    },
+    'element-plus': { ElMessage: { success() {}, error() {} } },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/settings': {
+      getJevConfig: async () => ({
+        base_url: 'https://api.typesafe.ai',
+        model: 'jev-1.13.0',
+        api_key: 'jev-secret',
+        api_key_set: true,
+        script_supervisor_enabled: false,
+        pass_threshold: 0.98,
+        updated_at: '2026-12-12T00:00:00Z',
+      }),
+      updateJevConfig: async (payload) => {
+        savedJevPayload = payload
+        return {
+          base_url: 'https://api.typesafe.ai',
+          model: 'jev-1.13.0',
+          api_key: 'jev-secret',
+          api_key_set: true,
+          script_supervisor_enabled: Boolean(payload.script_supervisor_enabled),
+          pass_threshold: payload.pass_threshold ?? 0.98,
+          updated_at: '2026-12-12T00:01:00Z',
+        }
+      },
+      testJevConfig: async () => ({ ok: true, model: 'jev-1.13.0' }),
+    },
+  })
+
+  const jevScope = vue.effectScope()
+  const jevState = jevScope.run(() =>
+    jevComp.setup({ mode: 'supervision' }, { emit: (e, v) => jevEmitted.push([e, v]), expose() {} }),
+  )
+  try {
+    await jevMounted()
+    await flush()
+    assert.equal(jevState.isDirty.value, false)
+
+    jevState.form.pass_threshold = 0.85
+    await flush()
+    assert.equal(jevState.isDirty.value, true)
+    assert.deepEqual(jevEmitted.at(-1), ['dirty-change', true])
+
+    jevState.discard()
+    await flush()
+    assert.equal(jevState.form.pass_threshold, 0.98)
+    assert.equal(jevState.isDirty.value, false)
+
+    jevState.form.script_supervisor_enabled = true
+    jevState.form.pass_threshold = 0.9
+    await flush()
+    assert.equal(await jevState.save(), true)
+    assert.deepEqual(savedJevPayload, { script_supervisor_enabled: true, pass_threshold: 0.9 })
+    assert.equal(jevState.isDirty.value, false)
+  } finally {
+    jevScope.stop()
+  }
+
+  // ScriptReviewRuleManager 脏态、放弃与保存
+  const ruleEmitted = []
+  let ruleMounted = null
+  const ruleComp = compileSfcSetup('components/settings/ScriptReviewRuleManager.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { ruleMounted = fn },
+      onBeforeUnmount: () => {},
+    },
+    'element-plus': { ElMessage: { success() {}, error() {} } },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k, te: () => true }) },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/projects': { listProjects: async () => [] },
+    '@/api/scripts': { listProjectScriptTasks: async () => [], listScriptTaskPages: async () => [] },
+    '@/api/settings': {
+      getScriptReviewRules: async () => ({
+        rules: [
+          { id: 'single_space', name: 'single_space', criterion: '原始标准', allowed_examples: '', blocked_examples: '', enabled: true, jev_context_sources: ['outline'] },
+        ],
+        defaults: [
+          { id: 'single_space', name: 'single_space', criterion: '原始标准', allowed_examples: '', blocked_examples: '', enabled: true, jev_context_sources: ['outline'] },
+        ],
+        context_options: ['outline'],
+        updated_at: null,
+      }),
+      updateScriptReviewRules: async (nextRules) => ({
+        rules: nextRules,
+        defaults: [],
+        context_options: ['outline'],
+        updated_at: '2026-12-12T00:00:00Z',
+      }),
+      testScriptReviewRules: async () => ({}),
+    },
+  })
+
+  const ruleScope = vue.effectScope()
+  const ruleState = ruleScope.run(() =>
+    ruleComp.setup({}, { emit: (e, v) => ruleEmitted.push([e, v]), expose() {} }),
+  )
+  try {
+    ruleMounted()
+    await flush()
+    assert.equal(ruleState.dirty.value, false)
+
+    ruleState.rules.value[0].criterion = '修改后的标准'
+    await flush()
+    assert.equal(ruleState.dirty.value, true)
+    assert.deepEqual(ruleEmitted.at(-1), ['dirty-change', true])
+
+    ruleState.discard()
+    await flush()
+    assert.equal(ruleState.rules.value[0].criterion, '原始标准')
+    assert.equal(ruleState.dirty.value, false)
+  } finally {
+    ruleScope.stop()
+  }
+})
+
+test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页、零 InfoTip/tabindex 噪音、零系统 Emoji 与零硬编码中文冒号', () => {
+  const read = (rel) => fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8')
+
+  const outlineFiles = [
+    'views/OutlineWorkspaceView.vue',
+    'components/outline/ConversationPanel.vue',
+    'components/outline/OutlinePanel.vue',
+  ]
+  const settingsFiles = [
+    'views/SettingsView.vue',
+    'components/settings/ImageToolManager.vue',
+    'components/settings/JevSettingsCard.vue',
+    'components/settings/ScriptReviewRuleManager.vue',
+    'components/settings/SystemPromptManager.vue',
+    'components/settings/SystemPromptEditor.vue',
+    'components/workspace/ReferenceToolConfiguration.vue',
+  ]
+  const allFiles = [...outlineFiles, ...settingsFiles]
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+
+  for (const rel of allFiles) {
+    const content = read(rel)
+    const templateMatch = content.match(/<template>[\s\S]*<\/template>/)
+    const template = templateMatch ? templateMatch[0] : ''
+    assert.equal(/<h1[\s>]/.test(template), false, `${rel} must not contain <h1>`)
+    assert.equal(content.includes('el-badge'), false, `${rel} must not use el-badge`)
+    assert.equal(emojiRe.test(content), false, `${rel} must not contain system emoji`)
+    assert.equal(template.includes('：'), false, `${rel} template must not hardcode Chinese colon`)
+  }
+
+  // /outline 专项检查
+  const convSource = read('components/outline/ConversationPanel.vue')
+  assert.equal(convSource.includes('innerHeight'), false, 'ConversationPanel must not calculate innerHeight')
+  assert.equal(convSource.includes('resize-handle'), false, 'ConversationPanel must not render mouse resize handle')
+  assert.match(convSource, /ai-gradient-button/, 'ConversationPanel keeps the sole AI gradient Send button')
+
+  const outlinePanelSource = read('components/outline/OutlinePanel.vue')
+  assert.equal(outlinePanelSource.includes('InfoTip'), false, 'OutlinePanel must not nest InfoTip inside tabs')
+  assert.match(outlinePanelSource, /prose-measure/, 'OutlinePanel must apply .prose-measure for 68ch reading')
+  assert.equal(outlinePanelSource.includes('localStorage'), false, 'OutlinePanel tab must sync with URL instead of localStorage')
+
+  const outlineViewSource = read('views/OutlineWorkspaceView.vue')
+  assert.match(outlineViewSource, /WorkspaceContextBar/)
+  assert.match(outlineViewSource, /StageStatusStrip/)
+  assert.match(outlineViewSource, /JobInlineBanner/)
+  assert.match(outlineViewSource, /EmptyGuidance/)
+  assert.match(outlineViewSource, /52fr.*48fr/)
+
+  // /settings 专项检查：全页零渐变、零 InfoTip、零手写 tabindex="0" icon
+  for (const rel of settingsFiles) {
+    const content = read(rel)
+    assert.equal(/linear-gradient|radial-gradient|ai-gradient-button/.test(content), false, `${rel} must have zero gradients`)
+    assert.equal(content.includes('InfoTip'), false, `${rel} must not use InfoTip`)
+    assert.equal(/<el-icon[^>]*tabindex=/.test(content), false, `${rel} must not use focusable el-icon`)
+  }
+
+  const settingsViewSource = read('views/SettingsView.vue')
+  assert.match(settingsViewSource, /ReturnToWorkspaceBar/)
+  assert.match(settingsViewSource, /useUnsavedGuard/)
+  assert.match(settingsViewSource, /<button[\s\S]*class="config-item"/)
+  assert.match(settingsViewSource, /autocomplete="off"/)
+  assert.match(settingsViewSource, /:spellcheck="false"/)
+
+  const jevSource = read('components/settings/JevSettingsCard.vue')
+  assert.equal(/:key="`?\$\{loaded\}/.test(jevSource), false, 'JevSettingsCard must not use dynamic :key on threshold input')
+  assert.match(jevSource, /autocomplete="off"/)
+
+  const promptManagerSource = read('components/settings/SystemPromptManager.vue')
+  const promptEditorSource = read('components/settings/SystemPromptEditor.vue')
+  assert.match(promptManagerSource, /@current-change=/)
+  for (const lowContrastHex of ['#929bad', '#a0a9b8', '#949eaf', '#9ca5b4', '#9aa4b4', '#8792a4', '#8994a6', '#7a8598']) {
+    assert.equal(promptManagerSource.includes(lowContrastHex), false, `SystemPromptManager still has low-contrast ${lowContrastHex}`)
+    assert.equal(promptEditorSource.includes(lowContrastHex), false, `SystemPromptEditor still has low-contrast ${lowContrastHex}`)
+  }
+})

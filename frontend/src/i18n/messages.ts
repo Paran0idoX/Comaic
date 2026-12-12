@@ -50,6 +50,7 @@ export const messages = {
       "selectAll": "全选",
       "pageOnly": "仅本页",
       "contextSeparator": "、",
+      "labelSeparator": "：",
       "missingContext": "无法取得的所选上下文",
       "queueTime": "排队 {ms} 毫秒",
       "callTime": "调用 {ms} 毫秒",
@@ -547,10 +548,24 @@ export const messages = {
         characterCount: '已识别 {count} 个角色',
         confirmation: '人工确认',
         confirmationPending: '当前版本尚未确认',
+        notGenerated: '未生成',
         next: '下一步',
         canPlanScripts: '可以开始分页脚本规划',
         confirmFirst: '请先确认当前大纲',
         openScripts: '进入分页脚本',
+      },
+      context: {
+        label: '大纲工作区上下文',
+        version: '当前版本 v{version}',
+        noVersion: '尚未生成大纲',
+        statusNotGenerated: '未生成',
+        statusPending: '待确认',
+        statusConfirmed: '已确认',
+      },
+      mobileTabs: {
+        ariaLabel: '工作区视图切换',
+        conversation: '对话',
+        outline: '当前大纲',
       },
       projectPlaceholder: '选择项目',
       emptyProjects: '还没有可用项目，请先创建项目。',
@@ -563,6 +578,10 @@ export const messages = {
       snapshot: {
         saving: '正在后台提取角色并保存新的大纲版本，离开页面不会中断…',
         savingLabel: '提取角色并保存大纲版本',
+        extractingCharacters: '正在提取角色基准设定…',
+        lockNote: '正在保存大纲快照，完成后可继续发送新消息。',
+        failed: '大纲快照保存失败',
+        paused: '大纲快照保存已暂停',
         pause: '暂停保存',
       },
       conversation: {
@@ -577,6 +596,9 @@ export const messages = {
         streaming: '正在接收回复…',
         streamingHint: '正在回复…',
         send: '发送',
+        stop: '停止生成',
+        scrollToBottom: '回到底部',
+        cancelled: '已停止生成。',
         messages: {
           user: '我想做一个近未来城市里的悬疑漫画，主角是会修理旧机器的少女。',
           agent:
@@ -890,6 +912,12 @@ export const messages = {
         api: 'API 设置',
         imageTools: '生图工具',
       },
+      unsavedBar: {
+        message: '当前有未保存的修改',
+        count: '当前有 {count} 处未保存的修改',
+        discard: '放弃修改',
+        save: '保存修改',
+      },
       llm: {
         configs: 'API 配置',
         configsDescription: '每组 API 配置可以维护多个模型名。',
@@ -1136,6 +1164,8 @@ export const messages = {
         jsonValid: 'JSON 格式有效',
         jsonInvalid: '必须填写合法的 JSON 对象',
         formIncomplete: '请补全标记为必填的字段，并修正 JSON 格式后再保存。',
+        seedPairInvalid: 'Seed 节点 ID 与输入名需同时填写或同时留空。',
+        closeUnsavedConfirm: '当前生图工具表单有未保存的修改，确定放弃并关闭吗？',
       },
       progress: {
         title: '生成进度',
@@ -2022,6 +2052,7 @@ export const messages = {
       "selectAll": "Select all",
       "pageOnly": "Page only",
       "contextSeparator": ", ",
+      "labelSeparator": ": ",
       "missingContext": "Unavailable selected context",
       "queueTime": "Queue {ms} ms",
       "callTime": "Call {ms} ms",
@@ -2526,10 +2557,24 @@ export const messages = {
         characterCount: '1 character identified | {count} characters identified',
         confirmation: 'Human Confirmation',
         confirmationPending: 'The current version is not confirmed',
+        notGenerated: 'Not generated',
         next: 'Next Step',
         canPlanScripts: 'Ready to plan page scripts',
         confirmFirst: 'Confirm the current outline first',
         openScripts: 'Open Page Scripts',
+      },
+      context: {
+        label: 'Outline workspace context',
+        version: 'Version v{version}',
+        noVersion: 'No outline yet',
+        statusNotGenerated: 'Not generated',
+        statusPending: 'Pending',
+        statusConfirmed: 'Approved',
+      },
+      mobileTabs: {
+        ariaLabel: 'Workspace pane switcher',
+        conversation: 'Conversation',
+        outline: 'Current Outline',
       },
       projectPlaceholder: 'Select project',
       emptyProjects: 'No projects yet. Create a project first.',
@@ -2542,6 +2587,10 @@ export const messages = {
       snapshot: {
         saving: 'Extracting characters and saving the updated outline in the background. Leaving this page will not interrupt it…',
         savingLabel: 'Saving outline snapshot',
+        extractingCharacters: 'Extracting character baselines…',
+        lockNote: 'Saving outline snapshot; sending new messages unlocks once finished.',
+        failed: 'Outline snapshot failed',
+        paused: 'Outline snapshot paused',
         pause: 'Pause save',
       },
       conversation: {
@@ -2556,6 +2605,9 @@ export const messages = {
         streaming: 'Receiving response…',
         streamingHint: 'The agent is replying and preparing an outline snapshot…',
         send: 'Send',
+        stop: 'Stop',
+        scrollToBottom: 'Back to bottom',
+        cancelled: 'Generation stopped.',
         messages: {
           user: 'I want a near-future mystery comic set in a city, starring a girl who repairs old machines.',
           agent:
@@ -2887,6 +2939,12 @@ export const messages = {
         api: 'API Settings',
         imageTools: 'Image Tools',
       },
+      unsavedBar: {
+        message: 'You have unsaved changes',
+        count: '1 unsaved change | {count} unsaved changes',
+        discard: 'Discard',
+        save: 'Save changes',
+      },
       llm: {
         configs: 'API Configurations',
         configsDescription: 'Each API configuration can maintain multiple model names.',
@@ -3141,6 +3199,8 @@ export const messages = {
         jsonValid: 'Valid JSON object',
         jsonInvalid: 'Enter a valid JSON object',
         formIncomplete: 'Complete the required fields and fix invalid JSON before saving.',
+        seedPairInvalid: 'Provide both the Seed node ID and input name, or leave both empty.',
+        closeUnsavedConfirm: 'Discard unsaved changes to this image tool?',
       },
       progress: {
         title: 'Progress',

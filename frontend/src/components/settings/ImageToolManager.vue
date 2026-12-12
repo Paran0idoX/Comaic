@@ -1,26 +1,45 @@
 <script setup lang="ts">
-import InfoTip from '@/components/workspace/InfoTip.vue'
 import { Delete, EditPen, MoreFilled, Plus, Search, UploadFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import type { UploadFile } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import type { InputInstance, UploadFile } from 'element-plus'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import {
-  createImageGenerationTool, deleteImageGenerationTool, listImageGenerationTools,
-  updateImageGenerationTool, type ImageGenerationTool,
-} from '@/api/imageGeneration'
+
 import { apiErrorMessage } from '@/api/errors'
+import {
+  createImageGenerationTool,
+  deleteImageGenerationTool,
+  listImageGenerationTools,
+  updateImageGenerationTool,
+  type ImageGenerationTool,
+} from '@/api/imageGeneration'
+import {
+  hasExplicitBindingSource,
+  isJsonObjectString,
+  parseJsonObjectValue,
+  validateImageToolForm,
+  type ImageToolFieldKey,
+} from '@/components/settings/settingsUi'
 import ReferenceToolConfiguration from '@/components/workspace/ReferenceToolConfiguration.vue'
 
 // 设置页集中维护工具；参考图和漫画工作台只读取并选择已有配置。
+const emit = defineEmits<{
+  'dirty-change': [dirty: boolean]
+}>()
+
 const { t } = useI18n()
 const workflows = ref<ImageGenerationTool[]>([])
 const loading = ref(false)
 const providerLabel = (provider: ImageGenerationTool['provider']) =>
-  t(provider === 'openai_images_compatible'
-    ? 'imageGeneration.workflows.kindOpenAIImagesCompatible'
-    : 'imageGeneration.workflows.kindComfyUI')
-const loadWorkflows = async () => { workflows.value = await listImageGenerationTools() }
+  t(
+    provider === 'openai_images_compatible'
+      ? 'imageGeneration.workflows.kindOpenAIImagesCompatible'
+      : 'imageGeneration.workflows.kindComfyUI',
+  )
+const loadWorkflows = async () => {
+  workflows.value = await listImageGenerationTools()
+}
+
 type WorkflowNode = {
   class_type?: unknown
   inputs?: Record<string, unknown>
@@ -38,13 +57,40 @@ type SeedNodeCandidate = {
   classType: string
 }
 
-
 const workflowDialogVisible = ref(false)
 const workflowDialogMode = ref<'create' | 'edit'>('create')
 const workflowAdvancedSections = ref<string[]>([])
 const savingWorkflow = ref(false)
 const editingWorkflowId = ref<number | null>(null)
 const bindingsJsonEdited = ref(false)
+const initialDialogSnapshot = ref('')
+const invalidFieldKey = ref<ImageToolFieldKey | null>(null)
+
+const nameInputRef = ref<InputInstance | null>(null)
+const workflowJsonInputRef = ref<InputInstance | null>(null)
+const apiBaseUrlInputRef = ref<InputInstance | null>(null)
+const modelInputRef = ref<InputInstance | null>(null)
+const positiveNodeInputRef = ref<InputInstance | null>(null)
+const positiveInputNameRef = ref<InputInstance | null>(null)
+const seedNodeInputRef = ref<InputInstance | null>(null)
+const seedInputNameRef = ref<InputInstance | null>(null)
+const extraBodyInputRef = ref<InputInstance | null>(null)
+const capabilitiesInputRef = ref<InputInstance | null>(null)
+const bindingsInputRef = ref<InputInstance | null>(null)
+
+const fieldInputRefs: Record<ImageToolFieldKey, typeof nameInputRef> = {
+  name: nameInputRef,
+  workflow_json: workflowJsonInputRef,
+  api_base_url: apiBaseUrlInputRef,
+  model: modelInputRef,
+  positiveNodeId: positiveNodeInputRef,
+  positiveInputName: positiveInputNameRef,
+  seedNodeId: seedNodeInputRef,
+  seedInputName: seedInputNameRef,
+  extra_body_json: extraBodyInputRef,
+  capabilities_json: capabilitiesInputRef,
+  bindings_json: bindingsInputRef,
+}
 
 const workflowForm = reactive({
   name: '',
@@ -73,44 +119,38 @@ const workflowForm = reactive({
   bindings_json: '{\n  "schema_version": 1,\n  "bindings": []\n}',
 })
 
+const serializeWorkflowForm = () => JSON.stringify({ ...workflowForm })
+const workflowDialogDirty = computed(
+  () =>
+    workflowDialogVisible.value &&
+    initialDialogSnapshot.value !== '' &&
+    serializeWorkflowForm() !== initialDialogSnapshot.value,
+)
 
-const jsonObjectValue = (content: string) => {
-  try {
-    const parsed = JSON.parse(content) as unknown
-    return parsed !== null && !Array.isArray(parsed) && typeof parsed === 'object'
-      ? (parsed as Record<string, unknown>)
-      : null
-  } catch {
-    return null
-  }
-}
-
-const isJsonObjectText = (content: string) => jsonObjectValue(content) !== null
-
+const isJsonObjectText = (content: string) => isJsonObjectString(content)
 
 const workflowJsonValid = computed(
-  () =>
-    workflowForm.workflow_json.trim().length > 0 && isJsonObjectText(workflowForm.workflow_json),
+  () => workflowForm.workflow_json.trim().length > 0 && isJsonObjectText(workflowForm.workflow_json),
 )
 const advancedJsonValid = computed(
   () =>
     isJsonObjectText(workflowForm.capabilities_json) &&
     isJsonObjectText(workflowForm.bindings_json),
 )
-const explicitBindings = computed(() => jsonObjectValue(workflowForm.bindings_json)?.bindings)
-const hasExplicitBindings = computed(() => Array.isArray(explicitBindings.value) && explicitBindings.value.length > 0)
+const explicitBindings = computed(() => parseJsonObjectValue(workflowForm.bindings_json)?.bindings)
+const hasExplicitBindings = computed(
+  () => Array.isArray(explicitBindings.value) && explicitBindings.value.length > 0,
+)
 /** 显式 binding 与后端一样优先，避免要求重复填写旧字段或用旧字段掩盖缺项。 */
-const hasBindingSource = (bindings: unknown, source: string) => Array.isArray(bindings) && bindings.some(binding =>
-  binding && typeof binding === 'object' && binding.source === source &&
-  typeof binding.node_id === 'string' && binding.node_id.trim() &&
-  typeof binding.input_name === 'string' && binding.input_name.trim())
-const promptMappingReady = computed(
-  () =>
-    bindingsJsonEdited.value && hasExplicitBindings.value
-      ? hasBindingSource(explicitBindings.value, 'prompt.positive')
-      : (workflowForm.positiveNodeId.trim().length > 0 &&
-          workflowForm.positiveInputName.trim().length > 0) ||
-        hasBindingSource(explicitBindings.value, 'prompt.positive'),
+const hasBindingSource = (bindings: unknown, source: string) =>
+  hasExplicitBindingSource(bindings, source)
+
+const promptMappingReady = computed(() =>
+  bindingsJsonEdited.value && hasExplicitBindings.value
+    ? hasBindingSource(explicitBindings.value, 'prompt.positive')
+    : (workflowForm.positiveNodeId.trim().length > 0 &&
+        workflowForm.positiveInputName.trim().length > 0) ||
+      hasBindingSource(explicitBindings.value, 'prompt.positive'),
 )
 const canParseWorkflowNodes = computed(
   () => workflowForm.provider === 'comfyui' && workflowJsonValid.value,
@@ -122,7 +162,11 @@ const canSaveWorkflow = computed(() => {
   if (workflowForm.provider === 'comfyui') {
     const seedFieldsMatch =
       Boolean(workflowForm.seedNodeId.trim()) === Boolean(workflowForm.seedInputName.trim())
-    return workflowJsonValid.value && promptMappingReady.value && (bindingsJsonEdited.value || seedFieldsMatch)
+    return (
+      workflowJsonValid.value &&
+      promptMappingReady.value &&
+      (bindingsJsonEdited.value || seedFieldsMatch)
+    )
   }
   return (
     workflowForm.api_base_url.trim().length > 0 &&
@@ -130,7 +174,6 @@ const canSaveWorkflow = computed(() => {
     (!workflowForm.extra_body_json.trim() || isJsonObjectText(workflowForm.extra_body_json))
   )
 })
-
 
 const resetWorkflowForm = () => {
   workflowForm.name = ''
@@ -158,6 +201,7 @@ const resetWorkflowForm = () => {
   workflowForm.capabilities_json = '{\n  "features": ["txt2img"],\n  "limits": {}\n}'
   workflowForm.bindings_json = '{\n  "schema_version": 1,\n  "bindings": []\n}'
   bindingsJsonEdited.value = false
+  invalidFieldKey.value = null
 }
 
 const parseWorkflowJson = (content: string) => {
@@ -373,10 +417,7 @@ const workflowPayload = () => ({
     t('imageGeneration.workflows.capabilities'),
   ),
   bindings: mergeStandardBindings(
-    parseConfigurationObject(
-      workflowForm.bindings_json,
-      t('imageGeneration.workflows.bindings'),
-    ),
+    parseConfigurationObject(workflowForm.bindings_json, t('imageGeneration.workflows.bindings')),
   ),
   comfy_base_url: workflowForm.comfy_base_url.trim() || null,
   workflow_json: workflowForm.workflow_json.trim() || null,
@@ -391,30 +432,30 @@ const workflowPayload = () => ({
   extra_body_json: workflowForm.extra_body_json.trim() || null,
 })
 
-const validateExtraBodyJson = () => {
+const formatExtraBodyJson = () => {
   const content = workflowForm.extra_body_json.trim()
-  if (!content) {
-    return true
-  }
-  try {
-    const parsed = JSON.parse(content) as unknown
-    if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
-      throw new Error('Extra body must be a JSON object.')
-    }
+  if (!content) return
+  const parsed = parseJsonObjectValue(content)
+  if (parsed !== null) {
     workflowForm.extra_body_json = JSON.stringify(parsed, null, 2)
-    return true
-  } catch {
-    ElMessage.warning(t('imageGeneration.errors.extraBodyJsonInvalid'))
-    return false
   }
 }
 
+const focusInvalidField = async (field: ImageToolFieldKey) => {
+  await nextTick()
+  const targetRef = fieldInputRefs[field]?.value
+  if (!targetRef) return
+  const rootEl = (targetRef as unknown as { $el?: HTMLElement }).$el
+  rootEl?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  targetRef.focus?.()
+}
 
 const openCreateWorkflow = () => {
   workflowDialogMode.value = 'create'
   editingWorkflowId.value = null
   resetWorkflowForm()
   workflowAdvancedSections.value = []
+  initialDialogSnapshot.value = serializeWorkflowForm()
   workflowDialogVisible.value = true
 }
 
@@ -448,11 +489,105 @@ const openEditWorkflow = (workflow: ImageGenerationTool) => {
   workflowForm.capabilities_json = JSON.stringify(workflow.capabilities, null, 2)
   workflowForm.bindings_json = JSON.stringify(workflow.bindings, null, 2)
   bindingsJsonEdited.value = false
+  invalidFieldKey.value = null
   workflowAdvancedSections.value = []
+  initialDialogSnapshot.value = serializeWorkflowForm()
   workflowDialogVisible.value = true
 }
 
-const saveWorkflow = async () => {
+const discardWorkflowDialog = () => {
+  initialDialogSnapshot.value = ''
+  invalidFieldKey.value = null
+  workflowDialogVisible.value = false
+}
+
+const requestCloseWorkflowDialog = async () => {
+  if (savingWorkflow.value) return
+  if (!workflowDialogDirty.value) {
+    discardWorkflowDialog()
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      t('imageGeneration.workflows.closeUnsavedConfirm'),
+      t('unsavedGuard.title'),
+      {
+        type: 'warning',
+        confirmButtonText: t('unsavedGuard.confirm'),
+        cancelButtonText: t('unsavedGuard.cancel'),
+        distinguishCancelAndClose: true,
+      },
+    )
+    discardWorkflowDialog()
+  } catch {
+    // 留在编辑窗继续编辑
+  }
+}
+
+const handleDialogBeforeClose = (done: () => void) => {
+  if (savingWorkflow.value) return
+  if (!workflowDialogDirty.value) {
+    initialDialogSnapshot.value = ''
+    invalidFieldKey.value = null
+    done()
+    return
+  }
+  void ElMessageBox.confirm(
+    t('imageGeneration.workflows.closeUnsavedConfirm'),
+    t('unsavedGuard.title'),
+    {
+      type: 'warning',
+      confirmButtonText: t('unsavedGuard.confirm'),
+      cancelButtonText: t('unsavedGuard.cancel'),
+      distinguishCancelAndClose: true,
+    },
+  )
+    .then(() => {
+      initialDialogSnapshot.value = ''
+      invalidFieldKey.value = null
+      done()
+    })
+    .catch(() => {
+      // 取消关闭
+    })
+}
+
+const saveWorkflow = async (): Promise<boolean> => {
+  if (savingWorkflow.value) return false
+  const issue = validateImageToolForm({
+    name: workflowForm.name,
+    provider: workflowForm.provider,
+    workflow_json: workflowForm.workflow_json,
+    positiveNodeId: workflowForm.positiveNodeId,
+    positiveInputName: workflowForm.positiveInputName,
+    seedNodeId: workflowForm.seedNodeId,
+    seedInputName: workflowForm.seedInputName,
+    api_base_url: workflowForm.api_base_url,
+    model: workflowForm.model,
+    extra_body_json: workflowForm.extra_body_json,
+    capabilities_json: workflowForm.capabilities_json,
+    bindings_json: workflowForm.bindings_json,
+    bindingsJsonEdited: bindingsJsonEdited.value,
+  })
+
+  if (issue) {
+    invalidFieldKey.value = issue.field
+    if (issue.section && !workflowAdvancedSections.value.includes(issue.section)) {
+      workflowAdvancedSections.value = [...workflowAdvancedSections.value, issue.section]
+    }
+    const message = issue.fieldLabelKey
+      ? t(issue.messageKey, { field: t(issue.fieldLabelKey) })
+      : t(issue.messageKey)
+    ElMessage.warning(message)
+    await focusInvalidField(issue.field)
+    return false
+  }
+
+  invalidFieldKey.value = null
+  if (workflowForm.provider === 'openai_images_compatible') {
+    formatExtraBodyJson()
+  }
+
   let payload: ReturnType<typeof workflowPayload>
   try {
     payload = workflowPayload()
@@ -460,29 +595,9 @@ const saveWorkflow = async () => {
     ElMessage.warning(
       error instanceof Error ? error.message : t('imageGeneration.errors.configurationJsonInvalid'),
     )
-    return
+    return false
   }
-  if (!payload.name) {
-    ElMessage.warning(t('imageGeneration.errors.emptyWorkflow'))
-    return
-  }
-  if (
-    payload.provider === 'comfyui' &&
-    (!payload.workflow_json || !hasBindingSource(payload.bindings.bindings, 'prompt.positive'))
-  ) {
-    ElMessage.warning(t('imageGeneration.errors.emptyWorkflow'))
-    return
-  }
-  if (
-    payload.provider === 'openai_images_compatible' &&
-    (!payload.api_base_url || !payload.model)
-  ) {
-    ElMessage.warning(t('imageGeneration.errors.emptyTool'))
-    return
-  }
-  if (payload.provider === 'openai_images_compatible' && !validateExtraBodyJson()) {
-    return
-  }
+
   savingWorkflow.value = true
   try {
     if (workflowDialogMode.value === 'create' || editingWorkflowId.value === null) {
@@ -490,11 +605,14 @@ const saveWorkflow = async () => {
     } else {
       await updateImageGenerationTool(editingWorkflowId.value, payload)
     }
+    initialDialogSnapshot.value = ''
     workflowDialogVisible.value = false
     await loadWorkflows()
     ElMessage.success(t('imageGeneration.messages.workflowSaved'))
-  } catch {
-    ElMessage.error(t('imageGeneration.errors.saveWorkflowFailed'))
+    return true
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.saveWorkflowFailed')))
+    return false
   } finally {
     savingWorkflow.value = false
   }
@@ -512,74 +630,100 @@ const removeWorkflow = async (workflow: ImageGenerationTool) => {
     ElMessage.success(t('imageGeneration.messages.workflowDeleted'))
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') {
-      ElMessage.error(t('imageGeneration.errors.deleteWorkflowFailed'))
+      ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.deleteWorkflowFailed')))
     }
   }
 }
 
+watch(workflowDialogDirty, (dirty) => {
+  emit('dirty-change', dirty)
+})
 
 onMounted(async () => {
   loading.value = true
-  try { await loadWorkflows() }
-  catch (error) { ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.loadFailed'))) }
-  finally { loading.value = false }
+  try {
+    await loadWorkflows()
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.loadFailed')))
+  } finally {
+    loading.value = false
+  }
+})
+
+onBeforeUnmount(() => {
+  if (workflowDialogDirty.value) {
+    emit('dirty-change', false)
+  }
+})
+
+defineExpose({
+  isDirty: workflowDialogDirty,
+  save: saveWorkflow,
+  discard: discardWorkflowDialog,
 })
 </script>
 
 <template>
   <div v-loading="loading" class="image-tool-manager">
-      <section class="panel workflow-panel">
-        <header class="panel-header">
-          <div>
-            <div class="title-with-info"><h2>{{ t('imageGeneration.workflows.title') }}</h2><InfoTip :content="t('imageGeneration.workflows.description')" :label="t('imageGeneration.workflows.title')" /></div>
+    <section class="sheet workflow-panel">
+      <header class="panel-header">
+        <div class="panel-header__copy">
+          <div class="panel-header__title-row">
+            <h2>{{ t('imageGeneration.workflows.title') }}</h2>
+            <span v-if="workflows.length > 0" class="count-pill tabular">
+              {{ workflows.length }}
+            </span>
           </div>
-          <el-button type="primary" plain :icon="Plus" @click="openCreateWorkflow">
-            {{ t('imageGeneration.actions.addWorkflow') }}
-          </el-button>
-        </header>
+          <p>{{ t('imageGeneration.workflows.description') }}</p>
+        </div>
+        <el-button type="primary" plain :icon="Plus" @click="openCreateWorkflow">
+          {{ t('imageGeneration.actions.addWorkflow') }}
+        </el-button>
+      </header>
 
-        <div class="workflow-list">
-          <article v-for="workflow in workflows" :key="workflow.id" class="workflow-item">
-            <div>
-              <div class="workflow-item__title">
-                <strong>{{ workflow.name }}</strong>
-                <el-tag size="small" effect="plain">{{ providerLabel(workflow.provider) }}</el-tag>
-              </div>
-              <el-tag v-if="workflow.is_default" type="success" effect="plain">
+      <div class="workflow-list">
+        <article v-for="workflow in workflows" :key="workflow.id" class="workflow-item">
+          <div class="workflow-item__info">
+            <div class="workflow-item__title">
+              <strong>{{ workflow.name }}</strong>
+              <el-tag size="small" effect="plain">{{ providerLabel(workflow.provider) }}</el-tag>
+              <el-tag v-if="workflow.is_default" type="success" size="small" effect="plain">
                 {{ t('imageGeneration.workflows.default') }}
               </el-tag>
-              <el-tag type="primary" effect="plain">
+              <el-tag type="primary" size="small" effect="plain">
                 {{ t(`imageSpecs.promptTypes.${workflow.prompt_type}`) }}
               </el-tag>
-              <p v-if="workflow.description">{{ workflow.description }}</p>
             </div>
-            <div class="workflow-actions">
-              <el-button link type="primary" :icon="EditPen" @click="openEditWorkflow(workflow)">
-                {{ t('projects.edit') }}
-              </el-button>
-              <el-dropdown trigger="click">
-                <el-button link :icon="MoreFilled" :aria-label="t('imageGeneration.actions.more')" />
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item :icon="Delete" @click="removeWorkflow(workflow)">
-                      {{ t('imageGeneration.actions.deleteWorkflow') }}
-                    </el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
-            </div>
-          </article>
-          <el-empty
-            v-if="workflows.length === 0"
-            :description="t('imageGeneration.workflows.empty')"
-          />
-        </div>
-      </section>
+            <p v-if="workflow.description">{{ workflow.description }}</p>
+          </div>
+          <div class="workflow-actions">
+            <el-button link type="primary" :icon="EditPen" @click="openEditWorkflow(workflow)">
+              {{ t('projects.edit') }}
+            </el-button>
+            <el-dropdown trigger="click">
+              <el-button link :icon="MoreFilled" :aria-label="t('imageGeneration.actions.more')" />
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item :icon="Delete" @click="removeWorkflow(workflow)">
+                    {{ t('imageGeneration.actions.deleteWorkflow') }}
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </article>
+        <el-empty
+          v-if="workflows.length === 0"
+          :description="t('imageGeneration.workflows.empty')"
+        />
+      </div>
+    </section>
 
     <el-dialog
       v-if="workflowDialogVisible"
       v-model="workflowDialogVisible"
       destroy-on-close
+      :before-close="handleDialogBeforeClose"
       :title="t('imageGeneration.workflows.editorTitle')"
       width="min(920px, 94vw)"
     >
@@ -588,8 +732,10 @@ onMounted(async () => {
         <div class="workflow-form-grid">
           <el-form-item :label="t('imageGeneration.workflows.name')" required>
             <el-input
+              ref="nameInputRef"
               v-model="workflowForm.name"
               :aria-label="t('imageGeneration.workflows.name')"
+              :aria-invalid="invalidFieldKey === 'name'"
             />
           </el-form-item>
           <el-form-item :label="t('imageGeneration.workflows.kind')">
@@ -623,7 +769,10 @@ onMounted(async () => {
         <el-form-item :label="t('imageGeneration.workflows.descriptionLabel')">
           <el-input v-model="workflowForm.description" />
         </el-form-item>
-        <ReferenceToolConfiguration v-model="workflowForm.capabilities_json" :provider="workflowForm.provider" />
+        <ReferenceToolConfiguration
+          v-model="workflowForm.capabilities_json"
+          :provider="workflowForm.provider"
+        />
 
         <template v-if="workflowForm.provider === 'comfyui'">
           <h3 class="workflow-section-title">
@@ -632,6 +781,7 @@ onMounted(async () => {
           <el-form-item :label="t('imageGeneration.workflows.comfyBaseUrl')">
             <el-input
               v-model="workflowForm.comfy_base_url"
+              :spellcheck="false"
               :placeholder="t('imageGeneration.workflows.comfyBaseUrlPlaceholder')"
             />
           </el-form-item>
@@ -645,7 +795,7 @@ onMounted(async () => {
                 :on-change="handleWorkflowFileChange"
                 class="workflow-upload"
               >
-                <el-icon class="workflow-upload__icon"><UploadFilled /></el-icon>
+                <el-icon class="workflow-upload__icon" aria-hidden="true"><UploadFilled /></el-icon>
                 <div class="workflow-upload__text">
                   {{ t('imageGeneration.workflows.uploadHint') }}
                 </div>
@@ -659,11 +809,14 @@ onMounted(async () => {
               </el-button>
             </div>
             <el-input
+              ref="workflowJsonInputRef"
               v-model="workflowForm.workflow_json"
               type="textarea"
               :rows="12"
               resize="none"
+              :spellcheck="false"
               :aria-label="t('imageGeneration.workflows.workflowJson')"
+              :aria-invalid="invalidFieldKey === 'workflow_json'"
             />
             <p class="json-validation" :class="{ 'json-validation--invalid': !workflowJsonValid }">
               {{
@@ -682,18 +835,32 @@ onMounted(async () => {
           <div class="workflow-node-grid">
             <el-form-item :label="t('imageGeneration.workflows.apiBaseUrl')" required>
               <el-input
+                ref="apiBaseUrlInputRef"
                 v-model="workflowForm.api_base_url"
+                :spellcheck="false"
+                :aria-invalid="invalidFieldKey === 'api_base_url'"
                 placeholder="https://api.example.com/v1"
               />
             </el-form-item>
             <el-form-item :label="t('imageGeneration.workflows.endpointPath')">
-              <el-input v-model="workflowForm.endpoint_path" />
+              <el-input v-model="workflowForm.endpoint_path" :spellcheck="false" />
             </el-form-item>
             <el-form-item :label="t('imageGeneration.workflows.model')" required>
-              <el-input v-model="workflowForm.model" />
+              <el-input
+                ref="modelInputRef"
+                v-model="workflowForm.model"
+                :spellcheck="false"
+                :aria-invalid="invalidFieldKey === 'model'"
+              />
             </el-form-item>
             <el-form-item :label="t('imageGeneration.workflows.apiKey')">
-              <el-input v-model="workflowForm.api_key" type="password" show-password />
+              <el-input
+                v-model="workflowForm.api_key"
+                type="password"
+                show-password
+                autocomplete="off"
+                :spellcheck="false"
+              />
             </el-form-item>
           </div>
         </template>
@@ -715,25 +882,45 @@ onMounted(async () => {
                 :label="t('imageGeneration.workflows.positiveNode')"
                 :required="!bindingsJsonEdited"
               >
-                <el-input v-model="workflowForm.positiveNodeId" />
+                <el-input
+                  ref="positiveNodeInputRef"
+                  v-model="workflowForm.positiveNodeId"
+                  :spellcheck="false"
+                  :aria-invalid="invalidFieldKey === 'positiveNodeId'"
+                />
               </el-form-item>
               <el-form-item
                 :label="t('imageGeneration.workflows.positiveInput')"
                 :required="!bindingsJsonEdited"
               >
-                <el-input v-model="workflowForm.positiveInputName" />
+                <el-input
+                  ref="positiveInputNameRef"
+                  v-model="workflowForm.positiveInputName"
+                  :spellcheck="false"
+                  :aria-invalid="invalidFieldKey === 'positiveInputName'"
+                />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.negativeNode')">
-                <el-input v-model="workflowForm.negativeNodeId" />
+                <el-input v-model="workflowForm.negativeNodeId" :spellcheck="false" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.negativeInput')">
-                <el-input v-model="workflowForm.negativeInputName" />
+                <el-input v-model="workflowForm.negativeInputName" :spellcheck="false" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.seedNode')">
-                <el-input v-model="workflowForm.seedNodeId" />
+                <el-input
+                  ref="seedNodeInputRef"
+                  v-model="workflowForm.seedNodeId"
+                  :spellcheck="false"
+                  :aria-invalid="invalidFieldKey === 'seedNodeId'"
+                />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.seedInput')">
-                <el-input v-model="workflowForm.seedInputName" />
+                <el-input
+                  ref="seedInputNameRef"
+                  v-model="workflowForm.seedInputName"
+                  :spellcheck="false"
+                  :aria-invalid="invalidFieldKey === 'seedInputName'"
+                />
               </el-form-item>
             </div>
           </el-collapse-item>
@@ -745,7 +932,11 @@ onMounted(async () => {
           >
             <div class="workflow-node-grid">
               <el-form-item :label="t('imageGeneration.workflows.size')">
-                <el-input v-model="workflowForm.size" placeholder="1024x1024" />
+                <el-input
+                  v-model="workflowForm.size"
+                  :spellcheck="false"
+                  placeholder="1024x1024"
+                />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.responseFormat')">
                 <el-select v-model="workflowForm.response_format" allow-create filterable>
@@ -754,18 +945,21 @@ onMounted(async () => {
                 </el-select>
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.seedFieldName')">
-                <el-input v-model="workflowForm.seed_field_name" />
+                <el-input v-model="workflowForm.seed_field_name" :spellcheck="false" />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.negativePromptFieldName')">
-                <el-input v-model="workflowForm.negative_prompt_field_name" />
+                <el-input v-model="workflowForm.negative_prompt_field_name" :spellcheck="false" />
               </el-form-item>
             </div>
             <el-form-item :label="t('imageGeneration.workflows.extraBodyJson')">
               <el-input
+                ref="extraBodyInputRef"
                 v-model="workflowForm.extra_body_json"
                 type="textarea"
                 :rows="7"
                 resize="none"
+                :spellcheck="false"
+                :aria-invalid="invalidFieldKey === 'extra_body_json'"
               />
               <p
                 v-if="workflowForm.extra_body_json.trim()"
@@ -787,14 +981,17 @@ onMounted(async () => {
             name="structured-json"
             :title="t('imageGeneration.workflows.advancedSection')"
           >
-            <template #title><span class="field-with-info">{{ t('imageGeneration.workflows.advancedSection') }}<InfoTip :content="t('imageGeneration.workflows.advancedHint')" :label="t('imageGeneration.workflows.advancedSection')" /></span></template>
+            <p class="workflow-section-hint">{{ t('imageGeneration.workflows.advancedHint') }}</p>
             <div class="workflow-structured-grid">
               <el-form-item :label="t('imageGeneration.workflows.capabilities')">
                 <el-input
+                  ref="capabilitiesInputRef"
                   v-model="workflowForm.capabilities_json"
                   type="textarea"
                   :rows="8"
                   resize="none"
+                  :spellcheck="false"
+                  :aria-invalid="invalidFieldKey === 'capabilities_json'"
                 />
                 <p
                   class="json-validation"
@@ -811,10 +1008,13 @@ onMounted(async () => {
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.bindings')">
                 <el-input
+                  ref="bindingsInputRef"
                   v-model="workflowForm.bindings_json"
                   type="textarea"
                   :rows="8"
                   resize="none"
+                  :spellcheck="false"
+                  :aria-invalid="invalidFieldKey === 'bindings_json'"
                   @input="bindingsJsonEdited = true"
                 />
                 <p
@@ -843,11 +1043,13 @@ onMounted(async () => {
         />
       </el-form>
       <template #footer>
-        <el-button @click="workflowDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="savingWorkflow" @click="requestCloseWorkflowDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :loading="savingWorkflow"
-          :disabled="!canSaveWorkflow"
+          :disabled="savingWorkflow"
           @click="saveWorkflow"
         >
           {{ t('projects.save') }}
@@ -858,33 +1060,182 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.image-tool-manager { min-width: 0; }
-.workflow-panel { padding: 20px; }
-.panel-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
-.panel-header h2 { margin: 0; font-size: 18px; }
-.panel-header p { margin: 6px 0 0; color: var(--c-ink-muted); font-size: 13px; line-height: 1.6; }
-.workflow-list { display: grid; gap: 12px; margin-top: 18px; }
-.workflow-item { display: flex; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--c-border); border-radius: 8px; }
-.workflow-item p { margin: 6px 0 0; color: var(--c-ink-muted); }
-.workflow-item__title, .workflow-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.workflow-form-grid, .workflow-node-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.workflow-structured-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.workflow-json-tools { display: grid; gap: 12px; width: 100%; }
-.workflow-section-title { margin: 20px 0 14px; color: var(--c-ink-primary); font-size: 15px; }
-.workflow-section-title:first-child { margin-top: 0; }
-.workflow-advanced { margin-top: 18px; border: 1px solid var(--c-border); border-radius: 8px; }
-.workflow-advanced :deep(.el-collapse-item__header) { padding: 0 14px; }
-.workflow-advanced :deep(.el-collapse-item__content) { padding: 14px; }
-.workflow-form-status { margin-top: 16px; }
-.json-validation { width: 100%; margin: 6px 0 0; color: var(--el-color-success); font-size: 12px; }
-.json-validation--invalid { color: var(--el-color-danger); }
-.workflow-upload { width: 100%; }
-.workflow-upload__icon { margin-bottom: 10px; color: var(--c-ink-muted); font-size: 36px; }
-.workflow-upload__text { color: var(--c-ink-muted); font-size: 13px; }
-@media (max-width: 760px) {
-  .workflow-panel { padding: 16px; }
-  .panel-header { flex-wrap: wrap; }
-  .workflow-form-grid, .workflow-node-grid, .workflow-structured-grid { grid-template-columns: 1fr; }
-  .workflow-item { flex-wrap: wrap; }
+.image-tool-manager {
+  min-width: 0;
+}
+
+.workflow-panel {
+  padding: 20px 24px;
+}
+
+.panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.panel-header__copy {
+  min-width: 0;
+}
+
+.panel-header__title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.panel-header h2 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.panel-header p {
+  margin: 4px 0 0;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.workflow-list {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.workflow-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+}
+
+.workflow-item__info {
+  min-width: 0;
+}
+
+.workflow-item p {
+  margin: 6px 0 0;
+  color: var(--c-ink-muted);
+  font-size: 13px;
+}
+
+.workflow-item__title,
+.workflow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.workflow-form-grid,
+.workflow-node-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.workflow-structured-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.workflow-json-tools {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.workflow-section-title {
+  margin: 20px 0 12px;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.workflow-section-title:first-child {
+  margin-top: 0;
+}
+
+.workflow-section-hint {
+  margin: 0 0 12px;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.workflow-advanced {
+  margin-top: 16px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+}
+
+.workflow-advanced :deep(.el-collapse-item__header) {
+  padding: 0 14px;
+  font-weight: 600;
+  color: var(--c-ink-primary);
+}
+
+.workflow-advanced :deep(.el-collapse-item__content) {
+  padding: 14px;
+}
+
+.workflow-form-status {
+  margin-top: 16px;
+}
+
+.json-validation {
+  width: 100%;
+  margin: 6px 0 0;
+  color: var(--c-job-succeeded-fg);
+  font-size: 12px;
+}
+
+.json-validation--invalid {
+  color: var(--c-job-failed-fg);
+}
+
+.workflow-upload {
+  width: 100%;
+}
+
+.workflow-upload__icon {
+  margin-bottom: 10px;
+  color: var(--c-ink-muted);
+  font-size: 32px;
+}
+
+.workflow-upload__text {
+  color: var(--c-ink-muted);
+  font-size: 13px;
+}
+
+@media (max-width: 767.98px) {
+  .workflow-panel {
+    padding: 16px;
+  }
+
+  .panel-header {
+    flex-wrap: wrap;
+  }
+
+  .workflow-form-grid,
+  .workflow-node-grid,
+  .workflow-structured-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .workflow-item {
+    flex-wrap: wrap;
+  }
 }
 </style>

@@ -281,6 +281,7 @@ const harness = (kind = 'image', query = {}) => {
     '@/components/workspace/WorkflowReadiness.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},
+    '@/components/settings/settingsUi': srcLoader.load('components/settings/settingsUi.ts'),
   }
   const runtime = new Module(sourcePath, module)
   runtime.filename = sourcePath

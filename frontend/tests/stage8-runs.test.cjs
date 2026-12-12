@@ -335,7 +335,31 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
       'vue-router': { useRoute: () => ({ query: { project_id: '1' } }), useRouter: () => ({ replace: async () => {} }) },
       '@/components/outline/ConversationPanel.vue': {},
       '@/components/outline/OutlinePanel.vue': {},
-      '@/components/workspace/WorkflowReadiness.vue': {},
+      '@/components/outline/outlineUi': loader.load('components/outline/outlineUi.ts'),
+      '@/components/jobs/JobInlineBanner.vue': {},
+      '@/components/layout/ProjectManagerDialog.vue': {},
+      '@/components/workspace/EmptyGuidance.vue': {},
+      '@/components/workspace/StageStatusStrip.vue': {},
+      '@/components/workspace/WorkspaceContextBar.vue': {},
+      '@/api/settings': {
+        listLLMConfigs: async () => ({
+          items: [
+            {
+              id: 1,
+              name: 'Default',
+              provider: 'deepseek',
+              base_url: '',
+              model_names: ['deepseek-chat'],
+              default_model: 'deepseek-chat',
+              api_key: 'sk-test',
+              api_key_set: true,
+              is_active: true,
+              updated_at: '2026-12-12T00:00:00Z',
+            },
+          ],
+          active_config_id: 1,
+        }),
+      },
       '@/api/errors': { ApiError: Error, apiErrorMessage: (e, _t, fb) => e?.code || e?.message || fb },
       '@/api/outline': {
         resolveOutlineSession: async () => ({
