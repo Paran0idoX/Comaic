@@ -12,6 +12,7 @@ from backend.models.comic import (CharacterReferenceGenerationTask, OutfitVarian
 from backend.models.enums import (ApprovalStatus, GenerationMode, GenerationRunStatus,
     ImageGenerationProvider, ReferenceImageTransport, ReferencePurpose, ReferenceSourceMode, VisualAssetRole,
     VisualAssetSource, VisualEntityType, WorkflowCapability)
+from backend.models.reference_selection import reference_selection_slots
 from backend.repositories.visual_bible_repository import VisualBibleRepository
 from backend.services.character_reference_service import CharacterReferenceService, MAX_PROMPT_LENGTH
 from backend.services.reference_catalog import REFERENCE_CATALOG
@@ -218,9 +219,12 @@ class ReferenceImageService(CharacterReferenceService):
         """整批验证并冻结任务；失败全部回滚，提交后由现有后台队列串行执行。"""
         if not items or len(items) > 100:
             raise AppError("reference.batch_invalid", status_code=422)
-        identities = [(item.get("entity_type"), item.get("entity_id"), item.get("reference_subject_id")) for item in items]
-        if len(set(identities)) != len(identities):
-            raise AppError("reference.batch_duplicate", status_code=422)
+        slots = set()
+        for item in items:
+            selected = reference_selection_slots(**item)
+            if slots.intersection(selected):
+                raise AppError("reference.batch_duplicate", status_code=422)
+            slots.update(selected)
         try:
             tasks = [self.create_reference_task(project_id=project_id, commit=False, **item) for item in items]
             self.repository.session.commit()

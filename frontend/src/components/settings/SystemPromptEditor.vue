@@ -43,6 +43,7 @@ const save = async (content: string | null) => {
   <div class="prompt-editor">
     <header class="prompt-editor__heading">
       <div class="prompt-editor__breadcrumb">{{ path.join(' / ') }}</div>
+      <p v-if="configId === undefined && item.key === 'script_supervisor'">{{ t('reviewRules.promptHint') }}</p>
       <div class="prompt-editor__title-row">
         <h3>{{ title }}</h3>
         <span class="prompt-editor__status" :class="{ 'prompt-editor__status--custom': item.is_overridden }">

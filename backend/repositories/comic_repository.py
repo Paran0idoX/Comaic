@@ -238,7 +238,7 @@ class ComicRepository:
 
         settings = self.session.get(AppSettings, 1)
         if settings is None:
-            settings = AppSettings(id=1, script_section_max_concurrency=3)
+            settings = AppSettings(id=1, script_section_max_concurrency=10)
             self.session.add(settings)
             self.session.commit()
             self.session.refresh(settings)

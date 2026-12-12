@@ -25,13 +25,13 @@ msgstr "This batch is still processing a page. Wait for the current page to fini
 
 msgid "image_generation.batch_recovery_unavailable"
 msgstr ""
-"The original image request status could not be confirmed. It was preserved. Check the image "
-"service and its history before continuing."
+"The original image request status could not be confirmed. It was preserved. Check the image service and its history "
+"before continuing."
 
 msgid "image_generation.batch_recovery_unsupported"
 msgstr ""
-"This image service cannot query submitted requests, so automatic continuation is unavailable. "
-"Check the original request result first."
+"This image service cannot query submitted requests, so automatic continuation is unavailable. Check the original "
+"request result first."
 
 msgid "image_generation.batch_configuration_mismatch"
 msgstr "The tool, mode, seed strategy, and candidate count cannot change while continuing a batch."
@@ -217,9 +217,7 @@ msgid "reference.auto.text_only_no_face"
 msgstr "No approved face reference is available. This request uses text only."
 
 msgid "image_spec.continuity_timeout"
-msgstr ""
-"Continuity extraction exceeded the {seconds}-second total limit. Compilation stopped; please "
-"retry."
+msgstr "Continuity extraction exceeded the {seconds}-second total limit. Compilation stopped; please retry."
 
 msgid "reference.size_invalid"
 msgstr "Reference dimensions must be multiples of 32 between 256 and 2048 pixels, for selected roles only."
@@ -232,8 +230,8 @@ msgstr "The generated dimensions differ from the requested size. Check the tool'
 
 msgid "outline.characters_invalid"
 msgstr ""
-"Character extraction did not pass entity classification and settings validation. This outline "
-"update was not saved. Please try again."
+"Character extraction did not pass entity classification and settings validation. This outline update was not saved. "
+"Please try again."
 
 msgid "visual.configuration_delete_requires_draft"
 msgstr "Only drafts can be deleted. Keep approved or archived versions in the archive."
@@ -242,10 +240,10 @@ msgid "visual.configuration_deleted"
 msgstr "This setting draft was deleted and its status cannot be changed."
 
 msgid "reference.batch_invalid"
-msgstr "Select between 1 and 100 reference subjects."
+msgstr "Select between 1 and 100 reference tasks. Each character outfit counts separately."
 
 msgid "reference.batch_duplicate"
-msgstr "Each subject can only be selected once per batch."
+msgstr "A subject, outfit and purpose can only be selected once per batch; face references are shared by the character."
 
 msgid "reference.profile_model_missing"
 msgstr "Configure a valid language model and API key in Settings before preparing a visual summary."
@@ -273,8 +271,8 @@ msgstr "The source or extraction format changed; the visual summary was rebuilt.
 
 msgid "image_spec.continuity_retired"
 msgstr ""
-"Cross-page continuity event editing is retired. Update the page script or visual settings and "
-"prepare prompts again. Historical records remain available."
+"Cross-page continuity event editing is retired. Update the page script or visual settings and prepare prompts again. "
+"Historical records remain available."
 
 msgid "visual.configuration_apply_target_invalid"
 msgstr "The application target does not match these settings. Reopen the editor."
@@ -305,3 +303,63 @@ msgstr "Task system prompts cannot be empty."
 
 msgid "settings.prompt_model_invalid"
 msgstr "Select a model in the current API configuration."
+
+msgid "jev.key_missing"
+msgstr "Configure a Jev API key in API settings first."
+
+msgid "jev.config_invalid"
+msgstr "Invalid Jev configuration. Check the base URL, model, key and threshold."
+
+msgid "jev.authentication_failed"
+msgstr "Jev authentication failed. Check the API key."
+
+msgid "jev.rate_limited"
+msgstr "Jev rate limit reached. Try again later."
+
+msgid "jev.timeout"
+msgstr "Jev request timed out. Try again later."
+
+msgid "jev.connection_failed"
+msgstr "Cannot connect to Jev. Check the base URL and network."
+
+msgid "jev.request_invalid"
+msgstr "Invalid Jev request. Check the model and input configuration."
+
+msgid "jev.response_invalid"
+msgstr "Jev returned incomplete or invalid decisions."
+
+msgid "jev.service_unavailable"
+msgstr "Jev is temporarily unavailable. Try again later."
+
+msgid "jev.sdk_unavailable"
+msgstr "Jev LangChain integration is unavailable. Install the backend dependencies."
+
+msgid "script.review.jev_passed"
+msgstr "All enabled rules met the automatic pass threshold."
+
+msgid "script.rules_invalid"
+msgstr "Invalid review rules. Check criteria, IDs and built-in rule coverage."
+
+msgid "script.trial.page_not_found"
+msgstr "The trial page no longer exists. Select another page."
+
+msgid "script.trial.context_missing"
+msgstr "This page lacks its original outline or locked section context."
+
+msgid "script.trial.structure_invalid"
+msgstr "Page structure or bindings are invalid. Correct them before reviewing."
+
+msgid "script.review.semantic_disabled"
+msgstr "Semantic review is disabled; structural validation passed."
+
+msgid "script.review.llm_passed"
+msgstr "Enabled rules passed review."
+
+msgid "script.review.llm_blocked"
+msgstr "A clear violation of an enabled rule was found."
+
+msgid "script.review.llm_uncertain"
+msgstr "No clear violation found; some rules have insufficient evidence."
+
+msgid "script.review.response_invalid"
+msgstr "The review failed rule coverage or source evidence validation. Please retry."

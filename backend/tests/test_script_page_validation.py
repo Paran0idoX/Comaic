@@ -283,10 +283,10 @@ async def test_single_page_generation_saves_supervisor_passed_status(monkeypatch
     }
 
     monkeypatch.setattr(
-        "backend.services.script_service.PageScriptWriterAgent", lambda: Writer()
+        "backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: Writer()
     )
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent", lambda: Supervisor()
+        "backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor()
     )
     monkeypatch.setattr(
         service,

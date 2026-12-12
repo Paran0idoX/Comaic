@@ -411,3 +411,47 @@ Comaic 目前是 MVP 版本，核心链路已经跑通，但仍适合继续扩�
 在 `frontend/` 运行 `node --test tests/*.test.cjs`，覆盖流式事件的项目隔离、精确任务定位、离页状态刷新和准备条件。可在项目根目录运行 `python -B frontend/tests/mock_workspace_api.py --port 8000`，配合前端开发服务器检查 1280×720、1440×900 与窄屏布局。该 mock 使用内存测试数据并模拟参考图任务，不调用真实生成服务、不读取真实数据库；退出进程即丢弃上传和修改。主操作放在页面顶部，技术选项默认折叠；后台任务会在打开时刷新并显示更新时间，旧记录缺少定位信息时打开所属项目任务列表。
 
 设置页新增“系统提示词”树：API 组 → 模型 → 全局 SystemPrompt，以及大纲生成、脚本生成和 Shot 生成的任务提示词。各层可展开/折叠，叶节点支持编辑、保存、查看默认模板和恢复默认。模型全局提示词与任务提示词通过统一请求入口组合一次，不进入会话记忆；保存空全局文本可关闭注入。覆盖保存在本地 SQLite，Markdown 默认文件不改写，后续新建的 Agent/模型调用才读取新设置。现有 Shot preset 保留兼容，设置中的 Shot 覆盖优先；恢复默认也将旧默认 preset 恢复为 Markdown 内容。
+
+### LangChain 与 LangSmith 接入 Jev
+
+Jev 使用官方 `langchain-typesafe==0.0.1a3` 的异步 `TypeSafeClassifier`，继续支持 Choice、Noul、Score 三类决策，并保留原始响应严格校验、十秒总时限、最多一次重试以及逐页 LLM 回退。安装 `backend/requirements.txt` 会包含兼容的 LangChain Core 和 LangSmith。
+
+LangSmith 追踪可选，`backend/.env.example` 默认关闭。在被 Git 忽略的本机 `.env` 中配置后重启后端：
+
+```env
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=your-langsmith-api-key
+LANGSMITH_PROJECT=comaic
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+# LANGSMITH_WORKSPACE_ID=your-workspace-id
+```
+
+按工作区所在区域调整 endpoint；组织 Key 需要时填写 workspace ID。Jev Key 仍只从「设置 → API 设置」的本地 SQLite 配置读取，与 LangSmith Key 独立。
+
+追踪树按 `script_supervisor.review_section` → `script_supervisor.review_page` → `jev.evaluate` → `TypeSafeClassifier` 展示分段、页面及逐规则请求。Jev 调用记录页码、分段、规则、模型和 token 用量；必要的 LLM 复审归入同一页面。测试连接也有 `jev.evaluate` 追踪，调用方可通过 `JevClient.evaluate(..., config=...)` 传入 LangChain callbacks、tags 和 metadata。Agent 实例、落库回调与 Jev 凭据不会进入追踪输入。
+
+开启追踪会将剧情、脚本及判断结果发送到所选 LangSmith 项目；无需上传时关闭追踪。Key 和本地追踪导出不应进入 Git。自动化测试只使用模拟传输和本地追踪树。
+
+参考官方 [TypeSafe 接入文档](https://docs.langchain.com/oss/python/integrations/providers/typesafe)与 [LangSmith 追踪文档](https://docs.langchain.com/langsmith/trace-with-langchain)。
+
+### 可配置脚本监督规则
+
+「设置 → 生成设置 → 脚本生成与审查并发数」默认 10，范围 1–20，已有保存值保留。生成与审查各自使用此分段上限，初稿全部写完即释放生成名额，再等待审查名额；修订重新领取生成名额，段内仍按页码串行写作。已有脚本复审也按分段并发，不调用 Writer。配置在每次运行开始时读取并冻结。
+
+「设置 → 脚本监督规则」同时提供“启用 Jev 脚本监督”和“自动通过阈值”，阈值支持 0–1，当前值不会因界面调整而改变。Jev Base URL、模型版本、API Key 和测试连接保留在「设置 → API 设置」。两处仅保存各自字段，避免旧表单互相覆盖；清空 Key 仍同时关闭 Jev 初筛。
+
+在「设置 → 脚本监督规则」维护全局规则。八项内置检查可编辑判定标准、允许/违规示例和开关；附加规则可添加、关闭或删除。每项可选择 Jev 所需上下文，本页完整脚本固定提供，其余按剧情、实际绑定和整段设定分类勾选；提供全选和仅本页。恢复单项默认同时恢复文本与上下文，保留开关；附加规则初始全选。旧配置缺少上下文字段时保留完整上下文，旧客户端保存时省略字段保留当前选择。Supervisor 系统提示词负责角色、审查方法和输出，具体标准由规则列表统一维护。
+
+每页每条启用规则独立请求 Jev，同次运行全部分段共享最多 50 个请求名额。每页初筛完成后即可按需转交逐页并发 LLM，无须等待其它页；LLM 请求名额在同次运行共享，上限 150。LLM 保留完整大纲、分段规划和视觉设定，只读取目标页脚本。通过结果即时保存，并按规范化输入、规则和提示词指纹在本次运行复用；修订只复审未通过页或输入变化的通过页，不持久化缓存。标准与示例原样进入结构化 Choice 选项，不重复发送规则列表，重叠设定去重，人物基准与分段造型分开。上下文选择只影响 Jev；仅所有规则明确通过且达到当前阈值才自动通过，缺失材料、超过 32,000 UTF-8 字节保护上限或调用失败不会截断后通过。
+
+同一次运行的 Writer 和所有 Supervisor 共用规则快照。设置修改只影响新运行；暂停后继续使用当时的新配置，已通过页面不会自动重审。全部规则关闭时，只执行现有结构校验，时间线显示监督来源为结构校验，生成仍调用 Writer。
+
+生成与监督的语义标准统一来自启用规则。Writer 的默认提示词和字段说明保留输出结构、页码及锁定引用协议；已保存的自定义 Writer 提示词原文保留，运行时仅移除与已知旧默认模板完全匹配的标准行。人物固定身份、分段基础造型、剧情参考与本页实际状态分别解释，缺失字段表示未提供。监督 LLM 使用独立配置快照，不注入模型全局创作提示词；可配置的监督任务提示词继续生效，Writer 和其它生成调用沿用全局提示词。
+
+生产复审与只读试审使用同一逐规则协议：`pass` 表示依据充分且满足规则，`blocked` 表示明确违规，`uncertain` 表示必要依据不足或无法消除歧义。明确违规须提供事实文档的 JSON Pointer、原文引用和最小修订建议；后端校验规则覆盖、路径及引用后才派生页级结论。只有 `blocked` 触发 Writer 修订；`uncertain` 显示“依据不足”，兼容的 `passed=true` 表示未发现明确违规，不代表已确认满足所有标准。Jev 的自动通过条件与阈值保持不变。
+
+页面只读试审可选择已有项目、任务和脚本，使用当前未保存表单及已保存的模型配置；不会保存规则、修改页面、调用 Writer 或更新审查状态。Jev 开启时执行初筛及必要的 LLM 复审，关闭时直接使用 LLM。展开逐项诊断可查看所选上下文、状态、实际概率、模型、用量、排队与调用耗时和回退原因；页面用量求和，耗时取墙钟。LLM 展示逐项结论、说明和可核验的原文证据，跳过阶段不提供概率。试审失败或取消后可直接重试。
+
+固定八十个中文合成样本的真实对照入口为 `python -m backend.tests.run_jev_context_comparison --report .codex-artifacts/jev-context-comparison.json --split development`，确认开发结果后使用同一路径及 `--split all` 补齐四十个保留验收样本和选项顺序探针。基线为改造前的冻结请求模板；凭据只读取已保存 SQLite，实测不改设置，会产生真实 API 调用。报告记录逐条误判、违规自动放行、回退比例、token、调用次数及平均/P50/P95 耗时；备用 LLM 只统计路由，不计真实调用质量或耗时。
+
+监督一致性优化的真实对照使用原八十例和另行固定期望及证据的四十例：`python -m backend.tests.run_script_supervision_optimization --variant optimized --output .codex-artifacts/supervision-optimization.json`。每例分别运行完整的纯 LLM 和 Jev 加必要复审，`--boundaries` 对九个关键边界各重复三次（八个合法、一个违规）。旧实现和仅隔离全局提示词的对照须在改动前冻结的源码副本中运行，详见 E2E README；产物仅写入 `.codex-artifacts/`，不调整规则或阈值。

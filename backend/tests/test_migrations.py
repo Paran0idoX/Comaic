@@ -9,6 +9,64 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_review_rule_migration_preserves_settings_and_null_defaults(tmp_path):
+    database = tmp_path / "review-rules.sqlite3"
+    _run_python("from alembic import command; from alembic.config import Config; command.upgrade(Config('alembic.ini'), '0013_jev_config')", database)
+    timestamp = "2026-01-01T00:00:00+00:00"
+    with sqlite3.connect(database) as connection:
+        connection.execute("INSERT INTO app_settings(id,script_section_max_concurrency,system_prompts_json,created_at,updated_at) VALUES(1,5,'{}',?,?)",(timestamp,timestamp))
+        connection.execute("UPDATE jev_config SET api_key='test-only',script_supervisor_enabled=1")
+        connection.commit()
+    _run_python("from backend.models.database import init_db; init_db()", database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT script_section_max_concurrency,system_prompts_json,script_review_rules_json FROM app_settings").fetchone()==(5,'{}',None)
+        assert connection.execute("SELECT api_key,script_supervisor_enabled FROM jev_config").fetchone()==('test-only',1)
+
+
+def test_jev_migration_defaults_and_preserves_existing_configuration(tmp_path):
+    database = tmp_path / "jev.sqlite3"
+    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0012_repair_prompt_defaults')", database)
+    with sqlite3.connect(database) as connection:
+        connection.execute("INSERT INTO llm_config (id,name,provider,base_url,model_names,default_model,api_key,is_active,created_at,updated_at) VALUES (1,'preserved','deepseek','','[\"chat\"]','chat','test-only',1,'2026-10-04T00:00:00+00:00','2026-10-04T00:00:00+00:00')")
+        connection.commit()
+    _run_python("from backend.models.database import init_db; init_db(); init_db()", database)
+    with sqlite3.connect(database) as connection:
+        config = connection.execute("SELECT base_url,model,api_key,script_supervisor_enabled,pass_threshold,updated_at FROM jev_config").fetchone()
+        assert config[:5] == ("https://api.typesafe.ai", "jev-1.13.0", None, 0, 0.98)
+        assert config[5].endswith("+00:00")
+        assert connection.execute("SELECT default_model,api_key,is_active FROM llm_config").fetchone() == ("chat", "test-only", 1)
+        for invalid in (-0.001, 1.001):
+            with pytest.raises(sqlite3.IntegrityError):
+                connection.execute("UPDATE jev_config SET pass_threshold=?", (invalid,))
+
+
+def test_jev_threshold_range_upgrade_preserves_config_and_supports_zero(tmp_path):
+    """已安装旧约束的数据库可保存低阈值，不改写凭据、开关或时间戳。"""
+    database = tmp_path / "jev-threshold.sqlite3"
+    _run_python("from alembic import command; from alembic.config import Config; command.upgrade(Config('alembic.ini'), '0014_script_review_rules')", database)
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE jev_config SET api_key='test-only',script_supervisor_enabled=1,pass_threshold=0.95")
+        before = connection.execute("SELECT * FROM jev_config").fetchone()
+        connection.commit()
+    _run_python("from backend.models.database import init_db; init_db(); init_db()", database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT * FROM jev_config").fetchone() == before
+    _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0014_script_review_rules'); command.upgrade(Config('alembic.ini'), 'head')", database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT * FROM jev_config").fetchone() == before
+        for threshold in (0, 0.70, 1):
+            connection.execute("UPDATE jev_config SET pass_threshold=?", (threshold,))
+            assert connection.execute("SELECT pass_threshold FROM jev_config").fetchone()[0] == threshold
+        connection.execute("UPDATE jev_config SET pass_threshold=0.70")
+        connection.commit()
+    rejected = _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0014_script_review_rules')", database, check=False)
+    assert rejected.returncode != 0 and "Cannot downgrade Jev threshold range" in rejected.stderr
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT pass_threshold FROM jev_config").fetchone()[0] == 0.70
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0015_jev_threshold_range"
+
+
 def test_scene_conditions_migration_preserves_legacy_places_and_frozen_inputs(tmp_path):
     """升级只增加页面条件与标记，不合并旧日夜地点，也不改写冻结输入。"""
     database = tmp_path / "scene-conditions.sqlite3"
@@ -135,7 +193,7 @@ def test_empty_database_upgrades_to_model_independent_head(tmp_path: Path) -> No
                 "WHERE type='table' AND name LIKE 'character_reference_%'"
             ).fetchall()
         }
-    assert revision == "0012_repair_prompt_defaults"
+    assert revision == "0015_jev_threshold_range"
     with sqlite3.connect(database) as connection:
         for table in ("outline_character", "script_character", "script_scene"):
             assert "visual_anchors" not in {
@@ -285,7 +343,7 @@ def test_prompt_default_repair_handles_early_and_complete_0011(tmp_path: Path, m
         assert connection.execute("SELECT model_system_prompt_defaults_json FROM llm_config WHERE id=2").fetchone()[0] is None
         assert connection.execute("SELECT script_section_max_concurrency,system_prompts_json FROM app_settings").fetchone() == (5, '{"script_writer":"CUSTOM TASK"}')
         assert connection.execute("SELECT title FROM comic_project").fetchone()[0] == "Preserved project"
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0012_repair_prompt_defaults"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0015_jev_threshold_range"
     _run_python("from backend.api.settings import list_llm_configs; from starlette.requests import Request; "
                 "response=list_llm_configs(Request({'type':'http','headers':[]})); "
                 "assert len(response.items)==2; assert response.active_config_id==1", database)
@@ -434,7 +492,7 @@ def test_character_reference_migration_downgrades_and_upgrades(tmp_path: Path) -
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[
             0
-        ] == ("0012_repair_prompt_defaults")
+        ] == ("0015_jev_threshold_range")
         assert (
             connection.execute(
                 "SELECT count(1) FROM sqlite_master "

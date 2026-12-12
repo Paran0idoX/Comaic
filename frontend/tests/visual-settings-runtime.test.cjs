@@ -32,7 +32,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const lifecycle = {}
   const activities = new Map()
   const callbacks = new Map()
-  const saved = { outfits: [], styles: [], scenes: [], assets: [], bindings: [], removals: [] }
+  const saved = { outfits: [], styles: [], scenes: [], assets: [], bindings: [], removals: [], statuses: [] }
   const confirmations = []
   let confirmation = async () => {}
   const warnings = []
@@ -51,17 +51,18 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const outfits = [fixtureOutfit(1), fixtureOutfit(2)]
   let pendingCharacters = null
   const scene = { id: 1100, project_id: 1, script_scene_id: 110, version: 1, landmarks: ['灯塔'], spatial_relations: { path: ['港口', '灯塔'] }, camera_presets: [{ lens: 35 }], object_states: { door: 'open' }, color_palette: ['灰'], lighting_state: { time: 'dawn' }, status: 'approved' }
+  const sceneVersions = [scene]
   const style = { id: 50, project_id: 1, key: 'comic', version: 1, name: '水彩', positive_tag: 'watercolor', negative_tag: 'photo', positive_natural_language: '柔和水彩', negative_natural_language: '避免写实', color_palette: ['蓝', '灰'], lighting: '柔和', status: 'approved' }
   const visualApi = {
     listOutfits: async (projectId) => outfits.filter((item) => item.project_id === projectId),
     listStyles: async (projectId) => projectId === 1 ? [style] : [],
-    listSceneVersions: async (projectId) => projectId === 1 ? [scene] : [],
+    listSceneVersions: async (projectId) => sceneVersions.filter((item) => item.project_id === projectId),
     listVisualAssets: async () => [],
     createOutfit: async (projectId, payload) => { saved.outfits.push({ projectId, payload }); const result = { ...payload, id: 15, project_id: projectId, version: 2, status: payload.apply_to ? 'approved' : 'draft' }; if (payload.apply_to) appliedOutfits.set(payload.apply_to.script_character_id, result.id); outfits.push(result); return result },
     createStyle: async (projectId, payload) => { saved.styles.push({ projectId, payload }); return { ...payload, id: 51, project_id: projectId, version: 2, status: 'draft' } },
     createSceneVersion: async (projectId, payload) => { saved.scenes.push({ projectId, payload }); if (payload.apply_to) appliedScenes.set(payload.script_scene_id, 1101); return { ...payload, id: 1101, project_id: projectId, version: 2, status: payload.apply_to ? 'approved' : 'draft' } },
     uploadVisualAsset: async (projectId, form) => { saved.assets.push({ projectId, form }); return { id: 80, project_id: projectId } },
-    setConfigurationStatus: async (kind, id, status) => { if (kind === 'outfit') outfits.find((item) => item.id === id).status = status; return { id, status } },
+    setConfigurationStatus: async (kind, id, status) => { saved.statuses.push({ kind, id, status }); if (kind === 'outfit') outfits.find((item) => item.id === id).status = status; if (kind === 'scene') sceneVersions.find((item) => item.id === id).status = status; return { id, status } },
     getConfigurationUsage: async (kind, id) => ({ id, binding_count: 2, bindings: [{ id: 1100, name: '角色 100' }, { id: 1200, name: '角色 120' }] }),
     deleteConfigurationDraft: async (kind, id) => { saved.removals.push({ kind, id }); const index = outfits.findIndex(item => item.id === id); if (index !== -1) outfits.splice(index, 1); return { id } },
     assignOutfitVariant: async (characterId, versionId) => { saved.bindings.push({ characterId, versionId }); return { id: characterId, outfit_variant_id: versionId } },
@@ -83,7 +84,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     '@/api/scripts': {
       listProjectScriptTasks: async (projectId) => tasks.filter((item) => item.project_id === projectId),
       listScriptTaskCharacters: async (taskId) => pendingCharacters?.taskId === taskId ? pendingCharacters.promise : [character(taskId)],
-      listScriptTaskScenes: async (taskId) => [{ id: taskId * 10, name: `场景 ${taskId}`, selected_visual_version_id: appliedScenes.get(taskId * 10) ?? (taskId === 11 ? scene.id : null) }],
+      listScriptTaskScenes: async (taskId) => [{ id: taskId * 10, task_id: taskId, name: `场景 ${taskId}`, selected_visual_version_id: appliedScenes.get(taskId * 10) ?? (taskId === 11 ? scene.id : null) }],
     },
     '@/api/characterReference': {
       listProjectCharacterReferenceCharacters: async (projectId) => (projectId === 1 ? [100, 120] : [200]).map(outlineCharacter),
@@ -108,7 +109,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 10; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, tasks, activities, callbacks, saved, warnings, lifecycle, referenceTask, scene, style, flush, visualApi, confirmations,
+  return { state, route, selectedProjectId, tasks, activities, callbacks, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, style, flush, visualApi, confirmations,
     setConfirmation(fn) { confirmation = fn },
     holdCharacters(taskId) { pendingCharacters = { taskId, ...deferred() }; return pendingCharacters },
     close() { lifecycle.unmounted?.(); scope.stop() },
@@ -126,6 +127,81 @@ test('空工作区不误报就绪，可进入当前项目脚本或脚本前准�
     assert.ok(h.state.readinessItems.value.every((item) => Number(item.to.query.project_id) === 1))
     assert.equal(h.state.readinessItems.value.find(item => item.key === 'assignments').to.path, '/scripts')
     assert.equal(h.state.readinessItems.value.find(item => item.key === 'references').to.path, '/visual-bible')
+  } finally { h.close() }
+})
+
+test('场景审核按所选任务筛选全部版本与状态，清空任务后才展示项目全量', async () => {
+  const h = harness()
+  try {
+    h.scene.status = 'draft'
+    h.sceneVersions.push(
+      { ...h.scene, id: 1101, version: 2, status: 'approved' },
+      { ...h.scene, id: 1102, version: 3, status: 'archived' },
+      { ...h.scene, id: 1200, script_scene_id: 120 },
+      { ...h.scene, id: 1201, script_scene_id: 120, version: 2, status: 'archived' },
+    )
+    await h.lifecycle.mounted(); await h.flush()
+    assert.deepEqual(h.state.filteredSceneVersions.value.map(item => item.id), [1100])
+    assert.equal(h.state.draftScenes.value.length, 1)
+    h.state.libraryStatusFilter.value = 'approved'
+    assert.deepEqual(h.state.filteredSceneVersions.value.map(item => item.id), [1101])
+    h.state.libraryStatusFilter.value = 'archived'
+    assert.deepEqual(h.state.filteredSceneVersions.value.map(item => item.id), [1102])
+    h.state.libraryStatusFilter.value = 'all'
+    assert.deepEqual(h.state.filteredSceneVersions.value.map(item => item.id), [1100, 1101])
+    assert.equal(h.state.sceneVersions.value.length, 5)
+
+    const held = h.holdCharacters(12)
+    h.route.query = { project_id: '1', script_task_id: '12' }
+    await h.flush()
+    assert.equal(h.state.draftScenes.value.length, 0)
+    assert.equal(h.state.filteredSceneVersions.value.length, 0)
+    held.resolve([{ id: 1200, outline_character_id: 120 }])
+    await h.flush()
+    assert.deepEqual(h.state.filteredSceneVersions.value.map(item => item.id), [1200])
+    assert.equal(h.state.sceneVersionLabel(h.state.filteredSceneVersions.value[0]), '场景 12 · v1')
+    assert.equal(h.state.draftScenes.value.length, 1)
+
+    h.state.selectedTaskId.value = null
+    h.state.handleScriptTaskSelection()
+    await h.flush()
+    assert.deepEqual(h.state.filteredSceneVersions.value.map(item => item.id), [1100, 1101, 1200])
+    assert.equal(h.state.draftScenes.value.length, 2)
+  } finally { h.close() }
+})
+
+test('批量确认只提交当前任务的场景草稿，历史任务与已确认版本不被提交', async () => {
+  const h = harness()
+  try {
+    h.scene.status = 'draft'
+    const otherTaskDraft = { ...h.scene, id: 1200, script_scene_id: 120 }
+    h.sceneVersions.push(otherTaskDraft, { ...h.scene, id: 1101, version: 2, status: 'approved' })
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.approveAllDrafts('scene'); await h.flush()
+    assert.deepEqual(h.saved.statuses, [{ kind: 'scene', id: 1100, status: 'approved' }])
+    assert.equal(otherTaskDraft.status, 'draft')
+    assert.equal(h.state.draftScenes.value.length, 0)
+    assert.equal(h.state.readinessItems.value.find(item => item.key === 'drafts').status, 'ready')
+  } finally { h.close() }
+})
+
+test('场景批量确认期间切换任务后不再提交旧任务草稿', async () => {
+  const h = harness()
+  try {
+    h.scene.status = 'draft'
+    h.sceneVersions.push({ ...h.scene, id: 1200, script_scene_id: 120 })
+    await h.lifecycle.mounted(); await h.flush()
+    const wait = deferred()
+    h.setConfirmation(() => wait.promise)
+    const approving = h.state.approveAllDrafts('scene')
+    await h.flush()
+    h.route.query = { project_id: '1', script_task_id: '12' }
+    await h.flush()
+    wait.resolve()
+    await approving
+    assert.deepEqual(h.saved.statuses, [])
+    assert.equal(h.state.batchApprovingKind.value, null)
+    assert.deepEqual(h.state.draftScenes.value.map(item => item.id), [1200])
   } finally { h.close() }
 })
 

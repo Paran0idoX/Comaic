@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 from backend.api.schemas.character_reference import CharacterReferencePromptPair, CharacterReferenceTaskResponse
 from backend.models.enums import ReferenceSourceMode, VisualAssetRole, VisualEntityType
 from backend.models.reference_visual import ReferenceProfileRef, ReferenceProfileResponse
+from backend.models.reference_selection import reference_selection_slots
 
 
 class ReferenceSubjectCreate(BaseModel):
@@ -74,16 +75,18 @@ class ReferencePromptBatchPreviewRequest(BaseModel):
     items: list[ReferencePromptPreviewRequest] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")
-    def distinct_owners(self):
-        identities = [(item.entity_type, item.entity_id if item.entity_type == VisualEntityType.CHARACTER
-            else item.reference_subject_id or item.entity_id) for item in self.items]
-        if len(set(identities)) != len(identities):
-            raise ValueError("Reference batch owners must be distinct.")
+    def distinct_slots(self):
+        slots = set()
+        for item in self.items:
+            selected = reference_selection_slots(**item.model_dump())
+            if slots.intersection(selected):
+                raise ValueError("Reference batch purposes must be distinct within each subject and outfit scope.")
+            slots.update(selected)
         return self
 
 
 class CreateReferenceBatchRequest(BaseModel):
-    """每个对象一条冻结输入，类别和用途沿用单任务校验。"""
+    """每个对象及造型分别冻结输入，类别和用途沿用单任务校验。"""
     model_config = ConfigDict(extra="forbid")
     items: list[CreateReferenceTaskRequest] = Field(min_length=1, max_length=100)
 

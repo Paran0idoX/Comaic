@@ -15,6 +15,9 @@ from backend.agents.script_prompt_formatters import (
 )
 from backend.agents.structured_output import ainvoke_structured_with_retries
 from backend.utils.prompt_loader import PromptLoader
+from backend.utils.script_writer_prompt import load_writer_prompt
+from backend.models.script_review_rules import ScriptReviewRuleSnapshot
+from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot, render_script_review_rules
 
 
 logger = logging.getLogger(__name__)
@@ -29,14 +32,17 @@ class PageScriptWriterAgent:
         llm: Any | None = None,
         prompt_name: str = "script_writer_prompt.md",
         max_structured_retries: int = 3,
+        rules_snapshot: ScriptReviewRuleSnapshot | None = None,
     ):
         """初始化页面脚本编写 Agent；输出由 response_format 约束为 pages。"""
 
         self.llm = llm or self._default_llm()
+        self.rules_snapshot = rules_snapshot if rules_snapshot is not None else get_script_review_rule_snapshot()
         self.max_structured_retries = max_structured_retries
         self.prompt = "\n\n".join([
-            PromptLoader.load_system(prompt_name),
+            load_writer_prompt(prompt_name),
             PromptLoader.load("script_visual_context_protocol.md"),
+            render_script_review_rules(self.rules_snapshot),
         ])
         logger.info("Initializing PageScriptWriterAgent prompt=%s", prompt_name)
         self._agent = create_structured_agent(

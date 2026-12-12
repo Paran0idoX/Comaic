@@ -1,0 +1,7 @@
+{
+  "criteria": {
+    "pass": {"condition":"Relevant supplied evidence is sufficient to decide that this page satisfies the criterion. Missing irrelevant facts do not prevent pass.", "criterion":"{criterion}", "allowed_examples":"{allowed_examples}"},
+    "blocked": {"condition":"There is clear, specific evidence that this page violates the criterion, including a definite contradiction under that criterion.", "criterion":"{criterion}", "blocked_examples":"{blocked_examples}"},
+    "uncertain": "Necessary evidence is missing or genuinely ambiguous, so neither satisfaction nor violation can be established. A definite violation or contradiction is blocked, not uncertain. Do not guess missing facts."
+  }
+}

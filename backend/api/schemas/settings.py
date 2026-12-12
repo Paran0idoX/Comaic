@@ -1,6 +1,9 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
+from backend.models.script_review_rules import ScriptReviewRule, ScriptReviewEvidence
+from backend.models.enums import ScriptReviewStageStatus, ScriptReviewSource, ScriptReviewDecision, ScriptReviewContextSource
+from backend.decision_clients.models import DecisionUsage
 
 from backend.models.enums import LLMProvider
 
@@ -13,6 +16,72 @@ class SystemPromptResponse(BaseModel):
     default_content: str
     is_overridden: bool
     default_files: list[str]
+
+
+class ScriptReviewRulesResponse(BaseModel):
+    rules: list[ScriptReviewRule]
+    defaults: list[ScriptReviewRule]
+    context_options: list[ScriptReviewContextSource]
+    updated_at: datetime | None = None
+
+
+class UpdateScriptReviewRulesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rules: list[ScriptReviewRule] = Field(max_length=64)
+
+
+class TestScriptReviewRulesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    page_id: int = Field(gt=0)
+    rules: list[ScriptReviewRule] | None = Field(default=None, max_length=64)
+
+
+class ScriptTrialCheck(BaseModel):
+    rule_id: str
+    decision: ScriptReviewDecision | None = None
+    evidence: list[ScriptReviewEvidence] = Field(default_factory=list)
+    revision_suggestions: list[str] = Field(default_factory=list)
+    choice: ScriptReviewDecision | None = None
+    probabilities: dict[str, float] | None = None
+    passed: bool | None = None
+    reason: str | None = None
+    status: ScriptReviewStageStatus | None = None
+    reason_code: str | None = None
+    context_sources: list[ScriptReviewContextSource] = Field(default_factory=list)
+    missing_context_sources: list[ScriptReviewContextSource] = Field(default_factory=list)
+    model: str | None = None
+    usage: DecisionUsage | None = None
+    queue_ms: int | None = None
+    elapsed_ms: int | None = None
+    request_bytes: int | None = None
+
+
+class ScriptTrialStage(BaseModel):
+    status: ScriptReviewStageStatus
+    reason_code: str | None = None
+    model: str | None = None
+    elapsed_ms: int | None = None
+    usage: DecisionUsage | None = None
+    rule_results: list[ScriptTrialCheck] = Field(default_factory=list)
+
+
+class ScriptTrialReview(BaseModel):
+    page_no: int
+    passed: bool
+    summary: str
+    summary_code: str | None = None
+    revision_suggestions: list[str]
+    violated_rule_ids: list[str] = Field(default_factory=list)
+    review_source: ScriptReviewSource
+
+
+class ScriptReviewTrialResponse(BaseModel):
+    page_id: int
+    review: ScriptTrialReview
+    structural: ScriptTrialStage
+    jev: ScriptTrialStage
+    llm: ScriptTrialStage
+    elapsed_ms: int
 
 
 class UpdateSystemPromptRequest(BaseModel):
@@ -93,6 +162,45 @@ class TestLLMConfigResponse(BaseModel):
     """测试连接结果。"""
 
     ok: bool
+
+
+class JevConfigResponse(BaseModel):
+    """独立决策 API 配置；本地设置页沿用已有明文回显约定。"""
+
+    base_url: str
+    model: str
+    api_key: str | None
+    api_key_set: bool
+    script_supervisor_enabled: bool
+    pass_threshold: float
+    updated_at: datetime | None = None
+
+
+class UpdateJevConfigRequest(BaseModel):
+    """分区保存独立配置，省略字段保留原值，显式清空与留空保留分开表达。"""
+
+    base_url: str | None = Field(default=None, min_length=1, max_length=1024)
+    model: str | None = Field(default=None, min_length=1, max_length=255)
+    api_key: str | None = None
+    clear_api_key: bool = False
+    script_supervisor_enabled: bool | None = None
+    pass_threshold: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+
+
+class TestJevConfigRequest(BaseModel):
+    """省略字段使用已保存值；测试不会创建或更新配置。"""
+
+    base_url: str | None = Field(default=None, max_length=1024)
+    model: str | None = Field(default=None, max_length=255)
+    api_key: str | None = None
+    clear_api_key: bool = False
+
+
+class TestJevConfigResponse(BaseModel):
+    """返回服务实际模型版本，便于确认代理和模型配置。"""
+
+    ok: bool
+    model: str
 
 
 class AppSettingsResponse(BaseModel):

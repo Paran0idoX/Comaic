@@ -1,5 +1,107 @@
 export const messages = {
   zh: {
+    reviewRules: {
+      "title": "脚本监督规则",
+      "description": "全局规则供 Writer、Jev 和 LLM 监督共用。保存后影响新运行，已有通过页面不会自动重审。",
+      "enabledCount": "已启用 {count} / {total} 项",
+      "reload": "重载规则",
+      "add": "添加规则",
+      "save": "保存规则",
+      "saved": "规则已保存",
+      "loadFailed": "加载监督规则失败",
+      "saveFailed": "保存监督规则失败",
+      "newRule": "新规则",
+      "directory": "监督规则列表",
+      "enableRule": "启用{name}",
+      "name": "规则名称",
+      "criterion": "判定标准",
+      "allowed": "允许示例",
+      "blocked": "违规示例",
+      "restore": "恢复本项默认内容",
+      "remove": "删除此附加规则",
+      "allDisabled": "全部规则已关闭：仅执行结构校验，不调用 Jev 或 LLM 监督。生成仍使用 Writer。",
+      "trialTitle": "页面只读试审",
+      "trialHint": "使用当前表单和已保存的模型配置。Jev 开启时初筛并按需复审，关闭时使用 LLM。监督不使用模型的创作类全局提示词。不会保存规则或修改页面及审查状态。",
+      "project": "选择项目",
+      "task": "选择脚本任务",
+      "page": "选择页面",
+      "taskLabel": "脚本任务 #{id}",
+      "pageLabel": "第 {no} 页",
+      "test": "试审当前规则",
+      "cancel": "取消试审",
+      "testing": "正在试审…",
+      "testFailed": "页面试审失败",
+      "targetsFailed": "加载试审页面失败",
+      "passed": "通过",
+      "failed": "未通过",
+      "elapsed": "{ms} 毫秒",
+      "tokens": "输入 {input} / 输出 {output} tokens",
+      "jevChoice": "Jev 判断",
+      "probability": "通过概率",
+      "llmCheck": "LLM 逐项说明",
+      "llmPassed": "启用规则审查通过",
+      "insufficientEvidence": "依据不足",
+      "noClearViolation": "未发现明确违规",
+      "insufficientHint": "此项依据不足，未发现明确违规，不触发自动改写。",
+      "evidence": "原文证据",
+      "contextTitle": "Jev 所需上下文",
+      "contextHint": "只影响 Jev。Writer 和备用 LLM 仍使用完整上下文；未提供足够依据时转交 LLM。分段规划含节奏与逐页落点，视觉设定单独选择。",
+      "fullPage": "本页完整脚本（固定提供）",
+      "selectAll": "全选",
+      "pageOnly": "仅本页",
+      "contextSeparator": "、",
+      "missingContext": "无法取得的所选上下文",
+      "queueTime": "排队 {ms} 毫秒",
+      "callTime": "调用 {ms} 毫秒",
+      "requestBytes": "请求 {bytes} UTF-8 字节（保护上限 32,000）",
+      "contextGroups": {"story": "剧情", "bindings": "实际绑定", "section": "整段设定"},
+      "contextNames": {
+        "outline": "完整大纲", "section_plan": "当前分段完整规划", "page_plan": "本页剧情落点",
+        "bound_scene": "本页实际绑定场景", "bound_character_baselines": "绑定人物基准设定",
+        "bound_characters": "绑定人物分段造型", "page_conditions": "本页环境条件",
+        "section_scenes": "整段场景设定", "section_characters": "整段人物造型", "outline_characters": "全部大纲人物基准"
+      },
+      "promptHint": "此提示词用于角色、审查方法和输出协议。具体判定要求请在「脚本监督规则」维护，规则列表为唯一审查标准。",
+      "builtinNames": {
+        "single_space": "单一空间",
+        "single_moment": "单一瞬间",
+        "consistent_state": "动作与状态一致",
+        "visible_bindings": "可见人物绑定",
+        "character_constraints": "角色固定设定",
+        "scene_constraints": "固定场景一致",
+        "scene_conditions": "页面条件一致",
+        "core_story": "核心剧情成立"
+      },
+      "sources": {
+        "structural": "结构校验",
+        "jev": "Jev 初筛",
+        "llm": "LLM 监督"
+      },
+      "status": {
+        "skipped": "已跳过",
+        "completed": "已完成",
+        "failed": "调用失败"
+      },
+      "choices": {
+        "pass": "符合",
+        "blocked": "明确违规",
+        "uncertain": "不确定"
+      },
+      "reasons": {
+        "jev": {
+          "disabled": "Jev 未启用",
+          "context_incomplete": "绑定上下文不完整，交给 LLM",
+          "context_too_large": "所选输入超出 32,000 UTF-8 字节保护上限，交给 LLM",
+          "not_cleared": "存在违规、不确定或概率未达阈值，交给 LLM"
+        },
+        "script": {
+          "trial": {
+            "not_needed": "本阶段无需调用"
+          }
+        },
+        "other": "本阶段未完成，请检查模型配置"
+      }
+    },
     systemPrompts: {
       title: '系统提示词', description: '按模型和创作阶段管理提示词。',
       count: '{count} 条提示词', directory: '提示词目录', search: '搜索提示词', noResults: '没有匹配的提示词',
@@ -85,7 +187,8 @@ export const messages = {
       refresh: '刷新', owner: '参考对象', confirmedCount: '已确认 {count} 张',
       quick: {
         title: '快速选图', candidates: '生成候选图', candidate: '候选 {index} · {role}', preview: '放大预览',
-        characterHelp: '点击图片上的“确认可用”。人物确认后留在当前对象，可继续确认其他视角。',
+        characterHelp: '选择造型并确认各视角，确认后留在当前造型。脸部参考由同一人物共用。',
+        previousOutfit: '上一个造型', nextOutfit: '下一个造型', sharedFace: '共用脸部参考',
         autoHelp: '点击图片上的“确认可用”，成功后自动进入下一个对象；也可手动切换。',
         previous: '上一个', next: '下一个', close: '关闭', position: '第 {current} / {total} 个对象',
         end: '已到本类别最后一个对象', noRecords: '暂无生成记录',
@@ -107,7 +210,7 @@ export const messages = {
       upload: '上传', readinessSummary: '准备状态 · 已确认 {count} 张参考图 · {pending} 项待确认设定',
       history: '生成记录', updatedAt: '更新于 {time}', historical: '历史参考素材', historicalStyle: '历史画风', historicalStyleHelp: '旧画风设定仅供查看，不再用于新任务。',
       historicalHelp: '历史画风、控制图及旧场景素材保留供查看；不会作为新的画风创作入口。',
-      purpose: '图片用途', applicability: '适用造型', anyOutfit: '通用人物参考', selectedOutfit: '指定服装',
+      purpose: '图片用途', applicability: '适用造型', anyOutfit: '通用人物参考', selectedOutfit: '指定服装', allOutfits: '全部造型',
       outfitHelp: '指定造型的图片仅用于该造型；通用图只参考人物外观。',
       chooseOutfit: '选择当前分段的造型', ambiguousOutfits: '此人物有多个造型，请选择本次使用的造型。',
       uploadTitle: '为{name}上传参考图', uploadHelp: '每张图片独立保存为待确认素材，上传后先预览，再确认可用。',
@@ -130,7 +233,9 @@ export const messages = {
       requestCount: '共 {count} 次出图请求，费用按工具计费规则计算。', submit: '开始生成候选',
       taskSubmitted: '已提交参考图生成任务',
       batch: {
-        title: '批量生成', help: '选择多个对象及视角，检查提示词后批量生成。候选图需确认后使用。',
+        title: '批量生成', help: '选择多个对象、人物造型及视角，检查提示词后批量生成。候选图需确认后使用。',
+        selectOutfits: '可多选或搜索造型', allOutfits: '全选此人物造型',
+        outfitsHelp: '身体参考图按所选造型分别生成，脸部参考图每个人物只生成一组。通用人物参考不指定造型。',
         stagesLabel: '批量生成阶段', stages: { select: '选择对象', prompts: '确认提示词', images: '生成图片' },
         imageProgress: '图片生成进度：{completed} / {total} 已完成', imageFailures: '失败 {failed}', closeGeneration: '关闭',
         backPrompts: '返回提示词', viewGeneration: '查看生成进度', submitNew: '提交新一批生成',
@@ -147,7 +252,7 @@ export const messages = {
         sourcesHelp: '人物其它视角使用已确认脸部图；场景和物品使用文字设定。',
         prepare: '准备提示词', reviewHelp: '展开对象检查和修改提示词，确认后提交生成。',
         back: '返回选择', previewFailed: '部分提示词准备失败，请修正配置或重试。',
-        limit: '每批最多选择 100 个对象。', summary: '已选 {subjects} 个对象，共 {count} 次出图请求；外部服务可能按请求计费。',
+        limit: '每批最多 100 个任务，人物的不同造型分别计数。', summary: '已选 {subjects} 个对象，拆分为 {tasks} 个任务，共 {count} 次出图请求。',
         submit: '提交整批生成', submitted: '已提交 {count} 个参考图任务，后台将依次生成',
       },
       errors: { load: '参考素材读取失败', save: '参考素材保存失败', prompt: '提示词准备失败', generate: '参考图生成失败，请查看任务详情后重试', stream: '参考图任务状态读取失败' },
@@ -412,6 +517,7 @@ export const messages = {
       actions: {
         more: '更多操作',
         generateSingle: '生成单页脚本',
+        newTask: '新建脚本任务',
         generateBatch: '批量生成脚本',
         continueBatch: '继续生成',
         reviewPending: '复审待审页（{count}）',
@@ -494,6 +600,10 @@ export const messages = {
         missing_outline: '缺少大纲',
         batchStarted: '批量生成已开始',
         reviewDone: '审查完成',
+        reviewJev: 'Jev 初筛',
+        reviewLlm: 'LLM 监督',
+        reviewStructural: '结构校验', semanticDisabled: '语义监督已关闭，结构校验通过', jevPassed: '全部启用规则均达到自动通过阈值',
+        llmUncertain: '未发现明确违规，部分规则依据不足',
       },
       pages: {
         title: '页面脚本',
@@ -631,13 +741,28 @@ export const messages = {
         clearKey: '清空已保存的 API Key',
         updatedAt: '更新时间',
       },
+      jev: {
+        title: 'Jev 决策服务',
+        description: '配置 Jev 服务连接；启用开关和自动通过阈值在“脚本监督规则”中设置。',
+        supervisionTitle: 'Jev 脚本监督',
+        supervisionDescription: '配置脚本监督初筛方式，保存后对新建的监督任务生效。API Key 在“API 设置”中配置。',
+        model: '模型版本',
+        enable: '启用 Jev 脚本监督',
+        threshold: '自动通过阈值',
+        thresholdHint: '所有启用规则全部通过且每项 pass 概率达到阈值才自动通过，其余交给 LLM 复审。支持 0–1；阈值用于路由，不代表实测准确率。',
+        keyPlaceholder: '输入 API Key；留空保留已保存 Key',
+        keyHint: '仅保存在本机 SQLite，可点击眼睛图标查看；勾选清空并保存才删除 Key。',
+        reload: '重新加载', saved: 'Jev 设置已保存',
+        loadFailed: 'Jev 设置加载失败', saveFailed: 'Jev 设置保存失败',
+        testFailed: 'Jev 连接测试失败', testSucceeded: 'Jev 连接成功，实际模型：{model}',
+      },
       generation: {
         title: '生成设置',
-        description: '配置长任务运行参数，影响后续新建或继续生成的任务。',
-        scriptSectionMaxConcurrency: '脚本并发数',
+        description: '配置长任务运行参数，影响后续新建、继续生成或复审的任务。',
+        scriptSectionMaxConcurrency: '脚本生成与审查并发数',
         scriptSectionMaxConcurrencyHint:
-          '实际并发数为未完成分段数和最高并发度中的较小值。每个分段内部仍按页码顺序生成。',
-        appliesToNewTasks: '保存后对后续脚本生成任务生效。',
+          '默认 10。生成和审查各自使用此分段上限，写完一段即可释放生成名额。段内按页码顺序写作，审查按页并发。同次运行 Jev 请求上限 50、LLM 逐页审查上限 150。',
+        appliesToNewTasks: '保存后对后续脚本生成、继续生成和复审生效。',
       },
       consistency: {
         title: 'ViStoryBench 一致性评测（可选）',
@@ -1439,7 +1564,10 @@ export const messages = {
           drafts_ready: '画面设定草稿已同步：{outfitCount} 个角色造型、{sceneCount} 个场景设定',
         },
         sections: {
-          concurrent_started: '正在并发生成 {count} 个未完成分段',
+          concurrent_started: '正在并发生成和审查 {count} 个未完成分段',
+        },
+        review_existing: {
+          started: '正在按分段并发复审 {count} 页已有脚本',
         },
         section: {
           generating: '正在生成第 {sectionNo} 段（第 {pageStart}-{pageEnd} 页）',
@@ -1473,6 +1601,18 @@ export const messages = {
         profile_not_found: "视觉摘要不存在，请重新准备。",
         profile_rebuilt: "来源或提炼格式已变化，视觉摘要已重新提炼。",
       },
+      jev: {
+        key_missing: '请先在 API 设置中配置 Jev API Key。',
+        config_invalid: 'Jev 配置无效，请检查 Base URL、模型、Key 和阈值。',
+        authentication_failed: 'Jev 认证失败，请检查 API Key。',
+        rate_limited: 'Jev 请求受限，请稍后重试。',
+        timeout: 'Jev 请求超时，请稍后重试。',
+        connection_failed: '无法连接 Jev，请检查 Base URL 和网络。',
+        request_invalid: 'Jev 请求无效，请检查模型和输入配置。',
+        response_invalid: 'Jev 返回的决策不完整或格式无效。',
+        service_unavailable: 'Jev 服务暂不可用，请稍后重试。',
+        sdk_unavailable: 'Jev LangChain 集成不可用，请安装后端依赖。',
+      },
       common: {
         internal_error: '服务暂时不可用，请稍后再试。',
         validation_error: '请求参数不合法。',
@@ -1494,6 +1634,16 @@ export const messages = {
         required: '当前项目还没有可用的大纲版本。',
       },
       script: {
+        "rules_invalid": "监督规则无效，请检查标准、规则 ID 和内置规则完整性。",
+          "trial": {
+            "page_not_found": "试审页面不存在，请重新选择。",
+            "context_missing": "此页缺少原任务大纲或锁定分段设定，无法试审。",
+            "structure_invalid": "页面结构或绑定校验未通过，请先修正脚本与绑定。"
+          },
+          "review": {
+            "response_invalid": "监督结果未通过规则覆盖或原文证据校验，请重试。",
+            "semantic_disabled": "语义监督已关闭，结构校验通过。"
+          },
         task_not_found: '脚本生成任务不存在。',
         section_not_found: '脚本分段不存在。',
         page_not_found: '页面脚本不存在。',
@@ -1613,6 +1763,108 @@ export const messages = {
     },
   },
   en: {
+    reviewRules: {
+      "title": "Script review rules",
+      "description": "Global rules shared by Writer, Jev and the LLM supervisor. Saved changes apply to new runs; previously passed pages are not reviewed automatically.",
+      "enabledCount": "{count} / {total} enabled",
+      "reload": "Reload rules",
+      "add": "Add rule",
+      "save": "Save rules",
+      "saved": "Rules saved",
+      "loadFailed": "Failed to load review rules",
+      "saveFailed": "Failed to save review rules",
+      "newRule": "New rule",
+      "directory": "Review rule list",
+      "enableRule": "Enable {name}",
+      "name": "Rule name",
+      "criterion": "Criterion",
+      "allowed": "Allowed examples",
+      "blocked": "Violation examples",
+      "restore": "Restore default content",
+      "remove": "Delete custom rule",
+      "allDisabled": "All rules disabled: only structural validation runs. Jev and the LLM supervisor are skipped. Generation still uses Writer.",
+      "trialTitle": "Read-only page trial",
+      "trialHint": "Uses the current form and saved model configuration. Jev screens pages when enabled, with LLM review as needed; otherwise uses the LLM. Review excludes the model's creative global prompt. Rules, pages and review status are not saved.",
+      "project": "Select project",
+      "task": "Select script task",
+      "page": "Select page",
+      "taskLabel": "Script task #{id}",
+      "pageLabel": "Page {no}",
+      "test": "Test current rules",
+      "cancel": "Cancel trial",
+      "testing": "Reviewing…",
+      "testFailed": "Page trial failed",
+      "targetsFailed": "Failed to load trial pages",
+      "passed": "Passed",
+      "failed": "Failed",
+      "elapsed": "{ms} ms",
+      "tokens": "Input {input} / output {output} tokens",
+      "jevChoice": "Jev decision",
+      "probability": "Pass probability",
+      "llmCheck": "LLM explanation",
+      "llmPassed": "Enabled rules passed review",
+      "insufficientEvidence": "Insufficient evidence",
+      "noClearViolation": "No clear violation",
+      "insufficientHint": "Evidence is insufficient. No clear violation was found; automatic rewriting is not triggered.",
+      "evidence": "Source evidence",
+      "contextTitle": "Context for Jev",
+      "contextHint": "Applies only to Jev. Writer and the fallback LLM retain full context. Insufficient evidence routes to the LLM. Section plans include pacing and page beats; select visual definitions separately.",
+      "fullPage": "Full page script (always included)",
+      "selectAll": "Select all",
+      "pageOnly": "Page only",
+      "contextSeparator": ", ",
+      "missingContext": "Unavailable selected context",
+      "queueTime": "Queue {ms} ms",
+      "callTime": "Call {ms} ms",
+      "requestBytes": "Request {bytes} UTF-8 bytes (32,000 byte guard)",
+      "contextGroups": {"story": "Story", "bindings": "Actual bindings", "section": "Section definitions"},
+      "contextNames": {
+        "outline": "Full outline", "section_plan": "Full current section plan", "page_plan": "Current page beat",
+        "bound_scene": "Actual bound scene", "bound_character_baselines": "Bound character baselines",
+        "bound_characters": "Bound character appearances", "page_conditions": "Page environment conditions",
+        "section_scenes": "All section scenes", "section_characters": "All section appearances", "outline_characters": "All outline character baselines"
+      },
+      "promptHint": "This prompt controls role, review method and output. Maintain judgment criteria in Script review rules, which are the sole review standard.",
+      "builtinNames": {
+        "single_space": "Single space",
+        "single_moment": "Single moment",
+        "consistent_state": "Consistent state",
+        "visible_bindings": "Visible bindings",
+        "character_constraints": "Fixed character traits",
+        "scene_constraints": "Fixed scene",
+        "scene_conditions": "Page conditions",
+        "core_story": "Core story"
+      },
+      "sources": {
+        "structural": "Structural validation",
+        "jev": "Jev screening",
+        "llm": "LLM review"
+      },
+      "status": {
+        "skipped": "Skipped",
+        "completed": "Completed",
+        "failed": "Failed"
+      },
+      "choices": {
+        "pass": "Pass",
+        "blocked": "Violation",
+        "uncertain": "Uncertain"
+      },
+      "reasons": {
+        "jev": {
+          "disabled": "Jev is disabled",
+          "context_incomplete": "Incomplete bound context; routed to LLM",
+          "context_too_large": "Selected input exceeds the 32,000 UTF-8 byte guard; routed to LLM",
+          "not_cleared": "Violation, uncertainty or probability below threshold; routed to LLM"
+        },
+        "script": {
+          "trial": {
+            "not_needed": "This stage is not needed"
+          }
+        },
+        "other": "Stage did not complete; check model configuration"
+      }
+    },
     systemPrompts: {
       title: 'System Prompts', description: 'Manage prompts by model and creative stage.',
       count: '{count} prompts', directory: 'PROMPT DIRECTORY', search: 'Search prompts', noResults: 'No matching prompts',
@@ -1698,7 +1950,8 @@ export const messages = {
       refresh: 'Refresh', owner: 'Reference subject', confirmedCount: '{count} confirmed',
       quick: {
         title: 'Quick image selection', candidates: 'Generated candidates', candidate: 'Candidate {index} · {role}', preview: 'Preview',
-        characterHelp: 'Confirm an image using its button. Stay on this character to review other views.',
+        characterHelp: 'Choose an outfit and confirm its views. Confirmation keeps the current outfit. Face references are shared.',
+        previousOutfit: 'Previous outfit', nextOutfit: 'Next outfit', sharedFace: 'Shared face reference',
         autoHelp: 'Confirm an image using its button to advance to the next subject. You can also navigate manually.',
         previous: 'Previous', next: 'Next', close: 'Close', position: 'Subject {current} / {total}',
         end: 'Last subject in this category', noRecords: 'No generation history',
@@ -1720,7 +1973,7 @@ export const messages = {
       upload: 'Upload', readinessSummary: 'Preparation · {count} confirmed references · {pending} settings to confirm',
       history: 'Generation history', updatedAt: 'Updated {time}', historical: 'Historical references', historicalStyle: 'Historical styles', historicalStyleHelp: 'Older style settings are preserved for viewing and are not used for new runs.',
       historicalHelp: 'Older style, control, and scene assets remain available for viewing. New style creation is no longer offered here.',
-      purpose: 'Image purpose', applicability: 'Outfit applicability', anyOutfit: 'General character reference', selectedOutfit: 'Specific outfit',
+      purpose: 'Image purpose', applicability: 'Outfit applicability', anyOutfit: 'General character reference', selectedOutfit: 'Specific outfit', allOutfits: 'All outfits',
       outfitHelp: 'Images showing clothing may be assigned to an outfit. Preparation selects them when that outfit applies; general images can still guide character appearance.',
       chooseOutfit: 'Choose a section outfit', ambiguousOutfits: 'This character has multiple outfits in this script batch. Choose the outfit for this generation explicitly.',
       uploadTitle: 'Upload references for {name}', uploadHelp: 'Each original is saved separately as a draft. Preview it before confirming it for use.',
@@ -1743,7 +1996,9 @@ export const messages = {
       requestCount: 'This run submits {count} generation requests. External services may charge per request.', submit: 'Generate candidates',
       taskSubmitted: 'Reference generation task submitted',
       batch: {
-        title: 'Batch Generate', help: 'Select multiple characters, scenes and objects, then choose reference types for each category. Each subject is generated independently and candidates require manual approval.',
+        title: 'Batch Generate', help: 'Select subjects, character outfits and reference types, then review the prompts before generation. Candidates require manual approval.',
+        selectOutfits: 'Select or search multiple outfits', allOutfits: 'Select all outfits for this character',
+        outfitsHelp: 'Body references are generated separately for each outfit. Only one set of face references is generated per character. General references have no specific outfit.',
         stagesLabel: 'Batch generation stages', stages: { select: 'Select Materials', prompts: 'Prepare Prompts', images: 'Generate Images' },
         imageProgress: 'Image generation: {completed} / {total} completed', imageFailures: 'Failed {failed}', closeGeneration: 'Close',
         backPrompts: 'Back to Prompts', viewGeneration: 'View Generation', submitNew: 'Submit New Batch',
@@ -1760,7 +2015,7 @@ export const messages = {
         sourcesHelp: 'Automatic mode uses each character’s approved face for other views. Scenes and objects use their text settings.',
         prepare: 'Prepare prompts', reviewHelp: 'Expand subjects to review or edit prompts. Once the batch is created, tasks run in the background in order, even after leaving this page.',
         back: 'Back to Selection', previewFailed: 'Some prompts could not be prepared. Fix the settings or retry before submitting.',
-        limit: 'Select at most 100 subjects per batch.', summary: '{subjects} subjects selected, with {count} image requests. External services may charge per request.',
+        limit: 'At most 100 tasks per batch. Each character outfit counts separately.', summary: '{subjects} subjects selected, split into {tasks} tasks and {count} image requests.',
         submit: 'Submit Batch', submitted: '{count} reference tasks submitted for sequential generation',
       },
       errors: { load: 'Could not load reference materials', save: 'Could not save reference materials', prompt: 'Could not prepare descriptions', generate: 'Reference generation failed. Review task details before retrying.', stream: 'Could not read reference task status' },
@@ -2041,6 +2296,7 @@ export const messages = {
       actions: {
         more: 'More Actions',
         generateSingle: 'Generate Single Page',
+        newTask: 'New Script Task',
         generateBatch: 'Generate Batch',
         continueBatch: 'Continue Generation',
         reviewPending: 'Review Pending ({count})',
@@ -2125,6 +2381,10 @@ export const messages = {
         missing_outline: 'Missing Outline',
         batchStarted: 'Batch generation started',
         reviewDone: 'Review complete',
+        reviewJev: 'Jev screening',
+        reviewLlm: 'LLM review',
+        reviewStructural: 'Structural validation', semanticDisabled: 'Semantic review is disabled; structural validation passed', jevPassed: 'All enabled rules met the automatic pass threshold',
+        llmUncertain: 'No clear violation found; some rules have insufficient evidence',
       },
       pages: {
         title: 'Page Scripts',
@@ -2264,13 +2524,28 @@ export const messages = {
         clearKey: 'Clear saved API key',
         updatedAt: 'Updated At',
       },
+      jev: {
+        title: 'Jev decision service',
+        description: 'Configure the Jev connection. Set its supervision switch and automatic pass threshold under Script review rules.',
+        supervisionTitle: 'Jev script supervision',
+        supervisionDescription: 'Configure script screening for new review tasks. Set the API Key under API settings.',
+        model: 'Model version',
+        enable: 'Enable Jev script supervision',
+        threshold: 'Automatic pass threshold',
+        thresholdHint: 'Every enabled rule must choose pass and meet the threshold; other pages go to the LLM. Supports 0–1. This is a routing threshold, not measured accuracy.',
+        keyPlaceholder: 'Enter API Key; leave blank to keep the saved key',
+        keyHint: 'Stored only in local SQLite. Use the eye icon to view it; select clear and save to delete it.',
+        reload: 'Reload', saved: 'Jev settings saved',
+        loadFailed: 'Failed to load Jev settings', saveFailed: 'Failed to save Jev settings',
+        testFailed: 'Jev connection test failed', testSucceeded: 'Jev connected. Actual model: {model}',
+      },
       generation: {
         title: 'Generation Settings',
-        description: 'Configure long-running task behavior for new or continued jobs.',
-        scriptSectionMaxConcurrency: 'Max page-script section concurrency',
+        description: 'Configure long-running task behavior for new, continued or review runs.',
+        scriptSectionMaxConcurrency: 'Script generation and review concurrency',
         scriptSectionMaxConcurrencyHint:
-          'Actual concurrency is the smaller value between unfinished section count and this limit. Each section still generates pages sequentially.',
-        appliesToNewTasks: 'Changes apply to future script generation tasks.',
+          'Default: 10. Generation and review each use this section limit independently. Draft completion releases the generation slot. Pages are written sequentially and reviewed concurrently. Each run allows up to 50 Jev requests and 150 LLM page reviews.',
+        appliesToNewTasks: 'Changes apply to future generation, continuation and review runs.',
       },
       consistency: {
         title: 'ViStoryBench Evaluation (Optional)',
@@ -3090,7 +3365,10 @@ export const messages = {
             'Visual Settings drafts synced: {outfitCount} character looks and {sceneCount} scene settings',
         },
         sections: {
-          concurrent_started: 'Generating {count} unfinished sections concurrently',
+          concurrent_started: 'Generating and reviewing {count} unfinished sections concurrently',
+        },
+        review_existing: {
+          started: 'Reviewing {count} existing pages with concurrent sections',
         },
         section: {
           generating: 'Generating section {sectionNo} (pages {pageStart}-{pageEnd})',
@@ -3124,6 +3402,18 @@ export const messages = {
         profile_not_found: "Visual summary not found. Prepare it again.",
         profile_rebuilt: "The source or extraction format changed; the visual summary was rebuilt.",
       },
+      jev: {
+        key_missing: 'Configure a Jev API key in API settings first.',
+        config_invalid: 'Invalid Jev configuration. Check the base URL, model, key and threshold.',
+        authentication_failed: 'Jev authentication failed. Check the API key.',
+        rate_limited: 'Jev rate limit reached. Try again later.',
+        timeout: 'Jev request timed out. Try again later.',
+        connection_failed: 'Cannot connect to Jev. Check the base URL and network.',
+        request_invalid: 'Invalid Jev request. Check the model and input configuration.',
+        response_invalid: 'Jev returned incomplete or invalid decisions.',
+        service_unavailable: 'Jev is temporarily unavailable. Try again later.',
+        sdk_unavailable: 'Jev LangChain integration is unavailable. Install the backend dependencies.',
+      },
       common: {
         internal_error: 'The service is temporarily unavailable. Please try again later.',
         validation_error: 'The request parameters are invalid.',
@@ -3145,6 +3435,16 @@ export const messages = {
         required: 'This project has no available outline version.',
       },
       script: {
+        "rules_invalid": "Invalid review rules. Check criteria, IDs and built-in rule coverage.",
+          "trial": {
+            "page_not_found": "The trial page no longer exists. Select another page.",
+            "context_missing": "This page lacks its original outline or locked section context.",
+            "structure_invalid": "Page structure or bindings are invalid. Correct them before reviewing."
+          },
+          "review": {
+            "response_invalid": "The review failed rule coverage or source evidence validation. Please retry.",
+            "semantic_disabled": "Semantic review is disabled; structural validation passed."
+          },
         task_not_found: 'Script generation task not found.',
         section_not_found: 'Script section not found.',
         page_not_found: 'Page script not found.',

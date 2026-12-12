@@ -154,3 +154,41 @@ def test_batch_preview_endpoint_is_one_request_with_isolated_item_errors(catalog
         assert failed[0]["index"] == 1 and failed[0]["error"]["code"] == "reference.owner_invalid"
         assert client.post("/api/reference-images/projects/1/prompt-preview/batch", json={"items": []}).status_code == 422
         assert client.post("/api/reference-images/projects/1/prompt-preview/batch", json={"items": [items[0], items[0]]}).status_code == 422
+
+
+def test_multi_outfit_preview_serializes_shared_identity_and_rejects_duplicate_face(monkeypatch):
+    """同人物新造型不能同时提炼身份，但不同人物仍可使用五线程调度。"""
+    from backend.api import reference_images
+    from types import SimpleNamespace
+    import time
+    import json
+
+    lock = Lock()
+    active = {}
+    overlaps = []
+    def prepare(project_id, payload):
+        with lock:
+            active[payload.entity_id] = active.get(payload.entity_id, 0) + 1
+            if active[payload.entity_id] > 1:
+                overlaps.append(payload.entity_id)
+        time.sleep(0.025)
+        with lock:
+            active[payload.entity_id] -= 1
+        return SimpleNamespace(model_dump=lambda **_: {"outfit_variant_id": payload.outfit_variant_id})
+
+    monkeypatch.setattr(reference_images, "prepare_preview", prepare)
+    app = FastAPI(); app.include_router(reference_images.router)
+    base = {"entity_type": "character", "entity_id": 1, "tool_preset_id": 1}
+    items = [{**base, "roles": ["identity_face"]},
+        *[{**base, "outfit_variant_id": index + 1, "roles": ["identity_full_body", "identity_back"]} for index in range(6)],
+        {**base, "entity_id": 2, "roles": ["identity_face"]}]
+    with TestClient(app) as client:
+        url = "/api/reference-images/projects/1/prompt-preview/batch"
+        response = client.post(url, json={"items": items})
+        assert response.status_code == 200
+        frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert frames[-1]["completed"] == 8 and frames[-1]["failed"] == 0
+        assert overlaps == []
+        assert client.post(url, json={"items": [items[1], items[1]]}).status_code == 422
+        assert client.post(url, json={"items": [items[0], {**items[0], "outfit_variant_id": 2}]}).status_code == 422
+        assert client.post(url, json={"items": [items[1], {**items[1], "roles": ["identity_side"]}]}).status_code == 200

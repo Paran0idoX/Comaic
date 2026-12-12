@@ -232,7 +232,7 @@ async def test_reviewer_reads_actual_rebinding_and_sse_names(context_service, mo
             assert kwargs["current_section"]["page_plan"] == page_plan
             return {"passed": True, "reviews": [{"page_no": 1, "passed": True, "summary": "ok"}]}
 
-    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda: Reviewer())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Reviewer())
     events = [event async for event in writer.stream_review_script_pages(task_id=task.id, page_nos=[1])]
     updated = [payload["page"] for name, payload in events if name == "page"][-1]
     assert updated["scene_name"] == "Library" and updated["scene_conditions"] == NIGHT

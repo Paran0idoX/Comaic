@@ -356,8 +356,16 @@ const unresolvedSceneCount = computed(
       return selected?.status !== 'approved'
     }).length,
 )
+// 场景版本归属于脚本任务；项目级缓存仍供参考素材复用，审核列表与批量确认共用任务范围。
+const librarySceneVersions = computed(() => {
+  if (selectedTaskId.value === null) return sceneVersions.value
+  const sceneIds = new Set(scenes.value
+    .filter((scene) => scene.task_id === selectedTaskId.value)
+    .map((scene) => scene.id))
+  return sceneVersions.value.filter((item) => sceneIds.has(item.script_scene_id))
+})
 const draftOutfits = computed(() => outfits.value.filter((item) => item.status === 'draft'))
-const draftScenes = computed(() => sceneVersions.value.filter((item) => item.status === 'draft'))
+const draftScenes = computed(() => librarySceneVersions.value.filter((item) => item.status === 'draft'))
 const draftStyles = computed(() => styles.value.filter((item) => item.status === 'draft'))
 const editableAssets = computed(() => assets.value.filter(asset => ['character', 'scene', 'prop'].includes(asset.entity_type) && asset.role !== 'identity_half_body' && asset.status !== 'archived'))
 const draftAssetCount = computed(() => editableAssets.value.filter((item) => item.status === 'draft').length)
@@ -366,7 +374,7 @@ const filterByLibraryStatus = <T extends { status: string }>(items: T[]) =>
     ? items.filter((item) => item.status !== 'archived')
     : items.filter((item) => item.status === libraryStatusFilter.value)
 const filteredOutfits = computed(() => filterByLibraryStatus(outfits.value))
-const filteredSceneVersions = computed(() => filterByLibraryStatus(sceneVersions.value))
+const filteredSceneVersions = computed(() => filterByLibraryStatus(librarySceneVersions.value))
 const filteredStyles = computed(() => filterByLibraryStatus(styles.value))
 const filteredAssets = computed(() =>
   assetStatusFilter.value === 'all'
@@ -437,18 +445,18 @@ const readinessItems = computed<ReadinessItem[]>(() => [
   {
     key: 'drafts',
     label: t('visualBible.readiness.drafts'),
-    detail: outfits.value.length + sceneVersions.value.length === 0 ? t('ux.notStarted') : t('visualBible.readiness.draftCount', {
+    detail: outfits.value.length + librarySceneVersions.value.length === 0 ? t('ux.notStarted') : t('visualBible.readiness.draftCount', {
       count: draftOutfits.value.length + draftScenes.value.length,
     }),
     status:
-      outfits.value.length + sceneVersions.value.length === 0 ? 'notStarted'
+      outfits.value.length + librarySceneVersions.value.length === 0 ? 'notStarted'
         : draftOutfits.value.length + draftScenes.value.length === 0
         ? 'ready'
         : 'pending',
-    to: selectedTaskId.value === null && outfits.value.length + sceneVersions.value.length === 0
+    to: selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0
       ? { path: '/scripts', query: { project_id: selectedProjectId.value ?? undefined } }
       : { path: '/visual-bible', query: { ...workspaceQuery.value, tab: 'library' } },
-    actionLabel: t(selectedTaskId.value === null && outfits.value.length + sceneVersions.value.length === 0 ? 'scripts.actions.generateBatch' : 'visualBible.readiness.review'),
+    actionLabel: t(selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0 ? 'scripts.actions.generateBatch' : 'visualBible.readiness.review'),
   },
 
 ])
@@ -983,6 +991,8 @@ const removeConfiguration = async (kind: 'outfit' | 'scene', item: OutfitVariant
 
 const approveAllDrafts = async (kind: 'outfit' | 'style' | 'scene') => {
   const projectId = selectedProjectId.value
+  const taskId = selectedTaskId.value
+  if (kind === 'scene' && taskVisualLoading.value) return
   const items =
     kind === 'outfit'
       ? draftOutfits.value
@@ -999,6 +1009,9 @@ const approveAllDrafts = async (kind: 'outfit' | 'style' | 'scene') => {
   } catch {
     return
   }
+  // 确认弹窗期间若切换了任务，不再提交旧范围的场景审批。
+  if (projectId !== selectedProjectId.value ||
+    (kind === 'scene' && (taskId !== selectedTaskId.value || taskVisualLoading.value))) return
   batchApprovingKind.value = kind
   try {
     await Promise.all(items.map((item) => setConfigurationStatus(kind, item.id, 'approved')))

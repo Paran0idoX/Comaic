@@ -31,6 +31,8 @@ def format_section(section: dict[str, Any] | None) -> str:
 def format_scenes(scenes: list[dict[str, Any]] | None) -> str:
     """格式化中心化场景设定，只保留创作需要的稳定视觉信息。"""
 
+    if scenes is None:
+        return "未提供中心化场景设定。"
     if not scenes:
         return "无可引用的中心化场景设定。"
 
@@ -40,6 +42,8 @@ def format_scenes(scenes: list[dict[str, Any]] | None) -> str:
 def format_section_characters(characters: list[dict[str, Any]] | None) -> str:
     """格式化当前分段角色细化设定，强调只能引用这些 character_key。"""
 
+    if characters is None:
+        return "未提供分段角色细化设定。"
     if not characters:
         return "无可引用的分段角色细化设定。"
 
@@ -49,6 +53,8 @@ def format_section_characters(characters: list[dict[str, Any]] | None) -> str:
 def format_outline_characters(characters: list[dict[str, Any]] | None) -> str:
     """格式化大纲阶段角色基准设定，用于约束跨分段角色一致性。"""
 
+    if characters is None:
+        return "未提供大纲角色基准设定。"
     if not characters:
         return "暂无大纲阶段确认的角色基准设定。"
 
@@ -58,6 +64,8 @@ def format_outline_characters(characters: list[dict[str, Any]] | None) -> str:
 def format_previous_context(previous_context: dict[str, Any] | None) -> str:
     """格式化已完成分段上下文，给模型衔接参考但避免大段 JSON 干扰。"""
 
+    if previous_context is None:
+        return "未提供已完成分段上下文。"
     if not previous_context:
         return "暂无已完成分段。"
 
@@ -83,6 +91,8 @@ def format_previous_context(previous_context: dict[str, Any] | None) -> str:
 def format_pages(pages: list[dict[str, Any]] | None) -> str:
     """格式化待审查或已生成的分页脚本。"""
 
+    if pages is None:
+        return "未提供页面脚本。"
     if not pages:
         return "暂无页面脚本。"
 
@@ -112,12 +122,12 @@ def _format_section_character(character: dict[str, Any]) -> str:
         f"- 角色 key：{character_key}",
         f"  角色名称：{_text(character.get('name'))}",
         f"  当前分段功能：{_text(character.get('section_role'))}",
-        f"  当前发型：{_text(character.get('current_hairstyle'))}",
-        f"  当前服装：{_text(character.get('current_clothing'))}",
-        f"  当前配件：{_text(character.get('current_accessories'))}",
-        f"  当前身体状态：{_text(character.get('current_state'))}",
-        f"  当前情绪：{_text(character.get('emotion'))}",
-        f"  临时变化：{_text(character.get('temporary_changes'), '无')}",
+        f"  分段基础发型：{_text(character.get('current_hairstyle'))}",
+        f"  分段基础服装：{_text(character.get('current_clothing'))}",
+        f"  分段基础配件：{_text(character.get('current_accessories'))}",
+        f"  剧情参考身体状态：{_text(character.get('current_state'))}",
+        f"  剧情参考情绪：{_text(character.get('emotion'))}",
+        f"  剧情参考临时变化：{_text(character.get('temporary_changes'))}",
         f"  分段禁止项：{_text(character.get('negative_constraints'))}",
     ]
     if isinstance(outline_character, dict):
@@ -134,7 +144,7 @@ def _format_outline_character(character: dict[str, Any]) -> str:
             f"  角色名称：{_text(character.get('name'))}",
             f"  身份/叙事角色：{_text(character.get('role'))}",
             f"  背景设定：{_text(character.get('background'))}",
-            f"  固定样貌：{_text(character.get('appearance'))}",
+            f"  大纲固定样貌：{_text(character.get('appearance'))}",
             f"  禁止改写项：{_text(character.get('negative_constraints'))}",
             f"  默认发型：{_text(character.get('default_hairstyle'))}",
             f"  默认服装：{_text(character.get('default_clothing'))}",
@@ -172,11 +182,11 @@ def _format_recent_section(section: dict[str, Any]) -> str:
 
 
 def _format_page(page: dict[str, Any]) -> str:
-    character_keys = page.get("character_keys") or []
+    character_keys = page.get("character_keys")
     if isinstance(character_keys, list):
         character_keys_text = "、".join(str(item) for item in character_keys) or "无"
     else:
-        character_keys_text = _text(character_keys, "无")
+        character_keys_text = _text(character_keys)
 
     lines = [
         f"- 第 {_text(page.get('page_no'), '未知')} 页",
@@ -187,17 +197,17 @@ def _format_page(page: dict[str, Any]) -> str:
         f"  人物：{_text(page.get('characters'))}",
         f"  服装：{_text(page.get('clothing'))}",
         f"  场景：{_text(page.get('scene'))}",
-        f"  本页环境条件：{page.get('scene_conditions') or {}}",
+        f"  本页环境条件：{_text(page.get('scene_conditions'))}",
         f"  构图：{_text(page.get('composition'))}",
         f"  人物动作：{_text(page.get('character_action'))}",
-        f"  对话/旁白：{_text(page.get('dialogue'), '无')}",
+        f"  对话/旁白：{_text(page.get('dialogue'))}",
     ]
     if page.get("is_revision"):
         lines.append(f"  修订说明：{_text(page.get('revision_note'))}")
     return "\n".join(lines)
 
 
-def _text(value: Any, default: str = "未设定") -> str:
+def _text(value: Any, default: str = "未提供") -> str:
     if value is None:
         return default
     text = str(value).strip()

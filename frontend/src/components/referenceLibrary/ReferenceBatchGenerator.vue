@@ -10,7 +10,7 @@ import { createReferenceImageBatch, previewReferencePrompts, previewReferencePro
   type ReferenceCategory, type ReferenceCategoryDefinition, type ReferenceImageTask,
   type ReferenceRequest, type ReferenceRole, type ReferenceSize, type ReferenceSubject,
   type ReferenceTaskRequest, type ReferencePromptPreview, type VisualProfile, visualProfileRefs } from '@/api/referenceImages'
-import { defaultReferenceSize, type ReferenceOwner } from './referenceLibrary'
+import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
 import VisualProfileEditor from './VisualProfileEditor.vue'
 
 const props = defineProps<{
@@ -40,12 +40,12 @@ const owners: ReferenceOwner[] = [
     name: subject.name, characterId: null, subjectId: subject.id, description: subject.description, negativeConstraints: subject.negative_constraints,
     sceneDefinitionVersion: subject.scene_definition_version ?? 1 })),
 ]
-const selections = reactive<Record<string, { outfitId: number | null; sceneId: number | null; canvasId: number | null }>>({})
+const selections = reactive<Record<string, { outfitIds: number[]; sceneId: number | null; canvasId: number | null }>>({})
 // 每个主体单独保存服装/场景版本及画布，不把同一人物或场景的输入套到其它对象。
 for (const owner of owners) {
   const currentIds = [...new Set(props.currentCharacters.filter(character => character.outline_character_id === owner.characterId)
     .map(character => character.outfit_variant_id).filter((id): id is number => id !== null && props.outfits.some(outfit => outfit.id === id && outfit.status !== 'archived')))]
-  selections[owner.key] = { outfitId: owner.category === 'character' && currentIds.length === 1 ? currentIds[0]! : null, sceneId: 0, canvasId: null }
+  selections[owner.key] = { outfitIds: owner.category === 'character' ? currentIds.length === 1 ? currentIds : currentIds.length ? [] : [0] : [], sceneId: 0, canvasId: null }
 }
 const selectedOwners = computed(() => owners.filter(owner => form.keys[owner.category]?.includes(owner.key)))
 const selectedTool = computed(() => props.tools.find(tool => tool.id === form.toolId))
@@ -55,24 +55,26 @@ const canvasOptions = computed(() => props.assets.filter(asset => asset.project_
   asset.role !== 'identity_half_body' && ['character', 'scene', 'prop'].includes(asset.entity_type) &&
   (Boolean(asset.local_path) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))))
 const outfitOptions = (owner: ReferenceOwner) => props.outfits.filter(outfit => outfit.outline_character_id === owner.characterId && outfit.status !== 'archived')
-const ambiguousOutfit = (owner: ReferenceOwner) => owner.category === 'character' &&
-  new Set(props.currentCharacters.filter(character => character.outline_character_id === owner.characterId)
-    .map(character => character.outfit_variant_id).filter(id => outfitOptions(owner).some(outfit => outfit.id === id))).size > 1
+const selectAllOutfits = (owner: ReferenceOwner) => {
+  selections[owner.key]!.outfitIds = outfitOptions(owner).map(outfit => outfit.id)
+}
 const sceneOptions = (owner: ReferenceOwner) => (owner.sceneDefinitionVersion ?? 1) >= 2 ? [] : props.sceneVersions.filter(version => version.status !== 'archived' &&
   props.scenes.some(scene => scene.id === version.script_scene_id && scene.reference_subject_id === owner.subjectId))
 const roleLabel = (role: ReferenceRole) => t(props.catalog.flatMap(item => item.roles).find(item => item.role === role)?.label_key || `visualBible.roleLabels.${role}`)
 const selectedRoles = computed(() => [...new Set(selectedOwners.value.flatMap(owner => form.roles[owner.category] || []))])
-const requestCount = computed(() => selectedOwners.value.reduce((count, owner) => count + (form.roles[owner.category]?.length || 0) * form.candidateCount, 0))
-const selectionValid = computed(() => selectedOwners.value.length > 0 && selectedOwners.value.length <= 100 &&
+const plannedTasks = computed(() => requests())
+const requestCount = computed(() => plannedTasks.value.reduce((count, item) => count + item.request.roles.length * form.candidateCount, 0))
+const selectionValid = computed(() => selectedOwners.value.length > 0 && plannedTasks.value.length <= 100 &&
   Boolean(selectedTool.value) &&
   selectedOwners.value.every(owner => (form.roles[owner.category]?.length || 0) > 0 &&
     (!needsCanvas.value || canvasOptions.value.some(asset => asset.id === selections[owner.key]!.canvasId)) &&
-    (!ambiguousOutfit(owner) || !form.roles.character.some(role => role !== 'identity_face') || selections[owner.key]!.outfitId !== null)) &&
+    (owner.category !== 'character' || !form.roles.character.some(role => role !== 'identity_face') ||
+      selections[owner.key]!.outfitIds.length > 0 && selections[owner.key]!.outfitIds.every(id => id === 0 || outfitOptions(owner).some(outfit => outfit.id === id)))) &&
   (!customSizes.value || selectedRoles.value.every(role => [form.sizes[role]?.width, form.sizes[role]?.height]
     .every(value => Number.isInteger(value) && value >= 256 && value <= 2048 && value % 32 === 0))))
 type PromptStatus = 'pending' | 'preparing' | 'ready' | 'failed'
 type PromptState = { status: PromptStatus; error: string }
-type PreparedRow = { owner: ReferenceOwner; request: ReferenceTaskRequest; error: string; baseline: string; profiles: VisualProfile[]; dirty: boolean; busy: boolean; ready: boolean; rebuilt: boolean; running: boolean; activeTab: string; states: Partial<Record<ReferenceRole, PromptState>> }
+type PreparedRow = { key: string; owner: ReferenceOwner; request: ReferenceTaskRequest; error: string; baseline: string; profiles: VisualProfile[]; dirty: boolean; busy: boolean; ready: boolean; rebuilt: boolean; running: boolean; activeTab: string; states: Partial<Record<ReferenceRole, PromptState>> }
 const rows = ref<PreparedRow[]>([])
 // 按完整准备输入缓存方案，返回阶段和重新勾选对象都不丢失人工编辑。
 const rowCache = new Map<string, PreparedRow>()
@@ -103,6 +105,12 @@ const generationProgress = computed(() => {
   return { ...totals, percentage: totals.total ? Math.min(100, Math.round((totals.completed + totals.failed) / totals.total * 100)) : 0 }
 })
 const taskStatusType = (task: ReferenceImageTask) => task.status === 'succeeded' ? 'success' : task.status === 'failed' ? 'danger' : task.status === 'suspended' ? 'warning' : 'info'
+const selectionLabel = (name: string, outfitId: number | null | undefined) => {
+  const outfit = props.outfits.find(outfit => outfit.id === outfitId)
+  return outfit ? `${name} · ${outfitLabel(outfit)}` : `${name} · ${t('referenceLibrary.anyOutfit')}`
+}
+const rowLabel = (row: PreparedRow) => row.owner.category === 'character'
+  ? selectionLabel(row.owner.name, row.request.outfit_variant_id) : row.owner.name
 let sequence = 0
 let disposed = false
 let batchController: AbortController | null = null
@@ -115,23 +123,32 @@ const progress = computed(() => {
     percentage: states.length ? Math.round((completed + failed) / states.length * 100) : 0 }
 })
 const currentPrompts = computed(() => rows.value.filter(row => row.running).map(row =>
-  `${row.owner.name} · ${row.request.roles.filter(role => row.states[role]?.status === 'preparing').map(roleLabel).join('、')}`).join('；'))
+  `${rowLabel(row)} · ${row.request.roles.filter(role => row.states[role]?.status === 'preparing').map(roleLabel).join('、')}`).join('；'))
 const syncRow = (row: PreparedRow) => {
   row.error = row.request.roles.map(role => row.states[role]?.error).find(Boolean) || ''
   row.ready = row.profiles.length > 0 && row.request.roles.every(role => row.states[role]?.status === 'ready')
 }
-const requests = (): Array<{ owner: ReferenceOwner; request: ReferenceRequest }> => selectedOwners.value.map(owner => {
-  const selection = selections[owner.key]!
-  const roles = [...form.roles[owner.category]]
-  return { owner, request: { entity_type: owner.category,
-    entity_id: owner.category === 'scene' ? (owner.sceneDefinitionVersion ?? 1) >= 2 ? null : selection.sceneId || null : owner.characterId, reference_subject_id: owner.subjectId,
-    outfit_variant_id: owner.category === 'character' && roles.some(role => role !== 'identity_face') ? selection.outfitId : null,
-    tool_preset_id: form.toolId!, roles, source_mode: form.sourceMode,
-    canvas_asset_id: needsCanvas.value ? selection.canvasId : null,
-    // 固定尺寸工作流不接收宽高覆盖；支持尺寸输入的工具才冻结各用途的自定义尺寸。
-    sizes: customSizes.value ? Object.fromEntries(roles.map(role => [role, { ...form.sizes[role] }])) : {},
-  } }
-})
+function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }> {
+  return selectedOwners.value.flatMap(owner => {
+    const selection = selections[owner.key]!
+    const roles = [...form.roles[owner.category]]
+    const bodyRoles = roles.filter(role => role !== 'identity_face')
+    const outfitIds = [...new Set(selection.outfitIds)].sort((a, b) => a - b)
+    // 脸部在多造型之间共用，只准备一份；身体图按明确造型分别冻结。
+    const variants = owner.category !== 'character' || !bodyRoles.length ? [{ outfitId: null, roles }]
+      : outfitIds.length === 1 ? [{ outfitId: outfitIds[0] || null, roles }]
+      : [...(roles.includes('identity_face') ? [{ outfitId: null, roles: ['identity_face'] as ReferenceRole[] }] : []),
+        ...outfitIds.map(id => ({ outfitId: id || null, roles: bodyRoles }))]
+    return variants.map(variant => ({ owner, request: { entity_type: owner.category,
+      entity_id: owner.category === 'scene' ? (owner.sceneDefinitionVersion ?? 1) >= 2 ? null : selection.sceneId || null : owner.characterId, reference_subject_id: owner.subjectId,
+      outfit_variant_id: variant.outfitId,
+      tool_preset_id: form.toolId!, roles: variant.roles, source_mode: form.sourceMode,
+      canvas_asset_id: needsCanvas.value ? selection.canvasId : null,
+      // 固定尺寸工作流不接收宽高覆盖；支持尺寸输入的工具才冻结各用途的自定义尺寸。
+      sizes: customSizes.value ? Object.fromEntries(variant.roles.map(role => [role, { ...form.sizes[role] }])) : {},
+    } }))
+  })
+}
 const requestKey = (owner: ReferenceOwner, request: ReferenceRequest) => JSON.stringify([
   owner.key, request.tool_preset_id, props.tools.find(tool => tool.id === request.tool_preset_id)?.prompt_type,
   request.entity_id, request.reference_subject_id, request.outfit_variant_id, request.source_mode, request.canvas_asset_id,
@@ -162,6 +179,13 @@ const applyPreview = (row: PreparedRow, preview: ReferencePromptPreview, roles =
   row.baseline = JSON.stringify(baseline)
   row.profiles = profiles; row.request.visual_profile_refs = refs
   row.rebuilt = preview.warnings?.includes('reference.profile_rebuilt') || false
+  // 同人物其它造型可能引用同一身份摘要；修订变化时保留手改文字并要求重新准备。
+  for (const sibling of rowCache.values()) {
+    if (sibling === row || !sibling.profiles.some(old => profiles.some(profile =>
+      old.id === profile.id && old.revision !== profile.revision))) continue
+    for (const role of sibling.request.roles) sibling.states[role] = { status: 'failed', error: t('referenceLibrary.batch.profileChanged') }
+    syncRow(sibling)
+  }
 }
 const prepareRow = async (row: PreparedRow, token: number, force = false, roles = row.request.roles) => {
   row.ready = false; row.running = true
@@ -187,7 +211,7 @@ const prepare = async () => {
     const key = requestKey(owner, request)
     let row = rowCache.get(key)
     if (!row) {
-      row = reactive<PreparedRow>({ owner,
+      row = reactive<PreparedRow>({ key, owner,
         request: { ...request, candidate_count: form.candidateCount, prompts: {} }, error: '', baseline: '', profiles: [], dirty: false, busy: false, ready: false, rebuilt: false, running: false, activeTab: `${owner.key}:${request.roles[0]}`,
         states: Object.fromEntries(request.roles.map(role => [role, { status: 'pending' as PromptStatus, error: '' }])) })
       rowCache.set(key, row); missing.push(row)
@@ -315,7 +339,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
       </div>
       <p class="batch-help">{{ t('referenceLibrary.batch.generationHelp') }}</p>
       <article v-for="task in generationTasks" :key="task.id" class="batch-generation-task">
-        <div class="batch-progress-heading"><strong>{{ task.subject_name || task.character_name }}</strong>
+        <div class="batch-progress-heading"><strong>{{ task.entity_type === 'character' ? selectionLabel(task.subject_name || task.character_name || '', task.outfit_variant_id) : task.subject_name }}</strong>
           <el-tag :type="taskStatusType(task)">{{ t(`activityCenter.status.${task.status}`) }}</el-tag></div>
         <p class="batch-help">{{ task.selected_roles.map(role => roleLabel(role as ReferenceRole)).join('、') }}</p>
         <el-progress :percentage="taskProgress(task).percentage" :status="task.status === 'failed' || task.status === 'suspended' ? 'warning' : task.status === 'succeeded' ? 'success' : undefined" />
@@ -354,9 +378,11 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
       <div v-for="owner in selectedOwners.filter(owner => owner.category === 'scene' || needsCanvas || owner.category === 'character' && form.roles.character.some(role => role !== 'identity_face'))" :key="owner.key" class="batch-owner-options">
         <strong>{{ owner.name }}</strong>
         <el-form-item v-if="owner.category === 'character' && form.roles.character.some(role => role !== 'identity_face')" :label="t('referenceLibrary.applicability')"><template #label><span class="field-with-info">{{ t('referenceLibrary.applicability') }}<InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" /></span></template>
-          <el-select v-model="selections[owner.key]!.outfitId" clearable :placeholder="t(ambiguousOutfit(owner) ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')">
-            <el-option v-for="outfit in outfitOptions(owner)" :key="outfit.id" :value="outfit.id" :label="`${outfit.name} · v${outfit.version}`" />
-          </el-select><p v-if="ambiguousOutfit(owner) && !selections[owner.key]!.outfitId" class="batch-help">{{ t('referenceLibrary.ambiguousOutfits') }}</p>
+          <el-select v-model="selections[owner.key]!.outfitIds" multiple filterable collapse-tags collapse-tags-tooltip :max-collapse-tags="2" :aria-label="`${owner.name} · ${t('referenceLibrary.applicability')}`" :placeholder="t('referenceLibrary.batch.selectOutfits')">
+            <el-option :value="0" :label="t('referenceLibrary.anyOutfit')" />
+            <el-option v-for="outfit in outfitOptions(owner)" :key="outfit.id" :value="outfit.id" :label="outfitLabel(outfit)" />
+          </el-select><el-button link type="primary" :disabled="selectionLocked || !outfitOptions(owner).length" @click="selectAllOutfits(owner)">{{ t('referenceLibrary.batch.allOutfits') }}</el-button>
+          <p class="batch-help">{{ t('referenceLibrary.batch.outfitsHelp') }}</p>
         </el-form-item>
         <el-form-item v-if="owner.category === 'scene' && (owner.sceneDefinitionVersion ?? 1) < 2" :label="t('referenceLibrary.sceneScope')"><template #label><span class="field-with-info">{{ t('referenceLibrary.sceneScope') }}<InfoTip :content="t('referenceLibrary.sceneScopeHelp')" :label="t('referenceLibrary.sceneScope')" /></span></template>
           <el-select v-model="selections[owner.key]!.sceneId"><el-option :value="0" :label="t('referenceLibrary.sceneGeneral')" />
@@ -367,7 +393,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
           <el-select v-model="selections[owner.key]!.canvasId" clearable :placeholder="t('referenceLibrary.selectCanvas')"><el-option v-for="asset in canvasOptions" :key="asset.id" :value="asset.id" :label="`#${asset.id} · ${t(`visualBible.roleLabels.${asset.role}`)} · v${asset.version}`" /></el-select>
         </el-form-item>
       </div>
-      <el-alert v-if="selectedOwners.length > 100" type="warning" :closable="false" :title="t('referenceLibrary.batch.limit')" />
+      <el-alert v-if="plannedTasks.length > 100" type="warning" :closable="false" :title="t('referenceLibrary.batch.limit')" />
     </el-form>
     <section v-show="stage === 1">
       <el-alert v-if="createdTasks.length" class="batch-summary" type="info" :closable="false" :title="t('referenceLibrary.batch.savedTasksHelp')" />
@@ -377,8 +403,8 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
         <el-progress :percentage="progress.percentage" :status="progress.failed ? 'warning' : progress.completed === progress.total ? 'success' : undefined" />
         <p v-if="currentPrompts" class="batch-help">{{ t('referenceLibrary.batch.currentPrompt', { name: currentPrompts }) }}</p>
       </div>
-      <el-collapse><el-collapse-item v-for="row in rows" :key="row.owner.key" :name="row.owner.key">
-        <template #title><div class="batch-row-title"><strong>{{ row.owner.name }}</strong>
+      <el-collapse><el-collapse-item v-for="row in rows" :key="row.key" :name="row.key">
+        <template #title><div class="batch-row-title"><strong>{{ rowLabel(row) }}</strong>
           <span class="batch-role-status" v-for="role in row.request.roles" :key="role">
             <span>{{ roleLabel(role) }}</span><el-tag size="small" :type="statusType(row.states[role]!.status)">{{ t(`referenceLibrary.batch.promptStatuses.${row.states[role]!.status}`) }}</el-tag>
           </span></div></template>
@@ -390,7 +416,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
         <el-tabs v-model="row.activeTab"><el-tab-pane v-for="role in row.request.roles" :key="role" :name="`${row.owner.key}:${role}`" :label="roleLabel(role)">
           <div class="batch-prompt-toolbar"><el-tag :type="statusType(row.states[role]!.status)">{{ t(`referenceLibrary.batch.promptStatuses.${row.states[role]!.status}`) }}</el-tag>
             <el-button :loading="row.states[role]!.status === 'preparing'" :disabled="row.running || submitting || row.dirty || row.busy || row.states[role]!.status === 'pending'"
-              :aria-label="t('referenceLibrary.batch.regenerateNamed', { name: row.owner.name, role: roleLabel(role) })" @click="retryPrompt(row, role)">{{ t('referenceLibrary.batch.regeneratePrompt') }}</el-button></div>
+              :aria-label="t('referenceLibrary.batch.regenerateNamed', { name: rowLabel(row), role: roleLabel(role) })" @click="retryPrompt(row, role)">{{ t('referenceLibrary.batch.regeneratePrompt') }}</el-button></div>
           <el-alert v-if="row.states[role]!.error" type="error" :closable="false" :title="row.states[role]!.error" />
           <p v-if="!row.request.prompts[role]" class="batch-help">{{ t(`referenceLibrary.batch.promptHints.${row.states[role]!.status}`) }}</p>
           <el-form v-else label-position="top"><el-form-item :label="t('imageSpecs.positivePrompt')"><el-input v-model="row.request.prompts[role]!.positive" type="textarea" :rows="4" :disabled="submitting || row.states[role]!.status === 'preparing'" /></el-form-item>
@@ -405,7 +431,7 @@ onBeforeUnmount(() => { disposed = true; sequence += 1; batchController?.abort()
       <el-button @click="back">{{ t('referenceLibrary.batch.back') }}</el-button>
       <el-button @click="goToStage(1)">{{ t('referenceLibrary.batch.backPrompts') }}</el-button>
       <el-button type="primary" @click="close">{{ t('referenceLibrary.batch.closeGeneration') }}</el-button></div>
-      <template v-else><span class="batch-footer-summary">{{ t('referenceLibrary.batch.summary', { subjects: selectedOwners.length, count: requestCount }) }}</span><div class="batch-footer">
+      <template v-else><span class="batch-footer-summary">{{ t('referenceLibrary.batch.summary', { subjects: selectedOwners.length, tasks: plannedTasks.length, count: requestCount }) }}</span><div class="batch-footer">
       <el-button :disabled="submitting" @click="close">{{ t('projects.cancel') }}</el-button>
       <el-button v-if="reviewing" :disabled="submitting" @click="back">{{ t('referenceLibrary.batch.back') }}</el-button>
       <el-button v-if="createdTasks.length" :disabled="submitting" :type="reviewing && !draftChanged ? 'primary' : 'default'" @click="goToStage(2)">{{ t('referenceLibrary.batch.viewGeneration') }}</el-button>

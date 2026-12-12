@@ -41,6 +41,13 @@ def create_config(service, *, provider=LLMProvider.OPENAI_COMPATIBLE, name="API"
         model_names=["same/model", "other-model"], default_model="same/model", api_key="test-only", is_active=active)
 
 
+def test_section_concurrency_defaults_to_ten_and_preserves_saved_value(settings_db):
+    _, service = settings_db
+    assert service.get_app_settings().script_section_max_concurrency == 10
+    service.update_app_settings(script_section_max_concurrency=3)
+    assert service.get_app_settings().script_section_max_concurrency == 3
+
+
 def test_task_override_restores_live_markdown_and_keeps_other_settings(settings_db, monkeypatch):
     _, service = settings_db
     key = SystemPromptKey.SCRIPT_WRITER
@@ -75,8 +82,10 @@ def test_agent_constructors_consume_task_settings(settings_db, monkeypatch, modu
     monkeypatch.setattr(module, creator, lambda **kwargs: object())
     agent = getattr(module, class_name)(llm=object())
     assert agent.prompt.startswith("CUSTOM TASK SYSTEM")
-    if module_name in {"script_planning_agent", "page_script_writer_agent", "script_supervisor_agent"}:
+    if module_name in {"script_planning_agent", "page_script_writer_agent"}:
         assert PromptLoader.load("script_visual_context_protocol.md") in agent.prompt
+    if module_name == "script_supervisor_agent":
+        assert "判定标准的唯一来源" in agent.prompt
 
 
 def test_model_prompts_are_isolated_and_new_models_freeze_current_text(settings_db):

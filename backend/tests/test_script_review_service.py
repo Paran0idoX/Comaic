@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import asyncio
 
 import pytest
 
@@ -27,6 +28,9 @@ class ReviewRepository:
 
     def list_script_task_pages(self, _task_id):
         return self.pages
+
+    def get_app_settings(self):
+        return SimpleNamespace(script_section_max_concurrency=10)
 
     def update_page_script_review_status(self, *, page_id, status, error_message=None):
         page = next(item for item in self.pages if item.id == page_id)
@@ -69,6 +73,25 @@ def _service(repository):
 
 
 @pytest.mark.asyncio
+async def test_cancelling_parent_worker_closes_pending_agent_call():
+    """暂停外层 worker 必须停止实际调用，而不是只停止消费结果。"""
+    service = ScriptService(SimpleNamespace())
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+    async def call():
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+    worker = asyncio.create_task(service._await_agent_or_suspended(1, call()))
+    await entered.wait()
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
 async def test_review_existing_pages_updates_each_result_without_rewriting(monkeypatch) -> None:
     section = SimpleNamespace(id=8, section_no=9, task_id=3)
     pages = [
@@ -96,7 +119,7 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(monke
             }
 
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent", lambda: Supervisor()
+        "backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor()
     )
 
     events = [
@@ -139,7 +162,7 @@ async def test_existing_page_missing_visible_binding_cannot_pass_supervisor(monk
     class Supervisor:
         async def review_section_pages(self, **_kwargs):
             return {"reviews": [{"page_no": 1, "passed": True, "summary": "ok"}]}
-    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda: Supervisor())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor())
     events = [event async for event in service.stream_review_script_pages(task_id=3)]
     assert page.script_review_status == PageScriptReviewStatus.FAILED
     assert "chen_yan" in page.script_review_error
@@ -159,15 +182,15 @@ async def test_review_existing_pages_failure_does_not_leave_reviewing(monkeypatc
             raise RuntimeError("provider failed")
 
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent", lambda: Supervisor()
+        "backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor()
     )
 
     with pytest.raises(RuntimeError, match="provider failed"):
         async for _event in service.stream_review_script_pages(task_id=3):
             pass
 
-    assert page.script_review_status == PageScriptReviewStatus.FAILED
-    assert page.script_review_error == "common.internal_error"
+    assert page.script_review_status == PageScriptReviewStatus.UNREVIEWED
+    assert page.script_review_error is None
 
 
 @pytest.mark.asyncio

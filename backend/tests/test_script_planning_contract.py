@@ -8,6 +8,7 @@ import pytest
 
 from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent
+from backend.agents.script_review_context import build_review_facts
 from backend.models.enums import ScriptGenerationMode, ScriptGenerationTaskStatus
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.script_service import ScriptService
@@ -97,14 +98,19 @@ def test_locked_page_plan_reaches_writer_and_supervisor_after_reload(context_ser
         section_scenes=locked["scenes"], section_characters=[], outline_characters=[],
         previous_context={}, user_requirement="", feedback="", is_revision=False, current_pages=[],
     )
-    supervisor_input = ScriptSupervisorAgent._build_review_input(
+    supervisor = ScriptSupervisorAgent(llm=object())
+    facts = build_review_facts(
         outline="Campus story", current_section=current_section,
-        section_scenes=locked["scenes"], section_characters=[], outline_characters=[], pages=[],
+        section_scenes=locked["scenes"], section_characters=[], outline_characters=[],
+        pages=[{"page_no": 1}], readonly_pages=[],
     )
-    for content in (writer_input, supervisor_input):
-        assert "第 1 页，场景 key：campus" in content
-        assert "The rain-soaked campus is empty." in content
-        assert "第 2 页，场景 key：classroom" in content
+    supervisor_input = supervisor._build_review_input(facts=facts)
+    assert "第 1 页，场景 key：campus" in writer_input
+    assert "第 2 页，场景 key：classroom" in writer_input
+    assert "The rain-soaked campus is empty." in writer_input
+    assert "The rain-soaked campus is empty." in supervisor_input
+    assert facts["section_plan"]["page_plan"] == locked["page_plan"]
+    assert set(facts["pages"]) == {"1"} and facts["readonly_pages"] == {}
 
 
 def test_revision_feedback_only_targets_failed_pages_and_preserves_passed_reviews():

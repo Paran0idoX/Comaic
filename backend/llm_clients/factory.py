@@ -1,6 +1,6 @@
 import os
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
@@ -33,7 +33,7 @@ class LLMConfigInput:
     provider: LLMProvider
     base_url: str | None
     model: str
-    api_key: str | None
+    api_key: str | None = field(repr=False)
     thinking_enabled: bool | None = None
     global_system_prompt: str | None = None
 
@@ -53,23 +53,33 @@ def get_tool_chat_model() -> BaseChatModel:
 def create_chat_model_from_active_config(*, thinking_enabled: bool | None = None) -> BaseChatModel:
     """从 SQLite 当前 active 配置创建模型；保存设置后后续新 Agent 会自动使用新配置。"""
 
+    return create_chat_model(get_active_chat_config_snapshot(thinking_enabled=thinking_enabled))
+
+
+def get_active_chat_config_snapshot(*, thinking_enabled: bool | None = None, read_only: bool = False) -> LLMConfigInput:
+    """冻结配置但不实例化 ChatModel，供决策初筛后的延迟回退使用。"""
+
     with SessionLocal() as session:
         repository = ComicRepository(session)
-        ensure_llm_configs(repository)
+        if not read_only:
+            ensure_llm_configs(repository)
         config = repository.get_active_llm_config()
+        if config is None and read_only:
+            # 试审不能通过首次初始化写库；缺少 Key 只在真正回退调用时返回错误。
+            return LLMConfigInput(provider=LLMProvider.DEEPSEEK, base_url="",
+                model=os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash").strip(), api_key=None,
+                thinking_enabled=thinking_enabled)
         if config is None:
             raise ValueError("LLMConfig not found.")
-        return create_chat_model(
-            LLMConfigInput(
-                provider=config.provider,
-                base_url=config.base_url,
-                model=config.default_model,
-                api_key=config.api_key,
-                thinking_enabled=thinking_enabled,
-                global_system_prompt=model_prompt_overrides(config).get(
-                    config.default_model, default_model_system_prompt(config)
-                ),
-            )
+        return LLMConfigInput(
+            provider=config.provider,
+            base_url=config.base_url,
+            model=config.default_model,
+            api_key=config.api_key,
+            thinking_enabled=thinking_enabled,
+            global_system_prompt=model_prompt_overrides(config).get(
+                config.default_model, default_model_system_prompt(config)
+            ),
         )
 
 

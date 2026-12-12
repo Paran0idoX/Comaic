@@ -2,13 +2,17 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
+from anyio import CancelScope
+
 from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.agents.script_planning_agent import ScriptPlanningAgent
-from backend.agents.script_supervisor_agent import ScriptSupervisorAgent
+from backend.agents.script_supervisor_agent import ScriptSupervisorAgent, JEV_REVIEW_CONCURRENCY, LLM_REVIEW_CONCURRENCY
+from backend.models.script_review_rules import ScriptReviewRuleSnapshot
+from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import (
     ComicPage,
@@ -22,6 +26,8 @@ from backend.models.comic import (
 )
 from backend.models.enums import (
     PageScriptReviewStatus,
+    ScriptReviewSource,
+    ScriptReviewStageStatus,
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
     ScriptSectionStatus,
@@ -52,14 +58,18 @@ class SectionGenerationError(Exception):
 
 
 @dataclass
-class PendingSectionReview:
-    """当前 SSE 批次内的异步分段审查任务。"""
+class ScriptConcurrency:
+    """单次运行共享名额；写作和审查分开，切换阶段时不能同时持有。"""
 
-    section: ScriptSection
-    pages: list[dict]
-    visual_context: dict
-    review_round: int
-    task: asyncio.Task[dict]
+    generation: asyncio.Semaphore
+    review: asyncio.Semaphore
+    decision: asyncio.Semaphore
+    llm: asyncio.Semaphore
+
+    @classmethod
+    def create(cls, section_limit: int) -> "ScriptConcurrency":
+        return cls(asyncio.Semaphore(section_limit), asyncio.Semaphore(section_limit),
+                   asyncio.Semaphore(JEV_REVIEW_CONCURRENCY), asyncio.Semaphore(LLM_REVIEW_CONCURRENCY))
 
 
 @dataclass
@@ -262,6 +272,7 @@ class ScriptService:
     ) -> tuple[ScriptGenerationTask, ComicPage]:
         """同步生成单页脚本并保存到 comic_page。"""
 
+        rules_snapshot = get_script_review_rule_snapshot()
         self._validate_page_args(page_no=page_no, total_pages=total_pages)
         outline_version = self._resolve_outline_version(
             project_id=project_id,
@@ -319,8 +330,8 @@ class ScriptService:
             )
             locked = self._section_visual_context(task_id=task.id, section=section, outline_version_id=outline_version.id)
             section_scenes, section_characters = locked["scenes"], locked["characters"]
-            writer_agent = PageScriptWriterAgent()
-            supervisor_agent = ScriptSupervisorAgent()
+            writer_agent = PageScriptWriterAgent(rules_snapshot=rules_snapshot)
+            supervisor_agent = ScriptSupervisorAgent(rules_snapshot=rules_snapshot)
             previous_context = {"completed_section_summaries": [], "recent_full_sections": []}
             feedback = ""
             normalized_pages: list[dict] | None = None
@@ -418,16 +429,19 @@ class ScriptService:
             user_requirement=user_requirement,
         )
         running_task_registry.register(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
+        stream = self._stream_batch_task(
+            task=task, outline_version=outline_version,
+            user_requirement=user_requirement or "", is_continue=False,
+        )
         try:
-            async for event, payload in self._stream_batch_task(
-                task=task,
-                outline_version=outline_version,
-                user_requirement=user_requirement or "",
-                is_continue=False,
-            ):
+            async for event, payload in stream:
                 yield event, payload
         finally:
-            running_task_registry.unregister(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
+            try:
+                # 外层 SSE generator 退出时必须同步关闭内层，不能仅依赖异步垃圾回收。
+                await stream.aclose()
+            finally:
+                running_task_registry.unregister(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
 
     async def stream_continue_batch_script_generation(
         self,
@@ -457,16 +471,64 @@ class ScriptService:
             status=ScriptGenerationTaskStatus.RUNNING,
         )
         running_task_registry.register(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
+        stream = self._stream_batch_task(
+            task=task, outline_version=outline_version,
+            user_requirement=user_requirement or task.user_requirement or "", is_continue=True,
+        )
         try:
-            async for event, payload in self._stream_batch_task(
-                task=task,
-                outline_version=outline_version,
-                user_requirement=user_requirement or task.user_requirement or "",
-                is_continue=True,
-            ):
+            async for event, payload in stream:
                 yield event, payload
         finally:
-            running_task_registry.unregister(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
+            try:
+                await stream.aclose()
+            finally:
+                running_task_registry.unregister(RuntimeTaskType.SCRIPT_GENERATION_TASK, task.id)
+
+    async def trial_review_page(self, *, page_id: int, rules_snapshot: ScriptReviewRuleSnapshot) -> dict:
+        """读取原任务和实际绑定进行试审，全程不更新任务、页面或审查状态。"""
+        from backend.i18n.errors import translate
+        import time
+
+        started = time.monotonic()
+        page = self.repository.get_page(page_id)
+        if page is None:
+            raise AppError("script.trial.page_not_found", status_code=404)
+        section = page.section
+        if section is None or not page.summary:
+            raise AppError("script.trial.context_missing", status_code=422)
+        task = self.get_script_task(section.task_id)
+        outline = self.repository.get_outline_version(task.outline_version_id) if task.outline_version_id else None
+        if outline is None or not outline.content.strip():
+            raise AppError("script.trial.context_missing", status_code=422)
+        try:
+            visual = self._section_visual_context(task_id=task.id, section=section, outline_version_id=outline.id)
+        except ValueError:
+            raise AppError("script.trial.context_missing", status_code=422) from None
+        scene_map = {scene["scene_key"]: scene for scene in visual["scenes"]}
+        if page.script_scene is not None:
+            scene_map[page.script_scene.scene_key] = self._scene_to_payload(page.script_scene)
+        visual["scenes"] = list(scene_map.values())
+        payload = self._page_to_writer_payload(page)
+        skipped = {"status": ScriptReviewStageStatus.SKIPPED.value, "reason_code": "script.trial.structure_invalid"}
+        try:
+            self._normalize_single_page(pages=[payload], section=section, page_no=page.page_no)
+            self._validate_page_visual_references(pages=[payload], visual_context=visual)
+        except ValueError as exc:
+            message = translate("script.trial.structure_invalid", "zh")
+            return {"page_id": page.id, "review": {"page_no": page.page_no, "passed": False,
+                "summary": message, "summary_code": "script.trial.structure_invalid", "revision_suggestions": [str(exc)],
+                "violated_rule_ids": [], "review_source": ScriptReviewSource.STRUCTURAL.value},
+                "structural": {"status": ScriptReviewStageStatus.FAILED.value, "reason_code": "script.trial.structure_invalid"},
+                "jev": skipped, "llm": dict(skipped), "elapsed_ms": round((time.monotonic() - started) * 1000)}
+        supervisor = ScriptSupervisorAgent(rules_snapshot=rules_snapshot, include_rule_results=True, read_only=True)
+        result = await supervisor.review_section_pages(
+            outline=outline.content, current_section=self._section_agent_context(section, visual),
+            section_scenes=visual["scenes"], section_characters=visual["characters"],
+            outline_characters=self._outline_characters_context(outline.id), pages=[payload],
+        )
+        return {"page_id": page.id, "review": result["reviews"][0],
+                "structural": {"status": ScriptReviewStageStatus.COMPLETED.value},
+                **supervisor.diagnostics[page.page_no], "elapsed_ms": round((time.monotonic() - started) * 1000)}
 
     async def stream_review_script_pages(
         self,
@@ -476,6 +538,7 @@ class ScriptService:
     ):
         """仅复审当前落库脚本，不调用 Writer，也不覆盖人工修订内容。"""
 
+        rules_snapshot = get_script_review_rule_snapshot()
         task = self.get_script_task(task_id)
         if task.status != ScriptGenerationTaskStatus.SUCCEEDED:
             raise AppError(
@@ -543,145 +606,125 @@ class ScriptService:
             sections_by_id[section.id] = section
             pages_by_section.setdefault(section.id, []).append(page)
 
-        supervisor_agent = ScriptSupervisorAgent()
+        section_limit = max(1, min(20, self.repository.get_app_settings().script_section_max_concurrency))
+        slots = ScriptConcurrency.create(section_limit)
+        event_queue: asyncio.Queue[dict] = asyncio.Queue()
+        jobs = []
+        for section_id in sorted(pages_by_section, key=lambda value: sections_by_id[value].section_no):
+            section = sections_by_id[section_id]
+            section_pages = sorted(pages_by_section[section_id], key=lambda page: page.page_no)
+            visual_context = self._section_visual_context(
+                task_id=task.id, section=section, outline_version_id=outline_version.id,
+            )
+            # 复审使用实际绑定，允许人工选择本批次其它锁定场景。
+            scene_map = {scene["scene_key"]: scene for scene in visual_context["scenes"]}
+            for page in section_pages:
+                if getattr(page, "script_scene", None) is not None:
+                    scene_map[page.script_scene.scene_key] = self._scene_to_payload(page.script_scene)
+            visual_context["scenes"] = list(scene_map.values())
+            jobs.append((
+                section, visual_context, [self._page_to_writer_payload(page) for page in section_pages],
+                ScriptSupervisorAgent(rules_snapshot=rules_snapshot, decision_slots=slots.decision, llm_slots=slots.llm),
+            ))
+
+        async def review_section(section, visual, pages, supervisor):
+            async def emit(review):
+                await event_queue.put({"type": "page_review", "section": section, "review": review})
+
+            try:
+                async with slots.review:
+                    await self._put_sse_event(event_queue, "phase", {
+                        "code": "script.section.review_started", "section_no": section.section_no,
+                        "page_nos": [page["page_no"] for page in pages], "attempt": 1,
+                    })
+                    valid_pages = []
+                    for page in pages:
+                        try:
+                            self._validate_page_visual_references(pages=[page], visual_context=visual)
+                        except ValueError as exc:
+                            await emit({
+                                "page_no": page["page_no"], "passed": False, "summary": str(exc),
+                                "revision_suggestions": [str(exc)], "review_source": ScriptReviewSource.STRUCTURAL.value,
+                                "summary_code": "script.trial.structure_invalid",
+                            })
+                        else:
+                            valid_pages.append(page)
+                    if valid_pages:
+                        await self._review_section_with_callback(
+                            supervisor_agent=supervisor, pages=valid_pages, on_page_review=emit,
+                            outline=outline_version.content,
+                            current_section=self._section_agent_context(section, visual),
+                            section_scenes=visual["scenes"], section_characters=visual["characters"],
+                            outline_characters=outline_characters,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await event_queue.put({"type": "worker_error", "error": exc})
+            finally:
+                await event_queue.put({"type": "worker_done"})
+
         pending_page_ids = {page.id for page in target_pages}
+        pages_by_no = {page.page_no: page for page in target_pages}
         passed_count = 0
         failed_count = 0
         failed_page_nos: list[int] = []
-        yield "phase", {
-            "code": "script.review_existing.started",
-            "task_id": task.id,
-            "count": len(target_pages),
-            "page_nos": [page.page_no for page in target_pages],
-        }
-
+        workers: list[asyncio.Task] = []
         try:
+            yield "phase", {
+                "code": "script.review_existing.started", "task_id": task.id,
+                "count": len(target_pages), "page_nos": [page.page_no for page in target_pages],
+            }
             for page in target_pages:
                 updated = self.repository.update_page_script_review_status(
-                    page_id=page.id,
-                    status=PageScriptReviewStatus.REVIEWING,
-                    error_message=None,
+                    page_id=page.id, status=PageScriptReviewStatus.REVIEWING, error_message=None,
                 )
-                yield "page", {
-                    "action": "updated",
-                    "page": self._page_to_payload(updated),
-                    "page_no": updated.page_no,
-                    "revision_note": "",
-                }
+                yield "page", {"action": "updated", "page": self._page_to_payload(updated),
+                               "page_no": updated.page_no, "revision_note": ""}
 
-            for section_id in sorted(
-                pages_by_section,
-                key=lambda value: sections_by_id[value].section_no,
-            ):
-                section = sections_by_id[section_id]
-                section_pages = sorted(
-                    pages_by_section[section_id], key=lambda page: page.page_no
-                )
-                visual_context = self._section_visual_context(
-                    task_id=task.id,
-                    section=section,
-                    outline_version_id=outline_version.id,
-                )
-                # 人工可选本批次的其它锁定场景；复审读实际绑定，不扩展自动 Writer 的范围。
-                scene_map = {scene["scene_key"]: scene for scene in visual_context["scenes"]}
-                for page in section_pages:
-                    if getattr(page, "script_scene", None) is not None:
-                        scene_map[page.script_scene.scene_key] = self._scene_to_payload(page.script_scene)
-                visual_context["scenes"] = list(scene_map.values())
-                yield "phase", {
-                    "code": "script.section.review_started",
-                    "section_no": section.section_no,
-                    "page_nos": [page.page_no for page in section_pages],
-                    "attempt": 1,
-                }
-                review_result = await supervisor_agent.review_section_pages(
-                    outline=outline_version.content,
-                    current_section=self._section_agent_context(section, visual_context),
-                    section_scenes=visual_context["scenes"],
-                    section_characters=visual_context["characters"],
-                    outline_characters=outline_characters,
-                    pages=[self._page_to_writer_payload(page) for page in section_pages],
-                )
-                reviews = [
-                    review
-                    for review in review_result.get("reviews", [])
-                    if isinstance(review, dict)
-                ]
-                reviews_by_page_no = {
-                    int(review["page_no"]): review for review in reviews
-                }
-                # 人工编辑和旧页面也可能漏绑角色，LLM 的通过结论不能绕过结构校验。
-                for page in section_pages:
-                    try:
-                        self._validate_page_visual_references(
-                            pages=[self._page_to_writer_payload(page)], visual_context=visual_context
-                        )
-                    except ValueError as exc:
-                        reviews_by_page_no[page.page_no] = {
-                            "page_no": page.page_no,
-                            "passed": False,
-                            "summary": str(exc),
-                            "revision_suggestions": [str(exc)],
-                        }
-                feedback_by_page_no = self._review_feedback_by_page_no(list(reviews_by_page_no.values()))
-                for page in section_pages:
-                    review = reviews_by_page_no[page.page_no]
-                    passed = bool(review.get("passed"))
-                    error_message = None
+            workers = [asyncio.create_task(review_section(*job)) for job in jobs]
+            completed = 0
+            while completed < len(workers):
+                message = await event_queue.get()
+                if message["type"] == "worker_done":
+                    completed += 1
+                elif message["type"] == "worker_error":
+                    raise message["error"]
+                elif message["type"] == "event":
+                    yield message["event"], message["payload"]
+                elif message["type"] == "page_review":
+                    review = message["review"]
+                    page = pages_by_no[int(review["page_no"])]
+                    passed = bool(review["passed"])
                     if passed:
                         passed_count += 1
                     else:
                         failed_count += 1
                         failed_page_nos.append(page.page_no)
-                        error_message = feedback_by_page_no.get(
-                            page.page_no,
-                            str(review.get("summary", "")).strip()
-                            or "script.review_failed",
-                        )
                     updated = self.repository.update_page_script_review_status(
                         page_id=page.id,
-                        status=(
-                            PageScriptReviewStatus.PASSED
-                            if passed
-                            else PageScriptReviewStatus.FAILED
-                        ),
-                        error_message=error_message,
+                        status=PageScriptReviewStatus.PASSED if passed else PageScriptReviewStatus.FAILED,
+                        error_message=None if passed else self._review_feedback([review]),
                     )
                     pending_page_ids.discard(page.id)
-                    yield "review", {"section_no": section.section_no, **review}
-                    yield "page", {
-                        "action": "updated",
-                        "page": self._page_to_payload(updated),
-                        "page_no": updated.page_no,
-                        "revision_note": "",
-                    }
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            error = app_error_from_exception(exc)
-            for page_id in list(pending_page_ids):
-                self.repository.update_page_script_review_status(
-                    page_id=page_id,
-                    status=PageScriptReviewStatus.FAILED,
-                    error_message=error.code,
-                )
-                pending_page_ids.discard(page_id)
-            raise
+                    yield "review", {"section_no": message["section"].section_no, **review}
+                    yield "page", {"action": "updated", "page": self._page_to_payload(updated),
+                                   "page_no": updated.page_no, "revision_note": ""}
         finally:
-            # SSE 连接被关闭时不能把页面永久留在 reviewing；下次可直接再次复审。
-            for page_id in list(pending_page_ids):
-                self.repository.update_page_script_review_status(
-                    page_id=page_id,
-                    status=PageScriptReviewStatus.UNREVIEWED,
-                    error_message=None,
-                )
+            # SSE 使用 AnyIO 持续取消作用域，清理期间屏蔽它，确保实际请求已退出。
+            with CancelScope(shield=True):
+                for worker in workers:
+                    if not worker.done():
+                        worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                for page_id in pending_page_ids:
+                    self.repository.update_page_script_review_status(
+                        page_id=page_id, status=PageScriptReviewStatus.UNREVIEWED, error_message=None,
+                    )
 
         yield "done", {
-            "task_id": task.id,
-            "total": len(target_pages),
-            "passed": passed_count,
-            "failed": failed_count,
-            "failed_page_nos": sorted(failed_page_nos),
+            "task_id": task.id, "total": len(target_pages), "passed": passed_count,
+            "failed": failed_count, "failed_page_nos": sorted(failed_page_nos),
         }
 
     async def _stream_batch_task(
@@ -694,7 +737,10 @@ class ScriptService:
     ):
         """执行批量脚本任务；新建和继续生成共用这一条 section 编排链路。"""
 
+        # 在规划和 worker 创建前冻结一次，避免设置变化让同一运行产生两套标准。
+        rules_snapshot = get_script_review_rule_snapshot()
         total_pages = task.total_pages
+        section_limit = self.repository.get_app_settings().script_section_max_concurrency
         yield "task", {"task_id": task.id, "status": task.status.value}
         yield "phase", {
             "code": "script.continue.started" if is_continue else "script.planning.started"
@@ -777,16 +823,22 @@ class ScriptService:
             }
             yield "phase", {"code": "script.planning.locked"}
 
-            async for event_name, payload in self._stream_concurrent_sections(
+            section_stream = self._stream_concurrent_sections(
                 task=task,
                 outline_version=outline_version,
                 persisted_sections=persisted_sections,
                 outline_characters=outline_characters,
                 user_requirement=user_requirement,
-            ):
-                yield event_name, payload
-                if event_name == "suspended":
-                    return
+                rules_snapshot=rules_snapshot,
+                max_concurrency=section_limit,
+            )
+            try:
+                async for event_name, payload in section_stream:
+                    yield event_name, payload
+                    if event_name == "suspended":
+                        return
+            finally:
+                await section_stream.aclose()
             task = self.repository.update_script_task(
                 task_id=task.id,
                 status=ScriptGenerationTaskStatus.SUCCEEDED,
@@ -960,17 +1012,24 @@ class ScriptService:
         """等待 Agent 调用，同时轮询暂停状态；暂停后取消当前调用并返回信号。"""
 
         agent_task = asyncio.create_task(coro)
-        while True:
-            done, _ = await asyncio.wait({agent_task}, timeout=1)
-            if done:
-                return False, agent_task.result()
-            if self._is_script_task_suspended(task_id):
+        try:
+            while True:
+                done, _ = await asyncio.wait({agent_task}, timeout=1)
+                if done:
+                    return False, agent_task.result()
+                if self._is_script_task_suspended(task_id):
+                    agent_task.cancel()
+                    try:
+                        await agent_task
+                    except asyncio.CancelledError:
+                        pass
+                    return True, None
+        finally:
+            # worker 被上层暂停/断连取消时，asyncio.wait 不会自动取消独立子任务。
+            # 必须收尾，否则 Jev/LLM 会在 SSE 结束后继续请求并占用资源。
+            if not agent_task.done():
                 agent_task.cancel()
-                try:
-                    await agent_task
-                except asyncio.CancelledError:
-                    pass
-                return True, None
+                await asyncio.gather(agent_task, return_exceptions=True)
 
     @staticmethod
     def _recent_section_pages_for_writer(
@@ -997,9 +1056,12 @@ class ScriptService:
         persisted_sections: list[ScriptSection],
         outline_characters: list[dict],
         user_requirement: str,
+        rules_snapshot: ScriptReviewRuleSnapshot | None = None,
+        max_concurrency: int | None = None,
     ):
         """按 section 并发生成脚本；主 generator 串行落库和输出 SSE。"""
 
+        rules_snapshot = rules_snapshot if rules_snapshot is not None else get_script_review_rule_snapshot()
         jobs: list[SectionGenerationJob] = []
         for section in persisted_sections:
             if self._is_script_task_suspended(task.id):
@@ -1060,27 +1122,31 @@ class ScriptService:
         if not jobs:
             return
 
-        configured_concurrency = self.repository.get_app_settings().script_section_max_concurrency
+        configured_concurrency = (max_concurrency if max_concurrency is not None
+                                  else self.repository.get_app_settings().script_section_max_concurrency)
         worker_count = min(len(jobs), max(1, min(20, configured_concurrency)))
         yield "phase", {
             "code": "script.sections.concurrent_started",
             "count": len(jobs),
             "section_count": len(jobs),
             "worker_count": worker_count,
+            "review_worker_count": worker_count,
         }
 
-        job_queue: asyncio.Queue[SectionGenerationJob | None] = asyncio.Queue()
         event_queue: asyncio.Queue[dict] = asyncio.Queue()
-        for job in jobs:
-            job_queue.put_nowait(job)
-        for _ in range(worker_count):
-            job_queue.put_nowait(None)
-
+        slots = ScriptConcurrency.create(worker_count)
+        # 同步创建全部 Agent，冻结模型/提示词；异步执行期间每段独立持有诊断状态。
+        agents = [(PageScriptWriterAgent(rules_snapshot=rules_snapshot),
+                   ScriptSupervisorAgent(rules_snapshot=rules_snapshot, decision_slots=slots.decision,
+                                         llm_slots=slots.llm)) for _ in jobs]
         workers = [
             asyncio.create_task(
                 self._section_generation_worker(
                     worker_no=worker_no,
-                    job_queue=job_queue,
+                    job=job,
+                    writer_agent=writer_agent,
+                    supervisor_agent=supervisor_agent,
+                    slots=slots,
                     event_queue=event_queue,
                     task_id=task.id,
                     outline=outline_version.content,
@@ -1089,13 +1155,13 @@ class ScriptService:
                     user_requirement=user_requirement,
                 )
             )
-            for worker_no in range(1, worker_count + 1)
+            for worker_no, (job, (writer_agent, supervisor_agent)) in enumerate(zip(jobs, agents), 1)
         ]
         completed_workers = 0
         saved_pages_by_section: dict[int, dict[int, ComicPage]] = {}
 
         try:
-            while completed_workers < worker_count:
+            while completed_workers < len(workers):
                 if self._is_script_task_suspended(task.id):
                     for worker in workers:
                         worker.cancel()
@@ -1124,12 +1190,18 @@ class ScriptService:
                             status=ScriptSectionStatus.FAILED,
                             error_message=error_message,
                         )
-                        failed_pages = self.repository.mark_section_pages_review_failed(
-                            project_id=task.project_id,
-                            section_id=failed_section.id,
-                            page_nos=list(message.get("target_page_nos", [])),
-                            error_message=error_message,
-                        )
+                        # 调用异常没有审查结论，未完成页交 finally 恢复待审；
+                        # 只有已明确耗尽生成/监督重试的页面才记录失败。
+                        failed_pages = []
+                        if isinstance(message["error"], SectionGenerationError):
+                            passed_page_nos = self.repository.list_script_section_passed_page_nos(failed_section.id)
+                            failed_pages = self.repository.mark_section_pages_review_failed(
+                                project_id=task.project_id,
+                                section_id=failed_section.id,
+                                page_nos=[number for number in message.get("target_page_nos", [])
+                                          if number not in passed_page_nos],
+                                error_message=error_message,
+                            )
                         for page in failed_pages:
                             yield "page", {
                                 "action": "updated",
@@ -1155,6 +1227,17 @@ class ScriptService:
                     return
                 if message_type == "event":
                     yield message["event"], message["payload"]
+                    continue
+                if message_type == "page_review_pending":
+                    section = message["section"]
+                    for number in message["page_nos"]:
+                        page = self.repository.get_script_section_page(section_id=section.id, page_no=number)
+                        if page is not None and page.script_review_status == PageScriptReviewStatus.PASSED:
+                            page = self.repository.update_page_script_review_status(
+                                page_id=page.id, status=PageScriptReviewStatus.REVIEWING, error_message=None,
+                            )
+                            yield "page", {"action": "updated", "page": self._page_to_payload(page),
+                                           "page_no": number, "revision_note": ""}
                     continue
                 if message_type == "page_save":
                     section = message["section"]
@@ -1185,22 +1268,27 @@ class ScriptService:
                         "page_no": saved_page.page_no,
                     }
                     continue
+                if message_type == "page_review":
+                    section = message["section"]
+                    review = message["review"]
+                    page = self.repository.get_script_section_page(section_id=section.id,
+                                                                   page_no=int(review["page_no"]))
+                    if page is None:
+                        raise ValueError("Reviewed script page was not saved.")
+                    passed = bool(review["passed"])
+                    page = self.repository.update_page_script_review_status(
+                        page_id=page.id,
+                        status=PageScriptReviewStatus.PASSED if passed else PageScriptReviewStatus.FAILED,
+                        error_message=None if passed else self._review_feedback([review]),
+                    )
+                    yield "review", {"section_no": section.section_no, **review}
+                    yield "page", {"action": "updated", "page": self._page_to_payload(page),
+                                   "page_no": page.page_no, "revision_note": ""}
+                    continue
                 if message_type == "section_review_passed":
                     section = message["section"]
-                    page_nos = list(message.get("page_nos", []))
-                    passed_pages = self.repository.update_section_pages_review_status(
-                        section_id=section.id,
-                        page_nos=page_nos,
-                        status=PageScriptReviewStatus.PASSED,
-                        error_message=None,
-                    )
-                    for page in passed_pages:
-                        yield "page", {
-                            "action": "updated",
-                            "page": self._page_to_payload(page),
-                            "page_no": page.page_no,
-                            "revision_note": "",
-                        }
+                    if not self.repository.is_script_section_completed(section.id):
+                        raise ValueError("Section review did not pass every expected page.")
                     completed_section = self.repository.update_script_section_status(
                         section_id=section.id,
                         status=ScriptSectionStatus.COMPLETED,
@@ -1214,7 +1302,7 @@ class ScriptService:
                     yield "section_pages", {
                         "section": self._section_to_payload(completed_section),
                         "pages": [self._page_to_payload(page) for page in section_pages],
-                        "reviews": [],
+                        "reviews": message.get("reviews", []),
                     }
                     continue
                 if message_type == "section_pages":
@@ -1230,282 +1318,205 @@ class ScriptService:
                         "reviews": message.get("reviews", []),
                     }
         finally:
-            for worker in workers:
-                if not worker.done():
-                    worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+            with CancelScope(shield=True):
+                for worker in workers:
+                    if not worker.done():
+                        worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                # 断连或失败不留下永远 reviewing 的页面；已通过结果不回退。
+                section_ids = {job.section.id for job in jobs}
+                for page in self.repository.list_script_task_pages(task.id):
+                    if page.section_id in section_ids and page.script_review_status == PageScriptReviewStatus.REVIEWING:
+                        self.repository.update_page_script_review_status(
+                            page_id=page.id, status=PageScriptReviewStatus.UNREVIEWED, error_message=None,
+                        )
 
     async def _section_generation_worker(
-        self,
-        *,
-        worker_no: int,
-        job_queue: asyncio.Queue[SectionGenerationJob | None],
-        event_queue: asyncio.Queue[dict],
-        task_id: int,
-        outline: str,
-        total_pages: int,
-        outline_characters: list[dict],
-        user_requirement: str,
+        self, *, worker_no: int, job: SectionGenerationJob, event_queue: asyncio.Queue[dict],
+        task_id: int, outline: str, total_pages: int, outline_characters: list[dict],
+        user_requirement: str, writer_agent: PageScriptWriterAgent,
+        supervisor_agent: ScriptSupervisorAgent, slots: ScriptConcurrency,
     ) -> None:
-        """并发 worker：顺序处理分段队列，内部不直接写数据库。"""
+        """每段独立执行，名额仅在当前阶段持有；异常交主协程处理。"""
 
-        writer_agent = PageScriptWriterAgent()
-        supervisor_agent = ScriptSupervisorAgent()
         try:
-            while True:
-                job = await job_queue.get()
-                try:
-                    if job is None:
-                        return
-                    await self._run_section_generation_job(
-                        worker_no=worker_no,
-                        event_queue=event_queue,
-                        task_id=task_id,
-                        outline=outline,
-                        total_pages=total_pages,
-                        outline_characters=outline_characters,
-                        user_requirement=user_requirement,
-                        writer_agent=writer_agent,
-                        supervisor_agent=supervisor_agent,
-                        job=job,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - worker 失败由主 generator 统一处理
-                    failed_page_nos = getattr(exc, "page_nos", None)
-                    await event_queue.put(
-                        {
-                            "type": "worker_error",
-                            "section": job.section if job is not None else None,
-                            "section_no": job.section.section_no if job is not None else None,
-                            "target_page_nos": failed_page_nos
-                            if isinstance(failed_page_nos, list)
-                            else (job.target_page_nos if job is not None else []),
-                            "error": exc,
-                        }
-                    )
-                    return
-                finally:
-                    job_queue.task_done()
+            await self._run_section_generation_job(
+                worker_no=worker_no, event_queue=event_queue, task_id=task_id, outline=outline,
+                total_pages=total_pages, outline_characters=outline_characters,
+                user_requirement=user_requirement, writer_agent=writer_agent,
+                supervisor_agent=supervisor_agent, slots=slots, job=job,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failed_page_nos = getattr(exc, "page_nos", None)
+            await event_queue.put({
+                "type": "worker_error", "section": job.section, "error": exc,
+                "target_page_nos": failed_page_nos if isinstance(failed_page_nos, list) else job.target_page_nos,
+            })
         finally:
             await event_queue.put({"type": "worker_done", "worker_no": worker_no})
 
+    async def _review_section_with_callback(
+        self, *, supervisor_agent: ScriptSupervisorAgent, pages: list[dict],
+        on_page_review: Callable[[dict], Awaitable[None]], **context,
+    ) -> dict:
+        """逐页转发并校验覆盖，保持回调与聚合返回两种结果接口兼容。"""
+
+        expected = {int(page["page_no"]) for page in pages}
+        emitted: set[int] = set()
+
+        async def emit(review: dict) -> None:
+            page_no = int(review["page_no"])
+            if page_no not in expected or page_no in emitted:
+                raise AppError("script.review.response_invalid", status_code=502)
+            emitted.add(page_no)
+            await on_page_review(review)
+
+        result = await supervisor_agent.review_section_pages(
+            pages=pages, on_page_review=emit, **context,
+        )
+        reviews = result.get("reviews", [])
+        numbers = [int(review["page_no"]) for review in reviews]
+        if len(numbers) != len(expected) or set(numbers) != expected:
+            raise AppError("script.review.response_invalid", status_code=502)
+        for review in reviews:
+            if int(review["page_no"]) not in emitted:
+                await emit(review)
+        return result
+
     async def _run_section_generation_job(
-        self,
-        *,
-        worker_no: int,
-        event_queue: asyncio.Queue[dict],
-        task_id: int,
-        outline: str,
-        total_pages: int,
-        outline_characters: list[dict],
-        user_requirement: str,
-        writer_agent: PageScriptWriterAgent,
-        supervisor_agent: ScriptSupervisorAgent,
-        job: SectionGenerationJob,
+        self, *, worker_no: int, event_queue: asyncio.Queue[dict], task_id: int,
+        outline: str, total_pages: int, outline_characters: list[dict], user_requirement: str,
+        writer_agent: PageScriptWriterAgent, supervisor_agent: ScriptSupervisorAgent,
+        slots: ScriptConcurrency, job: SectionGenerationJob,
     ) -> None:
-        """生成单个分段：逐页初稿、整段审查、问题页局部修订。"""
+        """逐页写作、逐页并发审查、局部修订；本次运行缓存未变的通过结论。"""
 
         section = job.section
-        await self._put_sse_event(
-            event_queue,
-            "phase",
-            {
-                "code": "script.section.worker_started",
-                "worker_no": worker_no,
-                "section_no": section.section_no,
-            },
-        )
-        await self._put_sse_event(
-            event_queue,
-            "phase",
-            {
-                "code": "script.section.generating",
-                "section_no": section.section_no,
-                "page_start": section.page_start,
-                "page_end": section.page_end,
-            },
-        )
         section_pages_by_no: dict[int, dict] = dict(job.existing_pages_by_no)
-        for page_no in job.target_page_nos:
-            current_pages = self._recent_section_pages_for_writer(
-                pages_by_no=section_pages_by_no,
-                target_page_no=page_no,
-                include_target=False,
-            )
-            suspended, page_payload, page_events = await self._generate_page_payload(
-                writer_agent=writer_agent,
-                task_id=task_id,
-                outline=outline,
-                total_pages=total_pages,
-                section=section,
-                page_no=page_no,
-                visual_context=job.visual_context,
-                outline_characters=outline_characters,
-                previous_context=job.previous_context,
-                user_requirement=user_requirement,
-                current_pages=current_pages,
-                is_revision=False,
-                feedback="",
-            )
-            for event_name, payload in page_events:
-                await self._put_sse_event(event_queue, event_name, payload)
-            if suspended:
-                await event_queue.put({"type": "suspended"})
-                return
-            if page_payload is None:
-                raise SectionGenerationError(
-                    f"第 {page_no} 页脚本生成失败。",
-                    page_nos=[page_no],
-                )
-            section_pages_by_no[page_no] = page_payload
-            await event_queue.put(
-                {
-                    "type": "page_save",
-                    "section": section,
-                    "page_payload": page_payload,
-                    "is_revision": False,
-                }
-            )
+        reviews_by_no: dict[int, dict] = {}
+        passed_reviews: dict[str, dict] = {}
 
-        section_pages = [section_pages_by_no[page_no] for page_no in sorted(job.target_page_nos)]
-        await self._put_sse_event(
-            event_queue,
-            "phase",
-            {"code": "script.section.saved", "section_no": section.section_no},
-        )
+        async def generate_pages(page_nos: list[int], *, is_revision: bool, feedback: dict[int, str]) -> bool:
+            # 写作与审查名额互斥持有，审查慢时不会阻塞其它分段写作。
+            async with slots.generation:
+                if not is_revision:
+                    await self._put_sse_event(event_queue, "phase", {
+                        "code": "script.section.worker_started", "worker_no": worker_no,
+                        "section_no": section.section_no,
+                    })
+                    await self._put_sse_event(event_queue, "phase", {
+                        "code": "script.section.generating", "section_no": section.section_no,
+                        "page_start": section.page_start, "page_end": section.page_end,
+                    })
+                for page_no in page_nos:
+                    current_pages = self._recent_section_pages_for_writer(
+                        pages_by_no=section_pages_by_no, target_page_no=page_no, include_target=is_revision,
+                    )
+                    suspended, page_payload, page_events = await self._generate_page_payload(
+                        writer_agent=writer_agent, task_id=task_id, outline=outline, total_pages=total_pages,
+                        section=section, page_no=page_no, visual_context=job.visual_context,
+                        outline_characters=outline_characters,
+                        previous_context={"completed_section_summaries": [], "recent_full_sections": []}
+                        if is_revision else job.previous_context,
+                        user_requirement=user_requirement, current_pages=current_pages,
+                        is_revision=is_revision, feedback=feedback.get(page_no, ""),
+                    )
+                    for event_name, payload in page_events:
+                        await self._put_sse_event(event_queue, event_name, payload)
+                    if suspended:
+                        await event_queue.put({"type": "suspended"})
+                        return False
+                    if page_payload is None:
+                        raise SectionGenerationError(f"第 {page_no} 页脚本生成失败。", page_nos=[page_no])
+                    section_pages_by_no[page_no] = page_payload
+                    await event_queue.put({
+                        "type": "page_save", "section": section, "page_payload": page_payload,
+                        "is_revision": is_revision,
+                    })
+            return True
+
+        if not await generate_pages(job.target_page_nos, is_revision=False, feedback={}):
+            return
+        await self._put_sse_event(event_queue, "phase", {
+            "code": "script.section.saved", "section_no": section.section_no,
+        })
         await event_queue.put({"type": "section_pages", "section": section, "reviews": []})
 
-        review_round = 1
-        while True:
-            await self._put_sse_event(
-                event_queue,
-                "phase",
-                {
-                    "code": "script.section.review_started",
-                    "section_no": section.section_no,
-                    "attempt": review_round,
-                },
+        for review_round in range(1, 4):
+            context = dict(
+                outline=outline, current_section=self._section_agent_context(section, job.visual_context),
+                section_scenes=job.visual_context["scenes"], section_characters=job.visual_context["characters"],
+                outline_characters=outline_characters,
             )
-            suspended, review_result = await self._await_agent_or_suspended(
-                task_id,
-                supervisor_agent.review_section_pages(
-                    outline=outline,
-                    current_section=self._section_agent_context(section, job.visual_context),
-                    section_scenes=job.visual_context["scenes"],
-                    section_characters=job.visual_context["characters"],
-                    outline_characters=outline_characters,
-                    pages=section_pages,
-                ),
-            )
-            if suspended:
-                await event_queue.put({"type": "suspended"})
-                return
-            reviews = [
-                review if isinstance(review, dict) else {"summary": str(review)}
-                for review in review_result.get("reviews", [])
-            ]
-            for review in reviews:
-                await self._put_sse_event(
-                    event_queue,
-                    "review",
-                    {"section_no": section.section_no, **review},
-                )
-            if self._section_review_passed(review_result):
-                await event_queue.put(
-                    {
-                        "type": "section_review_passed",
-                        "section": section,
-                        "page_nos": sorted(section_pages_by_no),
-                    }
-                )
-                await self._put_sse_event(
-                    event_queue,
-                    "phase",
-                    {
-                        "code": "script.section.review_passed",
-                        "section_no": section.section_no,
-                    },
-                )
-                await self._put_sse_event(
-                    event_queue,
-                    "phase",
-                    {
-                        "code": "script.section.worker_completed",
-                        "worker_no": worker_no,
-                        "section_no": section.section_no,
-                    },
-                )
-                return
+            fingerprints = {
+                number: supervisor_agent.review_input_fingerprint(page=section_pages_by_no[number], **context)
+                for number in job.target_page_nos
+            }
+            pending_pages = []
+            for number in job.target_page_nos:
+                cached = passed_reviews.get(fingerprints[number])
+                if cached is None:
+                    pending_pages.append(section_pages_by_no[number])
+                elif reviews_by_no.get(number) != cached:
+                    # 输入恢复为本次已通过的版本时也可复用，不丢弃旧指纹结论。
+                    reviews_by_no[number] = cached
+                    await event_queue.put({"type": "page_review", "section": section, "review": cached})
 
-            revision_page_nos = self._revision_page_nos_from_reviews(reviews)
-            if not revision_page_nos:
-                raise SectionGenerationError(
-                    f"第 {section.section_no} 段监督未通过，但没有可修订页码。",
-                    page_nos=job.target_page_nos,
-                )
-            if review_round >= 3:
-                feedback = self._review_feedback(reviews)
-                raise SectionGenerationError(
-                    f"第 {section.section_no} 段脚本连续 3 次监督未通过：{feedback}",
-                    page_nos=revision_page_nos,
-                )
+            async def on_page_review(review: dict) -> None:
+                number = int(review["page_no"])
+                reviews_by_no[number] = review
+                if review["passed"]:
+                    passed_reviews[fingerprints[number]] = review
+                await event_queue.put({"type": "page_review", "section": section, "review": review})
 
-            await self._put_sse_event(
-                event_queue,
-                "phase",
-                {
-                    "code": "script.section.review_revision_started",
-                    "section_no": section.section_no,
-                    "revision_page_nos": revision_page_nos,
-                },
-            )
-            feedback_by_page_no = self._review_feedback_by_page_no(reviews)
-            for page_no in revision_page_nos:
-                current_pages = self._recent_section_pages_for_writer(
-                    pages_by_no=section_pages_by_no,
-                    target_page_no=page_no,
-                    include_target=True,
-                )
-                suspended, page_payload, page_events = await self._generate_page_payload(
-                    writer_agent=writer_agent,
-                    task_id=task_id,
-                    outline=outline,
-                    total_pages=total_pages,
-                    section=section,
-                    page_no=page_no,
-                    visual_context=job.visual_context,
-                    outline_characters=outline_characters,
-                    previous_context={"completed_section_summaries": [], "recent_full_sections": []},
-                    user_requirement=user_requirement,
-                    current_pages=current_pages,
-                    is_revision=True,
-                    feedback=feedback_by_page_no.get(page_no, self._review_feedback(reviews)),
-                )
-                for event_name, payload in page_events:
-                    await self._put_sse_event(event_queue, event_name, payload)
+            if pending_pages:
+                async with slots.review:
+                    await event_queue.put({"type": "page_review_pending", "section": section,
+                                           "page_nos": [page["page_no"] for page in pending_pages]})
+                    await self._put_sse_event(event_queue, "phase", {
+                        "code": "script.section.review_started", "section_no": section.section_no,
+                        "attempt": review_round, "page_nos": [page["page_no"] for page in pending_pages],
+                    })
+                    suspended, _result = await self._await_agent_or_suspended(
+                        task_id, self._review_section_with_callback(
+                            supervisor_agent=supervisor_agent, pages=pending_pages,
+                            on_page_review=on_page_review, **context,
+                        ),
+                    )
                 if suspended:
                     await event_queue.put({"type": "suspended"})
                     return
-                if page_payload is None:
-                    raise SectionGenerationError(
-                        f"第 {page_no} 页修订失败。",
-                        page_nos=[page_no],
-                    )
-                section_pages_by_no[page_no] = page_payload
-                await event_queue.put(
-                    {
-                        "type": "page_save",
-                        "section": section,
-                        "page_payload": page_payload,
-                        "is_revision": True,
-                    }
+
+            reviews = [reviews_by_no[number] for number in sorted(job.target_page_nos)]
+            if self._section_review_passed({"reviews": reviews}):
+                await event_queue.put({
+                    "type": "section_review_passed", "section": section, "reviews": reviews,
+                })
+                await self._put_sse_event(event_queue, "phase", {
+                    "code": "script.section.review_passed", "section_no": section.section_no,
+                })
+                await self._put_sse_event(event_queue, "phase", {
+                    "code": "script.section.worker_completed", "worker_no": worker_no,
+                    "section_no": section.section_no,
+                })
+                return
+
+            revision_page_nos = self._revision_page_nos_from_reviews(reviews)
+            if not revision_page_nos or review_round >= 3:
+                raise SectionGenerationError(
+                    f"第 {section.section_no} 段脚本监督未通过：{self._review_feedback(reviews)}",
+                    page_nos=revision_page_nos or job.target_page_nos,
                 )
-            section_pages = [
-                section_pages_by_no[page_no]
-                for page_no in sorted(job.target_page_nos)
-            ]
-            review_round += 1
+            await self._put_sse_event(event_queue, "phase", {
+                "code": "script.section.review_revision_started", "section_no": section.section_no,
+                "revision_page_nos": revision_page_nos,
+            })
+            if not await generate_pages(
+                revision_page_nos, is_revision=True, feedback=self._review_feedback_by_page_no(reviews),
+            ):
+                return
 
     @staticmethod
     async def _put_sse_event(
@@ -1703,283 +1714,6 @@ class ScriptService:
         if text and not no_characters and not keys and not offscreen_only:
             raise ValueError(f"page {page.get('page_no')} has characters text but no character_keys")
 
-    async def _generate_and_save_page(
-        self,
-        *,
-        writer_agent: PageScriptWriterAgent,
-        task_id: int,
-        project_id: int,
-        outline: str,
-        total_pages: int,
-        section: ScriptSection,
-        page_no: int,
-        visual_context: dict,
-        outline_characters: list[dict],
-        previous_context: dict,
-        user_requirement: str,
-        current_pages: list[dict],
-        is_revision: bool,
-        feedback: str,
-    ) -> tuple[bool, dict | None, ComicPage | None, list[tuple[str, dict]]]:
-        """生成并保存单页脚本；失败只重试当前页，不影响其它页。"""
-
-        events: list[tuple[str, dict]] = []
-        page_feedback = feedback
-        for attempt in range(1, 4):
-            if self._is_script_task_suspended(task_id):
-                return True, None, None, events
-            events.append(
-                (
-                    "phase",
-                    {
-                        "code": "script.page.generating",
-                        "section_no": section.section_no,
-                        "page_no": page_no,
-                        "attempt": attempt,
-                    },
-                )
-            )
-            suspended, raw_pages = await self._await_agent_or_suspended(
-                task_id,
-                writer_agent.generate_page(
-                    outline=outline,
-                    total_pages=total_pages,
-                    current_section=self._section_agent_context(section, visual_context),
-                    target_page_no=page_no,
-                    section_scenes=visual_context["scenes"],
-                    section_characters=visual_context["characters"],
-                    previous_context=previous_context,
-                    outline_characters=outline_characters,
-                    user_requirement=user_requirement,
-                    feedback=page_feedback,
-                    is_revision=is_revision,
-                    current_pages=current_pages,
-                ),
-            )
-            if suspended:
-                return True, None, None, events
-            try:
-                normalized_page = self._normalize_single_page(
-                    pages=raw_pages,
-                    section=section,
-                    page_no=page_no,
-                )[0]
-                visual_settings = self._visual_settings_for_section(
-                    task_id=task_id,
-                    section_id=section.id,
-                    outline_version_id=0,
-                    pages=[normalized_page],
-                )
-                saved_page = self._save_section_pages(
-                    project_id=project_id,
-                    section=section,
-                    pages=[normalized_page],
-                    visual_settings=visual_settings,
-                )[0]
-                events.append(
-                    (
-                        "page",
-                        {
-                            "action": "updated" if is_revision else "created",
-                            "page": self._page_to_payload(saved_page),
-                            "page_no": saved_page.page_no,
-                            "revision_note": normalized_page.get("revision_note", ""),
-                        },
-                    )
-                )
-                events.append(
-                    (
-                        "phase",
-                        {
-                            "code": "script.page.saved",
-                            "section_no": section.section_no,
-                            "page_no": page_no,
-                        },
-                    )
-                )
-                return False, normalized_page, saved_page, events
-            except ValueError as exc:
-                page_feedback = str(exc)
-                events.append(
-                    (
-                        "phase",
-                        {
-                            "code": "script.page.validation_failed",
-                            "section_no": section.section_no,
-                            "page_no": page_no,
-                            "attempt": attempt,
-                        },
-                    )
-                )
-                if attempt >= 3:
-                    raise ValueError(f"第 {page_no} 页脚本连续 3 次校验失败：{page_feedback}") from exc
-        return False, None, None, events
-
-    def _start_section_review(
-        self,
-        *,
-        supervisor_agent: ScriptSupervisorAgent,
-        outline: str,
-        section: ScriptSection,
-        visual_context: dict,
-        outline_characters: list[dict],
-        pages: list[dict],
-        review_round: int,
-    ) -> PendingSectionReview:
-        """启动当前分段异步审查；审查输入不包含其它分段上下文。"""
-
-        review_task = asyncio.create_task(
-            supervisor_agent.review_section_pages(
-                outline=outline,
-                current_section=self._section_agent_context(section, visual_context),
-                section_scenes=visual_context["scenes"],
-                section_characters=visual_context["characters"],
-                outline_characters=outline_characters,
-                pages=pages,
-            )
-        )
-        return PendingSectionReview(
-            section=section,
-            pages=pages,
-            visual_context=visual_context,
-            review_round=review_round,
-            task=review_task,
-        )
-
-    async def _drain_completed_section_reviews(
-        self,
-        *,
-        pending_reviews: list[PendingSectionReview],
-        supervisor_agent: ScriptSupervisorAgent,
-        writer_agent: PageScriptWriterAgent,
-        task_id: int,
-        project_id: int,
-        outline: str,
-        total_pages: int,
-        outline_characters: list[dict],
-        user_requirement: str,
-        wait: bool,
-    ) -> tuple[bool, list[tuple[str, dict]]]:
-        """处理已经完成的异步监督审查，并对问题页做局部修订。"""
-
-        events: list[tuple[str, dict]] = []
-        if not pending_reviews:
-            return False, events
-        if self._is_script_task_suspended(task_id):
-            self._cancel_pending_reviews(pending_reviews)
-            return True, events
-        if wait and not any(pending.task.done() for pending in pending_reviews):
-            await asyncio.wait(
-                {pending.task for pending in pending_reviews},
-                timeout=1,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if self._is_script_task_suspended(task_id):
-                self._cancel_pending_reviews(pending_reviews)
-                return True, events
-
-        completed = [pending for pending in pending_reviews if pending.task.done()]
-        for pending in completed:
-            pending_reviews.remove(pending)
-            review_result = pending.task.result()
-            reviews = [
-                review if isinstance(review, dict) else {"summary": str(review)}
-                for review in review_result.get("reviews", [])
-            ]
-            for review in reviews:
-                events.append(("review", {"section_no": pending.section.section_no, **review}))
-            if self._section_review_passed(review_result):
-                events.append(
-                    (
-                        "phase",
-                        {
-                            "code": "script.section.review_passed",
-                            "section_no": pending.section.section_no,
-                        },
-                    )
-                )
-                continue
-
-            revision_page_nos = self._revision_page_nos_from_reviews(reviews)
-            if not revision_page_nos:
-                raise ValueError(f"第 {pending.section.section_no} 段监督未通过，但没有可修订页码。")
-            if pending.review_round >= 3:
-                feedback = self._review_feedback(reviews)
-                raise ValueError(
-                    f"第 {pending.section.section_no} 段脚本连续 3 次监督未通过：{feedback}"
-                )
-            events.append(
-                (
-                    "phase",
-                    {
-                        "code": "script.section.review_revision_started",
-                        "section_no": pending.section.section_no,
-                        "revision_page_nos": revision_page_nos,
-                    },
-                )
-            )
-            pages_by_no = {int(page["page_no"]): page for page in pending.pages}
-            feedback_by_page_no = self._review_feedback_by_page_no(reviews)
-            for page_no in revision_page_nos:
-                current_pages = self._recent_section_pages_for_writer(
-                    pages_by_no=pages_by_no,
-                    target_page_no=page_no,
-                    include_target=True,
-                )
-                suspended, page_payload, _saved_page, page_events = await self._generate_and_save_page(
-                    writer_agent=writer_agent,
-                    task_id=task_id,
-                    project_id=project_id,
-                    outline=outline,
-                    total_pages=total_pages,
-                    section=pending.section,
-                    page_no=page_no,
-                    visual_context=pending.visual_context,
-                    outline_characters=outline_characters,
-                    previous_context={"completed_section_summaries": [], "recent_full_sections": []},
-                    user_requirement=user_requirement,
-                    current_pages=current_pages,
-                    is_revision=True,
-                    feedback=feedback_by_page_no.get(page_no, self._review_feedback(reviews)),
-                )
-                events.extend(page_events)
-                if suspended:
-                    return True, events
-                if page_payload is None:
-                    raise ValueError(f"第 {page_no} 页修订失败。")
-                pages_by_no[page_no] = page_payload
-            revised_pages = [pages_by_no[key] for key in sorted(pages_by_no)]
-            pending_reviews.append(
-                self._start_section_review(
-                    supervisor_agent=supervisor_agent,
-                    outline=outline,
-                    section=pending.section,
-                    visual_context=pending.visual_context,
-                    outline_characters=outline_characters,
-                    pages=revised_pages,
-                    review_round=pending.review_round + 1,
-                )
-            )
-            events.append(
-                (
-                    "phase",
-                    {
-                        "code": "script.section.review_started",
-                        "section_no": pending.section.section_no,
-                        "attempt": pending.review_round + 1,
-                    },
-                )
-            )
-        return False, events
-
-    @staticmethod
-    def _cancel_pending_reviews(pending_reviews: list[PendingSectionReview]) -> None:
-        """暂停任务时取消仍在运行的监督审查调用。"""
-
-        for pending in pending_reviews:
-            if not pending.task.done():
-                pending.task.cancel()
-        pending_reviews.clear()
 
     def _is_script_task_suspended(self, task_id: int) -> bool:
         """从数据库判断任务是否已被前端暂停，避免长任务继续落库。"""
