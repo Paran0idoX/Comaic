@@ -40,9 +40,13 @@
 
 ## 4. 旁路一致性评测（ViStoryBench）
 
-核心文件：`backend/services/consistency_evaluation_service.py`、`consistency_evaluation_runtime.py`、`backend/evaluation/`。
+核心文件：`backend/services/consistency_evaluation_service.py`、`backend/jobs/handlers/consistency_evaluation.py`、`backend/evaluation/`。
 
 - **非阻塞旁路定位**：保留 ViStoryBench 六项指标（`CIDS cross`、`CIDS self`、`CSD cross`、`CSD self`、`OCCM`、`Copy-paste`）、参考值配置、不可变评测快照与历史结果，仅由用户按需触发，**不作为出图、人工选图或完成漫画的硬性门槛**。
+- **后台执行与子进程隔离**：
+  - 评测通过 `backend/jobs` 的 `eval` 通道串行执行，`POST /api/consistency-evaluations/batches/{id}` 单事务校验并创建 `background_job` 返回 `202 { job, task }`（活跃期重复提交返回 `409 job.already_active`，已成功同快照幂等返回）；进程重启后未开始的 `queued` 评测自动继续，已开始但失租的 `running` 评测经对账转为 `suspended`（`consistency.runtime_interrupted`）并可重新提交恢复。
+  - 评测子进程通过 `asyncio.create_subprocess_exec` 运行，调用 `POST /api/jobs/{id}/suspend` 可立即终止运行中的评测子进程并清理临时工作目录。
+  - `probe_runtime()` 通过独立子进程 [`backend/evaluation/probe_worker.py`](../../backend/evaluation/probe_worker.py) 探测 PyTorch/CUDA 与 ONNX Runtime GPU 可用性并缓存结果，**Web 进程不再 `import torch`**。
 - **运行范围与输入**：
   - 任意已完成且包含完整候选套组的批次均可评测。
   - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图。

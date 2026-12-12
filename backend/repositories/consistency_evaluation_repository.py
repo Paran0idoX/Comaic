@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -115,6 +114,7 @@ class ConsistencyEvaluationRepository:
         thresholds: dict[str, float],
         manifest: dict[str, Any],
         metric_version: str,
+        commit: bool = True,
     ) -> ConsistencyEvaluationTask:
         task = ConsistencyEvaluationTask(
             batch_task_id=batch_task_id,
@@ -127,23 +127,27 @@ class ConsistencyEvaluationRepository:
             progress={"phase": "pending", "completed": 0},
         )
         try:
-            self.session.add(task)
-            self.session.flush()
-            for track in manifest["tracks"]:
-                self.session.add(
-                    ConsistencyEvaluationTrack(
-                        evaluation_task_id=task.id,
-                        candidate_index=int(track["candidate_index"]),
-                        status=ConsistencyTrackStatus.PENDING,
-                        image_ids={
-                            str(image["page_id"]): image["image_id"]
-                            for image in track["images"]
-                        },
+            with self.session.begin_nested():
+                self.session.add(task)
+                self.session.flush()
+                for track in manifest["tracks"]:
+                    self.session.add(
+                        ConsistencyEvaluationTrack(
+                            evaluation_task_id=task.id,
+                            candidate_index=int(track["candidate_index"]),
+                            status=ConsistencyTrackStatus.PENDING,
+                            image_ids={
+                                str(image["page_id"]): image["image_id"]
+                                for image in track["images"]
+                            },
+                        )
                     )
-                )
-            self.session.commit()
+                self.session.flush()
+            if commit:
+                self.session.commit()
         except IntegrityError:
-            self.session.rollback()
+            if commit:
+                self.session.rollback()
             existing = self.find_same_evaluation(
                 batch_task_id=batch_task_id,
                 source_hash=source_hash,
@@ -162,19 +166,26 @@ class ConsistencyEvaluationRepository:
         )
         return self.session.scalar(statement)
 
-    def reset_failed_task(self, task_id: int) -> ConsistencyEvaluationTask:
-        """同一输入快照失败后复用任务记录重试，保持并发幂等唯一约束。"""
+    def reset_failed_task(
+        self,
+        task_id: int,
+        *,
+        commit: bool = True,
+    ) -> ConsistencyEvaluationTask:
+        """同一输入快照失败或中断暂停后复用任务记录重试，保持并发幂等唯一约束。"""
 
         task = self.session.get(ConsistencyEvaluationTask, task_id)
         if task is None:
             raise ValueError(f"ConsistencyEvaluationTask not found: {task_id}")
-        if task.status != ConsistencyEvaluationStatus.FAILED:
+        if task.status not in {
+            ConsistencyEvaluationStatus.FAILED,
+            ConsistencyEvaluationStatus.SUSPENDED,
+        }:
             return self.get_task(task_id)  # type: ignore[return-value]
         task.status = ConsistencyEvaluationStatus.PENDING
         task.progress = {"phase": "pending", "completed": 0}
         task.error_code = None
         task.error_message = None
-        task.heartbeat_at = None
         task.finished_at = None
         for track in task.tracks:
             track.status = ConsistencyTrackStatus.PENDING
@@ -184,7 +195,10 @@ class ConsistencyEvaluationRepository:
             track.error_code = None
             track.error_message = None
             track.adopted_at = None
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
         return self.get_task(task_id)  # type: ignore[return-value]
 
     def list_batch_tasks(self, batch_task_id: int) -> list[ConsistencyEvaluationTask]:
@@ -212,7 +226,8 @@ class ConsistencyEvaluationRepository:
         progress: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
-        heartbeat_at: datetime | None = None,
+        clear_error: bool = False,
+        commit: bool = True,
     ) -> ConsistencyEvaluationTask:
         task = self.session.get(ConsistencyEvaluationTask, task_id)
         if task is None:
@@ -223,7 +238,6 @@ class ConsistencyEvaluationRepository:
                 ConsistencyEvaluationStatus.WAITING_RESOURCE,
                 ConsistencyEvaluationStatus.RUNNING,
             }:
-                task.heartbeat_at = heartbeat_at or utc_now()
                 task.finished_at = None
                 task.error_code = None
                 task.error_message = None
@@ -235,13 +249,17 @@ class ConsistencyEvaluationRepository:
                 task.finished_at = utc_now()
         if progress is not None:
             task.progress = deepcopy(progress)
+        if clear_error:
+            task.error_code = None
+            task.error_message = None
         if error_code is not None:
             task.error_code = error_code
         if error_message is not None:
             task.error_message = error_message
-        if heartbeat_at is not None:
-            task.heartbeat_at = heartbeat_at
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
         return self.get_task(task_id)  # type: ignore[return-value]
 
     def update_track(
@@ -299,49 +317,8 @@ class ConsistencyEvaluationRepository:
         self.session.refresh(track)
         return track
 
-    def update_running_heartbeats(
-        self,
-        *,
-        task_ids: set[int],
-        heartbeat_at: datetime,
-    ) -> int:
-        if not task_ids:
-            return 0
-        result = self.session.execute(
-            update(ConsistencyEvaluationTask)
-            .where(
-                ConsistencyEvaluationTask.id.in_(task_ids),
-                ConsistencyEvaluationTask.status.in_(
-                    (
-                        ConsistencyEvaluationStatus.WAITING_RESOURCE,
-                        ConsistencyEvaluationStatus.RUNNING,
-                    )
-                ),
-            )
-            .values(heartbeat_at=heartbeat_at)
-        )
+    def commit(self) -> None:
         self.session.commit()
-        return int(result.rowcount or 0)
 
-    def suspend_stale_tasks(self, *, stale_before: datetime, error_message: str) -> int:
-        result = self.session.execute(
-            update(ConsistencyEvaluationTask)
-            .where(
-                ConsistencyEvaluationTask.status.in_(
-                    (
-                        ConsistencyEvaluationStatus.WAITING_RESOURCE,
-                        ConsistencyEvaluationStatus.RUNNING,
-                    )
-                ),
-                ConsistencyEvaluationTask.heartbeat_at.is_not(None),
-                ConsistencyEvaluationTask.heartbeat_at < stale_before,
-            )
-            .values(
-                status=ConsistencyEvaluationStatus.SUSPENDED,
-                error_code="consistency.runtime_interrupted",
-                error_message=error_message,
-                finished_at=utc_now(),
-            )
-        )
-        self.session.commit()
-        return int(result.rowcount or 0)
+    def rollback(self) -> None:
+        self.session.rollback()

@@ -361,3 +361,18 @@ msgstr "Unsupported or corrupted image file. Only PNG, JPEG, and WebP are suppor
 
 msgid "storage.image_too_large"
 msgstr "Image exceeds the file size or resolution limit (max 25 MB, 16384 px per side)."
+
+msgid "job.not_found"
+msgstr "Background job not found."
+
+msgid "job.already_active"
+msgstr "An active job is already queued or running for this target. Wait for it to finish or suspend it first."
+
+msgid "job.state_invalid"
+msgstr "The background job is not in a state that allows this operation."
+
+msgid "job.interrupted"
+msgstr "The background job was interrupted due to a service restart or lease timeout. Retry or continue it."
+
+msgid "job.handler_not_found"
+msgstr "No handler is registered for this background job kind."

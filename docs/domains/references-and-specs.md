@@ -38,6 +38,7 @@
 - 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。
 - 源设定或格式变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
 - 单次与批量参考图任务的创建、执行和续跑都消费冻结的摘要与编辑后提示词，**运行期间不再调用语言模型**。
+- 参考图生成任务通过 `backend/jobs`（`render` 通道，`ReferenceGenerationHandler`）后台串行执行：创建与续跑单事务提交返回 `202 { job, task }`（批量返回 `{ items: [{ job, task }, ...] }`），进度订阅与暂停统一走 `/api/jobs/{id}/events` 与 `/api/jobs/{id}/suspend`；暂停等待当前外部请求完成保存后停止提交后续视角，续跑为同一任务新建审计 Job（活跃期重复提交返回 `409 job.already_active`）。
 
 ## 4. 按页选图规则（ShotPlanner & ReferenceSelectionService）
 

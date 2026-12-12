@@ -190,12 +190,17 @@ def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypat
     fixture = catalog_fixture
     _sized_tool(fixture)
     from backend.db.session import get_session_factory
+    from backend.jobs.runner import get_job_runtime
+    from backend.models.enums import JobKind, JobLane, JobStatus
+
     session_factory = sessionmaker(bind=fixture["session"].bind, expire_on_commit=False)
-    queued = []
-    monkeypatch.setattr(reference_api.reference_generation_runtime, "submit", queued.append)
+    woken = []
+    runtime = get_job_runtime()
+    monkeypatch.setattr(runtime, "wake_lane", woken.append)
     app = FastAPI()
     app.include_router(reference_api.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
     client = TestClient(app)
     project_id = fixture["project"].id
     payload = {"entity_type": "character", "entity_id": fixture["character"].id,
@@ -208,10 +213,15 @@ def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypat
     created = client.post(f"/api/references/projects/{project_id}/generation-tasks",
         json={**payload, "prompts": preview.json()["prompts"], "candidate_count": 1})
     assert created.status_code == 202
-    task = created.json()
+    body = created.json()
+    task, job = body["task"], body["job"]
+    assert job["kind"] == JobKind.REFERENCE_GENERATION.value
+    assert job["lane"] == JobLane.RENDER.value
+    assert job["status"] == JobStatus.QUEUED.value
+    assert job["target_id"] == task["id"]
     assert task["sizes"] == expected
     assert client.get(f"/api/references/generation-tasks/{task['id']}").json()["sizes"] == expected
-    assert queued == [task["id"]]
+    assert woken == [JobLane.RENDER]
     payload["sizes"]["identity_full_body"]["width"] = 513
     invalid = client.post(f"/api/references/projects/{project_id}/prompt-preview", json=payload)
     assert invalid.status_code == 422 and invalid.json()["detail"]["code"] == "reference.size_invalid"
@@ -538,12 +548,17 @@ def test_selected_outfit_and_promotion_validate_same_character_owner(catalog_fix
 def test_api_catalog_history_and_old_route_share_task_ids(catalog_fixture, monkeypatch):
     fixture = catalog_fixture
     from backend.db.session import get_session_factory
+    from backend.jobs.runner import get_job_runtime
+    from backend.models.enums import JobLane
+
     session_factory = sessionmaker(bind=fixture["session"].bind, future=True)
-    queued = []
-    monkeypatch.setattr(reference_api.reference_generation_runtime, "submit", queued.append)
+    woken = []
+    runtime = get_job_runtime()
+    monkeypatch.setattr(runtime, "wake_lane", woken.append)
     app = FastAPI()
     app.include_router(reference_api.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
     client = TestClient(app)
     catalog = client.get("/api/references/catalog").json()
     assert [item["entity_type"] for item in catalog["categories"]] == ["character", "scene", "prop"]
@@ -553,15 +568,17 @@ def test_api_catalog_history_and_old_route_share_task_ids(catalog_fixture, monke
         json={"entity_type": "character", "entity_id": fixture["character"].id,
               "tool_preset_id": fixture["tool"].id, "roles": ["identity_half_body"]})
     assert rejected.status_code == 422
-    assert queued == []
+    assert woken == []
     payload = {key: value for key, value in _selection(fixture).items() if key != "project_id"}
     preview = client.post(f"/api/references/projects/{fixture['project'].id}/prompt-preview", json=payload)
     assert preview.status_code == 200
     response = client.post(f"/api/references/projects/{fixture['project'].id}/generation-tasks",
         json={**payload, "prompts": preview.json()["prompts"], "candidate_count": 1})
     assert response.status_code == 202
-    task = response.json()
-    assert queued == [task["id"]]
+    body = response.json()
+    task, job = body["task"], body["job"]
+    assert job["target_id"] == task["id"]
+    assert woken == [JobLane.RENDER]
     fetched = client.get(f"/api/references/generation-tasks/{task['id']}")
     assert fetched.status_code == 200 and fetched.json()["selected_roles"] == ["identity_side"]
     history = client.get(f"/api/references/projects/{fixture['project'].id}/generation-tasks").json()["items"]
@@ -683,32 +700,47 @@ def test_reference_batch_rolls_back_earlier_tasks_when_later_input_is_invalid(ca
 def test_reference_batch_api_queues_after_commit_and_rejects_duplicate_subjects(catalog_fixture, monkeypatch):
     from backend.api.schemas.references import CreateReferenceBatchRequest
     from sqlalchemy import func, select
+    from backend.jobs.models import BackgroundJob
+    from backend.jobs.runner import get_job_runtime
     from backend.models.comic import ReferenceGenerationTask
+    from backend.models.enums import JobLane, JobStatus
+
     fixture = catalog_fixture
     items = _batch_items(fixture)
     payload = CreateReferenceBatchRequest(items=items).model_dump(mode="json")
     from backend.db.session import get_session_factory
     factory = sessionmaker(bind=fixture["session"].bind, expire_on_commit=False)
-    queued = []
-    def queue(task_id):
+    woken = []
+    runtime = get_job_runtime()
+
+    def wake(lane):
         with factory() as db:
-            assert db.get(ReferenceGenerationTask, task_id) is not None
-        queued.append(task_id)
-    monkeypatch.setattr(reference_api.reference_generation_runtime, "submit", queue)
+            jobs = list(db.scalars(select(BackgroundJob).order_by(BackgroundJob.id)))
+            assert len(jobs) == 3
+            for job in jobs:
+                assert db.get(ReferenceGenerationTask, job.target_id) is not None
+        woken.append(lane)
+
+    monkeypatch.setattr(runtime, "wake_lane", wake)
     app = FastAPI(); app.include_router(reference_api.router)
     app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
     with TestClient(app) as client:
         url = f"/api/references/projects/{fixture['project'].id}/generation-tasks/batch"
         duplicate = client.post(url, json={"items": [payload["items"][0], payload["items"][0]]})
         assert duplicate.status_code == 422
         assert duplicate.json()["detail"]["code"] == "reference.batch_duplicate"
-        assert queued == []
+        assert woken == []
         assert client.post(url, json={"items": []}).status_code == 422
         bad = {"items": [payload["items"][0], {**payload["items"][1], "reference_subject_id": 99999}]}
         assert client.post(url, json=bad).status_code == 422
-        assert queued == []
+        assert woken == []
         assert fixture["session"].scalar(select(func.count()).select_from(ReferenceGenerationTask)) == 0
+        assert fixture["session"].scalar(select(func.count()).select_from(BackgroundJob)) == 0
         response = client.post(url, json=payload)
         assert response.status_code == 202, response.text
-        assert queued == [item["id"] for item in response.json()["items"]]
-        assert len(queued) == 3
+        entries = response.json()["items"]
+        assert len(entries) == 3
+        assert all(entry["job"]["status"] == JobStatus.QUEUED.value for entry in entries)
+        assert all(entry["job"]["target_id"] == entry["task"]["id"] for entry in entries)
+        assert woken == [JobLane.RENDER]

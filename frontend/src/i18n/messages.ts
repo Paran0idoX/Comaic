@@ -1723,6 +1723,13 @@ export const messages = {
         worker_result_missing: '评测进程没有返回该漫画候选套组的结果。',
         runtime_interrupted: '服务重启导致一致性评测中断，请重新提交。',
       },
+      job: {
+        not_found: '后台任务不存在。',
+        already_active: '该目标已有正在排队或运行中的任务，请等待完成或暂停后再提交。',
+        state_invalid: '当前后台任务状态不允许执行此操作。',
+        interrupted: '服务重启或租约超时导致后台任务中断，请重新提交或继续。',
+        handler_not_found: '未找到对应的后台任务处理器。',
+      },
       image_spec: {
         not_found: '当前页面没有可用的提示词，请先到生图准备完成准备。',
         preset_not_found: '提示词规则不存在，请重新选择。',
@@ -3523,6 +3530,15 @@ export const messages = {
         worker_result_missing: 'The evaluator did not return a result for this candidate track.',
         runtime_interrupted:
           'The consistency evaluation was interrupted by a service restart. Submit it again.',
+      },
+      job: {
+        not_found: 'Background job not found.',
+        already_active:
+          'An active job is already queued or running for this target. Wait for it to finish or suspend it first.',
+        state_invalid: 'The background job is not in a state that allows this operation.',
+        interrupted:
+          'The background job was interrupted due to a service restart or lease timeout. Retry or continue it.',
+        handler_not_found: 'No handler is registered for this background job kind.',
       },
       image_spec: {
         not_found: 'No prompts are available for this page. Complete Image Preparation first.',

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import asyncio
 import hashlib
 import secrets
+from typing import Any
 
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
+from backend.jobs.models import BackgroundJob
+from backend.jobs.repository import JobRepository
 from backend.models.comic import (
     ImageGenerationToolPreset,
     OutlineCharacter,
@@ -20,6 +24,9 @@ from backend.models.enums import (
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
+    JobKind,
+    JobLane,
+    JobTargetType,
     ReferenceImageTransport,
     ReferenceProfileKind,
     ReferencePurpose,
@@ -36,6 +43,7 @@ from backend.repositories.reference_generation_repository import (
 )
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.services.reference_inputs import (
+    _PRESET_FIELDS,
     frozen_preset,
     prepare_renderer_spec,
     validate_renderer_spec,
@@ -49,7 +57,6 @@ from backend.services.references.catalog import (
 from backend.services.references.profiles import ReferenceVisualProfileService
 from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.services.renderer_backends import backend_for_preset
-from backend.services.task_runtime import RuntimeTaskType, running_task_registry
 from backend.services.visual_settings_service import VisualSettingsService
 from backend.services.workflow_compiler import parse_bindings, parse_capabilities
 from backend.storage.base import ObjectStorageError, ObjectStore, object_url
@@ -317,6 +324,76 @@ class ReferenceGenerationService:
             self.repository.rollback()
             raise
 
+    def submit_reference_task(
+        self,
+        *,
+        project_id: int,
+        **payload,
+    ) -> tuple[ReferenceGenerationTask, BackgroundJob]:
+        """单事务完成校验、冻结快照、建参考图任务与建后台 Job。"""
+
+        try:
+            task = self.create_reference_task(
+                project_id=project_id,
+                commit=False,
+                **payload,
+            )
+            job = JobRepository(self.repository.session).create_job(
+                kind=JobKind.REFERENCE_GENERATION,
+                lane=JobLane.RENDER,
+                project_id=task.project_id,
+                target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+                target_id=task.id,
+                params={"task_id": task.id},
+                commit=False,
+            )
+            self.repository.commit()
+            return self.get_task(task.id), job
+        except Exception:
+            self.repository.rollback()
+            raise
+
+    def submit_reference_tasks(
+        self,
+        *,
+        project_id: int,
+        items: list[dict],
+    ) -> list[tuple[ReferenceGenerationTask, BackgroundJob]]:
+        """单事务批量冻结参考图任务并逐一创建后台 Job，任一校验失败全部回滚。"""
+
+        if not items or len(items) > 100:
+            raise AppError("reference.batch_invalid", status_code=422)
+        slots: set = set()
+        for item in items:
+            selected = reference_selection_slots(**item)
+            if slots.intersection(selected):
+                raise AppError("reference.batch_duplicate", status_code=422)
+            slots.update(selected)
+        job_repo = JobRepository(self.repository.session)
+        try:
+            pairs: list[tuple[int, BackgroundJob]] = []
+            for item in items:
+                task = self.create_reference_task(
+                    project_id=project_id,
+                    commit=False,
+                    **item,
+                )
+                job = job_repo.create_job(
+                    kind=JobKind.REFERENCE_GENERATION,
+                    lane=JobLane.RENDER,
+                    project_id=task.project_id,
+                    target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+                    target_id=task.id,
+                    params={"task_id": task.id},
+                    commit=False,
+                )
+                pairs.append((task.id, job))
+            self.repository.commit()
+            return [(self.get_task(task_id), job) for task_id, job in pairs]
+        except Exception:
+            self.repository.rollback()
+            raise
+
     def create_reference_task(
         self,
         *,
@@ -518,7 +595,12 @@ class ReferenceGenerationService:
             finished_at=utc_now(),
         )
 
-    def prepare_continue(self, task_id: int) -> ReferenceGenerationTask:
+    def prepare_continue(
+        self,
+        task_id: int,
+        *,
+        commit: bool = True,
+    ) -> ReferenceGenerationTask:
         task = self.get_task(task_id)
         if task.status not in {
             GenerationTaskStatus.FAILED,
@@ -542,11 +624,261 @@ class ReferenceGenerationService:
         task.status = GenerationTaskStatus.PENDING
         task.error_code = None
         task.error_message = None
-        task.heartbeat_at = None
         task.finished_at = None
         self._set_progress(task)
-        self.repository.commit()
+        if commit:
+            self.repository.commit()
+        else:
+            self.repository.flush()
         return self.get_task(task_id)
+
+    def submit_continue_task(
+        self,
+        task_id: int,
+    ) -> tuple[ReferenceGenerationTask, BackgroundJob]:
+        """单事务重置缺失运行并为同一参考图任务创建新的后台 Job；已有活跃 Job 时返回 409。"""
+
+        job_repo = JobRepository(self.repository.session)
+        if (
+            job_repo.get_active_job(
+                JobTargetType.REFERENCE_GENERATION_TASK.value,
+                task_id,
+            )
+            is not None
+        ):
+            raise AppError(
+                code="job.already_active",
+                status_code=409,
+                debug_message=f"Active job already exists for reference_generation_task:{task_id}",
+            )
+        try:
+            task = self.prepare_continue(task_id, commit=False)
+            job = job_repo.create_job(
+                kind=JobKind.REFERENCE_GENERATION,
+                lane=JobLane.RENDER,
+                project_id=task.project_id,
+                target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+                target_id=task.id,
+                params={"task_id": task.id},
+                commit=False,
+            )
+            self.repository.commit()
+            return self.get_task(task.id), job
+        except Exception:
+            self.repository.rollback()
+            raise
+
+    @staticmethod
+    def _detach_preset(preset: ImageGenerationToolPreset) -> ImageGenerationToolPreset:
+        """构造脱离 SQLAlchemy 会话的工具快照，避免把 ORM 实例带出短会话。"""
+
+        values = {key: deepcopy(getattr(preset, key, None)) for key in _PRESET_FIELDS}
+        values["provider"] = ImageGenerationProvider(values["provider"])
+        values["prompt_type"] = preset.prompt_type
+        values["api_key"] = preset.api_key
+        values["id"] = preset.id
+        return ImageGenerationToolPreset(**values)
+
+    def load_execution_plan(self, task_id: int) -> dict[str, Any]:
+        """在短会话中读取冻结工具配置与待执行 run 列表，返回纯快照供后台 Job 编排。"""
+
+        task = self.get_task(task_id)
+        if task.status in {
+            GenerationTaskStatus.SUCCEEDED,
+            GenerationTaskStatus.SUSPENDED,
+        }:
+            return {
+                "skip_status": task.status,
+                "task_id": task.id,
+                "detached_tool": None,
+                "runs": [],
+            }
+        tool = self._get_tool(task.tool_preset_id)
+        if task.runs:
+            tool = frozen_preset(tool, task.runs[0].applied_spec or {})
+        self._ensure_tool_configured(tool)
+        detached_tool = self._detach_preset(tool)
+        runs = [
+            {
+                "id": run.id,
+                "candidate_index": run.candidate_index,
+                "role": run.role.value,
+                "seed": run.seed,
+                "has_primary_image": self._primary_image(run) is not None,
+            }
+            for run in task.runs
+        ]
+        return {
+            "skip_status": None,
+            "task_id": task.id,
+            "detached_tool": detached_tool,
+            "runs": runs,
+        }
+
+    def prepare_run_for_submission(
+        self,
+        task_id: int,
+        run_id: int,
+        detached_tool: ImageGenerationToolPreset,
+    ) -> dict[str, Any] | None:
+        """在提交外部生图请求前检查暂停与已有主图，冻结并保存 applied_spec。"""
+
+        current_task = self.get_task(task_id)
+        if current_task.status == GenerationTaskStatus.SUSPENDED:
+            return None
+        run = next(item for item in current_task.runs if item.id == run_id)
+        if self._primary_image(run) is not None:
+            return {"skip": True}
+        run = self.repository.update_run(
+            run.id,
+            status=GenerationRunStatus.RUNNING,
+            error_code=None,
+            error_message=None,
+            finished_at=None,
+        )
+        spec = deepcopy(run.applied_spec or {})
+        # 先保存真实输入和工具参数，再进行外部提交；暂停继续复用此快照。
+        spec = prepare_renderer_spec(spec, detached_tool, store=self.store)
+        spec.setdefault("render", {})["seed"] = run.seed
+        self.repository.update_run(run.id, applied_spec=deepcopy(spec))
+        return {"skip": False, "seed": run.seed, "spec": spec}
+
+    def record_run_submitted(self, run_id: int, submission: Any) -> None:
+        """持久化外部提交结果并切回 RUNNING 等待产物。"""
+
+        self.repository.update_run(
+            run_id,
+            status=GenerationRunStatus.QUEUED,
+            external_request_id=submission.external_id,
+            seed_applied=submission.seed_applied,
+            workflow=(
+                deepcopy(submission.workflow)
+                if submission.workflow is not None
+                else None
+            ),
+            workflow_hash=submission.workflow_hash,
+            degradations=deepcopy(submission.degradations),
+            applied_spec=deepcopy(submission.applied_spec),
+        )
+        self.repository.update_run(
+            run_id,
+            status=GenerationRunStatus.RUNNING,
+        )
+
+    def complete_run_artifacts(
+        self,
+        run_id: int,
+        spec: dict[str, Any],
+        artifacts: list[Any],
+    ) -> None:
+        """校验生成产物尺寸与格式、写入对象存储并标记单次 run 成功。"""
+
+        if not artifacts:
+            raise AppError(
+                "reference_generation.no_image",
+                status_code=502,
+                debug_message=f"Renderer returned no reference image for run {run_id}",
+            )
+        run = self.repository.get_run(run_id)
+        if run is None:
+            raise ValueError(f"ReferenceGenerationRun not found: {run_id}")
+        ingest_service = ImageIngestService(self.repository.session, self.store)
+        for artifact_index, artifact in enumerate(artifacts, start=1):
+            if any(image.artifact_index == artifact_index for image in run.images):
+                continue
+            try:
+                _content_type, _ext, width, height, _sha = validate_image_bytes(
+                    artifact.content
+                )
+            except AppError as exc:
+                raise AppError(
+                    "reference_generation.invalid_image",
+                    status_code=502,
+                    debug_message=(
+                        exc.debug_message or "Renderer returned an invalid image."
+                    ),
+                ) from exc
+            requested = spec.get("render", {})
+            if (
+                requested.get("width")
+                and requested.get("height")
+                and (width, height) != (requested["width"], requested["height"])
+            ):
+                raise AppError("reference.size_mismatch", status_code=502)
+            ingested = ingest_service.ingest(artifact.content)
+            self.repository.add_image(
+                run_id=run.id,
+                artifact_index=artifact_index,
+                object_id=ingested.stored_object.id,
+                mime_type=ingested.content_type,
+                sha256=ingested.sha256,
+                width=ingested.width,
+                height=ingested.height,
+            )
+        self.repository.update_run(
+            run.id,
+            status=GenerationRunStatus.SUCCEEDED,
+            finished_at=utc_now(),
+        )
+
+    def fail_run(self, run_id: int, exc: Exception) -> str:
+        """记录单次候选图失败错误码并返回错误码。"""
+
+        error = app_error_from_exception(exc)
+        self.repository.update_run(
+            run_id,
+            status=GenerationRunStatus.FAILED,
+            error_code=error.code,
+            error_message=None,
+            finished_at=utc_now(),
+        )
+        return error.code
+
+    def sync_task_progress(self, task_id: int) -> dict[str, Any]:
+        """重算并持久化任务进度快照，供 JobContext.progress() 推送事件。"""
+
+        task = self.get_task(task_id)
+        self._set_progress(task)
+        self.repository.commit()
+        failed = any(
+            run.status != GenerationRunStatus.SUCCEEDED or self._primary_image(run) is None
+            for run in task.runs
+        )
+        return {
+            "task_id": task.id,
+            "status": task.status.value,
+            "progress": dict(task.progress or {}),
+            "has_failures": failed,
+        }
+
+    def sync_task_status_from_job(
+        self,
+        task_id: int,
+        *,
+        status: GenerationTaskStatus,
+        error_code: str | None = None,
+        commit: bool = True,
+    ) -> ReferenceGenerationTask | None:
+        """由 JobHandler 生命周期钩子同步业务任务状态，仅落库错误码不落库文案。"""
+
+        task = self.repository.get_task(task_id)
+        if task is None:
+            return None
+        task.status = status
+        if status == GenerationTaskStatus.RUNNING:
+            task.error_code = None
+            task.error_message = None
+            task.finished_at = None
+        else:
+            task.error_code = error_code
+            task.error_message = None
+            task.finished_at = utc_now()
+        self._set_progress(task)
+        if commit:
+            self.repository.commit()
+        else:
+            self.repository.flush()
+        return task
 
     async def run_task(
         self,
@@ -554,175 +886,100 @@ class ReferenceGenerationService:
         *,
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
+        cancel_token: asyncio.Event | None = None,
     ) -> ReferenceGenerationTask:
-        task = self.get_task(task_id)
-        if task.status in {
-            GenerationTaskStatus.SUCCEEDED,
-            GenerationTaskStatus.SUSPENDED,
-        }:
-            return task
+        """单会话直接执行入口（供同步单测复用）；生产流量经 ReferenceGenerationHandler 短会话编排。"""
+
         try:
-            tool = self._get_tool(task.tool_preset_id)
-            if task.runs:
-                tool = frozen_preset(tool, task.runs[0].applied_spec or {})
-            self._ensure_tool_configured(tool)
+            plan = self.load_execution_plan(task_id)
+        except Exception as exc:
+            error = app_error_from_exception(exc)
+            return self.repository.update_task(
+                task_id,
+                status=GenerationTaskStatus.FAILED,
+                error_code=error.code,
+                error_message=None,
+                finished_at=utc_now(),
+            )
+        if plan["skip_status"] is not None:
+            return self.get_task(task_id)
+        detached_tool = plan["detached_tool"]
+        try:
             renderer = backend_for_preset(
-                tool,
+                detached_tool,
                 default_comfy_client=self.comfy_client,
                 store=self.store,
             )
         except Exception as exc:
             error = app_error_from_exception(exc)
             return self.repository.update_task(
-                task.id,
+                task_id,
                 status=GenerationTaskStatus.FAILED,
                 error_code=error.code,
-                error_message=str(exc),
-                heartbeat_at=None,
+                error_message=None,
                 finished_at=utc_now(),
             )
-        task = self.repository.update_task(
-            task.id,
+        self.repository.update_task(
+            task_id,
             status=GenerationTaskStatus.RUNNING,
             error_code=None,
             error_message=None,
-            heartbeat_at=utc_now(),
             finished_at=None,
         )
-        running_task_registry.register(
-            RuntimeTaskType.REFERENCE_GENERATION_TASK,
-            task.id,
-        )
         try:
-            for original_run in task.runs:
-                current_task = self.get_task(task.id)
-                if current_task.status == GenerationTaskStatus.SUSPENDED:
-                    return current_task
-                run = next(item for item in current_task.runs if item.id == original_run.id)
-                if self._primary_image(run) is not None:
-                    continue
-                try:
-                    run = self.repository.update_run(
-                        run.id,
-                        status=GenerationRunStatus.RUNNING,
+            for item in plan["runs"]:
+                if cancel_token is not None and cancel_token.is_set():
+                    return self.repository.update_task(
+                        task_id,
+                        status=GenerationTaskStatus.SUSPENDED,
                         error_code=None,
                         error_message=None,
-                        finished_at=None,
+                        finished_at=utc_now(),
                     )
-                    spec = deepcopy(run.applied_spec or {})
-                    # 先保存真实输入和工具参数，再进行外部提交；暂停继续复用此快照。
-                    spec = prepare_renderer_spec(spec, tool, store=self.store)
-                    spec.setdefault("render", {})["seed"] = run.seed
-                    run = self.repository.update_run(run.id, applied_spec=deepcopy(spec))
+                try:
+                    prepared = self.prepare_run_for_submission(
+                        task_id, item["id"], detached_tool
+                    )
+                    if prepared is None:
+                        return self.get_task(task_id)
+                    if prepared["skip"]:
+                        continue
                     submission = await renderer.submit(
-                        spec=spec,
-                        seed=run.seed,
+                        spec=prepared["spec"],
+                        seed=prepared["seed"],
                     )
-                    run = self.repository.update_run(
-                        run.id,
-                        status=GenerationRunStatus.QUEUED,
-                        external_request_id=submission.external_id,
-                        seed_applied=submission.seed_applied,
-                        workflow=deepcopy(submission.workflow) if submission.workflow is not None else None,
-                        workflow_hash=submission.workflow_hash,
-                        degradations=deepcopy(submission.degradations),
-                        applied_spec=deepcopy(submission.applied_spec),
-                    )
-                    self.repository.update_run(
-                        run.id,
-                        status=GenerationRunStatus.RUNNING,
-                    )
+                    self.record_run_submitted(item["id"], submission)
                     artifacts = await renderer.wait(
                         submission,
                         poll_interval_seconds=poll_interval_seconds,
                         timeout_seconds=wait_timeout_seconds,
                     )
-                    if not artifacts:
-                        raise AppError(
-                            "reference_generation.no_image",
-                            status_code=502,
-                            debug_message=f"Renderer returned no reference image for run {run.id}",
-                        )
-                    ingest_service = ImageIngestService(self.repository.session, self.store)
-                    for artifact_index, artifact in enumerate(artifacts, start=1):
-                        if any(image.artifact_index == artifact_index for image in run.images):
-                            continue
-                        try:
-                            _content_type, _ext, width, height, _sha = validate_image_bytes(artifact.content)
-                        except AppError as exc:
-                            raise AppError(
-                                "reference_generation.invalid_image",
-                                status_code=502,
-                                debug_message=exc.debug_message or "Renderer returned an invalid image.",
-                            ) from exc
-                        requested = spec.get("render", {})
-                        if (
-                            requested.get("width")
-                            and requested.get("height")
-                            and (width, height) != (requested["width"], requested["height"])
-                        ):
-                            raise AppError("reference.size_mismatch", status_code=502)
-                        ingested = ingest_service.ingest(artifact.content)
-                        self.repository.add_image(
-                            run_id=run.id,
-                            artifact_index=artifact_index,
-                            object_id=ingested.stored_object.id,
-                            mime_type=ingested.content_type,
-                            sha256=ingested.sha256,
-                            width=ingested.width,
-                            height=ingested.height,
-                        )
-                    self.repository.update_run(
-                        run.id,
-                        status=GenerationRunStatus.SUCCEEDED,
-                        finished_at=utc_now(),
-                    )
+                    self.complete_run_artifacts(item["id"], prepared["spec"], artifacts)
                 except Exception as exc:  # noqa: BLE001 - 单张失败后继续生成其余候选
-                    error = app_error_from_exception(exc)
-                    self.repository.update_run(
-                        run.id,
-                        status=GenerationRunStatus.FAILED,
-                        error_code=error.code,
-                        error_message=str(exc),
-                        finished_at=utc_now(),
-                    )
-                refreshed = self.get_task(task.id)
-                self._set_progress(refreshed)
-                self.repository.commit()
+                    self.fail_run(item["id"], exc)
+                self.sync_task_progress(task_id)
 
-            task = self.get_task(task.id)
-            failed = any(
-                run.status != GenerationRunStatus.SUCCEEDED or self._primary_image(run) is None
-                for run in task.runs
-            )
+            summary = self.sync_task_progress(task_id)
+            failed = summary["has_failures"]
             return self.repository.update_task(
-                task.id,
+                task_id,
                 status=(
                     GenerationTaskStatus.FAILED
                     if failed
                     else GenerationTaskStatus.SUCCEEDED
                 ),
                 error_code=("reference_generation.partial_failure" if failed else None),
-                error_message=(
-                    "One or more reference generation runs failed." if failed else None
-                ),
-                heartbeat_at=None,
+                error_message=None,
                 finished_at=utc_now(),
             )
         except Exception as exc:
             error = app_error_from_exception(exc)
             return self.repository.update_task(
-                task.id,
+                task_id,
                 status=GenerationTaskStatus.FAILED,
                 error_code=error.code,
-                error_message=str(exc),
-                heartbeat_at=None,
+                error_message=None,
                 finished_at=utc_now(),
-            )
-        finally:
-            running_task_registry.unregister(
-                RuntimeTaskType.REFERENCE_GENERATION_TASK,
-                task.id,
             )
 
     # ------------------------------------------------------------------

@@ -434,3 +434,52 @@ class ReferenceFactPolarity(str, Enum):
 
     REQUIRED = "required"
     FORBIDDEN = "forbidden"
+
+
+class JobKind(str, Enum):
+    """统一后台任务框架支持的业务任务类型。"""
+
+    SCRIPT_GENERATION = "script_generation"
+    SCRIPT_REVIEW = "script_review"
+    IMAGE_SPEC_COMPILE = "image_spec_compile"
+    IMAGE_GENERATION = "image_generation"
+    REFERENCE_GENERATION = "reference_generation"
+    REFERENCE_PROMPT_BATCH = "reference_prompt_batch"
+    CONSISTENCY_EVALUATION = "consistency_evaluation"
+    OUTLINE_SNAPSHOT = "outline_snapshot"
+
+
+class JobLane(str, Enum):
+    """后台任务隔离通道，同一类资源共享并发配额。"""
+
+    LLM = "llm"
+    RENDER = "render"
+    EVAL = "eval"
+
+
+class JobStatus(str, Enum):
+    """后台 Job 生命周期状态。"""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SUSPENDED = "suspended"
+
+
+class JobTargetType(str, Enum):
+    """后台 Job 绑定的业务目标表标识。"""
+
+    SCRIPT_GENERATION_TASK = "script_generation_task"
+    IMAGE_SPEC_COMPILATION = "image_spec_compilation"
+    GENERATION_TASK = "generation_task"
+    REFERENCE_GENERATION_TASK = "reference_generation_task"
+    COMIC_PROJECT = "comic_project"
+    CONSISTENCY_EVALUATION_TASK = "consistency_evaluation_task"
+    CONVERSATION_SESSION = "conversation_session"
+
+
+ACTIVE_JOB_STATUSES = frozenset({JobStatus.QUEUED, JobStatus.RUNNING})
+TERMINAL_JOB_STATUSES = frozenset(
+    {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.SUSPENDED}
+)

@@ -152,6 +152,11 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.worker_result_missing": "评测进程没有返回该候选轨道的结果。",
         "consistency.script_task_not_found": "脚本任务不存在。",
         "consistency.runtime_interrupted": "服务重启导致一致性评估中断，请重新提交。",
+        "job.not_found": "后台任务不存在。",
+        "job.already_active": "该目标已有正在排队或运行中的任务，请等待完成或暂停后再提交。",
+        "job.state_invalid": "当前后台任务状态不允许执行此操作。",
+        "job.interrupted": "服务重启或租约超时导致后台任务中断，请重新提交或继续。",
+        "job.handler_not_found": "未找到对应的后台任务处理器。",
     },
     "en": {
         "settings.prompt_empty": "Task system prompts cannot be empty.",
@@ -275,6 +280,11 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.worker_result_missing": "The evaluator did not return a result for this candidate track.",
         "consistency.script_task_not_found": "The script task was not found.",
         "consistency.runtime_interrupted": "The consistency evaluation was interrupted by a service restart. Submit it again.",
+        "job.not_found": "Background job not found.",
+        "job.already_active": "An active job is already queued or running for this target. Wait for it to finish or suspend it first.",
+        "job.state_invalid": "The background job is not in a state that allows this operation.",
+        "job.interrupted": "The background job was interrupted due to a service restart or lease timeout. Retry or continue it.",
+        "job.handler_not_found": "No handler is registered for this background job kind.",
     },
 }
 

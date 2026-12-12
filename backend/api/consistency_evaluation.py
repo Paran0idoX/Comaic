@@ -2,30 +2,25 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-
 from fastapi import APIRouter, Depends, Request, status
-from sqlalchemy.orm import Session, sessionmaker
-from sse_starlette.sse import EventSourceResponse
+from sqlalchemy.orm import Session
 
 from backend.api.schemas.consistency_evaluation import (
     ConsistencyReadinessResponse,
+    ConsistencyTaskJobResponse,
     ConsistencyTaskListResponse,
     ConsistencyTaskResponse,
     ConsistencyTrackResponse,
 )
-from backend.api.scripts import SSE_HEADERS, sse_event
-from backend.db.session import get_session, get_session_factory
-from backend.i18n.errors import http_exception, sse_error_payload
+from backend.api.schemas.jobs import job_to_response
+from backend.db.session import get_session
+from backend.i18n.errors import http_exception
 from backend.i18n.locale import request_locale
+from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import ConsistencyEvaluationTask, ConsistencyEvaluationTrack
-from backend.models.enums import ConsistencyEvaluationStatus
+from backend.models.enums import JobLane
 from backend.repositories.consistency_evaluation_repository import (
     ConsistencyEvaluationRepository,
-)
-from backend.services.consistency_evaluation_runtime import (
-    consistency_evaluation_runtime,
 )
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
 
@@ -40,7 +35,7 @@ def track_to_response(track: ConsistencyEvaluationTrack) -> ConsistencyTrackResp
         candidate_index=track.candidate_index,
         status=track.status.value,
         passed=track.passed,
-        image_ids=list(track.image_ids or []),
+        image_ids=dict(track.image_ids or {}),
         metrics=dict(track.metrics or {}),
         details=dict(track.details or {}),
         error_code=track.error_code,
@@ -63,7 +58,6 @@ def task_to_response(task: ConsistencyEvaluationTask) -> ConsistencyTaskResponse
         progress=dict(task.progress or {}),
         error_code=task.error_code,
         error_message=task.error_message,
-        heartbeat_at=task.heartbeat_at,
         finished_at=task.finished_at,
         created_at=task.created_at,
         updated_at=task.updated_at,
@@ -90,29 +84,29 @@ def get_batch_readiness(
 
 @router.post(
     "/batches/{batch_task_id}",
-    response_model=ConsistencyTaskResponse,
+    response_model=ConsistencyTaskJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 def create_evaluation(
     batch_task_id: int,
     http_request: Request,
     session: Session = Depends(get_session),
-) -> ConsistencyTaskResponse:
-    """手动创建评估；相同输入、阈值和指标版本保持幂等。"""
+    runtime: JobRuntime = Depends(get_job_runtime),
+) -> ConsistencyTaskJobResponse:
+    """单事务校验、创建/重置评估并入队后台 Job；活跃中重复提交返回 409，已成功快照幂等返回。"""
 
     try:
-        task = ConsistencyEvaluationService(
+        task, job, created_new_job = ConsistencyEvaluationService(
             ConsistencyEvaluationRepository(session)
-        ).create_task(batch_task_id)
+        ).submit_task(batch_task_id)
+        response = ConsistencyTaskJobResponse(
+            job=job_to_response(job) if job is not None else None,
+            task=task_to_response(task),
+        )
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    response = task_to_response(task)
-    if task.status not in {
-        ConsistencyEvaluationStatus.SUCCEEDED,
-        ConsistencyEvaluationStatus.RUNNING,
-        ConsistencyEvaluationStatus.WAITING_RESOURCE,
-    }:
-        consistency_evaluation_runtime.submit(task.id)
+    if created_new_job:
+        runtime.wake_lane(JobLane.EVAL)
     return response
 
 
@@ -143,40 +137,6 @@ def get_evaluation(
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return task_to_response(task)
-
-
-@router.get("/tasks/{task_id}/events")
-def stream_evaluation_events(
-    task_id: int,
-    http_request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-) -> EventSourceResponse:
-    """从持久化进度生成可重连 SSE，不依赖请求内存保存任务状态。"""
-
-    locale = request_locale(http_request)
-
-    async def event_generator():
-        previous = None
-        while True:
-            with session_factory() as session:
-                try:
-                    task = ConsistencyEvaluationService(
-                        ConsistencyEvaluationRepository(session)
-                    ).get_task(task_id)
-                    payload = task_to_response(task).model_dump(mode="json")
-                except Exception as exc:
-                    yield sse_event("error", sse_error_payload(exc, locale))
-                    return
-            current = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            if current != previous:
-                yield sse_event("progress", payload)
-                previous = current
-            if payload["status"] in {"succeeded", "failed", "suspended"}:
-                yield sse_event("done", payload)
-                return
-            await asyncio.sleep(1)
-
-    return EventSourceResponse(event_generator(), headers=SSE_HEADERS, ping=5)
 
 
 @router.post("/tracks/{track_id}/adopt", response_model=ConsistencyTrackResponse)

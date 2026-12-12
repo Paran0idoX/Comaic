@@ -14,6 +14,8 @@ from backend.config import REPO_ROOT, sqlite_url_for_path
 from backend.db.base import Base
 from backend.db.engine import create_db_engine
 from backend.db.session import create_session_factory
+import backend.models.comic  # noqa: F401 - 注册业务表 metadata
+import backend.jobs.models  # noqa: F401 - 注册 background_job / job_event metadata
 from backend.storage import LocalObjectStore, configure_object_store, reset_object_store
 
 

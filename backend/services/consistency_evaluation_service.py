@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import asyncio
 from copy import deepcopy
 import hashlib
 import math
@@ -20,6 +21,9 @@ from backend.evaluation.runtime import (
     probe_runtime,
 )
 from backend.i18n.errors import AppError
+from backend.jobs.context import JobCancelledError
+from backend.jobs.models import BackgroundJob
+from backend.jobs.repository import JobRepository
 from backend.models.comic import (
     ComicImage,
     ConsistencyEvaluationConfig,
@@ -35,6 +39,9 @@ from backend.models.enums import (
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
+    JobKind,
+    JobLane,
+    JobTargetType,
 )
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.consistency_evaluation_repository import (
@@ -42,7 +49,6 @@ from backend.repositories.consistency_evaluation_repository import (
     FACE_VISIBLE_IDENTITY_ASSET_ROLES,
 )
 from backend.repositories.generation_repository import GenerationRepository
-from backend.services.task_runtime import RuntimeTaskType, running_task_registry
 from backend.storage.base import ObjectStorageError, ObjectStore
 from backend.storage.factory import get_object_store
 from backend.tools.comfyui_client import ComfyUIClient
@@ -161,7 +167,10 @@ class ConsistencyEvaluationService:
             metric_version=METRIC_VERSION,
         )
         if existing is not None:
-            if existing.status == ConsistencyEvaluationStatus.FAILED:
+            if existing.status in {
+                ConsistencyEvaluationStatus.FAILED,
+                ConsistencyEvaluationStatus.SUSPENDED,
+            }:
                 return self.repository.reset_failed_task(existing.id)
             return existing
         return self.repository.create_task(
@@ -173,6 +182,87 @@ class ConsistencyEvaluationService:
             metric_version=METRIC_VERSION,
         )
 
+    def submit_task(
+        self,
+        batch_task_id: int,
+    ) -> tuple[ConsistencyEvaluationTask, BackgroundJob | None, bool]:
+        """单事务校验、创建/重置评测任务并提交后台 Job；已有活跃任务返回 409，已成功快照幂等返回。"""
+
+        readiness = self.batch_readiness(batch_task_id)
+        if not readiness["ready"]:
+            first = readiness["errors"][0]
+            raise AppError(
+                code=first["code"],
+                status_code=409,
+                debug_message=first["message"],
+            )
+        manifest = readiness["manifest"]
+        source_hash = readiness["source_hash"]
+        assert manifest is not None and source_hash is not None
+        project_id = int(manifest["project_id"])
+        job_repo = JobRepository(self.session)
+        try:
+            existing = self.repository.find_same_evaluation(
+                batch_task_id=batch_task_id,
+                source_hash=source_hash,
+                metric_version=METRIC_VERSION,
+            )
+            if existing is not None:
+                if existing.status == ConsistencyEvaluationStatus.SUCCEEDED:
+                    latest_job = job_repo.get_latest_job_for_target(
+                        JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                        existing.id,
+                    )
+                    return existing, latest_job, False
+                if existing.status in {
+                    ConsistencyEvaluationStatus.FAILED,
+                    ConsistencyEvaluationStatus.SUSPENDED,
+                }:
+                    task = self.repository.reset_failed_task(existing.id, commit=False)
+                else:
+                    task = existing
+                job = job_repo.create_job(
+                    kind=JobKind.CONSISTENCY_EVALUATION,
+                    lane=JobLane.EVAL,
+                    project_id=project_id,
+                    target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                    target_id=task.id,
+                    params={"task_id": task.id},
+                    commit=False,
+                )
+                self.repository.commit()
+                return self.get_task(task.id), job, True
+
+            task = self.repository.create_task(
+                batch_task_id=batch_task_id,
+                script_task_id=int(manifest["script_task_id"]),
+                source_hash=source_hash,
+                thresholds=manifest["thresholds"],
+                manifest=manifest,
+                metric_version=METRIC_VERSION,
+                commit=False,
+            )
+            if task.status == ConsistencyEvaluationStatus.SUCCEEDED:
+                latest_job = job_repo.get_latest_job_for_target(
+                    JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                    task.id,
+                )
+                return task, latest_job, False
+            job = job_repo.create_job(
+                kind=JobKind.CONSISTENCY_EVALUATION,
+                lane=JobLane.EVAL,
+                project_id=project_id,
+                target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                target_id=task.id,
+                params={"task_id": task.id},
+                commit=False,
+            )
+            self.repository.commit()
+            return self.get_task(task.id), job, True
+        except Exception:
+            self.repository.rollback()
+            raise
+
     def get_task(self, task_id: int) -> ConsistencyEvaluationTask:
         task = self.repository.get_task(task_id)
         if task is None:
@@ -183,15 +273,155 @@ class ConsistencyEvaluationService:
             )
         return task
 
+    def load_execution_snapshot(self, task_id: int) -> dict[str, Any]:
+        """在短会话内提取评测执行所需的不可变快照，禁止跨协程传递 ORM 对象。"""
+
+        task = self.get_task(task_id)
+        manifest = deepcopy(task.manifest or {})
+        comfy_client = self._comfy_client_for_batch(task.batch_task_id)
+        return {
+            "task_id": task.id,
+            "batch_task_id": task.batch_task_id,
+            "already_succeeded": task.status == ConsistencyEvaluationStatus.SUCCEEDED,
+            "metric_version": task.metric_version,
+            "thresholds": dict(task.thresholds or {}),
+            "manifest": manifest,
+            "object_keys": self._manifest_object_keys(manifest),
+            "track_count": len(task.tracks),
+            "comfy_base_url": getattr(comfy_client, "base_url", None),
+        }
+
+    def apply_worker_result(
+        self,
+        task_id: int,
+        *,
+        manifest: dict[str, Any],
+        thresholds: dict[str, float],
+        result: dict[str, Any],
+        comfy_result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """校验子进程指标版本、判定全部轨道并持久化进度快照。"""
+
+        task = self.get_task(task_id)
+        if result.get("metric_version") != task.metric_version:
+            raise RuntimeError(
+                "ViStoryBench worker metric version does not match task snapshot"
+            )
+        result_by_candidate = {
+            int(item["candidate_index"]): item for item in result["tracks"]
+        }
+        total = len(task.tracks)
+        for index, track in enumerate(task.tracks, start=1):
+            raw = result_by_candidate.get(track.candidate_index)
+            if raw is None:
+                self.repository.update_track(
+                    track_id=track.id,
+                    status=ConsistencyTrackStatus.ERROR,
+                    error_code="consistency.worker_result_missing",
+                    error_message=None,
+                )
+            else:
+                track_status, checks = self._gate_track(raw, thresholds)
+                details = dict(raw.get("details") or {})
+                # 基准溯源以数据库中的不可变任务快照为准，不信任 worker 回传路径。
+                details["reference_baseline"] = manifest.get("reference_baseline", {})
+                details["applicability"] = raw.get("applicability") or {}
+                details["checks"] = checks
+                self.repository.update_track(
+                    track_id=track.id,
+                    status=track_status,
+                    metrics=raw.get("metrics") or {},
+                    details=details,
+                )
+            self.repository.update_task(
+                task_id=task.id,
+                progress={
+                    "phase": "vistorybench",
+                    "completed": index,
+                    "total": total,
+                    "comfyui": comfy_result,
+                },
+            )
+        return {
+            "phase": "complete",
+            "completed": total,
+            "total": total,
+            "comfyui": comfy_result,
+        }
+
+    def sync_task_status_from_job(
+        self,
+        task_id: int,
+        *,
+        status: ConsistencyEvaluationStatus,
+        progress: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        commit: bool = True,
+    ) -> None:
+        """由 JobHandler 生命周期钩子同步业务任务状态，只持久化错误码。"""
+
+        task = self.repository.get_task(task_id)
+        if task is None:
+            return
+        self.repository.update_task(
+            task_id=task.id,
+            status=status,
+            progress=progress,
+            error_code=error_code,
+            error_message=None,
+            clear_error=(error_code is None),
+            commit=commit,
+        )
+
+    @staticmethod
+    async def wait_and_release_comfyui_async(
+        *,
+        comfy_client: ComfyUIClient,
+        cancel_token: asyncio.Event | None = None,
+        on_waiting: Callable[[], Any] | None = None,
+    ) -> dict[str, Any]:
+        """异步等待 ComfyUI 队列空闲再释放显存，期间响应 cancel_token，绝不中断正在进行的出图。"""
+
+        timeout_seconds = get_settings().consistency_comfyui_wait_timeout
+        started = time.monotonic()
+        reachable = False
+        while True:
+            if cancel_token is not None and cancel_token.is_set():
+                raise JobCancelledError("Consistency evaluation cancelled while waiting for ComfyUI")
+            try:
+                queue = await asyncio.to_thread(comfy_client.get_queue)
+                reachable = True
+            except Exception as exc:  # noqa: BLE001 - 未运行 ComfyUI 时可依赖 CUDA readiness 继续
+                return {"reachable": False, "released": False, "detail": str(exc)[:500]}
+            if comfy_client.queue_is_idle(queue):
+                break
+            if time.monotonic() - started >= timeout_seconds:
+                raise AppError(
+                    code="consistency.comfyui_busy_timeout",
+                    status_code=409,
+                    debug_message="Timed out waiting for the ComfyUI queue to become idle.",
+                )
+            if on_waiting is not None:
+                maybe_awaitable = on_waiting()
+                if asyncio.iscoroutine(maybe_awaitable):
+                    await maybe_awaitable
+            if cancel_token is not None:
+                try:
+                    await asyncio.wait_for(cancel_token.wait(), timeout=2.0)
+                    raise JobCancelledError("Consistency evaluation cancelled while waiting for ComfyUI")
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(2.0)
+        await asyncio.to_thread(comfy_client.free_memory, unload_models=True)
+        return {"reachable": reachable, "released": True}
+
     def run_task(self, task_id: int) -> ConsistencyEvaluationTask:
-        """在后台串行 worker 中执行；所有终态都会注销心跳。"""
+        """单会话同步执行入口（供离线单测复用）；生产流程由 ConsistencyEvaluationHandler 编排。"""
 
         task = self.get_task(task_id)
         if task.status == ConsistencyEvaluationStatus.SUCCEEDED:
             return task
-        running_task_registry.register(
-            RuntimeTaskType.CONSISTENCY_EVALUATION_TASK, task.id
-        )
         try:
             self.repository.update_task(
                 task_id=task.id,
@@ -224,58 +454,19 @@ class ConsistencyEvaluationService:
             with self.store.materialize(keys) as materialized:
                 runtime_manifest = self._bind_materialized_paths(manifest, materialized)
                 result = self.process_runner.run(manifest=runtime_manifest, work_dir=work_dir)
-            if result.get("metric_version") != task.metric_version:
-                raise RuntimeError(
-                    "ViStoryBench worker metric version does not match task snapshot"
-                )
-            result_by_candidate = {
-                int(item["candidate_index"]): item for item in result["tracks"]
-            }
-            thresholds = dict(task.thresholds or {})
-            for index, track in enumerate(task.tracks, start=1):
-                raw = result_by_candidate.get(track.candidate_index)
-                if raw is None:
-                    self.repository.update_track(
-                        track_id=track.id,
-                        status=ConsistencyTrackStatus.ERROR,
-                        error_code="consistency.worker_result_missing",
-                        error_message="Worker result is missing this candidate track.",
-                    )
-                else:
-                    status, checks = self._gate_track(raw, thresholds)
-                    details = dict(raw.get("details") or {})
-                    # 基准溯源以数据库中的不可变任务快照为准，不信任 worker 回传路径。
-                    details["reference_baseline"] = manifest.get(
-                        "reference_baseline", {}
-                    )
-                    details["applicability"] = raw.get("applicability") or {}
-                    details["checks"] = checks
-                    self.repository.update_track(
-                        track_id=track.id,
-                        status=status,
-                        metrics=raw.get("metrics") or {},
-                        details=details,
-                    )
-                self.repository.update_task(
-                    task_id=task.id,
-                    progress={
-                        "phase": "vistorybench",
-                        "completed": index,
-                        "total": len(task.tracks),
-                        "comfyui": comfy_result,
-                    },
-                )
+            final_progress = self.apply_worker_result(
+                task.id,
+                manifest=manifest,
+                thresholds=dict(task.thresholds or {}),
+                result=result,
+                comfy_result=comfy_result,
+            )
             # 评测成功后清理中间数据集目录；失败时保留目录便于排障。
             shutil.rmtree(work_dir, ignore_errors=True)
             return self.repository.update_task(
                 task_id=task.id,
                 status=ConsistencyEvaluationStatus.SUCCEEDED,
-                progress={
-                    "phase": "complete",
-                    "completed": len(task.tracks),
-                    "total": len(task.tracks),
-                    "comfyui": comfy_result,
-                },
+                progress=final_progress,
             )
         except Exception as exc:  # noqa: BLE001 - 必须持久化外部评估失败
             code = (
@@ -288,12 +479,7 @@ class ConsistencyEvaluationService:
                 status=ConsistencyEvaluationStatus.FAILED,
                 progress={"phase": "failed"},
                 error_code=code,
-                error_message=str(exc),
-            )
-        finally:
-            running_task_registry.unregister(
-                RuntimeTaskType.CONSISTENCY_EVALUATION_TASK,
-                task.id,
+                error_message=None,
             )
 
     def adopt_track(self, track_id: int) -> ConsistencyEvaluationTrack:

@@ -368,27 +368,49 @@ def test_suspend_waits_for_current_provider_request_and_stops_next_submission(
 
 
 def test_stale_running_task_is_suspended(reference_fixture) -> None:
+    from backend.jobs.handlers.reference_generation import ReferenceGenerationHandler
+    from backend.jobs.repository import JobRepository
+    from backend.models.enums import JobKind, JobLane, JobStatus, JobTargetType
+
+    session = reference_fixture["session"]
     task = _create_task(reference_fixture, candidate_count=1)
     reference_fixture["service"].repository.update_task(
         task.id,
         status=GenerationTaskStatus.RUNNING,
-        heartbeat_at=utc_now() - timedelta(minutes=1),
     )
+    job_repo = JobRepository(session)
+    job = job_repo.create_job(
+        kind=JobKind.REFERENCE_GENERATION,
+        lane=JobLane.RENDER,
+        project_id=task.project_id,
+        target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+        target_id=task.id,
+        params={"task_id": task.id},
+    )
+    claimed = job_repo.claim_next(
+        JobLane.RENDER,
+        owner_id="crashed-worker",
+        lease_seconds=30.0,
+    )
+    assert claimed is not None
+    claimed.lease_expires_at = utc_now() - timedelta(minutes=1)
+    session.commit()
 
-    count = reference_fixture["service"].repository.suspend_stale_tasks(
-        stale_before=utc_now() - timedelta(seconds=15),
-        error_message="stale test",
+    handler = ReferenceGenerationHandler()
+    reconciled = job_repo.reconcile_expired_job(
+        claimed.id,
+        expected_run_token=str(claimed.run_token),
+        on_interrupted=handler.reconcile_interrupted,
     )
     suspended = reference_fixture["service"].get_task(task.id)
 
-    assert count == 1
+    assert reconciled is not None
+    assert reconciled.status == JobStatus.SUSPENDED
+    assert reconciled.active_key is None
+    assert reconciled.error_code == "job.interrupted"
     assert suspended.status == GenerationTaskStatus.SUSPENDED
     assert suspended.error_code == "reference_generation.runtime_interrupted"
-
-    pending = _create_task(reference_fixture, candidate_count=1)
-    assert reference_fixture["service"].repository.list_pending_task_ids() == [
-        pending.id
-    ]
+    assert suspended.error_message is None
 
 
 def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candidates(

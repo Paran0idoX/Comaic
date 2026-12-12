@@ -11,7 +11,8 @@ Comaic/
 │   ├── config.py             # pydantic-settings 集中配置（不依赖 CWD）
 │   ├── db/                   # ORM Base、方言隔离 Engine、JSONType、get_session/session_scope 与 Checkpointer 工厂
 │   ├── storage/              # ObjectStore 协议、Local/InMemory 实现、ImageIngestService 与孤儿 GC
-│   ├── api/                  # FastAPI 路由（11 个模块，含 objects.py）及 schemas/ Pydantic 模型
+│   ├── jobs/                 # 统一后台 Job 框架：BackgroundJob/JobEvent、LaneRunner、EventNotifier、租约对账与 handlers/
+│   ├── api/                  # FastAPI 路由（12 个模块，含 jobs.py、objects.py）及 schemas/ Pydantic 模型
 │   ├── agents/               # 单一智能任务 Agent 与 structured_output 重试封装
 │   ├── services/             # 业务编排、状态流转、编译器与后台 Runtime
 │   ├── repositories/         # 数据库 CRUD（不调 LLM / ComfyUI）
@@ -48,9 +49,10 @@ Comaic/
 | **项目管理** | `projects.py` | `project_service.py` | `comic_repository.py` | — | `ProjectListView.vue` / `api/projects.ts`、`stores/projectContext.ts` |
 | **故事大纲与角色基准** | `outline.py` (`/api/outline`) | `outline_service.py` | `comic_repository.py` | `outline_agent.py`、`outline_update_agent.py`、`outline_character_agent.py` | `OutlineWorkspaceView.vue` / `api/outline.ts` |
 | **分页脚本与监督审查** | `scripts.py` (`/api/scripts`, `/api/projects`) | `script_service.py`、`script_review_rule_service.py`、`task_runtime.py` | `comic_repository.py`、`script_review_rule_repository.py` | `script_planning_agent.py`、`page_script_writer_agent.py`、`script_supervisor_agent.py`、`script_review_context.py`、`decision_clients/jev.py` | `ScriptWorkspaceView.vue` / `api/scripts.ts` |
-| **画面设定与参考原图** | `visual_settings.py` (`/api/visual-settings`)、`references.py` (`/api/references`) | `visual_settings_service.py`、`references/`（`catalog.py`、`prompt_compiler.py`、`profiles.py`、`selection.py`、`generation_service.py`）、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`reference_generation_runtime.py`、`reference_render_size.py` | `visual_settings_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`reference_generation_repository.py` | `reference_visual_agent.py` | `VisualSettingsWorkspaceView.vue` / `api/visualSettings.ts`、`api/references.ts` |
+| **画面设定与参考原图** | `visual_settings.py` (`/api/visual-settings`)、`references.py` (`/api/references`) | `visual_settings_service.py`、`references/`（`catalog.py`、`prompt_compiler.py`、`profiles.py`、`selection.py`、`generation_service.py`）、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`reference_render_size.py`、`jobs/handlers/reference_generation.py` | `visual_settings_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`reference_generation_repository.py` | `reference_visual_agent.py` | `VisualSettingsWorkspaceView.vue` / `api/visualSettings.ts`、`api/references.ts` |
 | **生图准备 (ImageSpec & 选图)** | `image_specs.py` (`/api/image-specs`) | `image_spec_service.py`、`image_spec_compilers.py`、`references/selection.py`、`reference_inputs.py` | `image_spec_repository.py` | `shot_planner_agent.py` | `ImageSpecWorkspaceView.vue` / `api/imageSpecs.ts` |
-| **漫画出图与旁路评测** | `image_generation.py` (`/api/image-generation`)、`consistency_evaluation.py` (`/api/consistency-evaluations`) | `image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`consistency_evaluation_service.py`、`consistency_evaluation_runtime.py` | `generation_repository.py`、`consistency_evaluation_repository.py` | `tools/comfyui_client.py`、`evaluation/` | `ImageGenerationWorkspaceView.vue` / `api/imageGeneration.ts`、`api/consistencyEvaluation.ts` |
+| **漫画出图与旁路评测** | `image_generation.py` (`/api/image-generation`)、`consistency_evaluation.py` (`/api/consistency-evaluations`) | `image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`consistency_evaluation_service.py`、`jobs/handlers/consistency_evaluation.py` | `generation_repository.py`、`consistency_evaluation_repository.py` | `tools/comfyui_client.py`、`evaluation/` | `ImageGenerationWorkspaceView.vue` / `api/imageGeneration.ts`、`api/consistencyEvaluation.ts` |
+| **后台 Job 框架** | `jobs.py` (`/api/jobs`) | `jobs/runner.py`、`jobs/context.py`、`jobs/notifier.py`、`jobs/registry.py`、`jobs/handlers/` | `jobs/repository.py` | — | `/api/jobs` 查询、SSE 事件流与暂停接口 |
 | **对象存储与二进制访问** | `objects.py` (`/api/objects`) | `storage/ingest.py`、`storage/gc.py` | — | `storage/` (`LocalObjectStore` / `InMemoryObjectStore`) | `object_url` (`/api/objects/{id}/content`) |
 | **系统设置（LLM / Jev / 提示词 / 规则）** | `settings.py` (`/api/settings`) | `settings_service.py`、`jev_settings_service.py`、`script_review_rule_service.py` | `comic_repository.py`、`jev_config_repository.py`、`script_review_rule_repository.py` | `llm_clients/factory.py`、`decision_clients/factory.py`、`utils/system_prompt_catalog.py` | `SettingsView.vue` / `api/settings.ts` |
 
@@ -59,20 +61,22 @@ Comaic/
 - `visual_settings_*`：承接画面设定工作台中的服装版本（`OutfitVariant`）、场景视觉版本（`SceneVisualVersion`）及审批绑定逻辑。
 - `services/references/catalog.py` & `reference_subject_repository.py`：负责人物、场景、物品三类参考目录及独立原图素材管理、上传、互斥确认。
 - `services/references/profiles.py` & `prompt_compiler.py` & `reference_prompt_runtime.py`：负责参考图视觉摘要提取（cached visual summary）、逐视角编译与人工编辑流式/异步准备。
-- `services/references/generation_service.py` & `reference_generation_runtime.py`：承载参考图单次/批量生成任务及其后台执行队列（覆盖人物与目录对象）。
+- `services/references/generation_service.py` & `jobs/handlers/reference_generation.py`：承载参考图单次/批量生成任务及经 `render` 通道调度的后台执行流程（覆盖人物与目录对象）。
 - `services/references/selection.py` & `reference_inputs.py`：负责生图准备阶段的确定性按页选图，以及出图阶段按工具容量裁减并冻结实际传输清单。
 
 ## 3. 应用生命周期与后台 Runtime
 
-[`backend/main.py`](../backend/main.py) 的 FastAPI `lifespan` 按顺序初始化数据库并启停 4 个后台组件：
+[`backend/main.py`](../backend/main.py) 的 FastAPI `lifespan` 按顺序初始化数据库并启停 3 个后台组件：
 
-1. **`task_runtime` (`backend/services/task_runtime.py`)**：
-   - 维护进程内 `running_task_registry`，覆盖 4 类任务：`script_generation_task`、`generation_task`、`consistency_evaluation_task`、`reference_generation_task`。
-   - 启动心跳线程（默认每 5s 刷新注册表内任务 `heartbeat_at`）与僵尸扫描线程（每 5s 扫描，超时 15s 的 `running` 任务自动转为 `suspended`，不自动续跑）。
-   - **硬规则**：Service 在任务进入 `running` 后必须注册，退出（完成/失败/暂停/generator 关闭）必须注销；心跳线程绝不能直接刷新数据库里所有 `running` 任务，否则重启后的僵尸任务会被误续命。
-2. **`consistency_evaluation_runtime`**：后台执行旁路 ViStoryBench 评测队列。
-3. **`reference_generation_runtime`**：后台执行参考图单次/批量生成任务队列。
-4. **`reference_prompt_runtime`**：管理参考图提示词准备运行状态，应用退出时停止。
+1. **`JobRuntime` (`backend/jobs/runner.py`)**：
+   - 统一后台任务执行框架，数据库表 `background_job` / `job_event` 为队列、互斥锁（`active_key` 唯一约束）与事件流的唯一事实源。
+   - 按资源通道隔离运行 3 个 `LaneRunner`（每条 lane 独立后台线程 + 长驻事件循环）：`llm`（默认并发 2）、`render`（默认并发 1）、`eval`（默认并发 1）；通过条件 `UPDATE` + `run_token` 原子认领任务，提交后进程内即时唤醒并每 2s 兜底轮询。
+   - 执行中每 10s 续租（租约 30s）并检查跨实例 `cancel_requested`；独立对账线程每 15s 把租约过期的 `running` 任务转为 `suspended`（`error_code=job.interrupted`）并调用 `handler.reconcile_interrupted()`，不自动续跑；定时清理终态超过 7 天的 `job_event`。
+   - 进程内取消通过 `ctx.cancel_token` 即时置位；SSE 订阅通过 `EventNotifier` 跨线程唤醒并支持 `Last-Event-ID` 断线重放。
+   - 当前已迁移接入：`reference_generation`（`render` 通道）与 `consistency_evaluation`（`eval` 通道，支持 `asyncio.create_subprocess_exec` 终止评测子进程）。
+2. **`task_runtime` (`backend/services/task_runtime.py`)**（过渡期保留，待阶段 6–7 迁移完成后删除）：
+   - 仅保留尚未迁移的 `script_generation_task` 与 `generation_task` 的心跳注册与僵尸扫描。
+3. **`reference_prompt_runtime`**（待阶段 8 迁移完成后删除）：管理参考图提示词准备运行状态，应用退出时停止。
 
 ### 并发与 SQLite 事务边界
 

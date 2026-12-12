@@ -398,7 +398,6 @@ def upgrade() -> None:
     sa.Column('approved_candidate_index', sa.Integer(), nullable=True),
     sa.Column('error_code', sa.String(length=255), nullable=True),
     sa.Column('error_message', sa.Text(), nullable=True),
-    sa.Column('heartbeat_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
     sa.Column('finished_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -579,7 +578,6 @@ def upgrade() -> None:
     sa.Column('progress', backend.db.types.JSONType, nullable=False),
     sa.Column('error_code', sa.String(length=255), nullable=True),
     sa.Column('error_message', sa.Text(), nullable=True),
-    sa.Column('heartbeat_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
     sa.Column('finished_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -788,6 +786,56 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_reference_image_run_id'), ['run_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_reference_image_sha256'), ['sha256'], unique=False)
 
+    op.create_table('background_job',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('kind', sa.Enum('script_generation', 'script_review', 'image_spec_compile', 'image_generation', 'reference_generation', 'reference_prompt_batch', 'consistency_evaluation', 'outline_snapshot', name='jobkind', native_enum=False), nullable=False),
+    sa.Column('lane', sa.Enum('llm', 'render', 'eval', name='joblane', native_enum=False), nullable=False),
+    sa.Column('project_id', sa.Integer(), nullable=True),
+    sa.Column('target_type', sa.String(length=64), nullable=False),
+    sa.Column('target_id', sa.Integer(), nullable=False),
+    sa.Column('active_key', sa.String(length=128), nullable=True),
+    sa.Column('status', sa.Enum('queued', 'running', 'succeeded', 'failed', 'suspended', name='jobstatus', native_enum=False), nullable=False),
+    sa.Column('run_token', sa.String(length=64), nullable=True),
+    sa.Column('owner_id', sa.String(length=128), nullable=True),
+    sa.Column('lease_expires_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
+    sa.Column('cancel_requested', sa.Boolean(), nullable=False),
+    sa.Column('params', backend.db.types.JSONType, nullable=False),
+    sa.Column('error_code', sa.String(length=255), nullable=True),
+    sa.Column('error_params', backend.db.types.JSONType, nullable=False),
+    sa.Column('attempt', sa.Integer(), nullable=False),
+    sa.Column('started_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
+    sa.Column('finished_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
+    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.ForeignKeyConstraint(['project_id'], ['comic_project.id'], name=op.f('fk_background_job_project_id_comic_project'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_background_job')),
+    sa.UniqueConstraint('active_key', name=op.f('uq_background_job_active_key'))
+    )
+    with op.batch_alter_table('background_job', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_background_job_created_at'), ['created_at'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_kind'), ['kind'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_lane'), ['lane'], unique=False)
+        batch_op.create_index('ix_background_job_lane_status_created', ['lane', 'status', 'created_at', 'id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_lease_expires_at'), ['lease_expires_at'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_project_id'), ['project_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_status'), ['status'], unique=False)
+        batch_op.create_index('ix_background_job_status_lease', ['status', 'lease_expires_at'], unique=False)
+        batch_op.create_index('ix_background_job_target', ['target_type', 'target_id', 'id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_target_id'), ['target_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_background_job_target_type'), ['target_type'], unique=False)
+
+    op.create_table('job_event',
+    sa.Column('job_id', sa.Integer(), nullable=False),
+    sa.Column('seq', sa.Integer(), nullable=False),
+    sa.Column('type', sa.String(length=64), nullable=False),
+    sa.Column('data', backend.db.types.JSONType, nullable=False),
+    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.ForeignKeyConstraint(['job_id'], ['background_job.id'], name=op.f('fk_job_event_job_id_background_job'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('job_id', 'seq', name=op.f('pk_job_event'))
+    )
+    with op.batch_alter_table('job_event', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_job_event_created_at'), ['created_at'], unique=False)
+
     # 循环可选外键在双方建表完成后显式补建，确保 SQLite 与 PostgreSQL 均可迁移且约束实际落库。
     with op.batch_alter_table('script_scene', schema=None) as batch_op:
         batch_op.create_foreign_key(
@@ -819,6 +867,24 @@ def downgrade() -> None:
     with op.batch_alter_table('script_scene', schema=None) as batch_op:
         batch_op.drop_constraint('fk_script_scene_selected_visual_version_id', type_='foreignkey')
 
+    with op.batch_alter_table('job_event', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_job_event_created_at'))
+
+    op.drop_table('job_event')
+    with op.batch_alter_table('background_job', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_background_job_target_type'))
+        batch_op.drop_index(batch_op.f('ix_background_job_target_id'))
+        batch_op.drop_index('ix_background_job_target')
+        batch_op.drop_index('ix_background_job_status_lease')
+        batch_op.drop_index(batch_op.f('ix_background_job_status'))
+        batch_op.drop_index(batch_op.f('ix_background_job_project_id'))
+        batch_op.drop_index(batch_op.f('ix_background_job_lease_expires_at'))
+        batch_op.drop_index('ix_background_job_lane_status_created')
+        batch_op.drop_index(batch_op.f('ix_background_job_lane'))
+        batch_op.drop_index(batch_op.f('ix_background_job_kind'))
+        batch_op.drop_index(batch_op.f('ix_background_job_created_at'))
+
+    op.drop_table('background_job')
     with op.batch_alter_table('reference_image', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_reference_image_sha256'))
         batch_op.drop_index(batch_op.f('ix_reference_image_run_id'))

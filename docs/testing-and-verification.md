@@ -14,6 +14,7 @@
 | 后端业务逻辑 / Service / Repository / Agent | 针对性 `pytest backend/tests/test_<module>.py --basetemp=.codex-artifacts/pytest`；改动公共基础设施时跑全量 `pytest --basetemp=.codex-artifacts/pytest` |
 | ORM 模型 / Alembic 迁移 | `pytest backend/tests/test_migrations.py --basetemp=.codex-artifacts/pytest` + `alembic upgrade head / downgrade base / upgrade head / check` |
 | 对象存储 / 上传接口 / GC | `pytest backend/tests/test_object_storage.py --basetemp=.codex-artifacts/pytest`（`conftest.py` 自动隔离 `LocalObjectStore` 到临时目录） + `python -m backend.storage.gc --dry-run` |
+| 后台 Job 框架 / 租约对账 / SSE 重放 / 评测子进程探测 | `pytest backend/tests/test_jobs_framework.py backend/tests/test_evaluation_runtime.py --basetemp=.codex-artifacts/pytest` |
 | 后端用户可见文案 / 错误码 | `pybabel extract` / `update` / `compile` + 对应 API 单测 |
 | 前端代码 / 样式 / i18n / 类型 | `cd frontend` 后依次运行 `npm run type-check`、`npm run test:workspace`、`npm run lint`（改动构建配置或发版前另跑 `npm run build`） |
 | 关键工作台交互 / 弹窗 / 窄屏布局 / 跨端链路 | 对应运行下方离线 E2E 脚本，或搭配 `mock_workspace_api.py` 手工/无头检查 |

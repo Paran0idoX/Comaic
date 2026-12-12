@@ -11,12 +11,6 @@ import threading
 from backend.db.session import session_scope
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
-from backend.repositories.consistency_evaluation_repository import (
-    ConsistencyEvaluationRepository,
-)
-from backend.repositories.reference_generation_repository import (
-    ReferenceGenerationRepository,
-)
 
 
 logger = logging.getLogger(__name__)
@@ -28,12 +22,10 @@ ZOMBIE_ERROR_MESSAGE = "任务因心跳超时自动暂停，可继续生成。"
 
 
 class RuntimeTaskType(str, Enum):
-    """当前进程可真实执行并上报心跳的任务类型。"""
+    """尚未迁移到 backend/jobs 的长任务类型（待阶段 6–7 清理）。"""
 
     SCRIPT_GENERATION_TASK = "script_generation_task"
     GENERATION_TASK = "generation_task"
-    CONSISTENCY_EVALUATION_TASK = "consistency_evaluation_task"
-    REFERENCE_GENERATION_TASK = "reference_generation_task"
 
 
 @dataclass(frozen=True)
@@ -76,7 +68,7 @@ class RunningTaskRegistry:
             self._tasks.discard(RunningTaskRef(task_type=task_type, task_id=task_id))
         logger.info("Unregistered running task type=%s id=%s", task_type.value, task_id)
 
-    def snapshot_ids(self) -> tuple[set[int], set[int], set[int], set[int]]:
+    def snapshot_ids(self) -> tuple[set[int], set[int]]:
         """返回当前注册任务 id 快照，避免后台线程持有锁访问数据库。"""
 
         with self._lock:
@@ -91,22 +83,7 @@ class RunningTaskRegistry:
             for ref in refs
             if ref.task_type == RuntimeTaskType.GENERATION_TASK
         }
-        consistency_task_ids = {
-            ref.task_id
-            for ref in refs
-            if ref.task_type == RuntimeTaskType.CONSISTENCY_EVALUATION_TASK
-        }
-        reference_generation_task_ids = {
-            ref.task_id
-            for ref in refs
-            if ref.task_type == RuntimeTaskType.REFERENCE_GENERATION_TASK
-        }
-        return (
-            script_task_ids,
-            generation_task_ids,
-            consistency_task_ids,
-            reference_generation_task_ids,
-        )
+        return script_task_ids, generation_task_ids
 
 
 running_task_registry = RunningTaskRegistry()
@@ -163,20 +140,8 @@ class TaskRuntimeController:
 
     @staticmethod
     def _update_registered_task_heartbeats() -> None:
-        (
-            script_task_ids,
-            generation_task_ids,
-            consistency_task_ids,
-            reference_generation_task_ids,
-        ) = running_task_registry.snapshot_ids()
-        if not any(
-            (
-                script_task_ids,
-                generation_task_ids,
-                consistency_task_ids,
-                reference_generation_task_ids,
-            )
-        ):
+        script_task_ids, generation_task_ids = running_task_registry.snapshot_ids()
+        if not any((script_task_ids, generation_task_ids)):
             return
 
         try:
@@ -187,25 +152,10 @@ class TaskRuntimeController:
                     generation_task_ids=generation_task_ids,
                     heartbeat_at=utc_now(),
                 )
-                consistency_count = ConsistencyEvaluationRepository(
-                    session
-                ).update_running_heartbeats(
-                    task_ids=consistency_task_ids,
-                    heartbeat_at=utc_now(),
-                )
-                reference_generation_count = ReferenceGenerationRepository(
-                    session
-                ).update_running_heartbeats(
-                    task_ids=reference_generation_task_ids,
-                    heartbeat_at=utc_now(),
-                )
                 logger.debug(
-                    "Task heartbeat updated script=%s generation=%s consistency=%s "
-                    "reference_generation=%s",
+                    "Task heartbeat updated script=%s generation=%s",
                     script_count,
                     generation_count,
-                    consistency_count,
-                    reference_generation_count,
                 )
         except Exception:  # noqa: BLE001 - 后台线程不能因单轮数据库错误退出
             logger.exception("Failed to update task heartbeats")
@@ -220,31 +170,11 @@ class TaskRuntimeController:
                     stale_before=stale_before,
                     error_message=ZOMBIE_ERROR_MESSAGE,
                 )
-                consistency_count = ConsistencyEvaluationRepository(
-                    session
-                ).suspend_stale_tasks(
-                    stale_before=stale_before,
-                    error_message=ZOMBIE_ERROR_MESSAGE,
-                )
-                reference_generation_count = ReferenceGenerationRepository(
-                    session
-                ).suspend_stale_tasks(
-                    stale_before=stale_before,
-                    error_message=ZOMBIE_ERROR_MESSAGE,
-                )
-                if (
-                    script_count
-                    or generation_count
-                    or consistency_count
-                    or reference_generation_count
-                ):
+                if script_count or generation_count:
                     logger.warning(
-                        "Suspended zombie tasks script=%s generation=%s consistency=%s "
-                        "reference_generation=%s",
+                        "Suspended zombie tasks script=%s generation=%s",
                         script_count,
                         generation_count,
-                        consistency_count,
-                        reference_generation_count,
                     )
         except Exception:  # noqa: BLE001 - 后台线程不能因单轮数据库错误退出
             logger.exception("Failed to suspend zombie tasks")

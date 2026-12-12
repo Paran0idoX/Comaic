@@ -270,3 +270,124 @@ def test_cross_csd_compares_each_page_with_approved_references_not_track_images(
     assert len(evaluator.calls) == 5
     assert all(reference.startswith("ref-") for reference, _ in evaluator.calls)
     assert {generated for _, generated in evaluator.calls} == {"gen-1.png", "gen-2.png"}
+
+
+def test_probe_runtime_runs_gpu_check_in_subprocess_and_caches_without_importing_torch(
+    monkeypatch,
+) -> None:
+    """Web 进程调用 probe_runtime 不得直接 import torch，且复用缓存的子进程探测结果。"""
+
+    import importlib.util
+    from backend.evaluation import runtime as runtime_module
+
+    runtime_module.clear_runtime_probe_cache()
+    calls: list[list[str]] = []
+
+    def fake_subprocess_run(command, **kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "CUDA initialization notice\n"
+                + json.dumps(
+                    {
+                        "onnx_cuda_available": True,
+                        "torch_version": "2.6.0+cu124",
+                        "cuda_available": True,
+                        "cuda_device": "Mock RTX",
+                        "detail": None,
+                    }
+                )
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(runtime_module.subprocess, "run", fake_subprocess_run)
+
+    # 确认即使 torch 不在 sys.modules 中，probe_runtime 也不会把 torch 导入当前进程。
+    had_torch = "torch" in sys.modules
+    if not had_torch:
+        assert "torch" not in sys.modules
+
+    first = runtime_module.probe_runtime()
+    second = runtime_module.probe_runtime()
+
+    assert len(calls) == 1
+    assert calls[0][1:] == ["-m", "backend.evaluation.probe_worker"]
+    assert first.torch_version == "2.6.0+cu124"
+    assert first.cuda_available is True
+    assert first.cuda_device == "Mock RTX"
+    assert first.onnx_cuda_available is True
+    assert first.arcface_provider == "cuda"
+    assert second.torch_version == first.torch_version
+    if not had_torch:
+        assert "torch" not in sys.modules
+
+    runtime_module.clear_runtime_probe_cache()
+
+
+def test_probe_runtime_handles_subprocess_failure_gracefully(monkeypatch) -> None:
+    """子进程 GPU 探测失败或超时时，probe_runtime 返回不可用诊断而非抛出异常。"""
+
+    import importlib.util
+    from backend.evaluation import runtime as runtime_module
+
+    runtime_module.clear_runtime_probe_cache()
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        runtime_module.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(
+            command, 1, stdout="", stderr="cuda init crashed"
+        ),
+    )
+    readiness = runtime_module.probe_runtime()
+    assert readiness.ready is False
+    assert readiness.cuda_available is False
+    assert "cuda init crashed" in (readiness.detail or "")
+    runtime_module.clear_runtime_probe_cache()
+
+
+@pytest.mark.asyncio
+async def test_process_runner_arun_terminates_subprocess_on_cancel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """eval 子进程在 cancel_token 置位时必须被终止并抛出 JobCancelledError。"""
+
+    import asyncio
+    from backend.jobs.context import JobCancelledError
+
+    runner = ViStoryBenchProcessRunner(timeout_seconds=30.0)
+    marker = tmp_path / "started.txt"
+    script = (
+        f"import pathlib, time; pathlib.Path({str(marker)!r}).write_text('ok'); "
+        "time.sleep(30)"
+    )
+
+    def fake_prepare_command(*, manifest, work_dir):
+        resolved = work_dir.resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        return resolved, resolved / "result.json", [sys.executable, "-c", script]
+
+    monkeypatch.setattr(runner, "_prepare_command", fake_prepare_command)
+    cancel_token = asyncio.Event()
+
+    async def trigger_cancel() -> None:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not marker.exists() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        cancel_token.set()
+
+    canceller = asyncio.create_task(trigger_cancel())
+    try:
+        with pytest.raises(JobCancelledError):
+            await runner.arun(
+                manifest={"tracks": []},
+                work_dir=tmp_path / "work",
+                cancel_token=cancel_token,
+            )
+    finally:
+        await canceller
+    assert marker.exists()

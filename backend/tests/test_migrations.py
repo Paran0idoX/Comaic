@@ -74,10 +74,23 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         for invalid in (-0.001, 1.001):
             with pytest.raises(sqlite3.IntegrityError):
                 connection.execute("UPDATE jev_config SET pass_threshold=?", (invalid,))
+        # 验证 background_job.active_key 唯一约束生效，且终态 NULL 允许同一目标多次执行。
+        job_insert = (
+            "INSERT INTO background_job "
+            "(kind, lane, project_id, target_type, target_id, active_key, status, cancel_requested, params, error_params, attempt, created_at, updated_at) "
+            "VALUES ('reference_generation', 'render', 1, 'reference_generation_task', 7, ?, ?, 0, '{}', '{}', 0, ?, ?)"
+        )
+        connection.execute(job_insert, ("reference_generation_task:7", "queued", timestamp, timestamp))
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(job_insert, ("reference_generation_task:7", "queued", timestamp, timestamp))
+        connection.execute(job_insert, (None, "succeeded", timestamp, timestamp))
+        connection.execute(job_insert, (None, "suspended", timestamp, timestamp))
 
     assert revision == "0001_initial"
     assert {
         "stored_object",
+        "background_job",
+        "job_event",
         "conversation_session",
         "reference_generation_task",
         "reference_generation_run",

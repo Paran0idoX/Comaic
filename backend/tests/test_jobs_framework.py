@@ -1,0 +1,1299 @@
+"""后台 Job 框架核心、API、租约对账、断线重放以及参考图/一致性评测迁移回归测试。"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.api.consistency_evaluation import router as consistency_router
+from backend.api.jobs import router as jobs_router
+from backend.api.references import router as references_router
+from backend.config import REPO_ROOT, sqlite_url_for_path
+from backend.db.base import Base
+from backend.db.engine import create_db_engine
+from backend.db.session import create_session_factory, get_session_factory
+from backend.i18n.errors import AppError
+from backend.jobs.context import JobCancelledError, JobContext
+from backend.jobs.handlers.consistency_evaluation import ConsistencyEvaluationHandler
+from backend.jobs.handlers.reference_generation import ReferenceGenerationHandler
+from backend.jobs.models import BackgroundJob, JobEvent
+from backend.jobs.notifier import InMemoryEventNotifier
+from backend.jobs.registry import JobRegistry, JobRunOutcome
+from backend.jobs.repository import JobRepository
+from backend.jobs.runner import JobRuntime, get_job_runtime
+from backend.models.comic import (
+    ComicImage,
+    ComicPage,
+    ComicProject,
+    ConsistencyEvaluationTask,
+    ConversationSession,
+    GenerationRun,
+    GenerationTask,
+    ImageGenerationToolPreset,
+    ImageSpec,
+    OutlineCharacter,
+    OutlineVersion,
+    PageShotPlan,
+    ReferenceGenerationTask,
+    ScriptCharacter,
+    ScriptGenerationTask,
+    ScriptSection,
+    VisualAsset,
+)
+from backend.models.enums import (
+    ApprovalStatus,
+    CharacterVisualType,
+    ComicPageStatus,
+    ConsistencyEvaluationStatus,
+    GenerationRunStatus,
+    GenerationTaskKind,
+    GenerationTaskStatus,
+    ImageGenerationProvider,
+    ImagePromptType,
+    JobKind,
+    JobLane,
+    JobStatus,
+    JobTargetType,
+    OutlineVersionStatus,
+    PageScriptReviewStatus,
+    ScriptGenerationMode,
+    ScriptGenerationTaskStatus,
+    ScriptSectionStatus,
+    SeedStrategy,
+    SessionPurpose,
+    VisualAssetRole,
+    VisualAssetSource,
+    VisualAssetStorageKind,
+    VisualEntityType,
+)
+from backend.models.time import utc_now
+from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
+import backend.services.references.generation_service as ref_gen_service_module
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
+from backend.tests.test_consistency_evaluation_service import (
+    FakeComfyClient as EvalFakeComfyClient,
+    PassingRunner,
+    _image_bytes,
+    _ready_runtime,
+)
+from backend.tests.test_reference_generation_service import FakeRenderer, _png_bytes
+
+
+def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.05) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    raise AssertionError("Timed out waiting for condition")
+
+
+def _parse_sse_stream(text: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for block in text.replace("\r\n", "\n").split("\n\n"):
+        lines = [line for line in block.split("\n") if line and not line.startswith(":")]
+        if not lines:
+            continue
+        event_id = None
+        event_name = None
+        data_lines: list[str] = []
+        for line in lines:
+            if line.startswith("id:"):
+                event_id = line[3:].strip()
+            elif line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            events.append(
+                {
+                    "id": event_id,
+                    "event": event_name,
+                    "data": json.loads("\n".join(data_lines)),
+                }
+            )
+    return events
+
+
+class _StubHandler:
+    def __init__(
+        self,
+        *,
+        kind: JobKind = JobKind.OUTLINE_SNAPSHOT,
+        lane: JobLane = JobLane.LLM,
+        run_fn=None,
+    ) -> None:
+        self.kind = kind
+        self.lane = lane
+        self._run_fn = run_fn
+        self.started: list[int] = []
+        self.finished: list[tuple[int, JobStatus, str | None]] = []
+        self.reconciled: list[int] = []
+
+    def on_start(self, session: Session, job: BackgroundJob) -> None:
+        del session
+        self.started.append(job.target_id)
+
+    async def run(self, ctx: JobContext) -> JobRunOutcome | None:
+        if self._run_fn is not None:
+            return await self._run_fn(ctx)
+        await ctx.progress({"step": 1})
+        return JobRunOutcome(status=JobStatus.SUCCEEDED, result={"ok": True})
+
+    def on_finish(
+        self,
+        session: Session,
+        job: BackgroundJob,
+        status: JobStatus,
+        *,
+        error_code: str | None = None,
+        error_params: dict[str, Any] | None = None,
+    ) -> None:
+        del session, error_params
+        self.finished.append((job.target_id, status, error_code))
+
+    def reconcile_interrupted(self, session: Session, job: BackgroundJob) -> None:
+        del session
+        self.reconciled.append(job.target_id)
+
+
+def _file_session_factory(tmp_path: Path, name: str = "jobs.sqlite3"):
+    engine = create_db_engine(sqlite_url_for_path(tmp_path / name))
+    Base.metadata.create_all(engine)
+    return engine, create_session_factory(engine)
+
+
+# ----------------------------------------------------------------------
+# Core framework tests
+# ----------------------------------------------------------------------
+
+
+def test_concurrent_claim_only_allows_one_winner(tmp_path: Path) -> None:
+    """多线程并发认领同一 lane 的单个 queued Job，必须严格只有一个成功。"""
+
+    engine, factory = _file_session_factory(tmp_path, "claim-race.sqlite3")
+    try:
+        with factory() as session:
+            job = JobRepository(session).create_job(
+                kind=JobKind.OUTLINE_SNAPSHOT,
+                lane=JobLane.LLM,
+                project_id=None,
+                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_id=101,
+            )
+            job_id = job.id
+
+        def _claim(worker_idx: int) -> int | None:
+            with factory() as session:
+                claimed = JobRepository(session).claim_next(
+                    JobLane.LLM,
+                    owner_id=f"worker-{worker_idx}",
+                    lease_seconds=30.0,
+                )
+                return claimed.id if claimed is not None else None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_claim, range(8)))
+
+        winners = [item for item in results if item is not None]
+        assert winners == [job_id]
+        with factory() as session:
+            stored = JobRepository(session).get_job(job_id)
+            assert stored is not None
+            assert stored.status == JobStatus.RUNNING
+            assert stored.attempt == 1
+            assert stored.run_token is not None
+    finally:
+        engine.dispose()
+
+
+def test_active_key_rejects_duplicate_and_allows_new_job_after_terminal(
+    db_session: Session,
+) -> None:
+    """同一 target 活跃期间重复提交抛 409；终态释放 active_key 后可新建审计 Job。"""
+
+    repo = JobRepository(db_session)
+    first = repo.create_job(
+        kind=JobKind.REFERENCE_GENERATION,
+        lane=JobLane.RENDER,
+        project_id=None,
+        target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+        target_id=42,
+    )
+    assert first.active_key == "reference_generation_task:42"
+
+    with pytest.raises(AppError) as dup_exc:
+        repo.create_job(
+            kind=JobKind.REFERENCE_GENERATION,
+            lane=JobLane.RENDER,
+            project_id=None,
+            target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+            target_id=42,
+        )
+    assert dup_exc.value.status_code == 409
+    assert dup_exc.value.code == "job.already_active"
+
+    claimed = repo.claim_next(JobLane.RENDER, owner_id="w1", lease_seconds=30.0)
+    assert claimed is not None
+    assert repo.finish_job(
+        claimed.id,
+        run_token=str(claimed.run_token),
+        status=JobStatus.SUSPENDED,
+    )
+    old_job = repo.get_job(first.id)
+    assert old_job is not None
+    assert old_job.status == JobStatus.SUSPENDED
+    assert old_job.active_key is None
+
+    second = repo.create_job(
+        kind=JobKind.REFERENCE_GENERATION,
+        lane=JobLane.RENDER,
+        project_id=None,
+        target_type=JobTargetType.REFERENCE_GENERATION_TASK.value,
+        target_id=42,
+    )
+    assert second.id != first.id
+    assert second.status == JobStatus.QUEUED
+    assert second.active_key == "reference_generation_task:42"
+
+
+def test_suspend_queued_and_running_jobs_and_terminal_409(tmp_path: Path) -> None:
+    """暂停 queued 直接转 suspended；暂停 running 立即置位 cancel_token；终态暂停返回 409。"""
+
+    engine, factory = _file_session_factory(tmp_path, "suspend.sqlite3")
+    entered = threading.Event()
+    cancelled_observed = []
+
+    async def slow_run(ctx: JobContext) -> JobRunOutcome:
+        await ctx.progress({"phase": "started"})
+        entered.set()
+        await ctx.cancel_token.wait()
+        cancelled_observed.append(ctx.job_id)
+        raise JobCancelledError("user suspended")
+
+    registry = JobRegistry()
+    handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM, run_fn=slow_run)
+    registry.register(handler)
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        lane_concurrencies={JobLane.LLM: 1, JobLane.RENDER: 1, JobLane.EVAL: 1},
+        poll_interval_seconds=0.1,
+        lease_seconds=10.0,
+        lease_renew_seconds=2.0,
+        reconcile_interval_seconds=10.0,
+    )
+    app = FastAPI()
+    app.include_router(jobs_router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+
+    try:
+        with TestClient(app) as client:
+            # 1) 尚未启动 Runner 时暂停 queued Job -> 直接转 suspended 并同步 handler.on_finish。
+            with factory() as session:
+                queued_job = JobRepository(session).create_job(
+                    kind=JobKind.OUTLINE_SNAPSHOT,
+                    lane=JobLane.LLM,
+                    project_id=None,
+                    target_type=JobTargetType.CONVERSATION_SESSION.value,
+                    target_id=1,
+                )
+                queued_id = queued_job.id
+            res_q = client.post(f"/api/jobs/{queued_id}/suspend")
+            assert res_q.status_code == 200
+            assert res_q.json()["status"] == JobStatus.SUSPENDED.value
+            assert res_q.json()["cancel_requested"] is True
+            assert (1, JobStatus.SUSPENDED, None) in handler.finished
+
+            # 终态再次暂停返回 409，未知 ID 返回 404。
+            res_again = client.post(f"/api/jobs/{queued_id}/suspend")
+            assert res_again.status_code == 409
+            assert res_again.json()["detail"]["code"] == "job.state_invalid"
+            assert client.post("/api/jobs/999999/suspend").status_code == 404
+
+            # 2) 启动 Runner 执行慢任务，暂停 running Job 必须在极短时间内触发 cancel_token。
+            runtime.start()
+            with factory() as session:
+                running_job = JobRepository(session).create_job(
+                    kind=JobKind.OUTLINE_SNAPSHOT,
+                    lane=JobLane.LLM,
+                    project_id=None,
+                    target_type=JobTargetType.CONVERSATION_SESSION.value,
+                    target_id=2,
+                )
+                running_id = running_job.id
+            runtime.wake_lane(JobLane.LLM)
+            _wait_until(lambda: entered.is_set(), timeout=5.0)
+
+            started_suspend = time.monotonic()
+            res_r = client.post(f"/api/jobs/{running_id}/suspend")
+            assert res_r.status_code == 200
+            assert res_r.json()["cancel_requested"] is True
+
+            _wait_until(
+                lambda: client.get(f"/api/jobs/{running_id}").json()["status"]
+                == JobStatus.SUSPENDED.value,
+                timeout=3.0,
+            )
+            assert time.monotonic() - started_suspend < 2.0
+            assert cancelled_observed == [running_id]
+
+            # 3) 跨实例兜底取消：仅写数据库 cancel_requested=True，不走进程内 signal_cancel，续租周期内仍能取消。
+            entered.clear()
+            with factory() as session:
+                cross_job = JobRepository(session).create_job(
+                    kind=JobKind.OUTLINE_SNAPSHOT,
+                    lane=JobLane.LLM,
+                    project_id=None,
+                    target_type=JobTargetType.CONVERSATION_SESSION.value,
+                    target_id=3,
+                )
+                cross_id = cross_job.id
+            runtime.wake_lane(JobLane.LLM)
+            _wait_until(lambda: entered.is_set(), timeout=5.0)
+            with factory() as session:
+                stored = JobRepository(session).get_job(cross_id)
+                assert stored is not None
+                stored.cancel_requested = True
+                session.commit()
+            _wait_until(
+                lambda: client.get(f"/api/jobs/{cross_id}").json()["status"]
+                == JobStatus.SUSPENDED.value,
+                timeout=5.0,
+            )
+            assert cross_id in cancelled_observed
+    finally:
+        runtime.stop()
+        engine.dispose()
+
+
+def test_lease_expiry_reconciles_and_fences_stale_worker(tmp_path: Path) -> None:
+    """租约过期对账把任务转 suspended(job.interrupted)，旧 run_token 失租后不可覆盖终态。"""
+
+    engine, factory = _file_session_factory(tmp_path, "reconcile.sqlite3")
+    registry = JobRegistry()
+    handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM)
+    registry.register(handler)
+    runtime = JobRuntime(session_factory=factory, registry=registry)
+    try:
+        with factory() as session:
+            repo = JobRepository(session)
+            job = repo.create_job(
+                kind=JobKind.OUTLINE_SNAPSHOT,
+                lane=JobLane.LLM,
+                project_id=None,
+                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_id=77,
+            )
+            claimed = repo.claim_next(JobLane.LLM, owner_id="dead-node", lease_seconds=5.0)
+            assert claimed is not None
+            job_id = job.id
+            old_token = str(claimed.run_token)
+            claimed.lease_expires_at = utc_now() - timedelta(seconds=1)
+            session.commit()
+
+        reconciled_ids = runtime.reconcile_once()
+        assert reconciled_ids == [job_id]
+        assert handler.reconciled == [77]
+
+        with factory() as session:
+            repo = JobRepository(session)
+            stored = repo.get_job(job_id)
+            assert stored is not None
+            assert stored.status == JobStatus.SUSPENDED
+            assert stored.active_key is None
+            assert stored.error_code == "job.interrupted"
+            # 旧 worker 续租与落终态都必须被 run_token 围栏拒绝。
+            renewed, cancel_req = repo.renew_lease(
+                job_id, run_token=old_token, lease_seconds=30.0
+            )
+            assert renewed is False and cancel_req is True
+            assert (
+                repo.finish_job(
+                    job_id,
+                    run_token=old_token,
+                    status=JobStatus.SUCCEEDED,
+                )
+                is False
+            )
+    finally:
+        engine.dispose()
+
+
+def test_events_sse_replays_from_last_event_id_and_emits_done(tmp_path: Path) -> None:
+    """GET /api/jobs/{id}/events 必须按 Last-Event-ID 增量重放，终态发送 done 并校验 404/422。"""
+
+    engine, factory = _file_session_factory(tmp_path, "events.sqlite3")
+    runtime = JobRuntime(session_factory=factory, poll_interval_seconds=0.1)
+    app = FastAPI()
+    app.include_router(jobs_router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+    try:
+        with factory() as session:
+            repo = JobRepository(session)
+            job = repo.create_job(
+                kind=JobKind.OUTLINE_SNAPSHOT,
+                lane=JobLane.LLM,
+                project_id=None,
+                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_id=9,
+            )
+            claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
+            assert claimed is not None
+            repo.append_event(job.id, event_type="status", data={"status": "running"})
+            repo.append_event(job.id, event_type="progress", data={"step": 1})
+            repo.append_event(job.id, event_type="progress", data={"step": 2})
+            repo.finish_job(
+                job.id, run_token=str(claimed.run_token), status=JobStatus.SUCCEEDED
+            )
+            repo.append_event(job.id, event_type="status", data={"status": "succeeded"})
+            job_id = job.id
+
+        with TestClient(app) as client:
+            assert client.get("/api/jobs/99999/events").status_code == 404
+            assert (
+                client.get(
+                    f"/api/jobs/{job_id}/events",
+                    headers={"Last-Event-ID": "not-an-int"},
+                ).status_code
+                == 422
+            )
+
+            full_res = client.get(f"/api/jobs/{job_id}/events")
+            assert full_res.status_code == 200
+            full_events = _parse_sse_stream(full_res.text)
+            assert [e["event"] for e in full_events] == [
+                "status",
+                "progress",
+                "progress",
+                "status",
+                "done",
+            ]
+            assert [e["id"] for e in full_events] == ["1", "2", "3", "4", "4"]
+            assert full_events[-1]["data"]["status"] == "succeeded"
+
+            replayed_res = client.get(
+                f"/api/jobs/{job_id}/events",
+                headers={"Last-Event-ID": "2"},
+            )
+            assert replayed_res.status_code == 200
+            replayed = _parse_sse_stream(replayed_res.text)
+            assert [e["event"] for e in replayed] == ["progress", "status", "done"]
+            assert [e["id"] for e in replayed] == ["3", "4", "4"]
+            assert replayed[0]["data"] == {"step": 2}
+    finally:
+        engine.dispose()
+
+
+def test_events_sse_streams_live_updates_via_notifier_and_closes_on_done(
+    tmp_path: Path,
+) -> None:
+    """运行中连接 /api/jobs/{id}/events 能通过 EventNotifier 实时收到增量事件并在终态结束。"""
+
+    engine, factory = _file_session_factory(tmp_path, "live-sse.sqlite3")
+    gate = threading.Event()
+
+    async def progressive_run(ctx: JobContext) -> JobRunOutcome:
+        await asyncio.to_thread(gate.wait, 5.0)
+        await ctx.progress({"step": "alpha"})
+        await ctx.progress({"step": "beta"})
+        return JobRunOutcome(status=JobStatus.SUCCEEDED, result={"steps": 2})
+
+    registry = JobRegistry()
+    registry.register(
+        _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM, run_fn=progressive_run)
+    )
+    # 故意设置较长兜底轮询周期，验证是 EventNotifier 即时唤醒而非等轮询超时。
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        poll_interval_seconds=2.0,
+    )
+    app = FastAPI()
+    app.include_router(jobs_router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+
+    runtime.start()
+    try:
+        with factory() as session:
+            job = JobRepository(session).create_job(
+                kind=JobKind.OUTLINE_SNAPSHOT,
+                lane=JobLane.LLM,
+                project_id=None,
+                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_id=88,
+            )
+            job_id = job.id
+        runtime.wake_lane(JobLane.LLM)
+
+        def _release_soon() -> None:
+            time.sleep(0.15)
+            gate.set()
+
+        releaser = threading.Thread(target=_release_soon, daemon=True)
+        releaser.start()
+
+        started_at = time.monotonic()
+        with TestClient(app) as client:
+            response = client.get(f"/api/jobs/{job_id}/events")
+        elapsed = time.monotonic() - started_at
+        releaser.join(timeout=2.0)
+
+        assert response.status_code == 200
+        assert elapsed < 1.8
+        events = _parse_sse_stream(response.text)
+        progress_steps = [e["data"]["step"] for e in events if e["event"] == "progress"]
+        assert progress_steps == ["alpha", "beta"]
+        assert events[-1]["event"] == "done"
+        assert events[-1]["data"]["status"] == "succeeded"
+    finally:
+        runtime.stop()
+        engine.dispose()
+
+
+def test_purge_old_events_only_removes_expired_terminal_jobs(
+    db_session: Session,
+) -> None:
+    """超过 7 天的终态 Job 事件会被清理，近期终态和活跃 Job 的事件不受影响。"""
+
+    repo = JobRepository(db_session)
+    old_job = repo.create_job(
+        kind=JobKind.OUTLINE_SNAPSHOT,
+        lane=JobLane.LLM,
+        project_id=None,
+        target_type=JobTargetType.CONVERSATION_SESSION.value,
+        target_id=1,
+    )
+    old_claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
+    assert old_claimed is not None
+    repo.append_event(old_job.id, event_type="progress", data={"old": True})
+    repo.finish_job(
+        old_job.id, run_token=str(old_claimed.run_token), status=JobStatus.SUCCEEDED
+    )
+    stored_old = repo.get_job(old_job.id)
+    assert stored_old is not None
+    stored_old.finished_at = utc_now() - timedelta(days=8)
+    db_session.commit()
+
+    recent_job = repo.create_job(
+        kind=JobKind.OUTLINE_SNAPSHOT,
+        lane=JobLane.LLM,
+        project_id=None,
+        target_type=JobTargetType.CONVERSATION_SESSION.value,
+        target_id=2,
+    )
+    recent_claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
+    assert recent_claimed is not None
+    repo.append_event(recent_job.id, event_type="progress", data={"recent": True})
+    repo.finish_job(
+        recent_job.id, run_token=str(recent_claimed.run_token), status=JobStatus.FAILED
+    )
+
+    active_job = repo.create_job(
+        kind=JobKind.OUTLINE_SNAPSHOT,
+        lane=JobLane.LLM,
+        project_id=None,
+        target_type=JobTargetType.CONVERSATION_SESSION.value,
+        target_id=3,
+    )
+    repo.append_event(active_job.id, event_type="progress", data={"active": True})
+
+    purged = repo.purge_old_events(older_than_days=7)
+    assert purged == 1
+    assert repo.list_events(old_job.id) == []
+    assert len(repo.list_events(recent_job.id)) == 1
+    assert len(repo.list_events(active_job.id)) == 1
+
+
+def test_process_kill_restart_reconciles_running_and_resumes_queued(
+    tmp_path: Path,
+) -> None:
+    """阶段 4 核心验收：杀进程重启后，running 任务在一个租约周期内变 suspended，queued 任务自动继续。"""
+
+    db_path = tmp_path / "crash-restart.sqlite3"
+    db_url = sqlite_url_for_path(db_path)
+    engine = create_db_engine(db_url)
+    Base.metadata.create_all(engine)
+    factory = create_session_factory(engine)
+
+    with factory() as session:
+        repo = JobRepository(session)
+        running_job = repo.create_job(
+            kind=JobKind.OUTLINE_SNAPSHOT,
+            lane=JobLane.LLM,
+            project_id=None,
+            target_type=JobTargetType.CONVERSATION_SESSION.value,
+            target_id=501,
+            params={"mode": "hang"},
+        )
+        queued_job = repo.create_job(
+            kind=JobKind.OUTLINE_SNAPSHOT,
+            lane=JobLane.LLM,
+            project_id=None,
+            target_type=JobTargetType.CONVERSATION_SESSION.value,
+            target_id=502,
+            params={"mode": "finish"},
+        )
+        running_id = running_job.id
+        queued_id = queued_job.id
+
+    env = os.environ.copy()
+    env["DATABASE_URL"] = db_url
+    env["PYTHONPATH"] = os.pathsep.join(
+        value for value in (str(REPO_ROOT), env.get("PYTHONPATH")) if value
+    )
+    marker = tmp_path / "running-started.txt"
+    child_code = f"""
+import asyncio, pathlib, time
+from backend.db.session import get_session_factory
+from backend.jobs.registry import JobRegistry, JobRunOutcome
+from backend.jobs.runner import JobRuntime
+from backend.models.enums import JobKind, JobLane, JobStatus
+
+class HangHandler:
+    kind = JobKind.OUTLINE_SNAPSHOT
+    lane = JobLane.LLM
+    def on_start(self, session, job): pass
+    def on_finish(self, session, job, status, **kw): pass
+    def reconcile_interrupted(self, session, job): pass
+    async def run(self, ctx):
+        if ctx.params.get("mode") == "hang":
+            pathlib.Path({str(marker)!r}).write_text(str(ctx.job_id))
+            await asyncio.sleep(60)
+        return JobRunOutcome(status=JobStatus.SUCCEEDED)
+
+reg = JobRegistry()
+reg.register(HangHandler())
+rt = JobRuntime(
+    session_factory=get_session_factory(),
+    registry=reg,
+    lane_concurrencies={{JobLane.LLM: 1, JobLane.RENDER: 1, JobLane.EVAL: 1}},
+    lease_seconds=1.5,
+    lease_renew_seconds=0.5,
+    poll_interval_seconds=0.1,
+    reconcile_interval_seconds=0.4,
+)
+rt.start()
+time.sleep(60)
+"""
+    # 1) 启动第一个真实子进程：concurrency=1 认领 running_job 并阻塞，queued_job 留在队列中。
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_until(lambda: marker.exists(), timeout=10.0)
+        assert marker.read_text().strip() == str(running_id)
+        # 2) 硬杀子进程，模拟进程崩溃。
+        proc.kill()
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # 3) 模拟重启后的新进程实例：短租约周期内对账 running -> suspended，同时自动认领并完成 queued_job。
+    restarted_registry = JobRegistry()
+    restarted_handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM)
+    restarted_registry.register(restarted_handler)
+    restarted_runtime = JobRuntime(
+        session_factory=factory,
+        registry=restarted_registry,
+        lane_concurrencies={JobLane.LLM: 1, JobLane.RENDER: 1, JobLane.EVAL: 1},
+        lease_seconds=1.5,
+        lease_renew_seconds=0.5,
+        poll_interval_seconds=0.1,
+        reconcile_interval_seconds=0.3,
+    )
+    restarted_runtime.start()
+    try:
+        def _both_settled() -> bool:
+            with factory() as session:
+                repo = JobRepository(session)
+                j1 = repo.get_job(running_id)
+                j2 = repo.get_job(queued_id)
+                return (
+                    j1 is not None
+                    and j1.status == JobStatus.SUSPENDED
+                    and j2 is not None
+                    and j2.status == JobStatus.SUCCEEDED
+                )
+
+        _wait_until(_both_settled, timeout=6.0)
+        with factory() as session:
+            repo = JobRepository(session)
+            j1 = repo.get_job(running_id)
+            j2 = repo.get_job(queued_id)
+            assert j1 is not None and j1.error_code == "job.interrupted"
+            assert j1.active_key is None
+            assert j2 is not None and j2.status == JobStatus.SUCCEEDED
+            assert j2.active_key is None
+        assert restarted_handler.reconciled == [501]
+        assert restarted_handler.started == [502]
+    finally:
+        restarted_runtime.stop()
+        engine.dispose()
+
+
+# ----------------------------------------------------------------------
+# Migrated domain tests: reference_generation & consistency_evaluation
+# ----------------------------------------------------------------------
+
+
+def _seed_reference_project(factory: sessionmaker[Session]) -> dict[str, int]:
+    with factory() as session:
+        project = ComicProject(title="Ref Jobs")
+        outline_session = ConversationSession(
+            project=project,
+            thread_id="ref-job-test",
+            purpose=SessionPurpose.OUTLINE,
+        )
+        outline = OutlineVersion(
+            project=project,
+            session=outline_session,
+            version_no=1,
+            content="outline",
+            status=OutlineVersionStatus.ACTIVE,
+            confirmed_at=utc_now(),
+        )
+        character = OutlineCharacter(
+            outline_version=outline,
+            character_key="hero",
+            name="Lin",
+            appearance="short black hair",
+        )
+        tool = ImageGenerationToolPreset(
+            name="Mock Ref Tool",
+            provider=ImageGenerationProvider.COMFYUI,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            is_default=True,
+            capabilities={"features": ["txt2img"], "limits": {}},
+            bindings={
+                "schema_version": 1,
+                "bindings": [
+                    {"source": "prompt.positive", "node_id": "1", "input_name": "text"}
+                ],
+            },
+            workflow={"1": {"inputs": {"text": "placeholder"}}},
+        )
+        session.add_all([project, tool])
+        session.commit()
+        return {
+            "project_id": project.id,
+            "character_id": character.id,
+            "tool_id": tool.id,
+        }
+
+
+def test_reference_generation_job_lifecycle_suspend_continue_and_duplicate_409(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """参考图生成通过 JobRuntime 执行：支持暂停、续跑新 Job，且活跃期重复继续返回 409。"""
+
+    engine, factory = _file_session_factory(tmp_path, "ref-job.sqlite3")
+    ids = _seed_reference_project(factory)
+    gate = threading.Event()
+    first_wait_hit = threading.Event()
+
+    class BlockingRenderer(FakeRenderer):
+        async def wait(self, submission, *, poll_interval_seconds, timeout_seconds):
+            result = await super().wait(
+                submission,
+                poll_interval_seconds=poll_interval_seconds,
+                timeout_seconds=timeout_seconds,
+            )
+            if self.wait_calls == 1:
+                first_wait_hit.set()
+                await asyncio.to_thread(gate.wait)
+            return result
+
+    renderer = BlockingRenderer()
+    monkeypatch.setattr(
+        ref_gen_service_module,
+        "backend_for_preset",
+        lambda *args, **kwargs: renderer,
+    )
+
+    registry = JobRegistry()
+    registry.register(ReferenceGenerationHandler(poll_interval_seconds=0.05))
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        lane_concurrencies={JobLane.LLM: 1, JobLane.RENDER: 1, JobLane.EVAL: 1},
+        poll_interval_seconds=0.1,
+        lease_seconds=10.0,
+        lease_renew_seconds=2.0,
+    )
+    app = FastAPI()
+    app.include_router(references_router)
+    app.include_router(jobs_router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+
+    runtime.start()
+    try:
+        with TestClient(app) as client:
+            payload = {
+                "entity_type": "character",
+                "entity_id": ids["character_id"],
+                "tool_preset_id": ids["tool_id"],
+                "roles": ["identity_face", "identity_full_body"],
+                "source_mode": "none",
+                "candidate_count": 1,
+                "prompts": {
+                    "identity_face": {"positive": "face portrait", "negative": ""},
+                    "identity_full_body": {"positive": "full body", "negative": ""},
+                },
+            }
+            created = client.post(
+                f"/api/references/projects/{ids['project_id']}/generation-tasks",
+                json=payload,
+            )
+            assert created.status_code == 202, created.text
+            first_job = created.json()["job"]
+            task_id = created.json()["task"]["id"]
+
+            _wait_until(lambda: first_wait_hit.is_set(), timeout=5.0)
+
+            # 活跃期调用 continue 必须返回 409 job.already_active。
+            dup_continue = client.post(
+                f"/api/references/generation-tasks/{task_id}/continue"
+            )
+            assert dup_continue.status_code == 409
+            assert dup_continue.json()["detail"]["code"] == "job.already_active"
+
+            # 通过通用 /api/jobs/{id}/suspend 暂停，再放行当前进行中的请求：只完成第 1 张，不提交第 2 张。
+            suspend_res = client.post(f"/api/jobs/{first_job['id']}/suspend")
+            assert suspend_res.status_code == 200
+            gate.set()
+
+            _wait_until(
+                lambda: client.get(f"/api/jobs/{first_job['id']}").json()["status"]
+                == JobStatus.SUSPENDED.value,
+                timeout=5.0,
+            )
+            task_after_suspend = client.get(
+                f"/api/references/generation-tasks/{task_id}"
+            ).json()
+            assert task_after_suspend["status"] == GenerationTaskStatus.SUSPENDED.value
+            assert task_after_suspend["progress"]["completed"] == 1
+            assert len(renderer.submissions) == 1
+
+            # 继续生成创建全新 Job（旧 Job 保持 suspended 便于审计），只补齐缺失的 1 张。
+            continued = client.post(
+                f"/api/references/generation-tasks/{task_id}/continue"
+            )
+            assert continued.status_code == 202
+            second_job = continued.json()["job"]
+            assert second_job["id"] != first_job["id"]
+
+            _wait_until(
+                lambda: client.get(f"/api/jobs/{second_job['id']}").json()["status"]
+                == JobStatus.SUCCEEDED.value,
+                timeout=5.0,
+            )
+            assert (
+                client.get(f"/api/jobs/{first_job['id']}").json()["status"]
+                == JobStatus.SUSPENDED.value
+            )
+            final_task = client.get(
+                f"/api/references/generation-tasks/{task_id}"
+            ).json()
+            assert final_task["status"] == GenerationTaskStatus.SUCCEEDED.value
+            assert final_task["progress"]["completed"] == 2
+            assert len(renderer.submissions) == 2
+
+            # 验证通用 GET /api/jobs 查询过滤与 SSE 事件流完整记录进度与 done。
+            job_list = client.get(
+                "/api/jobs",
+                params={
+                    "project_id": ids["project_id"],
+                    "target_type": JobTargetType.REFERENCE_GENERATION_TASK.value,
+                    "target_id": task_id,
+                },
+            ).json()["items"]
+            assert [item["id"] for item in job_list] == [
+                second_job["id"],
+                first_job["id"],
+            ]
+            sse_events = _parse_sse_stream(
+                client.get(f"/api/jobs/{second_job['id']}/events").text
+            )
+            assert any(e["event"] == "progress" for e in sse_events)
+            assert sse_events[-1]["event"] == "done"
+            assert sse_events[-1]["data"]["status"] == "succeeded"
+    finally:
+        runtime.stop()
+        engine.dispose()
+
+
+def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
+    with factory() as session:
+        project = ComicProject(title="Eval Jobs")
+        outline_session = ConversationSession(
+            project=project,
+            thread_id="eval-job-test",
+            purpose=SessionPurpose.OUTLINE,
+        )
+        outline = OutlineVersion(
+            project=project,
+            session=outline_session,
+            version_no=1,
+            content="outline",
+            status=OutlineVersionStatus.ACTIVE,
+        )
+        character = OutlineCharacter(
+            outline_version=outline,
+            character_key="hero",
+            name="Hero",
+            appearance="red hair",
+            visual_type=CharacterVisualType.STYLIZED_HUMAN,
+        )
+        script_task = ScriptGenerationTask(
+            project=project,
+            outline_version=outline,
+            status=ScriptGenerationTaskStatus.SUCCEEDED,
+            mode=ScriptGenerationMode.BATCH,
+            total_pages=1,
+        )
+        section = ScriptSection(
+            task=script_task,
+            section_no=1,
+            page_start=1,
+            page_end=1,
+            status=ScriptSectionStatus.COMPLETED,
+        )
+        script_character = ScriptCharacter(
+            section=section,
+            outline_character=character,
+            character_key="hero",
+            name="Hero",
+        )
+        page = ComicPage(
+            project=project,
+            section=section,
+            page_no=1,
+            summary="page 1",
+            scene="room",
+            composition="medium shot",
+            character_action="standing",
+            status=ComicPageStatus.IMAGE_READY,
+            script_review_status=PageScriptReviewStatus.PASSED,
+        )
+        page.visual_characters.append(script_character)
+        preset = ImageGenerationToolPreset(
+            name="Comfy",
+            provider=ImageGenerationProvider.COMFYUI,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        )
+        session.add_all([project, preset])
+        session.flush()
+        batch = GenerationTask(
+            project_id=project.id,
+            script_task_id=script_task.id,
+            tool_preset_id=preset.id,
+            task_kind=GenerationTaskKind.BATCH,
+            seed_strategy=SeedStrategy.SHARED_CANDIDATE,
+            candidate_count=1,
+            status=GenerationTaskStatus.SUCCEEDED,
+            batch_size=1,
+        )
+        session.add(batch)
+        session.flush()
+        page_task = GenerationTask(
+            project_id=project.id,
+            page_id=page.id,
+            script_task_id=script_task.id,
+            tool_preset_id=preset.id,
+            parent_task_id=batch.id,
+            task_kind=GenerationTaskKind.PAGE,
+            seed_strategy=SeedStrategy.SHARED_CANDIDATE,
+            candidate_count=1,
+            status=GenerationTaskStatus.SUCCEEDED,
+        )
+        session.add(page_task)
+        session.flush()
+        shot_plan = PageShotPlan(
+            page_id=page.id,
+            context={},
+            context_hash="a" * 64,
+            plan={},
+            plan_hash="b" * 64,
+        )
+        session.add(shot_plan)
+        session.flush()
+        image_spec = ImageSpec(
+            page_id=page.id,
+            shot_plan_id=shot_plan.id,
+            context_hash="a" * 64,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            spec={},
+            positive_prompt="hero standing in room",
+            negative_prompt="",
+            required_capabilities=["txt2img"],
+            warnings=[],
+            source_hash="c" * 64,
+            spec_hash="d" * 64,
+            compiler_key="natural_language",
+            compiler_version="1",
+        )
+        session.add(image_spec)
+        session.flush()
+        run = GenerationRun(
+            generation_task_id=page_task.id,
+            batch_task_id=batch.id,
+            page_id=page.id,
+            image_spec_id=image_spec.id,
+            tool_preset_id=preset.id,
+            provider=ImageGenerationProvider.COMFYUI,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            candidate_index=1,
+            seed=123,
+            seed_strategy=SeedStrategy.SHARED_CANDIDATE,
+            status=GenerationRunStatus.SUCCEEDED,
+        )
+        session.add(run)
+        session.flush()
+        ingest = ImageIngestService(session, get_object_store())
+        img_ingested = ingest.ingest(_image_bytes((30, 50, 70)))
+        session.add(
+            ComicImage(
+                page_id=page.id,
+                generation_run_id=run.id,
+                artifact_index=1,
+                object_id=img_ingested.stored_object.id,
+                sha256=img_ingested.sha256,
+            )
+        )
+        ref_ingested = ingest.ingest(_image_bytes((100, 20, 20)))
+        session.add(
+            VisualAsset(
+                project_id=project.id,
+                entity_type=VisualEntityType.CHARACTER,
+                entity_id=character.id,
+                entity_key=character.character_key,
+                role=VisualAssetRole.IDENTITY_FULL_BODY,
+                storage_kind=VisualAssetStorageKind.LOCAL_FILE,
+                object_id=ref_ingested.stored_object.id,
+                mime_type="image/png",
+                sha256=ref_ingested.sha256,
+                version=1,
+                status=ApprovalStatus.APPROVED,
+                source=VisualAssetSource.UPLOAD,
+            )
+        )
+        session.commit()
+        return {"project_id": project.id, "batch_id": batch.id}
+
+
+def test_consistency_evaluation_job_duplicate_409_cancel_and_resubmit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """一致性评测经 Job 框架执行：活跃期重复提交返回 409，暂停后可重新提交并成功完成。"""
+
+    import backend.api.consistency_evaluation as eval_api
+
+    engine, factory = _file_session_factory(tmp_path, "eval-job.sqlite3")
+    ids = _seed_evaluation_project(factory)
+    started = threading.Event()
+    mode = {"cancelable": True}
+
+    class ControllableAsyncRunner:
+        async def arun(self, *, manifest, work_dir, cancel_token=None):
+            if mode["cancelable"]:
+                started.set()
+                assert cancel_token is not None
+                await cancel_token.wait()
+                raise JobCancelledError("cancelled test runner")
+            return PassingRunner().run(manifest=manifest, work_dir=work_dir)
+
+    class TestEvalService(ConsistencyEvaluationService):
+        def __init__(self, repository, **kwargs):
+            super().__init__(
+                repository,
+                work_dir=tmp_path / "eval-work",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=ControllableAsyncRunner(),
+                **kwargs,
+            )
+
+    monkeypatch.setattr(eval_api, "ConsistencyEvaluationService", TestEvalService)
+    registry = JobRegistry()
+    registry.register(
+        ConsistencyEvaluationHandler(
+            service_factory=lambda session, store: TestEvalService(
+                __import__(
+                    "backend.repositories.consistency_evaluation_repository",
+                    fromlist=["ConsistencyEvaluationRepository"],
+                ).ConsistencyEvaluationRepository(session),
+                store=store,
+            )
+        )
+    )
+    runtime = JobRuntime(
+        session_factory=factory,
+        registry=registry,
+        lane_concurrencies={JobLane.LLM: 1, JobLane.RENDER: 1, JobLane.EVAL: 1},
+        poll_interval_seconds=0.1,
+    )
+    app = FastAPI()
+    app.include_router(consistency_router)
+    app.include_router(jobs_router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_job_runtime] = lambda: runtime
+
+    runtime.start()
+    try:
+        with TestClient(app) as client:
+            first = client.post(
+                f"/api/consistency-evaluations/batches/{ids['batch_id']}"
+            )
+            assert first.status_code == 202, first.text
+            first_job = first.json()["job"]
+            eval_task_id = first.json()["task"]["id"]
+            assert first_job is not None
+            assert first_job["lane"] == JobLane.EVAL.value
+
+            _wait_until(lambda: started.is_set(), timeout=5.0)
+
+            # 同一批次活跃评测中重复提交必须返回 409。
+            dup = client.post(
+                f"/api/consistency-evaluations/batches/{ids['batch_id']}"
+            )
+            assert dup.status_code == 409
+            assert dup.json()["detail"]["code"] == "job.already_active"
+
+            # 暂停评测并等待转 suspended。
+            assert client.post(f"/api/jobs/{first_job['id']}/suspend").status_code == 200
+            _wait_until(
+                lambda: client.get(f"/api/jobs/{first_job['id']}").json()["status"]
+                == JobStatus.SUSPENDED.value,
+                timeout=5.0,
+            )
+            suspended_task = client.get(
+                f"/api/consistency-evaluations/tasks/{eval_task_id}"
+            ).json()
+            assert suspended_task["status"] == ConsistencyEvaluationStatus.SUSPENDED.value
+
+            # 重新提交 suspended 的评测：复用快照任务 ID 并创建新 Job 成功跑通。
+            mode["cancelable"] = False
+            retry = client.post(
+                f"/api/consistency-evaluations/batches/{ids['batch_id']}"
+            )
+            assert retry.status_code == 202
+            retry_job = retry.json()["job"]
+            assert retry.json()["task"]["id"] == eval_task_id
+            assert retry_job is not None and retry_job["id"] != first_job["id"]
+
+            _wait_until(
+                lambda: client.get(f"/api/jobs/{retry_job['id']}").json()["status"]
+                == JobStatus.SUCCEEDED.value,
+                timeout=5.0,
+            )
+            done_task = client.get(
+                f"/api/consistency-evaluations/tasks/{eval_task_id}"
+            ).json()
+            assert done_task["status"] == ConsistencyEvaluationStatus.SUCCEEDED.value
+            assert done_task["tracks"][0]["passed"] is True
+
+            # 已成功快照再次提交保持幂等，不创建新 Job。
+            idempotent = client.post(
+                f"/api/consistency-evaluations/batches/{ids['batch_id']}"
+            )
+            assert idempotent.status_code == 202
+            assert idempotent.json()["task"]["id"] == eval_task_id
+            assert idempotent.json()["job"]["id"] == retry_job["id"]
+    finally:
+        runtime.stop()
+        engine.dispose()
+
+
+def test_consistency_evaluation_reconcile_interrupted_and_resubmit_recovery(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """一致性评测租约过期对账后状态转 suspended(consistency.runtime_interrupted)，可再次提交恢复。"""
+
+    import backend.api.consistency_evaluation as eval_api
+    from backend.repositories.consistency_evaluation_repository import (
+        ConsistencyEvaluationRepository,
+    )
+
+    engine, factory = _file_session_factory(tmp_path, "eval-reconcile.sqlite3")
+    ids = _seed_evaluation_project(factory)
+
+    class TestEvalService(ConsistencyEvaluationService):
+        def __init__(self, repository, **kwargs):
+            super().__init__(
+                repository,
+                work_dir=tmp_path / "eval-work",
+                comfy_client=EvalFakeComfyClient(),
+                runtime_probe=_ready_runtime,
+                process_runner=PassingRunner(),
+                **kwargs,
+            )
+
+    monkeypatch.setattr(eval_api, "ConsistencyEvaluationService", TestEvalService)
+    handler = ConsistencyEvaluationHandler(
+        service_factory=lambda session, store: TestEvalService(
+            ConsistencyEvaluationRepository(session), store=store
+        )
+    )
+    registry = JobRegistry()
+    registry.register(handler)
+    runtime = JobRuntime(session_factory=factory, registry=registry)
+    try:
+        with factory() as session:
+            task, job, created = TestEvalService(
+                ConsistencyEvaluationRepository(session)
+            ).submit_task(ids["batch_id"])
+            assert created is True and job is not None
+            task_id = task.id
+            job_id = job.id
+            claimed = JobRepository(session).claim_next(
+                JobLane.EVAL, owner_id="crashed-eval", lease_seconds=5.0
+            )
+            assert claimed is not None
+            handler.on_start(session, claimed)
+            claimed.lease_expires_at = utc_now() - timedelta(seconds=5)
+            session.commit()
+
+        assert runtime.reconcile_once() == [job_id]
+        with factory() as session:
+            reconciled_task = ConsistencyEvaluationRepository(session).get_task(task_id)
+            assert reconciled_task is not None
+            assert reconciled_task.status == ConsistencyEvaluationStatus.SUSPENDED
+            assert reconciled_task.error_code == "consistency.runtime_interrupted"
+            assert reconciled_task.error_message is None
+
+            # 再次提交可重置 suspended 任务并创建新的排队 Job。
+            retried_task, retried_job, created_again = TestEvalService(
+                ConsistencyEvaluationRepository(session)
+            ).submit_task(ids["batch_id"])
+            assert created_again is True and retried_job is not None
+            assert retried_task.id == task_id
+            assert retried_task.status == ConsistencyEvaluationStatus.PENDING
+            assert retried_job.id != job_id
+    finally:
+        engine.dispose()

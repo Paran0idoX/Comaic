@@ -32,6 +32,10 @@ from backend.models.enums import (
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
+    JobKind,
+    JobLane,
+    JobStatus,
+    JobTargetType,
     LLMProvider,
     OutlineVersionStatus,
     PageScriptReviewStatus,
@@ -41,6 +45,10 @@ from backend.models.enums import (
 )
 
 __all__ = [
+    "JobKind",
+    "JobLane",
+    "JobStatus",
+    "JobTargetType",
     "ComicImage",
     "ComicPage",
     "ComicProject",

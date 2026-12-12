@@ -6,6 +6,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
     ApprovalStatus,
     CharacterVisualType,
@@ -205,7 +206,6 @@ class ReferenceTaskResponse(BaseModel):
     progress: dict
     approved_candidate_index: int | None
     error_code: str | None
-    heartbeat_at: datetime | None
     finished_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -214,3 +214,16 @@ class ReferenceTaskResponse(BaseModel):
 
 class ReferenceTaskListResponse(BaseModel):
     items: list[ReferenceTaskResponse]
+
+
+class ReferenceTaskJobResponse(BaseModel):
+    """参考图生成启动与续跑接口的统一 202 响应：包含后台 Job 与业务任务。"""
+
+    job: JobResponse
+    task: ReferenceTaskResponse
+
+
+class ReferenceTaskBatchJobResponse(BaseModel):
+    """批量参考图生成提交后的统一 202 响应：逐项返回对应后台 Job 与任务。"""
+
+    items: list[ReferenceTaskJobResponse]

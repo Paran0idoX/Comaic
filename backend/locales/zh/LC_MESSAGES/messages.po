@@ -355,3 +355,18 @@ msgstr "图片格式不受支持或文件已损坏，仅支持 PNG、JPEG、WebP
 
 msgid "storage.image_too_large"
 msgstr "图片超过大小或分辨率上限（最大 25 MB，单边不超过 16384 px）。"
+
+msgid "job.not_found"
+msgstr "后台任务不存在。"
+
+msgid "job.already_active"
+msgstr "该目标已有正在排队或运行中的任务，请等待完成或暂停后再提交。"
+
+msgid "job.state_invalid"
+msgstr "当前后台任务状态不允许执行此操作。"
+
+msgid "job.interrupted"
+msgstr "服务重启或租约超时导致后台任务中断，请重新提交或继续。"
+
+msgid "job.handler_not_found"
+msgstr "未找到对应的后台任务处理器。"

@@ -109,7 +109,6 @@ export type ConsistencyEvaluationTask = {
   progress: Record<string, unknown>
   error_code: string | null
   error_message: string | null
-  heartbeat_at: string | null
   finished_at: string | null
   created_at: string
   updated_at: string
@@ -139,12 +138,17 @@ export const updateConsistencySettings = (
 export const getConsistencyReadiness = (batchTaskId: number): Promise<ConsistencyReadiness> =>
   requestJson<ConsistencyReadiness>(`/api/consistency-evaluations/batches/${batchTaskId}/readiness`)
 
-export const createConsistencyEvaluation = (
+export const createConsistencyEvaluation = async (
   batchTaskId: number,
-): Promise<ConsistencyEvaluationTask> =>
-  requestJson<ConsistencyEvaluationTask>(`/api/consistency-evaluations/batches/${batchTaskId}`, {
+): Promise<ConsistencyEvaluationTask> => {
+  const result = await requestJson<{
+    job: { id: number; status: string } | null
+    task: ConsistencyEvaluationTask
+  }>(`/api/consistency-evaluations/batches/${batchTaskId}`, {
     method: 'POST',
   })
+  return result.task
+}
 
 export const listConsistencyEvaluations = async (
   batchTaskId: number,

@@ -52,8 +52,16 @@ frontend/src/
   ```
 - **不纳入 UI 国际化的内容**：Agent 输出、用户输入、Prompt 文件、后端日志与代码注释。
 
-## 4. SSE 长任务流约定
+## 4. 后台 Job 与 SSE 长任务流约定
 
-- 大纲流式对话、分页脚本批量生成/复审、参考图提示词准备等长耗时流程通过 SSE 向前端推送结构化事件。
-- 批量脚本生成中，逐页初稿通过结构校验后即落库为待审并推送 `page` 事件；Supervisor 退回时推送 `review` 事件；整段通过后推送 `section_pages` 做兜底同步。
-- HTTP 详情接口与 SSE 事件共用一致的页面关联字段（场景条目 ID/名称、`character_bindings`、`scene_conditions` 等），避免刷新前后的前端状态不一致。
+- **统一后台 Job 接口（[`backend/api/jobs.py`](../backend/api/jobs.py)）**：
+  - `GET /api/jobs?project_id=&target_type=&target_id=&active=true&kind=`：查询后台任务列表与活跃任务。
+  - `GET /api/jobs/{id}`：查询单个后台 Job 状态快照。
+  - `GET /api/jobs/{id}/events`：基于数据库 `job_event` 的可重放 SSE 流，支持原生 `EventSource` 自动携带 `Last-Event-ID` 断点续传；服务端先补发增量事件，再等待 `EventNotifier` 唤醒（每 2s 兜底轮询），终态推送 `done` 并关闭连接；事件内容仅包含结构化数据与错误码，不依赖 locale。
+  - `POST /api/jobs/{id}/suspend`：`queued` 任务直接转 `suspended` 并同步业务表；`running` 任务置位 `cancel_requested` 并即时唤醒进程内取消令牌；终态返回 `409 job.state_invalid`。
+- **统一 202 启动契约（已迁移任务）**：
+  - 参考图生成（`POST /api/references/projects/{id}/generation-tasks`、`/batch`、`/generation-tasks/{id}/continue`）与一致性评测（`POST /api/consistency-evaluations/batches/{id}`）均在单事务内完成校验、冻结快照、建业务任务与建 `background_job`，失败同步返回 4xx（同一活跃目标重复提交返回 `409 job.already_active`），成功返回 `202 { job, task }`（批量为 `{ items: [{ job, task }, ...] }`）。旧的 `/api/references/generation-tasks/{id}/events`、`/suspend` 与 `/api/consistency-evaluations/tasks/{id}/events` 已移除。
+- **尚未迁移的流式接口**：
+  - 大纲流式对话（交互式逐 token）、分页脚本批量生成/复审、ImageSpec 编译、漫画出图及参考图提示词批量准备仍按既有 SSE 契约运行（将在后续阶段按计划迁移至 `backend/jobs`）。
+  - 批量脚本生成中，逐页初稿通过结构校验后即落库为待审并推送 `page` 事件；Supervisor 退回时推送 `review` 事件；整段通过后推送 `section_pages` 做兜底同步。
+  - HTTP 详情接口与 SSE 事件共用一致的页面关联字段（场景条目 ID/名称、`character_bindings`、`scene_conditions` 等），避免刷新前后的前端状态不一致。

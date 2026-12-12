@@ -590,9 +590,6 @@ class ReferenceGenerationTask(TimestampMixin, Base):
     )
     error_code: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(
-        AwareUTCDateTime(), nullable=True
-    )
     finished_at: Mapped[Optional[datetime]] = mapped_column(
         AwareUTCDateTime(), nullable=True
     )
@@ -950,9 +947,6 @@ class ConsistencyEvaluationTask(TimestampMixin, Base):
     progress: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     error_code: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(
-        AwareUTCDateTime(), nullable=True
-    )
     finished_at: Mapped[Optional[datetime]] = mapped_column(
         AwareUTCDateTime(), nullable=True
     )

@@ -8,7 +8,8 @@ from backend.config import get_settings
 from backend.db.base import Base
 from backend.db.engine import create_db_engine
 from backend.db.types import JSONType
-import backend.models.comic  # noqa: F401 - 注册全部 ORM metadata
+import backend.models.comic  # noqa: F401 - 注册全部业务 ORM metadata
+import backend.jobs.models  # noqa: F401 - 注册后台 Job ORM metadata
 
 
 config = context.config

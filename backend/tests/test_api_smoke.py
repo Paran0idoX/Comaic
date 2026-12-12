@@ -28,6 +28,7 @@ assert '/api/image-generation/batches/{batch_task_id}/continue/stream' in paths
 assert '/api/consistency-evaluations/batches/{batch_task_id}/readiness' in paths
 assert '/api/consistency-evaluations/batches/{batch_task_id}' in paths
 assert '/api/consistency-evaluations/tracks/{track_id}/adopt' in paths
+assert '/api/consistency-evaluations/tasks/{task_id}/events' not in paths
 assert '/api/consistency-evaluations/script-tasks/{script_task_id}/gate' not in paths
 assert '/api/image-generation/workflows' not in paths
 assert '/api/visual-settings/projects/{project_id}/styles' not in paths
@@ -38,10 +39,14 @@ assert '/api/references/projects/{project_id}/prompt-preview' in paths
 assert '/api/references/outline-versions/{outline_version_id}/characters' in paths
 assert '/api/references/projects/{project_id}/characters' in paths
 assert '/api/references/projects/{project_id}/generation-tasks' in paths
-assert '/api/references/generation-tasks/{task_id}/events' in paths
-assert '/api/references/generation-tasks/{task_id}/suspend' in paths
+assert '/api/references/generation-tasks/{task_id}/events' not in paths
+assert '/api/references/generation-tasks/{task_id}/suspend' not in paths
 assert '/api/references/generation-tasks/{task_id}/continue' in paths
 assert '/api/references/generation-tasks/{task_id}/candidate-sets/{candidate_index}/approve' in paths
+assert '/api/jobs' in paths
+assert '/api/jobs/{job_id}' in paths
+assert '/api/jobs/{job_id}/events' in paths
+assert '/api/jobs/{job_id}/suspend' in paths
 assert '/api/objects/{object_id}/content' in paths
 assert '/api/references/images/{image_id}/file' not in paths
 assert '/api/visual-settings/assets/{asset_id}/file' not in paths
@@ -55,7 +60,7 @@ async def smoke():
     async with app.router.lifespan_context(app):
         assert health() == {'status': 'ok'}
         inspector = inspect(get_engine())
-        assert 'stored_object' in inspector.get_table_names()
+        assert {'stored_object', 'background_job', 'job_event'} <= set(inspector.get_table_names())
         assert 'model_profile' not in inspector.get_table_names()
         assert {'style_profile', 'continuity_compilation', 'continuity_event', 'visual_state_snapshot'}.isdisjoint(inspector.get_table_names())
         spec_columns = {item['name'] for item in inspector.get_columns('image_spec')}
@@ -69,6 +74,7 @@ async def smoke():
             item['name'] for item in inspector.get_columns('consistency_evaluation_task')
         }
         assert {'batch_task_id', 'source_hash', 'thresholds', 'metric_version'} <= evaluation_columns
+        assert 'heartbeat_at' not in evaluation_columns
         reference_task_columns = {
             item['name'] for item in inspector.get_columns('reference_generation_task')
         }
@@ -78,9 +84,9 @@ async def smoke():
             'candidate_count',
             'prompt_snapshot',
             'progress',
-            'heartbeat_at',
             'approved_candidate_index',
         } <= reference_task_columns
+        assert 'heartbeat_at' not in reference_task_columns
         assert 'style_profile_id' not in reference_task_columns
 
 asyncio.run(smoke())

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
@@ -30,7 +29,6 @@ from backend.models.enums import (
     VisualAssetRole,
     VisualEntityType,
 )
-from backend.models.time import utc_now
 from backend.services.references.catalog import DEFAULT_CHARACTER_ROLES
 
 
@@ -203,23 +201,11 @@ class ReferenceGenerationRepository:
         )
         return list(self.session.scalars(statement).unique())
 
-    def list_pending_task_ids(self) -> list[int]:
-        """进程重启后重新排队尚未开始的任务；失败和暂停任务仍需人工继续。"""
-
-        return list(
-            self.session.scalars(
-                select(ReferenceGenerationTask.id)
-                .where(ReferenceGenerationTask.status == GenerationTaskStatus.PENDING)
-                .order_by(
-                    ReferenceGenerationTask.created_at,
-                    ReferenceGenerationTask.id,
-                )
-            )
-        )
-
     def update_task(
         self,
         task_id: int,
+        *,
+        commit: bool = True,
         **values: Any,
     ) -> ReferenceGenerationTask:
         task = self.session.get(ReferenceGenerationTask, task_id)
@@ -227,7 +213,10 @@ class ReferenceGenerationRepository:
             raise ValueError(f"ReferenceGenerationTask not found: {task_id}")
         for key, value in values.items():
             setattr(task, key, value)
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
         return self.get_task(task_id)  # type: ignore[return-value]
 
     def update_run(
@@ -243,6 +232,13 @@ class ReferenceGenerationRepository:
         self.session.commit()
         self.session.refresh(run)
         return run
+
+    def get_run(self, run_id: int) -> ReferenceGenerationRun | None:
+        return self.session.scalar(
+            select(ReferenceGenerationRun)
+            .where(ReferenceGenerationRun.id == run_id)
+            .options(selectinload(ReferenceGenerationRun.images))
+        )
 
     def add_image(
         self,
@@ -280,48 +276,6 @@ class ReferenceGenerationRepository:
                 ),
             )
         )
-
-    def update_running_heartbeats(
-        self,
-        *,
-        task_ids: set[int],
-        heartbeat_at: datetime,
-    ) -> int:
-        if not task_ids:
-            return 0
-        result = self.session.execute(
-            update(ReferenceGenerationTask)
-            .where(
-                ReferenceGenerationTask.id.in_(task_ids),
-                ReferenceGenerationTask.status == GenerationTaskStatus.RUNNING,
-            )
-            .values(heartbeat_at=heartbeat_at)
-        )
-        self.session.commit()
-        return int(result.rowcount or 0)
-
-    def suspend_stale_tasks(
-        self,
-        *,
-        stale_before: datetime,
-        error_message: str,
-    ) -> int:
-        result = self.session.execute(
-            update(ReferenceGenerationTask)
-            .where(
-                ReferenceGenerationTask.status == GenerationTaskStatus.RUNNING,
-                ReferenceGenerationTask.heartbeat_at.is_not(None),
-                ReferenceGenerationTask.heartbeat_at < stale_before,
-            )
-            .values(
-                status=GenerationTaskStatus.SUSPENDED,
-                error_code="reference_generation.runtime_interrupted",
-                error_message=error_message,
-                finished_at=utc_now(),
-            )
-        )
-        self.session.commit()
-        return int(result.rowcount or 0)
 
     def get_outfit_variant(self, outfit_variant_id: int) -> OutfitVariant | None:
         return self.session.get(OutfitVariant, outfit_variant_id)
@@ -389,6 +343,9 @@ class ReferenceGenerationRepository:
 
     def commit(self) -> None:
         self.session.commit()
+
+    def flush(self) -> None:
+        self.session.flush()
 
     def rollback(self) -> None:
         self.session.rollback()

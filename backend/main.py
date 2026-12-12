@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from backend.api.consistency_evaluation import router as consistency_evaluation_router
 from backend.api.image_generation import router as image_generation_router
 from backend.api.image_specs import router as image_specs_router
+from backend.api.jobs import router as jobs_router
 from backend.api.objects import router as objects_router
 from backend.api.outline import router as outline_router
 from backend.api.projects import router as projects_router
@@ -25,11 +26,8 @@ from backend.i18n.errors import (
 from backend.i18n.locale import request_locale
 from backend.config import apply_tracing_env
 from backend.db.session import init_db
+from backend.jobs.runner import get_job_runtime
 from backend.services.task_runtime import start_task_runtime_threads
-from backend.services.consistency_evaluation_runtime import (
-    consistency_evaluation_runtime,
-)
-from backend.services.reference_generation_runtime import reference_generation_runtime
 from backend.services.reference_prompt_runtime import reference_prompt_runtime
 
 
@@ -42,21 +40,20 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """应用启动时初始化数据库，并启动长任务心跳与僵尸扫描线程。"""
+    """应用启动时初始化数据库，并启动统一后台 Job 框架与残留旧任务运行时。"""
 
     apply_tracing_env()
     logger.info("Initializing database")
     init_db()
     logger.info("Database ready")
     task_runtime = start_task_runtime_threads()
-    consistency_evaluation_runtime.start()
-    reference_generation_runtime.start()
+    job_runtime = get_job_runtime()
+    job_runtime.start()
     try:
         yield
     finally:
         reference_prompt_runtime.stop()
-        reference_generation_runtime.stop()
-        consistency_evaluation_runtime.stop()
+        job_runtime.stop()
         task_runtime.stop()
 
 
@@ -93,6 +90,7 @@ app.include_router(consistency_evaluation_router)
 app.include_router(settings_router)
 app.include_router(visual_settings_router)
 app.include_router(objects_router)
+app.include_router(jobs_router)
 
 
 @app.exception_handler(RequestValidationError)

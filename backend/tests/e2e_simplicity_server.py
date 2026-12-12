@@ -38,9 +38,10 @@ from backend.services.image_generation_service import ImageGenerationService
 import backend.api.image_generation as generation_api
 import backend.api.consistency_evaluation as evaluation_api
 import backend.api.settings as settings_api
+import backend.jobs.handlers.consistency_evaluation as evaluation_handler_module
+from backend.jobs.runner import get_job_runtime
 import backend.services.image_spec_service as spec_module
 import backend.services.renderer_backends as render_module
-import backend.services.consistency_evaluation_runtime as evaluation_runtime
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
 from backend.storage import get_object_store
 from backend.storage.ingest import ImageIngestService
@@ -121,16 +122,23 @@ generation_api.ImageGenerationService = E2EGenerationService
 class E2EEvaluationService(ConsistencyEvaluationService):
     """使用低于参考值的固定指标，验收真实评测入库及人工采用流程。"""
 
-    def __init__(self, repository):
-        super().__init__(repository, work_dir=ARTIFACTS / "eval-work", comfy_client=EvaluationComfyClient(),
-                         runtime_probe=_ready_runtime, process_runner=BelowBenchmarkRunner())
+    def __init__(self, repository, **kwargs):
+        super().__init__(
+            repository,
+            work_dir=ARTIFACTS / "eval-work",
+            comfy_client=EvaluationComfyClient(),
+            runtime_probe=_ready_runtime,
+            process_runner=BelowBenchmarkRunner(),
+            **kwargs,
+        )
 
 
 evaluation_api.ConsistencyEvaluationService = E2EEvaluationService
-evaluation_runtime.ConsistencyEvaluationService = E2EEvaluationService
+evaluation_handler_module.ConsistencyEvaluationService = E2EEvaluationService
 settings_api.ConsistencyEvaluationService = E2EEvaluationService
 
 init_db()
+get_job_runtime().start()
 with session_scope() as db:
     task, pages = _seed_project(db)
     task.outline_version.confirmed_at = task.created_at
@@ -202,7 +210,7 @@ def state():
                             for batch in batches],
                 "evaluations": [{"id": task.id, "status": task.status.value, "batch_id": task.batch_task_id,
                                  "tracks": [{"id": track.id, "status": track.status.value,
-                                             "image_ids": list(track.image_ids or []),
+                                             "image_ids": dict(track.image_ids or {}),
                                              "adopted": track.adopted_at is not None} for track in task.tracks]}
                                 for task in db.scalars(select(ConsistencyEvaluationTask).order_by(ConsistencyEvaluationTask.id))]}
 

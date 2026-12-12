@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 from functools import partial
-import json
 from threading import Lock
 
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
+from backend.api.schemas.jobs import job_to_response
 from backend.api.schemas.references import (
     AssignReferenceSubjectRequest,
     CreateReferenceBatchRequest,
@@ -28,6 +27,8 @@ from backend.api.schemas.references import (
     ReferenceSubjectListResponse,
     ReferenceSubjectResponse,
     ReferenceSubjectUpdate,
+    ReferenceTaskBatchJobResponse,
+    ReferenceTaskJobResponse,
     ReferenceTaskListResponse,
     ReferenceTaskResponse,
 )
@@ -37,6 +38,7 @@ from backend.api.visual_settings import asset_response
 from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import http_exception, sse_error_payload
 from backend.i18n.locale import request_locale
+from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import (
     ReferenceGenerationRun,
     ReferenceGenerationTask,
@@ -46,6 +48,7 @@ from backend.models.enums import (
     ApprovalStatus,
     CompilationStatus,
     GenerationRunStatus,
+    JobLane,
     VisualEntityType,
 )
 from backend.models.reference_visual import ReferenceProfileResponse, ReferenceProfileUpdate
@@ -53,7 +56,6 @@ from backend.repositories.reference_generation_repository import (
     ReferenceGenerationRepository,
 )
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-from backend.services.reference_generation_runtime import reference_generation_runtime
 from backend.services.reference_prompt_runtime import (
     REFERENCE_PROMPT_WORKERS,
     reference_prompt_runtime,
@@ -207,7 +209,6 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
         progress=progress,
         approved_candidate_index=task.approved_candidate_index,
         error_code=task.error_code,
-        heartbeat_at=task.heartbeat_at,
         finished_at=task.finished_at,
         created_at=task.created_at,
         updated_at=task.updated_at,
@@ -518,7 +519,7 @@ def list_tasks(
 
 @router.post(
     "/projects/{project_id}/generation-tasks",
-    response_model=ReferenceTaskResponse,
+    response_model=ReferenceTaskJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 def create_task(
@@ -526,22 +527,26 @@ def create_task(
     payload: CreateReferenceTaskRequest,
     request: Request,
     session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
 ):
     try:
-        task = service(session).create_reference_task(
+        task, job = service(session).submit_reference_task(
             project_id=project_id,
             **payload.model_dump(),
         )
-        result = reference_task_response(task)
+        result = ReferenceTaskJobResponse(
+            job=job_to_response(job),
+            task=reference_task_response(task),
+        )
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
-    reference_generation_runtime.submit(task.id)
+    runtime.wake_lane(JobLane.RENDER)
     return result
 
 
 @router.post(
     "/projects/{project_id}/generation-tasks/batch",
-    response_model=ReferenceTaskListResponse,
+    response_model=ReferenceTaskBatchJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 def create_batch(
@@ -549,18 +554,26 @@ def create_batch(
     payload: CreateReferenceBatchRequest,
     request: Request,
     session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
 ):
-    """整批持久化成功后再入队，关闭页面不会中断后续对象的生成。"""
+    """整批单事务冻结任务并提交后台 Job，关闭页面不会中断后续对象的生成。"""
     try:
-        tasks = service(session).create_reference_tasks(
+        pairs = service(session).submit_reference_tasks(
             project_id=project_id,
             items=[item.model_dump() for item in payload.items],
         )
-        result = ReferenceTaskListResponse(items=[reference_task_response(task) for task in tasks])
+        result = ReferenceTaskBatchJobResponse(
+            items=[
+                ReferenceTaskJobResponse(
+                    job=job_to_response(job),
+                    task=reference_task_response(task),
+                )
+                for task, job in pairs
+            ]
+        )
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
-    for task in result.items:
-        reference_generation_runtime.submit(task.id)
+    runtime.wake_lane(JobLane.RENDER)
     return result
 
 
@@ -576,65 +589,26 @@ def get_task(
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.get("/generation-tasks/{task_id}/events")
-def events(
-    task_id: int,
-    request: Request,
-    session_factory: sessionmaker[Session] = Depends(get_session_factory),
-):
-    """只发布持久化快照，离页和连接重建不会改变正在运行的任务。"""
-
-    async def generator():
-        previous = None
-        while True:
-            with session_factory() as session:
-                try:
-                    payload = reference_task_response(service(session).get_task(task_id)).model_dump(
-                        mode="json"
-                    )
-                except Exception as exc:
-                    yield sse_event("error", sse_error_payload(exc, request_locale(request)))
-                    return
-            serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-            if serialized != previous:
-                yield sse_event("progress", payload)
-                previous = serialized
-            if payload["status"] in {"succeeded", "failed", "suspended"}:
-                yield sse_event("done", payload)
-                return
-            await asyncio.sleep(1)
-
-    return EventSourceResponse(generator(), headers=SSE_HEADERS, ping=5)
-
-
-@router.post("/generation-tasks/{task_id}/suspend", response_model=ReferenceTaskResponse)
-def suspend(
-    task_id: int,
-    request: Request,
-    session: Session = Depends(get_session),
-):
-    try:
-        return reference_task_response(service(session).suspend_task(task_id))
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-
-
 @router.post(
     "/generation-tasks/{task_id}/continue",
-    response_model=ReferenceTaskResponse,
+    response_model=ReferenceTaskJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
 def continue_task(
     task_id: int,
     request: Request,
     session: Session = Depends(get_session),
+    runtime: JobRuntime = Depends(get_job_runtime),
 ):
     try:
-        task = service(session).prepare_continue(task_id)
-        result = reference_task_response(task)
+        task, job = service(session).submit_continue_task(task_id)
+        result = ReferenceTaskJobResponse(
+            job=job_to_response(job),
+            task=reference_task_response(task),
+        )
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
-    reference_generation_runtime.submit(task.id)
+    runtime.wake_lane(JobLane.RENDER)
     return result
 
 
