@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowDown, Promotion, VideoPause } from '@element-plus/icons-vue'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import {
@@ -34,6 +34,22 @@ const draft = ref('')
 const scrollContainerRef = ref<HTMLElement | null>(null)
 const autoFollow = ref(true)
 const showScrollToBottom = ref(false)
+// 点击「回到底部」执行平滑滚动期间保护跟底状态，避免中间帧触发 scroll 把按钮闪回并关闭跟底。
+let isJumpingToBottom = false
+let lastObservedScrollTop = 0
+let jumpEndTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearJumpTimer = () => {
+  if (jumpEndTimer !== null) {
+    clearTimeout(jumpEndTimer)
+    jumpEndTimer = null
+  }
+}
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 const canSend = computed(() => draft.value.trim().length > 0 && !props.disabled && !props.streaming)
 
@@ -46,6 +62,12 @@ const messageScrollKey = computed(() =>
     .join('|'),
 )
 
+const finishJumpToBottom = () => {
+  isJumpingToBottom = false
+  clearJumpTimer()
+  updateScrollState()
+}
+
 const updateScrollState = () => {
   const el = scrollContainerRef.value
   if (!el) return
@@ -57,6 +79,7 @@ const updateScrollState = () => {
     },
     FOLLOW_BOTTOM_THRESHOLD_PX,
   )
+  lastObservedScrollTop = el.scrollTop
   autoFollow.value = !away
   showScrollToBottom.value = away
 }
@@ -66,21 +89,80 @@ const scrollToBottom = async (behavior: ScrollBehavior = 'auto') => {
   await nextTick()
   const el = scrollContainerRef.value
   if (!el) return
+  const resolvedBehavior: ScrollBehavior =
+    behavior === 'smooth' && prefersReducedMotion() ? 'auto' : behavior
   if (typeof el.scrollTo === 'function') {
-    el.scrollTo({ top: el.scrollHeight, behavior })
+    el.scrollTo({ top: el.scrollHeight, behavior: resolvedBehavior })
   } else {
     el.scrollTop = el.scrollHeight
+  }
+  if (resolvedBehavior === 'auto') {
+    lastObservedScrollTop = el.scrollTop
   }
 }
 
 const jumpToBottom = async () => {
+  const el = scrollContainerRef.value
   autoFollow.value = true
   showScrollToBottom.value = false
-  await scrollToBottom('smooth')
+  const useSmooth = !prefersReducedMotion()
+  if (useSmooth && el) {
+    isJumpingToBottom = true
+    lastObservedScrollTop = el.scrollTop
+    clearJumpTimer()
+    jumpEndTimer = setTimeout(() => {
+      finishJumpToBottom()
+    }, 650)
+  } else {
+    isJumpingToBottom = false
+    clearJumpTimer()
+  }
+  await scrollToBottom(useSmooth ? 'smooth' : 'auto')
+  if (el && !isScrolledAwayFromBottom({
+    scrollHeight: el.scrollHeight,
+    scrollTop: el.scrollTop,
+    clientHeight: el.clientHeight,
+  }, FOLLOW_BOTTOM_THRESHOLD_PX)) {
+    isJumpingToBottom = false
+    clearJumpTimer()
+  }
 }
 
 const handleScroll = () => {
+  const el = scrollContainerRef.value
+  if (!el) return
+  if (isJumpingToBottom) {
+    const away = isScrolledAwayFromBottom(
+      {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+      },
+      FOLLOW_BOTTOM_THRESHOLD_PX,
+    )
+    // 用户在平滑回底途中主动向上滚动，立刻交还控制权；否则保持跟底直至到达底部。
+    if (el.scrollTop < lastObservedScrollTop - 2) {
+      isJumpingToBottom = false
+      clearJumpTimer()
+      updateScrollState()
+      return
+    }
+    lastObservedScrollTop = el.scrollTop
+    if (!away) {
+      isJumpingToBottom = false
+      clearJumpTimer()
+      autoFollow.value = true
+      showScrollToBottom.value = false
+    }
+    return
+  }
   updateScrollState()
+}
+
+const handleScrollEnd = () => {
+  if (isJumpingToBottom) {
+    finishJumpToBottom()
+  }
 }
 
 const sendMessage = () => {
@@ -89,6 +171,8 @@ const sendMessage = () => {
     return
   }
   draft.value = ''
+  isJumpingToBottom = false
+  clearJumpTimer()
   autoFollow.value = true
   showScrollToBottom.value = false
   emit('send', message)
@@ -101,6 +185,10 @@ const cancelStreaming = () => {
 
 watch(messageScrollKey, () => {
   if (autoFollow.value) {
+    if (isJumpingToBottom) {
+      isJumpingToBottom = false
+      clearJumpTimer()
+    }
     void scrollToBottom('auto')
   }
 })
@@ -108,6 +196,8 @@ watch(messageScrollKey, () => {
 watch(
   () => props.threadId,
   () => {
+    isJumpingToBottom = false
+    clearJumpTimer()
     autoFollow.value = true
     showScrollToBottom.value = false
     void scrollToBottom('auto')
@@ -116,6 +206,11 @@ watch(
 
 onMounted(() => {
   void scrollToBottom('auto')
+})
+
+onBeforeUnmount(() => {
+  isJumpingToBottom = false
+  clearJumpTimer()
 })
 </script>
 
@@ -140,6 +235,7 @@ onMounted(() => {
         ref="scrollContainerRef"
         class="conversation-panel__body"
         @scroll.passive="handleScroll"
+        @scrollend="handleScrollEnd"
       >
         <div class="conversation-panel__messages">
           <el-empty
@@ -156,7 +252,16 @@ onMounted(() => {
             :class="`conversation-panel__message--${message.role}`"
           >
             <div class="conversation-panel__bubble">
-              <p>{{ message.content || (message.cancelled ? t('outline.conversation.cancelled') : t('outline.conversation.streaming')) }}</p>
+              <p>
+                {{
+                  message.content ||
+                  (message.cancelled
+                    ? t('outline.conversation.cancelled')
+                    : message.streaming
+                      ? t('outline.conversation.streaming')
+                      : t('outline.errors.stream'))
+                }}
+              </p>
               <span v-if="message.cancelled && message.content" class="conversation-panel__cancelled-note">
                 {{ t('outline.conversation.cancelled') }}
               </span>

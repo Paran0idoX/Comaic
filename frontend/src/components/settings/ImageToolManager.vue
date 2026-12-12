@@ -441,13 +441,58 @@ const formatExtraBodyJson = () => {
   }
 }
 
-const focusInvalidField = async (field: ImageToolFieldKey) => {
+let pendingFocusCleanup: (() => void) | null = null
+
+const cancelPendingFocus = () => {
+  pendingFocusCleanup?.()
+  pendingFocusCleanup = null
+}
+
+const focusInvalidField = async (field: ImageToolFieldKey, expandedSection = false) => {
+  cancelPendingFocus()
   await nextTick()
-  const targetRef = fieldInputRefs[field]?.value
-  if (!targetRef) return
-  const rootEl = (targetRef as unknown as { $el?: HTMLElement }).$el
-  rootEl?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-  targetRef.focus?.()
+  const scrollAndFocus = (behavior: ScrollBehavior) => {
+    const targetRef = fieldInputRefs[field]?.value
+    if (!targetRef) return null
+    const rootEl = (targetRef as unknown as { $el?: HTMLElement }).$el
+    rootEl?.scrollIntoView?.({ block: 'center', behavior })
+    targetRef.focus?.()
+    return rootEl ?? null
+  }
+
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  const rootEl = scrollAndFocus(reducedMotion || expandedSection ? 'auto' : 'smooth')
+  if (!expandedSection || reducedMotion || !rootEl || typeof rootEl.closest !== 'function') {
+    return
+  }
+
+  // Element Plus el-collapse 展开带 ~300ms 高度过渡，待展开定型后再补一次滚入可视区与聚焦，避免目标输入项留在弹窗视口外。
+  const collapseWrap = rootEl.closest<HTMLElement>('.el-collapse-item__wrap')
+  if (!collapseWrap) return
+
+  let settled = false
+  const settle = () => {
+    if (settled) return
+    settled = true
+    cancelPendingFocus()
+    if (!workflowDialogVisible.value || invalidFieldKey.value !== field) return
+    scrollAndFocus('auto')
+  }
+  const onTransitionEnd = (event: TransitionEvent) => {
+    if (event.target === collapseWrap && (event.propertyName === 'height' || event.propertyName === 'max-height')) {
+      settle()
+    }
+  }
+  collapseWrap.addEventListener('transitionend', onTransitionEnd)
+  const timer = setTimeout(settle, 360)
+  pendingFocusCleanup = () => {
+    collapseWrap.removeEventListener('transitionend', onTransitionEnd)
+    clearTimeout(timer)
+  }
 }
 
 const openCreateWorkflow = () => {
@@ -572,14 +617,17 @@ const saveWorkflow = async (): Promise<boolean> => {
 
   if (issue) {
     invalidFieldKey.value = issue.field
-    if (issue.section && !workflowAdvancedSections.value.includes(issue.section)) {
+    const expandedSection = Boolean(
+      issue.section && !workflowAdvancedSections.value.includes(issue.section),
+    )
+    if (issue.section && expandedSection) {
       workflowAdvancedSections.value = [...workflowAdvancedSections.value, issue.section]
     }
     const message = issue.fieldLabelKey
       ? t(issue.messageKey, { field: t(issue.fieldLabelKey) })
       : t(issue.messageKey)
     ElMessage.warning(message)
-    await focusInvalidField(issue.field)
+    await focusInvalidField(issue.field, expandedSection)
     return false
   }
 
@@ -639,6 +687,15 @@ watch(workflowDialogDirty, (dirty) => {
   emit('dirty-change', dirty)
 })
 
+watch(
+  [invalidFieldKey, () => (invalidFieldKey.value ? workflowForm[invalidFieldKey.value] : null)],
+  ([field, nextValue], [prevField, prevValue]) => {
+    if (field !== null && field === prevField && nextValue !== prevValue) {
+      invalidFieldKey.value = null
+    }
+  },
+)
+
 onMounted(async () => {
   loading.value = true
   try {
@@ -651,6 +708,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  cancelPendingFocus()
   if (workflowDialogDirty.value) {
     emit('dirty-change', false)
   }

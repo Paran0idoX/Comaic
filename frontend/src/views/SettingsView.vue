@@ -10,7 +10,7 @@ import {
   Warning,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteUpdate, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 
@@ -70,6 +70,13 @@ const isCreating = ref(false)
 const modelDraft = ref('')
 const providerManuallySelected = ref(false)
 const activeSettingsTab = ref<SettingsTabKey>(parseSettingsTab(route.query.tab))
+const isNarrowViewport = ref(false)
+let narrowViewportMedia: MediaQueryList | null = null
+
+const syncNarrowViewport = () => {
+  if (!narrowViewportMedia) return
+  isNarrowViewport.value = narrowViewportMedia.matches
+}
 
 const consistencyAdvancedSections = ref<string[]>([])
 const appSettingsLoaded = ref(false)
@@ -582,7 +589,14 @@ const activateSelectedConfig = async () => {
   try {
     await activateLLMConfig(selectedConfigId.value)
     ElMessage.success(t('settings.messages.activated'))
-    await loadConfigs()
+    if (llmFormDirty.value) {
+      // 保留当前表单未保存修改，只同步左侧列表的激活态。
+      const result = await listLLMConfigs()
+      configs.value = result.items
+      activeConfigId.value = result.active_config_id
+    } else {
+      await loadConfigs()
+    }
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('settings.errors.activateFailed')))
   } finally {
@@ -658,10 +672,19 @@ watch(activeSettingsTab, (tab) => {
 })
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    narrowViewportMedia = window.matchMedia('(max-width: 767.98px)')
+    syncNarrowViewport()
+    narrowViewportMedia.addEventListener('change', syncNarrowViewport)
+  }
   void loadConfigs()
   if (activeSettingsTab.value === 'general') {
     void loadConsistencySettings()
   }
+})
+
+onBeforeUnmount(() => {
+  narrowViewportMedia?.removeEventListener('change', syncNarrowViewport)
 })
 </script>
 
@@ -860,44 +883,48 @@ onMounted(() => {
                     </div>
                   </template>
                   <div class="advanced-section-body">
-                    <el-descriptions v-if="consistencyRuntime" :column="2" border>
-                      <el-descriptions-item :label="t('settings.consistency.metricVersion')">
-                        <span class="tabular">{{ consistencyMetricVersion }}</span>
-                      </el-descriptions-item>
-                      <el-descriptions-item :label="t('settings.consistency.device')">
-                        {{ consistencyRuntime.cuda_device || '-' }}
-                      </el-descriptions-item>
-                      <el-descriptions-item :label="t('settings.consistency.torchVersion')">
-                        <span class="tabular">{{ consistencyRuntime.torch_version || '-' }}</span>
-                      </el-descriptions-item>
-                      <el-descriptions-item :label="t('settings.consistency.arcfaceProvider')">
-                        {{ consistencyRuntime.arcface_provider.toUpperCase() }}
-                      </el-descriptions-item>
-                      <el-descriptions-item :label="t('settings.consistency.python')">
-                        <span class="technical-detail">{{ consistencyRuntime.python_executable }}</span>
-                      </el-descriptions-item>
-                      <el-descriptions-item
-                        v-if="
-                          consistencyRuntime.missing_modules.length ||
-                          consistencyRuntime.missing_source_files.length ||
-                          consistencyRuntime.missing_weights.length ||
-                          consistencyRuntime.invalid_source_files.length ||
-                          consistencyRuntime.invalid_weights.length
-                        "
-                        :label="t('settings.consistency.runtimeIssues')"
-                        :span="2"
-                      >
-                        {{
-                          [
-                            ...consistencyRuntime.missing_modules,
-                            ...consistencyRuntime.missing_source_files,
-                            ...consistencyRuntime.missing_weights,
-                            ...consistencyRuntime.invalid_source_files,
-                            ...consistencyRuntime.invalid_weights,
-                          ].join(', ')
-                        }}
-                      </el-descriptions-item>
-                    </el-descriptions>
+                    <div v-if="consistencyRuntime" class="runtime-descriptions">
+                      <el-descriptions :column="isNarrowViewport ? 1 : 2" border>
+                        <el-descriptions-item :label="t('settings.consistency.metricVersion')">
+                          <span class="tabular">{{ consistencyMetricVersion }}</span>
+                        </el-descriptions-item>
+                        <el-descriptions-item :label="t('settings.consistency.device')">
+                          {{ consistencyRuntime.cuda_device || '-' }}
+                        </el-descriptions-item>
+                        <el-descriptions-item :label="t('settings.consistency.torchVersion')">
+                          <span class="tabular">{{ consistencyRuntime.torch_version || '-' }}</span>
+                        </el-descriptions-item>
+                        <el-descriptions-item :label="t('settings.consistency.arcfaceProvider')">
+                          {{ consistencyRuntime.arcface_provider.toUpperCase() }}
+                        </el-descriptions-item>
+                        <el-descriptions-item :label="t('settings.consistency.python')">
+                          <span class="technical-detail">{{ consistencyRuntime.python_executable }}</span>
+                        </el-descriptions-item>
+                        <el-descriptions-item
+                          v-if="
+                            consistencyRuntime.missing_modules.length ||
+                            consistencyRuntime.missing_source_files.length ||
+                            consistencyRuntime.missing_weights.length ||
+                            consistencyRuntime.invalid_source_files.length ||
+                            consistencyRuntime.invalid_weights.length
+                          "
+                          :label="t('settings.consistency.runtimeIssues')"
+                          :span="isNarrowViewport ? 1 : 2"
+                        >
+                          <span class="technical-detail">
+                            {{
+                              [
+                                ...consistencyRuntime.missing_modules,
+                                ...consistencyRuntime.missing_source_files,
+                                ...consistencyRuntime.missing_weights,
+                                ...consistencyRuntime.invalid_source_files,
+                                ...consistencyRuntime.invalid_weights,
+                              ].join(', ')
+                            }}
+                          </span>
+                        </el-descriptions-item>
+                      </el-descriptions>
+                    </div>
                   </div>
                 </el-collapse-item>
               </el-collapse>
@@ -1171,7 +1198,12 @@ onMounted(() => {
 .settings-content {
   container-type: inline-size;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+  min-width: 0;
+}
+
+.settings-card {
   min-width: 0;
 }
 
@@ -1179,6 +1211,8 @@ onMounted(() => {
   display: grid;
   gap: 4px;
   padding: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .settings-nav__item {
@@ -1426,6 +1460,19 @@ onMounted(() => {
 
 .advanced-section-body {
   padding: 4px 16px 18px;
+  min-width: 0;
+}
+
+.runtime-descriptions {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.technical-detail {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .advanced-section-header {
@@ -1523,7 +1570,7 @@ onMounted(() => {
 
 @media (max-width: 1023.98px) {
   .settings-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .settings-nav {
@@ -1540,11 +1587,11 @@ onMounted(() => {
   }
 
   .settings-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .consistency-threshold-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

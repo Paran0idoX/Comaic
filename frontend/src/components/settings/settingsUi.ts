@@ -133,7 +133,10 @@ export const validateImageToolForm = (
     return {
       field: 'name',
       section: null,
-      messageKey: 'imageGeneration.errors.emptyWorkflow',
+      messageKey:
+        form.provider === 'openai_images_compatible'
+          ? 'imageGeneration.errors.emptyTool'
+          : 'imageGeneration.errors.emptyWorkflow',
     }
   }
 

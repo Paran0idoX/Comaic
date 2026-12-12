@@ -35,6 +35,7 @@ const loaded = ref(false)
 const tasks = ref<SystemPrompt[]>([])
 const modelGroups = ref<{ id: number; name: string; prompts: SystemPrompt[] }[]>([])
 const tree = ref<TreeInstance>()
+const treeScrollRef = ref<HTMLElement | null>(null)
 const search = ref('')
 const selectedId = ref('task-outline_conversation')
 // 草稿按节点保留，切换树节点和折叠目录不会丢失正在编辑的内容。
@@ -119,11 +120,32 @@ const visibleTreeData = computed(() => {
   return filter(treeData.value)
 })
 
+const visibleAllNodes = computed(() => flatten(visibleTreeData.value))
+
+const findNodeById = (id: string | null | undefined): PromptNode | undefined =>
+  id ? allNodes.value.find((node) => node.id === id) : undefined
+
+const syncTreeTabIndex = (preferredKey?: string | null) => {
+  const container = treeScrollRef.value
+  if (!container) return
+  const items = Array.from(container.querySelectorAll<HTMLElement>('.el-tree-node[role="treeitem"]'))
+  if (items.length === 0) return
+  const activeKey = preferredKey ?? selectedId.value
+  const target =
+    (activeKey ? items.find((el) => el.dataset.key === activeKey) : undefined) ?? items[0]
+  for (const item of items) {
+    item.setAttribute('tabindex', item === target ? '0' : '-1')
+  }
+}
+
 const syncCurrentTreeNode = async () => {
   await nextTick()
-  if (selectedId.value) {
+  const isSelectedVisible =
+    Boolean(selectedId.value) && visibleAllNodes.value.some((node) => node.id === selectedId.value)
+  if (isSelectedVisible) {
     tree.value?.setCurrentKey(selectedId.value)
   }
+  syncTreeTabIndex(isSelectedVisible ? selectedId.value : null)
 }
 
 const load = async () => {
@@ -164,9 +186,72 @@ const selectNode = (node: PromptNode | null | undefined) => {
   }
 }
 
-// 绑定 @current-change，确保键盘上下键移动树节点焦点时同步切换右侧编辑区。
+// 绑定 @current-change，并在焦点/键盘操作时同步 current node：
+// Element Plus el-tree 的 ArrowUp/ArrowDown 只移动焦点而不自动触发 current-change，Enter/Space 在无复选框时也会忽略。
 const handleCurrentChange = (node: PromptNode | null) => {
   selectNode(node)
+}
+
+const resolveTreeItemFromEvent = (event: Event): HTMLElement | null => {
+  const target = event.target as HTMLElement | null
+  if (!target || typeof target.closest !== 'function') return null
+  return target.closest<HTMLElement>('.el-tree-node[role="treeitem"]')
+}
+
+const handleTreeFocusIn = (event: FocusEvent) => {
+  const itemEl = resolveTreeItemFromEvent(event)
+  const key = itemEl?.dataset.key
+  if (!key) return
+  syncTreeTabIndex(key)
+  const node = findNodeById(key)
+  if (node?.item) {
+    if (tree.value && typeof tree.value.setCurrentKey === 'function') {
+      tree.value.setCurrentKey(node.id)
+    }
+    selectNode(node)
+  }
+}
+
+const handleTreeKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+    // el-tree 内部 useKeydown 先执行并移动 document.activeElement；冒泡到容器后按新焦点同步 current node。
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+    const focusedItem = activeEl?.closest?.<HTMLElement>('.el-tree-node[role="treeitem"]')
+    const focusedKey = focusedItem?.dataset.key
+    if (focusedKey) {
+      syncTreeTabIndex(focusedKey)
+      const focusedNode = findNodeById(focusedKey)
+      if (focusedNode?.item) {
+        if (tree.value && typeof tree.value.setCurrentKey === 'function') {
+          tree.value.setCurrentKey(focusedNode.id)
+        }
+        selectNode(focusedNode)
+      }
+    }
+    return
+  }
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  const itemEl = resolveTreeItemFromEvent(event)
+  const key = itemEl?.dataset.key
+  if (!key) return
+  const node = findNodeById(key)
+  if (!node) return
+  event.preventDefault()
+  if (node.item) {
+    if (tree.value && typeof tree.value.setCurrentKey === 'function') {
+      tree.value.setCurrentKey(node.id)
+    }
+    selectNode(node)
+    return
+  }
+  if (node.children) {
+    const treeNode = tree.value?.getNode(node.id)
+    if (treeNode) {
+      if (treeNode.expanded) treeNode.collapse()
+      else treeNode.expand()
+    }
+  }
 }
 
 const saved = ({ nodeId, item }: { nodeId: string; item: SystemPrompt }) => {
@@ -232,6 +317,15 @@ watch(
   { immediate: true },
 )
 
+watch(
+  [visibleTreeData, selectedId],
+  () => {
+    if (loaded.value) {
+      void syncCurrentTreeNode()
+    }
+  },
+)
+
 onMounted(load)
 
 onBeforeUnmount(() => {
@@ -295,7 +389,12 @@ defineExpose({
             </el-tooltip>
           </div>
         </div>
-        <div class="prompt-manager__tree-scroll">
+        <div
+          ref="treeScrollRef"
+          class="prompt-manager__tree-scroll"
+          @focusin="handleTreeFocusIn"
+          @keydown="handleTreeKeydown"
+        >
           <el-tree
             ref="tree"
             :data="visibleTreeData"

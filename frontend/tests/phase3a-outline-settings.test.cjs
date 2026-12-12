@@ -201,14 +201,47 @@ test('ConversationPanel 距底超过 80px 暂停自动跟底并显示回到底�
     await flush()
     assert.equal(scrollCalls.length, 0)
 
-    // 点击回到底部：恢复跟底、隐藏按钮并平滑滚底
+    // 点击回到底部：平滑滚动中间帧触发 scroll（仍距底 >80px）不闪回按钮也不关闭 autoFollow
+    let smoothTarget = null
+    fakeContainer.scrollTop = 100
+    fakeContainer.scrollTo = (opts) => {
+      scrollCalls.push(opts)
+      smoothTarget = opts
+    }
+    state.handleScroll()
+    assert.equal(state.showScrollToBottom.value, true)
+    assert.equal(state.autoFollow.value, false)
+
     await state.jumpToBottom()
     assert.equal(state.autoFollow.value, true)
     assert.equal(state.showScrollToBottom.value, false)
     assert.equal(scrollCalls.length, 1)
-    assert.equal(scrollCalls[0].behavior, 'smooth')
+    assert.equal(smoothTarget.behavior, 'smooth')
+
+    // 模拟平滑滚动向下经过中间位置（scrollTop 从 100 -> 350，距底仍 450px > 80px）
+    fakeContainer.scrollTop = 350
+    state.handleScroll()
+    assert.equal(state.autoFollow.value, true)
+    assert.equal(state.showScrollToBottom.value, false)
+
+    // 途中用户主动向上滚（350 -> 260）：立刻取消自动回底并恢复按钮
+    fakeContainer.scrollTop = 260
+    state.handleScroll()
+    assert.equal(state.autoFollow.value, false)
+    assert.equal(state.showScrollToBottom.value, true)
+
+    // 再次点击回到底部并到达底部：清理状态并保持跟底
+    await state.jumpToBottom()
+    fakeContainer.scrollTop = 780
+    state.handleScroll()
+    assert.equal(state.autoFollow.value, true)
+    assert.equal(state.showScrollToBottom.value, false)
 
     // 再次到达底部 80px 边界：继续跟底
+    fakeContainer.scrollTo = (opts) => {
+      scrollCalls.push(opts)
+      fakeContainer.scrollTop = opts.top
+    }
     fakeContainer.scrollTop = 720
     state.handleScroll()
     assert.equal(state.autoFollow.value, true)
@@ -415,6 +448,12 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     assert.equal(route.query.tab, undefined)
     assert.equal(route.query.project_id, '2')
 
+    // 路由外部切换到 ?tab=characters 时，移动端面板也切到 outline 以便直接看到目标页签
+    route.query = { project_id: '2', tab: 'characters' }
+    await flush()
+    assert.equal(state.activeOutlineTab.value, 'characters')
+    assert.equal(state.mobilePane.value, 'outline')
+
     // 缺失 LLM 配置时标记 llmConfigMissing 并禁用发送
     llmResponse = { active_config_id: null, items: [] }
     await state.checkLlmConfig()
@@ -437,6 +476,25 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
   assert.equal(settingsUi.parseSettingsTab('api'), 'api')
   assert.equal(settingsUi.parseSettingsTab('review-rules'), 'review-rules')
   assert.equal(settingsUi.parseSettingsTab('bad'), 'general')
+
+  // OpenAI 兼容生图工具缺名称时返回 emptyTool 而非 ComfyUI 的 emptyWorkflow
+  const missingOpenAiName = settingsUi.validateImageToolForm({
+    name: '',
+    provider: 'openai_images_compatible',
+    workflow_json: '',
+    positiveNodeId: '',
+    positiveInputName: '',
+    seedNodeId: '',
+    seedInputName: '',
+    api_base_url: 'https://api.example.com/v1',
+    model: 'gpt-image-1',
+    extra_body_json: '',
+    capabilities_json: '{}',
+    bindings_json: '{}',
+    bindingsJsonEdited: false,
+  })
+  assert.equal(missingOpenAiName?.field, 'name')
+  assert.equal(missingOpenAiName?.messageKey, 'imageGeneration.errors.emptyTool')
 
   const warnings = []
   const errors = []
@@ -502,7 +560,13 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
     assert.equal(savedMissingNode, false)
     assert.ok(state.workflowAdvancedSections.value.includes('node-mapping'))
     assert.deepEqual(focused, ['positiveNodeId'])
+    assert.equal(state.invalidFieldKey.value, 'positiveNodeId')
     assert.equal(warnings.at(-1), 'imageGeneration.workflows.nodeMappingRequired')
+
+    // 修正报错字段后自动清除 aria-invalid 标记
+    state.workflowForm.positiveNodeId = '6'
+    await flush()
+    assert.equal(state.invalidFieldKey.value, null)
 
     // OpenAI 工具 extra_body_json 非法且 provider-options 折叠：自动展开 provider-options 并聚焦 extra_body_json
     state.workflowAdvancedSections.value = []
@@ -584,6 +648,35 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
 
     const writerNode = state.allNodes.value.find((n) => n.id === 'task-script_writer')
     state.handleCurrentChange(writerNode)
+    assert.equal(state.selectedId.value, 'task-script_writer')
+
+    // 键盘焦点移动到其他叶节点（ArrowUp/ArrowDown）通过 handleTreeFocusIn 同步 setCurrentKey 与编辑区
+    const setCurrentKeyCalls = []
+    let folderExpanded = true
+    const folderNodeMock = {
+      get expanded() { return folderExpanded },
+      collapse() { folderExpanded = false },
+      expand() { folderExpanded = true },
+    }
+    state.tree.value = {
+      setCurrentKey: (id) => setCurrentKeyCalls.push(id),
+      getNode: (id) => (id === 'tasks' ? folderNodeMock : null),
+    }
+    const outlineTreeItem = { dataset: { key: 'task-outline_conversation' }, closest() { return this } }
+    state.handleTreeFocusIn({ target: outlineTreeItem })
+    assert.equal(state.selectedId.value, 'task-outline_conversation')
+    assert.deepEqual(setCurrentKeyCalls, ['task-outline_conversation'])
+
+    // 键盘 Enter/Space 在目录节点上切换展开折叠，在叶节点上选中节点
+    let prevented = false
+    const tasksTreeItem = { dataset: { key: 'tasks' }, closest() { return this } }
+    state.handleTreeKeydown({ key: 'Enter', target: tasksTreeItem, preventDefault() { prevented = true } })
+    assert.equal(prevented, true)
+    assert.equal(folderExpanded, false)
+    state.handleTreeKeydown({ key: ' ', target: tasksTreeItem, preventDefault() {} })
+    assert.equal(folderExpanded, true)
+    const writerTreeItem = { dataset: { key: 'task-script_writer' }, closest() { return this } }
+    state.handleTreeKeydown({ key: 'Enter', target: writerTreeItem, preventDefault() {} })
     assert.equal(state.selectedId.value, 'task-script_writer')
 
     // 编辑草稿触发脏态 -> saveAll 批量落库 -> 恢复干净
@@ -739,8 +832,14 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
       query: { tab: 'api', return_to: '/outline?project_id=3' },
     })
 
-    // API 页签：LLM 表单 + Jev 连接同时未保存 -> 计数为 2；确认切换则丢弃并切页
+    // API 页签：LLM 表单存在未保存修改时点击「激活配置」，只同步列表状态而不覆盖未保存表单
     state.form.name = 'DeepSeek 改名'
+    assert.equal(state.llmFormDirty.value, true)
+    await state.activateSelectedConfig()
+    assert.equal(state.form.name, 'DeepSeek 改名')
+    assert.equal(state.llmFormDirty.value, true)
+
+    // API 页签：LLM 表单 + Jev 连接同时未保存 -> 计数为 2；确认切换则丢弃并切页
     state.jevConnectionDirty.value = true
     assert.equal(state.unsavedChangeCount.value, 2)
     confirmResult = true

@@ -516,7 +516,12 @@ onBeforeUnmount(() => {
 watch(
   () => route.query.tab,
   (rawTab) => {
-    activeOutlineTab.value = parseOutlineTab(rawTab)
+    const parsed = parseOutlineTab(rawTab)
+    activeOutlineTab.value = parsed
+    const explicitTab = Array.isArray(rawTab) ? rawTab[0] : rawTab
+    if (explicitTab === 'characters' || explicitTab === 'versions') {
+      mobilePane.value = 'outline'
+    }
   },
 )
 
@@ -701,13 +706,12 @@ watch(routeProjectId, (nextProjectId) => {
 </template>
 
 <style scoped>
-/* 纯 CSS 锁高工作台：占据顶栏下剩余视口，左右双栏各自内部滚动。 */
+/* 纯 CSS 锁高工作台：常态占据顶栏下剩余视口、双栏各自内部滚动；顶部横幅叠加时保留最低可用高度不压塌聊天区。 */
 .outline-page {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  height: calc(100dvh - var(--topbar-height) - 40px);
-  min-height: 540px;
+  min-height: calc(100dvh - var(--topbar-height) - 40px);
   min-width: 0;
 }
 
@@ -769,15 +773,22 @@ watch(routeProjectId, (nextProjectId) => {
   display: grid;
   grid-template-columns: minmax(0, 52fr) minmax(0, 48fr);
   gap: 16px;
-  flex: 1;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: 460px;
 }
 
 .outline-workspace__chat-col,
 .outline-workspace__outline-col {
+  position: relative;
   min-width: 0;
   min-height: 0;
-  height: 100%;
+}
+
+/* 子面板以绝对定位贴满网格单元格，避免长对话或长大纲撑破锁高视口，同时保留 min-height 兜底。 */
+.outline-workspace__chat-col > :deep(*),
+.outline-workspace__outline-col > :deep(*) {
+  position: absolute;
+  inset: 0;
 }
 
 .outline-workspace__empty {
@@ -792,8 +803,7 @@ watch(routeProjectId, (nextProjectId) => {
 
 @media (max-width: 1023.98px) {
   .outline-page {
-    height: calc(100dvh - var(--topbar-height) - 32px);
-    min-height: 500px;
+    min-height: calc(100dvh - var(--topbar-height) - 32px);
   }
 
   .outline-mobile-tabs {
@@ -802,6 +812,7 @@ watch(routeProjectId, (nextProjectId) => {
 
   .outline-workspace {
     grid-template-columns: minmax(0, 1fr);
+    min-height: 440px;
   }
 
   .outline-workspace--pane-chat .outline-workspace__outline-col,
@@ -812,9 +823,12 @@ watch(routeProjectId, (nextProjectId) => {
 
 @media (max-width: 767.98px) {
   .outline-page {
-    height: calc(100dvh - var(--topbar-height) - 24px);
-    min-height: 460px;
+    min-height: calc(100dvh - var(--topbar-height) - 24px);
     gap: 10px;
+  }
+
+  .outline-workspace {
+    min-height: 400px;
   }
 }
 </style>
