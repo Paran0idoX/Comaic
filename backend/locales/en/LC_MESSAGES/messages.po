@@ -360,4 +360,4 @@ msgid "storage.invalid_image"
 msgstr "Unsupported or corrupted image file. Only PNG, JPEG, and WebP are supported."
 
 msgid "storage.image_too_large"
-msgstr "Image file exceeds the 25 MB size limit."
+msgstr "Image exceeds the file size or resolution limit (max 25 MB, 16384 px per side)."

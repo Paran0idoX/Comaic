@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.db.session import init_db, session_scope
@@ -65,30 +66,43 @@ def collect_unreferenced_objects(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> GCResult:
-    """清理未被引用的过期 StoredObject（先删存储对象，再删元数据行）。"""
+    """逐条事务化清理未被引用的过期 StoredObject，避免并发新增引用时误删底层对象。"""
 
     current_time = now or utc_now()
     cutoff = current_time - timedelta(hours=max(0.0, float(min_age_hours)))
     referenced = referenced_object_ids(session)
 
     all_objects = list(session.scalars(select(StoredObject).order_by(StoredObject.id)).all())
-    known_keys = {obj.key for obj in all_objects}
-    result = GCResult(scanned=len(all_objects), dry_run=dry_run)
+    snapshots = [(int(obj.id), obj.key, obj.created_at) for obj in all_objects]
+    known_keys = {key for _, key, _ in snapshots}
+    result = GCResult(scanned=len(snapshots), dry_run=dry_run)
 
-    for obj in all_objects:
-        if obj.id in referenced:
+    for obj_id, obj_key, created_at in snapshots:
+        if obj_id in referenced:
             continue
-        if obj.created_at > cutoff:
+        if created_at > cutoff:
             continue
-        result.candidates.append(obj.key)
-        if not dry_run:
-            store.delete(obj.key)
-            session.delete(obj)
-            result.deleted_objects.append(obj.key)
-            result.deleted_rows += 1
-
-    if not dry_run and result.deleted_rows > 0:
-        session.commit()
+        result.candidates.append(obj_key)
+        if dry_run:
+            continue
+        current = session.get(StoredObject, obj_id)
+        if current is None:
+            continue
+        try:
+            # 先在独立事务中删除元数据并 flush：若并发上传已挂接外键引用，ON DELETE RESTRICT 会在此拦截，
+            # 绝不误删底层对象；同时 flush 后数据库持有写锁，避免删文件期间被并发事务再次挂接。
+            session.delete(current)
+            session.flush()
+            store.delete(obj_key)
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            continue
+        except Exception:
+            session.rollback()
+            raise
+        result.deleted_objects.append(obj_key)
+        result.deleted_rows += 1
 
     # 额外报告存储中未被 DB 登记的孤儿对象键（例如事务回滚后残留）。
     for key in store.iter_keys():

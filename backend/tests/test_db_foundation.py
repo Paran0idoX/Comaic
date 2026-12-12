@@ -97,3 +97,23 @@ def test_llm_factory_reads_from_passed_repository_only(db_session) -> None:
     assert snapshot.provider == LLMProvider.DEEPSEEK
     assert snapshot.api_key is None
     assert repo.list_llm_configs() == []
+
+
+def test_reset_engine_rebinds_default_session_factory(tmp_path: Path, monkeypatch) -> None:
+    from backend.db.engine import get_engine, reset_engine
+
+    monkeypatch.setenv("DATABASE_URL", sqlite_url_for_path(tmp_path / "first.sqlite3"))
+    reset_engine()
+    try:
+        first_factory = get_session_factory()
+        first_engine = get_engine()
+        assert first_factory.kw["bind"] is first_engine
+
+        monkeypatch.setenv("DATABASE_URL", sqlite_url_for_path(tmp_path / "second.sqlite3"))
+        reset_engine()
+        second_factory = get_session_factory()
+        second_engine = get_engine()
+        assert second_engine is not first_engine
+        assert second_factory.kw["bind"] is second_engine
+    finally:
+        reset_engine()

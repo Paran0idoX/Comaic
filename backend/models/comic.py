@@ -6,7 +6,6 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
-    Enum as SqlEnum,
     Float,
     ForeignKey,
     Integer,
@@ -18,7 +17,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.db.base import Base
-from backend.db.types import JSONType
+from backend.db.types import JSONType, enum_column as db_enum_column
 from backend.models.enums import (
     ApprovalStatus,
     CharacterVisualType,
@@ -52,15 +51,7 @@ from backend.models.time import AwareUTCDateTime, utc_now
 def enum_column(enum_type: type[Enum], **kwargs):
     """创建枚举字段，并把枚举的 value 存到数据库中。"""
 
-    return mapped_column(
-        SqlEnum(
-            enum_type,
-            # 默认会存枚举名；这里显式存 value，数据库内容更直观。
-            values_callable=lambda enum_cls: [item.value for item in enum_cls],
-            native_enum=False,
-        ),
-        **kwargs,
-    )
+    return mapped_column(db_enum_column(enum_type), **kwargs)
 
 
 class TimestampMixin:
@@ -238,8 +229,8 @@ class JevConfig(TimestampMixin, Base):
 
     __tablename__ = "jev_config"
     __table_args__ = (
-        CheckConstraint("id = 1", name="ck_jev_config_singleton"),
-        CheckConstraint("pass_threshold >= 0 AND pass_threshold <= 1", name="ck_jev_pass_threshold"),
+        CheckConstraint("id = 1", name="singleton"),
+        CheckConstraint("pass_threshold >= 0 AND pass_threshold <= 1", name="pass_threshold"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)

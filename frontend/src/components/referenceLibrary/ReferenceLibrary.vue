@@ -257,7 +257,6 @@ const applyLocation = () => {
   const characterId = Number(route.query.character_id)
   const subjectId = Number(route.query.reference_subject_id)
   const requestedTaskId = Number(route.query.reference_task_id)
-  const requestedSceneVersionId = Number(route.query.scene_visual_version_id)
   const requestedOutfitId = route.query.reference_outfit_id == null ? -1 : Number(route.query.reference_outfit_id)
   if (subjectId > 0) {
     const subject = subjects.value.find(item => item.id === subjectId)

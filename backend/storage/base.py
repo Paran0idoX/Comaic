@@ -50,11 +50,11 @@ def validate_object_key(key: str) -> str:
 
 
 def validate_object_prefix(prefix: str) -> str:
-    """校验列举前缀；空前缀表示列举全部对象。"""
+    """校验列举前缀；空前缀表示列举全部对象，末尾最多允许一个斜杠。"""
 
     if not prefix:
         return ""
-    stripped = prefix.rstrip("/")
+    stripped = prefix[:-1] if prefix.endswith("/") else prefix
     if not stripped:
         raise InvalidObjectKeyError(f"Object prefix is invalid: {prefix!r}")
     validate_object_key(stripped)

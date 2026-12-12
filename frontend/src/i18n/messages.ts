@@ -1671,7 +1671,7 @@ export const messages = {
       storage: {
         object_not_found: '图片对象不存在。',
         invalid_image: '图片格式不受支持或文件已损坏，仅支持 PNG、JPEG、WebP。',
-        image_too_large: '图片文件超过 25 MB 上限。',
+        image_too_large: '图片超过大小或分辨率上限（最大 25 MB，单边不超过 16384 px）。',
       },
       visual_settings: {
         config_not_found: '视觉配置不存在。',
@@ -3465,7 +3465,7 @@ export const messages = {
       storage: {
         object_not_found: 'Stored object not found.',
         invalid_image: 'Unsupported or corrupted image file. Only PNG, JPEG, and WebP are supported.',
-        image_too_large: 'Image file exceeds the 25 MB size limit.',
+        image_too_large: 'Image exceeds the file size or resolution limit (max 25 MB, 16384 px per side).',
       },
       visual_settings: {
         config_not_found: 'Visual configuration not found.',

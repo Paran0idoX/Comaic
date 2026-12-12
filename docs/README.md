@@ -8,7 +8,7 @@
 
 | 文档 | 适用场景 | 核心内容 |
 | --- | --- | --- |
-| [`architecture-map.md`](./architecture-map.md) | 定位文件、新增模块、排查后台任务或历史兼容 | 仓库目录全景、6 大业务域代码地图、4 个 Runtime 生命周期、历史兼容边界清单 |
+| [`architecture-map.md`](./architecture-map.md) | 定位文件、新增模块、排查后台任务 | 仓库目录全景、6 大业务域代码地图、4 个 Runtime 生命周期 |
 | [`database-and-migrations.md`](./database-and-migrations.md) | 修改 ORM、新增字段/枚举、编写 Alembic 迁移 | 数据表分组总览、方言可移植 `JSONType` 与外键约束、Alembic 迁移步骤与验收要点 |
 | [`storage.md`](./storage.md) | 修改图片上传、对象存储后端、对象访问接口或 GC | `ObjectStore` 协议、本地/内存实现、内容寻址入库、`/api/objects/{id}/content` 与孤儿回收 |
 | [`frontend-and-api.md`](./frontend-and-api.md) | 改接口、SSE 流、错误码、前端页面、状态或文案 | 前端目录与路由、`KeepAlive` 约定、HTTP/SSE 契约、统一错误码与 i18n 流程 |

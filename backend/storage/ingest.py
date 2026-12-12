@@ -17,6 +17,8 @@ from backend.storage.base import ObjectStore
 from backend.storage.factory import get_object_store
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_DIMENSION = 16384
+MAX_IMAGE_PIXELS = 64_000_000
 ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
     "PNG": ("image/png", "png"),
     "JPEG": ("image/jpeg", "jpg"),
@@ -49,12 +51,23 @@ def validate_image_bytes(content: bytes) -> tuple[str, str, int, int, str]:
             fmt = (probe.format or "").upper()
             if fmt not in ALLOWED_IMAGE_FORMATS:
                 raise AppError("storage.invalid_image", status_code=422)
+            width, height = probe.size
+            if width <= 0 or height <= 0:
+                raise AppError("storage.invalid_image", status_code=422)
+            if (
+                width > MAX_IMAGE_DIMENSION
+                or height > MAX_IMAGE_DIMENSION
+                or width * height > MAX_IMAGE_PIXELS
+            ):
+                raise AppError("storage.image_too_large", status_code=413)
             probe.verify()
         with Image.open(io.BytesIO(content)) as decoded:
             decoded.load()
             width, height = decoded.size
     except AppError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise AppError("storage.image_too_large", status_code=413) from exc
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise AppError("storage.invalid_image", status_code=422) from exc
 

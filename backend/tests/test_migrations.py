@@ -180,3 +180,73 @@ def test_direct_alembic_invocation_still_configures_logging(tmp_path: Path) -> N
         tmp_path / "cli-logging.sqlite3",
     )
     assert "Running upgrade" in result.stderr
+
+
+def test_initial_migration_postgresql_ddl_creates_and_drops_circular_fks_in_order() -> None:
+    """离线生成 PostgreSQL DDL 验证循环外键在双方建表后显式创建，回滚时先删约束再删表。"""
+
+    code = """
+import contextlib, io
+from alembic import command
+from alembic.config import Config
+
+up_buf = io.StringIO()
+with contextlib.redirect_stdout(up_buf):
+    cfg = Config('alembic.ini')
+    cfg.attributes['configure_logging'] = False
+    cfg.set_main_option('sqlalchemy.url', 'postgresql://user:pass@localhost/comaic')
+    command.upgrade(cfg, 'head', sql=True)
+up_sql = up_buf.getvalue()
+
+assert 'CONSTRAINT ck_jev_config_singleton CHECK' in up_sql
+assert 'CONSTRAINT ck_jev_config_pass_threshold CHECK' in up_sql
+assert 'ck_jev_config_ck_jev_config_' not in up_sql
+
+pos_svv = up_sql.index('CREATE TABLE scene_visual_version')
+pos_fk_scene = up_sql.index('ADD CONSTRAINT fk_script_scene_selected_visual_version_id FOREIGN KEY')
+assert pos_fk_scene > pos_svv
+
+pos_img = up_sql.index('CREATE TABLE comic_image')
+pos_fk_page = up_sql.index('ADD CONSTRAINT fk_comic_page_selected_image_id FOREIGN KEY')
+assert pos_fk_page > pos_img
+
+down_buf = io.StringIO()
+with contextlib.redirect_stdout(down_buf):
+    cfg2 = Config('alembic.ini')
+    cfg2.attributes['configure_logging'] = False
+    cfg2.set_main_option('sqlalchemy.url', 'postgresql://user:pass@localhost/comaic')
+    command.downgrade(cfg2, 'head:base', sql=True)
+down_sql = down_buf.getvalue()
+
+assert down_sql.index('DROP CONSTRAINT fk_comic_page_selected_image_id') < down_sql.index('DROP TABLE comic_image')
+assert down_sql.index('DROP CONSTRAINT fk_script_scene_selected_visual_version_id') < down_sql.index('DROP TABLE scene_visual_version')
+"""
+    _run_python(code, ROOT / ".codex-artifacts" / "unused-pg-offline.sqlite3")
+
+
+def test_alembic_env_respects_explicit_sqlalchemy_url_after_engine_init(tmp_path: Path) -> None:
+    """即使进程已初始化默认 Engine，显式设置 sqlalchemy.url 时 env.py 也必须迁移目标库而非误写旧库。"""
+
+    db_a = tmp_path / "default_a.sqlite3"
+    db_b = tmp_path / "target_b.sqlite3"
+    code = f"""
+from pathlib import Path
+from alembic import command
+from alembic.config import Config
+from backend.config import sqlite_url_for_path
+from backend.db.engine import reset_engine
+from backend.db.session import configure_database
+
+configure_database(sqlite_url_for_path(Path({str(db_a)!r})))
+try:
+    cfg = Config('alembic.ini')
+    cfg.attributes['configure_logging'] = False
+    cfg.set_main_option('sqlalchemy.url', sqlite_url_for_path(Path({str(db_b)!r})))
+    command.upgrade(cfg, 'head')
+    command.check(cfg)
+finally:
+    reset_engine()
+"""
+    _run_python(code, db_a)
+    assert db_b.exists() and db_b.stat().st_size > 0
+    assert not db_a.exists()

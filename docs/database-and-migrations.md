@@ -49,7 +49,7 @@
 ## 2. 可移植类型、枚举、外键与时间约定
 
 - **可移植 `JSONType`**：所有结构化 JSON 列统一使用 [`backend/db/types.py`](../backend/db/types.py) 的 `JSONType`（SQLite 用 `JSON`，PostgreSQL 自动切换为 `JSONB`），列命名不再带 `_json` 后缀。更新 JSON 字段时必须重新赋值（或 `deepcopy`），避免就地修改导致 SQLAlchemy 脏检查漏写。
-- **显式外键 `ondelete` 策略**：每条 `ForeignKey` 必须明确声明 `CASCADE`（归属父级）、`SET NULL`（可选关联）或 `RESTRICT`（如 `stored_object.id` 与被引用中的 `image_generation_tool_preset.id`）。存在循环引用的可选外键（如 `comic_page.selected_image_id`、`script_scene.selected_visual_version_id`）使用 `use_alter=True` 与显式约束名，避免 Alembic 建表循环警告。
+- **显式外键 `ondelete` 策略**：每条 `ForeignKey` 必须明确声明 `CASCADE`（归属父级）、`SET NULL`（可选关联）或 `RESTRICT`（如 `stored_object.id` 与被引用中的 `image_generation_tool_preset.id`）。存在循环引用的可选外键（如 `comic_page.selected_image_id`、`script_scene.selected_visual_version_id`）在 ORM 中使用 `use_alter=True` 与显式约束名，并在迁移脚本中于双方建表完成后通过 `batch_alter_table().create_foreign_key(...)` 显式补建、`downgrade()` 时先移除，确保 SQLite 与 PostgreSQL 均可合法执行且约束实际落库。
 - **枚举**：所有固定可选值（状态、类型、来源、Provider、内置规则、上下文类别等）统一放在 [`backend/models/enums.py`](../backend/models/enums.py)，ORM 字段使用 SQLAlchemy `Enum` 持久化 `.value`，业务代码中一律使用枚举成员而非裸字符串。
 - **时间**：统一通过 [`backend/models/time.py`](../backend/models/time.py) 处理，数据库中以 UTC ISO8601 字符串（带 `+00:00`）存储，由前端转换到本地时区展示。
 
@@ -59,8 +59,8 @@
 
 ### 改动表结构时的必做步骤
 
-1. **禁止只改 ORM 不写迁移**：凡在 `backend/models/comic.py` 新增表、列、索引或修改约束，必须在 `backend/migrations/versions/` 新增顺序编号的迁移脚本（如 `0016_<short_topic>.py`），并正确设置 `down_revision` 指向当前 head。
-2. **遵循 SQLite Batch 变更**：[`backend/migrations/env.py`](../backend/migrations/env.py) 已开启 `render_as_batch=True` 且通过 `compare_type` 将 SQLite 的 `VARCHAR` 与 `sa.Enum` 视为兼容。在 `upgrade()` / `downgrade()` 中涉及删除列、修改列类型或约束时，必须使用 `with op.batch_alter_table(...) as batch:`。
+1. **禁止只改 ORM 不写迁移**：凡在 `backend/models/comic.py` 新增表、列、索引或修改约束，必须在 `backend/migrations/versions/` 新增顺序编号的迁移脚本（如 `0002_<short_topic>.py`；当前架构重构完成冻结基线前统一更新 `0001_initial.py`），并正确设置 `down_revision` 指向当前 head。
+2. **遵循方言隔离与 SQLite Batch 变更**：[`backend/migrations/env.py`](../backend/migrations/env.py) 仅在 SQLite 下开启 `render_as_batch=True`（PostgreSQL 等标准关系库直接走 `ALTER TABLE`），并通过 `compare_type` 将 SQLite 的 `VARCHAR` 与 `sa.Enum` 视为兼容。在 `upgrade()` / `downgrade()` 中涉及删除列、修改列类型或约束时，必须使用 `with op.batch_alter_table(...) as batch:`。
 3. **保留历史数据语义**：数据回填或默认字段初始化应幂等，不破坏已有项目、已冻结快照或历史记录（例如新增字段优先 `nullable=True` 或显式给出安全默认值）。
 4. **验证两条路径**：
    - **空库建表**：指向 `.codex-artifacts/` 下全新 SQLite 路径运行 `init_db()`，确认迁移能从空库升至 `head` 且 ORM metadata 与库结构一致。

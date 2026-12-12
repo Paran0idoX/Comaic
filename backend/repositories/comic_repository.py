@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession, defer, selectinload
 
 from backend.i18n.errors import AppError
@@ -1501,7 +1502,11 @@ class ComicRepository:
         if in_use:
             raise AppError("image_generation.tool_in_use", status_code=409)
         self.session.delete(preset)
-        self.session.commit()
+        try:
+            self.session.commit()
+        except IntegrityError as exc:
+            self.session.rollback()
+            raise AppError("image_generation.tool_in_use", status_code=409) from exc
 
     def _clear_default_image_generation_tool_presets(
         self,

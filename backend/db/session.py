@@ -28,11 +28,12 @@ def create_session_factory(engine: Engine | None = None) -> sessionmaker[Session
 
 
 def get_session_factory() -> sessionmaker[Session]:
-    """返回当前生效的 Session 工厂；FastAPI 流式接口可通过 Depends 覆写它。"""
+    """返回当前生效的 Session 工厂；若默认 Engine 被重置或切换则自动重建绑定。"""
 
     global _session_factory
-    if _session_factory is None:
-        _session_factory = create_session_factory(get_engine())
+    active_engine = get_engine()
+    if _session_factory is None or _session_factory.kw.get("bind") is not active_engine:
+        _session_factory = create_session_factory(active_engine)
     return _session_factory
 
 

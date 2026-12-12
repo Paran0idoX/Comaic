@@ -27,7 +27,7 @@
 
 | 你要修改的内容 | 必读专题文档 |
 | --- | --- |
-| 定位模块文件、新增目录、后台 Runtime、历史兼容边界 | [`docs/architecture-map.md`](docs/architecture-map.md) |
+| 定位模块文件、新增目录、后台 Runtime | [`docs/architecture-map.md`](docs/architecture-map.md) |
 | 修改 ORM 模型、新增字段/枚举、编写 Alembic 迁移 | [`docs/database-and-migrations.md`](docs/database-and-migrations.md) |
 | 修改图片存储、上传校验、对象访问接口或 GC | [`docs/storage.md`](docs/storage.md) |
 | 修改 API、SSE、错误码、i18n、Vue 页面或 Pinia 状态 | [`docs/frontend-and-api.md`](docs/frontend-and-api.md) |
@@ -40,7 +40,7 @@
 
 **文档不是一次性产物，必须随项目开发持续同步更新。** 任何代码变更在结束前都应核对以下触发条件：
 
-1. **改架构/新模块/新 Runtime/废弃旧功能** → 同步更新 [`docs/architecture-map.md`](docs/architecture-map.md)（包含历史兼容边界清单）。
+1. **改架构/新模块/新 Runtime/废弃旧功能** → 同步更新 [`docs/architecture-map.md`](docs/architecture-map.md)。
 2. **改 ORM 表/列/关系/Alembic 迁移约定** → 同步更新 [`docs/database-and-migrations.md`](docs/database-and-migrations.md)。
 3. **改路由契约/SSE 事件/错误格式/前端状态与 `KeepAlive`/i18n 流程** → 同步更新 [`docs/frontend-and-api.md`](docs/frontend-and-api.md)。
 4. **改业务规则/状态流转/Prompt 协议/并发配额/选图或出图不变量** → 同步更新对应 `docs/domains/*.md`，**不要把细碎业务补丁直接堆回 `AGENTS.md`**。
@@ -96,6 +96,6 @@ npm run lint
 
 1. 动工前先查 `git status --short --ignore-submodules`，确认工作区已有改动。
 2. 先读本文件 + 对应 `docs/` 专题 + 目标源码，不要根据文件名猜测实现。
-3. 保持改动聚焦，避免顺手重构无关模块，严守 [`docs/architecture-map.md`](docs/architecture-map.md) 中的历史兼容边界。
+3. 保持改动聚焦，避免顺手重构无关模块，遵循 [`docs/architecture-map.md`](docs/architecture-map.md) 的模块分层边界。
 4. 完成后按 [`docs/testing-and-verification.md`](docs/testing-and-verification.md) 运行对应离线验证；若环境受限无法运行，明确说明原因。
 5. 结束前检查本次改动是否触发「文档维护约定」，同步更新受影响文档后再收尾。

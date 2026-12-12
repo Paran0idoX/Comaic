@@ -12,7 +12,7 @@ Comaic 将所有持久化二进制产物（漫画生成图 `comic_image`、独�
 | `local.py` | `LocalObjectStore`（MVP 默认后端）：路径逃逸与软链接逃逸校验、临时文件 `fsync` + `os.replace` 原子写、幂等删除与零拷贝 `materialize()` |
 | `memory.py` | `InMemoryObjectStore`：线程安全内存实现，供单测和 `url_for()` 307 跳转测试使用 |
 | `factory.py` | 根据 [`backend/config.py`](../backend/config.py) 的 `Settings` 创建/缓存单例 `get_object_store()`，支持测试注入 `configure_object_store()` / `reset_object_store()` |
-| `ingest.py` | `ImageIngestService`：统一图片校验（25 MB 上限、PNG/JPEG/WebP 白名单、PIL `verify()` + `load()` 解码验证）、内容寻址键生成与 `stored_object` 去重登记 |
+| `ingest.py` | `ImageIngestService`：统一图片校验（25 MB 大小上限、单边 16384 px / 64M 像素分辨率上限、防解压炸弹、PNG/JPEG/WebP 白名单、PIL `verify()` + `load()` 解码验证）、内容寻址键生成与 `stored_object` 去重登记 |
 | `gc.py` | `collect_unreferenced_objects()` 与命令行入口 `python -m backend.storage.gc` |
 
 环境变量（配置于 [`backend/.env.example`](../backend/.env.example)）：
@@ -40,7 +40,7 @@ Comaic 将所有持久化二进制产物（漫画生成图 `comic_image`、独�
 - 路由定义于 [`backend/api/objects.py`](../backend/api/objects.py)：`GET /api/objects/{object_id}/content`。
 - 所有业务响应仅返回 `object_id` 与 `object_url`（由 `object_url(object_id)` 生成为 `/api/objects/{object_id}/content`），不再暴露 `local_path` 或业务域专属的 `/file` 路由。
 - 访问行为：
-  - 若 `store.url_for(key, expires_seconds=...)` 返回预签名 URL，返回 `307 Temporary Redirect` 跳转至外部地址；
+  - 若 `store.url_for(key, expires_in=...)` 返回预签名 URL，返回 `307 Temporary Redirect` 跳转至外部地址；
   - 否则按 `stored_object.content_type` 以 `StreamingResponse` 流式输出，并附带 `X-Content-Type-Options: nosniff` 与 `Cache-Control: public, max-age=31536000, immutable`；
   - 记录不存在或底层对象缺失均返回 `404`（稳定错误码 `storage.object_not_found`）。
 - **上传路由注意**：图片上传接口 `POST /api/visual-settings/projects/{project_id}/assets/upload` 保持同步函数定义（`def`），由 FastAPI 自动放入线程池执行 PIL 解码与对象写入，避免阻塞事件循环。
@@ -58,7 +58,7 @@ Comaic 将所有持久化二进制产物（漫画生成图 `comic_image`、独�
 # 仅预览可回收的过期孤儿对象与未登记孤儿文件
 python -m backend.storage.gc --dry-run --min-age-hours 24
 
-# 执行实际回收（先删底层对象，再删 stored_object 记录）
+# 执行实际回收（逐条事务先删 stored_object 并 flush 验证外键 RESTRICT，再删底层对象并提交）
 python -m backend.storage.gc --min-age-hours 24
 ```
 

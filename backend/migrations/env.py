@@ -6,7 +6,7 @@ from sqlalchemy.engine import make_url
 
 from backend.config import get_settings
 from backend.db.base import Base
-from backend.db.engine import get_engine
+from backend.db.engine import create_db_engine
 from backend.db.types import JSONType
 import backend.models.comic  # noqa: F401 - 注册全部 ORM metadata
 
@@ -66,36 +66,47 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """复用应用或显式注入的 Engine，并只在 SQLite 下启用 batch 模式。"""
+    """优先复用显式注入的 Engine；否则按配置的 sqlalchemy.url 创建独立 Engine 并在结束后释放。"""
 
-    connectable = config.attributes.get("engine") or get_engine()
+    injected_engine = config.attributes.get("engine")
+    if injected_engine is not None:
+        connectable = injected_engine
+        owns_engine = False
+    else:
+        url = config.get_main_option("sqlalchemy.url") or get_settings().resolved_database_url
+        connectable = create_db_engine(url)
+        owns_engine = True
 
-    with connectable.connect() as connection:
-        is_sqlite = connection.dialect.name == "sqlite"
-        if is_sqlite:
-            # SQLite 只能在事务外修改 PRAGMA foreign_keys；直接走底层 DBAPI 避免触发 SQLAlchemy autobegin。
-            cursor = connection.connection.cursor()
-            try:
-                cursor.execute("PRAGMA foreign_keys=OFF")
-            finally:
-                cursor.close()
-        try:
-            context.configure(
-                connection=connection,
-                target_metadata=target_metadata,
-                compare_type=compare_type,
-                render_item=render_item,
-                render_as_batch=is_sqlite,
-            )
-            with context.begin_transaction():
-                context.run_migrations()
-        finally:
+    try:
+        with connectable.connect() as connection:
+            is_sqlite = connection.dialect.name == "sqlite"
             if is_sqlite:
+                # SQLite 只能在事务外修改 PRAGMA foreign_keys；直接走底层 DBAPI 避免触发 SQLAlchemy autobegin。
                 cursor = connection.connection.cursor()
                 try:
-                    cursor.execute("PRAGMA foreign_keys=ON")
+                    cursor.execute("PRAGMA foreign_keys=OFF")
                 finally:
                     cursor.close()
+            try:
+                context.configure(
+                    connection=connection,
+                    target_metadata=target_metadata,
+                    compare_type=compare_type,
+                    render_item=render_item,
+                    render_as_batch=is_sqlite,
+                )
+                with context.begin_transaction():
+                    context.run_migrations()
+            finally:
+                if is_sqlite:
+                    cursor = connection.connection.cursor()
+                    try:
+                        cursor.execute("PRAGMA foreign_keys=ON")
+                    finally:
+                        cursor.close()
+    finally:
+        if owns_engine:
+            connectable.dispose()
 
 
 if context.is_offline_mode():

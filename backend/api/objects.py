@@ -41,12 +41,6 @@ def get_object_content(
     if redirect_url:
         return RedirectResponse(url=redirect_url, status_code=307)
 
-    if not store.exists(stored.key):
-        raise http_exception(
-            AppError("storage.object_not_found", status_code=404),
-            request_locale(request),
-        )
-
     try:
         stream = store.open(stored.key)
     except ObjectNotFoundError as exc:
