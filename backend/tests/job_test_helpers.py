@@ -11,6 +11,8 @@ from backend.i18n.errors import app_error_from_exception
 from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.handlers.image_generation import ImageGenerationHandler
 from backend.jobs.handlers.image_spec_compile import ImageSpecCompileHandler
+from backend.jobs.handlers.script_generation import ScriptGenerationHandler
+from backend.jobs.handlers.script_review import ScriptReviewHandler
 from backend.jobs.models import BackgroundJob, JobEvent
 from backend.jobs.notifier import InMemoryEventNotifier
 from backend.jobs.registry import JobHandler, JobRunOutcome
@@ -182,3 +184,35 @@ async def compile_specs_via_job(
     service.repository.session.expire_all()
     refreshed = service.repository.get_image_spec_compilation(compilation.id)
     return refreshed, final_job, events
+
+
+async def run_script_generation_job(
+    session: Session,
+    job_id: int,
+    *,
+    cancel_token: asyncio.Event | None = None,
+) -> tuple[BackgroundJob, list[JobEvent]]:
+    """通过真实 ScriptGenerationHandler 执行已提交的脚本生成 Job。"""
+
+    return await run_submitted_job(
+        session,
+        job_id,
+        ScriptGenerationHandler(),
+        cancel_token=cancel_token,
+    )
+
+
+async def run_script_review_job(
+    session: Session,
+    job_id: int,
+    *,
+    cancel_token: asyncio.Event | None = None,
+) -> tuple[BackgroundJob, list[JobEvent]]:
+    """通过真实 ScriptReviewHandler 执行已提交的脚本复审 Job。"""
+
+    return await run_submitted_job(
+        session,
+        job_id,
+        ScriptReviewHandler(),
+        cancel_token=cancel_token,
+    )

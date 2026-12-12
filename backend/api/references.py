@@ -33,7 +33,7 @@ from backend.api.schemas.references import (
     ReferenceTaskResponse,
 )
 from backend.api.schemas.visual_settings import VisualAssetResponse
-from backend.api.scripts import SSE_HEADERS, sse_event
+from backend.api.sse import SSE_HEADERS, sse_event
 from backend.api.visual_settings import asset_response
 from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import http_exception, sse_error_payload

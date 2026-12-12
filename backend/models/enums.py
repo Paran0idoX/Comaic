@@ -114,6 +114,13 @@ class PageScriptReviewStatus(str, Enum):
     FAILED = "failed"
 
 
+class PageScriptSource(str, Enum):
+    """分页脚本来源：区分自动写作与人工编辑，防止继续生成覆盖人工修改。"""
+
+    GENERATED = "generated"
+    MANUAL = "manual"
+
+
 class ScriptSectionStatus(str, Enum):
     """分页脚本分段生成状态。"""
 

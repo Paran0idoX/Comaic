@@ -205,8 +205,13 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
 
     if (activity.kind === 'script' && ids.scriptTaskId) {
       const result = await getScriptTask(ids.scriptTaskId)
-      if (result.project_id !== ids.projectId) throw new Error('Project mismatch')
+      if (ids.projectId !== null && result.project_id !== ids.projectId) throw new Error('Project mismatch')
       task = result
+      enriched = {
+        projectId: result.project_id,
+        scriptTaskId: result.id,
+        route: `/scripts?project_id=${result.project_id}&script_task_id=${result.id}`,
+      }
     } else if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
       const result = await getReferenceTask(ids.referenceTaskId)
       if (ids.projectId !== null && result.project_id !== ids.projectId) throw new Error('Project mismatch')

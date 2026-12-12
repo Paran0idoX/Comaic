@@ -20,8 +20,8 @@ from backend.api.schemas.script import (
     GenerateSinglePageScriptRequest,
     ScriptPageListResponse,
     ScriptPageResponse,
+    ScriptTaskJobResponse,
     ScriptTaskResponse,
-    SinglePageScriptResponse,
 )
 
 __all__ = [
@@ -40,6 +40,6 @@ __all__ = [
     "GenerateSinglePageScriptRequest",
     "ScriptPageListResponse",
     "ScriptPageResponse",
+    "ScriptTaskJobResponse",
     "ScriptTaskResponse",
-    "SinglePageScriptResponse",
 ]

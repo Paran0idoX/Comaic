@@ -34,6 +34,7 @@ from backend.models.enums import (
     LLMProvider,
     OutlineVersionStatus,
     PageScriptReviewStatus,
+    PageScriptSource,
     ReferenceProfileKind,
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
@@ -742,6 +743,10 @@ class ComicPage(TimestampMixin, Base):
         ComicPageStatus,
         default=ComicPageStatus.DRAFT,
     )
+    script_source: Mapped[PageScriptSource] = enum_column(
+        PageScriptSource,
+        default=PageScriptSource.GENERATED,
+    )
     script_review_status: Mapped[PageScriptReviewStatus] = enum_column(
         PageScriptReviewStatus,
         default=PageScriptReviewStatus.UNREVIEWED,
@@ -1016,12 +1021,8 @@ class ScriptGenerationTask(TimestampMixin, Base):
     target_page_no: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     user_requirement: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     section_plan: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSONType, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # 只由当前进程真实执行中的任务刷新，重启后未刷新即会被识别为僵尸任务。
-    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(
-        AwareUTCDateTime(),
-        nullable=True,
-    )
 
     project: Mapped["ComicProject"] = relationship(back_populates="script_tasks")
     outline_version: Mapped[Optional["OutlineVersion"]] = relationship(

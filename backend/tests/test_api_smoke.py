@@ -104,6 +104,15 @@ async def smoke():
         }
         assert 'heartbeat_at' not in generation_task_columns
         assert 'error_code' in generation_task_columns
+        script_task_columns = {
+            item['name'] for item in inspector.get_columns('script_generation_task')
+        }
+        assert 'heartbeat_at' not in script_task_columns
+        assert 'error_code' in script_task_columns
+        comic_page_columns = {
+            item['name'] for item in inspector.get_columns('comic_page')
+        }
+        assert 'script_source' in comic_page_columns
 
 asyncio.run(smoke())
 """

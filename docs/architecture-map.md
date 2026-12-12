@@ -48,7 +48,7 @@ Comaic/
 | --- | --- | --- | --- | --- | --- |
 | **项目管理** | `projects.py` | `project_service.py` | `comic_repository.py` | — | `ProjectListView.vue` / `api/projects.ts`、`stores/projectContext.ts` |
 | **故事大纲与角色基准** | `outline.py` (`/api/outline`) | `outline_service.py` | `comic_repository.py` | `outline_agent.py`、`outline_update_agent.py`、`outline_character_agent.py` | `OutlineWorkspaceView.vue` / `api/outline.ts` |
-| **分页脚本与监督审查** | `scripts.py` (`/api/scripts`, `/api/projects`) | `script_service.py`、`script_review_rule_service.py`、`task_runtime.py` | `comic_repository.py`、`script_review_rule_repository.py` | `script_planning_agent.py`、`page_script_writer_agent.py`、`script_supervisor_agent.py`、`script_review_context.py`、`decision_clients/jev.py` | `ScriptWorkspaceView.vue` / `api/scripts.ts` |
+| **分页脚本与监督审查** | `scripts.py` (`/api/scripts`, `/api/projects`)、`serializers/scripts.py` | `script_service.py`、`script_review_rule_service.py`、`jobs/handlers/script_generation.py`、`jobs/handlers/script_review.py` | `comic_repository.py`、`script_review_rule_repository.py` | `script_planning_agent.py`、`page_script_writer_agent.py`、`script_supervisor_agent.py`、`script_review_context.py`、`decision_clients/jev.py` | `ScriptWorkspaceView.vue` / `api/scripts.ts`、`runs/scriptGeneration.ts` |
 | **画面设定与参考原图** | `visual_settings.py` (`/api/visual-settings`)、`references.py` (`/api/references`) | `visual_settings_service.py`、`references/`（`catalog.py`、`prompt_compiler.py`、`profiles.py`、`selection.py`、`generation_service.py`）、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`reference_render_size.py`、`jobs/handlers/reference_generation.py` | `visual_settings_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`reference_generation_repository.py` | `reference_visual_agent.py` | `VisualSettingsWorkspaceView.vue` / `api/visualSettings.ts`、`api/references.ts` |
 | **生图准备 (ImageSpec & 选图)** | `image_specs.py` (`/api/image-specs`) | `image_spec_service.py`、`image_spec_compilers.py`、`references/selection.py`、`reference_inputs.py`、`jobs/handlers/image_spec_compile.py` | `image_spec_repository.py` | `shot_planner_agent.py` | `ImageSpecWorkspaceView.vue` / `api/imageSpecs.ts`、`runs/imageSpecCompile.ts` |
 | **漫画出图与旁路评测** | `image_generation.py` (`/api/image-generation`)、`consistency_evaluation.py` (`/api/consistency-evaluations`) | `image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`consistency_evaluation_service.py`、`jobs/handlers/image_generation.py`、`jobs/handlers/consistency_evaluation.py` | `generation_repository.py`、`consistency_evaluation_repository.py` | `tools/comfyui_client.py`、`evaluation/` | `ImageGenerationWorkspaceView.vue` / `api/imageGeneration.ts`、`api/consistencyEvaluation.ts`、`runs/imageGeneration.ts`、`runs/consistencyEvaluation.ts` |
@@ -66,17 +66,15 @@ Comaic/
 
 ## 3. 应用生命周期与后台 Runtime
 
-[`backend/main.py`](../backend/main.py) 的 FastAPI `lifespan` 按顺序初始化数据库并启停 3 个后台组件：
+[`backend/main.py`](../backend/main.py) 的 FastAPI `lifespan` 按顺序初始化数据库并启停 2 个后台组件：
 
 1. **`JobRuntime` (`backend/jobs/runner.py`)**：
    - 统一后台任务执行框架，数据库表 `background_job` / `job_event` 为队列、互斥锁（`active_key` 唯一约束）与事件流的唯一事实源。
    - 按资源通道隔离运行 3 个 `LaneRunner`（每条 lane 独立后台线程 + 长驻事件循环）：`llm`（默认并发 2）、`render`（默认并发 1）、`eval`（默认并发 1）；通过条件 `UPDATE` + `run_token` 原子认领任务，提交后进程内即时唤醒并每 2s 兜底轮询。
    - 执行中每 10s 续租（租约 30s）并检查跨实例 `cancel_requested`；独立对账线程每 15s 把租约过期的 `running` 任务转为 `suspended`（`error_code=job.interrupted`）并调用 `handler.reconcile_interrupted()`，不自动续跑；定时清理终态超过 7 天的 `job_event`。
    - 进程内取消通过 `ctx.cancel_token` 即时置位；SSE 订阅通过 `EventNotifier` 跨线程唤醒并支持 `Last-Event-ID` 断线重放。
-   - 当前已迁移接入：`reference_generation`（`render` 通道）、`consistency_evaluation`（`eval` 通道，支持 `asyncio.create_subprocess_exec` 终止评测子进程）、`image_spec_compile`（`llm` 通道，并发规划与短会话落库解耦）与 `image_generation`（`render` 通道）。
-2. **`task_runtime` (`backend/services/task_runtime.py`)**（过渡期保留，待阶段 7 迁移完成后删除）：
-   - 仅保留尚未迁移的 `script_generation_task` 的心跳注册与僵尸扫描。
-3. **`reference_prompt_runtime`**（待阶段 8 迁移完成后删除）：管理参考图提示词准备运行状态，应用退出时停止。
+   - 当前已迁移接入：`reference_generation`（`render` 通道）、`consistency_evaluation`（`eval` 通道，支持 `asyncio.create_subprocess_exec` 终止评测子进程）、`image_spec_compile`（`llm` 通道，并发规划与短会话落库解耦）、`image_generation`（`render` 通道）、`script_generation` 与 `script_review`（`llm` 通道，共用 `script_generation_task` 的 `active_key` 互斥，旧 `task_runtime.py` 已移除）。
+2. **`reference_prompt_runtime`**（待阶段 8 迁移完成后删除）：管理参考图提示词准备运行状态，应用退出时停止。
 
 ### 并发与 SQLite 事务边界
 

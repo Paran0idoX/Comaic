@@ -282,7 +282,16 @@ msgid "script.character_binding_invalid"
 msgstr "Choose distinct characters in this section."
 
 msgid "script.edit_running"
-msgstr "Wait until script generation finishes or is suspended before editing."
+msgstr "Wait until the script generation or review job finishes or is suspended before editing."
+
+msgid "script.manual_page_protected"
+msgstr "Manually edited page scripts cannot be overwritten by automatic writing."
+
+msgid "script.section_plan_invalid"
+msgstr "The section plan is invalid or incomplete."
+
+msgid "script.task_state_invalid"
+msgstr "The script task is not in a state that allows this operation."
 
 msgid "settings.prompt_empty"
 msgstr "Task system prompts cannot be empty."

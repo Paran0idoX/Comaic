@@ -1,6 +1,8 @@
 from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
+
+from backend.api.schemas.jobs import JobResponse
 from backend.models.scene_conditions import SceneConditions
 
 
@@ -109,6 +111,7 @@ class ScriptPageResponse(BaseModel):
     character_action: str | None
     dialogue: str | None
     status: str
+    script_source: str = "generated"
     script_review_status: str
     script_review_error: str | None = None
     created_at: datetime
@@ -132,22 +135,6 @@ class ScriptSectionResponse(BaseModel):
     pages: list[ScriptPageResponse] = Field(default_factory=list)
 
 
-class SinglePageScriptResponse(BaseModel):
-    """单页生成完成后的响应体。"""
-
-    task_id: int
-    page_id: int
-    page_no: int
-    summary: str
-    characters: str
-    clothing: str
-    scene: str
-    composition: str
-    character_action: str
-    dialogue: str
-    status: str
-
-
 class ScriptTaskResponse(BaseModel):
     """分页脚本生成任务响应体。"""
 
@@ -160,9 +147,17 @@ class ScriptTaskResponse(BaseModel):
     target_page_no: int | None
     user_requirement: str | None
     section_plan: str | None
+    error_code: str | None = None
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class ScriptTaskJobResponse(BaseModel):
+    """分页脚本生成/续跑/复审启动接口统一 202 响应：包含后台 Job 与脚本任务记录。"""
+
+    job: JobResponse
+    task: ScriptTaskResponse
 
 
 class ScriptPageListResponse(BaseModel):

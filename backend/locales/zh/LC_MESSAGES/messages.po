@@ -276,7 +276,16 @@ msgid "script.character_binding_invalid"
 msgstr "请选择当前分段中的有效人物，不能重复选择。"
 
 msgid "script.edit_running"
-msgstr "脚本生成任务运行中，请在任务结束或暂停后编辑。"
+msgstr "脚本生成或复审任务进行中，请在任务结束或暂停后编辑。"
+
+msgid "script.manual_page_protected"
+msgstr "人工编辑的页面脚本不能被自动写作覆盖。"
+
+msgid "script.section_plan_invalid"
+msgstr "分段计划不合法或不完整。"
+
+msgid "script.task_state_invalid"
+msgstr "当前脚本任务状态不允许执行此操作。"
 
 msgid "settings.prompt_empty"
 msgstr "任务系统提示词不能为空。"

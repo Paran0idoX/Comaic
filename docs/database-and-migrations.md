@@ -13,11 +13,11 @@
 - `outline_character`：大纲级角色基准设定（名称、身份、背景、固定样貌、禁止改写项及默认造型）。
 
 ### 分页脚本与分段设定
-- `script_generation_task`：脚本生成任务（含 `status`、`mode`、`total_pages`、`section_plan`、`heartbeat_at`）。
+- `script_generation_task`：脚本生成任务（含 `status`、`mode`、`total_pages`、`section_plan`、`error_code`；已迁移至 `background_job` 的 `llm` 通道，不再保存 `heartbeat_at`）。
 - `script_section`：故事节奏分段（页码范围、状态、错误信息）。
 - `script_scene`：任务/批次级固定场景设定（只描述固定地点，通过 `reference_subject_id` 绑定目录场景）。
 - `script_character`：分段级角色细化设定（归属 `script_section`，通过 `outline_character_id` 回溯大纲基准）。
-- `comic_page`：页面结构化脚本（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）、`scene_conditions`（`JSONType`）、`scene_id`、页面状态、逐页审查状态与 `selected_image_id`。
+- `comic_page`：页面结构化脚本（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）、`scene_conditions`（`JSONType`）、`scene_id`、`script_source`（`generated` / `manual`，用于续跑保护人工编辑正文）、页面状态、逐页审查状态与 `selected_image_id`。
 - `comic_page_character`：页面与 `script_character` 的多对多绑定表。
 
 ### 画面设定、对象存储与参考原图

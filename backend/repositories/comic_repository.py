@@ -38,6 +38,7 @@ from backend.models.enums import (
     LLMProvider,
     OutlineVersionStatus,
     PageScriptReviewStatus,
+    PageScriptSource,
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
     ScriptSectionStatus,
@@ -528,6 +529,7 @@ class ComicRepository:
         target_page_no: int | None = None,
         user_requirement: str | None = None,
         status: ScriptGenerationTaskStatus = ScriptGenerationTaskStatus.PENDING,
+        commit: bool = True,
     ) -> ScriptGenerationTask:
         """创建分页脚本生成任务，用于跟踪单页或批量生成状态。"""
 
@@ -543,11 +545,13 @@ class ComicRepository:
             total_pages=total_pages,
             target_page_no=target_page_no,
             user_requirement=user_requirement,
-            heartbeat_at=utc_now() if status == ScriptGenerationTaskStatus.RUNNING else None,
         )
         self.session.add(task)
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
     def upsert_script_section(
@@ -559,6 +563,7 @@ class ComicRepository:
         page_end: int,
         title: str = "",
         description: str = "",
+        commit: bool = True,
     ) -> ScriptSection:
         """按任务和分段编号创建或更新故事节奏分段。"""
 
@@ -586,8 +591,11 @@ class ComicRepository:
                 section.status = ScriptSectionStatus.GENERATING
                 section.error_message = None
 
-        self.session.commit()
-        self.session.refresh(section)
+        if commit:
+            self.session.commit()
+            self.session.refresh(section)
+        else:
+            self.session.flush()
         return section
 
     def update_script_section_status(
@@ -596,6 +604,7 @@ class ComicRepository:
         section_id: int,
         status: ScriptSectionStatus,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> ScriptSection:
         """更新分段生成状态，供继续生成和前端分段卡片使用。"""
 
@@ -605,18 +614,32 @@ class ComicRepository:
 
         section.status = status
         section.error_message = error_message
-        self.session.commit()
-        self.session.refresh(section)
+        if commit:
+            self.session.commit()
+            self.session.refresh(section)
+        else:
+            self.session.flush()
         return section
 
-    def reset_script_section_for_generation(self, section_id: int) -> ScriptSection:
+    def reset_script_section_for_generation(
+        self,
+        section_id: int,
+        *,
+        commit: bool = True,
+    ) -> ScriptSection:
         """继续生成前把失败/未完成分段重新置为生成中。"""
 
         return self.update_script_section_status(
             section_id=section_id,
             status=ScriptSectionStatus.GENERATING,
             error_message=None,
+            commit=commit,
         )
+
+    def get_script_section(self, section_id: int) -> ScriptSection | None:
+        """按主键读取脚本分段。"""
+
+        return self.session.get(ScriptSection, section_id)
 
     def get_script_section_by_no(self, *, task_id: int, section_no: int) -> ScriptSection | None:
         """读取某个脚本任务下指定编号的分段。"""
@@ -691,7 +714,13 @@ class ComicRepository:
         )
         return self.session.scalar(statement)
 
-    def upsert_script_scene(self, *, task_id: int, **payload) -> ScriptScene:
+    def upsert_script_scene(
+        self,
+        *,
+        task_id: int,
+        commit: bool = True,
+        **payload,
+    ) -> ScriptScene:
         """创建或补充任务内场景设定；已有场景设定不被后续输出覆盖。"""
 
         scene_key = str(payload["scene_key"]).strip()
@@ -713,20 +742,34 @@ class ComicRepository:
                 "negative_constraints",
             ],
         )
-        self.session.commit()
-        self.session.refresh(scene)
+        if commit:
+            self.session.commit()
+            self.session.refresh(scene)
+        else:
+            self.session.flush()
         return scene
 
-    def upsert_script_character(self, *, task_id: int, **payload) -> ScriptCharacter:
+    def upsert_script_character(
+        self,
+        *,
+        task_id: int,
+        commit: bool = True,
+        **payload,
+    ) -> ScriptCharacter:
         """兼容旧调用：按 payload 中的 section_id 保存分段角色设定。"""
 
         section_id = int(payload["section_id"])
-        return self.upsert_script_section_character(section_id=section_id, **payload)
+        return self.upsert_script_section_character(
+            section_id=section_id,
+            commit=commit,
+            **payload,
+        )
 
     def upsert_script_section_character(
         self,
         *,
         section_id: int,
+        commit: bool = True,
         **payload,
     ) -> ScriptCharacter:
         """创建或补充分段内角色设定；大纲基准锚点不在这里被覆盖。"""
@@ -757,8 +800,11 @@ class ComicRepository:
                 "negative_constraints",
             ],
         )
-        self.session.commit()
-        self.session.refresh(character)
+        if commit:
+            self.session.commit()
+            self.session.refresh(character)
+        else:
+            self.session.flush()
         return character
 
     def has_script_sections(self, task_id: int) -> bool:
@@ -862,7 +908,7 @@ class ComicRepository:
         return expected_page_nos.issubset(saved_page_nos)
 
     def delete_script_task_sections(self, task_id: int) -> None:
-        """硬删除脚本任务下全部分段，以及这些分段下的页面行。"""
+        """硬删除脚本任务下全部分段，以及这些分段下的页面行，并清空分段计划快照。"""
 
         task = self.session.get(ScriptGenerationTask, task_id)
         if task is None:
@@ -870,6 +916,9 @@ class ComicRepository:
 
         sections = self.list_script_sections(task_id)
         if not sections:
+            if task.section_plan is not None:
+                task.section_plan = None
+                self.session.commit()
             return
 
         pages = [page for section in sections for page in section.pages]
@@ -891,6 +940,7 @@ class ComicRepository:
         for section in sections:
             self.session.delete(section)
 
+        task.section_plan = None
         self.session.commit()
 
     def find_section_for_page(self, *, task_id: int, page_no: int) -> ScriptSection | None:
@@ -954,108 +1004,78 @@ class ComicRepository:
         )
         return list(self.session.scalars(statement))
 
-    def get_script_task_status(self, task_id: int) -> ScriptGenerationTaskStatus | None:
-        """从数据库刷新读取脚本任务状态，供长 SSE 连接感知外部暂停。"""
-
-        # 长任务持有的 session 可能缓存了旧 ORM 对象；先过期再读取最新状态。
-        self.session.expire_all()
-        task = self.session.get(ScriptGenerationTask, task_id)
-        return None if task is None else task.status
-
-    def suspend_script_task(self, task_id: int) -> ScriptGenerationTask:
-        """暂停脚本任务；接口保持幂等，非 running 任务直接返回当前状态。"""
-
-        task = self.session.get(ScriptGenerationTask, task_id)
-        if task is None:
-            raise ValueError(f"ScriptGenerationTask not found: {task_id}")
-        if task.status == ScriptGenerationTaskStatus.RUNNING:
-            task.status = ScriptGenerationTaskStatus.SUSPENDED
-            task.error_message = "任务已暂停。"
-            self.session.commit()
-            self.session.refresh(task)
-        return task
-
     def update_script_task(
         self,
         *,
         task_id: int,
         status: ScriptGenerationTaskStatus | None = None,
         section_plan: list[dict[str, Any]] | None = None,
-        error_message: str | None = None,
-        heartbeat_at: datetime | None = None,
+        error_code: Any = KEEP_EXISTING_VALUE,
+        error_message: Any = KEEP_EXISTING_VALUE,
+        commit: bool = True,
     ) -> ScriptGenerationTask:
-        """更新分页脚本任务状态和过程信息。"""
+        """更新分页脚本任务状态、分段计划和错误码。"""
 
         task = self.session.get(ScriptGenerationTask, task_id)
         if task is None:
             raise ValueError(f"ScriptGenerationTask not found: {task_id}")
         if status is not None:
             task.status = status
-            # 继续执行或最终成功代表旧错误已被恢复；若不清空，前端会在成功任务上
-            # 继续展示上一轮失败原因，造成状态与错误信息互相矛盾。
+            # 排队、重新运行或最终成功代表旧错误已被恢复；若不清空，前端会继续展示上一轮失败原因。
             if status in {
+                ScriptGenerationTaskStatus.PENDING,
                 ScriptGenerationTaskStatus.RUNNING,
                 ScriptGenerationTaskStatus.SUCCEEDED,
             }:
+                task.error_code = None
                 task.error_message = None
-            if status == ScriptGenerationTaskStatus.RUNNING:
-                task.heartbeat_at = heartbeat_at or utc_now()
         if section_plan is not None:
             task.section_plan = deepcopy(section_plan)
-        if error_message is not None:
+        if error_code is not KEEP_EXISTING_VALUE:
+            task.error_code = error_code
+        if error_message is not KEEP_EXISTING_VALUE:
             task.error_message = error_message
-        if heartbeat_at is not None:
-            task.heartbeat_at = heartbeat_at
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
-    def update_running_task_heartbeats(
+    def reset_script_task_in_flight_states(
         self,
+        task_id: int,
         *,
-        script_task_ids: set[int],
-        heartbeat_at: datetime,
-    ) -> int:
-        """刷新当前进程注册的 running 脚本任务心跳，避免给旧僵尸任务续命。"""
+        reset_generating_sections: bool = False,
+        commit: bool = True,
+    ) -> None:
+        """把中断或收尾时残留的 reviewing 页面回退为 unreviewed，按需将 generating 分段转为 failed。"""
 
-        script_count = 0
-        if script_task_ids:
-            statement = select(ScriptGenerationTask).where(
-                ScriptGenerationTask.id.in_(script_task_ids),
+        for page in self.list_script_task_pages(task_id):
+            if page.script_review_status == PageScriptReviewStatus.REVIEWING:
+                page.script_review_status = PageScriptReviewStatus.UNREVIEWED
+                page.script_review_error = None
+        if reset_generating_sections:
+            for section in self.list_script_sections(task_id):
+                if section.status == ScriptSectionStatus.GENERATING:
+                    section.status = ScriptSectionStatus.FAILED
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+
+    def has_running_script_task_for_project(self, project_id: int) -> bool:
+        """检查项目下是否存在处于运行状态的脚本任务。"""
+
+        statement = (
+            select(ScriptGenerationTask.id)
+            .where(
+                ScriptGenerationTask.project_id == project_id,
                 ScriptGenerationTask.status == ScriptGenerationTaskStatus.RUNNING,
             )
-            for task in self.session.scalars(statement):
-                task.heartbeat_at = heartbeat_at
-                script_count += 1
-
-        if script_count:
-            self.session.commit()
-        return script_count
-
-    def suspend_stale_running_tasks(
-        self,
-        *,
-        stale_before: datetime,
-        error_message: str,
-    ) -> int:
-        """把心跳超时的 running 脚本任务改为 suspended，供用户后续继续生成。"""
-
-        script_statement = select(ScriptGenerationTask).where(
-            ScriptGenerationTask.status == ScriptGenerationTaskStatus.RUNNING,
-            or_(
-                ScriptGenerationTask.heartbeat_at.is_(None),
-                ScriptGenerationTask.heartbeat_at < stale_before,
-            ),
+            .limit(1)
         )
-        script_count = 0
-        for task in self.session.scalars(script_statement):
-            task.status = ScriptGenerationTaskStatus.SUSPENDED
-            task.error_message = error_message
-            script_count += 1
-
-        if script_count:
-            self.session.commit()
-        return script_count
+        return self.session.scalar(statement) is not None
 
     def list_project_pages(self, project_id: int) -> list[ComicPage]:
         """按页码顺序读取某个项目的全部页面。"""
@@ -1106,8 +1126,10 @@ class ComicRepository:
         scene_id: int | None = None,
         character_ids: list[int] | None = None,
         scene_conditions: dict | None = None,
+        script_source: PageScriptSource | None = None,
         script_review_status: PageScriptReviewStatus = PageScriptReviewStatus.UNREVIEWED,
         script_review_error: str | None = None,
+        commit: bool = True,
     ) -> ComicPage:
         """按页码创建或更新结构化页面脚本，并标记为脚本已生成。"""
 
@@ -1121,7 +1143,12 @@ class ComicRepository:
             else self.get_project_page(project_id=project_id, page_no=page_no)
         )
         if page is None:
-            page = ComicPage(project_id=project_id, page_no=page_no, section_id=section_id)
+            page = ComicPage(
+                project_id=project_id,
+                page_no=page_no,
+                section_id=section_id,
+                script_source=script_source or PageScriptSource.GENERATED,
+            )
             self.session.add(page)
             script_changed = False
         else:
@@ -1145,6 +1172,8 @@ class ComicRepository:
             if character_ids is not None:
                 current_character_ids = sorted(character.id for character in page.visual_characters)
                 script_changed = script_changed or current_character_ids != sorted(character_ids)
+            if script_source is not None:
+                page.script_source = script_source
 
         page.summary = summary
         page.characters = characters
@@ -1174,8 +1203,11 @@ class ComicRepository:
         page.status = ComicPageStatus.SCRIPT_READY
         page.script_review_status = script_review_status
         page.script_review_error = script_review_error
-        self.session.commit()
-        self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            self.session.refresh(page)
+        else:
+            self.session.flush()
         return page
 
     def update_page_script_review_status(
@@ -1184,6 +1216,7 @@ class ComicRepository:
         page_id: int,
         status: PageScriptReviewStatus,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> ComicPage:
         """更新单页脚本审查状态。"""
 
@@ -1193,8 +1226,11 @@ class ComicRepository:
 
         page.script_review_status = status
         page.script_review_error = error_message
-        self.session.commit()
-        self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            self.session.refresh(page)
+        else:
+            self.session.flush()
         return page
 
     def update_section_pages_review_status(
@@ -1204,6 +1240,7 @@ class ComicRepository:
         page_nos: list[int],
         status: PageScriptReviewStatus,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> list[ComicPage]:
         """批量更新一个分段内指定页码的脚本审查状态。"""
 
@@ -1220,9 +1257,12 @@ class ComicRepository:
         for page in pages:
             page.script_review_status = status
             page.script_review_error = error_message
-        self.session.commit()
-        for page in pages:
-            self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            for page in pages:
+                self.session.refresh(page)
+        else:
+            self.session.flush()
         return pages
 
     def mark_section_pages_review_failed(
@@ -1232,6 +1272,7 @@ class ComicRepository:
         section_id: int,
         page_nos: list[int],
         error_message: str,
+        commit: bool = True,
     ) -> list[ComicPage]:
         """把分段内指定页面标记为脚本异常；缺失页面创建空占位，便于前端展示和继续生成。"""
 
@@ -1244,14 +1285,18 @@ class ComicRepository:
                     section_id=section_id,
                     page_no=page_no,
                     status=ComicPageStatus.DRAFT,
+                    script_source=PageScriptSource.GENERATED,
                 )
                 self.session.add(page)
             page.script_review_status = PageScriptReviewStatus.FAILED
             page.script_review_error = error_message
             pages.append(page)
-        self.session.commit()
-        for page in pages:
-            self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            for page in pages:
+                self.session.refresh(page)
+        else:
+            self.session.flush()
         return pages
 
     def clear_page_script(self, *, project_id: int, page_no: int) -> ComicPage:
@@ -1280,6 +1325,7 @@ class ComicRepository:
         page.scene_id = None
         page.visual_characters = []
         page.status = ComicPageStatus.DRAFT
+        page.script_source = PageScriptSource.GENERATED
         page.script_review_status = PageScriptReviewStatus.UNREVIEWED
         page.script_review_error = None
         self.session.commit()
@@ -1706,9 +1752,14 @@ class ComicRepository:
         self,
         scene: ScriptScene,
         reference_subject_id: int | None,
+        *,
+        commit: bool = True,
     ) -> ScriptScene:
         scene.reference_subject_id = reference_subject_id
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
         return scene
 
     def save_generation_task_snapshot(

@@ -46,6 +46,14 @@ async function waitFor(fn) {
   }
   throw Error('Timed out waiting for E2E state')
 }
+async function runScriptJob(url, body) {
+  const accepted = await api(url, body)
+  assert.ok(accepted.job && accepted.task, `Expected 202 { job, task } from ${url}`)
+  const events = await api(`/api/jobs/${accepted.job.id}/events`)
+  return { ...accepted, events }
+}
+const progressEvents = (events, kind) =>
+  events.filter(item => item.event === 'progress' && item.data?.kind === kind)
 async function check(name, action) { await action(); checks.push(name); console.log(`PASS ${name}`) }
 
 ;(async () => {
@@ -148,17 +156,18 @@ async function check(name, action) { await action(); checks.push(name); console.
   const request = { project_id: fixture.project_id, outline_version_id: fixture.outline_id, total_pages: 2 }
   let taskId
   await check('Batch mixed review, local Writer revision and complete SSE sync', async () => {
-    const events = await api('/api/scripts/batch/stream', request)
+    const { task, events } = await runScriptJob('/api/scripts/batch', request)
     assert.equal(events.at(-1).event, 'done', JSON.stringify(events.at(-1)))
-    const reviews = events.filter(item => item.event === 'review')
+    assert.equal(events.at(-1).data.status, 'succeeded')
+    const reviews = progressEvents(events, 'review')
     assert.ok(reviews.some(item => item.data.review_source === 'jev'))
     assert.ok(reviews.some(item => item.data.review_source === 'llm' && !item.data.passed))
     const state = await api('/__e2e/state')
-    taskId = state.tasks.at(-1).id
+    taskId = task.id
     assert.deepEqual(state.pages.map(page => page.script_review_status), ['passed', 'passed'])
     assert.equal(state.counts.writer, 3)
     assert.ok(state.llm_pages.every(numbers => numbers.length === 1 && numbers[0] === 2))
-    assert.equal(events.filter(item => item.event === 'section_pages').at(-1).data.pages.length, 2)
+    assert.equal(progressEvents(events, 'section_pages').at(-1).data.pages.length, 2)
   })
   await check('Manual review changes status only, Jev failure falls back', async () => {
     const before = await api('/__e2e/state'), original = before.pages[0]
@@ -166,32 +175,36 @@ async function check(name, action) { await action(); checks.push(name); console.
     const edited = Object.fromEntries(fields.map(key => [key, original[key]]))
     await api(`/api/projects/${fixture.project_id}/pages/1/script`, { ...edited, task_id: taskId }, 'PUT')
     await api('/__e2e/control', { force_error: true })
-    const events = await api(`/api/scripts/tasks/${taskId}/review/stream`, { page_nos: [1] })
+    const { events } = await runScriptJob(`/api/scripts/tasks/${taskId}/review`, { page_nos: [1] })
     assert.equal(events.at(-1).event, 'done')
-    assert.equal(events.find(item => item.event === 'review').data.review_source, 'llm')
+    assert.equal(progressEvents(events, 'review')[0].data.review_source, 'llm')
     const after = await api('/__e2e/state')
     assert.equal(after.counts.writer, before.counts.writer)
     assert.deepEqual(fields.map(key => after.pages[0][key]), fields.map(key => edited[key]))
     await api('/__e2e/control', { force_error: false })
   })
   await check('Single page uses Jev and keeps existing state transitions', async () => {
-    const response = await api('/api/scripts/pages/generate', { ...request, page_no: 3, total_pages: 3 })
-    const page = (await api(`/api/scripts/tasks/${response.task_id}/pages`)).items[0]
+    const { task, events } = await runScriptJob('/api/scripts/pages/generate', { ...request, page_no: 3, total_pages: 3 })
+    assert.equal(events.at(-1).data.status, 'succeeded')
+    const page = (await api(`/api/scripts/tasks/${task.id}/pages`)).items[0]
     assert.equal(page.script_review_status, 'passed')
-    assert.equal((await api(`/api/scripts/tasks/${response.task_id}`)).status, 'succeeded')
+    assert.equal((await api(`/api/scripts/tasks/${task.id}`)).status, 'succeeded')
   })
   await check('Pause cancels decision immediately and continue completes', async () => {
     await api('/__e2e/control', { slow: true, entered: false })
-    const pending = api('/api/scripts/batch/stream', { ...request, total_pages: 1 })
-    const state = await waitFor(async () => { const state = await api('/__e2e/state'); return state.control.entered ? state : false })
-    const pausedId = state.tasks.at(-1).id
-    await api(`/api/scripts/tasks/${pausedId}/suspend`, {})
-    const events = await pending
-    assert.ok(events.some(item => item.event === 'suspended'))
+    const accepted = await api('/api/scripts/batch', { ...request, total_pages: 1 })
+    const pausedId = accepted.task.id
+    const jobId = accepted.job.id
+    await waitFor(async () => (await api('/__e2e/state')).control.entered)
+    await api(`/api/jobs/${jobId}/suspend`, {})
+    const events = await api(`/api/jobs/${jobId}/events`)
+    assert.equal(events.at(-1).event, 'done')
+    assert.equal(events.at(-1).data.status, 'suspended')
     assert.ok((await api('/__e2e/state')).counts.cancelled > 0)
     await api('/__e2e/control', { slow: false })
-    const resumed = await api(`/api/scripts/tasks/${pausedId}/continue/stream`, {})
-    assert.equal(resumed.at(-1).event, 'done')
+    const resumed = await runScriptJob(`/api/scripts/tasks/${pausedId}/continue`, {})
+    assert.equal(resumed.events.at(-1).event, 'done')
+    assert.equal(resumed.events.at(-1).data.status, 'succeeded')
     assert.equal((await api('/__e2e/state')).tasks.at(-1).status, 'succeeded')
   })
   const ruleCard = page.getByTestId('script-review-rules')
@@ -300,8 +313,8 @@ async function check(name, action) { await action(); checks.push(name); console.
     await ruleCard.locator('.trial-heading').getByText('未发现明确违规', { exact: true }).waitFor()
     await ruleCard.getByText('依据不足：必要依据不足', { exact: true }).waitFor()
     assert.deepEqual((await api('/__e2e/state')).pages, before.pages)
-    const review = await api(`/api/scripts/tasks/${trialTaskId}/review/stream`, { page_nos: [1] })
-    assert.equal(review.find(event => event.event === 'review').data.summary_code, 'script.review.llm_uncertain')
+    const review = await runScriptJob(`/api/scripts/tasks/${trialTaskId}/review`, { page_nos: [1] })
+    assert.equal(progressEvents(review.events, 'review')[0].data.summary_code, 'script.review.llm_uncertain')
     assert.equal((await api('/__e2e/state')).counts.writer, before.counts.writer)
     await api('/__e2e/control', { uncertain: false })
     await api('/api/settings/jev', { ...config, api_key: '', script_supervisor_enabled: true }, 'PUT')
@@ -313,9 +326,9 @@ async function check(name, action) { await action(); checks.push(name); console.
     await saveRules(); const before = await api('/__e2e/state')
     assert.equal((await runTrial()).review.review_source, 'structural')
     await ruleCard.getByText('语义监督已关闭，结构校验通过', { exact: true }).waitFor()
-    const review = await api(`/api/scripts/tasks/${trialTaskId}/review/stream`, { page_nos: [1] })
-    assert.equal(review.find(item => item.event === 'review').data.review_source, 'structural')
-    await api('/api/scripts/pages/generate', { ...request, page_no: 4, total_pages: 4 })
+    const review = await runScriptJob(`/api/scripts/tasks/${trialTaskId}/review`, { page_nos: [1] })
+    assert.equal(progressEvents(review.events, 'review')[0].data.review_source, 'structural')
+    await runScriptJob('/api/scripts/pages/generate', { ...request, page_no: 4, total_pages: 4 })
     const after = await api('/__e2e/state')
     assert.equal(after.counts.jev, before.counts.jev); assert.equal(after.counts.llm, before.counts.llm)
     const original = before.pages.find(page => page.id === trialPageId)
@@ -328,7 +341,8 @@ async function check(name, action) { await action(); checks.push(name); console.
   await check('Parallel workers share one frozen snapshot; resumed run reads changed rules', async () => {
     await api('/api/settings/script-review-rules', { rules: defaultRules }, 'PUT')
     await api('/__e2e/control', { slow: true, entered: false, multi_sections: true })
-    const before = await api('/__e2e/state'), pending = api('/api/scripts/batch/stream', { ...request, total_pages: 4 })
+    const before = await api('/__e2e/state')
+    const accepted = await api('/api/scripts/batch', { ...request, total_pages: 4 })
     const running = await waitFor(async () => { const state = await api('/__e2e/state'); return state.control.entered && state.rule_instances.length >= before.rule_instances.length + 4 ? state : false })
     const instances = running.rule_instances.slice(before.rule_instances.length)
     assert.equal(instances.length, 4); assert.equal(new Set(instances.map(item => item.snapshot)).size, 1)
@@ -340,12 +354,16 @@ async function check(name, action) { await action(); checks.push(name); console.
       jev_context_sources: rule.id === 'single_space' ? ['outline'] : rule.jev_context_sources }))
     await api('/api/settings/script-review-rules', { rules: changedRules }, 'PUT')
     assert.ok(instances.filter(item => item.role === 'supervisor').every(item => item.contexts.single_space.length === 0))
-    const pausedId = running.tasks.at(-1).id
-    await api(`/api/scripts/tasks/${pausedId}/suspend`, {}); await pending
+    const pausedId = accepted.task.id
+    await api(`/api/jobs/${accepted.job.id}/suspend`, {})
+    const pausedEvents = await api(`/api/jobs/${accepted.job.id}/events`)
+    assert.equal(pausedEvents.at(-1).data.status, 'suspended')
     await api('/__e2e/control', { slow: false, multi_sections: false })
-    const paused = await api('/__e2e/state'), resumed = await api(`/api/scripts/tasks/${pausedId}/continue/stream`, {})
-    assert.equal(resumed.at(-1).event, 'done')
-    assert.ok(resumed.filter(item => item.event === 'review').every(item => item.data.review_source === 'structural'))
+    const paused = await api('/__e2e/state')
+    const resumed = await runScriptJob(`/api/scripts/tasks/${pausedId}/continue`, {})
+    assert.equal(resumed.events.at(-1).event, 'done')
+    assert.equal(resumed.events.at(-1).data.status, 'succeeded')
+    assert.ok(progressEvents(resumed.events, 'review').every(item => item.data.review_source === 'structural'))
     const after = await api('/__e2e/state')
     assert.ok(after.counts.maximum <= 10)
     assert.equal(after.counts.jev, paused.counts.jev); assert.equal(after.counts.llm, paused.counts.llm)

@@ -21,21 +21,25 @@
 
 ## 2. 分页脚本编排（Planning / Writer / Supervisor）
 
-核心文件：`backend/agents/script_planning_agent.py`、`page_script_writer_agent.py`、`script_supervisor_agent.py`、`backend/services/script_service.py`。
+核心文件：`backend/agents/script_planning_agent.py`、`page_script_writer_agent.py`、`script_supervisor_agent.py`、`backend/services/script_service.py`、`backend/jobs/handlers/script_generation.py`、`backend/jobs/handlers/script_review.py`、`backend/api/serializers/scripts.py`。
 
-- **显式 Service 编排**：不再使用 `ScriptDeepAgent` 或 DeepAgents，由 `ScriptService` 显式编排 Planning、Writer 与 Supervisor；各 Agent 均不直接操作数据库，默认使用当前 active 模型配置。
-- **分段规划与锁定（`ScriptPlanningAgent`）**：
+- **后台 Job 编排与互斥**：
+  - 批量生成（`POST /api/scripts/batch`）、单页生成（`POST /api/scripts/pages/generate`）、继续生成（`POST /api/scripts/tasks/{id}/continue`，批量与单页任务均支持）和已有脚本复审（`POST /api/scripts/tasks/{id}/review`）均在单事务完成参数校验、冻结配置/规则快照与创建 `background_job`（`llm` 通道），立即返回 `202 { job, task }`。
+  - `script_generation` 与 `script_review` 共用 `script_generation_task:{task_id}` 的 `active_key` 互斥；暂停统一走 `POST /api/jobs/{id}/suspend`，经 `ctx.cancel_token` 即时取消在途调用（不再按秒轮询数据库）。
+  - 并发分段 worker 只接收不可变快照（`SectionSnapshot` / `SectionGenerationWork` / `SectionReviewWork`），不共享 SQLAlchemy `Session`；所有写库集中由主协程经 `ctx.db_if_lease_active()` 执行。租约失效对账（`reconcile_interrupted`）将生成任务转 `suspended(job.interrupted)`、将 `REVIEWING` 页回退 `UNREVIEWED`、将 `GENERATING` 分段标记 `FAILED`；复审对账只回退 `REVIEWING` 页并保持任务主状态为 `SUCCEEDED`。
+- **原子分段规划与继续校验（`ScriptPlanningAgent`）**：
   - 输出 `section_plan`，每个 section 必须包含该段涉及的 `scenes`、`characters` 以及逐页 `page_plan`（`page_no`、`scene_key`、`beat`；兼容无此字段的历史规划）。
-  - Service 校验页码完整性与本段场景引用并落库锁定后，才进入页面脚本生成阶段。
-  - 单页生成可跳过整体节奏划分，但仍先用同一 Planning Agent 规划目标页的场景和角色，且须经过监督审查。
+  - 校验通过后在单事务内原子写入 `task.section_plan`、`script_section`、`script_scene` 与 `script_character`，任一步失败整批回滚，不留半截计划。
+  - 继续生成前严格校验已落库分段要么全空（待重新规划），要么严格覆盖目标页码（批量为 `1..total_pages`，单页为 `[target_page_no]`）且与 `section_plan` 一致，否则拒绝返回 `409 script.section_plan_invalid`。
+  - 单页生成共用同一后台规划与监督管线，支持暂停与继续。
 - **页面脚本撰写（`PageScriptWriterAgent`）**：
   - 只能引用当前 section 已锁定的 `scene_key` 和 `character_key`，不能新增或改写视觉设定。
   - 每页是**同一空间、同一瞬间的完整画面**；允许动作与多人同时动作，不允许先后动作或混用动作前后状态。正常左右站位、景别、迈步动势和已形成的结果状态不属于违规。
   - 逐页输出结构化字段（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）与 `scene_conditions`（`{time_of_day, weather, lighting, atmosphere}` 自由文本，空字符串表示未指定）。
   - 页面自身的 `scene`、`characters`、`clothing` 只描述本页局部变化，不承担全局一致性职责；页面状态完成后置为 `ComicPageStatus.SCRIPT_READY`。
-- **结构校验与逐页同步**：
-  - 单页初稿结构校验（页码完整性、连续性、字段完整性、视觉设定引用）通过后，逐页落库为待审并推送 `page` SSE。
-  - 逐页审查完成即时保存结论；若被退回，推送 `review` SSE 并把修改意见反馈给 Writer 重试当前 section；整段通过后发送 `section_pages` 兜底同步。
+- **结构校验与逐页事件同步**：
+  - 单页初稿结构校验（页码完整性、连续性、字段完整性、视觉设定引用）通过后，经短会话落库为待审并写入 `job_event`（`kind=page`）。
+  - 逐页审查完成即时保存结论并写入 `kind=review` 与 `kind=page` 事件；若被退回，仅把 AI 负责页的修改意见反馈给 Writer 重试当前 section；整段通过后发送 `kind=section_pages` 做兜底同步。
 
 ## 3. 角色一致性与固定场景约定
 
@@ -46,8 +50,10 @@
   - `script_scene` 只保存固定地点（名称、地点类型、建筑、布局、材质、固定陈设、固有颜色、固定禁止项），名称与 `scene_key` 不含时段/天气/光照/氛围，同一地点跨分段复用同一个 key。
   - Planning 接收项目中的固定场景目录；复用必须返回准确的 `reference_subject_key` 并由 Service 校验绑定，新地点由 Service 创建，**禁止通过模糊名称合并**。
   - 场景的禁止项仅约束固定地点身份；时段、天气、光照、氛围统一由每页 `scene_conditions` 记录。
-- **页面绑定与人工编辑**：
-  - `comic_page.scene_id` 与 `comic_page_character` 负责页面到场景和角色的绑定；HTTP 与 SSE 共用关联名称、场景条目 ID/名称、`character_bindings` 和 `scene_conditions`。
+- **页面绑定与人工编辑保护**：
+  - `comic_page.scene_id` 与 `comic_page_character` 负责页面到场景和角色的绑定；HTTP 与 `job_event` 共用 `backend/api/serializers/scripts.py` 输出一致的 `script_source`、场景条目 ID/名称、`character_bindings` 和 `scene_conditions`。
+  - 人工新增或编辑页面时记录 `comic_page.script_source = manual`，清空脚本后恢复为 `generated`；只要脚本任务存在活跃后台 Job（`queued` / `running`，含生成与复审），所有人工新增、编辑、清空页面、删除全部页面与删除任务分段操作均返回 `409 script.edit_running`。
+  - 继续生成时，已有正文内容的 `manual` 页只送入结构校验与 Supervisor 复审，**绝不调用 Writer 覆盖或修订**（落库层同时以 `409 script.manual_page_protected` 兜底保护）。
   - 人工编辑仅允许当前分段人物与当前批次场景；关联、条件与文本在同一事务保存，**不自动改写文本**，保存后置为待审查。省略字段保留原值，`character_ids=[]` 表示无人物，场景不能主动清空，新建页面必须选场景；复审读取页面实际绑定场景，自动 Writer 仍限于原分段场景。
 
 ## 4. 并发调度、Jev 初筛与可配置监督规则

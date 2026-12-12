@@ -241,11 +241,22 @@ async def test_reviewer_reads_actual_rebinding_and_sse_names(context_service, mo
             return {"passed": True, "reviews": [{"page_no": 1, "passed": True, "summary": "ok"}]}
 
     monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Reviewer())
-    events = [event async for event in writer.stream_review_script_pages(task_id=task.id, page_nos=[1])]
-    updated = [payload["page"] for name, payload in events if name == "page"][-1]
+    from backend.models.enums import JobStatus
+    from backend.tests.job_test_helpers import run_script_review_job
+
+    _task, job = writer.submit_review_script_pages(task_id=task.id, page_nos=[1])
+    final_job, events = await run_script_review_job(service.repository.session, job.id)
+    assert final_job.status == JobStatus.SUCCEEDED
+    updated = [
+        event.data["page"]
+        for event in events
+        if event.type == "progress" and event.data.get("kind") == "page"
+    ][-1]
     assert updated["scene_name"] == "Library" and updated["scene_conditions"] == NIGHT
     assert updated["character_bindings"][0]["name"] == "Alice"
-    assert saved.script_review_status == PageScriptReviewStatus.PASSED
+    assert updated["script_source"] == "manual"
+    refreshed = writer.repository.get_page(saved.id)
+    assert refreshed is not None and refreshed.script_review_status == PageScriptReviewStatus.PASSED
 
 
 def test_planning_reuses_explicit_catalog_key_and_rejects_changed_identity(context_service):

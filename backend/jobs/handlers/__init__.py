@@ -6,6 +6,8 @@ from backend.jobs.handlers.consistency_evaluation import ConsistencyEvaluationHa
 from backend.jobs.handlers.image_generation import ImageGenerationHandler
 from backend.jobs.handlers.image_spec_compile import ImageSpecCompileHandler
 from backend.jobs.handlers.reference_generation import ReferenceGenerationHandler
+from backend.jobs.handlers.script_generation import ScriptGenerationHandler
+from backend.jobs.handlers.script_review import ScriptReviewHandler
 from backend.jobs.registry import JobRegistry
 
 
@@ -16,6 +18,8 @@ def register_builtin_handlers(registry: JobRegistry) -> None:
     registry.register(ConsistencyEvaluationHandler())
     registry.register(ImageSpecCompileHandler())
     registry.register(ImageGenerationHandler())
+    registry.register(ScriptGenerationHandler())
+    registry.register(ScriptReviewHandler())
 
 
 __all__ = [
@@ -23,5 +27,7 @@ __all__ = [
     "ImageGenerationHandler",
     "ImageSpecCompileHandler",
     "ReferenceGenerationHandler",
+    "ScriptGenerationHandler",
+    "ScriptReviewHandler",
     "register_builtin_handlers",
 ]

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
 from backend.api.schemas.jobs import JobListResponse, JobResponse, job_to_response
-from backend.api.scripts import SSE_HEADERS
+from backend.api.sse import SSE_HEADERS
 from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import AppError, http_exception
 from backend.i18n.locale import request_locale
