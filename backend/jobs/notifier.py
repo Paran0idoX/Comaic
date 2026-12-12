@@ -45,9 +45,10 @@ class InMemoryEventNotifier:
 
     def notify(self, job_id: int) -> None:
         with self._lock:
-            self._versions[job_id] = self._versions.get(job_id, 0) + 1
+            next_version = self._versions.pop(job_id, 0) + 1
+            self._versions[job_id] = next_version
             if len(self._versions) > self._MAX_VERSION_ENTRIES:
-                # 仅清理没有活跃等待者的旧版本号，防止长运行进程无限增长。
+                # 仅清理没有活跃等待者的最旧版本号，防止长运行进程无限增长。
                 stale_ids = [
                     key
                     for key in self._versions

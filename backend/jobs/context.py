@@ -78,21 +78,49 @@ class JobContext:
 
         return await asyncio.to_thread(_execute)
 
+    async def db_if_lease_active(self, fn: Callable[[Session], T]) -> T:
+        """在短会话中先校验 run_token 租约有效再执行业务读写；失租时置位取消令牌并抛出受控异常。"""
+
+        def _execute() -> T:
+            with self._session_factory() as session:
+                try:
+                    if not JobRepository(session).has_active_lease(
+                        self.job_id,
+                        self.run_token,
+                        for_update=True,
+                    ):
+                        session.rollback()
+                        raise JobCancelledError(f"Job {self.job_id} lost its active lease")
+                    return fn(session)
+                except Exception:
+                    session.rollback()
+                    raise
+
+        try:
+            return await asyncio.to_thread(_execute)
+        except JobCancelledError:
+            self.cancel_token.set()
+            raise
+
     async def emit(self, event_type: str, data: dict[str, Any]) -> int:
-        """把结构化事件持久化到 job_event 并唤醒订阅者；payload 仅存结构化数据与错误码。"""
+        """把结构化事件持久化到 job_event 并唤醒订阅者；失租后拒绝追加终态后事件。"""
 
         payload = deepcopy(data)
 
-        def _append(session: Session) -> int:
+        def _append(session: Session) -> int | None:
             event = JobRepository(session).append_event(
                 self.job_id,
                 event_type=event_type,
                 data=payload,
                 commit=True,
+                expected_run_token=self.run_token,
             )
-            return event.seq
+            return event.seq if event is not None else None
 
         seq = await self.db(_append)
+        if seq is None:
+            self.cancel_token.set()
+            raise JobCancelledError(f"Job {self.job_id} lost its active lease before emitting event")
         self._notifier.notify(self.job_id)
         return seq
 

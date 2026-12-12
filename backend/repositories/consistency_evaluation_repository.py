@@ -271,6 +271,7 @@ class ConsistencyEvaluationRepository:
         details: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> ConsistencyEvaluationTrack:
         track = self.session.get(ConsistencyEvaluationTrack, track_id)
         if track is None:
@@ -283,8 +284,11 @@ class ConsistencyEvaluationRepository:
             track.details = deepcopy(details)
         track.error_code = error_code
         track.error_message = error_message
-        self.session.commit()
-        self.session.refresh(track)
+        if commit:
+            self.session.commit()
+            self.session.refresh(track)
+        else:
+            self.session.flush()
         return track
 
     def adopt_track(self, track_id: int) -> ConsistencyEvaluationTrack:

@@ -7,7 +7,7 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from backend.i18n.errors import app_error_from_exception
-from backend.jobs.context import JobContext
+from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
 from backend.models.enums import GenerationTaskStatus, JobKind, JobLane, JobStatus
@@ -51,6 +51,9 @@ class ReferenceGenerationHandler:
 
     def on_start(self, session: Session, job: BackgroundJob) -> None:
         service = self._service_factory(session, None)
+        existing = service.repository.get_task(job.target_id)
+        if existing is None or existing.status == GenerationTaskStatus.SUCCEEDED:
+            return
         service.sync_task_status_from_job(
             job.target_id,
             status=GenerationTaskStatus.RUNNING,
@@ -133,7 +136,7 @@ class ReferenceGenerationHandler:
             run_id = int(item["id"])
             run_error_code: str | None = None
             try:
-                prepared = await ctx.db(
+                prepared = await ctx.db_if_lease_active(
                     lambda session, rid=run_id: self._service_factory(
                         session, ctx.store
                     ).prepare_run_for_submission(task_id, rid, detached_tool)
@@ -146,7 +149,7 @@ class ReferenceGenerationHandler:
                     spec=prepared["spec"],
                     seed=prepared["seed"],
                 )
-                await ctx.db(
+                await ctx.db_if_lease_active(
                     lambda session, rid=run_id, sub=submission: self._service_factory(
                         session, ctx.store
                     ).record_run_submitted(rid, sub)
@@ -156,21 +159,23 @@ class ReferenceGenerationHandler:
                     poll_interval_seconds=self.poll_interval_seconds,
                     timeout_seconds=self.wait_timeout_seconds,
                 )
-                await ctx.db(
+                await ctx.db_if_lease_active(
                     lambda session, rid=run_id, sp=prepared["spec"], arts=artifacts: (
                         self._service_factory(session, ctx.store).complete_run_artifacts(
                             rid, sp, arts
                         )
                     )
                 )
+            except JobCancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001 - 单张候选失败不阻断其余候选生成
-                run_error_code = await ctx.db(
+                run_error_code = await ctx.db_if_lease_active(
                     lambda session, rid=run_id, err=exc: self._service_factory(
                         session, ctx.store
                     ).fail_run(rid, err)
                 )
 
-            progress_snapshot = await ctx.db(
+            progress_snapshot = await ctx.db_if_lease_active(
                 lambda session: self._service_factory(
                     session, ctx.store
                 ).sync_task_progress(task_id)
@@ -186,7 +191,7 @@ class ReferenceGenerationHandler:
                 }
             )
 
-        final_summary = await ctx.db(
+        final_summary = await ctx.db_if_lease_active(
             lambda session: self._service_factory(session, ctx.store).sync_task_progress(
                 task_id
             )

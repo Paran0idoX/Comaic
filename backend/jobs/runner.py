@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.config import get_settings
@@ -77,6 +78,7 @@ class LaneRunner:
         self._started_event = threading.Event()
         self._stopping = False
         self._wake_pending = False
+        self._grace_seconds = 2.0
         self._active: dict[int, tuple[asyncio.Task[None], asyncio.Event]] = {}
 
     def start(self) -> None:
@@ -84,6 +86,7 @@ class LaneRunner:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stopping = False
+            self._grace_seconds = 2.0
             self._started_event.clear()
             self._thread = threading.Thread(
                 target=self._thread_main,
@@ -93,10 +96,12 @@ class LaneRunner:
             self._thread.start()
         self._started_event.wait(timeout=5.0)
 
-    def stop(self, *, grace_seconds: float = 2.0) -> None:
+    def request_stop(self, *, grace_seconds: float = 2.0) -> None:
+        """非阻塞触发本通道优雅停机信号，便于多通道并行收尾。"""
+
         with self._lock:
             self._stopping = True
-            thread = self._thread
+            self._grace_seconds = max(0.0, float(grace_seconds))
             loop = self._loop
             stop_async = self._stop_async
             wakeup = self._wakeup
@@ -108,14 +113,31 @@ class LaneRunner:
                     loop.call_soon_threadsafe(wakeup.set)
             except RuntimeError:
                 pass
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=max(grace_seconds + 2.0, 3.0))
+
+    def join(self, *, grace_seconds: float = 2.0) -> None:
+        """等待通道线程退出（预留子进程 SIGTERM->SIGKILL 回收窗口），退出后清理引用。"""
+
         with self._lock:
+            thread = self._thread
+            effective_grace = max(self._grace_seconds, max(0.0, float(grace_seconds)))
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(effective_grace + 7.0, 8.0))
+        with self._lock:
+            if thread is not None and thread.is_alive():
+                logger.warning(
+                    "Lane %s thread did not exit within shutdown timeout",
+                    self.lane.value,
+                )
+                return
             self._thread = None
             self._loop = None
             self._wakeup = None
             self._stop_async = None
             self._active.clear()
+
+    def stop(self, *, grace_seconds: float = 2.0) -> None:
+        self.request_stop(grace_seconds=grace_seconds)
+        self.join(grace_seconds=grace_seconds)
 
     def wake(self) -> None:
         """新任务入队后即时唤醒本通道认领循环，不必等待兜底轮询周期。"""
@@ -214,8 +236,12 @@ class LaneRunner:
         # 优雅停机：先给短任务留出收尾窗口，超时后取消以释放子进程与事件循环。
         with self._lock:
             remaining = [task for task, _ in self._active.values()]
+            grace_timeout = self._grace_seconds
         if remaining:
-            _, still_pending = await asyncio.wait(remaining, timeout=2.0)
+            if grace_timeout > 0:
+                _, still_pending = await asyncio.wait(remaining, timeout=grace_timeout)
+            else:
+                still_pending = set(remaining)
             for task in still_pending:
                 task.cancel()
             if still_pending:
@@ -280,13 +306,25 @@ class LaneRunner:
                 lease_seconds=self.lease_seconds,
             )
 
-    def _mark_started(self, job_snapshot: dict[str, Any], handler: JobHandler) -> None:
+    def _mark_started(
+        self,
+        job_snapshot: dict[str, Any],
+        handler: JobHandler,
+    ) -> tuple[bool, bool]:
+        """校验租约仍处于 RUNNING 后同步业务启动态；若认领到启动窗口内已被暂停则直接返回取消信号。"""
+
         session_factory = self._session_factory_getter()
         with session_factory() as session:
             repo = JobRepository(session)
             job = repo.get_job(job_snapshot["id"])
-            if job is None or job.run_token != job_snapshot["run_token"]:
-                return
+            if (
+                job is None
+                or job.status != JobStatus.RUNNING
+                or job.run_token != job_snapshot["run_token"]
+            ):
+                return False, True
+            if job.cancel_requested:
+                return True, True
             handler.on_start(session, job)
             repo.append_event(
                 job.id,
@@ -296,6 +334,7 @@ class LaneRunner:
             )
             session.commit()
         self._notifier.notify(job_snapshot["id"])
+        return True, False
 
     def _finalize_job(
         self,
@@ -309,55 +348,92 @@ class LaneRunner:
         result: dict[str, Any] | None = None,
     ) -> bool:
         session_factory = self._session_factory_getter()
-        with session_factory() as session:
-            repo = JobRepository(session)
-            updated = repo.finish_job(
-                job_id,
+        for attempt in range(3):
+            try:
+                with session_factory() as session:
+                    repo = JobRepository(session)
+                    updated = repo.finish_job(
+                        job_id,
+                        run_token=run_token,
+                        status=status,
+                        error_code=error_code,
+                        error_params=error_params,
+                        commit=False,
+                    )
+                    if not updated:
+                        session.rollback()
+                        return False
+                    job = repo.get_job(job_id)
+                    assert job is not None
+                    if handler is not None:
+                        handler.on_finish(
+                            session,
+                            job,
+                            status,
+                            error_code=error_code,
+                            error_params=error_params,
+                        )
+                    if status == JobStatus.FAILED and error_code:
+                        repo.append_event(
+                            job_id,
+                            event_type="error",
+                            data={
+                                "error_code": error_code,
+                                "error_params": dict(error_params or {}),
+                            },
+                            commit=False,
+                        )
+                    status_payload: dict[str, Any] = {
+                        "status": status.value,
+                        "error_code": error_code,
+                        "error_params": dict(error_params or {}),
+                    }
+                    if result:
+                        status_payload["result"] = dict(result)
+                    repo.append_event(
+                        job_id,
+                        event_type="status",
+                        data=status_payload,
+                        commit=False,
+                    )
+                    session.commit()
+                self._notifier.notify(job_id)
+                return True
+            except OperationalError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+        return False
+
+    async def _safe_finalize_job(
+        self,
+        *,
+        job_id: int,
+        run_token: str,
+        handler: JobHandler | None,
+        status: JobStatus,
+        error_code: str | None = None,
+        error_params: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> bool:
+        try:
+            return await asyncio.to_thread(
+                self._finalize_job,
+                job_id=job_id,
                 run_token=run_token,
+                handler=handler,
                 status=status,
                 error_code=error_code,
                 error_params=error_params,
-                commit=False,
+                result=result,
             )
-            if not updated:
-                session.rollback()
-                return False
-            job = repo.get_job(job_id)
-            assert job is not None
-            if handler is not None:
-                handler.on_finish(
-                    session,
-                    job,
-                    status,
-                    error_code=error_code,
-                    error_params=error_params,
-                )
-            if status == JobStatus.FAILED and error_code:
-                repo.append_event(
-                    job_id,
-                    event_type="error",
-                    data={
-                        "error_code": error_code,
-                        "error_params": dict(error_params or {}),
-                    },
-                    commit=False,
-                )
-            status_payload: dict[str, Any] = {
-                "status": status.value,
-                "error_code": error_code,
-                "error_params": dict(error_params or {}),
-            }
-            if result:
-                status_payload["result"] = dict(result)
-            repo.append_event(
+        except Exception:  # noqa: BLE001 - 终态落库异常须记录日志，不能静默遗失
+            logger.exception(
+                "Failed to finalize job_id=%s status=%s",
                 job_id,
-                event_type="status",
-                data=status_payload,
-                commit=False,
+                status.value,
             )
-            session.commit()
-        self._notifier.notify(job_id)
-        return True
+            return False
 
     async def _execute_job(
         self,
@@ -372,8 +448,7 @@ class LaneRunner:
         try:
             if handler is None:
                 logger.error("No handler registered for job kind=%s id=%s", kind.value, job_id)
-                await asyncio.to_thread(
-                    self._finalize_job,
+                await self._safe_finalize_job(
                     job_id=job_id,
                     run_token=run_token,
                     handler=None,
@@ -386,7 +461,22 @@ class LaneRunner:
                 self._lease_renew_loop(job_id, run_token, cancel_token),
                 name=f"job-lease-{job_id}",
             )
-            await asyncio.to_thread(self._mark_started, job_snapshot, handler)
+            lease_active, already_cancelled = await asyncio.to_thread(
+                self._mark_started,
+                job_snapshot,
+                handler,
+            )
+            if not lease_active:
+                return
+            if already_cancelled or cancel_token.is_set():
+                cancel_token.set()
+                await self._safe_finalize_job(
+                    job_id=job_id,
+                    run_token=run_token,
+                    handler=handler,
+                    status=JobStatus.SUSPENDED,
+                )
+                return
             ctx = JobContext(
                 job_id=job_id,
                 kind=kind,
@@ -407,8 +497,7 @@ class LaneRunner:
                     outcome = JobRunOutcome(status=JobStatus.SUSPENDED)
                 else:
                     outcome = JobRunOutcome(status=JobStatus.SUCCEEDED)
-            await asyncio.to_thread(
-                self._finalize_job,
+            await self._safe_finalize_job(
                 job_id=job_id,
                 run_token=run_token,
                 handler=handler,
@@ -418,8 +507,7 @@ class LaneRunner:
                 result=outcome.result,
             )
         except JobCancelledError:
-            await asyncio.to_thread(
-                self._finalize_job,
+            await self._safe_finalize_job(
                 job_id=job_id,
                 run_token=run_token,
                 handler=handler,
@@ -427,8 +515,7 @@ class LaneRunner:
             )
         except asyncio.CancelledError:
             if cancel_token.is_set():
-                await asyncio.to_thread(
-                    self._finalize_job,
+                await self._safe_finalize_job(
                     job_id=job_id,
                     run_token=run_token,
                     handler=handler,
@@ -440,8 +527,7 @@ class LaneRunner:
         except Exception as exc:  # noqa: BLE001 - 单任务异常必须落库失败，不能拖垮整个通道
             error = app_error_from_exception(exc)
             log_api_exception(exc, error, source=f"job {kind.value}#{job_id}")
-            await asyncio.to_thread(
-                self._finalize_job,
+            await self._safe_finalize_job(
                 job_id=job_id,
                 run_token=run_token,
                 handler=handler,
@@ -541,15 +627,17 @@ class JobRuntime:
                 self._reconcile_thread.start()
         logger.info("Job runtime started owner_id=%s", self.owner_id)
 
-    def stop(self) -> None:
-        """停止租约对账与全部通道线程。"""
+    def stop(self, *, grace_seconds: float = 2.0) -> None:
+        """停止租约对账并并行收尾全部通道线程。"""
 
         with self._lock:
             self._reconcile_stop.set()
             reconcile_thread = self._reconcile_thread
             self._reconcile_thread = None
         for runner in self._lanes.values():
-            runner.stop()
+            runner.request_stop(grace_seconds=grace_seconds)
+        for runner in self._lanes.values():
+            runner.join(grace_seconds=grace_seconds)
         if reconcile_thread is not None and reconcile_thread.is_alive():
             reconcile_thread.join(timeout=3.0)
         logger.info("Job runtime stopped owner_id=%s", self.owner_id)

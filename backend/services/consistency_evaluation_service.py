@@ -248,6 +248,11 @@ class ConsistencyEvaluationService:
                     task.id,
                 )
                 return task, latest_job, False
+            if task.status in {
+                ConsistencyEvaluationStatus.FAILED,
+                ConsistencyEvaluationStatus.SUSPENDED,
+            }:
+                task = self.repository.reset_failed_task(task.id, commit=False)
             job = job_repo.create_job(
                 kind=JobKind.CONSISTENCY_EVALUATION,
                 lane=JobLane.EVAL,
@@ -299,8 +304,9 @@ class ConsistencyEvaluationService:
         thresholds: dict[str, float],
         result: dict[str, Any],
         comfy_result: dict[str, Any],
+        commit: bool = True,
     ) -> dict[str, Any]:
-        """校验子进程指标版本、判定全部轨道并持久化进度快照。"""
+        """校验子进程指标版本、单事务判定全部轨道并持久化完成进度快照。"""
 
         task = self.get_task(task_id)
         if result.get("metric_version") != task.metric_version:
@@ -311,7 +317,7 @@ class ConsistencyEvaluationService:
             int(item["candidate_index"]): item for item in result["tracks"]
         }
         total = len(task.tracks)
-        for index, track in enumerate(task.tracks, start=1):
+        for track in task.tracks:
             raw = result_by_candidate.get(track.candidate_index)
             if raw is None:
                 self.repository.update_track(
@@ -319,6 +325,7 @@ class ConsistencyEvaluationService:
                     status=ConsistencyTrackStatus.ERROR,
                     error_code="consistency.worker_result_missing",
                     error_message=None,
+                    commit=False,
                 )
             else:
                 track_status, checks = self._gate_track(raw, thresholds)
@@ -332,22 +339,20 @@ class ConsistencyEvaluationService:
                     status=track_status,
                     metrics=raw.get("metrics") or {},
                     details=details,
+                    commit=False,
                 )
-            self.repository.update_task(
-                task_id=task.id,
-                progress={
-                    "phase": "vistorybench",
-                    "completed": index,
-                    "total": total,
-                    "comfyui": comfy_result,
-                },
-            )
-        return {
+        final_progress = {
             "phase": "complete",
             "completed": total,
             "total": total,
             "comfyui": comfy_result,
         }
+        self.repository.update_task(
+            task_id=task.id,
+            progress=final_progress,
+            commit=commit,
+        )
+        return final_progress
 
     def sync_task_status_from_job(
         self,

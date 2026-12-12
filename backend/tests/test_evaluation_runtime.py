@@ -329,24 +329,49 @@ def test_probe_runtime_runs_gpu_check_in_subprocess_and_caches_without_importing
 
 
 def test_probe_runtime_handles_subprocess_failure_gracefully(monkeypatch) -> None:
-    """子进程 GPU 探测失败或超时时，probe_runtime 返回不可用诊断而非抛出异常。"""
+    """子进程 GPU 探测失败或超时时，probe_runtime 返回不可用诊断且不缓存瞬时失败。"""
 
     import importlib.util
     from backend.evaluation import runtime as runtime_module
 
     runtime_module.clear_runtime_probe_cache()
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setattr(
-        runtime_module.subprocess,
-        "run",
-        lambda command, **kwargs: subprocess.CompletedProcess(
-            command, 1, stdout="", stderr="cuda init crashed"
-        ),
-    )
-    readiness = runtime_module.probe_runtime()
-    assert readiness.ready is False
-    assert readiness.cuda_available is False
-    assert "cuda init crashed" in (readiness.detail or "")
+    calls = {"count": 0}
+
+    def flaky_run(command, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="cuda init crashed"
+            )
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                {
+                    "onnx_cuda_available": False,
+                    "torch_version": "2.6.0",
+                    "cuda_available": True,
+                    "cuda_device": "Recovered GPU",
+                    "detail": None,
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(runtime_module.subprocess, "run", flaky_run)
+    first = runtime_module.probe_runtime()
+    assert first.ready is False
+    assert first.cuda_available is False
+    assert "cuda init crashed" in (first.detail or "")
+
+    # 瞬时失败未被缓存，后续重试应重新探测并缓存成功结果。
+    second = runtime_module.probe_runtime()
+    third = runtime_module.probe_runtime()
+    assert second.cuda_available is True
+    assert second.cuda_device == "Recovered GPU"
+    assert third.cuda_device == "Recovered GPU"
+    assert calls["count"] == 2
     runtime_module.clear_runtime_probe_cache()
 
 

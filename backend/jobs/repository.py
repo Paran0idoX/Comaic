@@ -201,6 +201,24 @@ class JobRepository:
                 time.sleep(0.01 * (retry + 1))
         return None
 
+    def has_active_lease(
+        self,
+        job_id: int,
+        run_token: str,
+        *,
+        for_update: bool = False,
+    ) -> bool:
+        """校验当前执行者是否仍持有 RUNNING 状态的 run_token 租约，防止失租 worker 覆写数据。"""
+
+        statement = select(BackgroundJob.id).where(
+            BackgroundJob.id == job_id,
+            BackgroundJob.status == JobStatus.RUNNING,
+            BackgroundJob.run_token == run_token,
+        )
+        if for_update:
+            statement = statement.with_for_update()
+        return self.session.scalar(statement.limit(1)) is not None
+
     def renew_lease(
         self,
         job_id: int,
@@ -352,24 +370,33 @@ class JobRepository:
         event_type: str,
         data: dict[str, Any],
         commit: bool = True,
-    ) -> JobEvent:
-        """按 job_id 递增 seq 追加结构化事件，作为 SSE Last-Event-ID 的持久化来源。"""
+        expected_run_token: str | None = None,
+    ) -> JobEvent | None:
+        """按 job_id 递增 seq 追加结构化事件；提供 expected_run_token 时对失租写入做围栏拦截。"""
 
         payload = deepcopy(data)
         for attempt in range(5):
-            max_seq = self.session.scalar(
-                select(func.coalesce(func.max(JobEvent.seq), 0)).where(
-                    JobEvent.job_id == job_id
-                )
-            )
-            event = JobEvent(
-                job_id=job_id,
-                seq=int(max_seq or 0) + 1,
-                type=event_type,
-                data=payload,
-                created_at=utc_now(),
-            )
             try:
+                if expected_run_token is not None and not self.has_active_lease(
+                    job_id,
+                    expected_run_token,
+                    for_update=True,
+                ):
+                    if commit:
+                        self.session.rollback()
+                    return None
+                max_seq = self.session.scalar(
+                    select(func.coalesce(func.max(JobEvent.seq), 0)).where(
+                        JobEvent.job_id == job_id
+                    )
+                )
+                event = JobEvent(
+                    job_id=job_id,
+                    seq=int(max_seq or 0) + 1,
+                    type=event_type,
+                    data=payload,
+                    created_at=utc_now(),
+                )
                 with self.session.begin_nested():
                     self.session.add(event)
                     self.session.flush()
@@ -377,10 +404,16 @@ class JobRepository:
                     self.session.commit()
                 return event
             except IntegrityError:
+                if commit:
+                    self.session.rollback()
                 if attempt == 4:
-                    if commit:
-                        self.session.rollback()
                     raise
+            except OperationalError:
+                if commit:
+                    self.session.rollback()
+                if attempt == 4 or not commit:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
         raise RuntimeError(f"Failed to allocate event sequence for job {job_id}")
 
     def list_events(

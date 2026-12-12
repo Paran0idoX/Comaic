@@ -6,7 +6,6 @@ import asyncio
 import logging
 from pathlib import Path
 import shutil
-import time
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -15,6 +14,7 @@ from backend.i18n.errors import AppError
 from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
+from backend.jobs.repository import JobRepository
 from backend.models.enums import ConsistencyEvaluationStatus, JobKind, JobLane, JobStatus
 from backend.repositories.consistency_evaluation_repository import (
     ConsistencyEvaluationRepository,
@@ -67,6 +67,9 @@ class ConsistencyEvaluationHandler:
 
     def on_start(self, session: Session, job: BackgroundJob) -> None:
         service = self._make_service(session, None)
+        existing = service.repository.get_task(job.target_id)
+        if existing is None or existing.status == ConsistencyEvaluationStatus.SUCCEEDED:
+            return
         service.sync_task_status_from_job(
             job.target_id,
             status=ConsistencyEvaluationStatus.WAITING_RESOURCE,
@@ -156,23 +159,25 @@ class ConsistencyEvaluationHandler:
             "total": snapshot["track_count"],
             "comfyui": comfy_result,
         }
-        await ctx.db(
-            lambda session: self._make_service(session, ctx.store).sync_task_status_from_job(
+
+        def _mark_running(session: Session) -> None:
+            service = self._make_service(session, ctx.store)
+            service.sync_task_status_from_job(
                 task_id,
                 status=ConsistencyEvaluationStatus.RUNNING,
                 progress=running_progress,
-                commit=True,
+                commit=False,
             )
-        )
+            if not JobRepository(session).has_active_lease(
+                ctx.job_id, ctx.run_token, for_update=True
+            ):
+                raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
+            session.commit()
+
+        await ctx.db_if_lease_active(_mark_running)
         await ctx.progress({"task_id": task_id, **running_progress})
 
-        attempt = int(time.time() * 1000)
-        work_dir = (
-            Path(snapshot["work_dir"])
-            / "consistency_evaluations"
-            / f"task-{task_id}"
-            / f"attempt-{attempt}"
-        )
+        work_dir = Path(snapshot["work_dir"]) / f"job-{ctx.job_id}"
         process_runner = snapshot["process_runner"]
         manifest = snapshot["manifest"]
         try:
@@ -209,16 +214,29 @@ class ConsistencyEvaluationHandler:
                 error_code="consistency.evaluation_failed",
             )
 
-        try:
-            final_progress = await ctx.db(
-                lambda session: self._make_service(session, ctx.store).apply_worker_result(
-                    task_id,
-                    manifest=manifest,
-                    thresholds=snapshot["thresholds"],
-                    result=result,
-                    comfy_result=comfy_result,
-                )
+        def _persist_result(session: Session) -> dict[str, Any]:
+            service = self._make_service(session, ctx.store)
+            progress = service.apply_worker_result(
+                task_id,
+                manifest=manifest,
+                thresholds=snapshot["thresholds"],
+                result=result,
+                comfy_result=comfy_result,
+                commit=False,
             )
+            # 在提交轨道结果前复核 run_token 租约，避免失租僵尸 worker 覆写已被对账或续跑的任务。
+            if not JobRepository(session).has_active_lease(
+                ctx.job_id, ctx.run_token, for_update=True
+            ):
+                raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
+            session.commit()
+            return progress
+
+        try:
+            final_progress = await ctx.db_if_lease_active(_persist_result)
+        except JobCancelledError:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return JobRunOutcome(status=JobStatus.SUSPENDED)
         except AppError as exc:
             return JobRunOutcome(
                 status=JobStatus.FAILED,
@@ -232,16 +250,8 @@ class ConsistencyEvaluationHandler:
                 error_code="consistency.evaluation_failed",
             )
 
-        # 评测成功后清理中间数据集目录。
+        # 评测成功后清理中间数据集目录；业务任务 SUCCEEDED 状态交由 run_token 围栏内的 on_finish 原子推进。
         shutil.rmtree(work_dir, ignore_errors=True)
-        await ctx.db(
-            lambda session: self._make_service(session, ctx.store).sync_task_status_from_job(
-                task_id,
-                status=ConsistencyEvaluationStatus.SUCCEEDED,
-                progress=final_progress,
-                commit=True,
-            )
-        )
         await ctx.progress({"task_id": task_id, **final_progress})
         return JobRunOutcome(
             status=JobStatus.SUCCEEDED,

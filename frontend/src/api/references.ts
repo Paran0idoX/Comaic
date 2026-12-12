@@ -421,13 +421,16 @@ export const watchReferenceTask = (
   },
 ): (() => void) => {
   let closed = false
+  let settled = false
   let source: EventSource | null = null
   const refresh = async (terminal: boolean) => {
     try {
       const task = await getReferenceTask(id)
-      if (!closed) callbacks.onTask(task, terminal)
+      if (closed || (!terminal && settled)) return
+      if (terminal) settled = true
+      callbacks.onTask(task, terminal)
     } catch (error) {
-      if (!closed) {
+      if (!closed && (!settled || terminal)) {
         callbacks.onError(
           error instanceof ApiError ? error : new ApiError('Invalid reference task event'),
         )
@@ -443,15 +446,25 @@ export const watchReferenceTask = (
       }
       source = new EventSource(`/api/jobs/${jobId}/events`)
       source.addEventListener('progress', () => {
-        void refresh(false)
+        if (!settled) void refresh(false)
       })
       source.addEventListener('status', () => {
-        void refresh(false)
+        if (!settled) void refresh(false)
       })
       source.addEventListener('done', () => {
+        settled = true
+        referenceTaskJobIds.delete(id)
         source?.close()
         void refresh(true)
       })
+      source.onerror = () => {
+        if (closed || settled) return
+        if (source?.readyState === EventSource.CLOSED) {
+          closed = true
+          referenceTaskJobIds.delete(id)
+          callbacks.onError(new ApiError('Reference task stream closed unexpectedly'))
+        }
+      }
     })
     .catch((error) => {
       if (!closed) {
