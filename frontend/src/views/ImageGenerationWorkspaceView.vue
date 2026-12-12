@@ -325,7 +325,11 @@ const generationReadinessItems = computed<ReadinessItem[]>(() => [
   {
     key: 'specs',
     label: t('imageGeneration.readiness.specs'),
-    detail: t('imageGeneration.readiness.specProgress', { ready: specReadyPageCount.value, total: pages.value.length }),
+    detail: t(
+      'imageGeneration.readiness.specProgress',
+      { ready: specReadyPageCount.value, total: pages.value.length },
+      pages.value.length,
+    ),
     status: pages.value.length > 0 && specReadyPageCount.value === pages.value.length ? 'ready' : 'blocked',
     to: { path: '/image-specs', query: { project_id: selectedProjectId.value ?? undefined, script_task_id: selectedTaskId.value ?? undefined } },
     actionLabel: t('imageGeneration.readiness.openSpecs'),
@@ -341,11 +345,15 @@ const generationReadinessItems = computed<ReadinessItem[]>(() => [
   {
     key: 'results',
     label: t('imageGeneration.readiness.results'),
-    detail: t('imageGeneration.readiness.resultProgress', {
-      generated: generatedPageCount.value,
-      selected: selectedImagePageCount.value,
-      total: pages.value.length,
-    }),
+    detail: t(
+      'imageGeneration.readiness.resultProgress',
+      {
+        generated: generatedPageCount.value,
+        selected: selectedImagePageCount.value,
+        total: pages.value.length,
+      },
+      pages.value.length,
+    ),
     status: pages.value.length > 0 && selectedImagePageCount.value === pages.value.length
       ? 'ready'
       : generatedPageCount.value > 0 ? 'info' : 'pending',
@@ -512,10 +520,15 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
     }
   }
   if (event === 'start') {
-    return t('imageGeneration.events.startText', {
+    const numericTotal =
+      typeof payload.total === 'number' && Number.isFinite(payload.total) ? payload.total : null
+    const startParams = {
       taskId: String(payload.task_id ?? '-'),
-      total: String(payload.total ?? '-'),
-    })
+      total: numericTotal ?? String(payload.total ?? '-'),
+    }
+    return numericTotal !== null
+      ? t('imageGeneration.events.startText', startParams, numericTotal)
+      : t('imageGeneration.events.startText', startParams)
   }
   if (event === 'page_task') {
     return t('imageGeneration.events.pageTaskText', {

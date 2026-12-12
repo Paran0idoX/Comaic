@@ -214,7 +214,7 @@ onBeforeUnmount(cancel)
                 <p v-if="row.jev.missing_context_sources?.length">{{ t('reviewRules.missingContext') }}：{{ contextNames(row.jev.missing_context_sources) }}</p>
                 <p v-if="row.jev.model">{{ row.jev.model }}</p>
                 <p v-if="row.jev.queue_ms != null">{{ t('reviewRules.queueTime', { ms: row.jev.queue_ms }) }} · {{ t('reviewRules.callTime', { ms: row.jev.elapsed_ms }) }}</p>
-                <p v-if="row.jev.request_bytes != null">{{ t('reviewRules.requestBytes', { bytes: row.jev.request_bytes }) }}</p>
+                <p v-if="row.jev.request_bytes != null">{{ t('reviewRules.requestBytes', { bytes: row.jev.request_bytes }, row.jev.request_bytes) }}</p>
                 <p v-if="row.jev.usage">{{ t('reviewRules.tokens', { input: row.jev.usage.input_tokens, output: row.jev.usage.output_tokens }) }}</p>
                 <p v-if="row.jev.probabilities"><span v-for="(value, choice) in row.jev.probabilities" :key="choice" class="choice-probability">{{ t(`reviewRules.choices.${choice}`) }} {{ (Number(value) * 100).toFixed(2) }}%</span></p>
               </template>

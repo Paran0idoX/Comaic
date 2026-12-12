@@ -567,16 +567,28 @@ const firstMissingPageNo = () => {
 const describePayload = (event: string, payload: Record<string, unknown>) => {
   if (typeof payload.code === 'string') {
     const key = `backendEvents.${payload.code}`
-    const translated = t(key, {
+    const numericCount =
+      typeof payload.count === 'number' && Number.isFinite(payload.count) ? payload.count : null
+    const outfitCount =
+      typeof payload.outfit_count === 'number' && Number.isFinite(payload.outfit_count)
+        ? t('backendEvents.script.visual_settings.outfitCount', { count: payload.outfit_count })
+        : String(payload.outfit_count ?? '-')
+    const sceneCount =
+      typeof payload.scene_count === 'number' && Number.isFinite(payload.scene_count)
+        ? t('backendEvents.script.visual_settings.sceneCount', { count: payload.scene_count })
+        : String(payload.scene_count ?? '-')
+    const eventParams = {
       attempt: String(payload.attempt ?? '-'),
       sectionNo: String(payload.section_no ?? '-'),
       pageNo: String(payload.page_no ?? '-'),
       pageStart: String(payload.page_start ?? '-'),
       pageEnd: String(payload.page_end ?? '-'),
-      count: String(payload.count ?? '-'),
-      outfitCount: String(payload.outfit_count ?? '-'),
-      sceneCount: String(payload.scene_count ?? '-'),
-    })
+      count: numericCount ?? String(payload.count ?? '-'),
+      outfitCount,
+      sceneCount,
+    }
+    const translated =
+      numericCount !== null ? t(key, eventParams, numericCount) : t(key, eventParams)
     if (translated !== key) {
       return translated
     }
@@ -614,7 +626,7 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
       sectionNo: String(section?.section_no ?? '-'),
       pageStart: String(section?.page_start ?? '-'),
       pageEnd: String(section?.page_end ?? '-'),
-      count: String(pageCount),
+      count: pageCount,
     })
   }
   if (event === 'section') {
@@ -1082,7 +1094,7 @@ const notifyJobTerminalMessage = (finishedJob: BackgroundJob, finalState?: Scrip
       const failed = finalState?.reviewSummary?.failed ?? 0
       const passed = finalState?.reviewSummary?.passed ?? 0
       if (failed > 0) {
-        ElMessage.warning(t('scripts.messages.reviewPartial', { passed, failed }))
+        ElMessage.warning(t('scripts.messages.reviewPartial', { passed, failed }, failed))
       } else {
         ElMessage.success(t('scripts.messages.reviewSuccess', { count: passed }))
       }
@@ -1758,10 +1770,14 @@ onBeforeUnmount(() => {
           <strong>{{ t('scripts.taskProgress.title') }}</strong>
           <span>
             {{
-              t('scripts.taskProgress.completed', {
-                completed: String(completedPageCount),
-                total: String(taskTotalPages),
-              })
+              t(
+                'scripts.taskProgress.completed',
+                {
+                  completed: completedPageCount,
+                  total: taskTotalPages,
+                },
+                taskTotalPages,
+              )
             }}
           </span>
         </div>
@@ -1798,7 +1814,7 @@ onBeforeUnmount(() => {
 
           <div v-if="!configurationExpanded" class="script-config__summary">
             <strong>{{ t('ux.currentBatch') }} #{{ currentTask?.id }}</strong>
-            <span>{{ t('scripts.taskProgress.completed', { completed: String(completedPageCount), total: String(taskTotalPages) }) }}</span>
+            <span>{{ t('scripts.taskProgress.completed', { completed: completedPageCount, total: taskTotalPages }, taskTotalPages) }}</span>
             <el-button link type="primary" @click="showGenerationConfiguration = true">{{ t('ux.showConfiguration') }}</el-button>
           </div>
           <el-form v-show="configurationExpanded" label-position="top" class="script-config__form">

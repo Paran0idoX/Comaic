@@ -394,7 +394,7 @@ const prepare = async () => {
     activityCenter.upsertActivity({
       id: `reference-prompt-batch-${job.target_id}`,
       kind: 'referencePromptBatch',
-      label: t('referenceLibrary.batch.activityLabel', { total: batchRows.length }),
+      label: t('referenceLibrary.batch.activityLabel', { total: batchRows.length }, batchRows.length),
       status: normalizeActivityStatus(job.status),
       progress: 0,
       route: `/visual-settings?project_id=${props.projectId}&tab=references`,
@@ -612,7 +612,7 @@ onBeforeUnmount(() => cleanupSubscription())
       <el-button @click="back">{{ t('referenceLibrary.batch.back') }}</el-button>
       <el-button @click="goToStage(1)">{{ t('referenceLibrary.batch.backPrompts') }}</el-button>
       <el-button type="primary" @click="close">{{ t('referenceLibrary.batch.closeGeneration') }}</el-button></div>
-      <template v-else><span class="batch-footer-summary">{{ t('referenceLibrary.batch.summary', { subjects: selectedOwners.length, tasks: plannedTasks.length, count: requestCount }) }}</span><div class="batch-footer">
+      <template v-else><span class="batch-footer-summary">{{ t('referenceLibrary.batch.summary', { subjects: t('referenceLibrary.batch.subjectCount', { count: selectedOwners.length }), tasks: t('referenceLibrary.batch.taskCount', { count: plannedTasks.length }), count: t('referenceLibrary.batch.requestCount', { count: requestCount }) }) }}</span><div class="batch-footer">
       <el-button :disabled="submitting" @click="close">{{ t('projects.cancel') }}</el-button>
       <el-button v-if="reviewing" :disabled="submitting" @click="back">{{ t('referenceLibrary.batch.back') }}</el-button>
       <el-button v-if="createdTasks.length" :disabled="submitting" :type="reviewing && !draftChanged ? 'primary' : 'default'" @click="goToStage(2)">{{ t('referenceLibrary.batch.viewGeneration') }}</el-button>

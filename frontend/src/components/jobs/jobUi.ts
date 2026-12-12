@@ -98,3 +98,34 @@ export const summarizeActivityPill = (
 
   return { running, queued, active, attention, mode }
 }
+
+export type JobTranslateFn = (key: string, named?: Record<string, unknown>) => string
+export type JobTranslateExistsFn = (key: string) => boolean
+
+/** 将后台 Job 的稳定 error_code 解析为本地化错误文案，避免暴露未翻译的内部键名。 */
+export const resolveJobErrorMessage = (
+  errorCode: string | null | undefined,
+  errorParams: Record<string, unknown> | null | undefined,
+  t: JobTranslateFn,
+  te?: JobTranslateExistsFn,
+  fallbackMessage?: string | null,
+): string | null => {
+  const code = typeof errorCode === 'string' ? errorCode.trim() : ''
+  if (code) {
+    const key = `backendErrors.${code}`
+    const exists = typeof te === 'function' ? te(key) : true
+    if (exists) {
+      const translated = t(key, errorParams ?? {})
+      if (translated && translated !== key) {
+        return translated
+      }
+    }
+    if (fallbackMessage?.trim()) {
+      return fallbackMessage.trim()
+    }
+    const genericKey = 'jobs.banner.unknownError'
+    const generic = t(genericKey)
+    return generic !== genericKey ? generic : null
+  }
+  return fallbackMessage?.trim() || null
+}

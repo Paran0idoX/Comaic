@@ -425,18 +425,22 @@ const imageSpecReadinessItems = computed<ReadinessItem[]>(() => [
     key: 'scope',
     label: t('imageSpecs.readiness.scope'),
     detail: t('imageSpecs.readiness.scopeDetail', {
-      pages: selectedTask.value?.total_pages ?? 0,
-      specs: expectedSpecCount.value,
+      pages: t('imageSpecs.readiness.pageCount', { count: selectedTask.value?.total_pages ?? 0 }),
+      specs: t('imageSpecs.readiness.specCount', { count: expectedSpecCount.value }),
     }),
     status: selectedTask.value ? 'info' : 'pending',
   },
   {
     key: 'result',
     label: t('imageSpecs.readiness.result'),
-    detail: t('imageSpecs.readiness.resultDetail', {
-      pages: validSpecPageCount.value,
-      total: selectedTask.value?.total_pages ?? 0,
-    }),
+    detail: t(
+      'imageSpecs.readiness.resultDetail',
+      {
+        pages: validSpecPageCount.value,
+        total: selectedTask.value?.total_pages ?? 0,
+      },
+      selectedTask.value?.total_pages ?? 0,
+    ),
     status: selectedTask.value && validSpecPageCount.value === selectedTask.value.total_pages
       ? 'ready' : staleSpecPageCount.value > 0 ? 'blocked' : 'pending',
   },
@@ -912,7 +916,7 @@ onBeforeUnmount(() => {
         <strong>{{ t('imageSpecs.runtime.specs') }}</strong>
         <span>{{ t('imageSpecs.runtime.elapsed', { time: compilationElapsedTime }) }}</span>
       </div>
-      <p>{{ t('imageSpecs.runtime.specProgress', { completed: visibleCompilation.completedSpecs, total: visibleCompilation.totalSpecs || visibleCompilation.totalPages * promptTypeOrder.length }) }}</p>
+      <p>{{ t('imageSpecs.runtime.specProgress', { completed: visibleCompilation.completedSpecs, total: visibleCompilation.totalSpecs || visibleCompilation.totalPages * promptTypeOrder.length }, visibleCompilation.totalSpecs || visibleCompilation.totalPages * promptTypeOrder.length) }}</p>
       <el-progress v-if="visibleCompilation.totalSpecs > 0" :percentage="Math.min(100, Math.round(visibleCompilation.completedSpecs * 100 / visibleCompilation.totalSpecs))" />
     </section>
 
@@ -977,10 +981,22 @@ onBeforeUnmount(() => {
         <p>
           {{
             t('imageSpecs.compilationStatus.summary', {
-              pages: latestSpecCompilation.completed_pages,
-              totalPages: latestSpecCompilation.total_pages,
-              specs: latestSpecCompilation.completed_specs,
-              totalSpecs: latestSpecCompilation.total_specs,
+              pages: t(
+                'imageSpecs.compilationStatus.pageProgress',
+                {
+                  pages: latestSpecCompilation.completed_pages,
+                  total: latestSpecCompilation.total_pages,
+                },
+                latestSpecCompilation.total_pages,
+              ),
+              specs: t(
+                'imageSpecs.compilationStatus.specProgress',
+                {
+                  specs: latestSpecCompilation.completed_specs,
+                  total: latestSpecCompilation.total_specs,
+                },
+                latestSpecCompilation.total_specs,
+              ),
             })
           }}
         </p>

@@ -1,0 +1,652 @@
+<script setup lang="ts">
+import { Picture, Warning, ZoomIn } from '@element-plus/icons-vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+
+import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
+import {
+  buildComicStripEntries,
+  summarizeComicStrip,
+  type ComicStripEntry,
+  type ComicStripPage,
+} from '@/components/workspace/comicStrip'
+
+// 整本终稿暗室连看弹窗：按 P01→Pn 连续排布终稿画面，显式标注未选终稿与尚未生图的空缺页并支持直跳选图。
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean
+    pages: ComicStripPage[]
+    title?: string
+    initialPageId?: number | null
+  }>(),
+  {
+    title: undefined,
+    initialPageId: null,
+  },
+)
+
+const emit = defineEmits<{
+  'update:modelValue': [value: boolean]
+  selectPage: [pageId: number]
+}>()
+
+const { t } = useI18n()
+
+const filterMode = ref<'all' | 'missing'>('all')
+const viewerIndex = ref<number | null>(null)
+const stripContainer = ref<HTMLElement | null>(null)
+
+const visible = computed({
+  get: () => props.modelValue,
+  set: (value: boolean) => emit('update:modelValue', value),
+})
+
+const entries = computed<ComicStripEntry[]>(() => buildComicStripEntries(props.pages))
+const summary = computed(() => summarizeComicStrip(entries.value))
+
+const displayedEntries = computed(() =>
+  filterMode.value === 'missing'
+    ? entries.value.filter((entry) => entry.state !== 'selected')
+    : entries.value,
+)
+
+const selectedImageUrls = computed(() =>
+  entries.value
+    .map((entry) => entry.imageUrl)
+    .filter((url): url is string => Boolean(url)),
+)
+
+const resolvedTitle = computed(() => props.title?.trim() || t('comicStrip.title'))
+
+const progressText = computed(() =>
+  t(
+    'comicStrip.progressSummary',
+    { selected: summary.value.selected, total: summary.value.total },
+    summary.value.total,
+  ),
+)
+
+const openZoom = (entry: ComicStripEntry) => {
+  if (!entry.imageUrl) return
+  const index = selectedImageUrls.value.indexOf(entry.imageUrl)
+  if (index >= 0) {
+    viewerIndex.value = index
+  }
+}
+
+const closeZoom = () => {
+  viewerIndex.value = null
+}
+
+const jumpToPage = (pageId: number) => {
+  const target = stripContainer.value?.querySelector<HTMLElement>(`[data-strip-page-id="${pageId}"]`)
+  target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+const handleSelectPage = (pageId: number) => {
+  emit('selectPage', pageId)
+}
+
+const handleClose = () => {
+  closeZoom()
+  visible.value = false
+}
+
+const handleKeydown = (event: KeyboardEvent) => {
+  if (!props.modelValue || event.key !== 'Escape') return
+  if (viewerIndex.value !== null) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeZoom()
+    return
+  }
+  event.preventDefault()
+  handleClose()
+}
+
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (!open) {
+      closeZoom()
+      return
+    }
+    filterMode.value = 'all'
+    if (props.initialPageId !== null) {
+      jumpToPage(props.initialPageId)
+    }
+  },
+  { flush: 'post', immediate: true },
+)
+
+watch(
+  () => summary.value.gapCount,
+  (gapCount) => {
+    if (gapCount === 0 && filterMode.value === 'missing') {
+      filterMode.value = 'all'
+    }
+  },
+)
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleKeydown, true)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleKeydown, true)
+  }
+})
+</script>
+
+<template>
+  <el-dialog
+    v-model="visible"
+    class="comic-strip-dialog"
+    fullscreen
+    append-to-body
+    :title="resolvedTitle"
+    :close-on-press-escape="false"
+    @close="handleClose"
+  >
+    <template #header>
+      <div class="comic-strip-header">
+        <div class="comic-strip-header__top">
+          <div class="comic-strip-header__titles">
+            <h2>{{ resolvedTitle }}</h2>
+            <p>{{ t('comicStrip.subtitle') }}</p>
+          </div>
+
+          <div class="comic-strip-header__metrics">
+            <span class="comic-strip-pill tabular">{{ progressText }}</span>
+            <span
+              v-if="summary.gapCount > 0"
+              class="comic-strip-pill comic-strip-pill--gap tabular"
+            >
+              {{ t('comicStrip.missingCount', { count: summary.gapCount }) }}
+            </span>
+            <span
+              v-else-if="summary.total > 0"
+              class="comic-strip-pill comic-strip-pill--ready"
+            >
+              {{ t('comicStrip.allFinalized') }}
+            </span>
+
+            <div
+              v-if="summary.gapCount > 0"
+              class="comic-strip-filter"
+              role="group"
+              :aria-label="resolvedTitle"
+            >
+              <button
+                type="button"
+                class="comic-strip-filter__btn"
+                :class="{ 'is-active': filterMode === 'all' }"
+                :aria-pressed="filterMode === 'all'"
+                @click="filterMode = 'all'"
+              >
+                {{ t('comicStrip.filterAll') }}
+              </button>
+              <button
+                type="button"
+                class="comic-strip-filter__btn"
+                :class="{ 'is-active': filterMode === 'missing' }"
+                :aria-pressed="filterMode === 'missing'"
+                @click="filterMode = 'missing'"
+              >
+                {{ t('comicStrip.filterMissing') }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <nav
+          v-if="entries.length > 0"
+          class="comic-strip-folio-rail"
+          :aria-label="resolvedTitle"
+        >
+          <button
+            v-for="entry in entries"
+            :key="entry.pageId"
+            type="button"
+            class="comic-strip-folio-btn tabular"
+            :class="`comic-strip-folio-btn--${entry.state}`"
+            :aria-label="t('comicStrip.jumpTo', { folio: entry.folio })"
+            @click="
+              filterMode = 'all';
+              jumpToPage(entry.pageId)
+            "
+          >
+            {{ entry.folio }}
+          </button>
+        </nav>
+      </div>
+    </template>
+
+    <div ref="stripContainer" class="comic-strip-body">
+      <el-empty v-if="displayedEntries.length === 0" :description="t('comicStrip.empty')" />
+
+      <ol v-else class="comic-strip-list">
+        <li
+          v-for="entry in displayedEntries"
+          :key="entry.pageId"
+          class="comic-strip-page"
+          :class="`comic-strip-page--${entry.state}`"
+          :data-strip-page-id="entry.pageId"
+        >
+          <header class="comic-strip-page__bar">
+            <div class="comic-strip-page__meta">
+              <PageFolioBadge
+                :page-no="entry.pageNo"
+                :tone="entry.state === 'selected' ? 'dark' : 'warning'"
+              />
+              <span v-if="entry.summary" class="comic-strip-page__summary">
+                {{ entry.summary }}
+              </span>
+            </div>
+
+            <div class="comic-strip-page__actions">
+              <el-button
+                v-if="entry.state === 'selected'"
+                class="comic-strip-dark-btn"
+                size="small"
+                :icon="ZoomIn"
+                :aria-label="t('comicStrip.zoomPage', { folio: entry.folio })"
+                @click="openZoom(entry)"
+              >
+                {{ t('imageGeneration.quick.preview') }}
+              </el-button>
+              <el-button
+                class="comic-strip-dark-btn"
+                size="small"
+                @click="handleSelectPage(entry.pageId)"
+              >
+                {{
+                  entry.state === 'selected'
+                    ? t('comicStrip.changeFinal')
+                    : t('comicStrip.selectNow')
+                }}
+              </el-button>
+            </div>
+          </header>
+
+          <button
+            v-if="entry.state === 'selected' && entry.imageUrl"
+            type="button"
+            class="comic-strip-page__art-btn"
+            :aria-label="t('comicStrip.zoomPage', { folio: entry.folio })"
+            @click="openZoom(entry)"
+          >
+            <el-image
+              :src="entry.imageUrl"
+              :alt="t('imageGeneration.pages.pageLabel', { page: entry.pageNo })"
+              fit="contain"
+              lazy
+            />
+          </button>
+
+          <div v-else class="comic-strip-gap">
+            <el-icon class="comic-strip-gap__icon" aria-hidden="true">
+              <component :is="entry.state === 'unselected' ? Picture : Warning" />
+            </el-icon>
+            <strong class="comic-strip-gap__title">
+              {{
+                entry.state === 'unselected'
+                  ? t('comicStrip.unselectedTitle')
+                  : t('comicStrip.missingTitle')
+              }}
+            </strong>
+            <p class="comic-strip-gap__hint">
+              {{
+                entry.state === 'unselected'
+                  ? t('comicStrip.unselectedHint', { count: entry.candidateCount })
+                  : t('comicStrip.missingHint')
+              }}
+            </p>
+            <el-button
+              v-if="entry.state === 'unselected'"
+              type="primary"
+              size="small"
+              @click="handleSelectPage(entry.pageId)"
+            >
+              {{ t('comicStrip.selectNow') }}
+            </el-button>
+          </div>
+        </li>
+      </ol>
+    </div>
+
+    <template #footer>
+      <div class="comic-strip-footer">
+        <span class="comic-strip-footer__meta tabular">{{ progressText }}</span>
+        <el-button class="comic-strip-dark-btn" @click="handleClose">
+          {{ t('comicStrip.close') }}
+        </el-button>
+      </div>
+    </template>
+  </el-dialog>
+
+  <el-image-viewer
+    v-if="viewerIndex !== null && selectedImageUrls.length > 0"
+    :url-list="selectedImageUrls"
+    :initial-index="viewerIndex"
+    teleported
+    @close="closeZoom"
+  />
+</template>
+
+<style scoped>
+:global(.comic-strip-dialog) {
+  display: flex;
+  flex-direction: column;
+  background: var(--c-lightbox-bg) !important;
+  color: var(--c-ink-inverse);
+}
+
+:global(.comic-strip-dialog .el-dialog__header) {
+  flex-shrink: 0;
+  margin-right: 0;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--c-lightbox-border);
+  background: var(--c-lightbox-surface);
+}
+
+:global(.comic-strip-dialog .el-dialog__headerbtn .el-dialog__close) {
+  color: #cbd5e1;
+}
+
+:global(.comic-strip-dialog .el-dialog__headerbtn:hover .el-dialog__close) {
+  color: var(--c-ink-inverse);
+}
+
+:global(.comic-strip-dialog .el-dialog__body) {
+  flex: 1;
+  min-height: 0;
+  padding: 20px 16px 32px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--c-lightbox-bg);
+}
+
+:global(.comic-strip-dialog .el-dialog__footer) {
+  flex-shrink: 0;
+  padding: 10px 20px;
+  border-top: 1px solid var(--c-lightbox-border);
+  background: var(--c-lightbox-surface);
+}
+
+:global(.comic-strip-dialog .el-empty__description p) {
+  color: #cbd5e1;
+}
+
+.comic-strip-header {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 28px;
+}
+
+.comic-strip-header__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.comic-strip-header__titles h2 {
+  margin: 0;
+  color: var(--c-ink-inverse);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.comic-strip-header__titles p {
+  margin: 2px 0 0;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.comic-strip-header__metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.comic-strip-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--c-lightbox-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-lightbox-bg);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.comic-strip-pill--gap {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(180, 83, 9, 0.2);
+  color: #fcd34d;
+}
+
+.comic-strip-pill--ready {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(21, 128, 61, 0.22);
+  color: #86efac;
+}
+
+.comic-strip-filter {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--c-lightbox-border);
+  border-radius: var(--radius-md);
+  background: var(--c-lightbox-bg);
+}
+
+.comic-strip-filter__btn {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.comic-strip-filter__btn.is-active {
+  background: var(--c-accent);
+  color: var(--c-ink-inverse);
+  font-weight: 600;
+}
+
+.comic-strip-folio-rail {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.comic-strip-folio-btn {
+  flex: 0 0 auto;
+  min-width: 40px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--c-lightbox-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-lightbox-bg);
+  color: #cbd5e1;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.comic-strip-folio-btn--unselected {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
+.comic-strip-folio-btn--missing {
+  border-style: dashed;
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #fca5a5;
+}
+
+.comic-strip-folio-btn:hover {
+  border-color: var(--c-accent);
+  color: var(--c-ink-inverse);
+}
+
+.comic-strip-body {
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.comic-strip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comic-strip-page {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--c-lightbox-border);
+  border-radius: var(--radius-md);
+  background: var(--c-lightbox-surface);
+  overflow: hidden;
+  scroll-margin-top: 16px;
+}
+
+.comic-strip-page--unselected {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.comic-strip-page--missing {
+  border-style: dashed;
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.comic-strip-page__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--c-lightbox-border);
+}
+
+.comic-strip-page__meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.comic-strip-page__summary {
+  color: #cbd5e1;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comic-strip-page__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.comic-strip-page__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.comic-strip-page__art-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  background: var(--c-lightbox-bg);
+  cursor: zoom-in;
+}
+
+.comic-strip-page__art-btn .el-image {
+  width: 100%;
+  max-height: min(78dvh, 960px);
+}
+
+.comic-strip-gap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px 20px;
+  background: var(--c-lightbox-bg);
+  text-align: center;
+}
+
+.comic-strip-gap__icon {
+  font-size: 24px;
+  color: #fbbf24;
+}
+
+.comic-strip-page--missing .comic-strip-gap__icon {
+  color: #f87171;
+}
+
+.comic-strip-gap__title {
+  color: var(--c-ink-inverse);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.comic-strip-gap__hint {
+  max-width: 44ch;
+  margin: 0;
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.comic-strip-dark-btn {
+  border-color: var(--c-lightbox-border);
+  background: var(--c-lightbox-bg);
+  color: var(--c-ink-inverse);
+}
+
+.comic-strip-dark-btn:hover:not(:disabled) {
+  border-color: #475569;
+  background: #1e293b;
+  color: var(--c-ink-inverse);
+}
+
+.comic-strip-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 12px;
+}
+
+.comic-strip-footer__meta {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+</style>

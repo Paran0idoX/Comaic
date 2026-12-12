@@ -25,6 +25,22 @@ export const buildWorkflowLocation = (
   return { path, query }
 }
 
+export const WORKSPACE_TITLE_KEYS: Readonly<Record<string, string>> = {
+  '/outline': 'routeTitles.outline',
+  '/scripts': 'routeTitles.scripts',
+  '/visual-settings': 'routeTitles.visualSettings',
+  '/image-specs': 'routeTitles.imageSpecs',
+  '/image-generation': 'routeTitles.imageGeneration',
+}
+
+export type SettingsTabKey = 'general' | 'api' | 'image-tools' | 'prompts' | 'review-rules'
+
+export type ResolvedReturnTarget = {
+  fullPath: string
+  path: string
+  titleKey: string
+}
+
 /** 构造系统设置入口链接，在非设置页进入时附带 return_to 以便后续一键返回；已在设置页时保留当前 tab 与 return_to。 */
 export const buildSettingsLocation = (currentPath: string, currentFullPath: string): RouteLocationRaw => {
   if (currentPath === '/settings') {
@@ -33,6 +49,55 @@ export const buildSettingsLocation = (currentPath: string, currentFullPath: stri
   return {
     path: '/settings',
     query: { return_to: currentFullPath },
+  }
+}
+
+/** 构造直达指定设置页签的链接，并自动携带安全 return_to 以便配置完一键返回原工作台。 */
+export const buildSettingsTabLocation = (
+  tab: SettingsTabKey,
+  currentPath: string,
+  currentFullPath: string,
+  existingReturnTo?: unknown,
+): RouteLocationRaw => {
+  const query: LocationQueryRaw = { tab }
+  if (currentPath === '/settings') {
+    const preserved = resolveReturnToLocation(existingReturnTo)
+    if (preserved) {
+      query.return_to = preserved.fullPath
+    }
+  } else if (currentFullPath) {
+    const validated = resolveReturnToLocation(currentFullPath)
+    if (validated) {
+      query.return_to = validated.fullPath
+    }
+  }
+  return {
+    path: '/settings',
+    query,
+  }
+}
+
+/** 校验并解析 return_to 查询参数，仅允许返回本站 5 个工作台路由，防止开放重定向或回到 /settings 死循环。 */
+export const resolveReturnToLocation = (raw: unknown): ResolvedReturnTarget | null => {
+  const candidate = Array.isArray(raw) ? raw[0] : raw
+  if (typeof candidate !== 'string') return null
+  const trimmed = candidate.trim()
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || /[\r\n]/.test(trimmed)) {
+    return null
+  }
+  const [rawPath] = trimmed.split(/[?#]/)
+  const normalizedPath = rawPath && rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
+  if (!normalizedPath || normalizedPath === '/settings') {
+    return null
+  }
+  const titleKey = WORKSPACE_TITLE_KEYS[normalizedPath]
+  if (!titleKey) {
+    return null
+  }
+  return {
+    fullPath: trimmed,
+    path: normalizedPath,
+    titleKey,
   }
 }
 

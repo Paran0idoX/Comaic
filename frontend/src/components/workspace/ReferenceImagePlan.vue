@@ -2,59 +2,195 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-type Reference = { order?: number; label?: string; asset_id?: number; id?: number; object_id?: number | null; object_url?: string | null; role?: string; purpose?: string; reason?: string; reason_code?: string; reason_params?: Record<string, string | number>; owner?: { category?: string; key?: string; name?: string } }
-type Plan = { order_known?: boolean; capacity?: number; items?: Reference[]; omitted?: Reference[]; fallbacks?: Reference[] }
+import {
+  buildKeyedReferenceItems,
+  buildReferencePlanAlt,
+  type ReferencePlanData,
+  type ReferencePlanItem,
+} from '@/components/workspace/referencePlan'
+
 const props = defineProps<{ plan: unknown; actual?: boolean }>()
 const { t, te } = useI18n()
-const value = computed<Plan>(() => props.plan && typeof props.plan === 'object' ? props.plan as Plan : {})
-const source = (item: Reference) => item.object_url || (item.object_id ? `/api/objects/${item.object_id}/content` : '')
-const reason = (item: Reference) => {
+
+const value = computed<ReferencePlanData>(() =>
+  props.plan && typeof props.plan === 'object' ? (props.plan as ReferencePlanData) : {},
+)
+
+const keyedItems = computed(() => buildKeyedReferenceItems(value.value.items, 'items'))
+const keyedOmitted = computed(() => buildKeyedReferenceItems(value.value.omitted, 'omitted'))
+const keyedFallbacks = computed(() => buildKeyedReferenceItems(value.value.fallbacks, 'fallbacks'))
+
+const source = (item: ReferencePlanItem) =>
+  item.object_url || (item.object_id ? `/api/objects/${item.object_id}/content` : '')
+
+const reason = (item: ReferencePlanItem) => {
   const key = `referenceInputs.${item.reason_code?.split('.').pop()}`
   return item.reason_code && te(key) ? t(key, item.reason_params ?? {}) : item.reason ?? ''
 }
+
+const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
+  buildReferencePlanAlt(item, orderNumber, {
+    purposeLabel: t(`referenceInputs.${item.purpose || 'identity'}`),
+    roleLabel: item.role ? t(`visualSettings.roleLabels.${item.role}`) : undefined,
+    orderLabel: t('referenceInputs.order', { order: orderNumber }),
+  })
 </script>
 
 <template>
   <section class="reference-plan">
     <h3>{{ t(actual ? 'referenceInputs.actual' : 'referenceInputs.planned') }}</h3>
-    <el-alert v-if="actual && value.order_known !== true" type="info" :closable="false" :title="t('referenceInputs.historical')" />
+    <el-alert
+      v-if="actual && value.order_known !== true"
+      type="info"
+      :closable="false"
+      :title="t('referenceInputs.historical')"
+    />
     <template v-else>
-      <p v-if="actual && value.capacity !== undefined">{{ t('referenceInputs.capacity', { count: value.capacity }) }}</p>
-      <div v-if="value.items?.length" class="reference-grid">
-        <article v-for="(item, index) in value.items" :key="`${item.asset_id ?? item.id}-${index}`" class="reference-item">
-          <el-image v-if="source(item)" :src="source(item)" :preview-src-list="[source(item)]" preview-teleported fit="contain" lazy>
-            <template #error><span>{{ t('referenceInputs.file_unavailable') }}</span></template>
+      <p v-if="actual && value.capacity !== undefined" class="reference-capacity tabular">
+        {{ t('referenceInputs.capacity', { count: value.capacity }) }}
+      </p>
+      <div v-if="keyedItems.length" class="reference-grid">
+        <article v-for="entry in keyedItems" :key="entry.key" class="reference-item">
+          <el-image
+            v-if="source(entry.item)"
+            :src="source(entry.item)"
+            :alt="imageAlt(entry.item, entry.orderNumber)"
+            :preview-src-list="[source(entry.item)]"
+            preview-teleported
+            fit="contain"
+            lazy
+          >
+            <template #error>
+              <span>{{ t('referenceInputs.file_unavailable') }}</span>
+            </template>
           </el-image>
-          <div>
-            <el-tag size="small">{{ t('referenceInputs.order', { order: item.order ?? index + 1 }) }}</el-tag>
-            <strong>{{ item.owner?.name || item.owner?.key }}</strong>
-            <p>{{ t(`referenceInputs.${item.purpose || 'identity'}`) }}<template v-if="item.role"> · {{ t(`visualSettings.roleLabels.${item.role}`) }}</template></p>
-            <p>{{ reason(item) }}</p>
+          <div class="reference-item__body">
+            <el-tag size="small" class="tabular">
+              {{ t('referenceInputs.order', { order: entry.orderNumber }) }}
+            </el-tag>
+            <strong>{{ entry.item.owner?.name || entry.item.owner?.key }}</strong>
+            <p>
+              {{ t(`referenceInputs.${entry.item.purpose || 'identity'}`)
+              }}<template v-if="entry.item.role">
+                · {{ t(`visualSettings.roleLabels.${entry.item.role}`) }}
+              </template>
+            </p>
+            <p v-if="reason(entry.item)">{{ reason(entry.item) }}</p>
           </div>
         </article>
       </div>
-      <p v-else class="reference-empty">{{ t(actual ? 'referenceInputs.actualEmpty' : 'referenceInputs.empty') }}</p>
-      <div v-if="value.omitted?.length" class="reference-notes">
+      <p v-else class="reference-empty">
+        {{ t(actual ? 'referenceInputs.actualEmpty' : 'referenceInputs.empty') }}
+      </p>
+      <div v-if="keyedOmitted.length" class="reference-notes">
         <h4>{{ t('referenceInputs.omitted') }}</h4>
-        <p v-for="(item, index) in value.omitted" :key="index">{{ item.owner?.name || item.owner?.key }} · {{ reason(item) }}</p>
+        <p v-for="entry in keyedOmitted" :key="entry.key">
+          {{ entry.item.owner?.name || entry.item.owner?.key }} · {{ reason(entry.item) }}
+        </p>
       </div>
-      <div v-if="value.fallbacks?.length" class="reference-notes">
+      <div v-if="keyedFallbacks.length" class="reference-notes">
         <h4>{{ t('referenceInputs.fallbacks') }}</h4>
-        <p v-for="(item, index) in value.fallbacks" :key="index">{{ item.owner?.name || item.owner?.key }} · {{ reason(item) }}</p>
+        <p v-for="entry in keyedFallbacks" :key="entry.key">
+          {{ entry.item.owner?.name || entry.item.owner?.key }} · {{ reason(entry.item) }}
+        </p>
       </div>
     </template>
   </section>
 </template>
 
 <style scoped>
-.reference-plan { margin: 16px 0; padding: 0 20px; }
-.reference-plan h3 { margin: 0 0 12px; font-size: 15px; }
-.reference-empty { margin: 0; color: var(--c-ink-muted); font-size: 13px; }
-.reference-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
-.reference-item { display: flex; gap: 12px; padding: 12px; border: 1px solid var(--el-border-color-light); border-radius: 8px; min-width: 0; }
-.reference-item .el-image { width: 88px; height: 112px; flex-shrink: 0; background: var(--el-fill-color-light); }
-.reference-item strong { display: block; margin-top: 6px; }
-.reference-item p { font-size: 13px; line-height: 1.5; margin: 6px 0; overflow-wrap: anywhere; }
-.reference-notes { color: var(--el-text-color-secondary); font-size: 13px; }
-@media (max-width: 600px) { .reference-grid { grid-template-columns: 1fr; } }
+.reference-plan {
+  min-width: 0;
+  margin: 16px 0;
+  padding: 0 20px;
+}
+
+.reference-plan h3 {
+  margin: 0 0 12px;
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.reference-capacity {
+  margin: 0 0 10px;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+}
+
+.reference-empty {
+  margin: 0;
+  color: var(--c-ink-muted);
+  font-size: 13px;
+}
+
+.reference-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.reference-item {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+}
+
+.reference-item__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.reference-item .el-image {
+  width: 88px;
+  height: 112px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+}
+
+.reference-item strong {
+  display: block;
+  margin-top: 6px;
+  color: var(--c-ink-primary);
+  overflow-wrap: anywhere;
+}
+
+.reference-item p {
+  margin: 6px 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.reference-notes {
+  min-width: 0;
+  margin-top: 12px;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+}
+
+.reference-notes h4 {
+  margin: 0 0 6px;
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.reference-notes p {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767.98px) {
+  .reference-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 </style>
