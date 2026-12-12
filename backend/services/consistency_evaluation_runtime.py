@@ -6,7 +6,7 @@ import logging
 from queue import Queue
 import threading
 
-from backend.models.database import SessionLocal
+from backend.db.session import session_scope
 from backend.repositories.consistency_evaluation_repository import (
     ConsistencyEvaluationRepository,
 )
@@ -59,7 +59,7 @@ class ConsistencyEvaluationRuntime:
                 self._queue.task_done()
                 return
             try:
-                with SessionLocal() as session:
+                with session_scope() as session:
                     service = ConsistencyEvaluationService(
                         ConsistencyEvaluationRepository(session)
                     )

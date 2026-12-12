@@ -162,7 +162,7 @@ async def test_batch_retries_missing_location_before_lock_or_writer(context_serv
         assert locked["page_plan"][0]["scene_key"] == "campus"
         yield "phase", {"code": "test.workers.started"}
 
-    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda: Planner())
+    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **_kw: Planner())
     monkeypatch.setattr(service, "_stream_concurrent_sections", start_workers)
     events = [event async for event in service._stream_batch_task(
         task=task, outline_version=old_task.outline_version, user_requirement="", is_continue=False,

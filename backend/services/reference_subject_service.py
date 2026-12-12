@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 from backend.i18n.errors import AppError
-from backend.models.comic import ComicProject, ReferenceSubject, ScriptScene
+from backend.models.comic import ReferenceSubject
 from backend.models.enums import VisualEntityType
 from backend.models.scene_conditions import SCENE_DEFINITION_VERSION
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
@@ -14,7 +14,7 @@ class ReferenceSubjectService:
         self.repository = repository
 
     def require_project(self, project_id: int):
-        if self.repository.session.get(ComicProject, project_id) is None:
+        if not self.repository.project_exists(project_id):
             raise AppError("reference.project_not_found", status_code=404)
 
     def get(self, subject_id: int):
@@ -69,21 +69,18 @@ class ReferenceSubjectService:
                         if scene.task.scene_definition_version < SCENE_DEFINITION_VERSION else ())) if value),
                     negative_constraints=scene.negative_constraints,
                     scene_definition_version=scene.task.scene_definition_version)
-                self.repository.session.add(subject)
-                self.repository.session.flush()
+                self.repository.add_and_flush(subject)
             scene.reference_subject_id = subject.id
             changed = True
         if changed:
-            self.repository.session.commit()
+            self.repository.commit()
 
     def assign_scene(self, scene_id: int, reference_subject_id: int | None):
-        scene = self.repository.session.get(ScriptScene, scene_id)
+        scene = self.repository.get_script_scene(scene_id)
         if scene is None:
             raise AppError("reference.scene_not_found", status_code=404)
         if reference_subject_id is not None:
             subject = self.get(reference_subject_id)
             if subject.entity_type != VisualEntityType.SCENE or subject.project_id != scene.task.project_id:
                 raise AppError("reference.owner_invalid", status_code=422)
-        scene.reference_subject_id = reference_subject_id
-        self.repository.session.commit()
-        return scene
+        return self.repository.assign_scene_subject(scene, reference_subject_id)

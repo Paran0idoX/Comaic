@@ -8,6 +8,8 @@
 Comaic/
 ├── backend/                  # FastAPI + LangChain + SQLAlchemy + Alembic
 │   ├── main.py               # 应用入口：lifespan、异常中间件、路由挂载、/health
+│   ├── config.py             # pydantic-settings 集中配置（不依赖 CWD）
+│   ├── db/                   # ORM Base、方言隔离 Engine、get_session/session_scope 与 Checkpointer 工厂
 │   ├── api/                  # FastAPI 路由（10 个模块）及 schemas/ Pydantic 模型
 │   ├── agents/               # 单一智能任务 Agent 与 structured_output 重试封装
 │   ├── services/             # 业务编排、状态流转、编译器与后台 Runtime

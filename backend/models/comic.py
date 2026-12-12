@@ -18,7 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from backend.models.database import Base
+from backend.db.base import Base
 from backend.models.enums import (
     ApprovalStatus,
     CharacterVisualType,

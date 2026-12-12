@@ -17,7 +17,11 @@ from backend.models.comic import (
     ImageGenerationToolPreset,
     OutlineCharacter,
     OutlineVersion,
+    OutfitVariant,
+    ReferenceSubject,
+    SceneVisualVersion,
     StyleProfile,
+    VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
@@ -329,3 +333,68 @@ class CharacterReferenceRepository:
         )
         self.session.commit()
         return int(result.rowcount or 0)
+
+    def get_outfit_variant(self, outfit_variant_id: int) -> OutfitVariant | None:
+        return self.session.get(OutfitVariant, outfit_variant_id)
+
+    def get_reference_subject(self, subject_id: int) -> ReferenceSubject | None:
+        return self.session.get(ReferenceSubject, subject_id)
+
+    def get_scene_visual_version(self, version_id: int) -> SceneVisualVersion | None:
+        return self.session.get(SceneVisualVersion, version_id)
+
+    def get_visual_asset(self, asset_id: int) -> VisualAsset | None:
+        return self.session.get(VisualAsset, asset_id)
+
+    def get_latest_approved_character_face_asset(
+        self,
+        *,
+        project_id: int,
+        entity_type: VisualEntityType,
+        entity_id: int | None,
+    ) -> VisualAsset | None:
+        return self.session.scalar(
+            select(VisualAsset)
+            .where(
+                VisualAsset.project_id == project_id,
+                VisualAsset.entity_type == entity_type,
+                VisualAsset.entity_id == entity_id,
+                VisualAsset.role == VisualAssetRole.IDENTITY_FACE,
+                VisualAsset.status == ApprovalStatus.APPROVED,
+                VisualAsset.local_path.is_not(None),
+            )
+            .order_by(VisualAsset.version.desc(), VisualAsset.id.desc())
+            .limit(1)
+        )
+
+    def list_project_task_ids(
+        self,
+        project_id: int,
+        *,
+        entity_type: VisualEntityType | None = None,
+        entity_id: int | None = None,
+        reference_subject_id: int | None = None,
+        limit: int = 200,
+    ) -> list[int]:
+        query = select(CharacterReferenceGenerationTask.id).where(
+            CharacterReferenceGenerationTask.project_id == project_id
+        )
+        if entity_type is not None:
+            query = query.where(CharacterReferenceGenerationTask.entity_type == entity_type)
+        if entity_id is not None:
+            query = query.where(CharacterReferenceGenerationTask.entity_id == entity_id)
+        if reference_subject_id is not None:
+            query = query.where(
+                CharacterReferenceGenerationTask.reference_subject_id == reference_subject_id
+            )
+        return list(
+            self.session.scalars(
+                query.order_by(CharacterReferenceGenerationTask.id.desc()).limit(limit)
+            )
+        )
+
+    def commit(self) -> None:
+        self.session.commit()
+
+    def rollback(self) -> None:
+        self.session.rollback()

@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator
 
 from PIL import Image
 
+from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import (
     ComicImage,
@@ -68,7 +69,7 @@ class ImageGenerationService:
     ):
         self.repository = repository
         self.comfy_client = comfy_client or ComfyUIClient(
-            os.getenv("COMFYUI_BASE_URL", "http://127.0.0.1:8188")
+            get_settings().comfyui_base_url
         )
         self.output_dir = Path(output_dir)
 
@@ -377,7 +378,7 @@ class ImageGenerationService:
     def _ensure_batch_idle(self, batch_task: GenerationTask) -> None:
         """暂停仅停止后续页；仍在执行的页面及新鲜心跳必须阻挡继续请求。"""
 
-        self.repository.session.expire_all()
+        self.repository.expire_all()
         active_ids = running_task_registry.snapshot_ids()[1]
         stale_before = utc_now() - timedelta(seconds=ZOMBIE_TIMEOUT_SECONDS)
         for task in [batch_task, *batch_task.child_tasks]:
@@ -513,7 +514,7 @@ class ImageGenerationService:
         frozen_batch = json.loads(existing_batch_task.input_snapshot_json) if existing_batch_task and existing_batch_task.input_snapshot_json else None
         if frozen_batch and frozen_batch.get("pages"):
             preset = frozen_preset(preset, next(iter(frozen_batch["pages"].values()))["spec"])
-            pages = [self.repository.session.get(ComicPage, int(page_id)) for page_id in frozen_batch["pages"]]
+            pages = [self.repository.get_comic_page(int(page_id)) for page_id in frozen_batch["pages"]]
             if any(page is None for page in pages):
                 raise AppError("image_generation.page_not_found", status_code=404)
             # 规范 JSON 会按字符串键排序，不能把 "10" 排在 "2" 前的顺序用作续跑页序。
@@ -535,7 +536,7 @@ class ImageGenerationService:
         page_specs: dict[int, ImageSpec] = {}
         for page in pages:
             saved_page = (frozen_batch or {}).get("pages", {}).get(str(page.id))
-            spec = self.repository.session.get(ImageSpec, saved_page["image_spec_id"]) if saved_page else generation_repository.latest_spec_for_page(
+            spec = self.repository.get_image_spec(saved_page["image_spec_id"]) if saved_page else generation_repository.latest_spec_for_page(
                 page_id=page.id,
                 prompt_type=preset.prompt_type,
                 generation_mode=generation_mode,
@@ -598,8 +599,10 @@ class ImageGenerationService:
             candidate_count=candidates_per_page,
         )
         if not frozen_batch:
-            batch_task.input_snapshot_json = canonical_json({"schema_version": 1, "page_order": [page.id for page in pages], "pages": {str(page.id): {"image_spec_id": page_specs[page.id].id, "spec": prepared_pages[page.id], "seeds": page_seed_pairs[page.id]} for page in pages}})
-            self.repository.session.commit()
+            self.repository.save_generation_task_snapshot(
+                batch_task,
+                canonical_json({"schema_version": 1, "page_order": [page.id for page in pages], "pages": {str(page.id): {"image_spec_id": page_specs[page.id].id, "spec": prepared_pages[page.id], "seeds": page_seed_pairs[page.id]} for page in pages}}),
+            )
         batch_task = self.repository.update_generation_task(
             task_id=batch_task.id,
             status=GenerationTaskStatus.RUNNING,
@@ -1158,7 +1161,7 @@ class ImageGenerationService:
         )
 
     def _get_page(self, page_id: int) -> ComicPage:
-        page = self.repository.session.get(ComicPage, page_id)
+        page = self.repository.get_comic_page(page_id)
         if page is None:
             raise ValueError(f"ComicPage not found: {page_id}")
         return page

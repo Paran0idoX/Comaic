@@ -95,7 +95,7 @@ class ReferenceVisualProfileService:
         model = {K.CHARACTER: OutlineCharacter, K.OUTFIT: OutfitVariant,
             K.SCENE_SUBJECT: ReferenceSubject, K.PROP_SUBJECT: ReferenceSubject,
             K.SCENE_VERSION: SceneVisualVersion}[kind]
-        owner = self.session.get(model, owner_id, populate_existing=True)
+        owner = self.repo.get_owner(model, owner_id)
         valid = owner is not None
         if valid:
             owner_project = owner.outline_version.project_id if kind == K.CHARACTER else owner.project_id
@@ -115,7 +115,7 @@ class ReferenceVisualProfileService:
         elif kind == K.SCENE_VERSION:
             fields = {key: getattr(owner, key) or "" for key in ("landmarks_json", "spatial_relations_json", "camera_presets_json",
                 "object_states_json", "color_palette_json", "lighting_state_json")}
-            scene = self.session.get(ScriptScene, owner.script_scene_id, populate_existing=True)
+            scene = self.repo.get_script_scene(owner.script_scene_id)
             fields.update(environment_details=scene.environment_details or "", negative_constraints=scene.negative_constraints or "",
                 base_lighting=scene.lighting or "", base_color_palette=scene.color_palette or "",
                 base_weather=scene.weather or "", base_time_of_day=scene.time_of_day or "", location_type=scene.location_type or "")
@@ -152,10 +152,18 @@ class ReferenceVisualProfileService:
         if not missing:
             return cached, warnings
         # 此方法只用于准备预览；创建任务不能调用它，以免回滚半批任务。
-        self.session.rollback()
+        from backend.llm_clients.factory import get_active_chat_config_snapshot
+        from backend.repositories.comic_repository import ComicRepository
+
+        llm_config = get_active_chat_config_snapshot(
+            ComicRepository(self.repo.session),
+            thinking_enabled=False,
+            read_only=True,
+        )
+        self.repo.rollback()
         if self.agent_factory is None:
             from backend.agents.reference_visual_agent import ReferenceVisualAgent
-            factory = ReferenceVisualAgent
+            factory = lambda: ReferenceVisualAgent(llm_config=llm_config)
         else:
             factory = self.agent_factory
         try:
@@ -168,7 +176,7 @@ class ReferenceVisualProfileService:
         except Exception as exc:
             raise AppError("reference.profile_extraction_failed", status_code=422) from exc
         try:
-            self.session.expire_all()
+            self.repo.expire_all()
             # 也检查缓存基准修订，防止提炼新造型时依据了旧身份或旧场景。
             for profile in cached:
                 current = self.repo.get(profile["id"])
@@ -183,9 +191,9 @@ class ReferenceVisualProfileService:
                 self.repo.save(project_id=project_id, kind=profile.kind, owner_id=profile.owner_id,
                     source_hash=source_hash(source), data=profile.data.model_dump(mode="json"),
                     expected_revision=revisions[(profile.kind, profile.owner_id)])
-            self.session.commit()
+            self.repo.commit()
         except Exception:
-            self.session.rollback()
+            self.repo.rollback()
             raise
         return [profile_response(self.repo.find(project_id, kind, owner_id)).model_dump(mode="json") for kind, owner_id in identities], warnings
 
@@ -221,8 +229,8 @@ class ReferenceVisualProfileService:
         try:
             saved = self.repo.save(project_id=record.project_id, kind=record.kind, owner_id=record.owner_id,
                 source_hash=record.source_hash, data=data.model_dump(mode="json"), expected_revision=expected_revision)
-            self.session.commit()
+            self.repo.commit()
             return profile_response(saved)
         except Exception:
-            self.session.rollback()
+            self.repo.rollback()
             raise

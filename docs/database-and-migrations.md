@@ -1,6 +1,6 @@
 # 数据库模型与 Alembic 迁移规范
 
-数据库入口位于 [`backend/models/database.py`](../backend/models/database.py)，默认连接 `sqlite:///data/comaic.sqlite3`（从项目根目录运行时写入根目录 `data/`，可通过 `.env` 的 `DATABASE_URL` 覆盖）。
+数据库入口位于 [`backend/db/`](../backend/db/)（由 [`backend/config.py`](../backend/config.py) 的 `Settings` 统一提供配置），默认连接锚定到仓库根目录的 `sqlite:///<repo>/data/comaic.sqlite3`（不依赖当前工作目录，可通过 `.env` 的 `DATABASE_URL` 覆盖）。SQLite 连接自动开启 `WAL`、`busy_timeout=5000` 与 `foreign_keys=ON`；API 层通过 `Depends(get_session)` / `Depends(get_session_factory)` 注入会话，后台代码通过 `session_scope()` 打开短会话。
 
 ## 1. 核心数据表分组总览
 
@@ -73,5 +73,5 @@ alembic heads
 alembic history
 
 # 空库初始化检查（避免污染真实 data/comaic.sqlite3，建议在独立测试或临时 DATABASE_URL 下验证）
-python -c "from backend.models.database import init_db; init_db(); print('db ready')"
+python -c "from backend.db.session import init_db; init_db(); print('db ready')"
 ```

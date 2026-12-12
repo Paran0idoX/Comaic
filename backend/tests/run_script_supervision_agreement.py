@@ -13,7 +13,9 @@ from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent, JEV_REVIEW_CONCURRENCY
 from backend.decision_clients.factory import get_jev_config_snapshot
 from backend.decision_clients.jev import JevClient
+from backend.db.session import session_scope
 from backend.llm_clients.factory import create_chat_model, get_active_chat_config_snapshot
+from backend.repositories.comic_repository import ComicRepository
 from backend.models.enums import ScriptReviewContextSource
 from backend.tests.jev_rule_cases import samples
 from backend.tests.run_jev_context_comparison import new_trial
@@ -196,7 +198,8 @@ async def run_production(path, reference):
     logging.disable(logging.CRITICAL)
     report = json.loads(reference.read_text(encoding="utf-8"))
     config = get_jev_config_snapshot()
-    llm_config = get_active_chat_config_snapshot(thinking_enabled=False, read_only=True)
+    with session_scope() as session:
+        llm_config = get_active_chat_config_snapshot(ComicRepository(session), thinking_enabled=False, read_only=True)
     snapshot = default_script_review_rules()
     if not llm_config.api_key:
         raise SystemExit("benchmark.key_missing")
@@ -277,7 +280,8 @@ async def run_probes(path):
               "results": results, "summary": summary, "llm_repetitions": []}
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"context_probe_calls": len(results), "summary": summary}, ensure_ascii=False), flush=True)
-    llm_config = get_active_chat_config_snapshot(thinking_enabled=False, read_only=True)
+    with session_scope() as session:
+        llm_config = get_active_chat_config_snapshot(ComicRepository(session), thinking_enabled=False, read_only=True)
     model = create_chat_model(llm_config)
     # 对明确允许但生产 LLM 曾退回的页面复核，不使用初审结论或原 LLM 意见。
     for sample_id in ("single_moment_06", "consistent_state_02", "character_constraints_07", "scene_constraints_01", "scene_constraints_06"):
@@ -294,7 +298,8 @@ async def run_probes(path):
 async def run(path, limit):
     logging.disable(logging.CRITICAL)
     config = replace(get_jev_config_snapshot(), script_supervisor_enabled=True)
-    llm_config = get_active_chat_config_snapshot(thinking_enabled=False, read_only=True)
+    with session_scope() as session:
+        llm_config = get_active_chat_config_snapshot(ComicRepository(session), thinking_enabled=False, read_only=True)
     if not config.api_key or not llm_config.api_key:
         raise SystemExit("benchmark.key_missing")
     snapshot = default_script_review_rules()

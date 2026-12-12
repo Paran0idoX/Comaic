@@ -23,7 +23,7 @@ from backend.models.comic import (
     StyleProfile,
     VisualAsset,
 )
-from backend.models.database import Base
+from backend.db.base import Base
 from backend.models.enums import (
     ApprovalStatus,
     ComicPageStatus,

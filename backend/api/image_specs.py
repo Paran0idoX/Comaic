@@ -1,6 +1,7 @@
 import json
 
-from fastapi import APIRouter, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
+from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.image_spec import (
@@ -8,16 +9,16 @@ from backend.api.schemas.image_spec import (
     ContinuityCompilationResponse,
     ContinuityEventResponse,
     ImageSpecCompilationResponse,
-    ImageSpecResponse,
     ImageSpecPresetRequest,
     ImageSpecPresetResponse,
+    ImageSpecResponse,
     VisualSnapshotResponse,
 )
 from backend.api.scripts import SSE_HEADERS, sse_event
+from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import AppError, http_exception, sse_error_payload
 from backend.i18n.locale import request_locale
 from backend.models.comic import ContinuityCompilation, ImagePromptPreset
-from backend.models.database import SessionLocal
 from backend.models.enums import ImagePromptPresetKind, ImagePromptType
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
@@ -45,13 +46,13 @@ def preset_response(item: ImagePromptPreset) -> ImageSpecPresetResponse:
 def list_presets(
     request: Request,
     kind: ImagePromptPresetKind | None = None,
+    session: Session = Depends(get_session),
 ) -> list[ImageSpecPresetResponse]:
-    with SessionLocal() as session:
-        service = ImageSpecService(ImageSpecRepository(session))
-        try:
-            return [preset_response(item) for item in service.list_presets(kind)]
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        return [preset_response(item) for item in service.list_presets(kind)]
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
 
 
 @router.post(
@@ -62,13 +63,13 @@ def list_presets(
 def create_preset(
     payload: ImageSpecPresetRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> ImageSpecPresetResponse:
-    with SessionLocal() as session:
-        service = ImageSpecService(ImageSpecRepository(session))
-        try:
-            return preset_response(service.create_preset(**payload.model_dump()))
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        return preset_response(service.create_preset(**payload.model_dump()))
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
 
 
 @router.put("/presets/{preset_id}", response_model=ImageSpecPresetResponse)
@@ -76,25 +77,28 @@ def update_preset(
     preset_id: int,
     payload: ImageSpecPresetRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> ImageSpecPresetResponse:
-    with SessionLocal() as session:
-        service = ImageSpecService(ImageSpecRepository(session))
-        try:
-            return preset_response(
-                service.update_preset(preset_id=preset_id, **payload.model_dump())
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        return preset_response(
+            service.update_preset(preset_id=preset_id, **payload.model_dump())
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
 
 
 @router.delete("/presets/{preset_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_preset(preset_id: int, request: Request) -> Response:
-    with SessionLocal() as session:
-        service = ImageSpecService(ImageSpecRepository(session))
-        try:
-            service.delete_preset(preset_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
+def delete_preset(
+    preset_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> Response:
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        service.delete_preset(preset_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -146,17 +150,17 @@ def list_task_specs(
     task_id: int,
     request: Request,
     prompt_type: ImagePromptType | None = None,
+    session: Session = Depends(get_session),
 ) -> list[ImageSpecResponse]:
-    with SessionLocal() as session:
-        service = ImageSpecService(ImageSpecRepository(session))
-        try:
-            items = service.list_task_specs(
-                task_id=task_id,
-                prompt_type=prompt_type,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return [ImageSpecResponse.model_validate(item) for item in items]
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        items = service.list_task_specs(
+            task_id=task_id,
+            prompt_type=prompt_type,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [ImageSpecResponse.model_validate(item) for item in items]
 
 
 @router.get(
@@ -166,18 +170,18 @@ def list_task_specs(
 def list_continuity_compilations(
     task_id: int,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> list[ContinuityCompilationResponse]:
-    with SessionLocal() as session:
-        repository = ImageSpecRepository(session)
-        if repository.get_script_task(task_id) is None:
-            raise http_exception(
-                ValueError(f"ScriptGenerationTask not found: {task_id}"),
-                request_locale(request),
-            )
-        return [
-            compilation_response(item)
-            for item in repository.list_compilations(task_id)
-        ]
+    repository = ImageSpecRepository(session)
+    if repository.get_script_task(task_id) is None:
+        raise http_exception(
+            ValueError(f"ScriptGenerationTask not found: {task_id}"),
+            request_locale(request),
+        )
+    return [
+        compilation_response(item)
+        for item in repository.list_compilations(task_id)
+    ]
 
 
 @router.get(
@@ -187,14 +191,14 @@ def list_continuity_compilations(
 def list_image_spec_compilations(
     task_id: int,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> list[ImageSpecCompilationResponse]:
-    with SessionLocal() as session:
-        service = ImageSpecService(ImageSpecRepository(session))
-        try:
-            items = service.list_image_spec_compilations(task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return [ImageSpecCompilationResponse.model_validate(item) for item in items]
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        items = service.list_image_spec_compilations(task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [ImageSpecCompilationResponse.model_validate(item) for item in items]
 
 
 @router.post("/script-tasks/{task_id}/compile/stream")
@@ -202,11 +206,12 @@ def compile_task_stream(
     task_id: int,
     payload: CompileImageSpecsRequest,
     request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     locale = request_locale(request)
 
     async def event_generator():
-        with SessionLocal() as session:
+        with session_factory() as session:
             service = ImageSpecService(ImageSpecRepository(session))
             try:
                 async for event, data in service.stream_compile_task(

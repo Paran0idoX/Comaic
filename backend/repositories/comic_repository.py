@@ -12,6 +12,7 @@ from backend.models.comic import (
     GenerationTask,
     ImageGenerationToolPreset,
     ImagePromptPreset,
+    ImageSpec,
     LLMConfig,
     OutlineCharacter,
     OutlineVersion,
@@ -1793,3 +1794,33 @@ class ComicRepository:
         self.session.commit()
         self.session.refresh(task)
         return task
+
+    def get_script_scene(self, scene_id: int) -> ScriptScene | None:
+        return self.session.get(ScriptScene, scene_id)
+
+    def get_comic_page(self, page_id: int) -> ComicPage | None:
+        return self.session.get(ComicPage, page_id)
+
+    def get_image_spec(self, spec_id: int) -> ImageSpec | None:
+        return self.session.get(ImageSpec, spec_id)
+
+    def set_script_scene_reference_subject(
+        self,
+        scene: ScriptScene,
+        reference_subject_id: int | None,
+    ) -> ScriptScene:
+        scene.reference_subject_id = reference_subject_id
+        self.session.commit()
+        return scene
+
+    def save_generation_task_snapshot(
+        self,
+        task: GenerationTask,
+        input_snapshot_json: str,
+    ) -> GenerationTask:
+        task.input_snapshot_json = input_snapshot_json
+        self.session.commit()
+        return task
+
+    def expire_all(self) -> None:
+        self.session.expire_all()

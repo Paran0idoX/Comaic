@@ -14,7 +14,7 @@ import asyncio
 from sqlalchemy import inspect
 
 from backend.main import app, health
-from backend.models.database import engine
+from backend.db.engine import get_engine
 
 paths = {route.path for route in app.routes}
 assert '/api/image-specs/script-tasks/{task_id}/compile/stream' in paths
@@ -45,7 +45,7 @@ assert all(not path.startswith('/api/image-prompts') for path in paths)
 async def smoke():
     async with app.router.lifespan_context(app):
         assert health() == {'status': 'ok'}
-        inspector = inspect(engine)
+        inspector = inspect(get_engine())
         assert 'model_profile' not in inspector.get_table_names()
         spec_columns = {item['name'] for item in inspector.get_columns('image_spec')}
         assert 'prompt_type' in spec_columns

@@ -14,6 +14,11 @@ from backend.agents.script_supervisor_agent import ScriptSupervisorAgent, JEV_RE
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
 from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot
 from backend.i18n.errors import AppError, app_error_from_exception
+from backend.llm_clients.factory import (
+    LLMConfigInput,
+    default_llm_config_input,
+    get_active_chat_config_snapshot,
+)
 from backend.models.comic import (
     ComicPage,
     ComicProject,
@@ -184,7 +189,7 @@ class ScriptService:
                 existing.section.task if existing is not None and existing.section is not None else
                 self.repository.get_latest_script_task_for_project(project_id))
         selected_scene_id = scene_id if scene_id is not None else existing.scene_id
-        selected_scene = self.repository.session.get(ScriptScene, selected_scene_id)
+        selected_scene = self.repository.get_script_scene(selected_scene_id)
         if (task is None or task.project_id != project_id or selected_scene is None
                 or selected_scene.task_id != task.id or selected_scene.task.project_id != project_id):
             raise AppError("script.scene_binding_invalid", status_code=422)
@@ -297,7 +302,8 @@ class ScriptService:
             )
             outline_characters = self._outline_characters_context(outline_version.id)
             # 单页也先锁定真实地点，不能用占位场景把环境条件混入固定设定。
-            planning_agent = ScriptPlanningAgent()
+            llm_config = self._resolve_llm_config(thinking_enabled=False, read_only=True)
+            planning_agent = ScriptPlanningAgent(llm_config=llm_config)
             planning_feedback = ""
             for attempt in range(1, 4):
                 plans = await planning_agent.generate_section_plan(
@@ -330,8 +336,11 @@ class ScriptService:
             )
             locked = self._section_visual_context(task_id=task.id, section=section, outline_version_id=outline_version.id)
             section_scenes, section_characters = locked["scenes"], locked["characters"]
-            writer_agent = PageScriptWriterAgent(rules_snapshot=rules_snapshot)
-            supervisor_agent = ScriptSupervisorAgent(rules_snapshot=rules_snapshot)
+            writer_agent = PageScriptWriterAgent(llm_config=llm_config, rules_snapshot=rules_snapshot)
+            supervisor_agent = ScriptSupervisorAgent(
+                llm_config=llm_config if rules_snapshot.enabled else None,
+                rules_snapshot=rules_snapshot,
+            )
             previous_context = {"completed_section_summaries": [], "recent_full_sections": []}
             feedback = ""
             normalized_pages: list[dict] | None = None
@@ -520,7 +529,17 @@ class ScriptService:
                 "violated_rule_ids": [], "review_source": ScriptReviewSource.STRUCTURAL.value},
                 "structural": {"status": ScriptReviewStageStatus.FAILED.value, "reason_code": "script.trial.structure_invalid"},
                 "jev": skipped, "llm": dict(skipped), "elapsed_ms": round((time.monotonic() - started) * 1000)}
-        supervisor = ScriptSupervisorAgent(rules_snapshot=rules_snapshot, include_rule_results=True, read_only=True)
+        llm_config = (
+            self._resolve_llm_config(thinking_enabled=False, read_only=True)
+            if rules_snapshot.enabled
+            else None
+        )
+        supervisor = ScriptSupervisorAgent(
+            llm_config=llm_config,
+            rules_snapshot=rules_snapshot,
+            include_rule_results=True,
+            read_only=True,
+        )
         result = await supervisor.review_section_pages(
             outline=outline.content, current_section=self._section_agent_context(section, visual),
             section_scenes=visual["scenes"], section_characters=visual["characters"],
@@ -608,6 +627,11 @@ class ScriptService:
 
         section_limit = max(1, min(20, self.repository.get_app_settings().script_section_max_concurrency))
         slots = ScriptConcurrency.create(section_limit)
+        llm_config = (
+            self._resolve_llm_config(thinking_enabled=False, read_only=True)
+            if rules_snapshot.enabled
+            else None
+        )
         event_queue: asyncio.Queue[dict] = asyncio.Queue()
         jobs = []
         for section_id in sorted(pages_by_section, key=lambda value: sections_by_id[value].section_no):
@@ -624,7 +648,12 @@ class ScriptService:
             visual_context["scenes"] = list(scene_map.values())
             jobs.append((
                 section, visual_context, [self._page_to_writer_payload(page) for page in section_pages],
-                ScriptSupervisorAgent(rules_snapshot=rules_snapshot, decision_slots=slots.decision, llm_slots=slots.llm),
+                ScriptSupervisorAgent(
+                    llm_config=llm_config,
+                    rules_snapshot=rules_snapshot,
+                    decision_slots=slots.decision,
+                    llm_slots=slots.llm,
+                ),
             ))
 
         async def review_section(section, visual, pages, supervisor):
@@ -752,7 +781,8 @@ class ScriptService:
             if not persisted_sections:
                 normalized_sections: list[dict] | None = None
                 planning_feedback = ""
-                planning_agent = ScriptPlanningAgent()
+                planning_llm_config = self._resolve_llm_config(thinking_enabled=False, read_only=True)
+                planning_agent = ScriptPlanningAgent(llm_config=planning_llm_config)
                 for attempt in range(1, 4):
                     if self._is_script_task_suspended(task.id):
                         yield "suspended", {
@@ -862,6 +892,22 @@ class ScriptService:
                 "status": task.status.value,
                 "code": error.code,
             }
+
+    def _resolve_llm_config(
+        self,
+        *,
+        thinking_enabled: bool | None = None,
+        read_only: bool = True,
+    ) -> LLMConfigInput:
+        """从当前 Repository 冻结模型配置快照；离线单测传入最小桩仓库时回退默认快照。"""
+
+        if hasattr(self.repository, "get_active_llm_config"):
+            return get_active_chat_config_snapshot(
+                self.repository,
+                thinking_enabled=thinking_enabled,
+                read_only=read_only,
+            )
+        return default_llm_config_input(thinking_enabled=thinking_enabled)
 
     def _get_project(self, project_id: int) -> ComicProject:
         """校验项目存在；脚本任务必须挂在已有项目下。"""
@@ -1136,9 +1182,14 @@ class ScriptService:
         event_queue: asyncio.Queue[dict] = asyncio.Queue()
         slots = ScriptConcurrency.create(worker_count)
         # 同步创建全部 Agent，冻结模型/提示词；异步执行期间每段独立持有诊断状态。
-        agents = [(PageScriptWriterAgent(rules_snapshot=rules_snapshot),
-                   ScriptSupervisorAgent(rules_snapshot=rules_snapshot, decision_slots=slots.decision,
-                                         llm_slots=slots.llm)) for _ in jobs]
+        section_llm_config = self._resolve_llm_config(thinking_enabled=False, read_only=True)
+        agents = [(PageScriptWriterAgent(llm_config=section_llm_config, rules_snapshot=rules_snapshot),
+                   ScriptSupervisorAgent(
+                       llm_config=section_llm_config if rules_snapshot.enabled else None,
+                       rules_snapshot=rules_snapshot,
+                       decision_slots=slots.decision,
+                       llm_slots=slots.llm,
+                   )) for _ in jobs]
         workers = [
             asyncio.create_task(
                 self._section_generation_worker(
@@ -1891,8 +1942,7 @@ class ScriptService:
                                  color_palette="", negative_constraints=subject.negative_constraints)
             persisted = self.repository.upsert_script_scene(task_id=task_id, **scene)
             if subject is not None:
-                persisted.reference_subject_id = subject.id
-                self.repository.session.commit()
+                self.repository.set_script_scene_reference_subject(persisted, subject.id)
             persisted_scenes.append(persisted)
         persisted_characters = []
         for character in character_payloads:

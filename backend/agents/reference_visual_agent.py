@@ -10,12 +10,14 @@ from backend.utils.prompt_loader import PromptLoader
 
 
 class ReferenceVisualAgent:
-    def __init__(self, llm=None):
+    def __init__(self, llm=None, *, llm_config=None):
         if llm is None:
-            from backend.llm_clients.factory import get_tool_chat_model
             from backend.i18n.errors import AppError
+            from backend.llm_clients.factory import create_chat_model
+            if llm_config is None:
+                raise AppError("reference.profile_model_missing", status_code=422)
             try:
-                llm = get_tool_chat_model()
+                llm = create_chat_model(llm_config)
             except ValueError as exc:
                 raise AppError("reference.profile_model_missing", status_code=422) from exc
         self.llm = llm

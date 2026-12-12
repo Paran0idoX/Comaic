@@ -115,7 +115,7 @@ def reference_fixture(tmp_path: Path, monkeypatch):
     from backend.tests.reference_visual_fakes import FakeVisualAgent
     import backend.agents.reference_visual_agent as visual_module
     agent_calls = []
-    monkeypatch.setattr(visual_module, "ReferenceVisualAgent", lambda: FakeVisualAgent(agent_calls))
+    monkeypatch.setattr(visual_module, "ReferenceVisualAgent", lambda **_kw: FakeVisualAgent(agent_calls))
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},

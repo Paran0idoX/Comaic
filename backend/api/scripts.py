@@ -2,7 +2,8 @@ import json
 import logging
 
 from anyio import CancelScope
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 
 from backend.api.schemas.script import (
@@ -11,10 +12,10 @@ from backend.api.schemas.script import (
     GenerateBatchScriptRequest,
     GenerateSinglePageScriptRequest,
     ReviewScriptPagesRequest,
-    ScriptPageListResponse,
-    ScriptPageResponse,
     ScriptCharacterListResponse,
     ScriptCharacterResponse,
+    ScriptPageListResponse,
+    ScriptPageResponse,
     ScriptSceneListResponse,
     ScriptSceneResponse,
     ScriptSectionListResponse,
@@ -23,13 +24,13 @@ from backend.api.schemas.script import (
     SinglePageScriptResponse,
     UpdatePageScriptRequest,
 )
+from backend.db.session import get_session, get_session_factory
+from backend.i18n.errors import AppError, http_exception, sse_error_payload
+from backend.i18n.locale import request_locale
 from backend.models.comic import ComicPage, ScriptCharacter, ScriptGenerationTask, ScriptScene, ScriptSection
-from backend.models.database import SessionLocal
 from backend.models.enums import ScriptGenerationMode, ScriptGenerationTaskStatus
 from backend.models.scene_conditions import page_binding_payload
 from backend.repositories.comic_repository import ComicRepository
-from backend.i18n.errors import AppError, http_exception, sse_error_payload
-from backend.i18n.locale import request_locale
 from backend.services.script_service import ScriptService
 
 
@@ -195,48 +196,49 @@ def section_to_response(section: ScriptSection) -> ScriptSectionResponse:
 async def generate_single_page_script(
     request: GenerateSinglePageScriptRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> SinglePageScriptResponse:
     """生成单页漫画脚本并保存。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            task, page = await service.generate_single_page_script(
-                project_id=request.project_id,
-                page_no=request.page_no,
-                total_pages=request.total_pages,
-                outline_version_id=request.outline_version_id,
-                user_requirement=request.user_requirement,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-
-        return SinglePageScriptResponse(
-            task_id=task.id,
-            page_id=page.id,
-            page_no=page.page_no,
-            summary=page.summary or "",
-            characters=page.characters or "",
-            clothing=page.clothing or "",
-            scene=page.scene or "",
-            composition=page.composition or "",
-            character_action=page.character_action or "",
-            dialogue=page.dialogue or "",
-            status=task.status.value,
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        task, page = await service.generate_single_page_script(
+            project_id=request.project_id,
+            page_no=request.page_no,
+            total_pages=request.total_pages,
+            outline_version_id=request.outline_version_id,
+            user_requirement=request.user_requirement,
         )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+
+    return SinglePageScriptResponse(
+        task_id=task.id,
+        page_id=page.id,
+        page_no=page.page_no,
+        summary=page.summary or "",
+        characters=page.characters or "",
+        clothing=page.clothing or "",
+        scene=page.scene or "",
+        composition=page.composition or "",
+        character_action=page.character_action or "",
+        dialogue=page.dialogue or "",
+        status=task.status.value,
+    )
 
 
 @router.post("/batch/stream")
 def stream_batch_script_generation(
     request: GenerateBatchScriptRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """用 SSE 返回批量分页脚本生成进度。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ScriptService(ComicRepository(db_session))
             stream = service.stream_batch_script_generation(
                 project_id=request.project_id,
@@ -268,13 +270,14 @@ def stream_continue_batch_script_generation(
     task_id: int,
     request: ContinueBatchScriptRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """继续未完成的批量分页脚本任务，并用 SSE 返回进度。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ScriptService(ComicRepository(db_session))
             stream = service.stream_continue_batch_script_generation(
                 task_id=task_id,
@@ -298,13 +301,14 @@ def stream_review_script_pages(
     task_id: int,
     request: ReviewScriptPagesRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """复审已落库脚本；不会调用 Writer 或覆盖人工编辑。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ScriptService(ComicRepository(db_session))
             stream = service.stream_review_script_pages(task_id=task_id, page_nos=request.page_nos)
             try:
@@ -321,109 +325,133 @@ def stream_review_script_pages(
 
 
 @router.get("/tasks/{task_id}", response_model=ScriptTaskResponse)
-def get_script_task(task_id: int, http_request: Request) -> ScriptTaskResponse:
+def get_script_task(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptTaskResponse:
     """查询分页脚本生成任务状态。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            task = service.get_script_task(task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return task_to_response(task)
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        task = service.get_script_task(task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return task_to_response(task)
 
 
 @router.get("/tasks/{task_id}/pages", response_model=ScriptPageListResponse)
-def list_script_task_pages(task_id: int, http_request: Request) -> ScriptPageListResponse:
+def list_script_task_pages(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptPageListResponse:
     """读取指定脚本任务下的页面脚本，避免混入同项目其它任务。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            pages = service.list_script_task_pages(task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptPageListResponse(items=[page_to_response(page) for page in pages])
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        pages = service.list_script_task_pages(task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptPageListResponse(items=[page_to_response(page) for page in pages])
 
 
 @router.post("/tasks/{task_id}/suspend", response_model=ScriptTaskResponse)
-def suspend_script_task(task_id: int, http_request: Request) -> ScriptTaskResponse:
+def suspend_script_task(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptTaskResponse:
     """暂停分页脚本批量生成任务；已保存的分段和页面脚本会保留。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            task = service.suspend_script_task(task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return task_to_response(task)
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        task = service.suspend_script_task(task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return task_to_response(task)
 
 
 @router.get("/tasks/{task_id}/sections", response_model=ScriptSectionListResponse)
-def list_script_task_sections(task_id: int, http_request: Request) -> ScriptSectionListResponse:
+def list_script_task_sections(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptSectionListResponse:
     """读取脚本任务下的分段及其页面，便于前端按分段展示。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            sections = service.list_script_task_sections(task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptSectionListResponse(items=[section_to_response(section) for section in sections])
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        sections = service.list_script_task_sections(task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptSectionListResponse(items=[section_to_response(section) for section in sections])
 
 
 @router.get("/tasks/{task_id}/scenes", response_model=ScriptSceneListResponse)
-def list_script_task_scenes(task_id: int, http_request: Request) -> ScriptSceneListResponse:
+def list_script_task_scenes(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptSceneListResponse:
     """读取脚本任务下的中心化场景设定。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            scenes = service.list_script_scenes(task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptSceneListResponse(items=[scene_to_response(scene) for scene in scenes])
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        scenes = service.list_script_scenes(task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptSceneListResponse(items=[scene_to_response(scene) for scene in scenes])
 
 
 @router.get("/tasks/{task_id}/characters", response_model=ScriptCharacterListResponse)
-def list_script_task_characters(task_id: int, http_request: Request) -> ScriptCharacterListResponse:
+def list_script_task_characters(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptCharacterListResponse:
     """读取脚本任务下的中心化角色设定。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            characters = service.list_script_characters(task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptCharacterListResponse(
-            items=[character_to_response(character) for character in characters]
-        )
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        characters = service.list_script_characters(task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptCharacterListResponse(
+        items=[character_to_response(character) for character in characters]
+    )
 
 
 @router.delete("/tasks/{task_id}/sections", response_model=ScriptSectionListResponse)
-def delete_script_task_sections(task_id: int, http_request: Request) -> ScriptSectionListResponse:
+def delete_script_task_sections(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptSectionListResponse:
     """删除脚本任务下全部分段，并同步删除这些分段下的页面。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            service.delete_script_task_sections(task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptSectionListResponse(items=[])
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        service.delete_script_task_sections(task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptSectionListResponse(items=[])
 
 
 @project_pages_router.get("/{project_id}/pages", response_model=ScriptPageListResponse)
-def list_project_pages(project_id: int, http_request: Request) -> ScriptPageListResponse:
+def list_project_pages(
+    project_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptPageListResponse:
     """按页码读取项目页面脚本。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            pages = service.list_project_pages(project_id=project_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptPageListResponse(items=[page_to_response(page) for page in pages])
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        pages = service.list_project_pages(project_id=project_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptPageListResponse(items=[page_to_response(page) for page in pages])
 
 
 @project_pages_router.get("/{project_id}/script-tasks", response_model=list[ScriptTaskResponse])
@@ -433,6 +461,7 @@ def list_project_script_tasks(
     outline_version_id: int | None = None,
     mode: str | None = None,
     status: str | None = None,
+    db_session: Session = Depends(get_session),
 ) -> list[ScriptTaskResponse]:
     """按项目和可选大纲版本读取脚本任务，供分页脚本页选择历史任务。"""
 
@@ -446,31 +475,33 @@ def list_project_script_tasks(
     except ValueError as exc:
         raise http_exception(ValueError("Invalid script task filter."), request_locale(http_request)) from exc
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            tasks = service.list_script_tasks(
-                project_id=project_id,
-                outline_version_id=outline_version_id,
-                mode=parsed_mode,
-                status=parsed_status,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return [task_to_response(task) for task in tasks]
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        tasks = service.list_script_tasks(
+            project_id=project_id,
+            outline_version_id=outline_version_id,
+            mode=parsed_mode,
+            status=parsed_status,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return [task_to_response(task) for task in tasks]
 
 
 @project_pages_router.delete("/{project_id}/pages", response_model=ScriptPageListResponse)
-def delete_project_pages(project_id: int, http_request: Request) -> ScriptPageListResponse:
+def delete_project_pages(
+    project_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptPageListResponse:
     """硬删除项目下全部页面行；会同步删除页面候选图并保留出图任务历史。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            service.delete_project_pages(project_id=project_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return ScriptPageListResponse(items=[])
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        service.delete_project_pages(project_id=project_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ScriptPageListResponse(items=[])
 
 
 @project_pages_router.post("/{project_id}/pages/scripts", response_model=ScriptPageResponse)
@@ -478,28 +509,28 @@ def create_page_script(
     project_id: int,
     request: CreatePageScriptRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> ScriptPageResponse:
     """人工新增页面脚本；同页已存在时按 upsert 更新。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            page = service.upsert_manual_page_script(
-                project_id=project_id,
-                page_no=request.page_no,
-                task_id=request.task_id,
-                summary=request.summary,
-                characters=request.characters,
-                clothing=request.clothing,
-                scene=request.scene,
-                composition=request.composition,
-                character_action=request.character_action,
-                dialogue=request.dialogue,
-                **request.model_dump(exclude_unset=True, include={"scene_id", "character_ids", "scene_conditions"}),
-            )
-        except (ValueError, AppError) as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return page_to_response(page)
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        page = service.upsert_manual_page_script(
+            project_id=project_id,
+            page_no=request.page_no,
+            task_id=request.task_id,
+            summary=request.summary,
+            characters=request.characters,
+            clothing=request.clothing,
+            scene=request.scene,
+            composition=request.composition,
+            character_action=request.character_action,
+            dialogue=request.dialogue,
+            **request.model_dump(exclude_unset=True, include={"scene_id", "character_ids", "scene_conditions"}),
+        )
+    except (ValueError, AppError) as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return page_to_response(page)
 
 
 @project_pages_router.put("/{project_id}/pages/{page_no}/script", response_model=ScriptPageResponse)
@@ -508,28 +539,28 @@ def update_page_script(
     page_no: int,
     request: UpdatePageScriptRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> ScriptPageResponse:
     """人工更新页面脚本。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            page = service.upsert_manual_page_script(
-                project_id=project_id,
-                page_no=page_no,
-                task_id=request.task_id,
-                summary=request.summary,
-                characters=request.characters,
-                clothing=request.clothing,
-                scene=request.scene,
-                composition=request.composition,
-                character_action=request.character_action,
-                dialogue=request.dialogue,
-                **request.model_dump(exclude_unset=True, include={"scene_id", "character_ids", "scene_conditions"}),
-            )
-        except (ValueError, AppError) as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return page_to_response(page)
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        page = service.upsert_manual_page_script(
+            project_id=project_id,
+            page_no=page_no,
+            task_id=request.task_id,
+            summary=request.summary,
+            characters=request.characters,
+            clothing=request.clothing,
+            scene=request.scene,
+            composition=request.composition,
+            character_action=request.character_action,
+            dialogue=request.dialogue,
+            **request.model_dump(exclude_unset=True, include={"scene_id", "character_ids", "scene_conditions"}),
+        )
+    except (ValueError, AppError) as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return page_to_response(page)
 
 
 @project_pages_router.delete("/{project_id}/pages/{page_no}/script", response_model=ScriptPageResponse)
@@ -538,13 +569,13 @@ def clear_page_script(
     page_no: int,
     http_request: Request,
     task_id: int | None = None,
+    db_session: Session = Depends(get_session),
 ) -> ScriptPageResponse:
     """人工清空页面脚本；保留页面记录。"""
 
-    with SessionLocal() as db_session:
-        service = ScriptService(ComicRepository(db_session))
-        try:
-            page = service.clear_page_script(project_id=project_id, page_no=page_no, task_id=task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return page_to_response(page)
+    service = ScriptService(ComicRepository(db_session))
+    try:
+        page = service.clear_page_script(project_id=project_id, page_no=page_no, task_id=task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return page_to_response(page)

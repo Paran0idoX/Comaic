@@ -25,9 +25,10 @@ os.environ["DATABASE_URL"] = "sqlite:///" + database.as_posix()
 import requests
 import uvicorn
 from sqlalchemy import select
+from backend.config import sqlite_url_for_path
+from backend.db.session import init_db, session_scope
 from backend.i18n.errors import AppError
 from backend.main import app
-from backend.models.database import SessionLocal, init_db
 from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationRun, GenerationTask, ImageSpec, ImageSpecCompilation, ReferenceSubject, VisualAsset
 from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationMode, GenerationTaskKind, GenerationTaskStatus, VisualAssetStorageKind, VisualEntityType
 from backend.repositories.comic_repository import ComicRepository
@@ -60,7 +61,10 @@ original_load_messages = OutlineAgent.load_conversation_messages
 
 
 async def isolated_load_messages(cls, *, thread_id, **kwargs):
-    return await original_load_messages(thread_id=thread_id, memory_path=ARTIFACTS / "outline-memory.sqlite3")
+    return await original_load_messages(
+        thread_id=thread_id,
+        checkpoint_database_url=sqlite_url_for_path(ARTIFACTS / "outline-memory.sqlite3"),
+    )
 
 
 OutlineAgent.load_conversation_messages = classmethod(isolated_load_messages)
@@ -89,7 +93,7 @@ class E2EClient(FakeComfyClient):
         result = super().queue_prompt(workflow)
         if CONTROL["pause_next"]:
             CONTROL["pause_next"] = False
-            with SessionLocal() as db:
+            with session_scope() as db:
                 batch = db.scalar(select(GenerationTask).where(
                     GenerationTask.task_kind == GenerationTaskKind.BATCH,
                     GenerationTask.status == GenerationTaskStatus.RUNNING,
@@ -132,7 +136,7 @@ class E2EVisualService(VisualBibleService):
 
 visual_api.VisualBibleService = E2EVisualService
 init_db()
-with SessionLocal() as db:
+with session_scope() as db:
     task, pages, _ = _seed_project(db)
     task.outline_version.confirmed_at = task.created_at
     subject = ReferenceSubject(project_id=task.project_id, entity_type=VisualEntityType.SCENE,
@@ -184,7 +188,7 @@ with SessionLocal() as db:
 @app.get("/__e2e/state")
 def state():
     """仅测试进程提供观测接口，用数据库证据核对浏览器操作。"""
-    with SessionLocal() as db:
+    with session_scope() as db:
         repo = ComicRepository(db)
         batches = db.scalars(select(GenerationTask).where(
             GenerationTask.task_kind == GenerationTaskKind.BATCH,
@@ -217,7 +221,7 @@ def control(values: dict):
         CONTROL["fail_page_no"] = values["fail_page_no"]
     if "pause_next" in values:
         CONTROL["pause_next"] = bool(values["pause_next"])
-    with SessionLocal() as db:
+    with session_scope() as db:
         if "stale_page_no" in values:
             page = db.scalar(select(ComicPage).where(ComicPage.page_no == values["stale_page_no"]))
             page.summary += " Visible E2E revision."

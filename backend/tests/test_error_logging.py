@@ -52,11 +52,12 @@ def test_debug_error_payload_redacts_api_key(monkeypatch) -> None:
 
 def test_checkpoint_history_load_does_not_require_llm(tmp_path) -> None:
     """恢复空会话历史不应构造 LLM，也不应要求设置 API Key。"""
+    from backend.config import sqlite_url_for_path
 
     messages = asyncio.run(
         OutlineAgent.load_conversation_messages(
             thread_id="empty-thread",
-            memory_path=tmp_path / "outline-memory.sqlite3",
+            checkpoint_database_url=sqlite_url_for_path(tmp_path / "outline-memory.sqlite3"),
         )
     )
 

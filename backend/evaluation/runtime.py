@@ -10,6 +10,8 @@ import hashlib
 import importlib.util
 import json
 import os
+
+from backend.config import REPO_ROOT, get_settings
 from pathlib import Path
 import subprocess
 import sys
@@ -182,25 +184,15 @@ def _invalid_hashes(
 
 
 def repository_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return REPO_ROOT
 
 
 def vistorybench_root() -> Path:
-    configured = os.getenv("VISTORYBENCH_ROOT")
-    return (
-        Path(configured).resolve()
-        if configured
-        else repository_root() / "third_party" / "vistorybench"
-    )
+    return get_settings().resolved_vistorybench_root
 
 
 def pretrain_root() -> Path:
-    configured = os.getenv("VISTORYBENCH_PRETRAIN_PATH")
-    return (
-        Path(configured).resolve()
-        if configured
-        else repository_root() / "data" / "models" / "vistorybench"
-    )
+    return get_settings().resolved_vistorybench_pretrain_path
 
 
 def onnx_cuda_ready() -> bool:

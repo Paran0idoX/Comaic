@@ -189,12 +189,13 @@ def test_openai_size_is_frozen_and_cannot_be_overridden_by_tool_extra_body(catal
 def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypatch):
     fixture = catalog_fixture
     _sized_tool(fixture)
+    from backend.db.session import get_session_factory
     session_factory = sessionmaker(bind=fixture["session"].bind, expire_on_commit=False)
-    monkeypatch.setattr(reference_api, "SessionLocal", session_factory)
     queued = []
     monkeypatch.setattr(reference_api.character_reference_runtime, "submit", queued.append)
     app = FastAPI()
     app.include_router(reference_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
     client = TestClient(app)
     project_id = fixture["project"].id
     payload = {"entity_type": "character", "entity_id": fixture["character"].id,
@@ -637,12 +638,13 @@ def test_selected_outfit_and_promotion_validate_same_character_owner(catalog_fix
 
 def test_api_catalog_history_and_old_route_share_task_ids(catalog_fixture, monkeypatch):
     fixture = catalog_fixture
+    from backend.db.session import get_session_factory
     session_factory = sessionmaker(bind=fixture["session"].bind, future=True)
-    monkeypatch.setattr(reference_api, "SessionLocal", session_factory)
     queued = []
     monkeypatch.setattr(reference_api.character_reference_runtime, "submit", queued.append)
     app = FastAPI()
     app.include_router(reference_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
     client = TestClient(app)
     catalog = client.get("/api/reference-images/catalog").json()
     assert [item["entity_type"] for item in catalog["categories"]] == ["character", "scene", "prop"]
@@ -786,8 +788,8 @@ def test_reference_batch_api_queues_after_commit_and_rejects_duplicate_subjects(
     fixture = catalog_fixture
     items = _batch_items(fixture)
     payload = CreateReferenceBatchRequest(items=items).model_dump(mode="json")
+    from backend.db.session import get_session_factory
     factory = sessionmaker(bind=fixture["session"].bind, expire_on_commit=False)
-    monkeypatch.setattr(reference_api, "SessionLocal", factory)
     queued = []
     def queue(task_id):
         with factory() as db:
@@ -795,6 +797,7 @@ def test_reference_batch_api_queues_after_commit_and_rejects_duplicate_subjects(
         queued.append(task_id)
     monkeypatch.setattr(reference_api.character_reference_runtime, "submit", queue)
     app = FastAPI(); app.include_router(reference_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
     with TestClient(app) as client:
         url = f"/api/reference-images/projects/{fixture['project'].id}/tasks/batch"
         duplicate = client.post(url, json={"items": [payload["items"][0], payload["items"][0]]})

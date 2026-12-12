@@ -752,17 +752,22 @@ async def test_http_disconnect_waits_for_children_before_closing_session(monkeyp
                        for page in repository.list_script_task_pages(repository.task.id))
             closed.append(True)
 
-    monkeypatch.setattr(api, "SessionLocal", session)
     monkeypatch.setattr(api, "ComicRepository", lambda _session: repository)
     monkeypatch.setattr(api, "ScriptService", lambda _repository: service)
     scope = {"type": "http", "method": "POST", "path": "/", "headers": [], "asgi": {"version": "3.0"}}
     request = Request(scope)
     if mode == "batch":
-        response = api.stream_batch_script_generation(api.GenerateBatchScriptRequest(project_id=1, total_pages=2), request)
+        response = api.stream_batch_script_generation(
+            api.GenerateBatchScriptRequest(project_id=1, total_pages=2), request, session_factory=session
+        )
     elif mode == "continue":
-        response = api.stream_continue_batch_script_generation(1, api.ContinueBatchScriptRequest(), request)
+        response = api.stream_continue_batch_script_generation(
+            1, api.ContinueBatchScriptRequest(), request, session_factory=session
+        )
     else:
-        response = api.stream_review_script_pages(3, api.ReviewScriptPagesRequest(), request)
+        response = api.stream_review_script_pages(
+            3, api.ReviewScriptPagesRequest(), request, session_factory=session
+        )
 
     async def send(message):
         if b'"script_review_status": "passed"' in message.get("body", b""):

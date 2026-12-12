@@ -7,7 +7,7 @@ import logging
 from queue import Queue
 import threading
 
-from backend.models.database import SessionLocal
+from backend.db.session import session_scope
 from backend.repositories.character_reference_repository import (
     CharacterReferenceRepository,
 )
@@ -38,7 +38,7 @@ class CharacterReferenceRuntime:
             self._thread.start()
         # 数据库初始化先于 runtime.start；恢复 pending 不会自动恢复失败或暂停任务。
         try:
-            with SessionLocal() as session:
+            with session_scope() as session:
                 pending_ids = CharacterReferenceRepository(
                     session
                 ).list_pending_task_ids()
@@ -71,7 +71,7 @@ class CharacterReferenceRuntime:
                 self._queue.task_done()
                 return
             try:
-                with SessionLocal() as session:
+                with session_scope() as session:
                     asyncio.run(
                         ReferenceImageService(
                             CharacterReferenceRepository(session)

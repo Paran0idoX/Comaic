@@ -19,11 +19,12 @@ class ShotPlannerAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         system_prompt: str | None = None,
         language_system_prompt: str | None = None,
         max_structured_retries: int = 3,
     ):
-        self.llm = llm or self._default_llm()
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
         self.max_structured_retries = max_structured_retries
         self.prompt = system_prompt or PromptLoader.load_system("shot_planner_prompt.md")
         self.language_prompt = language_system_prompt or PromptLoader.load_system("image_spec_language_prompt.md")
@@ -168,7 +169,9 @@ class ShotPlannerAgent:
         return response.model_dump()
 
     @staticmethod
-    def _default_llm() -> Any:
-        from backend.llm_clients.factory import get_tool_chat_model
+    def _build_llm(llm_config: Any | None) -> Any:
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_tool_chat_model()
+        if llm_config is None:
+            raise ValueError("ShotPlannerAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

@@ -75,7 +75,7 @@
 # 后端依赖与离线测试（默认严禁调用真实收费 API）
 conda activate comaic
 pytest backend/tests --basetemp=.codex-artifacts/pytest
-python -c "from backend.models.database import init_db; init_db(); print('db ready')"
+python -c "from backend.db.session import init_db; init_db(); print('db ready')"
 
 # 后端文案 catalog 更新（仅修改后端可翻译文案时）
 pybabel extract -F backend/babel.cfg -o backend/locales/messages.pot backend

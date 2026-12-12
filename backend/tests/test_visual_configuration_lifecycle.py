@@ -112,15 +112,16 @@ def test_approved_versions_archive_and_cannot_be_deleted(context, kind, model, b
     assert getattr(session.scalar(select(binding_model)), field) is None
 
 
-def test_delete_api_is_idempotent_and_rejects_status_resurrection(context, monkeypatch):
+def test_delete_api_is_idempotent_and_rejects_status_resurrection(context):
     from backend.api import visual_bible
+    from backend.db.session import get_session_factory
     session, project, _, _, _ = context
     @contextmanager
     def session_scope():
         yield session
-    monkeypatch.setattr(visual_bible, "SessionLocal", session_scope)
     app = FastAPI()
     app.include_router(visual_bible.router)
+    app.dependency_overrides[get_session_factory] = lambda: session_scope
     with TestClient(app) as client:
         item = session.scalar(select(OutfitVariant))
         url = f"/api/visual-bible/configurations/outfit/{item.id}"

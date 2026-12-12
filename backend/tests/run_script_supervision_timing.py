@@ -16,7 +16,9 @@ from backend.agents.agent_factory import create_structured_agent
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent, JEV_REVIEW_CONCURRENCY
 from backend.decision_clients.factory import get_jev_config_snapshot
 from backend.decision_clients.jev import JevClient
+from backend.db.session import session_scope
 from backend.llm_clients.factory import create_chat_model, get_active_chat_config_snapshot
+from backend.repositories.comic_repository import ComicRepository
 from backend.models.enums import ScriptReviewSource
 from backend.tests.jev_rule_cases import samples
 from backend.tests.run_jev_context_comparison import percentile
@@ -185,7 +187,8 @@ def timing_dataset(batch=False):
 async def run(path, limit, timeout, batch=False):
     # 外部异常可能包含请求正文；实测只记录稳定错误码和类型。
     logging.disable(logging.CRITICAL)
-    llm_config = get_active_chat_config_snapshot(thinking_enabled=False, read_only=True)
+    with session_scope() as session:
+        llm_config = get_active_chat_config_snapshot(ComicRepository(session), thinking_enabled=False, read_only=True)
     config = replace(get_jev_config_snapshot(), script_supervisor_enabled=True)
     if not llm_config.api_key or not config.api_key:
         raise SystemExit("benchmark.key_missing")

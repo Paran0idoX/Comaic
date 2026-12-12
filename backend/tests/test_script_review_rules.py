@@ -19,7 +19,9 @@ from backend.tests.script_review_mock import assessment_page
 from backend.api import settings as settings_api
 from backend.models.comic import (AppSettings, JevConfig, LLMConfig, ComicProject, Session, OutlineVersion,
     OutlineCharacter, ScriptGenerationTask, ScriptSection, ScriptScene, ScriptCharacter, ComicPage)
-from backend.models.database import Base
+from backend.db.base import Base
+from backend.db.engine import reset_engine
+from backend.db.session import configure_database, get_session_factory
 from backend.models.enums import ScriptGenerationMode, ScriptGenerationTaskStatus, PageScriptReviewStatus
 from backend.models.script_review_rules import ScriptReviewRule, ScriptReviewRuleSnapshot
 from backend.models.time import utc_now
@@ -47,13 +49,13 @@ def rules_app(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
-    monkeypatch.setattr(settings_api, "SessionLocal", sessions)
-    monkeypatch.setattr("backend.models.database.SessionLocal", sessions)
-    monkeypatch.setattr("backend.llm_clients.factory.SessionLocal", sessions)
+    configure_database(engine=engine)
     from backend.main import validation_exception_handler
     app = FastAPI(); app.include_router(settings_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: sessions
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     yield app, sessions
+    reset_engine()
     engine.dispose()
 
 
@@ -253,6 +255,11 @@ async def test_trial_disconnect_cancels_pending_work(monkeypatch,rules_app):
         async def receive(self):
             await entered.wait()
             return {"type": "http.disconnect"}
-    response = await settings_api.test_script_review_rules(settings_api.TestScriptReviewRulesRequest(page_id=1),Request())
+    with sessions() as db:
+        response = await settings_api.test_script_review_rules(
+            settings_api.TestScriptReviewRulesRequest(page_id=1),
+            Request(),
+            session=db,
+        )
     assert response.status_code == 204
     assert cancelled.is_set()

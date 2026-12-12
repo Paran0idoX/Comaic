@@ -5,24 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.character_reference import (
+    CharacterReferenceCandidateSetResponse,
     CharacterReferenceCharacterListResponse,
     CharacterReferenceCharacterResponse,
-    CharacterReferenceCandidateSetResponse,
     CharacterReferenceImageResponse,
+    CharacterReferencePromptPair,
     CharacterReferencePromptPreviewRequest,
     CharacterReferencePromptPreviewResponse,
-    CharacterReferencePromptPair,
     CharacterReferenceRunResponse,
     CharacterReferenceTaskListResponse,
     CharacterReferenceTaskResponse,
     CreateCharacterReferenceTaskRequest,
 )
 from backend.api.scripts import SSE_HEADERS, sse_event
+from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import http_exception, sse_error_payload
 from backend.i18n.locale import request_locale
 from backend.models.comic import (
@@ -30,7 +32,6 @@ from backend.models.comic import (
     CharacterReferenceGenerationTask,
     CharacterReferenceImage,
 )
-from backend.models.database import SessionLocal
 from backend.models.enums import (
     ApprovalStatus,
     GenerationRunStatus,
@@ -40,8 +41,8 @@ from backend.repositories.character_reference_repository import (
 )
 from backend.services.character_reference_runtime import character_reference_runtime
 from backend.services.character_reference_service import CharacterReferenceService
-from backend.services.reference_prompt_runtime import reference_prompt_runtime
 from backend.services.reference_catalog import selected_task_roles
+from backend.services.reference_prompt_runtime import reference_prompt_runtime
 
 
 router = APIRouter(prefix="/api/character-references", tags=["character-references"])
@@ -54,28 +55,26 @@ router = APIRouter(prefix="/api/character-references", tags=["character-referenc
 def list_project_outline_characters(
     project_id: int,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> CharacterReferenceCharacterListResponse:
     """无脚本任务时也可展示项目当前已确认大纲里的全部角色。"""
 
-    with SessionLocal() as session:
-        try:
-            characters = service_for_session(session).list_project_outline_characters(
-                project_id
+    try:
+        characters = service_for_session(session).list_project_outline_characters(project_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return CharacterReferenceCharacterListResponse(
+        items=[
+            CharacterReferenceCharacterResponse(
+                id=character.id,
+                outline_version_id=character.outline_version_id,
+                character_key=character.character_key,
+                name=character.name,
+                visual_type=character.visual_type,
             )
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return CharacterReferenceCharacterListResponse(
-            items=[
-                CharacterReferenceCharacterResponse(
-                    id=character.id,
-                    outline_version_id=character.outline_version_id,
-                    character_key=character.character_key,
-                    name=character.name,
-                    visual_type=character.visual_type,
-                )
-                for character in characters
-            ]
-        )
+            for character in characters
+        ]
+    )
 
 
 @router.get(
@@ -85,28 +84,26 @@ def list_project_outline_characters(
 def list_outline_characters(
     outline_version_id: int,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> CharacterReferenceCharacterListResponse:
     """返回大纲版本的完整角色集合，避免只显示当前脚本中已出场角色。"""
 
-    with SessionLocal() as session:
-        try:
-            characters = service_for_session(session).list_outline_characters(
-                outline_version_id
+    try:
+        characters = service_for_session(session).list_outline_characters(outline_version_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return CharacterReferenceCharacterListResponse(
+        items=[
+            CharacterReferenceCharacterResponse(
+                id=character.id,
+                outline_version_id=character.outline_version_id,
+                character_key=character.character_key,
+                name=character.name,
+                visual_type=character.visual_type,
             )
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return CharacterReferenceCharacterListResponse(
-            items=[
-                CharacterReferenceCharacterResponse(
-                    id=character.id,
-                    outline_version_id=character.outline_version_id,
-                    character_key=character.character_key,
-                    name=character.name,
-                    visual_type=character.visual_type,
-                )
-                for character in characters
-            ]
-        )
+            for character in characters
+        ]
+    )
 
 
 def image_response(image: CharacterReferenceImage) -> CharacterReferenceImageResponse:
@@ -249,9 +246,10 @@ async def preview_prompts(
     character_id: int,
     payload: CharacterReferencePromptPreviewRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> CharacterReferencePromptPreviewResponse:
     def prepare_preview():
-        with SessionLocal() as session:
+        with session_factory() as session:
             try:
                 service = service_for_session(session)
                 tool, prompts = service.preview_prompts(
@@ -286,23 +284,23 @@ def create_task(
     character_id: int,
     payload: CreateCharacterReferenceTaskRequest,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> CharacterReferenceTaskResponse:
-    with SessionLocal() as session:
-        try:
-            task = service_for_session(session).create_task(
-                character_id=character_id,
-                tool_preset_id=payload.tool_preset_id,
-                style_profile_id=payload.style_profile_id,
-                candidate_count=payload.candidate_count,
-                visual_profile_refs=[ref.model_dump() for ref in payload.visual_profile_refs] if payload.visual_profile_refs is not None else None,
-                prompts={
-                    role: prompt.model_dump()
-                    for role, prompt in payload.prompts.items()
-                },
-            )
-            response = task_response(task)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
+    try:
+        task = service_for_session(session).create_task(
+            character_id=character_id,
+            tool_preset_id=payload.tool_preset_id,
+            style_profile_id=payload.style_profile_id,
+            candidate_count=payload.candidate_count,
+            visual_profile_refs=[ref.model_dump() for ref in payload.visual_profile_refs] if payload.visual_profile_refs is not None else None,
+            prompts={
+                role: prompt.model_dump()
+                for role, prompt in payload.prompts.items()
+            },
+        )
+        response = task_response(task)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
     character_reference_runtime.submit(task.id)
     return response
 
@@ -314,28 +312,35 @@ def create_task(
 def list_tasks(
     character_id: int,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> CharacterReferenceTaskListResponse:
-    with SessionLocal() as session:
-        try:
-            tasks = service_for_session(session).list_character_tasks(character_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return CharacterReferenceTaskListResponse(
-            items=[task_response(task) for task in tasks]
-        )
+    try:
+        tasks = service_for_session(session).list_character_tasks(character_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return CharacterReferenceTaskListResponse(
+        items=[task_response(task) for task in tasks]
+    )
 
 
 @router.get("/tasks/{task_id}", response_model=CharacterReferenceTaskResponse)
-def get_task(task_id: int, http_request: Request) -> CharacterReferenceTaskResponse:
-    with SessionLocal() as session:
-        try:
-            return task_response(service_for_session(session).get_task(task_id))
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
+def get_task(
+    task_id: int,
+    http_request: Request,
+    session: Session = Depends(get_session),
+) -> CharacterReferenceTaskResponse:
+    try:
+        return task_response(service_for_session(session).get_task(task_id))
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
 
 
 @router.get("/tasks/{task_id}/events")
-def stream_task_events(task_id: int, http_request: Request) -> EventSourceResponse:
+def stream_task_events(
+    task_id: int,
+    http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
+) -> EventSourceResponse:
     """从数据库任务快照生成可重连 SSE，断开连接不会停止后台生成。"""
 
     locale = request_locale(http_request)
@@ -343,7 +348,7 @@ def stream_task_events(task_id: int, http_request: Request) -> EventSourceRespon
     async def event_generator():
         previous = None
         while True:
-            with SessionLocal() as session:
+            with session_factory() as session:
                 try:
                     payload = task_response(
                         service_for_session(session).get_task(task_id)
@@ -367,12 +372,15 @@ def stream_task_events(task_id: int, http_request: Request) -> EventSourceRespon
     "/tasks/{task_id}/suspend",
     response_model=CharacterReferenceTaskResponse,
 )
-def suspend_task(task_id: int, http_request: Request) -> CharacterReferenceTaskResponse:
-    with SessionLocal() as session:
-        try:
-            return task_response(service_for_session(session).suspend_task(task_id))
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
+def suspend_task(
+    task_id: int,
+    http_request: Request,
+    session: Session = Depends(get_session),
+) -> CharacterReferenceTaskResponse:
+    try:
+        return task_response(service_for_session(session).suspend_task(task_id))
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
 
 
 @router.post(
@@ -381,14 +389,15 @@ def suspend_task(task_id: int, http_request: Request) -> CharacterReferenceTaskR
     status_code=status.HTTP_202_ACCEPTED,
 )
 def continue_task(
-    task_id: int, http_request: Request
+    task_id: int,
+    http_request: Request,
+    session: Session = Depends(get_session),
 ) -> CharacterReferenceTaskResponse:
-    with SessionLocal() as session:
-        try:
-            task = service_for_session(session).prepare_continue(task_id)
-            response = task_response(task)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
+    try:
+        task = service_for_session(session).prepare_continue(task_id)
+        response = task_response(task)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
     character_reference_runtime.submit(task.id)
     return response
 
@@ -401,23 +410,26 @@ def approve_candidate_set(
     task_id: int,
     candidate_index: int,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> CharacterReferenceTaskResponse:
-    with SessionLocal() as session:
-        try:
-            task = service_for_session(session).approve_candidate_set(
-                task_id=task_id,
-                candidate_index=candidate_index,
-            )
-            return task_response(task)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
+    try:
+        task = service_for_session(session).approve_candidate_set(
+            task_id=task_id,
+            candidate_index=candidate_index,
+        )
+        return task_response(task)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
 
 
 @router.get("/images/{image_id}/file")
-def get_image_file(image_id: int, http_request: Request) -> FileResponse:
-    with SessionLocal() as session:
-        try:
-            path, mime_type = service_for_session(session).artifact_file(image_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return FileResponse(path, media_type=mime_type)
+def get_image_file(
+    image_id: int,
+    http_request: Request,
+    session: Session = Depends(get_session),
+) -> FileResponse:
+    try:
+        path, mime_type = service_for_session(session).artifact_file(image_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return FileResponse(path, media_type=mime_type)

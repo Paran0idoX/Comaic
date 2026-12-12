@@ -43,6 +43,7 @@ class ScriptSupervisorAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "script_supervisor_prompt.md",
         max_structured_retries: int = 3,
         jev_config: JevConfigInput | None = None,
@@ -55,6 +56,7 @@ class ScriptSupervisorAgent:
     ):
         """初始化监督 Agent；输出由 response_format 约束为 passed/reviews。"""
 
+        del read_only
         self.llm = llm
         if llm is not None and getattr(llm, "global_system_prompt", None):
             # 外部注入的原生模型同样复制隔离，不能修改 Writer 正在共享的实例。
@@ -64,10 +66,8 @@ class ScriptSupervisorAgent:
         self.diagnostics = {}
         self._response_model = ScriptSupervisorAssessmentResponse
         self._llm_config = None
-        if llm is None and self.rules_snapshot.enabled:
-            from backend.llm_clients.factory import get_active_chat_config_snapshot
-            self._llm_config = replace(get_active_chat_config_snapshot(thinking_enabled=False, read_only=read_only),
-                                       global_system_prompt="")
+        if llm is None and self.rules_snapshot.enabled and llm_config is not None:
+            self._llm_config = replace(llm_config, global_system_prompt="")
         self.jev_config = jev_config if jev_config is not None else get_jev_config_snapshot()
         self._decision_client = decision_client
         # 并发分段由 Service 传入同一个控制器；单页和只读试审自行创建。
@@ -327,6 +327,8 @@ class ScriptSupervisorAgent:
             if self._agent is None:
                 if self.llm is None:
                     from backend.llm_clients.factory import create_chat_model
+                    if self._llm_config is None:
+                        raise ValueError("ScriptSupervisorAgent requires either llm or llm_config for LLM fallback.")
                     self.llm = create_chat_model(self._llm_config)
                 self._agent = create_structured_agent(
                     model=self.llm, system_prompt=self.prompt, response_model=self._response_model,

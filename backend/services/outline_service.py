@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
+from backend.llm_clients.factory import get_active_chat_config_snapshot
 from backend.models.comic import ComicProject, OutlineCharacter, OutlineVersion, Session
 from backend.models.enums import OutlineVersionStatus, SessionPurpose
 from backend.repositories.comic_repository import ComicRepository
@@ -96,7 +97,8 @@ class OutlineService:
             ]
 
         # 模型配置错误仍由已有错误映射处理，不能伪装成角色分类失败。
-        agent = OutlineCharacterAgent()
+        llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
+        agent = OutlineCharacterAgent(llm_config=llm_config)
         try:
             characters = await agent.generate_characters(
                 outline=outline,

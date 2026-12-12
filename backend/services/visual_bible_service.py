@@ -846,7 +846,7 @@ class VisualBibleService:
             reference_subject_id, outfit_variant_id):
         """统一上传、生成图转存和远端登记的归属校验，避免目录 id 混入旧版本 id。"""
         if reference_subject_id is not None:
-            subject = self.repository.session.get(ReferenceSubject, reference_subject_id)
+            subject = self.repository.get_reference_subject(reference_subject_id)
             if subject is None or subject.project_id != project_id or subject.entity_type != entity_type:
                 raise AppError("reference.owner_invalid", status_code=422)
             if entity_type not in {VisualEntityType.SCENE, VisualEntityType.PROP}:
@@ -910,7 +910,7 @@ class VisualBibleService:
             return
         if entity_type == VisualEntityType.SCENE:
             if reference_subject_id is not None:
-                subject = self.repository.session.get(ReferenceSubject, reference_subject_id)
+                subject = self.repository.get_reference_subject(reference_subject_id)
                 if subject is not None and subject.project_id == project_id and subject.entity_type == entity_type:
                     return
                 raise AppError("reference.owner_invalid", status_code=422)

@@ -1,7 +1,8 @@
 import json
 
-from fastapi import APIRouter, File, Form, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
 
 from backend.api.schemas.visual_bible import (
     ApprovalRequest,
@@ -19,6 +20,7 @@ from backend.api.schemas.visual_bible import (
     VisualAssetLocatorRequest,
     VisualAssetResponse,
 )
+from backend.db.session import get_session
 from backend.i18n.errors import http_exception
 from backend.i18n.locale import request_locale
 from backend.models.comic import (
@@ -27,7 +29,6 @@ from backend.models.comic import (
     StyleProfile,
     VisualAsset,
 )
-from backend.models.database import SessionLocal
 from backend.models.enums import (
     ApprovalStatus,
     VisualAssetRole,
@@ -48,22 +49,22 @@ def update_character_visual_type(
     character_id: int,
     payload: UpdateCharacterVisualTypeRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> CharacterVisualTypeResponse:
     """设置角色在 ViStoryBench CIDS 中使用的人脸或 CLIP 路径。"""
 
-    with SessionLocal() as db_session:
-        service = VisualBibleService(VisualBibleRepository(db_session))
-        try:
-            character = service.update_character_visual_type(
-                character_id=character_id,
-                visual_type=payload.visual_type,
-            )
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return CharacterVisualTypeResponse(
-            id=character.id,
-            visual_type=character.visual_type,
+    service = VisualBibleService(VisualBibleRepository(db_session))
+    try:
+        character = service.update_character_visual_type(
+            character_id=character_id,
+            visual_type=payload.visual_type,
         )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return CharacterVisualTypeResponse(
+        id=character.id,
+        visual_type=character.visual_type,
+    )
 
 
 def outfit_response(item: OutfitVariant) -> OutfitVariantResponse:
@@ -163,17 +164,17 @@ def list_outfits(
     project_id: int,
     request: Request,
     outline_character_id: int | None = None,
+    session: Session = Depends(get_session),
 ) -> list[OutfitVariantResponse]:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            items = service.list_outfits(
-                project_id=project_id,
-                outline_character_id=outline_character_id,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return [outfit_response(item) for item in items]
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        items = service.list_outfits(
+            project_id=project_id,
+            outline_character_id=outline_character_id,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [outfit_response(item) for item in items]
 
 
 @router.post(
@@ -185,25 +186,28 @@ def create_outfit(
     project_id: int,
     payload: OutfitVariantCreateRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> OutfitVariantResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.create_outfit(project_id=project_id, **payload.model_dump())
-        except Exception as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return outfit_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.create_outfit(project_id=project_id, **payload.model_dump())
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return outfit_response(item)
 
 
 @router.get("/projects/{project_id}/styles", response_model=list[StyleProfileResponse])
-def list_styles(project_id: int, request: Request) -> list[StyleProfileResponse]:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            items = service.list_styles(project_id=project_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return [style_response(item) for item in items]
+def list_styles(
+    project_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> list[StyleProfileResponse]:
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        items = service.list_styles(project_id=project_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [style_response(item) for item in items]
 
 
 @router.post(
@@ -215,14 +219,14 @@ def create_style(
     project_id: int,
     payload: StyleProfileRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> StyleProfileResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.create_style(project_id=project_id, **payload.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return style_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.create_style(project_id=project_id, **payload.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return style_response(item)
 
 
 @router.get(
@@ -233,17 +237,17 @@ def list_scene_versions(
     project_id: int,
     request: Request,
     script_scene_id: int | None = None,
+    session: Session = Depends(get_session),
 ) -> list[SceneVisualVersionResponse]:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            items = service.list_scene_versions(
-                project_id=project_id,
-                script_scene_id=script_scene_id,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return [scene_response(item) for item in items]
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        items = service.list_scene_versions(
+            project_id=project_id,
+            script_scene_id=script_scene_id,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [scene_response(item) for item in items]
 
 
 @router.post(
@@ -255,14 +259,14 @@ def create_scene_version(
     project_id: int,
     payload: SceneVisualVersionCreateRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> SceneVisualVersionResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.create_scene_version(project_id=project_id, **payload.model_dump())
-        except Exception as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return scene_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.create_scene_version(project_id=project_id, **payload.model_dump())
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return scene_response(item)
 
 
 @router.post("/configurations/{kind}/{item_id}/status")
@@ -271,40 +275,48 @@ def set_configuration_status(
     item_id: int,
     payload: ApprovalRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> dict:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.set_configuration_status(
-                kind=kind,
-                item_id=item_id,
-                status=payload.status,
-            )
-        except Exception as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return {"id": item.id, "status": item.status.value}
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.set_configuration_status(
+            kind=kind,
+            item_id=item_id,
+            status=payload.status,
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return {"id": item.id, "status": item.status.value}
 
 
 @router.get("/configurations/{kind}/{item_id}/usage")
-def configuration_usage(kind: VisualEntityType, item_id: int, request: Request) -> dict:
+def configuration_usage(
+    kind: VisualEntityType,
+    item_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> dict:
     """删除前展示所有任务中的绑定范围。"""
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            return service.configuration_usage(kind=kind, item_id=item_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(request)) from exc
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        return service.configuration_usage(kind=kind, item_id=item_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
 
 
 @router.delete("/configurations/{kind}/{item_id}")
-def delete_configuration_draft(kind: VisualEntityType, item_id: int, request: Request) -> dict:
+def delete_configuration_draft(
+    kind: VisualEntityType,
+    item_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> dict:
     """移除草稿但不删除关联原图和历史运行记录。"""
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            return service.delete_configuration_draft(kind=kind, item_id=item_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(request)) from exc
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        return service.delete_configuration_draft(kind=kind, item_id=item_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
 
 
 @router.put("/script-characters/{character_id}/outfit")
@@ -312,17 +324,17 @@ def assign_outfit(
     character_id: int,
     payload: AssignOutfitRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> dict:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.assign_outfit(
-                script_character_id=character_id,
-                outfit_variant_id=payload.outfit_variant_id,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return {"id": item.id, "outfit_variant_id": item.outfit_variant_id}
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.assign_outfit(
+            script_character_id=character_id,
+            outfit_variant_id=payload.outfit_variant_id,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return {"id": item.id, "outfit_variant_id": item.outfit_variant_id}
 
 
 @router.put("/script-scenes/{scene_id}/visual-version")
@@ -330,17 +342,17 @@ def select_scene_version(
     scene_id: int,
     payload: SelectSceneVersionRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> dict:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.select_scene_version(
-                script_scene_id=scene_id,
-                version_id=payload.scene_visual_version_id,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return {"id": item.id, "selected_visual_version_id": item.selected_visual_version_id}
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.select_scene_version(
+            script_scene_id=scene_id,
+            version_id=payload.scene_visual_version_id,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return {"id": item.id, "selected_visual_version_id": item.selected_visual_version_id}
 
 
 @router.get("/projects/{project_id}/assets", response_model=list[VisualAssetResponse])
@@ -350,19 +362,19 @@ def list_assets(
     entity_type: VisualEntityType | None = None,
     entity_id: int | None = None,
     approval_status: ApprovalStatus | None = None,
+    session: Session = Depends(get_session),
 ) -> list[VisualAssetResponse]:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            items = service.list_assets(
-                project_id=project_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                status=approval_status,
-            )
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return [asset_response(item) for item in items]
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        items = service.list_assets(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            status=approval_status,
+        )
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [asset_response(item) for item in items]
 
 
 @router.post(
@@ -383,33 +395,33 @@ async def upload_asset(
     crop_metadata_json: str = Form("{}"),
     mask_asset_id: int | None = Form(None),
     approve: bool = Form(False),
+    session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            crop_metadata = json.loads(crop_metadata_json)
-            if not isinstance(crop_metadata, dict):
-                raise ValueError("crop_metadata_json must be an object.")
-            # 只多读一个字节用于判定超限，避免恶意 multipart 占满进程内存。
-            content = await file.read(MAX_ASSET_BYTES + 1)
-            item = service.upload_asset(
-                project_id=project_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                entity_key=entity_key,
-                reference_subject_id=reference_subject_id,
-                outfit_variant_id=outfit_variant_id,
-                role=role,
-                content=content,
-                crop_metadata=crop_metadata,
-                mask_asset_id=mask_asset_id,
-                approve=approve,
-            )
-        except (ValueError, json.JSONDecodeError) as exc:
-            raise http_exception(ValueError(str(exc)), request_locale(request)) from exc
-        finally:
-            await file.close()
-        return asset_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        crop_metadata = json.loads(crop_metadata_json)
+        if not isinstance(crop_metadata, dict):
+            raise ValueError("crop_metadata_json must be an object.")
+        # 只多读一个字节用于判定超限，避免恶意 multipart 占满进程内存。
+        content = await file.read(MAX_ASSET_BYTES + 1)
+        item = service.upload_asset(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_key=entity_key,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+            role=role,
+            content=content,
+            crop_metadata=crop_metadata,
+            mask_asset_id=mask_asset_id,
+            approve=approve,
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise http_exception(ValueError(str(exc)), request_locale(request)) from exc
+    finally:
+        await file.close()
+    return asset_response(item)
 
 
 @router.post(
@@ -421,14 +433,14 @@ def register_asset(
     project_id: int,
     payload: VisualAssetLocatorRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.register_renderer_asset(project_id=project_id, **payload.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return asset_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.register_renderer_asset(project_id=project_id, **payload.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return asset_response(item)
 
 
 @router.post("/assets/{asset_id}/status", response_model=VisualAssetResponse)
@@ -436,14 +448,14 @@ def set_asset_status(
     asset_id: int,
     payload: ApprovalRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.set_asset_status(asset_id=asset_id, status=payload.status)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return asset_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.set_asset_status(asset_id=asset_id, status=payload.status)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return asset_response(item)
 
 
 @router.post("/images/{image_id}/promote", response_model=VisualAssetResponse)
@@ -451,22 +463,25 @@ def promote_image(
     image_id: int,
     payload: PromoteImageRequest,
     request: Request,
+    session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            item = service.promote_image(image_id=image_id, **payload.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return asset_response(item)
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        item = service.promote_image(image_id=image_id, **payload.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return asset_response(item)
 
 
 @router.get("/assets/{asset_id}/file")
-def get_asset_file(asset_id: int, request: Request) -> FileResponse:
-    with SessionLocal() as session:
-        service = VisualBibleService(VisualBibleRepository(session))
-        try:
-            path, mime_type = service.asset_file(asset_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(request)) from exc
-        return FileResponse(path, media_type=mime_type)
+def get_asset_file(
+    asset_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> FileResponse:
+    service = VisualBibleService(VisualBibleRepository(session))
+    try:
+        path, mime_type = service.asset_file(asset_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return FileResponse(path, media_type=mime_type)

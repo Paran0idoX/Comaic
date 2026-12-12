@@ -17,7 +17,7 @@ def test_review_rule_migration_preserves_settings_and_null_defaults(tmp_path):
         connection.execute("INSERT INTO app_settings(id,script_section_max_concurrency,system_prompts_json,created_at,updated_at) VALUES(1,5,'{}',?,?)",(timestamp,timestamp))
         connection.execute("UPDATE jev_config SET api_key='test-only',script_supervisor_enabled=1")
         connection.commit()
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT script_section_max_concurrency,system_prompts_json,script_review_rules_json FROM app_settings").fetchone()==(5,'{}',None)
         assert connection.execute("SELECT api_key,script_supervisor_enabled FROM jev_config").fetchone()==('test-only',1)
@@ -25,12 +25,12 @@ def test_review_rule_migration_preserves_settings_and_null_defaults(tmp_path):
 
 def test_jev_migration_defaults_and_preserves_existing_configuration(tmp_path):
     database = tmp_path / "jev.sqlite3"
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0012_repair_prompt_defaults')", database)
     with sqlite3.connect(database) as connection:
         connection.execute("INSERT INTO llm_config (id,name,provider,base_url,model_names,default_model,api_key,is_active,created_at,updated_at) VALUES (1,'preserved','deepseek','','[\"chat\"]','chat','test-only',1,'2026-10-04T00:00:00+00:00','2026-10-04T00:00:00+00:00')")
         connection.commit()
-    _run_python("from backend.models.database import init_db; init_db(); init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db(); init_db()", database)
     with sqlite3.connect(database) as connection:
         config = connection.execute("SELECT base_url,model,api_key,script_supervisor_enabled,pass_threshold,updated_at FROM jev_config").fetchone()
         assert config[:5] == ("https://api.typesafe.ai", "jev-1.13.0", None, 0, 0.98)
@@ -49,7 +49,7 @@ def test_jev_threshold_range_upgrade_preserves_config_and_supports_zero(tmp_path
         connection.execute("UPDATE jev_config SET api_key='test-only',script_supervisor_enabled=1,pass_threshold=0.95")
         before = connection.execute("SELECT * FROM jev_config").fetchone()
         connection.commit()
-    _run_python("from backend.models.database import init_db; init_db(); init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db(); init_db()", database)
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT * FROM jev_config").fetchone() == before
     _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0014_script_review_rules'); command.upgrade(Config('alembic.ini'), 'head')", database)
@@ -71,11 +71,11 @@ def test_scene_conditions_migration_preserves_legacy_places_and_frozen_inputs(tm
     """升级只增加页面条件与标记，不合并旧日夜地点，也不改写冻结输入。"""
     database = tmp_path / "scene-conditions.sqlite3"
     _run_python("""
-from backend.models.database import init_db, SessionLocal
+from backend.db.session import init_db, session_scope
 from backend.models.comic import ComicProject, ScriptGenerationTask, ScriptSection, ScriptScene, ReferenceSubject, ComicPage, ComicImage, SceneVisualVersion, GenerationTask
 from backend.models.enums import ScriptGenerationMode, ScriptGenerationTaskStatus, VisualEntityType
 init_db()
-with SessionLocal() as session:
+with session_scope() as session:
     project = ComicProject(title='old places')
     session.add(project); session.flush()
     task = ScriptGenerationTask(project_id=project.id, mode=ScriptGenerationMode.BATCH, total_pages=2, status=ScriptGenerationTaskStatus.SUSPENDED)
@@ -92,7 +92,7 @@ with SessionLocal() as session:
     session.commit()
 """, database)
     _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0009_reference_visual_profiles')", database)
-    _run_python("from backend.models.database import init_db; init_db(); init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db(); init_db()", database)
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT scene_definition_version, status FROM script_generation_task").fetchall() == [(1, "suspended")]
         assert connection.execute("SELECT scene_definition_version FROM reference_subject ORDER BY id").fetchall() == [(1,), (1,)]
@@ -105,12 +105,12 @@ with SessionLocal() as session:
 
 def test_visual_profile_migration_preserves_sources_and_has_scoped_unique_key(tmp_path):
     database = tmp_path / "visual-profiles.sqlite3"
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     _run_python("from alembic import command; from alembic.config import Config; command.downgrade(Config('alembic.ini'), '0008_remove_visual_anchors')", database)
     with sqlite3.connect(database) as connection:
         connection.execute("INSERT INTO comic_project (id,title,created_at,updated_at) VALUES (1,'preserved','2026-10-03T00:00:00+00:00','2026-10-03T00:00:00+00:00')")
         connection.commit()
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT title FROM comic_project WHERE id=1").fetchone()[0] == "preserved"
         columns = {row[1] for row in connection.execute("PRAGMA table_info(reference_visual_profile)")}
@@ -149,7 +149,7 @@ def _run_python(
 
 def test_empty_database_upgrades_to_model_independent_head(tmp_path: Path) -> None:
     database = tmp_path / "empty.sqlite3"
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
 
     with sqlite3.connect(database) as connection:
         revision = connection.execute(
@@ -249,7 +249,7 @@ def test_application_database_init_preserves_existing_logging(tmp_path: Path) ->
         """
 import io
 import logging
-from backend.models.database import init_db
+from backend.db.session import init_db
 
 stream = io.StringIO()
 handler = logging.StreamHandler(stream)
@@ -292,7 +292,7 @@ def test_system_prompt_migration_preserves_configs_and_records_default_files(tmp
             "(id,name,provider,base_url,model_names,default_model,api_key,is_active,created_at,updated_at) "
             "VALUES(1,'Kept','deepseek','',?, 'same/model',NULL,1,'2026-10-04','2026-10-04')",
             (json.dumps(["same/model", "other-model"]),))
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     with sqlite3.connect(database) as connection:
         name, model, key, active, defaults, overrides = connection.execute(
             "SELECT name,default_model,api_key,is_active,model_system_prompt_defaults_json,model_system_prompts_json FROM llm_config WHERE id=1"
@@ -328,7 +328,7 @@ def test_prompt_default_repair_handles_early_and_complete_0011(tmp_path: Path, m
         if missing_column:
             connection.execute("ALTER TABLE llm_config DROP COLUMN model_system_prompt_defaults_json")
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0011_system_prompt_settings"
-    _run_python("from backend.models.database import init_db; init_db(); init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db(); init_db()", database)
     with sqlite3.connect(database) as connection:
         name, model, api_key, active, actual_overrides, defaults = connection.execute(
             "SELECT name,default_model,api_key,is_active,model_system_prompts_json,model_system_prompt_defaults_json "
@@ -344,9 +344,10 @@ def test_prompt_default_repair_handles_early_and_complete_0011(tmp_path: Path, m
         assert connection.execute("SELECT script_section_max_concurrency,system_prompts_json FROM app_settings").fetchone() == (5, '{"script_writer":"CUSTOM TASK"}')
         assert connection.execute("SELECT title FROM comic_project").fetchone()[0] == "Preserved project"
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0015_jev_threshold_range"
-    _run_python("from backend.api.settings import list_llm_configs; from starlette.requests import Request; "
-                "response=list_llm_configs(Request({'type':'http','headers':[]})); "
-                "assert len(response.items)==2; assert response.active_config_id==1", database)
+    _run_python("from backend.api.settings import list_llm_configs\nfrom backend.db.session import session_scope\nfrom starlette.requests import Request\n"
+                "with session_scope() as db:\n"
+                "    response=list_llm_configs(Request({'type':'http','headers':[]}), db_session=db)\n"
+                "    assert len(response.items)==2; assert response.active_config_id==1", database)
 
 
 def test_direct_alembic_invocation_still_configures_logging(tmp_path: Path) -> None:
@@ -426,7 +427,7 @@ def test_unversioned_baseline_is_backed_up_and_preserves_data(tmp_path: Path) ->
         connection.execute("DROP TABLE alembic_version")
         connection.commit()
 
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
 
     backups = list(tmp_path.glob("legacy.sqlite3.pre-alembic-*.bak"))
     assert len(backups) == 1
@@ -462,7 +463,7 @@ def test_unversioned_baseline_is_backed_up_and_preserves_data(tmp_path: Path) ->
 
 def test_character_reference_migration_downgrades_and_upgrades(tmp_path: Path) -> None:
     database = tmp_path / "character-reference.sqlite3"
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     _run_python(
         "from alembic import command; from alembic.config import Config; "
         "command.downgrade(Config('alembic.ini'), '0005_consistency_evaluation')",
@@ -513,7 +514,7 @@ def test_unknown_unversioned_schema_is_rejected_without_stamping(
         connection.commit()
 
     result = _run_python(
-        "from backend.models.database import init_db; init_db()",
+        "from backend.db.session import init_db; init_db()",
         database,
         check=False,
     )
@@ -555,7 +556,7 @@ def test_reference_catalog_upgrade_keeps_legacy_task_images_and_three_roles(tmp_
                 "VALUES(?,42,1,?,99,'comfyui','hybrid','kept positive','kept negative','succeeded','draft',0,'{}','[]','{}',?,?)", (index, role, timestamp, timestamp))
         connection.execute("INSERT INTO character_reference_image(id,run_id,artifact_index,local_path,sha256,created_at,updated_at) VALUES(71,1,1,'outputs/history/face.png',?, ?, ?)", ("a" * 64, timestamp, timestamp))
         connection.commit()
-    _run_python("from backend.models.database import init_db; init_db()", database)
+    _run_python("from backend.db.session import init_db; init_db()", database)
     with sqlite3.connect(database) as connection:
         task = connection.execute("SELECT id,outline_character_id,entity_type,entity_id,selected_roles_json,status FROM character_reference_generation_task WHERE id=42").fetchone()
         assert task[:4] == (42, 1, "character", 1)

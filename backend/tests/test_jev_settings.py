@@ -7,9 +7,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.api import settings as settings_api
+from backend.db.base import Base
+from backend.db.session import get_session_factory
 from backend.decision_clients.models import DecisionResponse
 from backend.models.comic import JevConfig, LLMConfig
-from backend.models.database import Base
 from backend.models.enums import LLMProvider
 
 
@@ -18,13 +19,13 @@ def settings_app(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
-    monkeypatch.setattr(settings_api, "SessionLocal", sessions)
     with sessions() as session:
         session.add(LLMConfig(name="existing", provider=LLMProvider.DEEPSEEK, base_url="", default_model="chat-model",
                               model_names='["chat-model"]', api_key="chat-test-only", is_active=True))
         session.commit()
     app = FastAPI()
     app.include_router(settings_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: sessions
     yield app, sessions
     engine.dispose()
 

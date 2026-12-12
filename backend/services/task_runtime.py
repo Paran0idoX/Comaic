@@ -8,7 +8,7 @@ from enum import Enum
 import logging
 import threading
 
-from backend.models.database import SessionLocal
+from backend.db.session import session_scope
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.character_reference_repository import (
@@ -180,7 +180,7 @@ class TaskRuntimeController:
             return
 
         try:
-            with SessionLocal() as session:
+            with session_scope() as session:
                 repo = ComicRepository(session)
                 script_count, generation_count = repo.update_running_task_heartbeats(
                     script_task_ids=script_task_ids,
@@ -214,7 +214,7 @@ class TaskRuntimeController:
     def _suspend_zombie_tasks() -> None:
         stale_before = utc_now() - timedelta(seconds=ZOMBIE_TIMEOUT_SECONDS)
         try:
-            with SessionLocal() as session:
+            with session_scope() as session:
                 repo = ComicRepository(session)
                 script_count, generation_count = repo.suspend_stale_running_tasks(
                     stale_before=stale_before,

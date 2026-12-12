@@ -135,6 +135,9 @@ def test_failed_extraction_preserves_profile_without_raw_fallback(catalog_fixtur
     f = catalog_fixture; first = f["service"].preview_reference_prompts(**_selection(f))
     import backend.agents.reference_visual_agent as module
     class FailingAgent:
+        def __init__(self, **_kw):
+            pass
+
         async def extract(self, sources, cached):
             raise RuntimeError("test extraction failure")
     monkeypatch.setattr(module, "ReferenceVisualAgent", FailingAgent)
@@ -153,7 +156,7 @@ def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(c
     preview = f["service"].preview_reference_prompts(**selection)
     prompts = {"identity_back": {"positive": "  手工背面描述\nkeep whitespace  ", "negative": "手工排除"}}
     import backend.agents.reference_visual_agent as agent_module
-    monkeypatch.setattr(agent_module, "ReferenceVisualAgent", lambda: pytest.fail("Tasks must not construct a visual agent"))
+    monkeypatch.setattr(agent_module, "ReferenceVisualAgent", lambda **_kw: pytest.fail("Tasks must not construct a visual agent"))
     task = f["service"].create_reference_task(**selection, candidate_count=2, prompts=prompts,
         visual_profile_refs=refs(preview["visual_profiles"]))
     snapshot = task.subject_snapshot_json
@@ -240,8 +243,10 @@ def test_scene_cache_is_separate_and_rebinding_invalidates_version(catalog_fixtu
 def test_visual_profile_update_api_cas_and_invalid_evidence(catalog_fixture, monkeypatch):
     f = catalog_fixture
     import backend.api.reference_images as api
-    monkeypatch.setattr(api, "SessionLocal", sessionmaker(bind=f["session"].bind))
-    app = FastAPI(); app.include_router(api.router); client = TestClient(app)
+    from backend.db.session import get_session_factory
+    app = FastAPI(); app.include_router(api.router)
+    app.dependency_overrides[get_session_factory] = lambda: sessionmaker(bind=f["session"].bind)
+    client = TestClient(app)
     payload = {key: value for key, value in _selection(f).items() if key != "project_id"}
     payload["roles"] = ["identity_side"]
     result = client.post(f'/api/reference-images/projects/{f["project"].id}/prompt-preview', json=payload)
@@ -278,12 +283,15 @@ def test_structured_agent_retries_invalid_output_without_text_json_fallback(cata
     assert agent.agent.calls == 3
 
 
-def test_missing_model_config_returns_explicit_business_error(monkeypatch):
-    import backend.llm_clients.factory as factory
+def test_missing_model_config_returns_explicit_business_error():
     from backend.agents.reference_visual_agent import ReferenceVisualAgent
-    def missing(): raise ValueError("LLMConfig API key is missing.")
-    monkeypatch.setattr(factory, "get_tool_chat_model", missing)
-    with pytest.raises(AppError) as error: ReferenceVisualAgent()
+    from backend.llm_clients.factory import LLMConfigInput
+    from backend.models.enums import LLMProvider
+    with pytest.raises(AppError) as error:
+        ReferenceVisualAgent(llm_config=LLMConfigInput(provider=LLMProvider.DEEPSEEK, base_url="", model="chat", api_key=None))
+    assert error.value.code == "reference.profile_model_missing"
+    with pytest.raises(AppError) as error:
+        ReferenceVisualAgent()
     assert error.value.code == "reference.profile_model_missing"
 
 

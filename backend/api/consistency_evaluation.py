@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Depends, Request, status
+from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.consistency_evaluation import (
@@ -16,10 +17,10 @@ from backend.api.schemas.consistency_evaluation import (
     ConsistencyTrackResponse,
 )
 from backend.api.scripts import SSE_HEADERS, sse_event
+from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import http_exception, sse_error_payload
 from backend.i18n.locale import request_locale
 from backend.models.comic import ConsistencyEvaluationTask, ConsistencyEvaluationTrack
-from backend.models.database import SessionLocal
 from backend.models.enums import ConsistencyEvaluationStatus
 from backend.repositories.consistency_evaluation_repository import (
     ConsistencyEvaluationRepository,
@@ -75,15 +76,17 @@ def task_to_response(task: ConsistencyEvaluationTask) -> ConsistencyTaskResponse
     "/batches/{batch_task_id}/readiness",
     response_model=ConsistencyReadinessResponse,
 )
-def get_batch_readiness(batch_task_id: int) -> ConsistencyReadinessResponse:
+def get_batch_readiness(
+    batch_task_id: int,
+    session: Session = Depends(get_session),
+) -> ConsistencyReadinessResponse:
     """只检查评测需要的批次、基准图和环境，不影响出图或选图。"""
 
-    with SessionLocal() as session:
-        result = ConsistencyEvaluationService(
-            ConsistencyEvaluationRepository(session)
-        ).batch_readiness(batch_task_id)
-        result.pop("manifest", None)
-        return ConsistencyReadinessResponse(**result)
+    result = ConsistencyEvaluationService(
+        ConsistencyEvaluationRepository(session)
+    ).batch_readiness(batch_task_id)
+    result.pop("manifest", None)
+    return ConsistencyReadinessResponse(**result)
 
 
 @router.post(
@@ -94,52 +97,61 @@ def get_batch_readiness(batch_task_id: int) -> ConsistencyReadinessResponse:
 def create_evaluation(
     batch_task_id: int,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> ConsistencyTaskResponse:
     """手动创建评估；相同输入、阈值和指标版本保持幂等。"""
 
-    with SessionLocal() as session:
-        try:
-            task = ConsistencyEvaluationService(
-                ConsistencyEvaluationRepository(session)
-            ).create_task(batch_task_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        response = task_to_response(task)
-        if task.status not in {
-            ConsistencyEvaluationStatus.SUCCEEDED,
-            ConsistencyEvaluationStatus.RUNNING,
-            ConsistencyEvaluationStatus.WAITING_RESOURCE,
-        }:
-            consistency_evaluation_runtime.submit(task.id)
-        return response
+    try:
+        task = ConsistencyEvaluationService(
+            ConsistencyEvaluationRepository(session)
+        ).create_task(batch_task_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    response = task_to_response(task)
+    if task.status not in {
+        ConsistencyEvaluationStatus.SUCCEEDED,
+        ConsistencyEvaluationStatus.RUNNING,
+        ConsistencyEvaluationStatus.WAITING_RESOURCE,
+    }:
+        consistency_evaluation_runtime.submit(task.id)
+    return response
 
 
 @router.get("/batches/{batch_task_id}/tasks", response_model=ConsistencyTaskListResponse)
-def list_batch_evaluations(batch_task_id: int) -> ConsistencyTaskListResponse:
-    with SessionLocal() as session:
-        repository = ConsistencyEvaluationRepository(session)
-        return ConsistencyTaskListResponse(
-            items=[
-                task_to_response(task)
-                for task in repository.list_batch_tasks(batch_task_id)
-            ]
-        )
+def list_batch_evaluations(
+    batch_task_id: int,
+    session: Session = Depends(get_session),
+) -> ConsistencyTaskListResponse:
+    repository = ConsistencyEvaluationRepository(session)
+    return ConsistencyTaskListResponse(
+        items=[
+            task_to_response(task)
+            for task in repository.list_batch_tasks(batch_task_id)
+        ]
+    )
 
 
 @router.get("/tasks/{task_id}", response_model=ConsistencyTaskResponse)
-def get_evaluation(task_id: int, http_request: Request) -> ConsistencyTaskResponse:
-    with SessionLocal() as session:
-        try:
-            task = ConsistencyEvaluationService(
-                ConsistencyEvaluationRepository(session)
-            ).get_task(task_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return task_to_response(task)
+def get_evaluation(
+    task_id: int,
+    http_request: Request,
+    session: Session = Depends(get_session),
+) -> ConsistencyTaskResponse:
+    try:
+        task = ConsistencyEvaluationService(
+            ConsistencyEvaluationRepository(session)
+        ).get_task(task_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return task_to_response(task)
 
 
 @router.get("/tasks/{task_id}/events")
-def stream_evaluation_events(task_id: int, http_request: Request) -> EventSourceResponse:
+def stream_evaluation_events(
+    task_id: int,
+    http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
+) -> EventSourceResponse:
     """从持久化进度生成可重连 SSE，不依赖请求内存保存任务状态。"""
 
     locale = request_locale(http_request)
@@ -147,7 +159,7 @@ def stream_evaluation_events(task_id: int, http_request: Request) -> EventSource
     async def event_generator():
         previous = None
         while True:
-            with SessionLocal() as session:
+            with session_factory() as session:
                 try:
                     task = ConsistencyEvaluationService(
                         ConsistencyEvaluationRepository(session)
@@ -169,17 +181,20 @@ def stream_evaluation_events(task_id: int, http_request: Request) -> EventSource
 
 
 @router.post("/tracks/{track_id}/adopt", response_model=ConsistencyTrackResponse)
-def adopt_track(track_id: int, http_request: Request) -> ConsistencyTrackResponse:
+def adopt_track(
+    track_id: int,
+    http_request: Request,
+    session: Session = Depends(get_session),
+) -> ConsistencyTrackResponse:
     """人工采用已完成评测且输入未过期的候选，分数不构成门槛。"""
 
-    with SessionLocal() as session:
-        try:
-            track = ConsistencyEvaluationService(
-                ConsistencyEvaluationRepository(session)
-            ).adopt_track(track_id)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return track_to_response(track)
+    try:
+        track = ConsistencyEvaluationService(
+            ConsistencyEvaluationRepository(session)
+        ).adopt_track(track_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return track_to_response(track)
 
 
 @router.get(
@@ -189,12 +204,12 @@ def adopt_track(track_id: int, http_request: Request) -> ConsistencyTrackRespons
 def get_script_gate(
     script_task_id: int,
     http_request: Request,
+    session: Session = Depends(get_session),
 ) -> ConsistencyGateResponse:
-    with SessionLocal() as session:
-        try:
-            payload = ConsistencyEvaluationService(
-                ConsistencyEvaluationRepository(session)
-            ).script_gate(script_task_id)
-            return ConsistencyGateResponse(**payload)
-        except Exception as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
+    try:
+        payload = ConsistencyEvaluationService(
+            ConsistencyEvaluationRepository(session)
+        ).script_gate(script_task_id)
+        return ConsistencyGateResponse(**payload)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc

@@ -14,7 +14,7 @@ from backend.api.schemas.outline import OutlineChatStreamRequest
 from backend.i18n.errors import AppError, error_payload
 from backend.i18n.errors import http_exception
 from backend.models.comic import OutlineCharacter, OutlineVersion, ReferenceSubject
-from backend.models.database import Base
+from backend.db.base import Base
 from backend.models.enums import OutlineVersionStatus
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.outline_service import OutlineService
@@ -45,7 +45,7 @@ async def test_success_preserves_history_and_only_persists_real_roles(monkeypatc
     old_ids = [item.id for item in repo.list_outline_characters(old.id)]
     confirmed_at = old.confirmed_at
     agent, _ = make_agent(monkeypatch, [{"structured_response": {"entities": [candidate(character=actor), candidate(fake["name"], "concept")]}}])
-    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda: agent)
+    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda **_kw: agent)
     new = await service.generate_and_save_outline_snapshot(thread_id=business.thread_id, outline="新大纲", user_message="补充故事")
     assert new.status == OutlineVersionStatus.ACTIVE
     assert new.confirmed_at is None
@@ -67,7 +67,7 @@ async def test_exhausted_retries_leave_active_version_characters_and_retention_u
     repo.confirm_outline_version(versions[-1].id)
     character_ids = [item.id for item in session.scalars(select(OutlineCharacter))]
     agent, scripted = make_agent(monkeypatch, [invalid_entities("kind_conflict")])
-    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda: agent)
+    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda **_kw: agent)
     with pytest.raises(AppError) as caught:
         await service.generate_and_save_outline_snapshot(thread_id=business.thread_id, outline="不能保存的大纲")
     assert caught.value.code == "outline.characters_invalid"
@@ -87,7 +87,7 @@ async def test_valid_empty_latest_version_does_not_resurrect_older_roles(monkeyp
     repo.create_outline_version(session_id=business.id, content="有人物", characters=[character_settings()])
     repo.create_outline_version(session_id=business.id, content="移除人物", characters=[])
     agent, scripted = make_agent(monkeypatch, [{"structured_response": {"entities": []}}])
-    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda: agent)
+    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda **_kw: agent)
     new = await service.generate_and_save_outline_snapshot(thread_id=business.thread_id, outline="继续构思")
     assert new.characters == []
     assert "alan" not in scripted.calls[0]["messages"][0].content
@@ -109,7 +109,7 @@ def test_repository_saves_version_and_roles_in_one_transaction(context):
 async def test_model_configuration_error_is_not_misreported_as_classification_failure(monkeypatch, context):
     _, _, repo, service, business = context
 
-    def unconfigured_agent():
+    def unconfigured_agent(**_kw):
         raise ValueError("LLMConfig API key is missing.")
 
     monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", unconfigured_agent)
@@ -126,10 +126,12 @@ async def test_sse_uses_validated_snapshot_flow(monkeypatch, context, success):
     old = repo.create_outline_version(session_id=business.id, content="旧大纲", characters=[character_settings()])
     responses = [{"structured_response": {"entities": [candidate(character=character_settings())]}}] if success else [invalid_entities("settings_missing")]
     agent, _ = make_agent(monkeypatch, responses)
-    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda: agent)
-    monkeypatch.setattr("backend.api.outline.SessionLocal", factory)
+    monkeypatch.setattr("backend.services.outline_service.OutlineCharacterAgent", lambda **_kw: agent)
 
     class Conversation:
+        def __init__(self, **_kw):
+            pass
+
         async def __aenter__(self):
             return self
 
@@ -144,7 +146,11 @@ async def test_sse_uses_validated_snapshot_flow(monkeypatch, context, success):
 
     monkeypatch.setattr("backend.api.outline.OutlineAgent", Conversation)
     request = Request({"type": "http", "headers": [(b"accept-language", b"en")]})
-    response = stream_outline_chat(OutlineChatStreamRequest(thread_id=business.thread_id, message="更新故事"), request)
+    response = stream_outline_chat(
+        OutlineChatStreamRequest(thread_id=business.thread_id, message="更新故事"),
+        request,
+        session_factory=factory,
+    )
     events = [event async for event in response.body_iterator]
     assert events[0]["event"] == "token"
     with factory() as verify:

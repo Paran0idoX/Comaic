@@ -1,0 +1,9 @@
+# Optional database and object storage backend dependencies.
+# Install only when switching away from the default local SQLite + local filesystem setup.
+
+# PostgreSQL driver and LangGraph PostgreSQL checkpointer
+psycopg[binary]>=3.2.0
+langgraph-checkpoint-postgres>=2.0.0
+
+# S3-compatible object storage (reserved for future S3 backend implementation)
+boto3>=1.35.0

@@ -11,6 +11,7 @@ from backend.models.comic import (
     CharacterReferenceImage,
     OutlineCharacter,
     OutfitVariant,
+    ReferenceSubject,
     SceneVisualVersion,
     ScriptCharacter,
     ScriptScene,
@@ -63,6 +64,9 @@ class VisualBibleRepository:
 
     def get_comic_image(self, image_id: int) -> ComicImage | None:
         return self.session.get(ComicImage, image_id)
+
+    def get_reference_subject(self, subject_id: int) -> ReferenceSubject | None:
+        return self.session.get(ReferenceSubject, subject_id)
 
     # Outfit variants ---------------------------------------------------
     def list_outfit_variants(

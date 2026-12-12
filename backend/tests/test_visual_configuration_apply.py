@@ -151,15 +151,16 @@ def test_commit_failure_rolls_back_new_version_and_binding(context, monkeypatch,
     assert getattr(binding, field) == old_id
 
 
-def test_create_api_exposes_atomic_apply_and_requires_original_binding(context, monkeypatch):
+def test_create_api_exposes_atomic_apply_and_requires_original_binding(context):
     from backend.api import visual_bible
+    from backend.db.session import get_session_factory
     session, project, task, _ = context
     @contextmanager
     def session_scope():
         yield session
-    monkeypatch.setattr(visual_bible, "SessionLocal", session_scope)
     app = FastAPI()
     app.include_router(visual_bible.router)
+    app.dependency_overrides[get_session_factory] = lambda: session_scope
     character = session.scalar(select(ScriptCharacter))
     payload = dict(outline_character_id=character.outline_character_id, key="manual", name="应用",
                    apply_to=dict(script_character_id=character.id, script_task_id=task.id))

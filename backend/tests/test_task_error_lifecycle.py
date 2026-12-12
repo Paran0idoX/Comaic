@@ -3,7 +3,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.models.comic import ComicProject, GenerationTask, ScriptGenerationTask
-from backend.models.database import Base
+from backend.db.base import Base
 from backend.models.enums import (
     GenerationTaskStatus,
     ScriptGenerationMode,

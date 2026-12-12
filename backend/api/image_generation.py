@@ -1,34 +1,35 @@
 from pathlib import Path
 import json
 
-from fastapi import APIRouter, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
 from backend.api.schemas.image_generation import (
-    ComicImageResponse,
     ComfyWorkflowPresetListResponse,
     ComfyWorkflowPresetRequest,
     ComfyWorkflowPresetResponse,
+    ComicImageResponse,
     GenerateImagesRequest,
     GenerationBatchListResponse,
-    GenerationTaskResponse,
     GenerationRunResponse,
+    GenerationTaskResponse,
+    ImageGenerationPageListResponse,
+    ImageGenerationPageResponse,
     ImageGenerationToolPresetListResponse,
     ImageGenerationToolPresetRequest,
     ImageGenerationToolPresetResponse,
-    ImageGenerationPageListResponse,
-    ImageGenerationPageResponse,
 )
 from backend.api.scripts import SSE_HEADERS, sse_event
+from backend.db.session import get_session, get_session_factory
+from backend.i18n.errors import AppError, http_exception, sse_error_payload
+from backend.i18n.locale import request_locale
 from backend.models.comic import ComicImage, ComicPage, GenerationRun, GenerationTask, ImageGenerationToolPreset
-from backend.models.database import SessionLocal
 from backend.models.enums import GenerationMode, ImagePromptType
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
-from backend.i18n.errors import AppError, http_exception, sse_error_payload
-from backend.i18n.locale import request_locale
 from backend.services.image_generation_service import ImageGenerationService
 from backend.services.image_spec_service import ImageSpecService
 
@@ -205,39 +206,37 @@ def run_to_response(run: GenerationRun) -> GenerationRunResponse:
 
 
 @router.get("/workflows", response_model=ComfyWorkflowPresetListResponse, deprecated=True)
-def list_workflows() -> ComfyWorkflowPresetListResponse:
+def list_workflows(db_session: Session = Depends(get_session)) -> ComfyWorkflowPresetListResponse:
     """读取 ComfyUI workflow 配置列表。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        presets = service.list_workflow_presets()
-        return ComfyWorkflowPresetListResponse(items=[workflow_to_response(preset) for preset in presets])
+    service = ImageGenerationService(ComicRepository(db_session))
+    presets = service.list_workflow_presets()
+    return ComfyWorkflowPresetListResponse(items=[workflow_to_response(preset) for preset in presets])
 
 
 @router.get("/tools", response_model=ImageGenerationToolPresetListResponse)
-def list_tools() -> ImageGenerationToolPresetListResponse:
+def list_tools(db_session: Session = Depends(get_session)) -> ImageGenerationToolPresetListResponse:
     """读取全部生图工具配置列表。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        presets = service.list_tool_presets()
-        return ImageGenerationToolPresetListResponse(items=[tool_to_response(preset) for preset in presets])
+    service = ImageGenerationService(ComicRepository(db_session))
+    presets = service.list_tool_presets()
+    return ImageGenerationToolPresetListResponse(items=[tool_to_response(preset) for preset in presets])
 
 
 @router.post("/tools", response_model=ImageGenerationToolPresetResponse, status_code=status.HTTP_201_CREATED)
 def create_tool(
     request: ImageGenerationToolPresetRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> ImageGenerationToolPresetResponse:
     """创建生图工具配置。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            preset = service.create_tool_preset(**request.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return tool_to_response(preset)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        preset = service.create_tool_preset(**request.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return tool_to_response(preset)
 
 
 @router.put("/tools/{tool_id}", response_model=ImageGenerationToolPresetResponse)
@@ -245,29 +244,32 @@ def update_tool(
     tool_id: int,
     request: ImageGenerationToolPresetRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> ImageGenerationToolPresetResponse:
     """更新生图工具配置。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            preset = service.update_tool_preset(preset_id=tool_id, **request.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return tool_to_response(preset)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        preset = service.update_tool_preset(preset_id=tool_id, **request.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return tool_to_response(preset)
 
 
 @router.delete("/tools/{tool_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_tool(tool_id: int, http_request: Request) -> Response:
+def delete_tool(
+    tool_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> Response:
     """删除生图工具配置。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            service.delete_tool_preset(tool_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        service.delete_tool_preset(tool_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(
@@ -279,16 +281,16 @@ def delete_tool(tool_id: int, http_request: Request) -> Response:
 def create_workflow(
     request: ComfyWorkflowPresetRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> ComfyWorkflowPresetResponse:
     """创建 ComfyUI workflow 配置。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            preset = service.create_workflow_preset(**request.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return workflow_to_response(preset)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        preset = service.create_workflow_preset(**request.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return workflow_to_response(preset)
 
 
 @router.put(
@@ -300,16 +302,16 @@ def update_workflow(
     workflow_id: int,
     request: ComfyWorkflowPresetRequest,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> ComfyWorkflowPresetResponse:
     """更新 ComfyUI workflow 配置。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            preset = service.update_workflow_preset(preset_id=workflow_id, **request.model_dump())
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return workflow_to_response(preset)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        preset = service.update_workflow_preset(preset_id=workflow_id, **request.model_dump())
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return workflow_to_response(preset)
 
 
 @router.delete(
@@ -317,16 +319,19 @@ def update_workflow(
     status_code=status.HTTP_204_NO_CONTENT,
     deprecated=True,
 )
-def delete_workflow(workflow_id: int, http_request: Request) -> Response:
+def delete_workflow(
+    workflow_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> Response:
     """删除 ComfyUI workflow 配置。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            service.delete_workflow_preset(workflow_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        service.delete_workflow_preset(workflow_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/script-tasks/{task_id}/pages", response_model=ImageGenerationPageListResponse)
@@ -335,37 +340,37 @@ def list_generation_pages(
     http_request: Request,
     prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
     generation_mode: GenerationMode = GenerationMode.PREVIEW,
+    db_session: Session = Depends(get_session),
 ) -> ImageGenerationPageListResponse:
     """读取脚本任务下的图片生成页面状态和已有图片。"""
 
     # 接受旧查询参数，但新任务只有一套可选参考图提示词。
     generation_mode = GenerationMode.PREVIEW
-    with SessionLocal() as db_session:
-        repo = ComicRepository(db_session)
-        service = ImageGenerationService(repo)
-        try:
-            pages = service.list_script_task_pages(task_id)
-            # 只检查当前来源，让就绪度与生成前校验一致；不调用模型或重新准备。
-            current_hashes = ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
-                task_id, page_ids=[page.id for page in pages],
-            ) if pages else {}
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        project_id = pages[0].project_id if pages else 0
-        return ImageGenerationPageListResponse(
-            task_id=task_id,
-            project_id=project_id,
-            items=[
-                page_to_response(
-                    page,
-                    repo,
-                    prompt_type=prompt_type,
-                    generation_mode=generation_mode,
-                    current_context_hash=current_hashes.get(page.id),
-                )
-                for page in pages
-            ],
-        )
+    repo = ComicRepository(db_session)
+    service = ImageGenerationService(repo)
+    try:
+        pages = service.list_script_task_pages(task_id)
+        # 只检查当前来源，让就绪度与生成前校验一致；不调用模型或重新准备。
+        current_hashes = ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
+            task_id, page_ids=[page.id for page in pages],
+        ) if pages else {}
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    project_id = pages[0].project_id if pages else 0
+    return ImageGenerationPageListResponse(
+        task_id=task_id,
+        project_id=project_id,
+        items=[
+            page_to_response(
+                page,
+                repo,
+                prompt_type=prompt_type,
+                generation_mode=generation_mode,
+                current_context_hash=current_hashes.get(page.id),
+            )
+            for page in pages
+        ],
+    )
 
 
 @router.get(
@@ -375,21 +380,21 @@ def list_generation_pages(
 def list_generation_batches(
     task_id: int,
     http_request: Request,
+    db_session: Session = Depends(get_session),
 ) -> GenerationBatchListResponse:
     """读取脚本任务下具有明确轨道身份的新式生成批次。"""
 
-    with SessionLocal() as db_session:
-        repo = ComicRepository(db_session)
-        if not repo.script_task_exists(task_id):
-            raise http_exception(
-                ValueError(f"ScriptGenerationTask not found: {task_id}"),
-                request_locale(http_request),
-            )
-        batches = repo.list_generation_batches(task_id)
-        progress = GenerationRepository(db_session).batch_progress([item.id for item in batches])
-        return GenerationBatchListResponse(
-            items=[task_to_response(item, progress=progress[item.id]) for item in batches]
+    repo = ComicRepository(db_session)
+    if not repo.script_task_exists(task_id):
+        raise http_exception(
+            ValueError(f"ScriptGenerationTask not found: {task_id}"),
+            request_locale(http_request),
         )
+    batches = repo.list_generation_batches(task_id)
+    progress = GenerationRepository(db_session).batch_progress([item.id for item in batches])
+    return GenerationBatchListResponse(
+        items=[task_to_response(item, progress=progress[item.id]) for item in batches]
+    )
 
 
 @router.post("/script-tasks/{task_id}/generate/stream")
@@ -397,13 +402,14 @@ def stream_generate_for_script_task(
     task_id: int,
     request: GenerateImagesRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """使用已准备好的提示词生成所选页面；未传页码时兼容整批生成。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ImageGenerationService(ComicRepository(db_session))
             try:
                 async for event, payload in service.stream_generate_for_script_task(
@@ -430,13 +436,14 @@ def stream_continue_for_script_task(
     task_id: int,
     request: GenerateImagesRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """继续批量生成脚本任务下缺少候选图的页面，并用 SSE 返回进度。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ImageGenerationService(ComicRepository(db_session))
             try:
                 async for event, payload in service.stream_continue_for_script_task(
@@ -460,13 +467,14 @@ def stream_continue_for_batch(
     batch_task_id: int,
     request: GenerateImagesRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """只在指定批次内补齐候选，防止续生成跨批次拼接。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ImageGenerationService(ComicRepository(db_session))
             try:
                 async for event, payload in service.stream_continue_for_batch(
@@ -490,13 +498,14 @@ def stream_generate_for_page(
     page_id: int,
     request: GenerateImagesRequest,
     http_request: Request,
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ) -> EventSourceResponse:
     """单页追加生成图片候选。"""
 
     locale = request_locale(http_request)
 
     async def event_generator():
-        with SessionLocal() as db_session:
+        with session_factory() as db_session:
             service = ImageGenerationService(ComicRepository(db_session))
             try:
                 async for event, payload in service.stream_generate_for_page(
@@ -518,61 +527,74 @@ def stream_generate_for_page(
 
 
 @router.post("/tasks/{task_id}/suspend", response_model=GenerationTaskResponse)
-def suspend_generation_task(task_id: int, http_request: Request) -> GenerationTaskResponse:
+def suspend_generation_task(
+    task_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> GenerationTaskResponse:
     """暂停图片生成任务：停止提交后续页面，不 interrupt 当前 ComfyUI prompt。"""
 
-    with SessionLocal() as db_session:
-        service = ImageGenerationService(ComicRepository(db_session))
-        try:
-            task = service.suspend_generation_task(task_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return task_to_response(task)
+    service = ImageGenerationService(ComicRepository(db_session))
+    try:
+        task = service.suspend_generation_task(task_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return task_to_response(task)
 
 
 @router.post("/pages/{page_id}/images/{image_id}/select", response_model=ImageGenerationPageResponse)
-def select_image(page_id: int, image_id: int, http_request: Request) -> ImageGenerationPageResponse:
+def select_image(
+    page_id: int,
+    image_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ImageGenerationPageResponse:
     """人工选择某页最终图片。"""
 
-    with SessionLocal() as db_session:
-        repo = ComicRepository(db_session)
-        service = ImageGenerationService(repo)
-        try:
-            page = service.select_image(page_id=page_id, image_id=image_id)
-        except ValueError as exc:
-            raise http_exception(exc, request_locale(http_request)) from exc
-        return page_to_response(page, repo)
+    repo = ComicRepository(db_session)
+    service = ImageGenerationService(repo)
+    try:
+        page = service.select_image(page_id=page_id, image_id=image_id)
+    except ValueError as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return page_to_response(page, repo)
 
 
 @router.get("/images/{image_id}/file")
-def get_image_file(image_id: int, http_request: Request) -> FileResponse:
+def get_image_file(
+    image_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> FileResponse:
     """读取本地 outputs 中的生成图片文件。"""
 
-    with SessionLocal() as db_session:
-        image = db_session.get(ComicImage, image_id)
-        if image is None or not image.local_path:
-            raise http_exception(
-                AppError("image_generation.file_not_found", status_code=404),
-                request_locale(http_request),
-            )
-        local_path = Path(image.local_path)
-        if not local_path.exists():
-            raise http_exception(
-                AppError("image_generation.file_not_found", status_code=404),
-                request_locale(http_request),
-            )
-        return FileResponse(local_path)
+    image = db_session.get(ComicImage, image_id)
+    if image is None or not image.local_path:
+        raise http_exception(
+            AppError("image_generation.file_not_found", status_code=404),
+            request_locale(http_request),
+        )
+    local_path = Path(image.local_path)
+    if not local_path.exists():
+        raise http_exception(
+            AppError("image_generation.file_not_found", status_code=404),
+            request_locale(http_request),
+        )
+    return FileResponse(local_path)
 
 
 @router.get("/runs/{run_id}", response_model=GenerationRunResponse)
-def get_generation_run(run_id: int, http_request: Request) -> GenerationRunResponse:
+def get_generation_run(
+    run_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> GenerationRunResponse:
     """读取某张新候选图关联的完整模型、规格、Workflow 和资产溯源。"""
 
-    with SessionLocal() as db_session:
-        run = GenerationRepository(db_session).get_run(run_id)
-        if run is None:
-            raise http_exception(
-                ValueError(f"GenerationRun not found: {run_id}"),
-                request_locale(http_request),
-            )
-        return run_to_response(run)
+    run = GenerationRepository(db_session).get_run(run_id)
+    if run is None:
+        raise http_exception(
+            ValueError(f"GenerationRun not found: {run_id}"),
+            request_locale(http_request),
+        )
+    return run_to_response(run)

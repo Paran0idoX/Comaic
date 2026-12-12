@@ -108,7 +108,6 @@ def upgrade() -> None:
         sa.Column("thread_id", sa.String(length=255), nullable=False),
         sa.Column("purpose", sa.String(length=64), nullable=False),
         *_timestamps(),
-        sa.UniqueConstraint("thread_id"),
     )
     op.create_index("ix_session_project_id", "session", ["project_id"])
     op.create_index("ix_session_thread_id", "session", ["thread_id"], unique=True)

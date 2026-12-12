@@ -9,9 +9,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.i18n.errors import AppError
-from backend.llm_clients.factory import LLMConfigInput, create_chat_model
+from backend.db.base import Base
+from backend.db.engine import reset_engine
+from backend.db.session import configure_database, get_session_factory
+from backend.llm_clients.factory import LLMConfigInput, create_chat_model, create_chat_model_from_repository
 from backend.models.comic import ImagePromptPreset
-from backend.models.database import Base
 from backend.models.enums import LLMProvider, SystemPromptKey, ImagePromptPresetKind
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -21,18 +23,14 @@ from backend.utils.prompt_loader import PromptLoader
 
 
 @pytest.fixture
-def settings_db(monkeypatch):
+def settings_db():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine)
-    import backend.models.database as database
-    import backend.llm_clients.factory as factory
-    import backend.api.settings as settings_api
-    monkeypatch.setattr(database, "SessionLocal", sessions)
-    monkeypatch.setattr(factory, "SessionLocal", sessions)
-    monkeypatch.setattr(settings_api, "SessionLocal", sessions)
+    configure_database(engine=engine)
+    sessions = get_session_factory()
     with sessions() as session:
         yield session, SettingsService(ComicRepository(session))
+    reset_engine()
     engine.dispose()
 
 
@@ -89,20 +87,20 @@ def test_agent_constructors_consume_task_settings(settings_db, monkeypatch, modu
 
 
 def test_model_prompts_are_isolated_and_new_models_freeze_current_text(settings_db):
-    from backend.llm_clients.factory import get_tool_chat_model
-    _, service = settings_db
+    session, service = settings_db
+    repo = ComicRepository(session)
     first = create_config(service, active=True)
     second = create_config(service, name="Other API")
     service.update_model_system_prompt(config_id=first.id, model="same/model", content="FIRST GLOBAL")
     service.update_model_system_prompt(config_id=first.id, model="other-model", content="OTHER GLOBAL")
     service.update_model_system_prompt(config_id=second.id, model="same/model", content="SECOND GLOBAL")
-    original = get_tool_chat_model()
+    original = create_chat_model_from_repository(repo, thinking_enabled=False)
     service.update_model_system_prompt(config_id=first.id, model="same/model", content="UPDATED GLOBAL")
     assert original.global_system_prompt == "FIRST GLOBAL"
-    assert get_tool_chat_model().global_system_prompt == "UPDATED GLOBAL"
+    assert create_chat_model_from_repository(repo, thinking_enabled=False).global_system_prompt == "UPDATED GLOBAL"
     assert service.list_model_system_prompts(config_id=second.id)[0]["content"] == "SECOND GLOBAL"
     service.update_model_system_prompt(config_id=first.id, model="same/model", content="")
-    assert get_tool_chat_model()._convert_input([HumanMessage(content="user")]).to_messages()[0].type == "human"
+    assert create_chat_model_from_repository(repo, thinking_enabled=False)._convert_input([HumanMessage(content="user")]).to_messages()[0].type == "human"
     restored = service.update_model_system_prompt(config_id=first.id, model="same/model", content=None)
     assert restored["content"] == "" and not restored["is_overridden"]
     assert service.list_model_system_prompts(config_id=first.id)[1]["content"] == "OTHER GLOBAL"
@@ -127,14 +125,13 @@ def test_native_provider_injection_preserves_tools_schema_and_memory(provider):
 
 
 def test_deepseek_markdown_is_default_data_and_appears_once(settings_db):
-    from backend.llm_clients.factory import get_tool_chat_model
-    _, service = settings_db
+    session, service = settings_db
     config = create_config(service, provider=LLMProvider.DEEPSEEK, active=True)
     item = service.list_model_system_prompts(config_id=config.id)[0]
     source = PromptLoader.load("deepseek_infinite_gen_4_1_flash.md").strip()
     assert item["content"].count(source) == 1
     assert not item["is_overridden"]
-    payload = get_tool_chat_model()._get_request_payload([SystemMessage(content="TASK")])
+    payload = create_chat_model_from_repository(ComicRepository(session), thinking_enabled=False)._get_request_payload([SystemMessage(content="TASK")])
     assert payload["messages"][0]["content"] == item["content"] + "\n\nTASK"
 
 

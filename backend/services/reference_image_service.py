@@ -4,11 +4,7 @@ import json
 import secrets
 import hashlib
 
-from sqlalchemy import select
-
 from backend.i18n.errors import AppError
-from backend.models.comic import (CharacterReferenceGenerationTask, OutfitVariant, ReferenceSubject,
-    SceneVisualVersion, VisualAsset)
 from backend.models.enums import (ApprovalStatus, GenerationMode, GenerationRunStatus,
     ImageGenerationProvider, ReferenceImageTransport, ReferencePurpose, ReferenceSourceMode, VisualAssetRole,
     VisualAssetSource, VisualEntityType, WorkflowCapability)
@@ -48,7 +44,7 @@ class ReferenceImageService(CharacterReferenceService):
             if character.outline_version.project_id != project_id:
                 raise AppError("reference.owner_invalid", status_code=422)
             if outfit_variant_id is not None:
-                outfit = self.repository.session.get(OutfitVariant, outfit_variant_id)
+                outfit = self.repository.get_outfit_variant(outfit_variant_id)
                 if (outfit is None or outfit.project_id != project_id or outfit.outline_character_id != character.id
                         or outfit.status in {ApprovalStatus.ARCHIVED, ApprovalStatus.DELETED}):
                     raise AppError("reference.outfit_invalid", status_code=422)
@@ -62,7 +58,7 @@ class ReferenceImageService(CharacterReferenceService):
         if outfit_variant_id is not None:
             raise AppError("reference.outfit_invalid", status_code=422)
         if reference_subject_id is not None:
-            subject = self.repository.session.get(ReferenceSubject, reference_subject_id)
+            subject = self.repository.get_reference_subject(reference_subject_id)
             if subject is None or subject.project_id != project_id or subject.entity_type != entity_type:
                 raise AppError("reference.owner_invalid", status_code=422)
             snapshot = {"name": subject.name, "description": subject.description,
@@ -70,7 +66,7 @@ class ReferenceImageService(CharacterReferenceService):
             if entity_id is not None:
                 if entity_type == VisualEntityType.SCENE and subject.scene_definition_version >= 2:
                     raise AppError("reference.owner_invalid", status_code=422)
-                version = self.repository.session.get(SceneVisualVersion, entity_id) if entity_type == VisualEntityType.SCENE else None
+                version = self.repository.get_scene_visual_version(entity_id) if entity_type == VisualEntityType.SCENE else None
                 if (version is None or version.project_id != project_id
                         or version.script_scene.task.project_id != project_id
                         or version.script_scene.reference_subject_id != reference_subject_id):
@@ -88,7 +84,7 @@ class ReferenceImageService(CharacterReferenceService):
                     subject.negative_constraints, version.script_scene.negative_constraints) if value))
             return subject, None, snapshot, subject.key
         if entity_type == VisualEntityType.SCENE:
-            version = self.repository.session.get(SceneVisualVersion, entity_id or 0)
+            version = self.repository.get_scene_visual_version(entity_id or 0)
             if version is not None and version.project_id == project_id:
                 scene = version.script_scene
                 return version, None, {"name": scene.name or scene.scene_key,
@@ -109,17 +105,17 @@ class ReferenceImageService(CharacterReferenceService):
         if source_mode == ReferenceSourceMode.AUTO:
             if entity_type != VisualEntityType.CHARACTER or not any(role != VisualAssetRole.IDENTITY_FACE for role in roles):
                 return []
-            face = self.repository.session.scalar(select(VisualAsset).where(
-                VisualAsset.project_id == project_id, VisualAsset.entity_type == entity_type,
-                VisualAsset.entity_id == entity_id, VisualAsset.role == VisualAssetRole.IDENTITY_FACE,
-                VisualAsset.status == ApprovalStatus.APPROVED, VisualAsset.local_path.is_not(None),
-            ).order_by(VisualAsset.version.desc(), VisualAsset.id.desc()).limit(1))
+            face = self.repository.get_latest_approved_character_face_asset(
+                project_id=project_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+            )
             return [face] if face is not None else []
         if not source_asset_ids or len(set(source_asset_ids)) != len(source_asset_ids):
             raise AppError("reference.sources_invalid", status_code=422)
         result = []
         for asset_id in source_asset_ids:
-            asset = self.repository.session.get(VisualAsset, asset_id)
+            asset = self.repository.get_visual_asset(asset_id)
             if asset is None or asset.project_id != project_id or asset.status != ApprovalStatus.APPROVED or asset.role == VisualAssetRole.IDENTITY_HALF_BODY:
                 raise AppError("reference.sources_invalid", status_code=422)
             result.append(asset)
@@ -153,7 +149,7 @@ class ReferenceImageService(CharacterReferenceService):
             warnings.append("reference.auto.text_only_no_face")
         canvas = None
         if canvas_asset_id is not None:
-            canvas = self.repository.session.get(VisualAsset, canvas_asset_id)
+            canvas = self.repository.get_visual_asset(canvas_asset_id)
             if canvas is None or canvas.project_id != project_id or canvas.status != ApprovalStatus.APPROVED or canvas.role == VisualAssetRole.IDENTITY_HALF_BODY:
                 raise AppError("reference.sources_invalid", status_code=422)
         if entity_type == VisualEntityType.CHARACTER:
@@ -195,11 +191,11 @@ class ReferenceImageService(CharacterReferenceService):
             name = owner.name if owner else name
             key = owner.character_key if owner else key
         elif asset.reference_subject_id:
-            owner = self.repository.session.get(ReferenceSubject, asset.reference_subject_id)
+            owner = self.repository.get_reference_subject(asset.reference_subject_id)
             name = owner.name if owner else name
             key = owner.key if owner else key
         elif asset.entity_type == VisualEntityType.SCENE:
-            version = self.repository.session.get(SceneVisualVersion, asset.entity_id or 0)
+            version = self.repository.get_scene_visual_version(asset.entity_id or 0)
             if version is not None:
                 name, key = version.script_scene.name, version.script_scene.scene_key
         purpose = {VisualEntityType.CHARACTER: (ReferencePurpose.IDENTITY if asset.role == VisualAssetRole.IDENTITY_FACE else ReferencePurpose.APPEARANCE),
@@ -227,10 +223,10 @@ class ReferenceImageService(CharacterReferenceService):
             slots.update(selected)
         try:
             tasks = [self.create_reference_task(project_id=project_id, commit=False, **item) for item in items]
-            self.repository.session.commit()
+            self.repository.commit()
             return tasks
         except Exception:
-            self.repository.session.rollback()
+            self.repository.rollback()
             raise
 
     def create_reference_task(self, *, project_id, candidate_count, prompts, commit=True,
@@ -301,20 +297,21 @@ class ReferenceImageService(CharacterReferenceService):
         try:
             profile_service.check_refs(project_id, profile_service.identities(**selection), visual_profile_refs)
             if commit:
-                self.repository.session.commit()
+                self.repository.commit()
         except Exception:
-            self.repository.session.rollback()
+            self.repository.rollback()
             raise
         return self.get_task(task.id)
 
     def list_project_tasks(self, project_id, *, entity_type=None, entity_id=None, reference_subject_id=None):
         if self.repository.get_project(project_id) is None:
             raise AppError("reference.project_not_found", status_code=404)
-        query = select(CharacterReferenceGenerationTask.id).where(CharacterReferenceGenerationTask.project_id == project_id)
-        for field, value in (("entity_type", entity_type), ("entity_id", entity_id), ("reference_subject_id", reference_subject_id)):
-            if value is not None:
-                query = query.where(getattr(CharacterReferenceGenerationTask, field) == value)
-        ids = list(self.repository.session.scalars(query.order_by(CharacterReferenceGenerationTask.id.desc()).limit(200)))
+        ids = self.repository.list_project_task_ids(
+            project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            reference_subject_id=reference_subject_id,
+        )
         return [self.get_task(task_id) for task_id in ids]
 
     def approve_image(self, image_id):
@@ -341,8 +338,8 @@ class ReferenceImageService(CharacterReferenceService):
                 source=VisualAssetSource.GENERATED_IMAGE, approve=True, commit=False)
             image.promoted_asset_id = asset.id
             run.review_status = ApprovalStatus.APPROVED
-            self.repository.session.commit()
+            self.repository.commit()
             return asset
         except Exception:
-            self.repository.session.rollback()
+            self.repository.rollback()
             raise

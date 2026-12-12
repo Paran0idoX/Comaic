@@ -107,7 +107,6 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
     session.commit()
     task_id = task.id
     engine = session.get_bind()
-    monkeypatch.setattr(image_api, "SessionLocal", lambda: Session(engine))
     queries = []
 
     def record_query(_connection, _cursor, statement, _parameters, _context, _executemany):
@@ -115,7 +114,12 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
 
     event.listen(engine, "before_cursor_execute", record_query)
     try:
-        response = image_api.list_generation_batches(task_id, Request({"type": "http", "headers": []}))
+        with Session(engine) as query_session:
+            response = image_api.list_generation_batches(
+                task_id,
+                Request({"type": "http", "headers": []}),
+                db_session=query_session,
+            )
         assert len(response.items) == batch_count
         assert all(item.progress.completed_candidates == item.progress.images_count == 1 for item in response.items)
         assert all(item.progress.active_runs == 0 and item.progress.latest_image_id for item in response.items)

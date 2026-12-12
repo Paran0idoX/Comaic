@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 import backend.services.character_reference_service as runtime_module
 from backend.api.reference_images import reference_task_response
 from backend.models.comic import ComicProject, OutfitVariant, VisualAsset
-from backend.models.database import Base
+from backend.db.base import Base
 from backend.models.enums import ApprovalStatus, ReferenceSourceMode, VisualAssetRole, VisualAssetSource, VisualAssetStorageKind, VisualEntityType
 from backend.repositories.visual_bible_repository import VisualBibleRepository
 from backend.services.reference_selection_service import ReferenceSelectionService

@@ -5,6 +5,7 @@ from typing import Any, AsyncIterator
 
 from backend.agents.shot_planner_agent import ShotPlannerAgent
 from backend.i18n.errors import AppError, app_error_from_exception
+from backend.llm_clients.factory import get_active_chat_config_snapshot
 from backend.models.comic import (
     ComicPage,
     ContinuityCompilation,
@@ -61,36 +62,22 @@ class ImageSpecService:
     def ensure_default_presets(self) -> None:
         """为新结构初始化 ShotPlanner Prompt，同时复用现有 Negative Prompt。"""
 
-        if self.repository.get_default_prompt_preset(
-            ImagePromptPresetKind.SHOT_PLANNER_SYSTEM_PROMPT
-        ) is None:
-            self.repository.session.add(
-                ImagePromptPreset(
-                    name="Default shot planner",
-                    description="Plan camera, subject regions and controls without rewriting visual identity.",
-                    kind=ImagePromptPresetKind.SHOT_PLANNER_SYSTEM_PROMPT,
-                    content=PromptLoader.load("shot_planner_prompt.md"),
-                    is_default=True,
-                )
-            )
-            self.repository.session.commit()
-        if self.repository.get_default_prompt_preset(
-            ImagePromptPresetKind.NEGATIVE_PROMPT
-        ) is None:
-            self.repository.session.add(
-                ImagePromptPreset(
-                    name="Default negative prompt",
-                    description="Generic negative prompt for structured comic image generation.",
-                    kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
-                    content="low quality, blurry, bad anatomy, extra fingers, text, watermark",
-                    tag_content="low quality, blurry, bad anatomy, extra fingers, text, watermark",
-                    natural_language_content=(
-                        "Avoid low quality, blur, incorrect anatomy, extra fingers, text, and watermarks."
-                    ),
-                    is_default=True,
-                )
-            )
-            self.repository.session.commit()
+        self.repository.ensure_default_prompt_preset(
+            kind=ImagePromptPresetKind.SHOT_PLANNER_SYSTEM_PROMPT,
+            name="Default shot planner",
+            description="Plan camera, subject regions and controls without rewriting visual identity.",
+            content=PromptLoader.load("shot_planner_prompt.md"),
+        )
+        self.repository.ensure_default_prompt_preset(
+            kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
+            name="Default negative prompt",
+            description="Generic negative prompt for structured comic image generation.",
+            content="low quality, blurry, bad anatomy, extra fingers, text, watermark",
+            tag_content="low quality, blurry, bad anatomy, extra fingers, text, watermark",
+            natural_language_content=(
+                "Avoid low quality, blur, incorrect anatomy, extra fingers, text, and watermarks."
+            ),
+        )
 
     def list_presets(
         self,
@@ -122,7 +109,7 @@ class ImageSpecService:
         return self.repository.create_prompt_preset(**values)
 
     def update_preset(self, *, preset_id: int, **values: Any) -> ImagePromptPreset:
-        current = self.repository.session.get(ImagePromptPreset, preset_id)
+        current = self.repository.get_prompt_preset(preset_id)
         if current is None:
             raise ValueError(f"ImagePromptPreset not found: {preset_id}")
         normalized = self._normalize_preset_values(
@@ -237,7 +224,13 @@ class ImageSpecService:
                 snapshot_data = self._loads_object(snapshot.state_json)
                 # 完全复用时不初始化模型，避免已准备好的页面仍要求模型凭据。
                 if planner is None and (existing is None or prompt_language != PromptLanguage.ORIGINAL):
+                    llm_config = get_active_chat_config_snapshot(
+                        ComicRepository(self.repository.session),
+                        thinking_enabled=False,
+                        read_only=True,
+                    )
                     planner = ShotPlannerAgent(
+                        llm_config=llm_config,
                         system_prompt=context["planner_system_prompt"],
                         language_system_prompt=context["language_system_prompt"],
                     )
@@ -781,12 +774,12 @@ class ImageSpecService:
         style = None
         style_assets: list[dict[str, Any]] = []
         negative_preset = (
-            self.repository.session.get(ImagePromptPreset, spec.negative_prompt_preset_id)
+            self.repository.get_prompt_preset(spec.negative_prompt_preset_id)
             if spec.negative_prompt_preset_id is not None
             else None
         )
         planner_preset = (
-            self.repository.session.get(ImagePromptPreset, spec.shot_plan.planner_preset_id)
+            self.repository.get_prompt_preset(spec.shot_plan.planner_preset_id)
             if spec.shot_plan.planner_preset_id is not None
             else None
         )
@@ -989,7 +982,7 @@ class ImageSpecService:
                 ],
             )
         except Exception:
-            self.repository.session.rollback()
+            self.repository.rollback()
             self.repository.fail_compilation(
                 compilation, error_code="image_spec.compilation_failed",
                 error_message="Page context persistence failed.",

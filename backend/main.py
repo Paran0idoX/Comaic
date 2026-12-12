@@ -23,7 +23,8 @@ from backend.i18n.errors import (
     log_api_exception,
 )
 from backend.i18n.locale import request_locale
-from backend.models.database import init_db
+from backend.config import apply_tracing_env
+from backend.db.session import init_db
 from backend.services.task_runtime import start_task_runtime_threads
 from backend.services.consistency_evaluation_runtime import (
     consistency_evaluation_runtime,
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """应用启动时初始化数据库，并启动长任务心跳与僵尸扫描线程。"""
 
+    apply_tracing_env()
     logger.info("Initializing database")
     init_db()
     logger.info("Database ready")

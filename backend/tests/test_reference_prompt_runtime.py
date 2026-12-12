@@ -76,11 +76,12 @@ def test_both_preview_routes_create_sessions_inside_shared_prompt_pool(catalog_f
         sessions.append((current_thread().name, session))
         return session
 
-    monkeypatch.setattr(reference_images, "SessionLocal", session_factory)
-    monkeypatch.setattr(character_reference, "SessionLocal", session_factory)
+    from backend.db.session import get_session_factory
+
     app = FastAPI()
     app.include_router(reference_images.router)
     app.include_router(character_reference.router)
+    app.dependency_overrides[get_session_factory] = lambda: session_factory
     with TestClient(app) as client:
         payload = {key: value for key, value in _selection(fixture).items() if key != "project_id"}
         response = client.post(f"/api/reference-images/projects/{fixture['project'].id}/prompt-preview", json=payload)
@@ -137,7 +138,7 @@ def test_batch_preview_endpoint_is_one_request_with_isolated_item_errors(catalog
     from types import SimpleNamespace
     import json
 
-    def prepare(project_id, payload):
+    def prepare(project_id, payload, **_kwargs):
         if payload.entity_id == 2: raise AppError("reference.owner_invalid", status_code=422)
         return SimpleNamespace(model_dump=lambda **_: {"prompts": {"identity_face": {"positive": "An adult.", "negative": ""}}})
 
@@ -166,7 +167,7 @@ def test_multi_outfit_preview_serializes_shared_identity_and_rejects_duplicate_f
     lock = Lock()
     active = {}
     overlaps = []
-    def prepare(project_id, payload):
+    def prepare(project_id, payload, **_kwargs):
         with lock:
             active[payload.entity_id] = active.get(payload.entity_id, 0) + 1
             if active[payload.entity_id] > 1:

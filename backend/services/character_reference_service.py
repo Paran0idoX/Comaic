@@ -11,6 +11,7 @@ import secrets
 
 from PIL import Image, UnidentifiedImageError
 
+from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import (
     CharacterReferenceGenerationRun,
@@ -72,7 +73,7 @@ class CharacterReferenceService:
     ) -> None:
         self.repository = repository
         self.comfy_client = comfy_client or ComfyUIClient(
-            os.getenv("COMFYUI_BASE_URL", "http://127.0.0.1:8188")
+            get_settings().comfyui_base_url
         )
         self.output_dir = Path(output_dir)
         self.asset_root = Path(asset_root)
@@ -235,7 +236,7 @@ class CharacterReferenceService:
         task.heartbeat_at = None
         task.finished_at = None
         self._set_progress(task)
-        self.repository.session.commit()
+        self.repository.commit()
         return self.get_task(task_id)
 
     async def run_task(
@@ -389,7 +390,7 @@ class CharacterReferenceService:
                     )
                 refreshed = self.get_task(task.id)
                 self._set_progress(refreshed)
-                self.repository.session.commit()
+                self.repository.commit()
 
             task = self.get_task(task.id)
             failed = any(
@@ -464,9 +465,8 @@ class CharacterReferenceService:
                 )
             primaries[role] = primary
 
-        session = self.repository.session
         visual_service = VisualBibleService(
-            VisualBibleRepository(session),
+            VisualBibleRepository(self.repository.session),
             asset_root=self.asset_root,
         )
         try:
@@ -496,9 +496,9 @@ class CharacterReferenceService:
                     else ApprovalStatus.DRAFT
                 )
             task.approved_candidate_index = candidate_index
-            session.commit()
+            self.repository.commit()
         except Exception:
-            session.rollback()
+            self.repository.rollback()
             raise
         return self.get_task(task_id)
 

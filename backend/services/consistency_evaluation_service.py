@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable
 
 from backend.evaluation import REFERENCE_BASELINE_MODE
+from backend.config import get_settings
 from backend.evaluation.runtime import (
     METRIC_VERSION,
     RuntimeReadiness,
@@ -74,7 +75,7 @@ class ConsistencyEvaluationService:
         self.output_dir = Path(output_dir)
         self._comfy_client_override = comfy_client
         self.comfy_client = comfy_client or ComfyUIClient(
-            os.getenv("COMFYUI_BASE_URL", "http://127.0.0.1:8188")
+            get_settings().comfyui_base_url
         )
         self.runtime_probe = runtime_probe
         self.process_runner = process_runner or ViStoryBenchProcessRunner()
@@ -608,7 +609,7 @@ class ConsistencyEvaluationService:
         *,
         batch_task_id: int,
     ) -> dict[str, Any]:
-        timeout_seconds = float(os.getenv("CONSISTENCY_COMFYUI_WAIT_TIMEOUT", "1800"))
+        timeout_seconds = get_settings().consistency_comfyui_wait_timeout
         started = time.monotonic()
         reachable = False
         comfy_client = self._comfy_client_for_batch(batch_task_id)

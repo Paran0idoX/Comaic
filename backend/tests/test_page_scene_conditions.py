@@ -270,13 +270,13 @@ def test_planning_reuses_explicit_catalog_key_and_rejects_changed_identity(conte
 def test_http_queries_and_edits_share_names_and_preserve_omitted_fields(context_service, monkeypatch):
     import backend.api.scripts as api
     import backend.api.image_generation as generation_api
+    from backend.db.session import get_session_factory
 
     service, task, pages = context_service
     neutralize(service, task, pages)
     factory = sessionmaker(bind=service.repository.session.bind)
-    monkeypatch.setattr(api, "SessionLocal", factory)
-    monkeypatch.setattr(generation_api, "SessionLocal", factory)
     app = FastAPI(); app.include_router(api.project_pages_router); app.include_router(generation_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
     with TestClient(app) as client:
         url = f"/api/projects/{task.project_id}/pages/1/script"
         result = client.put(url, json={"task_id": task.id, **text_payload(pages[0]), "scene_conditions": NIGHT})

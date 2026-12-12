@@ -1,6 +1,6 @@
 import gettext
 import logging
-import os
+from backend.config import get_settings
 import re
 import traceback
 from dataclasses import dataclass, field
@@ -391,7 +391,7 @@ def error_payload(error: AppError, locale: str) -> dict[str, Any]:
         "code": error.code,
         "message": translate(message_key, locale, error.params),
     }
-    if os.getenv("COMAIC_DEBUG_ERRORS") == "1" and error.debug_message:
+    if get_settings().comaic_debug_errors and error.debug_message:
         payload["debug_message"] = _redact_sensitive_text(error.debug_message)
     return payload
 

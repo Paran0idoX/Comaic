@@ -21,12 +21,13 @@ class ScriptPlanningAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "script_planning_prompt.md",
         max_structured_retries: int = 3,
     ):
         """初始化规划 Agent；使用结构化输出约束 section_plan。"""
 
-        self.llm = llm or self._default_llm()
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
         self.max_structured_retries = max_structured_retries
         self.prompt = "\n\n".join([
             PromptLoader.load_system(prompt_name),
@@ -133,9 +134,11 @@ class ScriptPlanningAgent:
         return "\n\n".join(parts)
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建脚本规划 ChatModel。"""
+    def _build_llm(llm_config: Any | None) -> Any:
+        """按调用方注入的配置快照创建脚本规划 ChatModel。"""
 
-        from backend.llm_clients.factory import get_tool_chat_model
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_tool_chat_model()
+        if llm_config is None:
+            raise ValueError("ScriptPlanningAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

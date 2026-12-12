@@ -40,7 +40,7 @@ pytest backend/tests --basetemp=.codex-artifacts/pytest
 快速导入与建表检查：
 
 ```bash
-python -c "from backend.models.database import init_db; init_db(); print('db ready')"
+python -c "from backend.db.session import init_db; init_db(); print('db ready')"
 ```
 
 ## 4. 前端单测、静态检查与 Mock 调试

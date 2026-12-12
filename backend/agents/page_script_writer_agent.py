@@ -30,13 +30,14 @@ class PageScriptWriterAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "script_writer_prompt.md",
         max_structured_retries: int = 3,
         rules_snapshot: ScriptReviewRuleSnapshot | None = None,
     ):
         """初始化页面脚本编写 Agent；输出由 response_format 约束为 pages。"""
 
-        self.llm = llm or self._default_llm()
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
         self.rules_snapshot = rules_snapshot if rules_snapshot is not None else get_script_review_rule_snapshot()
         self.max_structured_retries = max_structured_retries
         self.prompt = "\n\n".join([
@@ -198,9 +199,11 @@ class PageScriptWriterAgent:
         )
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建脚本生成 ChatModel。"""
+    def _build_llm(llm_config: Any | None) -> Any:
+        """按调用方注入的配置快照创建脚本生成 ChatModel。"""
 
-        from backend.llm_clients.factory import get_tool_chat_model
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_tool_chat_model()
+        if llm_config is None:
+            raise ValueError("PageScriptWriterAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

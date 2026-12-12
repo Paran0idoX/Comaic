@@ -54,3 +54,20 @@ class ReferenceVisualProfileRepository:
                 raise AppError("reference.profile_conflict", status_code=409)
             self.session.expire(existing)
         return existing
+
+    def get_owner(self, model: type, owner_id: int):
+        return self.session.get(model, owner_id, populate_existing=True)
+
+    def get_script_scene(self, scene_id: int):
+        from backend.models.comic import ScriptScene
+
+        return self.session.get(ScriptScene, scene_id, populate_existing=True)
+
+    def commit(self) -> None:
+        self.session.commit()
+
+    def rollback(self) -> None:
+        self.session.rollback()
+
+    def expire_all(self) -> None:
+        self.session.expire_all()

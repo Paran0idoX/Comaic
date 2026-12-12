@@ -534,3 +534,36 @@ class ImageSpecRepository:
                 selectinload(ImageSpec.shot_plan),
             )
         )
+
+    def get_prompt_preset(self, preset_id: int) -> ImagePromptPreset | None:
+        return self.session.get(ImagePromptPreset, preset_id)
+
+    def ensure_default_prompt_preset(
+        self,
+        *,
+        kind: ImagePromptPresetKind,
+        name: str,
+        description: str,
+        content: str,
+        tag_content: str = "",
+        natural_language_content: str = "",
+    ) -> ImagePromptPreset:
+        existing = self.get_default_prompt_preset(kind)
+        if existing is not None:
+            return existing
+        item = ImagePromptPreset(
+            name=name,
+            description=description,
+            kind=kind,
+            content=content,
+            tag_content=tag_content,
+            natural_language_content=natural_language_content,
+            is_default=True,
+        )
+        self.session.add(item)
+        self.session.commit()
+        self.session.refresh(item)
+        return item
+
+    def rollback(self) -> None:
+        self.session.rollback()

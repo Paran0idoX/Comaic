@@ -18,7 +18,7 @@ from backend.models.comic import (
     ScriptScene,
     Session as BusinessSession,
 )
-from backend.models.database import Base
+from backend.db.base import Base
 from backend.models.enums import (
     ApprovalStatus,
     OutlineVersionStatus,

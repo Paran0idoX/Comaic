@@ -260,7 +260,7 @@ async def test_single_page_generation_saves_supervisor_passed_status(monkeypatch
             return [{"section_no": 1, "page_start": 3, "page_end": 3,
                      "scenes": [{"scene_key": "single_scene", "name": "Room", "environment_details": "fixed desk"}],
                      "characters": [], "page_plan": planned_pages}]
-    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda: Planner())
+    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **_kw: Planner())
     monkeypatch.setattr(service, "_neutral_scene_catalog", lambda _project_id: [])
     monkeypatch.setattr(service, "_section_visual_context", lambda **_kwargs: {
         "scenes": [{"scene_key": "single_scene", "scene_definition_version": 2}],

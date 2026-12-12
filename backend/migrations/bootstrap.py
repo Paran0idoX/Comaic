@@ -5,9 +5,10 @@ import sqlite3
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Engine, make_url
 
-from backend.models.database import DATABASE_URL, engine
+from backend.config import REPO_ROOT
+from backend.db.engine import get_engine
 
 
 BASELINE_REVISION = "0001_baseline"
@@ -80,22 +81,24 @@ REQUIRED_BASELINE_COLUMNS = {
 }
 
 
-def _alembic_config() -> Config:
+def _alembic_config(active_engine: Engine) -> Config:
     """创建指向项目迁移目录的 Alembic 配置。"""
 
-    root = Path(__file__).resolve().parents[2]
+    root = REPO_ROOT
     config = Config(str(root / "alembic.ini"))
     # 应用启动时沿用 Uvicorn/FastAPI 日志，不能由迁移关闭 logger 或替换其 handler。
     config.attributes["configure_logging"] = False
+    config.attributes["engine"] = active_engine
     config.set_main_option("script_location", str(root / "backend" / "migrations"))
-    config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
+    url_text = active_engine.url.render_as_string(hide_password=False)
+    config.set_main_option("sqlalchemy.url", url_text.replace("%", "%%"))
     return config
 
 
-def _validate_unversioned_schema() -> None:
+def _validate_unversioned_schema(active_engine: Engine) -> None:
     """只接受当前 P0 前基线，避免把未知旧结构误标成 baseline。"""
 
-    inspector = inspect(engine)
+    inspector = inspect(active_engine)
     table_names = set(inspector.get_table_names())
     missing_tables = set(REQUIRED_BASELINE_COLUMNS) - table_names
     unexpected_tables = table_names - set(REQUIRED_BASELINE_COLUMNS)
@@ -117,15 +120,15 @@ def _validate_unversioned_schema() -> None:
             )
 
 
-def _backup_sqlite_database() -> Path | None:
+def _backup_sqlite_database(active_engine: Engine) -> Path | None:
     """迁移未纳管的 SQLite 前生成一次旁路备份；其它数据库不做隐式复制。"""
 
-    url = make_url(DATABASE_URL)
+    url = make_url(active_engine.url.render_as_string(hide_password=False))
     if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
         return None
     source = Path(url.database)
     if not source.is_absolute():
-        source = Path.cwd() / source
+        source = REPO_ROOT / source
     if not source.exists():
         return None
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -137,14 +140,15 @@ def _backup_sqlite_database() -> Path | None:
     return destination
 
 
-def upgrade_database() -> None:
+def upgrade_database(engine: Engine | None = None) -> None:
     """把新库或受支持的未纳管 SQLite 安全升级到 Alembic head。"""
 
-    config = _alembic_config()
-    inspector = inspect(engine)
+    active_engine = engine or get_engine()
+    config = _alembic_config(active_engine)
+    inspector = inspect(active_engine)
     table_names = set(inspector.get_table_names())
     if table_names and "alembic_version" not in table_names:
-        _validate_unversioned_schema()
-        _backup_sqlite_database()
+        _validate_unversioned_schema(active_engine)
+        _backup_sqlite_database(active_engine)
         command.stamp(config, BASELINE_REVISION)
     command.upgrade(config, "head")
