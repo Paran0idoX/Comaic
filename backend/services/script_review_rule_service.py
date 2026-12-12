@@ -1,5 +1,3 @@
-import json
-
 from backend.i18n.errors import AppError
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
 from backend.models.enums import ScriptReviewContextSource
@@ -22,8 +20,8 @@ class ScriptReviewRuleService:
     def get_config(self):
         defaults = default_script_review_rules()
         settings = self.repository.get_settings()
-        raw = settings.script_review_rules_json if settings else None
-        snapshot = self.snapshot(json.loads(raw)) if raw is not None else defaults
+        raw = settings.script_review_rules if settings else None
+        snapshot = self.snapshot(raw) if raw is not None else defaults
         return {"rules": snapshot.rules, "defaults": defaults.rules, "context_options": list(ScriptReviewContextSource),
                 "updated_at": settings.updated_at if settings else None}
 
@@ -38,5 +36,5 @@ class ScriptReviewRuleService:
                 value["jev_context_sources"] = current[value["id"]].jev_context_sources
             values.append(value)
         snapshot = self.snapshot(values)
-        self.repository.save(json.dumps([rule.model_dump() for rule in snapshot.rules], ensure_ascii=False))
+        self.repository.save([rule.model_dump() for rule in snapshot.rules])
         return self.get_config()

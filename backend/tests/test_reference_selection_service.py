@@ -6,7 +6,7 @@ from backend.services.references.selection import ReferenceSelectionService
 
 
 def _asset(asset_id: int, role: str, *, version: int = 1, outfit_variant_id=None) -> dict:
-    return {"id": asset_id, "role": role, "version": version, "outfit_variant_id": outfit_variant_id, "local_path": f"original-{asset_id}.webp", "mime_type": "image/webp", "width": 400, "height": 600, "sha256": str(asset_id).zfill(64), "storage_kind": "local_file"}
+    return {"id": asset_id, "role": role, "version": version, "outfit_variant_id": outfit_variant_id, "object_id": asset_id, "object_key": f"images/sel/original-{asset_id}.webp", "object_url": f"/api/objects/{asset_id}/content", "mime_type": "image/webp", "width": 400, "height": 600, "sha256": str(asset_id).zfill(64), "storage_kind": "local_file"}
 
 
 def _character(key="alice", asset_base=0) -> dict:
@@ -100,7 +100,7 @@ def test_order_is_depth_then_key_for_all_primary_images_then_auxiliary_scene_and
     for character in reordered["characters"]:
         character["identity_assets"].reverse()
     assert selected["items"] == ReferenceSelectionService.select(snapshot=reordered, shot_plan=plan)["items"]
-    assert selected["items"][0]["local_path"] == "original-12.webp"
+    assert selected["items"][0]["object_key"] == "images/sel/original-12.webp"
     assert selected["items"][0]["width"] == 400
 
 

@@ -389,7 +389,7 @@ const shortText = (value: string | null, maxLength = 120) => {
 }
 
 const imagePreviewUrls = (images: GeneratedImage[]) =>
-  images.map((item) => item.image_url || '').filter((url) => url.length > 0)
+  images.map((item) => item.object_url || '').filter((url) => url.length > 0)
 
 const taskLabel = (task: ScriptTask) =>
   `#${task.id} · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit')}`
@@ -1793,9 +1793,9 @@ onBeforeUnmount(() => {
             <div class="image-strip" :class="{ 'image-strip--single': page.images.length === 1 }">
                 <article v-for="(image, index) in page.images" :key="image.id" class="image-card" :class="{ 'image-card--selected': image.is_selected }">
                   <el-image
-                    :src="image.image_url || ''"
+                    :src="image.object_url || ''"
                     :preview-src-list="imagePreviewUrls(page.images)"
-                    :initial-index="Math.max(0, imagePreviewUrls(page.images).indexOf(image.image_url || ''))"
+                    :initial-index="Math.max(0, imagePreviewUrls(page.images).indexOf(image.object_url || ''))"
                     :alt="t('imageGeneration.pages.candidateImage', { page: page.page_no, index: index + 1 })"
                     fit="contain"
                     lazy
@@ -1863,8 +1863,8 @@ onBeforeUnmount(() => {
       class="image-detail-dialog"
     >
       <el-image
-        v-if="detailImage?.image_url"
-        :src="detailImage.image_url"
+        v-if="detailImage?.object_url"
+        :src="detailImage.object_url"
         fit="contain"
         class="detail-image"
       />

@@ -21,6 +21,7 @@ from backend.models.comic import (
     ReferenceImage,
     ReferenceSubject,
     SceneVisualVersion,
+    StoredObject,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -60,6 +61,7 @@ __all__ = [
     "ReferenceImage",
     "ReferenceSubject",
     "SceneVisualVersion",
+    "StoredObject",
     "VisualAsset",
     "ApprovalStatus",
     "ComicPageStatus",

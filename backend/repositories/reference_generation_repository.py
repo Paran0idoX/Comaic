@@ -32,7 +32,6 @@ from backend.models.enums import (
 )
 from backend.models.time import utc_now
 from backend.services.references.catalog import DEFAULT_CHARACTER_ROLES
-from backend.utils.json_utils import canonical_json
 
 
 REFERENCE_ROLES = DEFAULT_CHARACTER_ROLES
@@ -113,17 +112,19 @@ class ReferenceGenerationRepository:
             entity_key=entity_key,
             reference_subject_id=reference_subject_id,
             outfit_variant_id=outfit_variant_id,
-            selected_roles_json=canonical_json([role.value for role in roles or REFERENCE_ROLES]),
-            source_asset_ids_json=canonical_json(source_asset_ids or []),
-            subject_snapshot_json=canonical_json(subject_snapshot or {}),
+            selected_roles=[role.value for role in roles or REFERENCE_ROLES],
+            source_asset_ids=list(source_asset_ids or []),
+            subject_snapshot=deepcopy(subject_snapshot or {}),
             tool_preset_id=tool.id,
             status=GenerationTaskStatus.PENDING,
             candidate_count=candidate_count,
             prompt_type=tool.prompt_type,
-            prompt_snapshot_json=canonical_json(prompts),
-            progress_json=canonical_json(
-                {"completed": 0, "failed": 0, "total": candidate_count * len(roles or REFERENCE_ROLES)}
-            ),
+            prompt_snapshot=deepcopy(prompts),
+            progress={
+                "completed": 0,
+                "failed": 0,
+                "total": candidate_count * len(roles or REFERENCE_ROLES),
+            },
         )
         self.session.add(task)
         self.session.flush()
@@ -157,9 +158,9 @@ class ReferenceGenerationRepository:
                         negative_prompt=spec["prompt"]["negative"],
                         status=GenerationRunStatus.PENDING,
                         review_status=ApprovalStatus.DRAFT,
-                        bindings_json=tool.bindings_json,
-                        degradation_json="[]",
-                        applied_spec_json=canonical_json(spec),
+                        bindings=deepcopy(tool.bindings or {}),
+                        degradations=[],
+                        applied_spec=deepcopy(spec),
                     )
                 )
         # 批量创建由 Service 一次提交，任何输入错误都不能留下半批收费任务。
@@ -178,7 +179,7 @@ class ReferenceGenerationRepository:
                 selectinload(ReferenceGenerationTask.tool_preset),
                 selectinload(ReferenceGenerationTask.runs).selectinload(
                     ReferenceGenerationRun.images
-                ),
+                ).selectinload(ReferenceImage.stored_object),
             )
         )
 
@@ -193,7 +194,7 @@ class ReferenceGenerationRepository:
                 selectinload(ReferenceGenerationTask.tool_preset),
                 selectinload(ReferenceGenerationTask.runs).selectinload(
                     ReferenceGenerationRun.images
-                ),
+                ).selectinload(ReferenceImage.stored_object),
             )
             .order_by(
                 ReferenceGenerationTask.created_at.desc(),
@@ -248,7 +249,7 @@ class ReferenceGenerationRepository:
         *,
         run_id: int,
         artifact_index: int,
-        local_path: str,
+        object_id: int,
         mime_type: str | None,
         sha256: str,
         width: int | None,
@@ -257,7 +258,7 @@ class ReferenceGenerationRepository:
         image = ReferenceImage(
             run_id=run_id,
             artifact_index=artifact_index,
-            local_path=local_path,
+            object_id=object_id,
             mime_type=mime_type,
             sha256=sha256,
             width=width,
@@ -273,9 +274,10 @@ class ReferenceGenerationRepository:
             select(ReferenceImage)
             .where(ReferenceImage.id == image_id)
             .options(
+                selectinload(ReferenceImage.stored_object),
                 selectinload(ReferenceImage.run).selectinload(
                     ReferenceGenerationRun.task
-                )
+                ),
             )
         )
 
@@ -331,7 +333,11 @@ class ReferenceGenerationRepository:
         return self.session.get(SceneVisualVersion, version_id)
 
     def get_visual_asset(self, asset_id: int) -> VisualAsset | None:
-        return self.session.get(VisualAsset, asset_id)
+        return self.session.scalar(
+            select(VisualAsset)
+            .where(VisualAsset.id == asset_id)
+            .options(selectinload(VisualAsset.stored_object))
+        )
 
     def get_latest_approved_character_face_asset(
         self,
@@ -348,8 +354,9 @@ class ReferenceGenerationRepository:
                 VisualAsset.entity_id == entity_id,
                 VisualAsset.role == VisualAssetRole.IDENTITY_FACE,
                 VisualAsset.status == ApprovalStatus.APPROVED,
-                VisualAsset.local_path.is_not(None),
+                VisualAsset.object_id.is_not(None),
             )
+            .options(selectinload(VisualAsset.stored_object))
             .order_by(VisualAsset.version.desc(), VisualAsset.id.desc())
             .limit(1)
         )

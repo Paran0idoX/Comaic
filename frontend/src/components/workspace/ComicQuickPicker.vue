@@ -106,8 +106,8 @@ watch(
         >
           <div class="quick-image-media">
             <el-image
-              v-if="image.image_url"
-              :src="image.image_url"
+              v-if="image.object_url"
+              :src="image.object_url"
               fit="contain"
               lazy
               :alt="
@@ -144,11 +144,11 @@ watch(
               }}
             </el-tag>
             <el-button
-              v-if="image.image_url"
+              v-if="image.object_url"
               size="small"
               :icon="ZoomIn"
               :aria-label="`${t('imageGeneration.quick.preview')} · ${t('imageGeneration.quick.candidate', { index: index + 1 })}`"
-              @click.stop="previewUrl = image.image_url"
+              @click.stop="previewUrl = image.object_url"
               @keydown.stop
             >
               {{ t('imageGeneration.quick.preview') }}

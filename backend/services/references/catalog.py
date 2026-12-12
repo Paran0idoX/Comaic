@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from uuid import uuid4
 
 from backend.i18n.errors import AppError
@@ -31,7 +30,7 @@ REFERENCE_CATALOG = {
 def selected_task_roles(task) -> tuple[VisualAssetRole, ...]:
     """从任务冻结的用途列表恢复视角；缺省时回退到已落库 runs。"""
 
-    values = json.loads(task.selected_roles_json or "[]")
+    values = list(task.selected_roles or [])
     if not values:
         values = list(dict.fromkeys(run.role.value for run in task.runs))
     return tuple(VisualAssetRole(value) for value in values)

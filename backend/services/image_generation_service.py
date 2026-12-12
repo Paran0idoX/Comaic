@@ -1,15 +1,11 @@
 import asyncio
 from contextlib import aclosing
+from copy import deepcopy
 from datetime import timedelta
 import hashlib
-from io import BytesIO
 import json
-import os
-from pathlib import Path
 import random
 from typing import Any, AsyncIterator
-
-from PIL import Image
 
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
@@ -49,8 +45,14 @@ from backend.services.workflow_compiler import (
     WorkflowCapabilities,
     WorkflowCompiler,
 )
+from backend.storage import (
+    ObjectStorageError,
+    ObjectStore,
+    get_object_store,
+    object_url,
+)
+from backend.storage.ingest import ImageIngestService
 from backend.tools.comfyui_client import ComfyUIClient
-from backend.utils.json_utils import canonical_json
 
 
 CandidateSeedPair = tuple[int, int]
@@ -64,13 +66,13 @@ class ImageGenerationService:
         repository: ComicRepository,
         *,
         comfy_client: ComfyUIClient | None = None,
-        output_dir: str | Path = "outputs",
+        store: ObjectStore | None = None,
     ):
         self.repository = repository
         self.comfy_client = comfy_client or ComfyUIClient(
             get_settings().comfyui_base_url
         )
-        self.output_dir = Path(output_dir)
+        self.store = store or get_object_store()
 
     # Tool presets -----------------------------------------------------
     def list_tool_presets(self) -> list[ImageGenerationToolPreset]:
@@ -347,12 +349,12 @@ class ImageGenerationService:
                 continue
             if run.provider != ImageGenerationProvider.COMFYUI:
                 raise AppError("image_generation.batch_recovery_unsupported", status_code=409)
-            applied = json.loads(run.applied_spec_json)
+            applied = deepcopy(run.applied_spec or {})
             config = applied.get("renderer_config") or {}
             if not run.external_request_id or not config.get("comfy_base_url"):
                 raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
             frozen = frozen_preset(preset, applied)
-            renderer = ComfyUIBackend(frozen, self.comfy_client)
+            renderer = ComfyUIBackend(frozen, self.comfy_client, store=self.store)
             try:
                 queue = await asyncio.to_thread(renderer.client.get_queue)
                 queued_ids = ComfyUIClient.queued_prompt_ids(queue)
@@ -380,8 +382,8 @@ class ImageGenerationService:
                 continue
             submission = RendererSubmission(
                 external_id=run.external_request_id, applied_spec=applied,
-                workflow=json.loads(run.workflow_json) if run.workflow_json else None,
-                workflow_hash=run.workflow_hash, degradations=json.loads(run.degradation_json or "[]"),
+                workflow=deepcopy(run.workflow) if run.workflow is not None else None,
+                workflow_hash=run.workflow_hash, degradations=list(run.degradations or []),
                 seed_applied=bool(run.seed_applied),
             )
             previous = recoveries.get(key)
@@ -445,7 +447,11 @@ class ImageGenerationService:
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """按工具 Prompt 类型读取最新规格，并为每个候选保存完整运行记录。"""
 
-        frozen_batch = json.loads(existing_batch_task.input_snapshot_json) if existing_batch_task and existing_batch_task.input_snapshot_json else None
+        frozen_batch = (
+            deepcopy(existing_batch_task.input_snapshot)
+            if existing_batch_task and existing_batch_task.input_snapshot
+            else None
+        )
         if frozen_batch and frozen_batch.get("pages"):
             preset = frozen_preset(preset, next(iter(frozen_batch["pages"].values()))["spec"])
             pages = [self.repository.get_comic_page(int(page_id)) for page_id in frozen_batch["pages"]]
@@ -502,16 +508,16 @@ class ImageGenerationService:
         prepared_pages: dict[int, dict[str, Any]] = {}
         for page in pages:
             saved_page = (frozen_batch or {}).get("pages", {}).get(str(page.id))
-            spec = saved_page["spec"] if saved_page else json.loads(page_specs[page.id].spec_json)
+            spec = deepcopy(saved_page["spec"]) if saved_page else deepcopy(page_specs[page.id].spec)
             if not saved_page and render_size:
                 # 新批次的漫画尺寸独立于参考原图；续跑只能使用原冻结尺寸。
                 if not supports_reference_size(preset):
                     raise AppError("reference.size_unsupported", status_code=422)
                 spec["render"] = {**(spec.get("render") or {}), **render_size}
-            prepared = prepare_renderer_spec(spec, preset)
+            prepared = prepare_renderer_spec(spec, preset, store=self.store)
             if not saved_page and render_size and preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
                 prepared["renderer_config"]["size"] = f"{render_size['width']}x{render_size['height']}"
-            validate_renderer_spec(prepared, preset)
+            validate_renderer_spec(prepared, preset, store=self.store)
             prepared_pages[page.id] = prepared
         recoveries = (
             await self._prepare_batch_recoveries(existing_batch_task.id, preset)
@@ -532,7 +538,18 @@ class ImageGenerationService:
         if not frozen_batch:
             self.repository.save_generation_task_snapshot(
                 batch_task,
-                canonical_json({"schema_version": 1, "page_order": [page.id for page in pages], "pages": {str(page.id): {"image_spec_id": page_specs[page.id].id, "spec": prepared_pages[page.id], "seeds": page_seed_pairs[page.id]} for page in pages}}),
+                {
+                    "schema_version": 1,
+                    "page_order": [page.id for page in pages],
+                    "pages": {
+                        str(page.id): {
+                            "image_spec_id": page_specs[page.id].id,
+                            "spec": prepared_pages[page.id],
+                            "seeds": page_seed_pairs[page.id],
+                        }
+                        for page in pages
+                    },
+                },
             )
         batch_task = self.repository.update_generation_task(
             task_id=batch_task.id,
@@ -547,6 +564,7 @@ class ImageGenerationService:
             renderer = backend_for_preset(
                 preset,
                 default_comfy_client=self.comfy_client,
+                store=self.store,
             )
             yield "start", {
                 "task_id": batch_task.id,
@@ -625,12 +643,10 @@ class ImageGenerationService:
                             candidate_index=candidate_index,
                             seed=seed,
                             seed_strategy=seed_strategy,
-                            bindings_json=preset.bindings_json,
-                            resolved_assets_json=canonical_json(
-                                self._resolved_assets(spec_payload)
-                            ),
-                            degradation_json=canonical_json(spec_degradations),
-                            applied_spec_json=canonical_json(spec_payload),
+                            bindings=preset.bindings or {"schema_version": 1, "bindings": []},
+                            resolved_assets=self._resolved_assets(spec_payload),
+                            degradations=spec_degradations,
+                            applied_spec=spec_payload,
                         )
                         try:
                             if recovery:
@@ -647,15 +663,11 @@ class ImageGenerationService:
                                 status=GenerationRunStatus.QUEUED,
                                 external_request_id=submission.external_id,
                                 seed_applied=submission.seed_applied,
-                                workflow_json=(
-                                    canonical_json(submission.workflow)
-                                    if submission.workflow is not None
-                                    else None
-                                ),
+                                workflow=submission.workflow,
                                 workflow_hash=submission.workflow_hash,
-                                degradation_json=canonical_json(degradations),
-                                applied_spec_json=canonical_json(submission.applied_spec),
-                                resolved_assets_json=canonical_json(self._resolved_assets(submission.applied_spec)),
+                                degradations=degradations,
+                                applied_spec=submission.applied_spec,
+                                resolved_assets=self._resolved_assets(submission.applied_spec),
                             )
                             self.repository.update_generation_task(
                                 task_id=page_task.id,
@@ -692,32 +704,30 @@ class ImageGenerationService:
                                     # SSE 可能在 image 已提交而 run 尚未成功时断开，重入不重复建图。
                                     if existing_image.sha256 != hashlib.sha256(artifact.content).hexdigest():
                                         raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-                                    if not existing_image.local_path or not Path(existing_image.local_path).is_file():
+                                    if existing_image.stored_object is None:
                                         raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-                                    if hashlib.sha256(Path(existing_image.local_path).read_bytes()).hexdigest() != existing_image.sha256:
+                                    try:
+                                        stored_bytes = self.store.read_bytes(existing_image.stored_object.key)
+                                    except ObjectStorageError as exc:
+                                        raise AppError("image_generation.batch_recovery_unavailable", status_code=409) from exc
+                                    if hashlib.sha256(stored_bytes).hexdigest() != existing_image.sha256:
                                         raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
                                     yield "image", self._image_payload(existing_image, page)
                                     continue
-                                local_path = self._save_image_file(
-                                    project_id=page.project_id,
-                                    page_no=page.page_no,
-                                    request_id=submission.external_id,
-                                    index=index,
-                                    filename=artifact.filename,
-                                    content=artifact.content,
-                                )
-                                sha256, width, height = self._image_metadata(artifact.content)
+                                ingested = ImageIngestService(
+                                    self.repository.session, self.store
+                                ).ingest(artifact.content)
                                 image = generation_repository.add_image(
                                     run_id=run.id,
                                     page_id=page.id,
-                                    local_path=str(local_path),
+                                    object_id=ingested.stored_object.id,
                                     seed=seed,
                                     workflow_name=preset.name,
                                     prompt=submission.applied_spec["prompt"]["positive"],
                                     negative_prompt=submission.applied_spec["prompt"].get("negative", ""),
-                                    sha256=sha256,
-                                    width=width,
-                                    height=height,
+                                    sha256=ingested.sha256,
+                                    width=ingested.width,
+                                    height=ingested.height,
                                     artifact_index=index,
                                 )
                                 yield "image", self._image_payload(image, page)
@@ -930,10 +940,10 @@ class ImageGenerationService:
                 bindings=binding_model,
             )
             return {
-                "capabilities_json": canonical_json(capability_model.model_dump(mode="json")),
-                "bindings_json": canonical_json(binding_model.model_dump(mode="json")),
+                "capabilities": capability_model.model_dump(mode="json"),
+                "bindings": binding_model.model_dump(mode="json"),
                 "comfy_base_url": self._optional_text(comfy_base_url),
-                "workflow_json": json.dumps(workflow, ensure_ascii=False),
+                "workflow": workflow,
                 "api_base_url": None,
                 "endpoint_path": None,
                 "api_key": None,
@@ -942,7 +952,7 @@ class ImageGenerationService:
                 "response_format": None,
                 "seed_field_name": None,
                 "negative_prompt_field_name": None,
-                "extra_body_json": None,
+                "extra_body": None,
             }
 
         if provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
@@ -950,19 +960,14 @@ class ImageGenerationService:
             reserved_fields = {"model", "prompt", "n", "size", "response_format", capability_model.reference_images.image_field_name}
             if len(custom_fields) != len(set(custom_fields)) or set(custom_fields).intersection(reserved_fields):
                 raise AppError("reference.input.configuration_invalid")
-            extra_json = None
+            extra_body = None
             if self._optional_text(extra_body_json):
-                extra_json = json.dumps(
-                    self._normalize_extra_body_json(extra_body_json or ""),
-                    ensure_ascii=False,
-                )
+                extra_body = self._normalize_extra_body_json(extra_body_json or "")
             return {
-                "capabilities_json": canonical_json(capability_model.model_dump(mode="json")),
-                "bindings_json": canonical_json(
-                    WorkflowBindings.model_validate(binding_payload).model_dump(mode="json")
-                ),
+                "capabilities": capability_model.model_dump(mode="json"),
+                "bindings": WorkflowBindings.model_validate(binding_payload).model_dump(mode="json"),
                 "comfy_base_url": None,
-                "workflow_json": None,
+                "workflow": None,
                 "api_base_url": self._required_text(api_base_url, "Image API base URL"),
                 "endpoint_path": self._optional_text(endpoint_path) or "/images/generations",
                 "api_key": self._optional_text(api_key),
@@ -974,13 +979,13 @@ class ImageGenerationService:
                 "negative_prompt_field_name": self._optional_text(
                     negative_prompt_field_name
                 ),
-                "extra_body_json": extra_json,
+                "extra_body": extra_body,
             }
         raise ValueError(f"Unsupported image generation provider: {provider.value}")
 
     def _ensure_generation_tool_ready(self, preset: ImageGenerationToolPreset) -> None:
         if preset.provider == ImageGenerationProvider.COMFYUI:
-            if not preset.workflow_json:
+            if not isinstance(preset.workflow, dict) or not preset.workflow:
                 raise ValueError("Workflow JSON is required for ComfyUI image generation.")
             # seed 可不绑定；未绑定时编译器会记录降级。
             return
@@ -1057,36 +1062,6 @@ class ImageGenerationService:
             raise ValueError("Extra body JSON must be an object.")
         return payload
 
-    @staticmethod
-    def _image_metadata(content: bytes) -> tuple[str, int | None, int | None]:
-        digest = hashlib.sha256(content).hexdigest()
-        try:
-            with Image.open(BytesIO(content)) as image:
-                width, height = image.size
-        except Exception:  # noqa: BLE001 - 文件仍可保存，尺寸只是可选溯源
-            return digest, None, None
-        return digest, width, height
-
-    def _save_image_file(
-        self,
-        *,
-        project_id: int,
-        page_no: int,
-        request_id: str,
-        index: int,
-        filename: str,
-        content: bytes,
-    ) -> Path:
-        suffix = Path(filename).suffix or ".png"
-        directory = self.output_dir / f"project_{project_id}" / f"page_{page_no}"
-        directory.mkdir(parents=True, exist_ok=True)
-        safe_id = "".join(
-            char if char.isalnum() or char in "-_." else "_" for char in request_id
-        )
-        local_path = directory / f"{safe_id}_{index}{suffix}"
-        local_path.write_bytes(content)
-        return local_path
-
     def _is_suspended(self, task_id: int) -> bool:
         return (
             self.repository.get_generation_task_status(task_id)
@@ -1100,8 +1075,8 @@ class ImageGenerationService:
             "page_id": image.page_id,
             "generation_run_id": image.generation_run_id,
             "page_no": page.page_no,
-            "image_url": f"/api/image-generation/images/{image.id}/file",
-            "local_path": image.local_path,
+            "object_id": image.object_id,
+            "object_url": object_url(image.object_id),
             "seed": image.seed,
             "workflow_name": image.workflow_name,
             "prompt": image.prompt,

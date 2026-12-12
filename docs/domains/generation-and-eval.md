@@ -17,24 +17,24 @@
   - 允许在工具配置内保存具体 `model`，但该值不得反向影响 ImageSpec 编译或项目数据模型。
   - 仅按配置的 multipart 原图数组或 JSON data URL 数组及编辑接口传输，**不按模型名称写条件分支**。
 
-## 2. 参考图传输能力与冻结快照（`input_snapshot_json`）
+## 2. 参考图传输能力与冻结快照（`input_snapshot`）
 
 - **能力声明（`capabilities.reference_images`）**：
   - 声明最大参考图容量、Prompt 编号格式（如 `image N` / `Picture N` / `[N]`）、传输方式与画布需求。
   - ComfyUI 使用有序 `reference_slots`，每槽独立 loader，并显式声明空槽时需断开的消费输入。
 - **传输清单冻结（`reference_inputs`）**：
-  - 由按页 `reference_plan` 结合工具容量、本地文件可读性与绑定校验生成；容量不足时先保各可见对象主图再保辅助图，省略项记录提示。
+  - 由按页 `reference_plan` 结合工具容量、对象可读性与绑定校验生成；容量不足时先保各可见对象主图再保辅助图，省略项记录提示。
   - Prompt 中编号与实际传输清单顺序严格一致，不得递归上传所有身份资产，也不得把已省略图片描述为已传入。
   - 独立参考图任务中人工显式选择的输入必须完整放入并全部传入。
 - **零提前上传与批次冻结**：
-  - 任何文件缺失/SHA256 变化、缺少/过期 ImageSpec、无效 workflow binding 或传输配置，必须在**任何文件上传和生成请求提交前拦截**。
-  - 新批次通过 `input_snapshot_json` 冻结本次请求范围的页 ID、ImageSpec、实际参考顺序、编号 Prompt、工具参数与 seed。
-  - 暂停续跑直接读取冻结快照，不受后续参考库、工具参数或编译器改动影响；续跑仍校验原文件可读且 SHA256 未变。API Key 只从当前本地工具读取，**严禁写入快照**。
+  - 任何对象缺失/SHA256 变化、缺少/过期 ImageSpec、无效 workflow binding 或传输配置，必须在**任何图片上传和生成请求提交前拦截**；提交上传时使用 `read_verified_object_bytes()` 单次读取并核对 SHA256，避免 TOCTOU。
+  - 新批次通过 `input_snapshot`（`JSONType`）冻结本次请求范围的页 ID、ImageSpec、实际参考顺序、编号 Prompt、工具参数与 seed。
+  - 暂停续跑直接读取冻结快照，不受后续参考库、工具参数或编译器改动影响；续跑仍校验对象可读且 SHA256 未变。API Key 只从当前本地工具读取，**严禁写入快照**。
   - 历史无快照批次按旧入口兼容，但真实传图顺序须标记为未知，不能伪装成已冻结批次。
 
 ## 3. 出图提交、候选保留与暂停约定
 
-- **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一落盘到 `outputs/` 并追加保存到 `comic_image`，**绝不自动删除旧候选图**。
+- **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一经 `ImageIngestService` 写入 `ObjectStore` 并以 `object_id` 追加保存到 `comic_image`，**绝不自动删除旧候选图**。
 - **默认生成范围**：工作台默认仅生成尚无任何候选图的页面，也支持勾选指定页面追加重画（没有选定最终图不等于缺图）。
 - **暂停语义**：图片生成暂停只停止提交后续页面，**不调用 ComfyUI interrupt**，不中断已提交的当前任务；当前页完成后仍正常保存。
 
@@ -46,7 +46,7 @@
 - **运行范围与输入**：
   - 任意已完成且包含完整候选套组的批次均可评测。
   - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图。
-  - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。
+  - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
   - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
 - **采用规则**：
   - 参考值仅作达标标记；环境或评测失败不影响逐页选图；用户可人工采用任意完整套组，低分不阻止采用（整套采用仍校验输入未过期，逐页选图不查评测）。

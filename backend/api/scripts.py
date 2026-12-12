@@ -66,7 +66,11 @@ def task_to_response(task: ScriptGenerationTask) -> ScriptTaskResponse:
         total_pages=task.total_pages,
         target_page_no=task.target_page_no,
         user_requirement=task.user_requirement,
-        section_plan=task.section_plan,
+        section_plan=(
+            json.dumps(task.section_plan, ensure_ascii=False)
+            if isinstance(task.section_plan, (list, dict))
+            else task.section_plan
+        ),
         error_message=task.error_message,
         created_at=task.created_at,
         updated_at=task.updated_at,

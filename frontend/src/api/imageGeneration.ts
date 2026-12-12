@@ -51,8 +51,8 @@ export type GeneratedImage = {
   page_id: number
   generation_run_id: number | null
   artifact_index: number
-  image_url: string | null
-  local_path: string | null
+  object_id: number
+  object_url: string
   seed: number | null
   workflow_name: string | null
   prompt: string | null

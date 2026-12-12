@@ -17,36 +17,39 @@
 - `script_section`：故事节奏分段（页码范围、状态、错误信息）。
 - `script_scene`：任务/批次级固定场景设定（只描述固定地点，通过 `reference_subject_id` 绑定目录场景）。
 - `script_character`：分段级角色细化设定（归属 `script_section`，通过 `outline_character_id` 回溯大纲基准）。
-- `comic_page`：页面结构化脚本（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）、`scene_conditions_json`、`scene_id`、页面状态、逐页审查状态与 `selected_image_id`。
+- `comic_page`：页面结构化脚本（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）、`scene_conditions`（`JSONType`）、`scene_id`、页面状态、逐页审查状态与 `selected_image_id`。
 - `comic_page_character`：页面与 `script_character` 的多对多绑定表。
 
-### 画面设定与参考原图
-- `outfit_variant`：角色服装造型版本（`DRAFT` / `APPROVED` 等）。
-- `scene_visual_version`：场景视觉版本（只保留固定空间与固有色，不保存光照或临时物件状态）。
+### 画面设定、对象存储与参考原图
+- `stored_object`：统一对象存储元数据表（`key` 唯一键、`sha256`、`size`、`content_type`、`created_at`）。`comic_image`、`visual_asset`、`reference_image` 均通过 `object_id -> stored_object.id`（`ondelete="RESTRICT"`）引用对象，不再保存 `local_path`。
+- `outfit_variant`：角色服装造型版本（`DRAFT` / `APPROVED` 等；结构化数组字段均为 `JSONType`）。
+- `scene_visual_version`：场景视觉版本（只保留固定空间与固有色，不保存光照或临时物件状态；结构化字段均为 `JSONType`）。
 - `reference_subject`：场景与物品的参考对象目录。
-- `visual_asset`：独立参考原图资产与元数据（类别、用途、适用范围、SHA256、审批状态等）。
-- `reference_visual_profile`：参考图缓存的英文视觉摘要（cached visual summary）。
-- `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图。
+- `visual_asset`：独立参考原图资产与元数据（类别、用途、适用范围、`object_id`、SHA256、审批状态等）。
+- `reference_visual_profile`：参考图缓存的英文视觉摘要（`data` 列为 `JSONType`）。
+- `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图（`reference_image.object_id` 非空）。
 
 ### 生图准备（ImageSpec）
-- `image_spec_compilation`：一次生图准备编译记录与来源 Hash。
-- `page_shot_plan`：每页共享的镜头规划（ShotPlan）、按页视觉上下文（`context_json` / `context_hash`）与参考选图计划。
-- `image_spec`：页面在某次编译下的模型无关生图规格（含 `context_hash`），每页分别存 `tag`、`natural_language`、`hybrid` 三条。
+- `image_spec_compilation`：一次生图准备编译记录与来源 Hash（`failed_pages` 为 `JSONType`）。
+- `page_shot_plan`：每页共享的镜头规划（`plan`）、按页视觉上下文（`context` / `context_hash`）与参考选图计划。
+- `image_spec`：页面在某次编译下的模型无关生图规格（`spec`、`required_capabilities`、`warnings` 为 `JSONType`，含 `context_hash`），每页分别存 `tag`、`natural_language`、`hybrid` 三条。
 - `image_prompt_preset`：ShotPlanner 与 Negative Prompt 预设。
 
 ### 漫画出图与旁路评测
-- `image_generation_tool_preset`：生图工具配置（`comfyui` 保存 workflow/binding/capabilities；`openai_images_compatible` 保存接口配置）。
-- `generation_task` / `generation_run`：出图批次状态（含 `heartbeat_at`、`input_snapshot_json` 冻结快照）与逐候选溯源记录。
-- `comic_image`：页面生成的候选图记录（本地/远程路径、seed、workflow、prompt、是否选中），追加保存不覆盖旧候选。
-- `consistency_evaluation_config` / `consistency_evaluation_task` / `consistency_evaluation_track`：ViStoryBench 旁路评测参考值配置、任务与逐套组结果快照。
+- `image_generation_tool_preset`：生图工具配置（`capabilities`、`bindings`、`workflow`、`extra_body` 均为 `JSONType`；被任务/运行记录引用时 `DELETE` 返回 `409 image_generation.tool_in_use`）。
+- `generation_task` / `generation_run`：出图批次状态（含 `heartbeat_at`、`input_snapshot` 冻结快照）与逐候选溯源记录（`workflow`、`bindings`、`resolved_assets`、`degradations`、`applied_spec` 均为 `JSONType`）。
+- `comic_image`：页面生成的候选图记录（`object_id`、seed、workflow、prompt、是否选中），追加保存不覆盖旧候选。
+- `consistency_evaluation_config` / `consistency_evaluation_task` / `consistency_evaluation_track`：ViStoryBench 旁路评测参考值配置、任务与逐套组结果快照（`thresholds`、`manifest`、`progress`、`image_ids`、`metrics`、`details` 均为 `JSONType`）。
 
 ### 全局配置
-- `llm_config`：多组 LLM API 配置（含 `model_names`、`default_model`、`api_key` 及 `model_system_prompts_json` / `model_system_prompt_defaults_json`）。
+- `llm_config`：多组 LLM API 配置（含 `model_names`、`default_model`、`api_key` 及 `model_system_prompts` / `model_system_prompt_defaults`）。
 - `jev_config`：独立的 Jev 决策服务连接、Key、开关与自动放行阈值配置。
-- `app_settings`：全局并发数、`system_prompts_json`（任务提示词覆盖）、`script_review_rules_json`（可配置脚本审查规则覆盖）。
+- `app_settings`：全局并发数、`system_prompts`（任务提示词覆盖）、`script_review_rules`（可配置脚本审查规则覆盖）。
 
-## 2. 枚举与时间约定
+## 2. 可移植类型、枚举、外键与时间约定
 
+- **可移植 `JSONType`**：所有结构化 JSON 列统一使用 [`backend/db/types.py`](../backend/db/types.py) 的 `JSONType`（SQLite 用 `JSON`，PostgreSQL 自动切换为 `JSONB`），列命名不再带 `_json` 后缀。更新 JSON 字段时必须重新赋值（或 `deepcopy`），避免就地修改导致 SQLAlchemy 脏检查漏写。
+- **显式外键 `ondelete` 策略**：每条 `ForeignKey` 必须明确声明 `CASCADE`（归属父级）、`SET NULL`（可选关联）或 `RESTRICT`（如 `stored_object.id` 与被引用中的 `image_generation_tool_preset.id`）。存在循环引用的可选外键（如 `comic_page.selected_image_id`、`script_scene.selected_visual_version_id`）使用 `use_alter=True` 与显式约束名，避免 Alembic 建表循环警告。
 - **枚举**：所有固定可选值（状态、类型、来源、Provider、内置规则、上下文类别等）统一放在 [`backend/models/enums.py`](../backend/models/enums.py)，ORM 字段使用 SQLAlchemy `Enum` 持久化 `.value`，业务代码中一律使用枚举成员而非裸字符串。
 - **时间**：统一通过 [`backend/models/time.py`](../backend/models/time.py) 处理，数据库中以 UTC ISO8601 字符串（带 `+00:00`）存储，由前端转换到本地时区展示。
 

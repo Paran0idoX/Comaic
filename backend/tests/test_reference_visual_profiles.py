@@ -39,7 +39,7 @@ def test_cache_reuses_identity_across_views_tools_and_sizes(catalog_fixture):
 def test_one_call_extracts_identity_and_outfit_then_only_missing_outfit(catalog_fixture):
     f = catalog_fixture
     outfit = OutfitVariant(project_id=f["project"].id, outline_character_id=f["character"].id,
-        key="rain", version=1, name="Rain", garment_components_json='["green raincoat"]')
+        key="rain", version=1, name="Rain", garment_components=["green raincoat"])
     f["session"].add(outfit); f["session"].commit()
     selection = _selection(f, (R.IDENTITY_FACE, R.IDENTITY_FULL_BODY), outfit_variant_id=outfit.id)
     preview = f["service"].preview_reference_prompts(**selection)
@@ -47,7 +47,7 @@ def test_one_call_extracts_identity_and_outfit_then_only_missing_outfit(catalog_
     assert "green raincoat" in preview["prompts"]["identity_full_body"]["positive"]
     assert "green raincoat" not in preview["prompts"]["identity_face"]["positive"]
     assert "navy trench coat" not in preview["prompts"]["identity_full_body"]["positive"]
-    outfit.garment_components_json = '["blue raincoat"]'; f["session"].commit()
+    outfit.garment_components = ["blue raincoat"]; f["session"].commit()
     refreshed = f["service"].preview_reference_prompts(**selection)
     assert len(f["agent_calls"]) == 2
     assert [item["kind"] for item in f["agent_calls"][1][0]] == ["outfit"]
@@ -115,7 +115,7 @@ def test_delayed_outfit_extraction_cannot_overwrite_edited_identity(catalog_fixt
     f = catalog_fixture
     first = f["service"].preview_reference_prompts(**_selection(f))["visual_profiles"][0]
     outfit = OutfitVariant(project_id=f["project"].id, outline_character_id=f["character"].id, key="coat", version=1,
-        garment_components_json='["green coat"]')
+        garment_components=["green coat"])
     f["session"].add(outfit); f["session"].commit()
     factory = sessionmaker(bind=f["session"].bind)
     class RacingAgent(FakeVisualAgent):
@@ -159,10 +159,10 @@ def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(c
     monkeypatch.setattr(agent_module, "ReferenceVisualAgent", lambda **_kw: pytest.fail("Tasks must not construct a visual agent"))
     task = f["service"].create_reference_task(**selection, candidate_count=2, prompts=prompts,
         visual_profile_refs=refs(preview["visual_profiles"]))
-    snapshot = task.subject_snapshot_json
-    assert json.loads(snapshot)["visual_profiles"] == preview["visual_profiles"]
-    assert json.loads(task.prompt_snapshot_json) == prompts
-    spec = json.loads(task.runs[0].applied_spec_json)
+    snapshot = deepcopy(task.subject_snapshot)
+    assert snapshot["visual_profiles"] == preview["visual_profiles"]
+    assert task.prompt_snapshot == prompts
+    spec = task.runs[0].applied_spec
     assert spec["prompt"]["positive"].endswith(prompts["identity_back"]["positive"])
     assert spec["reference_inputs"]["prompt_protocol"]["name"] == "reference_generation"
     assert "rear head shape" in spec["prompt"]["positive"]
@@ -177,7 +177,7 @@ def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(c
     f["character"].default_hairstyle = "later appearance"; f["session"].commit()
     f["service"].prepare_continue(task.id)
     asyncio.run(f["service"].run_task(task.id))
-    assert task.status == GenerationTaskStatus.SUCCEEDED and task.subject_snapshot_json == snapshot
+    assert task.status == GenerationTaskStatus.SUCCEEDED and task.subject_snapshot == snapshot
     assert all(s["prompt"] == spec["prompt"] for s, _ in renderer.submissions)
 
 

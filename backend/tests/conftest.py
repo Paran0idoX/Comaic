@@ -14,6 +14,7 @@ from backend.config import REPO_ROOT, sqlite_url_for_path
 from backend.db.base import Base
 from backend.db.engine import create_db_engine
 from backend.db.session import create_session_factory
+from backend.storage import LocalObjectStore, configure_object_store, reset_object_store
 
 
 def build_test_engine(tmp_path: Path) -> Engine:
@@ -46,6 +47,18 @@ def db_engine(tmp_path: Path) -> Engine:
 @pytest.fixture
 def db_session_factory(db_engine: Engine) -> sessionmaker[Session]:
     return create_session_factory(db_engine)
+
+
+@pytest.fixture(autouse=True)
+def isolated_object_store(tmp_path: Path) -> LocalObjectStore:
+    """每个测试自动隔离到临时 LocalObjectStore，禁止写入项目真实 data/objects。"""
+
+    store = LocalObjectStore(tmp_path / "objects")
+    configure_object_store(store)
+    try:
+        yield store
+    finally:
+        reset_object_store()
 
 
 @pytest.fixture

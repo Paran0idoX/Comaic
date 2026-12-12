@@ -32,8 +32,7 @@ The current version is not designed to automate every creative decision. Instead
 Comaic/
 ├── backend/      # FastAPI + LangChain + SQLAlchemy
 ├── frontend/     # Vue 3 + Vite + Element Plus
-├── data/         # Local SQLite development data
-├── outputs/      # Saved ComfyUI generated images
+├── data/         # Local SQLite database, object store (data/objects/), and temp work dir (data/work/)
 ├── workflows/    # Optional local workflow_api.json backups
 ├── start.ps1     # Recommended Windows PowerShell entry point
 ├── start.py      # Cross-platform launcher with backend reload and Vite HMR
@@ -122,6 +121,9 @@ DEEPSEEK_MODEL=deepseek-v4-flash
 DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 
 DATABASE_URL=sqlite:///data/comaic.sqlite3
+STORAGE_BACKEND=local
+STORAGE_LOCAL_ROOT=data/objects
+WORK_DIR=data/work
 COMFYUI_BASE_URL=http://127.0.0.1:8188
 
 VISTORYBENCH_ROOT=third_party/vistorybench
@@ -279,7 +281,7 @@ Open the “Comic Images” page:
 4. By default, fill pages with no candidate images. Select pages explicitly to redraw them; the page and candidate counts show the requested scope.
 5. Complete Image Preparation first, then generate images. Polling and seed controls remain in advanced settings.
 
-Before generation, the backend calculates each page's source hash from its live script, characters, outfits, scene and references, and rejects missing or stale prompts before uploading or submitting any image request. Prepare changed pages explicitly; character and scene changes affect pages that reference those settings. The three prompt forms still share one ShotPlan, and generation uses the form required by the tool. Existing preparation retains its chosen prompt presets. Seeds follow the selected per-page or shared-candidate strategy; the shared strategy reuses one seed for the same candidate index across pages. Results from either provider are normalized and stored under `outputs/`.
+Before generation, the backend calculates each page's source hash from its live script, characters, outfits, scene and references, and rejects missing or stale prompts before uploading or submitting any image request. Prepare changed pages explicitly; character and scene changes affect pages that reference those settings. The three prompt forms still share one ShotPlan, and generation uses the form required by the tool. Existing preparation retains its chosen prompt presets. Seeds follow the selected per-page or shared-candidate strategy; the shared strategy reuses one seed for the same candidate index across pages. Results from either provider are normalized and persisted via the configured `ObjectStore` (local default: `data/objects/`).
 
 All pages are checked locally before the first upload or generation request. The batch freezes its page IDs, ImageSpecs, ordered transmitted images, numbered prompt, tool parameters and seeds. Continuing that batch uses the saved inputs even if the reference library, tool settings or prompt compiler have changed; it still verifies that the frozen original files are available and unchanged. API keys are read from the current local configuration and are not stored in this snapshot. Historical mode fields remain readable, and old frozen batches retain their original parameters. Unstarted ImageSpecs from the old pipeline must be prepared again. Historical batches without a frozen input snapshot cannot reconstruct a known reference order.
 
@@ -354,7 +356,7 @@ Frontend UI text and progress timeline text are managed by `vue-i18n`. Backend b
 ## Local Data
 
 - SQLite defaults to `data/comaic.sqlite3`
-- Generated images default to `outputs/`
+- Persisted images and visual assets default to `data/objects/` (via `ObjectStore`, served at `/api/objects/{id}/content`)
 - `.env`, `data/`, `outputs/`, `frontend/node_modules/`, and `frontend/dist/` should not be committed to Git
 
 Comaic uses Alembic to manage the SQLite schema and upgrades to the current revision during backend startup. If development data is disposable, you can still delete the database and rebuild it:

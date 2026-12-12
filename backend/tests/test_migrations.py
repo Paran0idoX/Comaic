@@ -60,7 +60,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         )
         statement = (
             "INSERT INTO reference_visual_profile "
-            "(project_id, kind, owner_id, source_hash, format_version, revision, data_json, created_at, updated_at) "
+            "(project_id, kind, owner_id, source_hash, format_version, revision, data, created_at, updated_at) "
             "VALUES (?, 'character', 11, ?, 1, 1, '{}', ?, ?)"
         )
         connection.execute(statement, (1, "a" * 64, timestamp, timestamp))
@@ -77,6 +77,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
 
     assert revision == "0001_initial"
     assert {
+        "stored_object",
         "conversation_session",
         "reference_generation_task",
         "reference_generation_run",
@@ -95,7 +96,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "continuity_event",
         "visual_state_snapshot",
     }.isdisjoint(tables)
-    assert {"project_id", "kind", "owner_id", "source_hash", "format_version", "revision", "data_json"} <= profile_columns
+    assert {"project_id", "kind", "owner_id", "source_hash", "format_version", "revision", "data"} <= profile_columns
 
     _run_python(
         "from alembic import command; from alembic.config import Config; "

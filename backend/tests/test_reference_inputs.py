@@ -1,4 +1,5 @@
 """使用本地原图和模拟HTTP校验发送数组，不调用真实生图服务。"""
+from copy import deepcopy
 import asyncio
 import base64
 import hashlib
@@ -13,15 +14,19 @@ from backend.models.enums import ImageGenerationProvider, ImagePromptType
 from backend.services.reference_inputs import prepare_renderer_spec, validate_renderer_spec
 from backend.services.references.selection import ReferenceSelectionService
 from backend.services.renderer_backends import ComfyUIBackend, OpenAIImagesBackend
+from backend.storage import get_object_store
 
 
 def _spec(tmp_path, count=3):
+    del tmp_path
+    store = get_object_store()
     items = []
     for index in range(count):
-        path = tmp_path / f"original-{index}.png"
-        path.write_bytes(f"original image {index}".encode())
+        key = f"images/test/original-{index}.png"
+        store.put(key, f"original image {index}".encode(), content_type="image/png")
         items.append({"asset_id": index + 1, "id": index + 1, "role": "identity_full_body" if index < 2 else "scene_master",
-                      "version": 1, "storage_kind": "local_file", "local_path": str(path), "mime_type": "image/png",
+                      "version": 1, "storage_kind": "local_file", "object_id": index + 1, "object_key": key,
+                      "object_url": f"/api/objects/{index + 1}/content", "mime_type": "image/png",
                       "owner": {"category": "character" if index < 2 else "scene", "key": "alice" if index < 2 else "room", "name": "Alice" if index < 2 else "Room"},
                       "purpose": "identity" if index == 1 else "appearance", "is_primary": index != 1, "priority": index, "reason": "Same owner"})
     return {"prompt": {"positive": "page camera back", "negative": ""}, "subjects": [], "scene": {},
@@ -32,21 +37,22 @@ def _preset(transport="json_data_url", capacity=3, comfy=False):
     return ImageGenerationToolPreset(name="mock", provider=ImageGenerationProvider.COMFYUI if comfy else ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
                                     prompt_type=ImagePromptType.NATURAL_LANGUAGE, api_base_url="https://mock.invalid/v1", model="mock-model",
                                     endpoint_path="/images/generations", seed_field_name="seed", negative_prompt_field_name="negative",
-                                    capabilities_json=json.dumps({"features": ["txt2img", "reference_image"], "reference_images": {"max_images": capacity, "transport": "none" if comfy else transport, "label_format": "image_N", "edit_endpoint_path": "/images/edits", "image_field_name": "images"}}),
-                                    bindings_json=json.dumps({"bindings": [{"source": "prompt.positive", "node_id": "1", "input_name": "text"}, {"source": "render.seed", "node_id": "2", "input_name": "seed"}], "reference_slots": [{"node_id": str(index + 3), "input_name": "image", "disconnect": [{"node_id": "10", "input_name": f"image{index + 1}"}]} for index in range(3)]}),
-                                    workflow_json=json.dumps({"1": {"inputs": {"text": "old"}}, "2": {"inputs": {"seed": 0}}, **{str(index + 3): {"inputs": {"image": "example.png"}} for index in range(3)}, "10": {"inputs": {f"image{index + 1}": [str(index + 3), 0] for index in range(3)}}}))
+                                    capabilities={"features": ["txt2img", "reference_image"], "reference_images": {"max_images": capacity, "transport": "none" if comfy else transport, "label_format": "image_N", "edit_endpoint_path": "/images/edits", "image_field_name": "images"}},
+                                    bindings={"bindings": [{"source": "prompt.positive", "node_id": "1", "input_name": "text"}, {"source": "render.seed", "node_id": "2", "input_name": "seed"}], "reference_slots": [{"node_id": str(index + 3), "input_name": "image", "disconnect": [{"node_id": "10", "input_name": f"image{index + 1}"}]} for index in range(3)]},
+                                    workflow={"1": {"inputs": {"text": "old"}}, "2": {"inputs": {"seed": 0}}, **{str(index + 3): {"inputs": {"image": "example.png"}} for index in range(3)}, "10": {"inputs": {f"image{index + 1}": [str(index + 3), 0] for index in range(3)}}})
 
 
 @pytest.mark.parametrize("broken", ["missing", "changed"])
 def test_optional_references_still_reject_invalid_transmitted_files(tmp_path, broken):
+    store = get_object_store()
     spec = _spec(tmp_path)
     item = spec["reference_plan"]["items"][0]
-    path = Path(item["local_path"])
-    item["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    key = item["object_key"]
+    item["sha256"] = hashlib.sha256(store.read_bytes(key)).hexdigest()
     if broken == "missing":
-        path.unlink()
+        store.delete(key)
     else:
-        path.write_bytes(b"changed original")
+        store.put(key, b"changed original", content_type="image/png")
     with pytest.raises(AppError) as caught:
         prepare_renderer_spec(spec, _preset())
     assert caught.value.code == ("reference.input.file_unavailable" if broken == "missing" else "reference.input.file_changed")
@@ -77,7 +83,7 @@ def test_primary_capacity_before_auxiliary_and_freeze(tmp_path):
     assert prepared["reference_inputs"]["omitted"][0]["asset_id"] == 2
     assert "<image1>: Alice" in prepared["prompt"]["positive"]
     assert "<image2>: Room" in prepared["prompt"]["positive"]
-    preset.capabilities_json = _preset(capacity=0).capabilities_json
+    preset.capabilities = _preset(capacity=0).capabilities
     assert prepare_renderer_spec(prepared, preset) == prepared
     assert "reference_inputs" not in spec
 
@@ -85,12 +91,15 @@ def test_primary_capacity_before_auxiliary_and_freeze(tmp_path):
 @pytest.mark.parametrize("capacity", [5, 6])
 def test_three_characters_keep_all_primaries_before_auxiliary_and_renumber(tmp_path, capacity):
     """三人同框先保人物、场景和物品主图，剩余容量才给同角色的辅助图。"""
+    store = get_object_store()
+
     def asset(asset_id, role):
-        path = tmp_path / f"reference-{asset_id}.png"
+        key = f"images/test/reference-{asset_id}.png"
         content = f"original independent reference {asset_id}".encode()
-        path.write_bytes(content)
+        store.put(key, content, content_type="image/png")
         return {"id": asset_id, "role": role, "version": 1, "storage_kind": "local_file",
-                "local_path": str(path), "mime_type": "image/png", "sha256": hashlib.sha256(content).hexdigest()}
+                "object_id": asset_id, "object_key": key, "object_url": f"/api/objects/{asset_id}/content",
+                "mime_type": "image/png", "sha256": hashlib.sha256(content).hexdigest()}
 
     snapshot = {"characters": [
         {"character_key": key, "outline_character_id": index, "name": key.title(),
@@ -106,8 +115,8 @@ def test_three_characters_keep_all_primaries_before_auxiliary_and_renumber(tmp_p
     references = ReferenceSelectionService.select(snapshot=snapshot, shot_plan=plan)
     preset = _preset(comfy=True, capacity=capacity)
     workflows = Path(__file__).resolve().parents[2] / "workflows"
-    preset.workflow_json = (workflows / "qwen21_reference_api.json").read_text(encoding="utf-8")
-    preset.bindings_json = (workflows / "qwen21_reference_bindings.json").read_text(encoding="utf-8")
+    preset.workflow = json.loads((workflows / "qwen21_reference_api.json").read_text(encoding="utf-8"))
+    preset.bindings = json.loads((workflows / "qwen21_reference_bindings.json").read_text(encoding="utf-8"))
     spec = {"prompt": {"positive": "Three distinct characters in the room.", "negative": ""},
             "reference_plan": references, "subjects": [], "scene": {},
             "required_capabilities": ["txt2img", "reference_image"]}
@@ -166,13 +175,13 @@ def test_strict_failure_makes_zero_external_requests(tmp_path, monkeypatch, fail
     monkeypatch.setattr("backend.services.renderer_backends.requests.post", lambda *args, **kwargs: calls.append(args))
     preset, spec = _preset(capacity=3), _spec(tmp_path)
     if failure == "missing_file":
-        spec["reference_plan"]["items"][0]["local_path"] = str(tmp_path / "missing.png")
+        spec["reference_plan"]["items"][0]["object_key"] = "images/test/missing.png"
     elif failure == "locator":
-        spec["reference_plan"]["items"][0].update(local_path=None, renderer_locator="legacy.png")
+        spec["reference_plan"]["items"][0].update(object_key=None, object_id=None, object_url=None, renderer_locator="legacy.png")
     elif failure == "canvas":
-        config = json.loads(preset.capabilities_json)
+        config = deepcopy(preset.capabilities)
         config["reference_images"]["requires_canvas"] = True
-        preset.capabilities_json = json.dumps(config)
+        preset.capabilities = config
     with pytest.raises(AppError):
         asyncio.run(OpenAIImagesBackend(preset).submit(spec=spec, seed=42))
     assert not calls
@@ -211,9 +220,9 @@ def test_comic_dimensions_use_bound_workflow_defaults_and_survive_resume(tmp_pat
     """漫画页面缺宽高时使用工具默认值，参考图指定尺寸优先，续跑不读取新工具尺寸。"""
     workflows = Path(__file__).resolve().parents[2] / "workflows"
     preset = _preset(comfy=True)
-    preset.workflow_json = (workflows / "qwen21_euler_a_beta57_api.json").read_text(encoding="utf-8")
-    preset.bindings_json = (workflows / "qwen21_euler_a_beta57_bindings.json").read_text(encoding="utf-8")
-    preset.capabilities_json = (workflows / "qwen21_reference_capabilities.json").read_text(encoding="utf-8")
+    preset.workflow = json.loads((workflows / "qwen21_euler_a_beta57_api.json").read_text(encoding="utf-8"))
+    preset.bindings = json.loads((workflows / "qwen21_euler_a_beta57_bindings.json").read_text(encoding="utf-8"))
+    preset.capabilities = json.loads((workflows / "qwen21_reference_capabilities.json").read_text(encoding="utf-8"))
     spec = _spec(tmp_path, count=0)
     if explicit_size:
         spec["render"] = {"width": 512, "height": 768}
@@ -222,9 +231,9 @@ def test_comic_dimensions_use_bound_workflow_defaults_and_survive_resume(tmp_pat
     assert prepared["render"] == expected
     assert prepared["prompt"] == spec["prompt"]
     validate_renderer_spec(prepared, preset)
-    workflow = json.loads(preset.workflow_json)
+    workflow = deepcopy(preset.workflow)
     workflow["8"]["inputs"].update(width=256, height=256)
-    preset.workflow_json = json.dumps(workflow)
+    preset.workflow = workflow
     resumed = prepare_renderer_spec(prepared, preset)
     assert resumed == prepared
     validate_renderer_spec(resumed, preset)
@@ -235,12 +244,12 @@ def test_comic_dimensions_use_bound_workflow_defaults_and_survive_resume(tmp_pat
 @pytest.mark.parametrize("invalid", [None, "1024", True, ["9", 0], 0])
 def test_invalid_bound_dimension_is_rejected_before_submission(tmp_path, invalid):
     preset = _preset(comfy=True)
-    workflow = json.loads(preset.workflow_json)
+    workflow = deepcopy(preset.workflow)
     workflow["2"]["inputs"]["width"] = invalid
-    preset.workflow_json = json.dumps(workflow)
-    bindings = json.loads(preset.bindings_json)
+    preset.workflow = workflow
+    bindings = deepcopy(preset.bindings)
     bindings["bindings"].append({"source": "render.width", "node_id": "2", "input_name": "width"})
-    preset.bindings_json = json.dumps(bindings)
+    preset.bindings = bindings
     with pytest.raises(AppError) as exc:
         prepare_renderer_spec(_spec(tmp_path), preset)
     assert exc.value.code == "reference.input.configuration_invalid"
@@ -308,9 +317,9 @@ def test_canvas_is_explicit_and_frozen_old_labels_are_preserved(tmp_path):
     spec = _spec(tmp_path, count=2)
     spec["reference_canvas"] = spec["reference_plan"]["items"].pop(0)
     preset = _preset()
-    config = json.loads(preset.capabilities_json)
+    config = deepcopy(preset.capabilities)
     config["reference_images"]["requires_canvas"] = True
-    preset.capabilities_json = json.dumps(config)
+    preset.capabilities = config
     prepared = prepare_renderer_spec(spec, preset)
     assert "<image1> is the editing canvas" in prepared["prompt"]["positive"]
     assert "These are reference sources, not a canvas" not in prepared["prompt"]["positive"]

@@ -135,7 +135,7 @@ def planned_references():
 
 def mock_comic_image(page_id):
     return dict(id=page_id+9000, page_id=page_id, generation_run_id=1901, artifact_index=1,
-        image_url="/api/visual-settings/assets/1200/file", local_path="mock.png", seed=1,
+        object_id=1200, object_url="/api/objects/1200/content", seed=1,
         workflow_name=TOOL["name"], prompt="模拟结果", negative_prompt="", score=None, sha256="mock",
         width=1, height=1, is_selected=False, created_at=NOW)
 
@@ -174,7 +174,7 @@ def create_reference_mock_task(project_id, data):
         roles = {}
         for offset, role in enumerate(data["roles"]):
             image_id = task_id*100+index*10+offset
-            image = dict(id=image_id, artifact_index=0, image_url=f"/api/references/images/{image_id}/file",
+            image = dict(id=image_id, artifact_index=0, object_id=image_id, object_url=f"/api/objects/{image_id}/content",
                          sha256="mock", width=1, height=1, promoted_asset_id=None)
             roles[role] = dict(id=image_id, candidate_index=index, role=role, seed=index, provider="openai_images_compatible",
                                prompt_type="natural_language", positive_prompt=data["prompts"][role]["positive"], negative_prompt=data["prompts"][role]["negative"],
@@ -278,9 +278,11 @@ class Handler(BaseHTTPRequestHandler):
                 metric_version="mock", runtime=dict(ready=False, python_executable="mock-python", source_root="mock-source", pretrain_root="mock-weights",
                     missing_modules=[], missing_source_files=[], missing_weights=[], invalid_source_files=[], invalid_weights=[],
                     onnx_cuda_available=False, arcface_provider="cpu", torch_version=None, cuda_available=False, cuda_device=None, detail=None, metric_version="mock")))
-        if (path.startswith("/api/visual-settings/assets/") or path.startswith("/api/references/images/")) and path.endswith("/file"):
+        if re.fullmatch(r"/api/objects/\d+/content", path):
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
             self.send_header("Content-Length", str(len(PNG)))
             self.end_headers()
             return self.wfile.write(PNG)
@@ -342,11 +344,12 @@ class Handler(BaseHTTPRequestHandler):
             fields = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
                       for part in mime.iter_parts()}
             project_id = int(path.split("/")[4])
-            asset = dict(id=1200+len(ASSETS), project_id=project_id, entity_type=fields["entity_type"].decode(),
+            asset_id = 1200+len(ASSETS)
+            asset = dict(id=asset_id, project_id=project_id, entity_type=fields["entity_type"].decode(),
                          entity_id=int(fields["entity_id"]) if fields.get("entity_id") else None, entity_key=None,
                          reference_subject_id=int(fields["reference_subject_id"]) if fields.get("reference_subject_id") else None,
                          outfit_variant_id=int(fields["outfit_variant_id"]) if fields.get("outfit_variant_id") else None, role=fields["role"].decode(),
-                         storage_kind="local_file", local_path="mock.png", renderer_locator=None, mime_type="image/png",
+                         storage_kind="local_file", object_id=asset_id, object_url=f"/api/objects/{asset_id}/content", renderer_locator=None, mime_type="image/png",
                          sha256="mock", width=1, height=1, version=1, status="draft", source="upload",
                          source_image_id=None, crop_metadata={}, mask_asset_id=None, approved_at=None, **STAMP)
             ASSETS.insert(0, asset)
@@ -379,9 +382,10 @@ class Handler(BaseHTTPRequestHandler):
                                 asset = next(item for item in ASSETS if item["id"] == image["promoted_asset_id"])
                                 set_reference_asset_status(asset, "approved")
                                 return self.send(asset)
-                            asset = dict(id=1200+len(ASSETS), project_id=task["project_id"], entity_type=task["entity_type"],
+                            asset_id = 1200+len(ASSETS)
+                            asset = dict(id=asset_id, project_id=task["project_id"], entity_type=task["entity_type"],
                                          entity_id=task["entity_id"], entity_key=task["entity_key"], reference_subject_id=task["reference_subject_id"],
-                                         outfit_variant_id=task["outfit_variant_id"], role=role, storage_kind="local_file", local_path="mock.png",
+                                         outfit_variant_id=task["outfit_variant_id"], role=role, storage_kind="local_file", object_id=asset_id, object_url=f"/api/objects/{asset_id}/content",
                                          renderer_locator=None, mime_type="image/png", sha256="mock", width=1, height=1, version=1,
                                          status="approved", source="generated", source_image_id=None, crop_metadata={}, mask_asset_id=None, approved_at=NOW, **STAMP)
                             image["promoted_asset_id"] = asset["id"]; ASSETS.insert(0, asset)

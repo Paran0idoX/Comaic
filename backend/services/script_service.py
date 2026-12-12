@@ -206,7 +206,7 @@ class ScriptService:
                 raise AppError("script.character_binding_invalid", status_code=422)
         if scene_conditions is not None:
             scene_conditions = SceneConditions.model_validate(scene_conditions).model_dump()
-        elif existing is not None and selected_scene_id != existing.scene_id and existing.scene_conditions_json is None:
+        elif existing is not None and selected_scene_id != existing.scene_id and existing.scene_conditions is None:
             # 改绑不应让省略的条件隐式变成新场景的旧默认值。
             scene_conditions = page_scene_conditions(existing)
         # 所有归属与输入校验通过后才能创建缺失分段，拒绝请求不留下空分段。
@@ -325,7 +325,7 @@ class ScriptService:
                         raise ValueError(f"单页规划连续 3 次校验失败：{planning_feedback}") from exc
             section_scenes = plans[0]["scenes"]
             section_characters = plans[0]["characters"]
-            self.repository.update_script_task(task_id=task.id, section_plan=json.dumps(plans, ensure_ascii=False))
+            self.repository.update_script_task(task_id=task.id, section_plan=plans)
             self._save_section_visual_settings(
                 task_id=task.id,
                 section_id=section.id,
@@ -1024,7 +1024,7 @@ class ScriptService:
 
         self.repository.update_script_task(
             task_id=task_id,
-            section_plan=self._json_dumps(normalized_sections),
+            section_plan=normalized_sections,
         )
         persisted_sections: list[ScriptSection] = []
         for section in normalized_sections:
@@ -2100,15 +2100,18 @@ class ScriptService:
         return {**self._section_to_payload(section), "page_plan": visual_context.get("page_plan") or []}
 
     @staticmethod
-    def _planned_section_payload(*, section_plan: str | None, section_no: int) -> dict:
-        """从任务保存的 section_plan JSON 中取回某个分段的原始规划内容。"""
+    def _planned_section_payload(*, section_plan: list[dict] | str | None, section_no: int) -> dict:
+        """从任务保存的 section_plan 中取回某个分段的原始规划内容。"""
 
         if not section_plan:
             return {}
-        try:
-            sections = json.loads(section_plan)
-        except json.JSONDecodeError:
-            return {}
+        if isinstance(section_plan, str):
+            try:
+                sections = json.loads(section_plan)
+            except json.JSONDecodeError:
+                return {}
+        else:
+            sections = section_plan
         if not isinstance(sections, list):
             return {}
         for section in sections:

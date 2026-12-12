@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 import hashlib
-import json
 import math
-import os
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Callable
 
@@ -27,6 +27,7 @@ from backend.models.comic import (
     ConsistencyEvaluationTrack,
     GenerationRun,
     OutlineCharacter,
+    StoredObject,
 )
 from backend.models.enums import (
     ConsistencyEvaluationStatus,
@@ -42,6 +43,8 @@ from backend.repositories.consistency_evaluation_repository import (
 )
 from backend.repositories.generation_repository import GenerationRepository
 from backend.services.task_runtime import RuntimeTaskType, running_task_registry
+from backend.storage.base import ObjectStorageError, ObjectStore
+from backend.storage.factory import get_object_store
 from backend.tools.comfyui_client import ComfyUIClient
 from backend.utils.json_utils import canonical_hash
 
@@ -63,7 +66,8 @@ class ConsistencyEvaluationService:
         self,
         repository: ConsistencyEvaluationRepository,
         *,
-        output_dir: str | Path = "outputs",
+        work_dir: str | Path | None = None,
+        store: ObjectStore | None = None,
         comfy_client: ComfyUIClient | None = None,
         runtime_probe: Callable[[], RuntimeReadiness] = probe_runtime,
         process_runner: ViStoryBenchProcessRunner | None = None,
@@ -72,7 +76,8 @@ class ConsistencyEvaluationService:
         self.session = repository.session
         self.comic_repository = ComicRepository(self.session)
         self.generation_repository = GenerationRepository(self.session)
-        self.output_dir = Path(output_dir)
+        self.work_dir = Path(work_dir) if work_dir is not None else get_settings().resolved_work_dir
+        self.store = store or get_object_store()
         self._comfy_client_override = comfy_client
         self.comfy_client = comfy_client or ComfyUIClient(
             get_settings().comfyui_base_url
@@ -207,15 +212,18 @@ class ConsistencyEvaluationService:
                 },
             )
             task = self.get_task(task.id)
-            manifest = json.loads(task.manifest_json)
+            manifest = deepcopy(task.manifest or {})
             attempt = int(time.time() * 1000)
             work_dir = (
-                self.output_dir
+                self.work_dir
                 / "consistency_evaluations"
                 / f"task-{task.id}"
                 / f"attempt-{attempt}"
             )
-            result = self.process_runner.run(manifest=manifest, work_dir=work_dir)
+            keys = self._manifest_object_keys(manifest)
+            with self.store.materialize(keys) as materialized:
+                runtime_manifest = self._bind_materialized_paths(manifest, materialized)
+                result = self.process_runner.run(manifest=runtime_manifest, work_dir=work_dir)
             if result.get("metric_version") != task.metric_version:
                 raise RuntimeError(
                     "ViStoryBench worker metric version does not match task snapshot"
@@ -223,7 +231,7 @@ class ConsistencyEvaluationService:
             result_by_candidate = {
                 int(item["candidate_index"]): item for item in result["tracks"]
             }
-            thresholds = json.loads(task.thresholds_json)
+            thresholds = dict(task.thresholds or {})
             for index, track in enumerate(task.tracks, start=1):
                 raw = result_by_candidate.get(track.candidate_index)
                 if raw is None:
@@ -257,6 +265,8 @@ class ConsistencyEvaluationService:
                         "comfyui": comfy_result,
                     },
                 )
+            # 评测成功后清理中间数据集目录；失败时保留目录便于排障。
+            shutil.rmtree(work_dir, ignore_errors=True)
             return self.repository.update_task(
                 task_id=task.id,
                 status=ConsistencyEvaluationStatus.SUCCEEDED,
@@ -380,24 +390,26 @@ class ConsistencyEvaluationService:
                 if image is None:
                     missing_pages.append(page.page_no)
                     continue
-                path = self._validate_local_image(
-                    image.local_path,
+                verified = self._validate_stored_image(
+                    image.stored_object,
                     expected_sha=image.sha256,
                     issue_prefix="generated",
                     identifier=image.id,
                     errors=errors,
                 )
-                if path is None:
+                if verified is None:
                     missing_pages.append(page.page_no)
                     continue
+                object_key, actual_sha = verified
                 images.append(
                     {
                         "page_id": page.id,
                         "page_no": page.page_no,
                         "image_id": image.id,
                         "generation_run_id": run.id,
-                        "path": str(path),
-                        "sha256": self._sha256_file(path),
+                        "object_id": image.object_id,
+                        "object_key": object_key,
+                        "sha256": actual_sha,
                     }
                 )
             if missing_pages:
@@ -455,19 +467,21 @@ class ConsistencyEvaluationService:
         for character_id, character in sorted(character_by_id.items()):
             references: list[dict[str, Any]] = []
             for asset in assets_by_character.get(character_id, []):
-                path = self._validate_local_image(
-                    asset.local_path,
+                verified = self._validate_stored_image(
+                    asset.stored_object,
                     expected_sha=asset.sha256,
                     issue_prefix="reference",
                     identifier=asset.id,
                     errors=errors,
                 )
-                if path is not None:
+                if verified is not None:
+                    object_key, actual_sha = verified
                     references.append(
                         {
                             "asset_id": asset.id,
-                            "path": str(path),
-                            "sha256": self._sha256_file(path),
+                            "object_id": asset.object_id,
+                            "object_key": object_key,
+                            "sha256": actual_sha,
                             "role": asset.role.value,
                             "version": asset.version,
                         }
@@ -677,39 +691,70 @@ class ConsistencyEvaluationService:
             None,
         )
 
-    def _validate_local_image(
+    @staticmethod
+    def _manifest_object_keys(manifest: dict[str, Any]) -> list[str]:
+        keys: list[str] = []
+        for track in manifest.get("tracks", []):
+            for item in track.get("images", []):
+                if item.get("object_key"):
+                    keys.append(str(item["object_key"]))
+        for character in manifest.get("characters", []):
+            for ref in character.get("references", []):
+                if ref.get("object_key"):
+                    keys.append(str(ref["object_key"]))
+        return list(dict.fromkeys(keys))
+
+    @staticmethod
+    def _bind_materialized_paths(
+        manifest: dict[str, Any],
+        materialized: dict[str, Path],
+    ) -> dict[str, Any]:
+        """仅在子进程执行期注入物化路径，数据库快照仍保持与本地路径无关。"""
+
+        runtime_manifest = deepcopy(manifest)
+        for track in runtime_manifest.get("tracks", []):
+            for item in track.get("images", []):
+                key = item.get("object_key")
+                if key:
+                    item["path"] = str(materialized[str(key)])
+        for character in runtime_manifest.get("characters", []):
+            for ref in character.get("references", []):
+                key = ref.get("object_key")
+                if key:
+                    ref["path"] = str(materialized[str(key)])
+        return runtime_manifest
+
+    def _validate_stored_image(
         self,
-        value: str | None,
+        stored_object: StoredObject | None,
         *,
         expected_sha: str | None,
         issue_prefix: str,
         identifier: int,
         errors: list[dict[str, Any]],
-    ) -> Path | None:
-        if not value:
+    ) -> tuple[str, str] | None:
+        if stored_object is None or not stored_object.key:
             errors.append(
                 self._issue(
                     f"consistency.{issue_prefix}_file_missing",
-                    "A required local image path is missing.",
+                    "A required stored image object is missing.",
                     id=identifier,
                 )
             )
             return None
-        path = Path(value)
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        path = path.resolve()
-        if not path.is_file():
+        try:
+            content = self.store.read_bytes(stored_object.key)
+        except (ObjectStorageError, OSError):
             errors.append(
                 self._issue(
                     f"consistency.{issue_prefix}_file_missing",
-                    "A required local image file does not exist.",
+                    "A required stored image object does not exist.",
                     id=identifier,
-                    path=str(path),
+                    object_id=stored_object.id,
                 )
             )
             return None
-        actual_sha = self._sha256_file(path)
+        actual_sha = hashlib.sha256(content).hexdigest()
         if expected_sha and actual_sha.lower() != expected_sha.lower():
             errors.append(
                 self._issue(
@@ -719,15 +764,7 @@ class ConsistencyEvaluationService:
                 )
             )
             return None
-        return path
-
-    @staticmethod
-    def _sha256_file(path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return stored_object.key, actual_sha
 
     @staticmethod
     def _vistorybench_tag(visual_type: str) -> str:

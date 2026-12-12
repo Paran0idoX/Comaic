@@ -42,7 +42,10 @@ assert '/api/references/generation-tasks/{task_id}/events' in paths
 assert '/api/references/generation-tasks/{task_id}/suspend' in paths
 assert '/api/references/generation-tasks/{task_id}/continue' in paths
 assert '/api/references/generation-tasks/{task_id}/candidate-sets/{candidate_index}/approve' in paths
-assert '/api/references/images/{image_id}/file' in paths
+assert '/api/objects/{object_id}/content' in paths
+assert '/api/references/images/{image_id}/file' not in paths
+assert '/api/visual-settings/assets/{asset_id}/file' not in paths
+assert '/api/image-generation/images/{image_id}/file' not in paths
 assert all(not path.startswith('/api/image-prompts') for path in paths)
 assert all(not path.startswith('/api/visual-bible') for path in paths)
 assert all(not path.startswith('/api/character-references') for path in paths)
@@ -52,6 +55,7 @@ async def smoke():
     async with app.router.lifespan_context(app):
         assert health() == {'status': 'ok'}
         inspector = inspect(get_engine())
+        assert 'stored_object' in inspector.get_table_names()
         assert 'model_profile' not in inspector.get_table_names()
         assert {'style_profile', 'continuity_compilation', 'continuity_event', 'visual_state_snapshot'}.isdisjoint(inspector.get_table_names())
         spec_columns = {item['name'] for item in inspector.get_columns('image_spec')}
@@ -64,7 +68,7 @@ async def smoke():
         evaluation_columns = {
             item['name'] for item in inspector.get_columns('consistency_evaluation_task')
         }
-        assert {'batch_task_id', 'source_hash', 'thresholds_json', 'metric_version'} <= evaluation_columns
+        assert {'batch_task_id', 'source_hash', 'thresholds', 'metric_version'} <= evaluation_columns
         reference_task_columns = {
             item['name'] for item in inspector.get_columns('reference_generation_task')
         }
@@ -72,8 +76,8 @@ async def smoke():
             'outline_character_id',
             'tool_preset_id',
             'candidate_count',
-            'prompt_snapshot_json',
-            'progress_json',
+            'prompt_snapshot',
+            'progress',
             'heartbeat_at',
             'approved_candidate_index',
         } <= reference_task_columns

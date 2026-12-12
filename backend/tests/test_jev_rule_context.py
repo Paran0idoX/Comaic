@@ -60,7 +60,7 @@ async def test_legacy_json_and_omitted_put_fields_preserve_choices(rules_app):
     app, sessions = rules_app
     legacy = [rule.model_dump(mode='json', exclude={'jev_context_sources'}) for rule in default_script_review_rules().rules]
     with sessions() as db:
-        db.add(AppSettings(id=1, script_review_rules_json=json.dumps(legacy))); db.commit()
+        db.add(AppSettings(id=1, script_review_rules=legacy)); db.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         config = (await client.get('/api/settings/script-review-rules')).json()
         assert config['context_options'] == [source.value for source in Source]

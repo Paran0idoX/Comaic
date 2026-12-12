@@ -1666,6 +1666,12 @@ export const messages = {
         batch_recovery_unavailable: '暂时无法确认原外部请求的状态，未重新提交。请检查生图服务和原请求历史后再继续。',
         batch_recovery_unsupported: '当前生图 Provider 不支持查询已提交请求，未重新提交。请人工核查原结果后另建批次。',
         batch_configuration_mismatch: '继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。',
+        tool_in_use: '该生图工具已被历史或运行中的生成任务引用，无法删除。',
+      },
+      storage: {
+        object_not_found: '图片对象不存在。',
+        invalid_image: '图片格式不受支持或文件已损坏，仅支持 PNG、JPEG、WebP。',
+        image_too_large: '图片文件超过 25 MB 上限。',
       },
       visual_settings: {
         config_not_found: '视觉配置不存在。',
@@ -3453,6 +3459,13 @@ export const messages = {
         batch_recovery_unsupported: 'This image provider cannot look up submitted requests. Nothing was resubmitted. Manually verify the original result, then start a new batch.',
         batch_configuration_mismatch:
           'The tool, mode, seed strategy, and candidate count cannot change while continuing a batch.',
+        tool_in_use:
+          'This image-generation tool is referenced by existing generation tasks and cannot be deleted.',
+      },
+      storage: {
+        object_not_found: 'Stored object not found.',
+        invalid_image: 'Unsupported or corrupted image file. Only PNG, JPEG, and WebP are supported.',
+        image_too_large: 'Image file exceeds the 25 MB size limit.',
       },
       visual_settings: {
         config_not_found: 'Visual configuration not found.',

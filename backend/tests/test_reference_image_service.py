@@ -1,5 +1,6 @@
 """通用参考图目录和任务使用内存数据库与模拟 Provider，覆盖原图和归属边界。"""
 
+from copy import deepcopy
 import asyncio
 import json
 
@@ -27,17 +28,17 @@ from backend.repositories.visual_settings_repository import VisualSettingsReposi
 from backend.services.references.catalog import CHARACTER_ROLES, ReferenceSubjectService, selected_task_roles
 from backend.services.references.generation_service import ReferenceGenerationService
 from backend.services.visual_settings_service import VisualSettingsService
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
 from backend.tests.test_reference_generation_service import FakeRenderer, _png_bytes, reference_fixture
 
 
 @pytest.fixture()
 def catalog_fixture(reference_fixture):
     fixture = reference_fixture
-    fixture["service"] = ReferenceGenerationService(ReferenceGenerationRepository(fixture["session"]),
-        output_dir=fixture["tmp_path"] / "outputs", asset_root=fixture["tmp_path"] / "visual-assets")
+    fixture["service"] = ReferenceGenerationService(ReferenceGenerationRepository(fixture["session"]))
     fixture["subjects"] = ReferenceSubjectService(ReferenceSubjectRepository(fixture["session"]))
-    fixture["assets"] = VisualSettingsService(VisualSettingsRepository(fixture["session"]),
-        asset_root=fixture["tmp_path"] / "visual-assets")
+    fixture["assets"] = VisualSettingsService(VisualSettingsRepository(fixture["session"]))
     return fixture
 
 
@@ -62,9 +63,9 @@ def _face(fixture, *, approve=True):
 def _sized_tool(fixture):
     payload = build_preset(comfy_base_url="http://127.0.0.1:8188", fixed_size=True)
     tool = fixture["tool"]
-    tool.workflow_json = payload["workflow_json"]
-    tool.bindings_json = json.dumps(payload["bindings"])
-    tool.capabilities_json = json.dumps(payload["capabilities"])
+    tool.workflow = json.loads(payload["workflow_json"])
+    tool.bindings = payload["bindings"]
+    tool.capabilities = payload["capabilities"]
     fixture["session"].commit()
     return tool
 
@@ -77,13 +78,13 @@ def test_sizes_are_per_role_and_compiled_with_square_face_reference(catalog_fixt
     assert reference_task_response(task).sizes == {
         "identity_face": {"width": 768, "height": 768}, "identity_full_body": {"width": 512, "height": 768}}
     for run in task.runs:
-        spec = json.loads(run.applied_spec_json)
+        spec = deepcopy(run.applied_spec)
         for item in spec["reference_inputs"]["items"]:
             item["renderer_name"] = "approved-square-face.png"
         preset = frozen_preset(fixture["tool"], spec)
-        compiled = WorkflowCompiler().compile(workflow=json.loads(preset.workflow_json), spec=spec,
-            seed=run.seed, capabilities=parse_capabilities(preset.capabilities_json),
-            bindings=parse_bindings(preset.bindings_json))
+        compiled = WorkflowCompiler().compile(workflow=preset.workflow, spec=spec,
+            seed=run.seed, capabilities=parse_capabilities(preset.capabilities),
+            bindings=parse_bindings(preset.bindings))
         expected = (768, 768) if run.role == VisualAssetRole.IDENTITY_FACE else (512, 768)
         assert (compiled.workflow["8"]["inputs"]["width"], compiled.workflow["8"]["inputs"]["height"]) == expected
         assert compiled.workflow["5"]["inputs"]["latent_image"] == ["8", 0]
@@ -107,7 +108,7 @@ def test_invalid_tool_blocks_unsized_reference_task_before_creation(catalog_fixt
     fixture = catalog_fixture
     tool = fixture["tool"] if provider == ImageGenerationProvider.COMFYUI else fixture["openai_tool"]
     if provider == ImageGenerationProvider.COMFYUI:
-        tool.bindings_json = '{"bindings":[{"source":"prompt.positive","node_id":"missing","input_name":"text"}]}'
+        tool.bindings = {"bindings": [{"source": "prompt.positive", "node_id": "missing", "input_name": "text"}]}
     else:
         tool.api_base_url = None
     fixture["session"].commit()
@@ -135,9 +136,9 @@ def test_custom_sizes_survive_pause_and_tool_change(catalog_fixture, monkeypatch
     monkeypatch.setattr(runtime_module, "backend_for_preset", lambda *a, **kw: renderer)
     asyncio.run(fixture["service"].run_task(task.id))
     assert fixture["service"].get_task(task.id).status == GenerationTaskStatus.SUSPENDED
-    workflow = json.loads(fixture["tool"].workflow_json)
+    workflow = deepcopy(fixture["tool"].workflow)
     workflow["8"]["inputs"].update(width=1024, height=1024)
-    fixture["tool"].workflow_json = json.dumps(workflow)
+    fixture["tool"].workflow = workflow
     fixture["session"].commit()
     fixture["service"].prepare_continue(task.id)
     asyncio.run(fixture["service"].run_task(task.id))
@@ -146,7 +147,7 @@ def test_custom_sizes_survive_pause_and_tool_change(catalog_fixture, monkeypatch
     assert len(renderer.submissions) == 2
     for spec, _ in renderer.submissions:
         assert (spec["render"]["width"], spec["render"]["height"]) == (640, 960)
-        assert json.loads(spec["renderer_config"]["workflow_json"])["8"]["inputs"]["width"] == 768
+        assert spec["renderer_config"]["workflow"]["8"]["inputs"]["width"] == 768
     assert [(image.width, image.height) for run in result.runs for image in run.images] == [(640, 960), (640, 960)]
 
 
@@ -171,11 +172,11 @@ def test_openai_size_is_frozen_and_cannot_be_overridden_by_tool_extra_body(catal
     import backend.services.renderer_backends as renderers
     fixture = catalog_fixture
     tool = _image_tool(fixture)
-    tool.extra_body_json = '{"size":"1024x1024"}'
+    tool.extra_body = {"size": "1024x1024"}
     fixture["session"].commit()
     task = _task(fixture, **_selection(fixture, tool_preset_id=tool.id,
         sizes={"identity_side": {"width": 640, "height": 960}}))
-    spec = json.loads(task.runs[0].applied_spec_json)
+    spec = deepcopy(task.runs[0].applied_spec)
     assert spec["renderer_config"]["size"] == "640x960"
     tool.size = "256x256"
     fixture["session"].commit()
@@ -218,10 +219,10 @@ def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypat
 
 def _image_tool(fixture, *, requires_canvas=False, capacity=3):
     tool = fixture["openai_tool"]
-    tool.capabilities_json = json.dumps({"features": ["txt2img", "img2img"],
+    tool.capabilities = {"features": ["txt2img", "img2img"],
         "reference_images": {"max_images": capacity, "label_format": "picture_N",
             "transport": "json_data_url", "edit_endpoint_path": "images/edits",
-            "requires_canvas": requires_canvas}})
+            "requires_canvas": requires_canvas}}
     fixture["session"].commit()
     return tool
 
@@ -262,16 +263,17 @@ def test_automatic_face_falls_back_for_text_tool_and_freezes_actual_images(catal
     assert preview["sources"] == []
     assert preview["warnings"] == ["reference.auto.text_only_tool"]
     text_task = _task(fixture, **selection)
-    assert json.loads(text_task.source_asset_ids_json) == []
-    assert json.loads(text_task.runs[0].applied_spec_json)["reference_plan"]["warnings"] == preview["warnings"]
+    assert text_task.source_asset_ids == []
+    assert text_task.runs[0].applied_spec["reference_plan"]["warnings"] == preview["warnings"]
     tool = _image_tool(fixture)
     selection["tool_preset_id"] = tool.id
     task = _task(fixture, **selection)
-    assert json.loads(task.source_asset_ids_json) == [face.id]
-    spec = json.loads(task.runs[0].applied_spec_json)
+    assert task.source_asset_ids == [face.id]
+    spec = task.runs[0].applied_spec
     assert spec["reference_inputs"]["items"][0]["asset_id"] == face.id
     assert spec["reference_inputs"]["items"][0]["label"] == "the image"
-    assert spec["reference_inputs"]["items"][0]["local_path"] == face.local_path
+    assert spec["reference_inputs"]["items"][0]["object_id"] == face.object_id
+    assert spec["reference_inputs"]["items"][0]["object_key"] == face.stored_object.key
     assert spec["reference_inputs"]["items"][0]["owner"]["key"] == "hero"
     assert spec["reference_inputs"]["items"][0]["purpose"] == "identity"
     assert fixture["character"].appearance not in spec["prompt"]["positive"]
@@ -288,10 +290,10 @@ def test_face_role_does_not_implicitly_copy_face_and_none_means_text_only(catalo
     task = _task(fixture, **_selection(fixture,
         (VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_BACK), tool_preset_id=tool.id))
     for run in task.runs:
-        inputs = json.loads(run.applied_spec_json)["reference_inputs"]["items"]
+        inputs = run.applied_spec["reference_inputs"]["items"]
         assert [item["asset_id"] for item in inputs] == ([] if run.role == VisualAssetRole.IDENTITY_FACE else [face.id])
     task = _task(fixture, **_selection(fixture, tool_preset_id=tool.id, source_mode=ReferenceSourceMode.NONE))
-    assert json.loads(task.source_asset_ids_json) == []
+    assert task.source_asset_ids == []
 
 
 def test_manual_inputs_reject_unapproved_foreign_and_unsupported_tool(catalog_fixture):
@@ -325,7 +327,7 @@ def test_canvas_must_be_explicit_and_all_inputs_must_fit(catalog_fixture):
         _task(fixture, **selection)
     assert exc.value.code == "reference.input.canvas_required"
     task = _task(fixture, **{**selection, "canvas_asset_id": face.id})
-    items = json.loads(task.runs[0].applied_spec_json)["reference_inputs"]["items"]
+    items = task.runs[0].applied_spec["reference_inputs"]["items"]
     assert len(items) == 1 and items[0]["purpose"] == "canvas"
     second = fixture["assets"].upload_asset(project_id=fixture["project"].id,
         entity_type=VisualEntityType.CHARACTER, entity_id=fixture["character"].id, entity_key=None,
@@ -427,7 +429,7 @@ def test_new_scene_reference_uses_only_fixed_entry_and_rejects_version_scope(cat
     fixture["session"].add_all([task, scene]); fixture["session"].commit()
     version = fixture["assets"].create_scene_version(project_id=fixture["project"].id, script_scene_id=scene.id,
         landmarks=["steel shelving"], lighting_state={"lamp": "warm"}, object_states={"door": "open"})
-    assert json.loads(version.lighting_state_json) == json.loads(version.object_states_json) == {}
+    assert version.lighting_state == version.object_states == {}
     selection = _selection(fixture, (VisualAssetRole.SCENE_MASTER,), entity_type=VisualEntityType.SCENE,
         entity_id=None, reference_subject_id=subject.id)
     preview = fixture["service"].preview_reference_prompts(**selection)
@@ -441,7 +443,7 @@ def test_new_scene_reference_uses_only_fixed_entry_and_rejects_version_scope(cat
     assert len(fixture["agent_calls"]) == before_calls
     generated = _task(fixture, **selection)
     assert generated.entity_id is None and generated.reference_subject_id == subject.id
-    assert "scene_version" not in json.loads(generated.subject_snapshot_json)
+    assert "scene_version" not in generated.subject_snapshot
     with pytest.raises(AppError, match="reference.owner_invalid"):
         fixture["service"].preview_reference_prompts(**{**selection, "entity_id": version.id})
     with pytest.raises(AppError, match="reference.owner_invalid"):
@@ -470,7 +472,7 @@ def test_resume_uses_frozen_face_tool_seed_and_only_missing_run(catalog_fixture,
     face = _face(fixture)
     tool = _image_tool(fixture)
     task = _task(fixture, **_selection(fixture, tool_preset_id=tool.id))
-    snapshots = {run.id: json.loads(run.applied_spec_json) for run in task.runs}
+    snapshots = {run.id: deepcopy(run.applied_spec) for run in task.runs}
     seeds = {run.id: run.seed for run in task.runs}
     def pause(wait_call):
         if wait_call == 1:
@@ -480,9 +482,9 @@ def test_resume_uses_frozen_face_tool_seed_and_only_missing_run(catalog_fixture,
     assert asyncio.run(fixture["service"].run_task(task.id)).status == GenerationTaskStatus.SUSPENDED
     _face(fixture)
     tool.model = "changed-model"
-    tool.capabilities_json = '{"features":["txt2img"]}'
+    tool.capabilities = {"features": ["txt2img"]}
     tool.provider = ImageGenerationProvider.COMFYUI
-    tool.workflow_json = "{}"
+    tool.workflow = {}
     fixture["session"].commit()
     fixture["service"].prepare_continue(task.id)
     second = FakeRenderer()
@@ -507,7 +509,7 @@ def test_resume_uses_frozen_face_tool_seed_and_only_missing_run(catalog_fixture,
 def test_selected_outfit_and_promotion_validate_same_character_owner(catalog_fixture):
     fixture = catalog_fixture
     outfit = OutfitVariant(project_id=fixture["project"].id, outline_character_id=fixture["character"].id,
-        key="coat", version=1, name="Red coat", garment_components_json='["red coat"]', status=ApprovalStatus.APPROVED)
+        key="coat", version=1, name="Red coat", garment_components=["red coat"], status=ApprovalStatus.APPROVED)
     fixture["session"].add(outfit)
     fixture["session"].commit()
     selection = _selection(fixture, outfit_variant_id=outfit.id)
@@ -517,9 +519,14 @@ def test_selected_outfit_and_promotion_validate_same_character_owner(catalog_fix
         fixture["service"].preview_reference_prompts(**selection)
     assert exc.value.code == "reference.outfit_invalid"
     page = ComicPage(project_id=fixture["project"].id, page_no=1)
-    source = fixture["tmp_path"] / "comic.png"
-    source.write_bytes(_png_bytes())
-    image = ComicImage(page=page, local_path=str(source))
+    ingested = ImageIngestService(fixture["session"], get_object_store()).ingest(_png_bytes())
+    image = ComicImage(
+        page=page,
+        object_id=ingested.stored_object.id,
+        sha256=ingested.sha256,
+        width=ingested.width,
+        height=ingested.height,
+    )
     fixture["session"].add(image)
     fixture["session"].commit()
     subject = fixture["subjects"].create(project_id=fixture["project"].id, entity_type=VisualEntityType.PROP, name="Compass")
@@ -588,8 +595,8 @@ def test_reference_batch_creates_independent_pending_tasks_with_frozen_inputs(ca
     assert [len(task.runs) for task in tasks] == [4, 2, 2]
     assert all(task.status == GenerationTaskStatus.PENDING for task in tasks)
     for task in tasks:
-        assert json.loads(task.subject_snapshot_json)["name"]
-        assert all(json.loads(run.applied_spec_json)["reference_target"]["category"] == task.entity_type.value for run in task.runs)
+        assert task.subject_snapshot["name"]
+        assert all(run.applied_spec["reference_target"]["category"] == task.entity_type.value for run in task.runs)
     assert len({task.id for task in tasks}) == 3
 
 
@@ -597,7 +604,7 @@ def _outfit_batch_items(fixture):
     """同人物的两个合成造型和一组共用脸图，所有模型输出均使用测试替身。"""
     outfits = [OutfitVariant(project_id=fixture["project"].id, outline_character_id=fixture["character"].id,
         key=f"look-{index}", version=1, name=f"Look {index}",
-        garment_components_json=json.dumps([clothing]), status=ApprovalStatus.APPROVED)
+        garment_components=[clothing], status=ApprovalStatus.APPROVED)
         for index, clothing in enumerate(("red coat", "green raincoat"))]
     fixture["session"].add_all(outfits); fixture["session"].commit()
     selections = [_selection(fixture, roles=[VisualAssetRole.IDENTITY_FACE], source_mode=ReferenceSourceMode.NONE),
@@ -619,8 +626,8 @@ def test_multi_outfit_batch_freezes_correct_prompts_and_approves_each_scope_inde
     assert [len(task.runs) for task in tasks] == [2, 4, 4]
     assert "red coat" in tasks[1].runs[0].positive_prompt
     assert "green raincoat" in tasks[2].runs[0].positive_prompt
-    frozen = [task.runs[0].applied_spec_json for task in tasks]
-    outfits[0].garment_components_json = '["white shirt"]'
+    frozen = [deepcopy(task.runs[0].applied_spec) for task in tasks]
+    outfits[0].garment_components = ["white shirt"]
     fixture["session"].commit()
     renderer = FakeRenderer()
     monkeypatch.setattr(runtime_module, "backend_for_preset", lambda *args, **kwargs: renderer)
@@ -628,7 +635,7 @@ def test_multi_outfit_batch_freezes_correct_prompts_and_approves_each_scope_inde
     for task in tasks:
         result = asyncio.run(fixture["service"].run_task(task.id))
         assert result.status == GenerationTaskStatus.SUCCEEDED
-        assert result.runs[0].applied_spec_json == frozen[tasks.index(task)]
+        assert result.runs[0].applied_spec == frozen[tasks.index(task)]
         approved.append(fixture["service"].approve_image(result.runs[0].images[0].id))
     assert all(asset.status == ApprovalStatus.APPROVED for asset in approved)
     assert [asset.outfit_variant_id for asset in approved] == [None, outfits[0].id, outfits[1].id]

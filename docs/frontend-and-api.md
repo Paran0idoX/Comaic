@@ -26,6 +26,7 @@ frontend/src/
 ## 2. API 与错误响应契约
 
 - 所有后端业务路由挂载在 `/api/*` 前缀下，开发环境由 Vite 代理（`5173 -> 8000`）转发；健康检查为 `/health`。
+- **统一二进制对象访问**：所有图片资源（漫画候选图、视觉资产、参考生成图）统一返回 `object_id` 与 `object_url`（`/api/objects/{object_id}/content`），由 [`backend/api/objects.py`](../backend/api/objects.py) 统一流式返回（含 `X-Content-Type-Options: nosniff` 与长缓存头）或 `307` 跳转到预签名地址；旧的按业务域拆分的 `/file` 接口与响应里的 `local_path` / `image_url` 字段均已移除。详见 [`docs/storage.md`](./storage.md)。
 - **HTTP 错误结构**：后端 API 层通过 `backend/i18n/errors.py` 的 `http_exception()` 及 [`backend/main.py`](../backend/main.py) 的全局中间件/校验处理器，统一返回：
   ```json
   {

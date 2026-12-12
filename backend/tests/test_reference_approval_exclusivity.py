@@ -42,7 +42,7 @@ def test_character_each_view_replaces_only_its_own_confirmed_image(catalog_fixtu
     assert all(image.status == ApprovalStatus.APPROVED for image in images if image is not old)
     fixture["assets"].set_asset_status(asset_id=old.id, status=ApprovalStatus.APPROVED)
     assert candidate.status == ApprovalStatus.DRAFT and old.status == ApprovalStatus.APPROVED
-    assert old.local_path and old.version < candidate.version
+    assert old.object_id and old.version < candidate.version
 
 
 @pytest.mark.parametrize("role", [VisualAssetRole.IDENTITY_FULL_BODY, VisualAssetRole.IDENTITY_SIDE, VisualAssetRole.IDENTITY_BACK])

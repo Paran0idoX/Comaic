@@ -362,15 +362,23 @@ class WorkflowCompiler:
         return None
 
 
-def parse_capabilities(value: str) -> WorkflowCapabilities:
+def parse_capabilities(value: str | dict[str, Any] | None) -> WorkflowCapabilities:
     try:
+        if value is None:
+            return WorkflowCapabilities()
+        if isinstance(value, dict):
+            return WorkflowCapabilities.model_validate(value)
         return WorkflowCapabilities.model_validate_json(value)
     except Exception as exc:
         raise ValueError(f"Workflow capabilities JSON is invalid: {exc}") from exc
 
 
-def parse_bindings(value: str) -> WorkflowBindings:
+def parse_bindings(value: str | dict[str, Any] | None) -> WorkflowBindings:
     try:
+        if value is None:
+            return WorkflowBindings()
+        if isinstance(value, dict):
+            return WorkflowBindings.model_validate(value)
         return WorkflowBindings.model_validate_json(value)
     except Exception as exc:
         raise ValueError(f"Workflow bindings JSON is invalid: {exc}") from exc

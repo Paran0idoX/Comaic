@@ -1,8 +1,6 @@
-from pathlib import Path
 import json
 
 from fastapi import APIRouter, Depends, Request, Response, status
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
@@ -29,6 +27,7 @@ from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_generation_service import ImageGenerationService
 from backend.services.image_spec_service import ImageSpecService
+from backend.storage import object_url
 
 
 router = APIRouter(prefix="/api/image-generation", tags=["image-generation"])
@@ -44,10 +43,14 @@ def tool_to_response(preset: ImageGenerationToolPreset) -> ImageGenerationToolPr
         prompt_type=preset.prompt_type,
         description=preset.description,
         is_default=preset.is_default,
-        capabilities=json.loads(preset.capabilities_json),
-        bindings=json.loads(preset.bindings_json),
+        capabilities=preset.capabilities or {"features": ["txt2img"], "limits": {}},
+        bindings=preset.bindings or {"schema_version": 1, "bindings": []},
         comfy_base_url=preset.comfy_base_url,
-        workflow_json=preset.workflow_json,
+        workflow_json=(
+            json.dumps(preset.workflow, ensure_ascii=False)
+            if preset.workflow is not None
+            else None
+        ),
         api_base_url=preset.api_base_url,
         endpoint_path=preset.endpoint_path,
         api_key=preset.api_key,
@@ -56,7 +59,11 @@ def tool_to_response(preset: ImageGenerationToolPreset) -> ImageGenerationToolPr
         response_format=preset.response_format,
         seed_field_name=preset.seed_field_name,
         negative_prompt_field_name=preset.negative_prompt_field_name,
-        extra_body_json=preset.extra_body_json,
+        extra_body_json=(
+            json.dumps(preset.extra_body, ensure_ascii=False)
+            if preset.extra_body is not None
+            else None
+        ),
         created_at=preset.created_at,
         updated_at=preset.updated_at,
     )
@@ -70,8 +77,8 @@ def image_to_response(image: ComicImage) -> ComicImageResponse:
         page_id=image.page_id,
         generation_run_id=image.generation_run_id,
         artifact_index=image.artifact_index,
-        image_url=f"/api/image-generation/images/{image.id}/file",
-        local_path=image.local_path,
+        object_id=image.object_id,
+        object_url=object_url(image.object_id) or "",
         seed=image.seed,
         workflow_name=image.workflow_name,
         prompt=image.prompt,
@@ -125,7 +132,7 @@ def page_to_response(
             spec.context_hash != current_context_hash
             or spec.source_hash != ImageSpecService(ImageSpecRepository(repo.session)).current_image_spec_source_hash(spec)
         )),
-        spec_warnings=json.loads(spec.warnings_json) if spec else [],
+        spec_warnings=list(spec.warnings or []) if spec else [],
         completed_candidates=completed_candidates,
         images=[image_to_response(image) for image in images],
     )
@@ -174,12 +181,12 @@ def run_to_response(run: GenerationRun) -> GenerationRunResponse:
         seed_strategy=run.seed_strategy.value,
         status=run.status.value,
         external_request_id=run.external_request_id,
-        workflow=json.loads(run.workflow_json) if run.workflow_json else None,
+        workflow=run.workflow,
         workflow_hash=run.workflow_hash,
-        bindings=json.loads(run.bindings_json),
-        resolved_assets=json.loads(run.resolved_assets_json),
-        degradations=json.loads(run.degradation_json),
-        applied_spec=json.loads(run.applied_spec_json),
+        bindings=run.bindings or {"schema_version": 1, "bindings": []},
+        resolved_assets=list(run.resolved_assets or []),
+        degradations=list(run.degradations or []),
+        applied_spec=run.applied_spec or {},
         error_code=run.error_code,
         error_message=run.error_message,
         created_at=run.created_at,
@@ -208,7 +215,7 @@ def create_tool(
     service = ImageGenerationService(ComicRepository(db_session))
     try:
         preset = service.create_tool_preset(**request.model_dump())
-    except ValueError as exc:
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return tool_to_response(preset)
 
@@ -225,7 +232,7 @@ def update_tool(
     service = ImageGenerationService(ComicRepository(db_session))
     try:
         preset = service.update_tool_preset(preset_id=tool_id, **request.model_dump())
-    except ValueError as exc:
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return tool_to_response(preset)
 
@@ -241,7 +248,7 @@ def delete_tool(
     service = ImageGenerationService(ComicRepository(db_session))
     try:
         service.delete_tool_preset(tool_id)
-    except ValueError as exc:
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -462,29 +469,6 @@ def select_image(
     except ValueError as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return page_to_response(page, repo)
-
-
-@router.get("/images/{image_id}/file")
-def get_image_file(
-    image_id: int,
-    http_request: Request,
-    db_session: Session = Depends(get_session),
-) -> FileResponse:
-    """读取本地 outputs 中的生成图片文件。"""
-
-    image = db_session.get(ComicImage, image_id)
-    if image is None or not image.local_path:
-        raise http_exception(
-            AppError("image_generation.file_not_found", status_code=404),
-            request_locale(http_request),
-        )
-    local_path = Path(image.local_path)
-    if not local_path.exists():
-        raise http_exception(
-            AppError("image_generation.file_not_found", status_code=404),
-            request_locale(http_request),
-        )
-    return FileResponse(local_path)
 
 
 @router.get("/runs/{run_id}", response_model=GenerationRunResponse)

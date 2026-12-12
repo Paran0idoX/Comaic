@@ -1,6 +1,6 @@
 """漫画出图仅消费已准备的提示词，不触发镜头规划或语言转换。"""
 
-import json
+from copy import deepcopy
 
 import pytest
 from pydantic import ValidationError
@@ -48,7 +48,7 @@ async def test_missing_or_stale_prompts_fail_before_upload_without_model_calls(t
 @pytest.mark.asyncio
 async def test_prepared_subset_generates_without_modifying_any_prompt(tmp_path, monkeypatch):
     session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    before = {spec.id: spec.spec_json for spec in session.scalars(select(ImageSpec))}
+    before = {spec.id: deepcopy(spec.spec) for spec in session.scalars(select(ImageSpec))}
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
     events = [item async for item in service.stream_generate_for_script_task(
         task_id=task.id, tool_preset_id=preset.id,
@@ -56,7 +56,7 @@ async def test_prepared_subset_generates_without_modifying_any_prompt(tmp_path, 
     )]
     assert not any(event.startswith("preparation_") for event, _ in events)
     assert len(client.queued) == 1
-    assert {spec.id: spec.spec_json for spec in session.scalars(select(ImageSpec))} == before
+    assert {spec.id: spec.spec for spec in session.scalars(select(ImageSpec))} == before
     session.close()
 
 
@@ -70,7 +70,7 @@ async def test_page_response_marks_existing_outdated_prompts_without_preparing(t
     assert response.latest_spec_id is not None
     assert not response.spec_stale
     spec = session.get(ImageSpec, response.latest_spec_id)
-    before = spec.spec_json
+    before = deepcopy(spec.spec)
     if change == "script":
         pages[1].summary += " Changed script."
     else:
@@ -80,7 +80,7 @@ async def test_page_response_marks_existing_outdated_prompts_without_preparing(t
     hashes = spec_service.current_page_context_hashes(task.id)
     response = page_to_response(pages[1], service.repository, current_context_hash=hashes[pages[1].id])
     assert response.spec_stale
-    assert spec.spec_json == before
+    assert spec.spec == before
     assert client.queued == client.uploads == []
     session.close()
 
@@ -120,22 +120,22 @@ def test_comic_size_request_defaults_and_validation():
 async def test_requested_comic_size_is_applied_and_frozen(tmp_path, monkeypatch, single_page):
     """单页和批量都应用本次宽高，不能改写已准备的模型无关规格。"""
     session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    before = {spec.id: spec.spec_json for spec in session.scalars(select(ImageSpec))}
-    workflow, bindings = json.loads(preset.workflow_json), json.loads(preset.bindings_json)
+    before = {spec.id: deepcopy(spec.spec) for spec in session.scalars(select(ImageSpec))}
+    workflow, bindings = deepcopy(preset.workflow), deepcopy(preset.bindings)
     workflow["7"] = {"inputs": {"width": 1024, "height": 1536}}
     bindings["bindings"].extend([
         {"source": "render.width", "node_id": "7", "input_name": "width"},
         {"source": "render.height", "node_id": "7", "input_name": "height"},
     ])
-    preset.workflow_json, preset.bindings_json = json.dumps(workflow), json.dumps(bindings)
+    preset.workflow, preset.bindings = workflow, bindings
     session.commit()
     kwargs = dict(tool_preset_id=preset.id, width=768, height=1024)
     stream = service.stream_generate_for_page(page_id=pages[1].id, **kwargs) if single_page else service.stream_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **kwargs)
     events = [item async for item in stream]
     assert events[-1][0] == "done"
     assert client.queued[0]["7"]["inputs"] == {"width": 768, "height": 1024}
-    batch = session.scalar(select(GenerationTask).where(GenerationTask.input_snapshot_json.is_not(None)))
-    frozen = json.loads(batch.input_snapshot_json)["pages"][str(pages[1].id)]["spec"]
+    batch = session.scalar(select(GenerationTask).where(GenerationTask.input_snapshot.is_not(None)))
+    frozen = batch.input_snapshot["pages"][str(pages[1].id)]["spec"]
     assert frozen["render"] == {"width": 768, "height": 1024}
-    assert {spec.id: spec.spec_json for spec in session.scalars(select(ImageSpec))} == before
+    assert {spec.id: spec.spec for spec in session.scalars(select(ImageSpec))} == before
     session.close()

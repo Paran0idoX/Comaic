@@ -1,17 +1,11 @@
-from io import BytesIO
-import hashlib
 from dataclasses import dataclass
-from pathlib import Path
+import hashlib
 import re
 from typing import Any
-from uuid import uuid4
-
-from PIL import Image, UnidentifiedImageError
 
 from backend.i18n.errors import AppError
 from backend.models.comic import (
     OutfitVariant,
-    ReferenceSubject,
     SceneVisualVersion,
     ScriptCharacter,
     ScriptScene,
@@ -25,16 +19,15 @@ from backend.models.enums import (
     VisualAssetStorageKind,
     VisualEntityType,
 )
+from backend.models.time import utc_now
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
+from backend.storage.base import ObjectStore
+from backend.storage.factory import get_object_store
+from backend.storage.ingest import ImageIngestService, MAX_IMAGE_BYTES
 from backend.utils.json_utils import canonical_json
 
 
-MAX_ASSET_BYTES = 25 * 1024 * 1024
-IMAGE_FORMATS = {
-    "PNG": ("image/png", ".png"),
-    "JPEG": ("image/jpeg", ".jpg"),
-    "WEBP": ("image/webp", ".webp"),
-}
+MAX_ASSET_BYTES = MAX_IMAGE_BYTES
 ALLOWED_ASSET_ROLES = {
     VisualEntityType.CHARACTER: {
         VisualAssetRole.IDENTITY_FACE,
@@ -121,10 +114,10 @@ class VisualSettingsService:
         self,
         repository: VisualSettingsRepository,
         *,
-        asset_root: str | Path = "data/visual-assets",
+        store: ObjectStore | None = None,
     ):
         self.repository = repository
-        self.asset_root = Path(asset_root)
+        self.store = store or get_object_store()
 
     def derive_script_visual_drafts(
         self,
@@ -215,15 +208,13 @@ class VisualSettingsService:
                         character.name or outline_character.name,
                         clothing or accessories or color_palette,
                     ),
-                    garment_components_json=canonical_json(
-                        outfit_content["garment_components"]
-                    ),
-                    layer_order_json=canonical_json(outfit_content["layer_order"]),
-                    colors_json=canonical_json(outfit_content["colors"]),
-                    materials_json=canonical_json(outfit_content["materials"]),
-                    patterns_json=canonical_json(outfit_content["patterns"]),
-                    accessories_json=canonical_json(outfit_content["accessories"]),
-                    trigger_tokens_json=canonical_json(outfit_content["trigger_tokens"]),
+                    garment_components=outfit_content["garment_components"],
+                    layer_order=outfit_content["layer_order"],
+                    colors=outfit_content["colors"],
+                    materials=outfit_content["materials"],
+                    patterns=outfit_content["patterns"],
+                    accessories=outfit_content["accessories"],
+                    trigger_tokens=outfit_content["trigger_tokens"],
                     negative_constraints=negative_constraints,
                     status=ApprovalStatus.DRAFT,
                 )
@@ -254,13 +245,9 @@ class VisualSettingsService:
                 "color_palette": self._text_list(scene.color_palette),
                 "lighting_state": {},
             }
-            serialized = {
-                f"{field_name}_json": canonical_json(value)
-                for field_name, value in scene_content.items()
-            }
             version = self.repository.get_scene_version_by_content(
                 script_scene_id=scene.id,
-                **serialized,
+                **scene_content,
             )
             if version is not None and version.status in (ApprovalStatus.DELETED, ApprovalStatus.ARCHIVED):
                 continue
@@ -269,7 +256,7 @@ class VisualSettingsService:
                     project_id=project_id,
                     script_scene_id=scene.id,
                     version=self.repository.next_scene_version(scene.id),
-                    **serialized,
+                    **scene_content,
                     status=ApprovalStatus.DRAFT,
                 )
                 summary.created_scenes += 1
@@ -432,13 +419,13 @@ class VisualSettingsService:
                 key=normalized_key,
             ),
             name=self._required(name, "Outfit name"),
-            garment_components_json=canonical_json(garment_components or []),
-            layer_order_json=canonical_json(layer_order or []),
-            colors_json=canonical_json(colors or []),
-            materials_json=canonical_json(materials or []),
-            patterns_json=canonical_json(patterns or []),
-            accessories_json=canonical_json(accessories or []),
-            trigger_tokens_json=canonical_json(trigger_tokens or []),
+            garment_components=list(garment_components or []),
+            layer_order=list(layer_order or []),
+            colors=list(colors or []),
+            materials=list(materials or []),
+            patterns=list(patterns or []),
+            accessories=list(accessories or []),
+            trigger_tokens=list(trigger_tokens or []),
             negative_constraints=negative_constraints.strip(),
             status=ApprovalStatus.DRAFT,
         )
@@ -469,12 +456,12 @@ class VisualSettingsService:
             project_id=project_id,
             script_scene_id=script_scene_id,
             version=self.repository.next_scene_version(script_scene_id),
-            landmarks_json=canonical_json(landmarks or []),
-            spatial_relations_json=canonical_json(spatial_relations or {}),
-            camera_presets_json=canonical_json(camera_presets or []),
-            object_states_json=canonical_json(object_states or {}),
-            color_palette_json=canonical_json(color_palette or []),
-            lighting_state_json=canonical_json(lighting_state or {}),
+            landmarks=list(landmarks or []),
+            spatial_relations=dict(spatial_relations or {}),
+            camera_presets=list(camera_presets or []),
+            object_states=dict(object_states or {}),
+            color_palette=list(color_palette or []),
+            lighting_state=dict(lighting_state or {}),
             status=ApprovalStatus.DRAFT,
         )
 
@@ -638,15 +625,7 @@ class VisualSettingsService:
             mask_asset_id=mask_asset_id,
             require_approved=approve,
         )
-        mime_type, suffix, width, height = self._validate_image(content)
-        digest = hashlib.sha256(content).hexdigest()
-        directory = self.asset_root / f"project_{project_id}"
-        directory.mkdir(parents=True, exist_ok=True)
-        destination = directory / f"{digest}{suffix}"
-        if not destination.exists():
-            temporary = directory / f".{digest}.{uuid4().hex}.tmp"
-            temporary.write_bytes(content)
-            temporary.replace(destination)
+        ingested = ImageIngestService(self.repository.session, self.store).ingest(content)
         version = self.repository.next_asset_version(
             project_id=project_id,
             entity_type=entity_type,
@@ -655,8 +634,6 @@ class VisualSettingsService:
             role=role,
         )
         status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
-        from backend.models.time import utc_now
-
         return self.repository.create_asset(
             project_id=project_id,
             entity_type=entity_type,
@@ -666,13 +643,90 @@ class VisualSettingsService:
             storage_kind=VisualAssetStorageKind.LOCAL_FILE,
             source=source,
             version=version,
-            local_path=str(destination),
+            object_id=ingested.stored_object.id,
+            mime_type=ingested.content_type,
+            sha256=ingested.sha256,
+            width=ingested.width,
+            height=ingested.height,
+            source_image_id=source_image_id,
+            crop_metadata=crop_metadata or {},
+            mask_asset_id=mask_asset_id,
+            status=status,
+            approved_at=utc_now() if approve else None,
+            commit=commit,
+            reference_subject_id=reference_subject_id,
+            outfit_variant_id=outfit_variant_id,
+        )
+
+    def create_asset_from_object(
+        self,
+        *,
+        project_id: int,
+        entity_type: VisualEntityType,
+        entity_id: int | None,
+        entity_key: str | None,
+        role: VisualAssetRole,
+        object_id: int,
+        mime_type: str | None,
+        sha256: str | None,
+        width: int | None,
+        height: int | None,
+        source: VisualAssetSource,
+        source_image_id: int | None = None,
+        crop_metadata: dict[str, Any] | None = None,
+        mask_asset_id: int | None = None,
+        approve: bool = False,
+        commit: bool = True,
+        reference_subject_id: int | None = None,
+        outfit_variant_id: int | None = None,
+    ) -> VisualAsset:
+        """复用已入库的内容寻址对象创建视觉资产，不重复复制二进制内容。"""
+
+        entity_key = self._reference_owner_key(
+            project_id,
+            entity_type,
+            entity_id,
+            entity_key,
+            reference_subject_id,
+            outfit_variant_id,
+        )
+        self._validate_asset_owner(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_key=entity_key,
+            role=role,
+            reference_subject_id=reference_subject_id,
+        )
+        self._validate_mask_asset(
+            project_id=project_id,
+            mask_asset_id=mask_asset_id,
+            require_approved=approve,
+        )
+        version = self.repository.next_asset_version(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_key=self._optional(entity_key),
+            role=role,
+        )
+        status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
+        return self.repository.create_asset(
+            project_id=project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_key=self._optional(entity_key),
+            role=role,
+            storage_kind=VisualAssetStorageKind.LOCAL_FILE,
+            source=source,
+            version=version,
+            object_id=object_id,
             mime_type=mime_type,
-            sha256=digest,
+            sha256=sha256,
             width=width,
             height=height,
             source_image_id=source_image_id,
-            crop_metadata_json=canonical_json(crop_metadata or {}),
+            crop_metadata=crop_metadata or {},
             mask_asset_id=mask_asset_id,
             status=status,
             approved_at=utc_now() if approve else None,
@@ -746,18 +800,19 @@ class VisualSettingsService:
         outfit_variant_id: int | None = None,
     ) -> VisualAsset:
         image = self.repository.get_comic_image(image_id)
-        if image is None or not image.local_path:
+        if image is None or image.stored_object is None or not self.store.exists(image.stored_object.key):
             raise ValueError(f"ComicImage file not found: {image_id}")
-        path = Path(image.local_path)
-        if not path.is_file():
-            raise ValueError(f"ComicImage file not found: {image_id}")
-        return self.upload_asset(
+        return self.create_asset_from_object(
             project_id=image.page.project_id,
             entity_type=entity_type,
             entity_id=entity_id,
             entity_key=entity_key,
             role=role,
-            content=path.read_bytes(),
+            object_id=image.object_id,
+            mime_type=image.stored_object.content_type,
+            sha256=image.sha256 or image.stored_object.sha256,
+            width=image.width,
+            height=image.height,
             source=VisualAssetSource.GENERATED_IMAGE,
             source_image_id=image.id,
             approve=approve,
@@ -776,16 +831,6 @@ class VisualSettingsService:
                 require_approved=True,
             )
         return self.repository.set_asset_approval_status(asset, status, commit=commit)
-
-    def asset_file(self, asset_id: int) -> tuple[Path, str | None]:
-        asset = self.repository.get_asset(asset_id)
-        if asset is None or not asset.local_path:
-            raise ValueError(f"VisualAsset file not found: {asset_id}")
-        path = Path(asset.local_path).resolve()
-        root = self.asset_root.resolve()
-        if root not in path.parents or not path.is_file():
-            raise ValueError(f"VisualAsset file not found: {asset_id}")
-        return path, asset.mime_type
 
     # Validation --------------------------------------------------------
     def _reference_owner_key(self, project_id, entity_type, entity_id, entity_key,
@@ -883,25 +928,6 @@ class VisualSettingsService:
                 f"Approved mask VisualAsset not found for project {project_id}: "
                 f"{mask_asset_id}"
             )
-
-    @staticmethod
-    def _validate_image(content: bytes) -> tuple[str, str, int, int]:
-        if not content:
-            raise ValueError("Visual asset image cannot be empty.")
-        if len(content) > MAX_ASSET_BYTES:
-            raise ValueError("Visual asset image exceeds the 25 MB limit.")
-        try:
-            with Image.open(BytesIO(content)) as image:
-                image.verify()
-            with Image.open(BytesIO(content)) as image:
-                image_format = str(image.format or "").upper()
-                width, height = image.size
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise ValueError("Visual asset must be a valid PNG, JPEG, or WebP image.") from exc
-        if image_format not in IMAGE_FORMATS:
-            raise ValueError("Visual asset must be a PNG, JPEG, or WebP image.")
-        mime_type, suffix = IMAGE_FORMATS[image_format]
-        return mime_type, suffix, width, height
 
     @staticmethod
     def _required(value: str, field_name: str) -> str:

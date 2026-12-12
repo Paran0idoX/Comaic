@@ -28,7 +28,8 @@ export type ReferencePromptPair = {
 export type ReferenceImage = {
   id: number
   artifact_index: number
-  image_url: string
+  object_id: number
+  object_url: string
   sha256: string
   width: number | null
   height: number | null

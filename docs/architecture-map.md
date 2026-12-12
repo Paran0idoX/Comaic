@@ -9,8 +9,9 @@ Comaic/
 ├── backend/                  # FastAPI + LangChain + SQLAlchemy + Alembic
 │   ├── main.py               # 应用入口：lifespan、异常中间件、路由挂载、/health
 │   ├── config.py             # pydantic-settings 集中配置（不依赖 CWD）
-│   ├── db/                   # ORM Base、方言隔离 Engine、get_session/session_scope 与 Checkpointer 工厂
-│   ├── api/                  # FastAPI 路由（10 个模块）及 schemas/ Pydantic 模型
+│   ├── db/                   # ORM Base、方言隔离 Engine、JSONType、get_session/session_scope 与 Checkpointer 工厂
+│   ├── storage/              # ObjectStore 协议、Local/InMemory 实现、ImageIngestService 与孤儿 GC
+│   ├── api/                  # FastAPI 路由（11 个模块，含 objects.py）及 schemas/ Pydantic 模型
 │   ├── agents/               # 单一智能任务 Agent 与 structured_output 重试封装
 │   ├── services/             # 业务编排、状态流转、编译器与后台 Runtime
 │   ├── repositories/         # 数据库 CRUD（不调 LLM / ComfyUI）
@@ -30,8 +31,7 @@ Comaic/
 ├── docs/                     # 面向开发与 AI Agent 的专题工程文档
 ├── workflows/                # 可选 ComfyUI workflow_api.json 示例与说明
 ├── third_party/vistorybench/ # 固定 commit 的 ViStoryBench submodule
-├── data/                     # 本地 SQLite 与模型权重（已忽略，不提交）
-├── outputs/                  # 本地生成图片（已忽略，不提交）
+├── data/                     # 本地 SQLite、对象存储（data/objects/）、工作目录（data/work/）与模型权重（已忽略，不提交）
 ├── .codex-artifacts/         # 本地测试/E2E 临时产物（已忽略，不提交）
 ├── start.ps1 / start.py / start.sh
 ├── alembic.ini
@@ -51,6 +51,7 @@ Comaic/
 | **画面设定与参考原图** | `visual_settings.py` (`/api/visual-settings`)、`references.py` (`/api/references`) | `visual_settings_service.py`、`references/`（`catalog.py`、`prompt_compiler.py`、`profiles.py`、`selection.py`、`generation_service.py`）、`reference_prompt_service.py`、`reference_prompt_runtime.py`、`reference_generation_runtime.py`、`reference_render_size.py` | `visual_settings_repository.py`、`reference_subject_repository.py`、`reference_visual_profile_repository.py`、`reference_generation_repository.py` | `reference_visual_agent.py` | `VisualSettingsWorkspaceView.vue` / `api/visualSettings.ts`、`api/references.ts` |
 | **生图准备 (ImageSpec & 选图)** | `image_specs.py` (`/api/image-specs`) | `image_spec_service.py`、`image_spec_compilers.py`、`references/selection.py`、`reference_inputs.py` | `image_spec_repository.py` | `shot_planner_agent.py` | `ImageSpecWorkspaceView.vue` / `api/imageSpecs.ts` |
 | **漫画出图与旁路评测** | `image_generation.py` (`/api/image-generation`)、`consistency_evaluation.py` (`/api/consistency-evaluations`) | `image_generation_service.py`、`renderer_backends.py`、`workflow_compiler.py`、`consistency_evaluation_service.py`、`consistency_evaluation_runtime.py` | `generation_repository.py`、`consistency_evaluation_repository.py` | `tools/comfyui_client.py`、`evaluation/` | `ImageGenerationWorkspaceView.vue` / `api/imageGeneration.ts`、`api/consistencyEvaluation.ts` |
+| **对象存储与二进制访问** | `objects.py` (`/api/objects`) | `storage/ingest.py`、`storage/gc.py` | — | `storage/` (`LocalObjectStore` / `InMemoryObjectStore`) | `object_url` (`/api/objects/{id}/content`) |
 | **系统设置（LLM / Jev / 提示词 / 规则）** | `settings.py` (`/api/settings`) | `settings_service.py`、`jev_settings_service.py`、`script_review_rule_service.py` | `comic_repository.py`、`jev_config_repository.py`、`script_review_rule_repository.py` | `llm_clients/factory.py`、`decision_clients/factory.py`、`utils/system_prompt_catalog.py` | `SettingsView.vue` / `api/settings.ts` |
 
 ### 容易混淆的模块分工说明

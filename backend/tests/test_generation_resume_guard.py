@@ -73,7 +73,7 @@ async def test_pause_during_request_rejects_continue_without_resubmission(tmp_pa
     stream, batch_id, run_id = await start_until_queued(service, task.id, preset.id)
     pending = None
     other_session = Session(session.get_bind())
-    other = ImageGenerationService(ComicRepository(other_session), comfy_client=client, output_dir=tmp_path / "other")
+    other = ImageGenerationService(ComicRepository(other_session), comfy_client=client)
     try:
         if phase == "running":
             pending = asyncio.create_task(anext(stream))
@@ -258,7 +258,7 @@ async def test_success_history_reuses_partial_artifact_and_frozen_address(tmp_pa
     resumed = [item async for item in continue_stream(service, batch_id, preset.id)]
     assert resumed[-1][0] == "done"
     assert calls[0] == ("http://mock-comfy.invalid", run.external_request_id)
-    assert json.loads(session.get(GenerationRun, run.id).applied_spec_json)["renderer_config"]["comfy_base_url"] == client.base_url
+    assert session.get(GenerationRun, run.id).applied_spec["renderer_config"]["comfy_base_url"] == client.base_url
     assert len(client.queued) == 2
     assert len(client.uploads) == original_uploads + 3  # 只上传第二页的原图。
     images = session.scalars(select(ComicImage).where(ComicImage.page_id == pages[0].id)).all()
@@ -287,7 +287,7 @@ async def test_confirmed_execution_failure_allows_retry(tmp_path, monkeypatch, r
 @pytest.mark.asyncio
 async def test_older_successful_history_is_not_overridden_by_newer_failure(tmp_path, monkeypatch, registry):
     session, _pages, preset, client, service, batch_id, run = await interrupted_batch(tmp_path, monkeypatch)
-    fields = ("generation_task_id", "batch_task_id", "page_id", "image_spec_id", "tool_preset_id", "provider", "prompt_type", "candidate_index", "seed", "seed_strategy", "bindings_json", "resolved_assets_json", "degradation_json", "applied_spec_json")
+    fields = ("generation_task_id", "batch_task_id", "page_id", "image_spec_id", "tool_preset_id", "provider", "prompt_type", "candidate_index", "seed", "seed_strategy", "bindings", "resolved_assets", "degradations", "applied_spec")
     newer = GenerationRun(**{key: getattr(run, key) for key in fields}, status=GenerationRunStatus.QUEUED, external_request_id="newer-failed")
     session.add(newer)
     session.commit()

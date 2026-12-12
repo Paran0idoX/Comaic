@@ -141,7 +141,8 @@ class ReferencePromptPreviewResponse(BaseModel):
 class ReferenceImageResponse(BaseModel):
     id: int
     artifact_index: int
-    image_url: str
+    object_id: int
+    object_url: str
     sha256: str
     width: int | None
     height: int | None

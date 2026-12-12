@@ -48,20 +48,18 @@ def test_delete_unbinds_keeps_originals_and_only_changed_content_reappears(
     from backend.models.enums import VisualAssetRole
     content = BytesIO()
     Image.new("RGB", (8, 8)).save(content, format="PNG")
-    service.asset_root = tmp_path
     asset = service.upload_asset(
         project_id=project.id, entity_type=kind, entity_id=entity.id, entity_key=None,
         role=VisualAssetRole.OUTFIT_FRONT if kind == VisualEntityType.OUTFIT else VisualAssetRole.SCENE_MASTER,
         content=content.getvalue(), approve=True,
     )
-    from pathlib import Path
-    original = Path(asset.local_path)
+    object_key = asset.stored_object.key
     assert service.configuration_usage(kind=kind, item_id=entity.id)["binding_count"] == 1
     service.delete_configuration_draft(kind=kind, item_id=entity.id)
     session.expire_all()
     assert getattr(binding, field) is None
     assert entity.status == ApprovalStatus.DELETED
-    assert original.read_bytes() == content.getvalue()
+    assert service.store.read_bytes(object_key) == content.getvalue()
     assert asset.entity_id == entity.id
     assert not (service.list_outfits(project_id=project.id) if kind == VisualEntityType.OUTFIT
                 else service.list_scene_versions(project_id=project.id))

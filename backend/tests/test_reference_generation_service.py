@@ -47,6 +47,8 @@ from backend.repositories.reference_generation_repository import (
 from backend.services.references.generation_service import ReferenceGenerationService
 from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.services.renderer_backends import RenderedArtifact, RendererSubmission
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
 
 
 def _png_bytes(color: tuple[int, int, int] = (56, 120, 210), size=(32, 40)) -> bytes:
@@ -160,24 +162,24 @@ def reference_fixture(tmp_path: Path, monkeypatch):
             provider=ImageGenerationProvider.COMFYUI,
             prompt_type=ImagePromptType.HYBRID,
             is_default=True,
-            capabilities_json='{"features":["txt2img"],"limits":{}}',
-            bindings_json='{"schema_version":1,"bindings":[{"source":"prompt.positive","node_id":"1","input_name":"text"}]}',
-            workflow_json='{"1":{"inputs":{"text":"placeholder"}}}',
+            capabilities={"features": ["txt2img"], "limits": {}},
+            bindings={"schema_version": 1, "bindings": [{"source": "prompt.positive", "node_id": "1", "input_name": "text"}]},
+            workflow={"1": {"inputs": {"text": "placeholder"}}},
         )
         no_txt2img_tool = ImageGenerationToolPreset(
             name="Img2Img Only",
             provider=ImageGenerationProvider.COMFYUI,
             prompt_type=ImagePromptType.TAG,
-            capabilities_json='{"features":["img2img"],"limits":{}}',
-            bindings_json='{"schema_version":1,"bindings":[]}',
-            workflow_json="{}",
+            capabilities={"features": ["img2img"], "limits": {}},
+            bindings={"schema_version": 1, "bindings": []},
+            workflow={},
         )
         openai_tool = ImageGenerationToolPreset(
             name="Fake OpenAI Images",
             provider=ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
             prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-            capabilities_json='{"features":["txt2img"],"limits":{}}',
-            bindings_json='{"schema_version":1,"bindings":[]}',
+            capabilities={"features": ["txt2img"], "limits": {}},
+            bindings={"schema_version": 1, "bindings": []},
             api_base_url="https://images.invalid/v1",
             api_key="test-secret-that-must-not-leak",
             model="fake-image-model",
@@ -186,8 +188,6 @@ def reference_fixture(tmp_path: Path, monkeypatch):
         session.commit()
         service = ReferenceGenerationService(
             ReferenceGenerationRepository(session),
-            output_dir=tmp_path / "outputs",
-            asset_root=tmp_path / "visual-assets",
         )
         yield {
             "session": session,
@@ -267,7 +267,7 @@ def test_default_two_sets_create_four_runs_with_exact_prompts_and_shared_seeds(
     }
     assert all(len(seeds) == 1 for seeds in seeds_by_candidate.values())
     assert seeds_by_candidate[1] != seeds_by_candidate[2]
-    snapshot = json.loads(task.prompt_snapshot_json)
+    snapshot = task.prompt_snapshot
     assert snapshot == prompts
     for run in task.runs:
         assert run.positive_prompt == prompts[run.role.value]["positive"]
@@ -289,7 +289,7 @@ def test_fake_renderer_runs_preview_without_creating_comic_records(
     assert len(renderer.submissions) == 4
     assert all(run.status == GenerationRunStatus.SUCCEEDED for run in result.runs)
     assert all(run.seed_applied is False for run in result.runs)
-    assert all("seed_not_applied" in run.degradation_json for run in result.runs)
+    assert all(any("seed_not_applied" in str(item) for item in (run.degradations or [])) for run in result.runs)
     assert all(len(run.images) == 1 for run in result.runs)
 
     session = reference_fixture["session"]
@@ -395,19 +395,18 @@ def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candi
     reference_fixture, monkeypatch
 ) -> None:
     session = reference_fixture["session"]
-    historical_path = reference_fixture["tmp_path"] / "historical.png"
-    historical_path.write_bytes(_png_bytes((10, 20, 30)))
+    ingested = ImageIngestService(session, get_object_store()).ingest(_png_bytes((10, 20, 30)))
     historical = VisualAsset(
         project_id=reference_fixture["project"].id,
         entity_type=VisualEntityType.CHARACTER,
         entity_id=reference_fixture["character"].id,
         role=VisualAssetRole.IDENTITY_FACE,
         storage_kind=VisualAssetStorageKind.LOCAL_FILE,
-        local_path=str(historical_path),
-        mime_type="image/png",
-        sha256="a" * 64,
-        width=32,
-        height=40,
+        object_id=ingested.stored_object.id,
+        mime_type=ingested.content_type,
+        sha256=ingested.sha256,
+        width=ingested.width,
+        height=ingested.height,
         version=1,
         status=ApprovalStatus.APPROVED,
         source=VisualAssetSource.UPLOAD,
@@ -539,29 +538,38 @@ def test_openai_compatible_tool_uses_renderer_abstraction_without_network(
     )
 
 
-def test_artifact_file_rejects_outside_root_and_missing_files(
+def test_reference_image_persists_stored_object_and_rejects_missing_blob(
     reference_fixture,
 ) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.objects import router as objects_router
+    from backend.db.session import get_session
+
+    session = reference_fixture["session"]
     service = reference_fixture["service"]
     task = _create_task(reference_fixture, candidate_count=1)
-    outside_path = reference_fixture["tmp_path"] / "outside-output.png"
-    outside_path.write_bytes(_png_bytes())
+    content = _png_bytes((90, 140, 200))
+    ingested = ImageIngestService(session, service.store).ingest(content)
     image = service.repository.add_image(
         run_id=task.runs[0].id,
         artifact_index=1,
-        local_path=str(outside_path),
-        mime_type="image/png",
-        sha256="b" * 64,
-        width=32,
-        height=40,
+        object_id=ingested.stored_object.id,
+        mime_type=ingested.content_type,
+        sha256=ingested.sha256,
+        width=ingested.width,
+        height=ingested.height,
     )
 
-    with pytest.raises(AppError) as outside_error:
-        service.artifact_file(image.id)
-    assert outside_error.value.code == "reference_generation.image_missing"
-
-    image.local_path = str(reference_fixture["tmp_path"] / "outputs" / "missing.png")
-    reference_fixture["session"].commit()
-    with pytest.raises(AppError) as missing_error:
-        service.artifact_file(image.id)
-    assert missing_error.value.code == "reference_generation.image_missing"
+    app = FastAPI()
+    app.include_router(objects_router)
+    app.dependency_overrides[get_session] = lambda: session
+    with TestClient(app) as client:
+        ok = client.get(f"/api/objects/{image.object_id}/content")
+        assert ok.status_code == 200
+        assert ok.content == content
+        assert ok.headers["x-content-type-options"] == "nosniff"
+        service.store.delete(ingested.stored_object.key)
+        missing = client.get(f"/api/objects/{image.object_id}/content")
+        assert missing.status_code == 404
+        assert missing.json()["detail"]["code"] == "storage.object_not_found"

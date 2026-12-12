@@ -21,11 +21,12 @@ from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_generation_service import ImageGenerationService
 from backend.services.image_spec_service import ImageSpecService
 from backend.services.renderer_backends import ComfyUIBackend
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
 from backend.tests.test_image_spec_service import (
     FakeShotPlannerAgent, _seed_project, _session,
 )
 from backend.tests.test_reference_inputs import _preset, _spec
-from backend.utils.json_utils import canonical_json
 
 
 def _png(color=(40, 70, 100)) -> bytes:
@@ -81,34 +82,36 @@ class BatchShotPlanner(FakeShotPlannerAgent):
 
 
 async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
+    del tmp_path
     def no_api_requests(*_args, **_kwargs):
         raise AssertionError("Tests must not contact an image API")
     monkeypatch.setattr("backend.services.renderer_backends.requests.post", no_api_requests)
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", BatchShotPlanner)
     session = _session()
     task, pages = _seed_project(session)
+    ingest = ImageIngestService(session, get_object_store())
     for index, asset in enumerate(session.scalars(select(VisualAsset)).all(), 1):
-        path = tmp_path / f"asset-{asset.id}.png"
         content = _png((index * 10, 40, 70))
-        path.write_bytes(content)
+        ingested = ingest.ingest(content)
         asset.storage_kind = VisualAssetStorageKind.LOCAL_FILE
-        asset.local_path = str(path)
+        asset.object_id = ingested.stored_object.id
         asset.renderer_locator = None
-        asset.mime_type = "image/png"
-        asset.width = asset.height = 16
-        asset.sha256 = hashlib.sha256(content).hexdigest()
+        asset.mime_type = ingested.content_type
+        asset.width = ingested.width
+        asset.height = ingested.height
+        asset.sha256 = ingested.sha256
     preset = _preset(comfy=True, capacity=capacity)
-    bindings, workflow = json.loads(preset.bindings_json), json.loads(preset.workflow_json)
+    bindings, workflow = deepcopy(preset.bindings), deepcopy(preset.workflow)
     bindings["bindings"].append({"source": "prompt.negative", "node_id": "6", "input_name": "text"})
     workflow["6"] = {"inputs": {"text": "old negative"}}
-    preset.bindings_json, preset.workflow_json = json.dumps(bindings), json.dumps(workflow)
+    preset.bindings, preset.workflow = bindings, workflow
     session.add(preset)
     session.commit()
     spec_service = ImageSpecService(ImageSpecRepository(session))
     events = [item async for item in spec_service.stream_compile_task(task_id=task.id, shot_planner_preset_id=None, negative_prompt_preset_id=None, concurrency=1)]
     assert events[-1][0] == "done"
     client = FakeComfyClient()
-    service = ImageGenerationService(ComicRepository(session), comfy_client=client, output_dir=tmp_path / "generated")
+    service = ImageGenerationService(ComicRepository(session), comfy_client=client)
     return session, task, pages, preset, client, service
 
 
@@ -117,15 +120,14 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
 async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tmp_path, monkeypatch, failure):
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     if failure == "invalid_binding":
-        bindings = json.loads(preset.bindings_json)
+        bindings = deepcopy(preset.bindings)
         bindings["bindings"][0]["node_id"] = "nonexistent-node"
-        preset.bindings_json = json.dumps(bindings)
+        preset.bindings = bindings
         session.commit()
     if failure == "missing_second_page_file":
         # brass_key 只在第二页入镜；第一页的所有参考均有效。
         prop = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.PROP_REFERENCE))
-        from pathlib import Path
-        Path(prop.local_path).unlink()
+        get_object_store().delete(prop.stored_object.key)
     with pytest.raises((AppError, ValueError)):
         _events = [item async for item in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)]
     assert client.uploads == client.queued == []
@@ -155,7 +157,7 @@ async def test_stale_context_hash_fails_before_any_submission(tmp_path, monkeypa
 async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_path, monkeypatch, legacy_prompt):
     session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     original_tool_id = preset.id
-    original_bindings = preset.bindings_json
+    original_bindings = deepcopy(preset.bindings)
     batch_id = None
     events = []
     async for event, payload in service.stream_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1):
@@ -167,16 +169,16 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     assert events[-1] == "suspended"
     assert len(client.queued) == 1
     batch = session.get(GenerationTask, batch_id)
-    frozen = json.loads(batch.input_snapshot_json)
+    frozen = deepcopy(batch.input_snapshot)
     if legacy_prompt:
         # 模拟升级前保存的 Prompt，续跑不能用新编译器或编号逻辑重建它。
         historical_spec = frozen["pages"][str(pages[1].id)]["spec"]
         historical_spec["prompt"]["positive"] = "Historical frozen positive prompt with original image labels."
         historical_spec["prompt"]["negative"] = "Historical frozen negative prompt."
         historical_spec["compiler"]["version"] = "historical"
-    batch.input_snapshot_json = canonical_json(frozen)
+    batch.input_snapshot = frozen
     session.commit()
-    before_snapshot = batch.input_snapshot_json
+    before_snapshot = deepcopy(batch.input_snapshot)
     saved_page = frozen["pages"][str(pages[1].id)]
     frozen_asset_ids = [item["asset_id"] for item in saved_page["spec"]["reference_inputs"]["items"]]
     frozen_seed = saved_page["seeds"][0][1]
@@ -184,14 +186,14 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     # 同一工具可修改 Provider、容量、workflow 和 prompt type，但原批次继续用冻结配置。
     preset.provider = ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE
     preset.prompt_type = ImagePromptType.TAG
-    preset.workflow_json = "{}"
-    preset.bindings_json = "{}"
-    preset.capabilities_json = json.dumps({"features": ["txt2img"], "reference_images": {"max_images": 0}})
+    preset.workflow = {}
+    preset.bindings = {}
+    preset.capabilities = {"features": ["txt2img"], "reference_images": {"max_images": 0}}
     preset.api_base_url, preset.model = "https://should-not-be-called.invalid", "changed-model"
     for page in pages:
         page.script_review_status = PageScriptReviewStatus.UNREVIEWED
         page.character_action = "changed after batch start"
-        page.scene_conditions_json = json.dumps({"time_of_day": "day", "weather": "snow", "lighting": "daylight", "atmosphere": "calm"})
+        page.scene_conditions = {"time_of_day": "day", "weather": "snow", "lighting": "daylight", "atmosphere": "calm"}
     later_page = ComicPage(project_id=task.project_id, section=pages[0].section, page_no=3, summary="added later", status=ComicPageStatus.SCRIPT_READY, script_review_status=PageScriptReviewStatus.UNREVIEWED)
     session.add(later_page)
     for asset in session.scalars(select(VisualAsset)).all():
@@ -217,10 +219,10 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     assert resumed_run.tool_preset_id == original_tool_id
     assert resumed_run.provider == ImageGenerationProvider.COMFYUI
     assert resumed_run.prompt_type == ImagePromptType.NATURAL_LANGUAGE
-    assert resumed_run.bindings_json == original_bindings
-    applied = json.loads(resumed_run.applied_spec_json)
+    assert resumed_run.bindings == original_bindings
+    applied = resumed_run.applied_spec
     assert [item["asset_id"] for item in applied["reference_inputs"]["items"]] == frozen_asset_ids
-    assert session.get(GenerationTask, batch_id).input_snapshot_json == before_snapshot
+    assert session.get(GenerationTask, batch_id).input_snapshot == before_snapshot
     assert session.get(GenerationTask, batch_id).status == GenerationTaskStatus.SUCCEEDED
 
 
@@ -310,14 +312,16 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
                 service.suspend_generation_task(batch_id)
     assert completed_pages == [1, 2, 3]
     batch = session.get(GenerationTask, batch_id)
-    snapshot = json.loads(batch.input_snapshot_json)
+    snapshot = deepcopy(batch.input_snapshot)
     assert snapshot["page_order"] == [page.id for page in pages]
+    # 模拟 JSONB 等字典键按字符串排序重排，确保续跑始终按 page_order 或 page_no 顺序执行。
+    snapshot["pages"] = dict(sorted(snapshot["pages"].items()))
     assert list(snapshot["pages"]) != [str(page.id) for page in pages]
     if legacy_snapshot:
         snapshot.pop("page_order")
-        batch.input_snapshot_json = canonical_json(snapshot)
-        session.commit()
-    before_snapshot = batch.input_snapshot_json
+    batch.input_snapshot = snapshot
+    session.commit()
+    before_snapshot = deepcopy(batch.input_snapshot)
 
     continued = [item async for item in service.stream_continue_for_batch(
         batch_task_id=batch_id, tool_preset_id=preset.id,
@@ -327,21 +331,21 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     assert continued[-1][1]["total"] == continued[-1][1]["succeeded"] == 47
     assert continued[-1][1]["failed"] == 0
     assert len(client.queued) == 50
-    assert session.get(GenerationTask, batch_id).input_snapshot_json == before_snapshot
+    assert session.get(GenerationTask, batch_id).input_snapshot == before_snapshot
     assert [run.page.page_no for run in session.scalars(select(GenerationRun).order_by(GenerationRun.id))] == list(range(1, 51))
 
 
 @pytest.mark.asyncio
 async def test_missing_explicit_control_is_rejected_before_any_reference_upload(tmp_path):
     preset, spec = _preset(comfy=True), _spec(tmp_path, count=1)
-    capabilities = json.loads(preset.capabilities_json)
+    capabilities = deepcopy(preset.capabilities)
     capabilities["features"].append("pose")
-    preset.capabilities_json = json.dumps(capabilities)
-    bindings, workflow = json.loads(preset.bindings_json), json.loads(preset.workflow_json)
+    preset.capabilities = capabilities
+    bindings, workflow = deepcopy(preset.bindings), deepcopy(preset.workflow)
     bindings["bindings"].append({"source": "subjects[0].controls.pose", "node_id": "7", "input_name": "image"})
     workflow["7"] = {"inputs": {"image": "example-pose.png"}}
-    preset.bindings_json, preset.workflow_json = json.dumps(bindings), json.dumps(workflow)
-    spec["subjects"] = [{"controls": {"pose": {"storage_kind": "local_file", "local_path": str(tmp_path / "missing-pose.png"), "role": "pose"}}}]
+    preset.bindings, preset.workflow = bindings, workflow
+    spec["subjects"] = [{"controls": {"pose": {"storage_kind": "local_file", "object_key": "images/test/missing-pose.png", "role": "pose"}}}]
     spec["required_capabilities"].append("pose")
     client = FakeComfyClient()
     with pytest.raises(AppError):
@@ -352,11 +356,11 @@ async def test_missing_explicit_control_is_rejected_before_any_reference_upload(
 @pytest.mark.asyncio
 async def test_miswired_reference_consumer_is_rejected_before_any_upload(tmp_path):
     preset, spec = _preset(comfy=True), _spec(tmp_path, count=1)
-    workflow = json.loads(preset.workflow_json)
+    workflow = deepcopy(preset.workflow)
     workflow["8"] = {"inputs": {"image": "unrelated-example.png"}}
     # 声明的第一个slot是loader3，而消费节点实际上仍指向样例loader8。
     workflow["10"]["inputs"]["image1"] = ["8", 0]
-    preset.workflow_json = json.dumps(workflow)
+    preset.workflow = workflow
     client = FakeComfyClient()
     with pytest.raises((AppError, ValueError)):
         await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
@@ -367,10 +371,10 @@ async def test_miswired_reference_consumer_is_rejected_before_any_upload(tmp_pat
 @pytest.mark.parametrize("output_index", [0, 1])
 async def test_undeclared_reference_consumer_is_rejected_before_any_upload(tmp_path, output_index):
     preset, spec = _preset(comfy=True), _spec(tmp_path, count=1)
-    workflow = json.loads(preset.workflow_json)
+    workflow = deepcopy(preset.workflow)
     # 第二槽为空；遗漏图片或 mask 消费者都会在移除 loader 后留下悬空连接。
     workflow["11"] = {"inputs": {"condition": ["4", output_index]}}
-    preset.workflow_json = json.dumps(workflow)
+    preset.workflow = workflow
     client = FakeComfyClient()
     with pytest.raises(ValueError, match="undeclared consumer"):
         await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
@@ -380,10 +384,10 @@ async def test_undeclared_reference_consumer_is_rejected_before_any_upload(tmp_p
 @pytest.mark.asyncio
 async def test_all_declared_consumers_are_disconnected_for_empty_reference_slot(tmp_path):
     preset, spec = _preset(comfy=True), _spec(tmp_path, count=1)
-    workflow, bindings = json.loads(preset.workflow_json), json.loads(preset.bindings_json)
+    workflow, bindings = deepcopy(preset.workflow), deepcopy(preset.bindings)
     workflow["11"] = {"inputs": {"mask": ["4", 1], "strength": 0.5}}
     bindings["reference_slots"][1]["disconnect"].append({"node_id": "11", "input_name": "mask"})
-    preset.workflow_json, preset.bindings_json = json.dumps(workflow), json.dumps(bindings)
+    preset.workflow, preset.bindings = workflow, bindings
     client = FakeComfyClient()
     submission = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert "4" not in submission.workflow
@@ -396,7 +400,7 @@ async def test_all_declared_consumers_are_disconnected_for_empty_reference_slot(
 async def test_comfy_reference_omissions_are_reported_as_run_degradations(tmp_path, failure):
     preset, spec = _preset(comfy=True, capacity=2), _spec(tmp_path)
     if failure == "missing_file":
-        spec["reference_plan"]["items"][1]["local_path"] = str(tmp_path / "missing-auxiliary.png")
+        spec["reference_plan"]["items"][1]["object_key"] = "images/test/missing-auxiliary.png"
     client = FakeComfyClient()
     submission = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     # 未选中的辅助图不传输；它的文件缺失不会阻止能成功提交的主图。
@@ -412,10 +416,10 @@ async def test_legacy_renderer_name_child_binding_still_resolves_after_local_pre
     preset = _preset(comfy=True)
     original = _spec(tmp_path, count=1)["reference_plan"]["items"][0]
     spec = {"prompt": {"positive": "legacy prompt", "negative": ""}, "subjects": [{"identity": {"references": [original]}}], "scene": {}, "required_capabilities": ["txt2img", "reference_image"]}
-    bindings = json.loads(preset.bindings_json)
+    bindings = deepcopy(preset.bindings)
     bindings["reference_slots"] = []
     bindings["bindings"].append({"source": "subjects[0].identity.references[0].renderer_name", "node_id": "3", "input_name": "image"})
-    preset.bindings_json = json.dumps(bindings)
+    preset.bindings = bindings
     client = FakeComfyClient()
     submitted = await ComfyUIBackend(preset, client).submit(spec=spec, seed=10)
     assert client.uploads[0]["content"] == b"original image 0"

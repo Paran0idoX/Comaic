@@ -349,3 +349,15 @@ msgstr "No clear violation found; some rules have insufficient evidence."
 
 msgid "script.review.response_invalid"
 msgstr "The review failed rule coverage or source evidence validation. Please retry."
+
+msgid "image_generation.tool_in_use"
+msgstr "This image-generation tool is referenced by existing generation tasks and cannot be deleted."
+
+msgid "storage.object_not_found"
+msgstr "Stored object not found."
+
+msgid "storage.invalid_image"
+msgstr "Unsupported or corrupted image file. Only PNG, JPEG, and WebP are supported."
+
+msgid "storage.image_too_large"
+msgstr "Image file exceeds the 25 MB size limit."

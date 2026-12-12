@@ -51,10 +51,10 @@ export const ownerAssets = (assets: VisualAsset[], owner: ReferenceOwner, projec
     .sort((a, b) => b.version - a.version || b.id - a.id)
 
 export const autoFaceAsset = (assets: VisualAsset[], owner: ReferenceOwner, projectId: number): VisualAsset | null =>
-  ownerAssets(assets, owner, projectId).find(asset => asset.role === 'identity_face' && asset.status === 'approved' && Boolean(asset.local_path)) ?? null
+  ownerAssets(assets, owner, projectId).find(asset => asset.role === 'identity_face' && asset.status === 'approved' && Boolean(asset.object_url)) ?? null
 
 export const assetImageUrl = (asset: VisualAsset): string | null =>
-  asset.local_path ? `/api/visual-settings/assets/${asset.id}/file` : null
+  asset.object_url ?? null
 
 export const validReferenceRoles = (category: ReferenceCategory, roles: ReferenceRole[]): ReferenceRole[] =>
   REFERENCE_ROLES[category].filter(role => roles.includes(role))

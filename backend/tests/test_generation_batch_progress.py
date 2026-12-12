@@ -8,7 +8,7 @@ from sqlalchemy import event, inspect, select
 from sqlalchemy.orm import Session
 
 from backend.api import image_generation as image_api
-from backend.models.comic import ComicImage, GenerationRun, GenerationTask, ImageSpec
+from backend.models.comic import ComicImage, GenerationRun, GenerationTask, ImageSpec, StoredObject
 from backend.models.enums import (
     GenerationRunStatus, GenerationTaskKind,
     GenerationTaskStatus, ImageGenerationProvider, ImagePromptType,
@@ -24,7 +24,7 @@ def _task(session, script_task, *, parent=None, status=GenerationTaskStatus.SUSP
         project_id=script_task.project_id, script_task_id=script_task.id,
         task_kind=GenerationTaskKind.PAGE if parent else GenerationTaskKind.BATCH,
         parent_task_id=parent.id if parent else None, status=status,
-        input_snapshot_json='{"large_frozen_prompt": "must not be read by summary"}',
+        input_snapshot={"large_frozen_prompt": "must not be read by summary"},
     )
     session.add(task)
     session.flush()
@@ -42,14 +42,22 @@ def _run(session, batch, child, page, preset, *, candidate=1, status=GenerationR
         provider=ImageGenerationProvider.COMFYUI,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE, candidate_index=candidate,
         status=status,
-        workflow_json='{"large_workflow": "not a summary field"}',
+        workflow={"large_workflow": "not a summary field"},
     )
     session.add(run)
     session.flush()
     for index in range(images):
+        stored = StoredObject(
+            key=f"images/bp/image-{run.id}-{index}.png",
+            sha256=f"{run.id:032d}{index:032d}",
+            size=10,
+            content_type="image/png",
+        )
+        session.add(stored)
+        session.flush()
         session.add(ComicImage(
             generation_run_id=run.id, page_id=page.id, artifact_index=index + 1,
-            prompt="full prompt must not be loaded", local_path=f"image-{run.id}-{index}.png",
+            prompt="full prompt must not be loaded", object_id=stored.id,
         ))
     session.flush()
     return run
@@ -125,8 +133,8 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
         assert all(item.progress.active_runs == 0 and item.progress.latest_image_id for item in response.items)
         assert len(queries) == 4  # existence + batch metadata + 两次集合聚合，不按批次逐个查。
         assert all(forbidden not in sql for sql in queries for forbidden in (
-            "input_snapshot_json", "applied_spec_json", "workflow_json", "positive_prompt",
-            "comic_image.prompt", "section_plan_json",
+            "input_snapshot", "applied_spec", "workflow", "positive_prompt",
+            "comic_image.prompt", "section_plan",
         ))
         assert "large_frozen_prompt" not in response.model_dump_json()
         queries.clear()
@@ -136,4 +144,4 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
         event.remove(engine, "before_cursor_execute", record_query)
     with Session(engine) as fresh_session:
         batches = ComicRepository(fresh_session).list_generation_batches(task_id)
-        assert all("input_snapshot_json" in inspect(batch).unloaded for batch in batches)
+        assert all("input_snapshot" in inspect(batch).unloaded for batch in batches)

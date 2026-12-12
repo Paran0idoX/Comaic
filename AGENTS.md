@@ -29,6 +29,7 @@
 | --- | --- |
 | 定位模块文件、新增目录、后台 Runtime、历史兼容边界 | [`docs/architecture-map.md`](docs/architecture-map.md) |
 | 修改 ORM 模型、新增字段/枚举、编写 Alembic 迁移 | [`docs/database-and-migrations.md`](docs/database-and-migrations.md) |
+| 修改图片存储、上传校验、对象访问接口或 GC | [`docs/storage.md`](docs/storage.md) |
 | 修改 API、SSE、错误码、i18n、Vue 页面或 Pinia 状态 | [`docs/frontend-and-api.md`](docs/frontend-and-api.md) |
 | 跑测试、写回归、查看离线 E2E 与付费实测边界 | [`docs/testing-and-verification.md`](docs/testing-and-verification.md) |
 | 大纲对话、角色基准、分页规划/Writer/Supervisor/Jev/审查规则 | [`docs/domains/outline-and-scripts.md`](docs/domains/outline-and-scripts.md) |
@@ -57,6 +58,8 @@
 - **API**（`backend/api/`）：参数校验（`schemas/`）、调用 Service、通过 `backend/i18n/errors.py` 统一转换错误响应与 SSE 错误事件。
 
 ### 通用工程规范
+- **配置与数据库访问**：运行时环境变量统一通过 `backend/config.py`（`Settings` / `get_settings()`）读取，不依赖进程 CWD；业务层（`api/`、`services/`、`repositories/`、`agents/`）禁止直接 `import sqlite3` 或绕过 `backend/db/` 自建连接。ORM 结构化 JSON 字段统一使用可移植 `JSONType`（不带 `_json` 后缀），所有外键必须显式声明 `ondelete` 策略。
+- **对象存储抽象**：所有持久化图片与二进制产物统一通过 `backend/storage/`（`ObjectStore` + `ImageIngestService`）读写，数据库中仅存 `object_id -> stored_object.id`（`ondelete="RESTRICT"`），对外统一返回 `object_id` 与 `object_url`（`/api/objects/{object_id}/content`），禁止在业务代码或数据库中保存 `local_path` 或直连 `outputs/`。外部子进程需要本地文件路径时，通过 `store.materialize(keys)` 局部物化。
 - **枚举优先**：固定可选值统一定义在 `backend/models/enums.py`，ORM 使用 SQLAlchemy `Enum` 存 `.value`，业务层禁止散落裸字符串（仅自由文本或外部可变名称用字符串）。
 - **数据库变更必带迁移**：所有表结构变更须在 `backend/migrations/versions/` 新增 Alembic 迁移并兼容 SQLite batch 模式，详见 [`docs/database-and-migrations.md`](docs/database-and-migrations.md)。
 - **模型客户端工厂**：统一通过 `backend/llm_clients/factory.py` 的 `create_chat_model()` 创建模型，不直接读 `.env` 密钥或缓存模块级全局模型；优先读取 active `llm_config` 的 `default_model`（`.env` 仅作首次初始化默认值，API Key 只存本地 SQLite，设置页明文回显但日志/快照/回复严禁输出）。按 Provider 显式创建对应 LangChain Chat 类，仅 `openai_compatible` 使用 `ChatOpenAI(base_url=...)`；`thinking_enabled` 当前仅对 `LLMProvider.DEEPSEEK` 生效；DeepSeek 与其它 Provider 一样走标准 `response_format`。

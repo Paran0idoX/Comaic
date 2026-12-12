@@ -1,14 +1,18 @@
+from copy import deepcopy
 from datetime import datetime
-import json
+from typing import Any
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session as SqlAlchemySession, defer
+from sqlalchemy.orm import Session as SqlAlchemySession, defer, selectinload
 
+from backend.i18n.errors import AppError
 from backend.models.comic import (
     AppSettings,
     ComicImage,
     ComicPage,
     ComicProject,
+    ConversationSession,
+    GenerationRun,
     GenerationTask,
     ImageGenerationToolPreset,
     ImagePromptPreset,
@@ -16,11 +20,11 @@ from backend.models.comic import (
     LLMConfig,
     OutlineCharacter,
     OutlineVersion,
+    ReferenceGenerationTask,
     ScriptCharacter,
+    ScriptGenerationTask,
     ScriptScene,
     ScriptSection,
-    ScriptGenerationTask,
-    ConversationSession,
 )
 from backend.models.enums import (
     ComicPageStatus,
@@ -133,11 +137,11 @@ class ComicRepository:
         name: str,
         provider: LLMProvider,
         base_url: str,
-        model_names: str,
+        model_names: list[str],
         default_model: str,
         api_key: str | None,
         is_active: bool = True,
-        model_system_prompt_defaults_json: str | None = None,
+        model_system_prompt_defaults: dict[str, str] | None = None,
     ) -> LLMConfig:
         """创建一组 LLM API 配置；active 配置仍保持全局唯一。"""
 
@@ -147,8 +151,8 @@ class ComicRepository:
             name=name,
             provider=provider,
             base_url=base_url,
-            model_names=model_names,
-            model_system_prompt_defaults_json=model_system_prompt_defaults_json,
+            model_names=list(model_names),
+            model_system_prompt_defaults=dict(model_system_prompt_defaults) if model_system_prompt_defaults is not None else None,
             default_model=default_model,
             api_key=api_key,
             is_active=is_active,
@@ -165,11 +169,11 @@ class ComicRepository:
         name: str,
         provider: LLMProvider,
         base_url: str,
-        model_names: str,
+        model_names: list[str],
         default_model: str,
         api_key: str | None | object,
         clear_api_key: bool = False,
-        model_system_prompt_defaults_json: str | None = None,
+        model_system_prompt_defaults: dict[str, str] | None = None,
     ) -> LLMConfig:
         """更新一组 LLM API 配置；api_key 为 sentinel 时保留旧值。"""
 
@@ -179,9 +183,9 @@ class ComicRepository:
         config.name = name
         config.provider = provider
         config.base_url = base_url
-        config.model_names = model_names
-        if model_system_prompt_defaults_json is not None:
-            config.model_system_prompt_defaults_json = model_system_prompt_defaults_json
+        config.model_names = list(model_names)
+        if model_system_prompt_defaults is not None:
+            config.model_system_prompt_defaults = dict(model_system_prompt_defaults)
         config.default_model = default_model
         if clear_api_key:
             config.api_key = None
@@ -255,8 +259,8 @@ class ComicRepository:
 
     def get_system_prompt_overrides(self) -> dict[str, str]:
         """只读任务提示词覆盖，不在 Agent 加载提示词时创建配置。"""
-        raw = self.session.scalar(select(AppSettings.system_prompts_json).where(AppSettings.id == 1))
-        return json.loads(raw or "{}")
+        raw = self.session.scalar(select(AppSettings.system_prompts).where(AppSettings.id == 1))
+        return dict(raw or {})
 
     def get_system_prompt_content(self, key: SystemPromptKey, *, fallback: str | None = None) -> str | None:
         """设置覆盖优先；旧 Shot preset 继续作为兼容回退，历史批次不改写。"""
@@ -275,12 +279,12 @@ class ComicRepository:
     def update_system_prompt(self, *, key: str, content: str | None, restore_shot_content: str | None = None) -> None:
         """只更新一个任务节点；None 删除覆盖并恢复文件默认值。"""
         settings = self.get_app_settings()
-        values = json.loads(settings.system_prompts_json or "{}")
+        values = dict(settings.system_prompts or {})
         if content is None:
             values.pop(key, None)
         else:
             values[key] = content
-        settings.system_prompts_json = json.dumps(values, ensure_ascii=False)
+        settings.system_prompts = values
         if restore_shot_content is not None:
             # 默认 Shot preset 是旧准备页的兼容入口，恢复操作与覆盖删除在同一事务完成。
             presets = self.session.scalars(select(ImagePromptPreset).where(
@@ -296,12 +300,12 @@ class ComicRepository:
         config = self.get_llm_config(config_id)
         if config is None:
             raise ValueError(f"LLMConfig not found: {config_id}")
-        values = json.loads(config.model_system_prompts_json or "{}")
+        values = dict(config.model_system_prompts or {})
         if content is None:
             values.pop(model, None)
         else:
             values[model] = content
-        config.model_system_prompts_json = json.dumps(values, ensure_ascii=False)
+        config.model_system_prompts = values
         self.session.commit()
 
     def create_session(
@@ -975,7 +979,7 @@ class ComicRepository:
         *,
         task_id: int,
         status: ScriptGenerationTaskStatus | None = None,
-        section_plan: str | None = None,
+        section_plan: list[dict[str, Any]] | None = None,
         error_message: str | None = None,
         heartbeat_at: datetime | None = None,
     ) -> ScriptGenerationTask:
@@ -996,7 +1000,7 @@ class ComicRepository:
             if status == ScriptGenerationTaskStatus.RUNNING:
                 task.heartbeat_at = heartbeat_at or utc_now()
         if section_plan is not None:
-            task.section_plan = section_plan
+            task.section_plan = deepcopy(section_plan)
         if error_message is not None:
             task.error_message = error_message
         if heartbeat_at is not None:
@@ -1173,9 +1177,9 @@ class ComicRepository:
         page.character_action = character_action
         page.dialogue = dialogue
         if scene_conditions is not None:
-            conditions_json = json.dumps(scene_conditions, ensure_ascii=False, sort_keys=True)
-            script_changed = script_changed or page.scene_conditions_json != conditions_json
-            page.scene_conditions_json = conditions_json
+            normalized_conditions = dict(scene_conditions)
+            script_changed = script_changed or page.scene_conditions != normalized_conditions
+            page.scene_conditions = normalized_conditions
         # 省略关联字段时保留原绑定；显式空人物列表才解除本页人物关联。
         if scene_id is not None:
             page.scene_id = scene_id
@@ -1292,7 +1296,7 @@ class ComicRepository:
         page.characters = None
         page.clothing = None
         page.scene = None
-        page.scene_conditions_json = None
+        page.scene_conditions = None
         page.composition = None
         page.character_action = None
         page.dialogue = None
@@ -1377,10 +1381,10 @@ class ComicRepository:
         prompt_type: ImagePromptType,
         description: str | None = None,
         is_default: bool = False,
-        capabilities_json: str = '{"features":["txt2img"],"limits":{}}',
-        bindings_json: str = '{"schema_version":1,"bindings":[]}',
+        capabilities: dict[str, Any] | None = None,
+        bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
-        workflow_json: str | None = None,
+        workflow: dict[str, Any] | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = None,
         api_key: str | None = None,
@@ -1389,7 +1393,7 @@ class ComicRepository:
         response_format: str | None = None,
         seed_field_name: str | None = None,
         negative_prompt_field_name: str | None = None,
-        extra_body_json: str | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> ImageGenerationToolPreset:
         """创建通用生图工具配置；同一时间只保留一个默认配置。"""
 
@@ -1401,10 +1405,10 @@ class ComicRepository:
             provider=provider,
             prompt_type=prompt_type,
             is_default=is_default,
-            capabilities_json=capabilities_json,
-            bindings_json=bindings_json,
+            capabilities=deepcopy(capabilities) if capabilities is not None else {"features": ["txt2img"], "limits": {}},
+            bindings=deepcopy(bindings) if bindings is not None else {"schema_version": 1, "bindings": []},
             comfy_base_url=comfy_base_url,
-            workflow_json=workflow_json,
+            workflow=deepcopy(workflow) if workflow is not None else None,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -1413,7 +1417,7 @@ class ComicRepository:
             response_format=response_format,
             seed_field_name=seed_field_name,
             negative_prompt_field_name=negative_prompt_field_name,
-            extra_body_json=extra_body_json,
+            extra_body=deepcopy(extra_body) if extra_body is not None else None,
         )
         self.session.add(preset)
         self.session.commit()
@@ -1429,10 +1433,10 @@ class ComicRepository:
         prompt_type: ImagePromptType,
         description: str | None = None,
         is_default: bool = False,
-        capabilities_json: str = '{"features":["txt2img"],"limits":{}}',
-        bindings_json: str = '{"schema_version":1,"bindings":[]}',
+        capabilities: dict[str, Any] | None = None,
+        bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
-        workflow_json: str | None = None,
+        workflow: dict[str, Any] | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = None,
         api_key: str | None = None,
@@ -1441,7 +1445,7 @@ class ComicRepository:
         response_format: str | None = None,
         seed_field_name: str | None = None,
         negative_prompt_field_name: str | None = None,
-        extra_body_json: str | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> ImageGenerationToolPreset:
         """更新通用生图工具配置。"""
 
@@ -1455,10 +1459,10 @@ class ComicRepository:
         preset.provider = provider
         preset.prompt_type = prompt_type
         preset.is_default = is_default
-        preset.capabilities_json = capabilities_json
-        preset.bindings_json = bindings_json
+        preset.capabilities = deepcopy(capabilities) if capabilities is not None else {"features": ["txt2img"], "limits": {}}
+        preset.bindings = deepcopy(bindings) if bindings is not None else {"schema_version": 1, "bindings": []}
         preset.comfy_base_url = comfy_base_url
-        preset.workflow_json = workflow_json
+        preset.workflow = deepcopy(workflow) if workflow is not None else None
         preset.api_base_url = api_base_url
         preset.endpoint_path = endpoint_path
         preset.api_key = api_key
@@ -1467,17 +1471,35 @@ class ComicRepository:
         preset.response_format = response_format
         preset.seed_field_name = seed_field_name
         preset.negative_prompt_field_name = negative_prompt_field_name
-        preset.extra_body_json = extra_body_json
+        preset.extra_body = deepcopy(extra_body) if extra_body is not None else None
         self.session.commit()
         self.session.refresh(preset)
         return preset
 
     def delete_image_generation_tool_preset(self, preset_id: int) -> None:
-        """删除通用生图工具配置；已生成图片不受影响。"""
+        """删除通用生图工具配置；若已被生成任务或运行记录引用则拒绝删除（409）。"""
 
         preset = self.session.get(ImageGenerationToolPreset, preset_id)
         if preset is None:
             raise ValueError(f"ImageGenerationToolPreset not found: {preset_id}")
+        in_use = (
+            self.session.scalar(
+                select(GenerationTask.id).where(GenerationTask.tool_preset_id == preset_id).limit(1)
+            )
+            is not None
+            or self.session.scalar(
+                select(GenerationRun.id).where(GenerationRun.tool_preset_id == preset_id).limit(1)
+            )
+            is not None
+            or self.session.scalar(
+                select(ReferenceGenerationTask.id)
+                .where(ReferenceGenerationTask.tool_preset_id == preset_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if in_use:
+            raise AppError("image_generation.tool_in_use", status_code=409)
         self.session.delete(preset)
         self.session.commit()
 
@@ -1498,9 +1520,8 @@ class ComicRepository:
         *,
         page_id: int,
         prompt: str,
+        object_id: int,
         negative_prompt: str | None = None,
-        image_url: str | None = None,
-        local_path: str | None = None,
         seed: int | None = None,
         workflow_name: str | None = None,
     ) -> ComicImage:
@@ -1510,8 +1531,7 @@ class ComicRepository:
             page_id=page_id,
             prompt=prompt,
             negative_prompt=negative_prompt,
-            image_url=image_url,
-            local_path=local_path,
+            object_id=object_id,
             seed=seed,
             workflow_name=workflow_name,
         )
@@ -1526,6 +1546,7 @@ class ComicRepository:
         statement = (
             select(ComicImage)
             .where(ComicImage.page_id == page_id)
+            .options(selectinload(ComicImage.stored_object))
             .order_by(ComicImage.created_at.desc(), ComicImage.id.desc())
         )
         return list(self.session.scalars(statement))
@@ -1604,7 +1625,7 @@ class ComicRepository:
         return list(
             self.session.scalars(
                 select(GenerationTask)
-                .options(defer(GenerationTask.input_snapshot_json))
+                .options(defer(GenerationTask.input_snapshot))
                 .where(
                     GenerationTask.script_task_id == script_task_id,
                     GenerationTask.task_kind == GenerationTaskKind.BATCH,
@@ -1703,9 +1724,9 @@ class ComicRepository:
     def save_generation_task_snapshot(
         self,
         task: GenerationTask,
-        input_snapshot_json: str,
+        input_snapshot: dict[str, Any],
     ) -> GenerationTask:
-        task.input_snapshot_json = input_snapshot_json
+        task.input_snapshot = deepcopy(input_snapshot)
         self.session.commit()
         return task
 

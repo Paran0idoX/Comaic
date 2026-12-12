@@ -19,7 +19,7 @@
 
 核心文件：`backend/services/references/generation_service.py`、`backend/services/references/catalog.py`。
 
-- **存储原则**：只保存独立原图，**不生成拼板（collage）**。
+- **存储原则**：只保存独立原图，**不生成拼板（collage）**；所有上传与生成的原图经 `ImageIngestService` 校验解码后按内容寻址写入 `ObjectStore`，并通过 `object_id` / `object_url` 访问。
 - **内置三类（代码中集中声明，不做用户自定义分类管理）**：
   - **人物**：归属 `OutlineCharacter`；用途为 `脸部`、`全身`、`侧面`、`背面`；身体图可用 `outfit_variant_id` 标注当前造型。
   - **场景**：使用 `ReferenceSubject` 目录，`ScriptScene.reference_subject_id` 显式绑定目录场景。场景参考图直接归属场景目录条目，`entity_id` 必须为 `NULL`；只描述固定建筑、布局、材质、陈设与固有色，不消费页面条件或场景版本。
@@ -68,7 +68,7 @@
   - Negative Prompt preset 分别维护 tag 与自然语言内容；ShotPlanner 与 Negative preset 均在生图准备页管理。
 - **确定性逐页上下文**：
   - 组合大纲级 `outline_character`、分段级 `script_character`、任务级 `script_scene`、已批准视觉资产、单页结构化脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
-  - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context_json` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由页面脚本直接表达。
+  - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由页面脚本直接表达。
 - **输出语言与显式准备边界**：
   - 最终提示词输出语言（原文 / 中文 / 英文）只在生图准备中显式选择，显式语言转换每页翻译 4 个正/负向组件一次，三类格式共用，不修改源脚本和设定。
   - 三类 `ImageSpec` 全部成功后，页面状态更新为 `ComicPageStatus.SPEC_READY`。

@@ -38,7 +38,7 @@ def test_explicit_bindings_are_persisted_without_legacy_node_columns() -> None:
         },
     )
 
-    bindings = json.loads(repository.values["bindings_json"])["bindings"]
+    bindings = repository.values["bindings"]["bindings"]
     assert {"source": "prompt.positive", "node_id": "1", "input_name": "text"} in bindings
     assert {"source": "render.seed", "node_id": "2", "input_name": "seed"} in bindings
     assert "positive_node_id" not in repository.values

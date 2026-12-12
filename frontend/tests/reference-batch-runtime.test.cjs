@@ -25,7 +25,7 @@ const harness = (overrides = {}) => {
     currentCharacters: [{ outline_character_id: 11, outfit_variant_id: 51 }],
     scenes: [{ id: 31, reference_subject_id: 21, name: '车站' }],
     sceneVersions: [{ id: 61, script_scene_id: 31, status: 'approved' }, { id: 62, script_scene_id: 31, status: 'archived' }],
-    assets: [{ id: 81, project_id: 1, status: 'approved', entity_type: 'scene', role: 'scene_master', local_path: 'canvas.png' }],
+    assets: [{ id: 81, project_id: 1, status: 'approved', entity_type: 'scene', role: 'scene_master', object_id: 81, object_url: '/api/objects/81/content' }],
     taskUpdates: [],
     ...overrides,
   })

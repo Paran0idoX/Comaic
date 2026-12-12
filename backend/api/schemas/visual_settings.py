@@ -124,7 +124,8 @@ class VisualAssetResponse(BaseModel):
     outfit_variant_id: int | None = None
     role: VisualAssetRole
     storage_kind: str
-    local_path: str | None
+    object_id: int | None
+    object_url: str | None
     renderer_locator: str | None
     mime_type: str | None
     sha256: str | None

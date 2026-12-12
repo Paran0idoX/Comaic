@@ -20,6 +20,7 @@ from backend.models.comic import (
     ScriptScene,
     ScriptSection,
     ConversationSession,
+    StoredObject,
     VisualAsset,
 )
 from backend.db.base import Base
@@ -168,13 +169,13 @@ def _seed_project(session):
         key="repair_coat",
         version=1,
         name="Repair coat",
-        garment_components_json='["navy repair coat"]',
-        layer_order_json='["shirt","coat"]',
-        colors_json='["navy","brass"]',
-        materials_json='["canvas"]',
-        patterns_json="[]",
-        accessories_json='["red tool belt"]',
-        trigger_tokens_json='["repair_coat_v1"]',
+        garment_components=["navy repair coat"],
+        layer_order=["shirt", "coat"],
+        colors=["navy", "brass"],
+        materials=["canvas"],
+        patterns=[],
+        accessories=["red tool belt"],
+        trigger_tokens=["repair_coat_v1"],
         negative_constraints="no red coat",
         status=ApprovalStatus.APPROVED,
     )
@@ -205,12 +206,12 @@ def _seed_project(session):
             composition="medium shot",
             character_action="checks the generator",
             dialogue="No text",
-            scene_conditions_json=json.dumps({
+            scene_conditions={
                 "time_of_day": "night",
                 "weather": "rain",
                 "lighting": "warm desk lamp",
                 "atmosphere": "",
-            }),
+            },
             status=ComicPageStatus.SCRIPT_READY,
             script_review_status=PageScriptReviewStatus.PASSED,
         )
@@ -222,12 +223,12 @@ def _seed_project(session):
         project_id=project.id,
         script_scene=scene,
         version=1,
-        landmarks_json='["arched east window"]',
-        spatial_relations_json='{"generator":"below_window"}',
-        camera_presets_json="[]",
-        object_states_json='{"north_door":"closed"}',
-        color_palette_json='["navy","amber"]',
-        lighting_state_json='{"desk_lamp":"on"}',
+        landmarks=["arched east window"],
+        spatial_relations={"generator": "below_window"},
+        camera_presets=[],
+        object_states={"north_door": "closed"},
+        color_palette=["navy", "amber"],
+        lighting_state={"desk_lamp": "on"},
         status=ApprovalStatus.APPROVED,
     )
     scene.selected_visual_version = scene_version
@@ -307,10 +308,17 @@ def test_manual_page_edit_clears_stale_selection_but_preserves_candidate() -> No
     session = _session()
     task, pages = _seed_project(session)
     original = pages[0]
+    stored = StoredObject(
+        key="images/00/selected.png",
+        sha256="0" * 64,
+        size=10,
+        content_type="image/png",
+    )
+    session.add(stored)
+    session.flush()
     candidate = ComicImage(
         page=original,
-        image_url="/api/images/selected.png",
-        local_path="outputs/selected.png",
+        object_id=stored.id,
         seed=123,
         is_selected=True,
     )
@@ -418,7 +426,7 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
     assert pages[0].status == ComicPageStatus.SPEC_READY
 
     shot_plans = {
-        plan.page.page_no: json.loads(plan.context_json)
+        plan.page.page_no: plan.context
         for plan in [session.get(ImageSpec, item["id"]).shot_plan for item in specs]
     }
     assert shot_plans[1]["page_script"]["summary"] == pages[0].summary
@@ -508,8 +516,16 @@ def test_asset_metadata_clothing_and_subject_association_are_part_of_source_hash
     task, pages = _seed_project(session)
     service = ImageSpecService(ImageSpecRepository(session))
     asset = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.IDENTITY_FACE))
+    stored = StoredObject(
+        key="images/11/independent-original.webp",
+        sha256="1" * 64,
+        size=128,
+        content_type="image/webp",
+    )
+    session.add(stored)
+    session.commit()
     previous = service.current_page_context_source_hash(task.id)
-    for field, value in [("outfit_variant_id", pages[0].visual_characters[0].outfit_variant_id), ("mime_type", "image/webp"), ("width", 240), ("height", 360), ("local_path", "independent-original.webp")]:
+    for field, value in [("outfit_variant_id", pages[0].visual_characters[0].outfit_variant_id), ("mime_type", "image/webp"), ("width", 240), ("height", 360), ("object_id", stored.id)]:
         setattr(asset, field, value)
         session.commit()
         current = service.current_page_context_source_hash(task.id)

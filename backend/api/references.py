@@ -8,7 +8,6 @@ import json
 from threading import Lock
 
 from fastapi import APIRouter, Depends, Request, status
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, sessionmaker
 from sse_starlette.sse import EventSourceResponse
 
@@ -66,6 +65,7 @@ from backend.services.references.catalog import (
 )
 from backend.services.references.generation_service import ReferenceGenerationService
 from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.storage import object_url
 
 
 router = APIRouter(prefix="/api/references", tags=["references"])
@@ -81,7 +81,8 @@ def image_response(image: ReferenceImage) -> ReferenceImageResponse:
     return ReferenceImageResponse(
         id=image.id,
         artifact_index=image.artifact_index,
-        image_url=f"/api/references/images/{image.id}/file",
+        object_id=image.object_id,
+        object_url=object_url(image.object_id) or "",
         sha256=image.sha256,
         width=image.width,
         height=image.height,
@@ -93,10 +94,7 @@ def image_response(image: ReferenceImage) -> ReferenceImageResponse:
 def run_response(run: ReferenceGenerationRun) -> ReferenceRunResponse:
     images = [image_response(image) for image in run.images]
     primary = next((image for image in images if image.artifact_index == 1), None)
-    try:
-        degradations = json.loads(run.degradation_json or "[]")
-    except json.JSONDecodeError:
-        degradations = []
+    degradations = run.degradations if isinstance(run.degradations, list) else []
     return ReferenceRunResponse(
         id=run.id,
         candidate_index=run.candidate_index,
@@ -110,7 +108,7 @@ def run_response(run: ReferenceGenerationRun) -> ReferenceRunResponse:
         review_status=run.review_status,
         seed_applied=run.seed_applied,
         external_request_id=run.external_request_id,
-        degradations=degradations if isinstance(degradations, list) else [],
+        degradations=degradations,
         error_code=run.error_code,
         images=images,
         primary_image=primary,
@@ -167,15 +165,9 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
     grouped: dict[int, list[ReferenceGenerationRun]] = {}
     for run in task.runs:
         grouped.setdefault(run.candidate_index, []).append(run)
-    try:
-        prompts = json.loads(task.prompt_snapshot_json or "{}")
-    except json.JSONDecodeError:
-        prompts = {}
-    try:
-        progress = json.loads(task.progress_json or "{}")
-    except json.JSONDecodeError:
-        progress = {}
-    snapshot = json.loads(task.subject_snapshot_json or "{}")
+    prompts = task.prompt_snapshot if isinstance(task.prompt_snapshot, dict) else {}
+    progress = task.progress if isinstance(task.progress, dict) else {}
+    snapshot = task.subject_snapshot if isinstance(task.subject_snapshot, dict) else {}
     character_name = (
         (task.outline_character.name or task.outline_character.character_key)
         if task.outline_character is not None
@@ -183,7 +175,7 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
     )
     sizes = {}
     for run in task.runs:
-        render = json.loads(run.applied_spec_json or "{}").get("render", {})
+        render = (run.applied_spec or {}).get("render", {}) if isinstance(run.applied_spec, dict) else {}
         if render.get("width") and render.get("height"):
             sizes[run.role.value] = {"width": render["width"], "height": render["height"]}
     roles = selected_task_roles(task)
@@ -205,14 +197,14 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
         candidate_count=task.candidate_count,
         prompt_type=task.prompt_type,
         selected_roles=list(roles),
-        source_asset_ids=json.loads(task.source_asset_ids_json or "[]"),
+        source_asset_ids=list(task.source_asset_ids or []),
         sizes=sizes,
         prompts={
             key: ReferencePromptPair(**value)
             for key, value in prompts.items()
             if isinstance(value, dict)
         },
-        progress=progress if isinstance(progress, dict) else {},
+        progress=progress,
         approved_candidate_index=task.approved_candidate_index,
         error_code=task.error_code,
         heartbeat_at=task.heartbeat_at,
@@ -674,18 +666,5 @@ def approve_image(
 ):
     try:
         return asset_response(service(session).approve_image(image_id))
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-
-
-@router.get("/images/{image_id}/file")
-def image_file(
-    image_id: int,
-    request: Request,
-    session: Session = Depends(get_session),
-):
-    try:
-        path, mime_type = service(session).artifact_file(image_id)
-        return FileResponse(path, media_type=mime_type)
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc

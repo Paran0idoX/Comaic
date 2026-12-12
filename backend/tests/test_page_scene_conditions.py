@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.api.schemas.script import UpdatePageScriptRequest
 from backend.api.scripts import page_to_response
 from backend.i18n.errors import AppError
-from backend.models.comic import ComicImage, ComicProject, ScriptCharacter, ScriptGenerationTask, ScriptScene, ScriptSection
+from backend.models.comic import ComicImage, ComicProject, ScriptCharacter, ScriptGenerationTask, ScriptScene, ScriptSection, StoredObject
 from backend.models.enums import PageScriptReviewStatus, ScriptGenerationMode, ScriptSectionStatus, VisualEntityType
 from backend.models.scene_conditions import page_scene_conditions
 from backend.repositories.comic_repository import ComicRepository
@@ -40,7 +40,7 @@ def neutralize(service, task, pages):
             asset.entity_id = None
             asset.reference_subject_id = page_scene.reference_subject_id
     for page, conditions in zip(pages, (DAY, NIGHT)):
-        page.scene_conditions_json = json.dumps(conditions)
+        page.scene_conditions = conditions
     service.repository.session.commit()
     return page_scene.reference_subject
 
@@ -66,7 +66,7 @@ async def test_same_fixed_location_shares_reference_but_has_different_conditions
         assert len(specs) == 3
         for spec in specs:
             assert all(value in spec.positive_prompt for value in conditions.values())
-            refs.append([item["asset_id"] for item in json.loads(spec.spec_json)["reference_plan"]["items"]
+            refs.append([item["asset_id"] for item in spec.spec["reference_plan"]["items"]
                          if item["owner"]["category"] == "scene"])
     assert all(value == refs[0] and value for value in refs)
 
@@ -76,7 +76,7 @@ async def test_numeric_time_and_color_temperature_survive_all_prompt_forms(conte
     service, task, pages = context_service
     neutralize(service, task, pages)
     conditions = {**DAY, "time_of_day": "18:30", "lighting": "2700 K desk light"}
-    pages[0].scene_conditions_json = json.dumps(conditions)
+    pages[0].scene_conditions = conditions
     service.repository.session.commit()
     events = [event async for event in _stream(service, task)]
     assert events[-1][0] == "done"
@@ -93,7 +93,17 @@ def test_manual_edit_updates_one_page_and_preserves_omitted_bindings(context_ser
     repository = ComicRepository(service.repository.session)
     writer = ScriptService(repository)
     original_character_ids = [item.id for item in pages[0].visual_characters]
-    candidates = [ComicImage(page=page, is_selected=True, local_path=f"candidate-{page.id}.png") for page in pages]
+    stored_objects = [
+        StoredObject(
+            key=f"images/cc/candidate-{page.id}.png",
+            sha256=f"{page.id:064d}",
+            size=10,
+            content_type="image/png",
+        )
+        for page in pages
+    ]
+    service.repository.session.add_all(stored_objects); service.repository.session.flush()
+    candidates = [ComicImage(page=page, is_selected=True, object_id=stored.id) for page, stored in zip(pages, stored_objects)]
     service.repository.session.add_all(candidates); service.repository.session.flush()
     for page, candidate in zip(pages, candidates):
         page.selected_image_id = candidate.id
@@ -213,8 +223,8 @@ async def test_reviewer_reads_actual_rebinding_and_sse_names(context_service, mo
     writer = ScriptService(ComicRepository(service.repository.session))
     original = pages[0].script_scene
     page_plan = [{"page_no": 1, "scene_key": original.scene_key, "beat": "repair"}] if with_page_plan else []
-    task.section_plan = json.dumps([{"section_no": 1, "scenes": [{"scene_key": original.scene_key}],
-                                    **({"page_plan": page_plan} if with_page_plan else {})}])
+    task.section_plan = [{"section_no": 1, "scenes": [{"scene_key": original.scene_key}],
+                          **({"page_plan": page_plan} if with_page_plan else {})}]
     room = ScriptScene(task=task, scene_key="library", name="Library", environment_details="fixed shelves")
     service.repository.session.add(room); service.repository.session.commit()
     saved = writer.upsert_manual_page_script(project_id=task.project_id, task_id=task.id, page_no=1,

@@ -625,7 +625,7 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用明确的批
     h.callbacks.onEvent('queued', { page_no: 1, comfy_prompt_id: 'legacy-only-id' })
     assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：legacy-only-id')
     h.selectedProjectId.value = 2; await h.flush()
-    h.callbacks.onEvent('image', { id: 900, page_id: 110, page_no: 1, image_url: '/mock.png' }); await h.flush()
+    h.callbacks.onEvent('image', { id: 900, page_id: 110, page_no: 1, object_id: 900, object_url: '/api/objects/900/content' }); await h.flush()
     assert.equal(h.state.pages.value[0].page_id, 210)
     assert.deepEqual(h.state.pages.value[0].images, [])
     h.route.query = { project_id: '1', script_task_id: '11', batch_id: '112', tab: 'generate' }; await h.flush()
@@ -650,7 +650,7 @@ for (const completion of [{ status: 'failed' }, { status: 'succeeded', failed: 1
       const batch = { ...h.batches[0], id: 112, status: 'running' }
       h.batches.push(batch)
       h.callbacks.onEvent('start', { task_id: 112, script_task_id: 11 }); await h.flush()
-      const image = { id: 900, page_id: 110, page_no: 1, image_url: '/mock.png' }
+      const image = { id: 900, page_id: 110, page_no: 1, object_id: 900, object_url: '/api/objects/900/content' }
       h.callbacks.onEvent('image', image)
       assert.equal(h.state.pages.value[0].images[0].id, 900)
       h.imageApi.listImageGenerationPages = async taskId => [{ ...h.page(taskId), images: [image], completed_candidates: 1 }]

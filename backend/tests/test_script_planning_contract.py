@@ -91,7 +91,7 @@ def test_locked_page_plan_reaches_writer_and_supervisor_after_reload(context_ser
     session.expire_all()
     section = repository.list_script_sections(task.id)[0]
     locked = service._section_visual_context(task_id=task.id, section=section, outline_version_id=task.outline_version_id)
-    assert locked["page_plan"] == json.loads(task.section_plan)[0]["page_plan"] == normalized[0]["page_plan"]
+    assert locked["page_plan"] == task.section_plan[0]["page_plan"] == normalized[0]["page_plan"]
     current_section = service._section_agent_context(section, locked)
     writer_input = PageScriptWriterAgent._build_section_input(
         outline="Campus story", total_pages=2, current_section=current_section, target_page_no=1,

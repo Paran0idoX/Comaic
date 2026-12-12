@@ -1,3 +1,6 @@
+from copy import deepcopy
+from typing import Any
+
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -55,10 +58,10 @@ class GenerationRepository:
         candidate_index: int,
         seed: int,
         seed_strategy: SeedStrategy,
-        bindings_json: str,
-        resolved_assets_json: str,
-        degradation_json: str,
-        applied_spec_json: str,
+        bindings: dict[str, Any],
+        resolved_assets: list[Any],
+        degradations: list[Any],
+        applied_spec: dict[str, Any],
     ) -> GenerationRun:
         run = GenerationRun(
             generation_task_id=generation_task_id,
@@ -72,10 +75,10 @@ class GenerationRepository:
             seed=seed,
             seed_strategy=seed_strategy,
             status=GenerationRunStatus.PENDING,
-            bindings_json=bindings_json,
-            resolved_assets_json=resolved_assets_json,
-            degradation_json=degradation_json,
-            applied_spec_json=applied_spec_json,
+            bindings=deepcopy(bindings),
+            resolved_assets=deepcopy(resolved_assets),
+            degradations=deepcopy(degradations),
+            applied_spec=deepcopy(applied_spec),
         )
         self.session.add(run)
         self.session.commit()
@@ -89,11 +92,11 @@ class GenerationRepository:
         status: GenerationRunStatus | None = None,
         external_request_id: str | None = None,
         seed_applied: bool | None = None,
-        workflow_json: str | None = None,
+        workflow: dict[str, Any] | None = None,
         workflow_hash: str | None = None,
-        degradation_json: str | None = None,
-        applied_spec_json: str | None = None,
-        resolved_assets_json: str | None = None,
+        degradations: list[Any] | None = None,
+        applied_spec: dict[str, Any] | None = None,
+        resolved_assets: list[Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
     ) -> GenerationRun:
@@ -110,11 +113,11 @@ class GenerationRepository:
             "status": status,
             "external_request_id": external_request_id,
             "seed_applied": seed_applied,
-            "workflow_json": workflow_json,
+            "workflow": deepcopy(workflow) if workflow is not None else None,
             "workflow_hash": workflow_hash,
-            "degradation_json": degradation_json,
-            "applied_spec_json": applied_spec_json,
-            "resolved_assets_json": resolved_assets_json,
+            "degradations": deepcopy(degradations) if degradations is not None else None,
+            "applied_spec": deepcopy(applied_spec) if applied_spec is not None else None,
+            "resolved_assets": deepcopy(resolved_assets) if resolved_assets is not None else None,
             "error_code": error_code,
             "error_message": error_message,
         }.items():
@@ -131,7 +134,7 @@ class GenerationRepository:
         *,
         run_id: int,
         page_id: int,
-        local_path: str,
+        object_id: int,
         seed: int,
         workflow_name: str,
         prompt: str,
@@ -145,7 +148,7 @@ class GenerationRepository:
             generation_run_id=run_id,
             artifact_index=artifact_index,
             page_id=page_id,
-            local_path=local_path,
+            object_id=object_id,
             seed=seed,
             workflow_name=workflow_name,
             prompt=prompt,
@@ -164,7 +167,7 @@ class GenerationRepository:
             select(GenerationRun)
             .where(GenerationRun.id == run_id)
             .options(
-                selectinload(GenerationRun.images),
+                selectinload(GenerationRun.images).selectinload(ComicImage.stored_object),
                 selectinload(GenerationRun.image_spec),
                 selectinload(GenerationRun.tool_preset),
             )
@@ -199,7 +202,7 @@ class GenerationRepository:
             self.session.scalars(
                 select(GenerationRun)
                 .where(GenerationRun.batch_task_id == batch_task_id)
-                .options(selectinload(GenerationRun.images))
+                .options(selectinload(GenerationRun.images).selectinload(ComicImage.stored_object))
                 .order_by(
                     GenerationRun.candidate_index,
                     GenerationRun.page_id,

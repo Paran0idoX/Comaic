@@ -32,6 +32,8 @@ from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_compilers import compiler_for_prompt_type
 from backend.services.references.selection import ReferenceSelectionService
+from copy import deepcopy
+from backend.storage.base import object_url
 from backend.utils.json_utils import canonical_hash, canonical_json
 from backend.models.scene_conditions import page_scene_conditions
 from backend.utils.prompt_loader import PromptLoader
@@ -226,7 +228,7 @@ class ImageSpecService:
                     )
                 page_data = self._page_payload(page)
                 controls = self._available_controls(page_context)
-                plan = self._loads_object(existing.plan_json) if existing else await planner.plan(
+                plan = deepcopy(existing.plan) if existing else await planner.plan(
                     page=page_data,
                     snapshot=page_context,
                     available_controls=controls,
@@ -316,7 +318,7 @@ class ImageSpecService:
                         batch,
                         completed_pages=completed_pages,
                         completed_specs=completed_specs,
-                        failed_pages_json=canonical_json(failed_pages),
+                        failed_pages=failed_pages,
                     )
                     yield "page_error", self._public_page_failure_payload(failure)
                     continue
@@ -325,10 +327,10 @@ class ImageSpecService:
                     page_context, page_context_hash = contexts_by_page[page.id]
                     shot_plan = existing_plan or self.repository.add_shot_plan(
                         page_id=page.id,
-                        context_json=canonical_json(page_context),
+                        context=page_context,
                         context_hash=page_context_hash,
                         planner_preset_id=context["planner_preset"].id,
-                        plan_json=canonical_json(plan_data),
+                        plan=plan_data,
                         plan_hash=self._shot_plan_source_hash(
                             plan=plan_data,
                             planner_preset=context["planner_preset"],
@@ -374,7 +376,7 @@ class ImageSpecService:
                         batch,
                         completed_pages=completed_pages,
                         completed_specs=completed_specs,
-                        failed_pages_json=canonical_json(failed_pages),
+                        failed_pages=failed_pages,
                     )
                 except Exception as exc:
                     failure = self._page_compilation_failure(page, exc)
@@ -383,7 +385,7 @@ class ImageSpecService:
                         batch,
                         completed_pages=completed_pages,
                         completed_specs=completed_specs,
-                        failed_pages_json=canonical_json(failed_pages),
+                        failed_pages=failed_pages,
                     )
                     yield "page_error", self._public_page_failure_payload(failure)
 
@@ -400,7 +402,7 @@ class ImageSpecService:
                     batch,
                     completed_pages=completed_pages,
                     completed_specs=completed_specs,
-                    failed_pages_json=details,
+                    failed_pages=failed_pages,
                     error_code=batch_error_code,
                     error_message=details,
                 )
@@ -429,7 +431,7 @@ class ImageSpecService:
                 batch,
                 completed_pages=completed_pages,
                 completed_specs=completed_specs,
-                failed_pages_json=canonical_json(failed_pages),
+                failed_pages=failed_pages,
                 error_code="image_spec.compilation_interrupted",
                 error_message="ImageSpec compilation stream was cancelled.",
             )
@@ -442,7 +444,7 @@ class ImageSpecService:
                 batch,
                 completed_pages=completed_pages,
                 completed_specs=completed_specs,
-                failed_pages_json=canonical_json(failed_pages),
+                failed_pages=failed_pages,
                 error_code="image_spec.compilation_failed",
                 error_message=str(exc),
             )
@@ -463,7 +465,7 @@ class ImageSpecService:
                     batch,
                     completed_pages=completed_pages,
                     completed_specs=completed_specs,
-                    failed_pages_json=canonical_json(failed_pages),
+                    failed_pages=failed_pages,
                     error_code="image_spec.compilation_interrupted",
                     error_message="ImageSpec compilation stream ended before completion.",
                 )
@@ -483,7 +485,7 @@ class ImageSpecService:
         ):
             if shot_plan.planner_preset_id != context["planner_preset"].id:
                 continue
-            plan = self._loads_object(shot_plan.plan_json)
+            plan = deepcopy(shot_plan.plan)
             current_hash = self._shot_plan_source_hash(
                 plan=plan,
                 planner_preset=context["planner_preset"],
@@ -531,7 +533,7 @@ class ImageSpecService:
             ):
                 continue
             current_plan_hash = self._shot_plan_source_hash(
-                plan=self._loads_object(shot_plan.plan_json),
+                plan=shot_plan.plan,
                 planner_preset=context["planner_preset"],
                 planner_model=context["llm_model"],
                 planner_system_prompt=context["planner_system_prompt"],
@@ -645,7 +647,7 @@ class ImageSpecService:
             "completed_pages": item.completed_pages,
             "total_specs": item.total_specs,
             "completed_specs": item.completed_specs,
-            "failed_pages": ImageSpecService._loads_list(item.failed_pages_json),
+            "failed_pages": deepcopy(item.failed_pages or []),
             "error_code": item.error_code,
             "error_message": item.error_message,
             "created_at": item.created_at.isoformat(),
@@ -694,7 +696,7 @@ class ImageSpecService:
 
         reasons = []
         if spec.context_hash != canonical_hash(current_context):
-            previous = self._loads_object(spec.shot_plan.context_json)
+            previous = spec.shot_plan.context or {}
             for fields, reason in (
                 (("page_script", "scene_conditions"), ImageSpecStaleReason.PAGE_SCRIPT_CHANGED),
                 (("characters",), ImageSpecStaleReason.CHARACTER_INPUTS_CHANGED),
@@ -748,7 +750,7 @@ class ImageSpecService:
             else None
         )
         current_plan_hash = self._shot_plan_source_hash(
-            plan=self._loads_object(spec.shot_plan.plan_json),
+            plan=spec.shot_plan.plan or {},
             planner_preset=planner_preset,
             planner_model=spec.shot_plan.planner_model,
         )
@@ -757,7 +759,7 @@ class ImageSpecService:
             plan_hash=current_plan_hash,
             prompt_type=spec.prompt_type,
             negative_preset=negative_preset,
-            prompt_language=PromptLanguage(self._loads_object(spec.spec_json).get("prompt_language", "original")),
+            prompt_language=PromptLanguage((spec.spec or {}).get("prompt_language", "original")),
         )
 
     def _prepare_context(
@@ -987,7 +989,7 @@ class ImageSpecService:
                 "lighting": "",
                 "weather": "",
                 "environment_details": scene.environment_details,
-                "color_palette": self._loads_list(approved_version.color_palette_json)
+                "color_palette": list(approved_version.color_palette or [])
                 if approved_version
                 else scene.color_palette,
                 "negative_constraints": scene.negative_constraints,
@@ -999,15 +1001,15 @@ class ImageSpecService:
                 "reference_description": reference_subject.get("description", ""),
                 "reference_negative_constraints": reference_subject.get("negative_constraints", ""),
                 "catalog_assets": [asset for asset in context["assets_by_reference_subject"].get(scene.reference_subject_id, []) if asset.get("entity_id") is None],
-                "landmarks": self._loads_list(approved_version.landmarks_json)
+                "landmarks": list(approved_version.landmarks or [])
                 if approved_version
                 else [],
-                "spatial_relations": self._loads_object(approved_version.spatial_relations_json)
+                "spatial_relations": deepcopy(approved_version.spatial_relations or {})
                 if approved_version
                 else {},
                 "object_states": {},
                 "light_states": {},
-                "camera_presets": self._loads_list(approved_version.camera_presets_json)
+                "camera_presets": list(approved_version.camera_presets or [])
                 if approved_version
                 else [],
                 "assets": [],
@@ -1027,7 +1029,7 @@ class ImageSpecService:
         prompt_language: PromptLanguage = PromptLanguage.ORIGINAL,
         prompt_components: dict[str, str] | None = None,
     ) -> ImageSpec:
-        plan_data = self._loads_object(shot_plan.plan_json)
+        plan_data = deepcopy(shot_plan.plan or {})
         combined_source_hash = self._image_spec_source_hash(
             context_hash=page_context_hash,
             plan_hash=shot_plan.plan_hash,
@@ -1051,11 +1053,11 @@ class ImageSpecService:
             context_hash=page_context_hash,
             prompt_type=prompt_type,
             negative_prompt_preset_id=negative_preset.id if negative_preset else None,
-            spec_json=canonical_json(compiled.spec),
+            spec=compiled.spec,
             positive_prompt=compiled.positive_prompt,
             negative_prompt=compiled.negative_prompt,
-            required_capabilities_json=canonical_json(compiled.required_capabilities),
-            warnings_json=canonical_json(compiled.warnings),
+            required_capabilities=compiled.required_capabilities,
+            warnings=compiled.warnings,
             source_hash=combined_source_hash,
             spec_hash=compiled.spec_hash,
             compiler_key=compiler.compiler_key,
@@ -1203,23 +1205,23 @@ class ImageSpecService:
             "version": item.version,
             "name": item.name,
             "status": item.status.value,
-            "garment_components": self._loads_list(item.garment_components_json),
-            "layer_order": self._loads_list(item.layer_order_json),
-            "colors": self._loads_list(item.colors_json),
-            "materials": self._loads_list(item.materials_json),
-            "patterns": self._loads_list(item.patterns_json),
-            "accessories": self._loads_list(item.accessories_json),
-            "trigger_tokens": self._loads_list(item.trigger_tokens_json),
+            "garment_components": list(item.garment_components or []),
+            "layer_order": list(item.layer_order or []),
+            "colors": list(item.colors or []),
+            "materials": list(item.materials or []),
+            "patterns": list(item.patterns or []),
+            "accessories": list(item.accessories or []),
+            "trigger_tokens": list(item.trigger_tokens or []),
             "negative_constraints": item.negative_constraints,
             "assets": assets,
         }
 
     def _outfit_description(self, item: OutfitVariant) -> str:
         values = (
-            self._loads_list(item.garment_components_json)
-            + self._loads_list(item.colors_json)
-            + self._loads_list(item.materials_json)
-            + self._loads_list(item.patterns_json)
+            list(item.garment_components or [])
+            + list(item.colors or [])
+            + list(item.materials or [])
+            + list(item.patterns or [])
         )
         return ", ".join(str(value) for value in values if str(value).strip()) or item.name
 
@@ -1261,14 +1263,16 @@ class ImageSpecService:
             "reference_subject_id": asset.reference_subject_id,
             "outfit_variant_id": asset.outfit_variant_id,
             "storage_kind": asset.storage_kind.value,
-            "local_path": asset.local_path,
+            "object_id": asset.object_id,
+            "object_key": asset.stored_object.key if asset.stored_object else None,
+            "object_url": object_url(asset.object_id),
             "renderer_locator": asset.renderer_locator,
             "sha256": asset.sha256,
             "version": asset.version,
             "mime_type": asset.mime_type,
             "width": asset.width,
             "height": asset.height,
-            "crop_metadata_json": asset.crop_metadata_json,
+            "crop_metadata": deepcopy(asset.crop_metadata or {}),
             "mask_asset_id": asset.mask_asset_id,
             "derived_from_asset_id": asset.derived_from_asset_id,
         }
@@ -1304,7 +1308,7 @@ class ImageSpecService:
             "id": plan.id,
             "page_id": page.id,
             "page_no": page.page_no,
-            "plan": ImageSpecService._loads_object(plan.plan_json),
+            "plan": deepcopy(plan.plan or {}),
             "plan_hash": plan.plan_hash,
             "created_at": plan.created_at.isoformat(),
         }
@@ -1318,34 +1322,14 @@ class ImageSpecService:
             "shot_plan_id": spec.shot_plan_id,
             "context_hash": spec.context_hash,
             "prompt_type": spec.prompt_type.value,
-            "spec": ImageSpecService._loads_object(spec.spec_json),
+            "spec": deepcopy(spec.spec or {}),
             "positive_prompt": spec.positive_prompt,
             "negative_prompt": spec.negative_prompt,
-            "required_capabilities": ImageSpecService._loads_list(
-                spec.required_capabilities_json
-            ),
-            "warnings": ImageSpecService._loads_list(spec.warnings_json),
+            "required_capabilities": list(spec.required_capabilities or []),
+            "warnings": deepcopy(spec.warnings or []),
             "source_hash": spec.source_hash,
             "spec_hash": spec.spec_hash,
             "compiler_key": spec.compiler_key,
             "compiler_version": spec.compiler_version,
             "created_at": spec.created_at.isoformat(),
         }
-
-    @staticmethod
-    def _loads_object(value: str) -> dict[str, Any]:
-        import json
-
-        parsed = json.loads(value)
-        if not isinstance(parsed, dict):
-            raise ValueError("Stored visual JSON must be an object.")
-        return parsed
-
-    @staticmethod
-    def _loads_list(value: str) -> list[Any]:
-        import json
-
-        parsed = json.loads(value)
-        if not isinstance(parsed, list):
-            raise ValueError("Stored visual JSON must be an array.")
-        return parsed

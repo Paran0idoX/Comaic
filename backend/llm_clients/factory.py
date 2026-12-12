@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 
 from langchain_anthropic import ChatAnthropic
@@ -223,8 +222,8 @@ def ensure_llm_configs(repository: ComicRepository) -> list[LLMConfig]:
         name="Default DeepSeek",
         provider=LLMProvider.DEEPSEEK,
         base_url="",
-        model_names=json.dumps([default_model], ensure_ascii=False),
-        model_system_prompt_defaults_json=initial_model_prompt_defaults(LLMProvider.DEEPSEEK, [default_model]),
+        model_names=[default_model],
+        model_system_prompt_defaults=initial_model_prompt_defaults(LLMProvider.DEEPSEEK, [default_model]),
         default_model=default_model,
         api_key=None,
         is_active=True,

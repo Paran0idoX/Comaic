@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from backend.api.consistency_evaluation import router as consistency_evaluation_router
 from backend.api.image_generation import router as image_generation_router
 from backend.api.image_specs import router as image_specs_router
+from backend.api.objects import router as objects_router
 from backend.api.outline import router as outline_router
 from backend.api.projects import router as projects_router
 from backend.api.references import router as references_router
@@ -91,6 +92,7 @@ app.include_router(references_router)
 app.include_router(consistency_evaluation_router)
 app.include_router(settings_router)
 app.include_router(visual_settings_router)
+app.include_router(objects_router)
 
 
 @app.exception_handler(RequestValidationError)

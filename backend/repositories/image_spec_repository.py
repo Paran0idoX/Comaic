@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Any
 
 from sqlalchemy import select
@@ -82,7 +83,9 @@ class ImageSpecRepository:
         *,
         approved_only: bool = True,
     ) -> list[VisualAsset]:
-        statement = select(VisualAsset).where(VisualAsset.project_id == project_id)
+        statement = select(VisualAsset).where(VisualAsset.project_id == project_id).options(
+            selectinload(VisualAsset.stored_object)
+        )
         if approved_only:
             statement = statement.where(VisualAsset.status == ApprovalStatus.APPROVED)
         return list(self.session.scalars(statement.order_by(VisualAsset.id)))
@@ -210,20 +213,20 @@ class ImageSpecRepository:
         self,
         *,
         page_id: int,
-        context_json: str,
+        context: dict[str, Any],
         context_hash: str,
         planner_preset_id: int | None,
-        plan_json: str,
+        plan: dict[str, Any],
         plan_hash: str,
         planner_model: str | None,
         prompt_version: str,
     ) -> PageShotPlan:
         item = PageShotPlan(
             page_id=page_id,
-            context_json=context_json,
+            context=deepcopy(context),
             context_hash=context_hash,
             planner_preset_id=planner_preset_id,
-            plan_json=plan_json,
+            plan=deepcopy(plan),
             plan_hash=plan_hash,
             planner_model=planner_model,
             prompt_version=prompt_version,
@@ -241,11 +244,11 @@ class ImageSpecRepository:
         context_hash: str,
         prompt_type: ImagePromptType,
         negative_prompt_preset_id: int | None,
-        spec_json: str,
+        spec: dict[str, Any],
         positive_prompt: str,
         negative_prompt: str,
-        required_capabilities_json: str,
-        warnings_json: str,
+        required_capabilities: list[str],
+        warnings: list[Any],
         source_hash: str,
         spec_hash: str,
         compiler_key: str,
@@ -257,11 +260,11 @@ class ImageSpecRepository:
             context_hash=context_hash,
             prompt_type=prompt_type,
             negative_prompt_preset_id=negative_prompt_preset_id,
-            spec_json=spec_json,
+            spec=deepcopy(spec),
             positive_prompt=positive_prompt,
             negative_prompt=negative_prompt,
-            required_capabilities_json=required_capabilities_json,
-            warnings_json=warnings_json,
+            required_capabilities=deepcopy(required_capabilities),
+            warnings=deepcopy(warnings),
             source_hash=source_hash,
             spec_hash=spec_hash,
             compiler_key=compiler_key,
@@ -324,7 +327,7 @@ class ImageSpecRepository:
             completed_pages=0,
             total_specs=total_specs,
             completed_specs=0,
-            failed_pages_json="[]",
+            failed_pages=[],
         )
         self.session.add(item)
         self.session.commit()
@@ -356,18 +359,18 @@ class ImageSpecRepository:
         *,
         completed_pages: int,
         completed_specs: int,
-        failed_pages_json: str = "[]",
+        failed_pages: list[dict[str, Any]] | None = None,
     ) -> None:
         item.completed_pages = completed_pages
         item.completed_specs = completed_specs
-        item.failed_pages_json = failed_pages_json
+        item.failed_pages = deepcopy(failed_pages) if failed_pages is not None else []
         self.session.commit()
 
     def complete_image_spec_compilation(self, item: ImageSpecCompilation) -> None:
         item.status = CompilationStatus.SUCCEEDED
         item.completed_pages = item.total_pages
         item.completed_specs = item.total_specs
-        item.failed_pages_json = "[]"
+        item.failed_pages = []
         item.error_code = None
         item.error_message = None
         self.session.commit()
@@ -378,14 +381,14 @@ class ImageSpecRepository:
         *,
         completed_pages: int,
         completed_specs: int,
-        failed_pages_json: str,
+        failed_pages: list[dict[str, Any]],
         error_code: str,
         error_message: str,
     ) -> None:
         item.status = CompilationStatus.FAILED
         item.completed_pages = completed_pages
         item.completed_specs = completed_specs
-        item.failed_pages_json = failed_pages_json
+        item.failed_pages = deepcopy(failed_pages)
         item.error_code = error_code
         item.error_message = error_message
         self.session.commit()

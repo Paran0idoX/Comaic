@@ -2,12 +2,12 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-type Reference = { order?: number; label?: string; asset_id?: number; id?: number; role?: string; purpose?: string; reason?: string; reason_code?: string; reason_params?: Record<string, string | number>; owner?: { category?: string; key?: string; name?: string } }
+type Reference = { order?: number; label?: string; asset_id?: number; id?: number; object_id?: number | null; object_url?: string | null; role?: string; purpose?: string; reason?: string; reason_code?: string; reason_params?: Record<string, string | number>; owner?: { category?: string; key?: string; name?: string } }
 type Plan = { order_known?: boolean; capacity?: number; items?: Reference[]; omitted?: Reference[]; fallbacks?: Reference[] }
 const props = defineProps<{ plan: unknown; actual?: boolean }>()
 const { t, te } = useI18n()
 const value = computed<Plan>(() => props.plan && typeof props.plan === 'object' ? props.plan as Plan : {})
-const source = (item: Reference) => `/api/visual-settings/assets/${item.asset_id ?? item.id}/file`
+const source = (item: Reference) => item.object_url || (item.object_id ? `/api/objects/${item.object_id}/content` : '')
 const reason = (item: Reference) => {
   const key = `referenceInputs.${item.reason_code?.split('.').pop()}`
   return item.reason_code && te(key) ? t(key, item.reason_params ?? {}) : item.reason ?? ''
@@ -22,7 +22,7 @@ const reason = (item: Reference) => {
       <p v-if="actual && value.capacity !== undefined">{{ t('referenceInputs.capacity', { count: value.capacity }) }}</p>
       <div v-if="value.items?.length" class="reference-grid">
         <article v-for="(item, index) in value.items" :key="`${item.asset_id ?? item.id}-${index}`" class="reference-item">
-          <el-image v-if="item.asset_id || item.id" :src="source(item)" :preview-src-list="[source(item)]" preview-teleported fit="contain" lazy>
+          <el-image v-if="source(item)" :src="source(item)" :preview-src-list="[source(item)]" preview-teleported fit="contain" lazy>
             <template #error><span>{{ t('referenceInputs.file_unavailable') }}</span></template>
           </el-image>
           <div>

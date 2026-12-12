@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
@@ -28,7 +28,6 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.models.time import utc_now
-from backend.utils.json_utils import canonical_json
 
 
 # 人脸身份编码只能使用有机会显示脸部的视角；背面图仍供生图选图使用。
@@ -80,7 +79,9 @@ class ConsistencyEvaluationRepository:
                 VisualAsset.role.in_(IDENTITY_ASSET_ROLES),
                 VisualAsset.status == ApprovalStatus.APPROVED,
                 VisualAsset.storage_kind == VisualAssetStorageKind.LOCAL_FILE,
+                VisualAsset.object_id.is_not(None),
             )
+            .options(selectinload(VisualAsset.stored_object))
             .order_by(VisualAsset.entity_id, VisualAsset.version, VisualAsset.id)
         )
         return list(self.session.scalars(statement))
@@ -120,10 +121,10 @@ class ConsistencyEvaluationRepository:
             script_task_id=script_task_id,
             status=ConsistencyEvaluationStatus.PENDING,
             source_hash=source_hash,
-            thresholds_json=canonical_json(thresholds),
-            manifest_json=canonical_json(manifest),
+            thresholds=deepcopy(thresholds),
+            manifest=deepcopy(manifest),
             metric_version=metric_version,
-            progress_json=canonical_json({"phase": "pending", "completed": 0}),
+            progress={"phase": "pending", "completed": 0},
         )
         try:
             self.session.add(task)
@@ -134,12 +135,10 @@ class ConsistencyEvaluationRepository:
                         evaluation_task_id=task.id,
                         candidate_index=int(track["candidate_index"]),
                         status=ConsistencyTrackStatus.PENDING,
-                        image_ids_json=canonical_json(
-                            {
-                                str(image["page_id"]): image["image_id"]
-                                for image in track["images"]
-                            }
-                        ),
+                        image_ids={
+                            str(image["page_id"]): image["image_id"]
+                            for image in track["images"]
+                        },
                     )
                 )
             self.session.commit()
@@ -172,7 +171,7 @@ class ConsistencyEvaluationRepository:
         if task.status != ConsistencyEvaluationStatus.FAILED:
             return self.get_task(task_id)  # type: ignore[return-value]
         task.status = ConsistencyEvaluationStatus.PENDING
-        task.progress_json = canonical_json({"phase": "pending", "completed": 0})
+        task.progress = {"phase": "pending", "completed": 0}
         task.error_code = None
         task.error_message = None
         task.heartbeat_at = None
@@ -180,8 +179,8 @@ class ConsistencyEvaluationRepository:
         for track in task.tracks:
             track.status = ConsistencyTrackStatus.PENDING
             track.passed = False
-            track.metrics_json = "{}"
-            track.details_json = "{}"
+            track.metrics = {}
+            track.details = {}
             track.error_code = None
             track.error_message = None
             track.adopted_at = None
@@ -235,7 +234,7 @@ class ConsistencyEvaluationRepository:
             }:
                 task.finished_at = utc_now()
         if progress is not None:
-            task.progress_json = canonical_json(progress)
+            task.progress = deepcopy(progress)
         if error_code is not None:
             task.error_code = error_code
         if error_message is not None:
@@ -261,9 +260,9 @@ class ConsistencyEvaluationRepository:
         track.status = status
         track.passed = status == ConsistencyTrackStatus.PASSED
         if metrics is not None:
-            track.metrics_json = canonical_json(metrics)
+            track.metrics = deepcopy(metrics)
         if details is not None:
-            track.details_json = canonical_json(details)
+            track.details = deepcopy(details)
         track.error_code = error_code
         track.error_message = error_message
         self.session.commit()
@@ -278,7 +277,7 @@ class ConsistencyEvaluationRepository:
             raise ValueError(f"ConsistencyEvaluationTrack not found: {track_id}")
         if track.status not in {ConsistencyTrackStatus.PASSED, ConsistencyTrackStatus.FAILED}:
             raise ValueError(f"Consistency track has not been evaluated: {track_id}")
-        image_ids = json.loads(track.image_ids_json)
+        image_ids = dict(track.image_ids or {})
         try:
             for raw_page_id, image_id in image_ids.items():
                 page_id = int(raw_page_id)

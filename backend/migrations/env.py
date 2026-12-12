@@ -7,6 +7,7 @@ from sqlalchemy.engine import make_url
 from backend.config import get_settings
 from backend.db.base import Base
 from backend.db.engine import get_engine
+from backend.db.types import JSONType
 import backend.models.comic  # noqa: F401 - 注册全部 ORM metadata
 
 
@@ -32,7 +33,18 @@ def compare_type(
     del migration_context, inspected_column, metadata_column
     if isinstance(metadata_type, sa.Enum) and isinstance(inspected_type, sa.String):
         return False
+    if isinstance(metadata_type, sa.JSON) and isinstance(inspected_type, sa.JSON):
+        return False
     return None
+
+
+def render_item(type_, obj, autogen_context):
+    """把跨方言 JSONType 渲染为项目符号，避免 Alembic 展开未导入的 PostgreSQL Variant。"""
+
+    if type_ == "type" and obj is JSONType:
+        autogen_context.imports.add("import backend.db.types")
+        return "backend.db.types.JSONType"
+    return False
 
 
 def run_migrations_offline() -> None:
@@ -46,6 +58,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=compare_type,
+        render_item=render_item,
         render_as_batch=is_sqlite,
     )
     with context.begin_transaction():
@@ -71,6 +84,7 @@ def run_migrations_online() -> None:
                 connection=connection,
                 target_metadata=target_metadata,
                 compare_type=compare_type,
+                render_item=render_item,
                 render_as_batch=is_sqlite,
             )
             with context.begin_transaction():

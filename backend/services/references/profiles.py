@@ -156,27 +156,35 @@ class ReferenceVisualProfileService:
             }
         elif kind == K.OUTFIT:
             fields = {
-                key: getattr(owner, key) or ""
+                key: (
+                    canonical_json(value)
+                    if isinstance(value := getattr(owner, key), (list, dict)) and value
+                    else ("" if isinstance(value, (list, dict)) else (value or ""))
+                )
                 for key in (
-                    "garment_components_json",
-                    "accessories_json",
-                    "colors_json",
-                    "materials_json",
-                    "patterns_json",
-                    "layer_order_json",
+                    "garment_components",
+                    "accessories",
+                    "colors",
+                    "materials",
+                    "patterns",
+                    "layer_order",
                     "negative_constraints",
                 )
             }
         elif kind == K.SCENE_VERSION:
             fields = {
-                key: getattr(owner, key) or ""
+                key: (
+                    canonical_json(value)
+                    if isinstance(value := getattr(owner, key), (list, dict)) and value
+                    else ""
+                )
                 for key in (
-                    "landmarks_json",
-                    "spatial_relations_json",
-                    "camera_presets_json",
-                    "object_states_json",
-                    "color_palette_json",
-                    "lighting_state_json",
+                    "landmarks",
+                    "spatial_relations",
+                    "camera_presets",
+                    "object_states",
+                    "color_palette",
+                    "lighting_state",
                 )
             }
             scene = self.repo.get_script_scene(owner.script_scene_id)

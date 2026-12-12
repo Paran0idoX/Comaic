@@ -132,7 +132,7 @@ const roleOptions = computed(() => categoryRoles(editorOwner.value?.category ?? 
 const outfitOptions = computed(() => editorOutfits.value.filter(outfit => outfit.outline_character_id === editorOwner.value?.characterId && outfit.status !== 'archived'))
 const ambiguousOutfits = computed(() => editorCurrentOutfitIds.value.length > 1)
 const sourceOptions = computed(() => editorAssets.value.filter(asset => asset.project_id === editorProjectId.value &&
-  asset.status === 'approved' && (Boolean(asset.local_path) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator)) &&
+  asset.status === 'approved' && (Boolean(asset.object_url) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator)) &&
   ['character', 'scene', 'prop'].includes(asset.entity_type)))
 const autoSource = computed(() => editorOwner.value?.category === 'character' && editorProjectId.value !== null &&
   generateForm.roles.some(role => role !== 'identity_face')
@@ -229,7 +229,7 @@ const quickCandidates = computed<QuickReferenceImage[]>(() => {
   return task.candidates.flatMap(candidate => categoryRoles(category.value).filter(role => matchesOutfitScope(role, task.outfit_variant_id)).flatMap(role => {
     const run = candidate.roles[role]
     return (run?.images || []).map(image => ({
-      key: `image-${image.id}`, imageUrl: image.image_url,
+      key: `image-${image.id}`, imageUrl: image.object_url,
       label: t('referenceLibrary.quick.candidate', { index: candidate.candidate_index, role: roleLabel(role) }),
       applicability: category.value === 'character' && role !== 'identity_face'
         ? task.outfit_variant_id ? outfitName(task.outfit_variant_id) : t('referenceLibrary.anyOutfit') : null,
@@ -757,7 +757,7 @@ onBeforeUnmount(() => { libraryDisposed = true; resetQuickPicker(); loadSequence
               <div class="image-grid">
                 <template v-for="role in taskRoles(displayedTask).filter(role => matchesOutfitScope(role, displayedTask!.outfit_variant_id))" :key="role">
                   <article v-for="image in candidate.roles[role]?.images || []" :key="image.id" class="asset-card">
-                    <el-image :src="image.image_url" :preview-src-list="[image.image_url]" :alt="roleLabel(role)" fit="contain" lazy preview-teleported /><strong>{{ roleLabel(role) }}</strong>
+                    <el-image :src="image.object_url" :preview-src-list="[image.object_url]" :alt="roleLabel(role)" fit="contain" lazy preview-teleported /><strong>{{ roleLabel(role) }}</strong>
                     <el-tag v-if="referenceImageStatus(image) === 'approved'" type="success">{{ t('visualSettings.status.approved') }}</el-tag>
                     <el-button v-else-if="referenceImageStatus(image) === 'draft'" type="success" plain :loading="busyIds.includes(`image-${image.id}`)" @click="approveImage(image.id, displayedTask)">{{ t('visualSettings.approve') }}</el-button>
                   </article>

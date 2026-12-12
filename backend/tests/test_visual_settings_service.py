@@ -170,13 +170,13 @@ def test_script_visual_settings_create_and_reuse_visual_settings_drafts() -> Non
     assert scene_version.status == ApprovalStatus.DRAFT
     assert script_character.outfit_variant_id == outfit.id
     assert script_scene.selected_visual_version_id == scene_version.id
-    assert json.loads(outfit.garment_components_json) == ["深蓝风衣"]
-    assert json.loads(outfit.accessories_json) == ["银色怀表"]
-    assert json.loads(outfit.colors_json) == ["深蓝、银灰"]
-    assert json.loads(scene_version.landmarks_json) == [
+    assert outfit.garment_components == ["深蓝风衣"]
+    assert outfit.accessories == ["银色怀表"]
+    assert outfit.colors == ["深蓝、银灰"]
+    assert scene_version.landmarks == [
         "潮湿站台、旧木长椅和锈蚀站牌",
     ]
-    assert json.loads(scene_version.lighting_state_json) == {}
+    assert scene_version.lighting_state == {}
 
     retry = service._save_section_visual_settings(
         task_id=task.id,
@@ -243,7 +243,7 @@ def test_continue_backfill_preserves_manual_bindings_and_skips_unmapped_characte
         project_id=project.id,
         script_scene=scene,
         version=1,
-        landmarks_json='["人工场景母版"]',
+        landmarks=["人工场景母版"],
         status=ApprovalStatus.APPROVED,
     )
     session.add(manual_scene_version)

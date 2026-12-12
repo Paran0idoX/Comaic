@@ -76,8 +76,8 @@ class ComicImageResponse(BaseModel):
     page_id: int
     generation_run_id: int | None
     artifact_index: int
-    image_url: str | None
-    local_path: str | None
+    object_id: int
+    object_url: str
     seed: int | None
     workflow_name: str | None
     prompt: str | None

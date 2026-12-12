@@ -433,7 +433,7 @@ const readinessItems = computed<ReadinessItem[]>(() => [
 
 const referencePreviewList = (candidate: ReferenceCandidateSet) =>
   referenceRoles
-    .map((role) => getReferenceRun(candidate, role)?.primary_image?.image_url)
+    .map((role) => getReferenceRun(candidate, role)?.primary_image?.object_url)
     .filter((value): value is string => Boolean(value))
 
 const sceneVersionLabel = (version: SceneVisualVersion) => {

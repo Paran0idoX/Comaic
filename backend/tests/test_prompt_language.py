@@ -83,7 +83,7 @@ async def test_language_change_reuses_shots_and_translates_four_components_once_
             events = await compile_task(service, task, language)
             assert len([1 for event, _ in events if event == "image_spec"]) == 6
             for spec in service.repository.list_latest_specs(task_id=task.id):
-                data = json.loads(spec.spec_json)
+                data = spec.spec
                 assert data["prompt_language"] == language.value
                 assert spec.shot_plan_id == baseline[spec.page_id]
                 assert spec.source_hash == service.current_image_spec_source_hash(spec)
@@ -133,7 +133,7 @@ async def test_generation_consumes_prepared_language_without_converting_again(tm
     assert len(BatchShotPlanner.translations) == 1
     assert len(client.queued) == 1
     batch = session.scalar(select(GenerationTask).where(GenerationTask.parent_task_id.is_(None)))
-    frozen = json.loads(batch.input_snapshot_json)
+    frozen = batch.input_snapshot
     assert frozen["page_order"] == [pages[1].id]
     spec = frozen["pages"][str(pages[1].id)]["spec"]
     assert spec["prompt_language"] == language.value

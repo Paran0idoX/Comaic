@@ -1,8 +1,9 @@
+from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
     ComicImage,
@@ -195,30 +196,31 @@ class VisualSettingsRepository:
         self,
         *,
         script_scene_id: int,
-        landmarks_json: str,
-        spatial_relations_json: str,
-        camera_presets_json: str,
-        object_states_json: str,
-        color_palette_json: str,
-        lighting_state_json: str,
+        landmarks: list[Any],
+        spatial_relations: dict[str, Any],
+        camera_presets: list[Any],
+        object_states: dict[str, Any],
+        color_palette: list[Any],
+        lighting_state: dict[str, Any],
     ) -> SceneVisualVersion | None:
         """按内容匹配版本，保留删除/归档标记供自动派生识别用户舍弃意图。"""
 
-        statement = (
+        versions = self.session.scalars(
             select(SceneVisualVersion)
-            .where(
-                SceneVisualVersion.script_scene_id == script_scene_id,
-                SceneVisualVersion.landmarks_json == landmarks_json,
-                SceneVisualVersion.spatial_relations_json == spatial_relations_json,
-                SceneVisualVersion.camera_presets_json == camera_presets_json,
-                SceneVisualVersion.object_states_json == object_states_json,
-                SceneVisualVersion.color_palette_json == color_palette_json,
-                SceneVisualVersion.lighting_state_json == lighting_state_json,
-            )
+            .where(SceneVisualVersion.script_scene_id == script_scene_id)
             .order_by(SceneVisualVersion.version.desc())
-            .limit(1)
         )
-        return self.session.scalar(statement)
+        for item in versions:
+            if (
+                item.landmarks == landmarks
+                and item.spatial_relations == spatial_relations
+                and item.camera_presets == camera_presets
+                and item.object_states == object_states
+                and item.color_palette == color_palette
+                and item.lighting_state == lighting_state
+            ):
+                return item
+        return None
 
     def next_scene_version(self, script_scene_id: int) -> int:
         current = self.session.scalar(
@@ -300,7 +302,9 @@ class VisualSettingsRepository:
         entity_id: int | None = None,
         status: ApprovalStatus | None = None,
     ) -> list[VisualAsset]:
-        statement = select(VisualAsset).where(VisualAsset.project_id == project_id)
+        statement = select(VisualAsset).where(VisualAsset.project_id == project_id).options(
+            selectinload(VisualAsset.stored_object)
+        )
         if entity_type is not None:
             statement = statement.where(VisualAsset.entity_type == entity_type)
         if entity_id is not None:
@@ -319,7 +323,11 @@ class VisualSettingsRepository:
         )
 
     def get_asset(self, asset_id: int) -> VisualAsset | None:
-        return self.session.get(VisualAsset, asset_id)
+        return self.session.scalar(
+            select(VisualAsset)
+            .where(VisualAsset.id == asset_id)
+            .options(selectinload(VisualAsset.stored_object))
+        )
 
     def next_asset_version(
         self,
@@ -352,7 +360,7 @@ class VisualSettingsRepository:
         storage_kind: VisualAssetStorageKind,
         source: VisualAssetSource,
         version: int,
-        local_path: str | None = None,
+        object_id: int | None = None,
         renderer_locator: str | None = None,
         mime_type: str | None = None,
         sha256: str | None = None,
@@ -360,7 +368,7 @@ class VisualSettingsRepository:
         height: int | None = None,
         source_image_id: int | None = None,
         derived_from_asset_id: int | None = None,
-        crop_metadata_json: str = "{}",
+        crop_metadata: dict[str, Any] | None = None,
         mask_asset_id: int | None = None,
         status: ApprovalStatus = ApprovalStatus.DRAFT,
         approved_at: datetime | None = None,
@@ -375,7 +383,7 @@ class VisualSettingsRepository:
             entity_key=entity_key,
             role=role,
             storage_kind=storage_kind,
-            local_path=local_path,
+            object_id=object_id,
             renderer_locator=renderer_locator,
             mime_type=mime_type,
             sha256=sha256,
@@ -388,7 +396,7 @@ class VisualSettingsRepository:
             reference_subject_id=reference_subject_id,
             outfit_variant_id=outfit_variant_id,
             derived_from_asset_id=derived_from_asset_id,
-            crop_metadata_json=crop_metadata_json,
+            crop_metadata=deepcopy(crop_metadata) if crop_metadata is not None else {},
             mask_asset_id=mask_asset_id,
             approved_at=approved_at,
         )

@@ -343,3 +343,15 @@ msgstr "未发现明确违规，部分规则依据不足。"
 
 msgid "script.review.response_invalid"
 msgstr "监督结果未通过规则覆盖或原文证据校验，请重试。"
+
+msgid "image_generation.tool_in_use"
+msgstr "该生图工具已被历史或运行中的生成任务引用，无法删除。"
+
+msgid "storage.object_not_found"
+msgstr "图片对象不存在。"
+
+msgid "storage.invalid_image"
+msgstr "图片格式不受支持或文件已损坏，仅支持 PNG、JPEG、WebP。"
+
+msgid "storage.image_too_large"
+msgstr "图片文件超过 25 MB 上限。"

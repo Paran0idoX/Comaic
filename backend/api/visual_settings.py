@@ -1,7 +1,6 @@
 import json
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.visual_settings import (
@@ -19,7 +18,7 @@ from backend.api.schemas.visual_settings import (
     VisualAssetResponse,
 )
 from backend.db.session import get_session
-from backend.i18n.errors import http_exception
+from backend.i18n.errors import AppError, http_exception
 from backend.i18n.locale import request_locale
 from backend.models.comic import (
     OutfitVariant,
@@ -33,6 +32,7 @@ from backend.models.enums import (
 )
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
 from backend.services.visual_settings_service import MAX_ASSET_BYTES, VisualSettingsService
+from backend.storage import object_url
 
 
 router = APIRouter(prefix="/api/visual-settings", tags=["visual-settings"])
@@ -72,13 +72,13 @@ def outfit_response(item: OutfitVariant) -> OutfitVariantResponse:
         key=item.key,
         version=item.version,
         name=item.name,
-        garment_components=json.loads(item.garment_components_json),
-        layer_order=json.loads(item.layer_order_json),
-        colors=json.loads(item.colors_json),
-        materials=json.loads(item.materials_json),
-        patterns=json.loads(item.patterns_json),
-        accessories=json.loads(item.accessories_json),
-        trigger_tokens=json.loads(item.trigger_tokens_json),
+        garment_components=list(item.garment_components or []),
+        layer_order=list(item.layer_order or []),
+        colors=list(item.colors or []),
+        materials=list(item.materials or []),
+        patterns=list(item.patterns or []),
+        accessories=list(item.accessories or []),
+        trigger_tokens=list(item.trigger_tokens or []),
         negative_constraints=item.negative_constraints,
         status=item.status,
         approved_at=item.approved_at,
@@ -93,12 +93,12 @@ def scene_response(item: SceneVisualVersion) -> SceneVisualVersionResponse:
         project_id=item.project_id,
         script_scene_id=item.script_scene_id,
         version=item.version,
-        landmarks=json.loads(item.landmarks_json),
-        spatial_relations=json.loads(item.spatial_relations_json),
-        camera_presets=json.loads(item.camera_presets_json),
-        object_states=json.loads(item.object_states_json),
-        color_palette=json.loads(item.color_palette_json),
-        lighting_state=json.loads(item.lighting_state_json),
+        landmarks=list(item.landmarks or []),
+        spatial_relations=dict(item.spatial_relations or {}),
+        camera_presets=list(item.camera_presets or []),
+        object_states=dict(item.object_states or {}),
+        color_palette=list(item.color_palette or []),
+        lighting_state=dict(item.lighting_state or {}),
         status=item.status,
         approved_at=item.approved_at,
         created_at=item.created_at,
@@ -117,7 +117,8 @@ def asset_response(item: VisualAsset) -> VisualAssetResponse:
         outfit_variant_id=item.outfit_variant_id,
         role=item.role,
         storage_kind=item.storage_kind.value,
-        local_path=item.local_path,
+        object_id=item.object_id,
+        object_url=object_url(item.object_id),
         renderer_locator=item.renderer_locator,
         mime_type=item.mime_type,
         sha256=item.sha256,
@@ -127,7 +128,7 @@ def asset_response(item: VisualAsset) -> VisualAssetResponse:
         status=item.status,
         source=item.source.value,
         source_image_id=item.source_image_id,
-        crop_metadata=json.loads(item.crop_metadata_json),
+        crop_metadata=dict(item.crop_metadata or {}),
         mask_asset_id=item.mask_asset_id,
         approved_at=item.approved_at,
         created_at=item.created_at,
@@ -325,7 +326,7 @@ def list_assets(
     response_model=VisualAssetResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def upload_asset(
+def upload_asset(
     project_id: int,
     request: Request,
     file: UploadFile = File(...),
@@ -340,13 +341,15 @@ async def upload_asset(
     approve: bool = Form(False),
     session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
+    """上传视觉资产原图；保持同步定义使 FastAPI 在线程池中执行 PIL 解码与对象写入。"""
+
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         crop_metadata = json.loads(crop_metadata_json)
         if not isinstance(crop_metadata, dict):
             raise ValueError("crop_metadata_json must be an object.")
         # 只多读一个字节用于判定超限，避免恶意 multipart 占满进程内存。
-        content = await file.read(MAX_ASSET_BYTES + 1)
+        content = file.file.read(MAX_ASSET_BYTES + 1)
         item = service.upload_asset(
             project_id=project_id,
             entity_type=entity_type,
@@ -360,10 +363,12 @@ async def upload_asset(
             mask_asset_id=mask_asset_id,
             approve=approve,
         )
+    except AppError as exc:
+        raise http_exception(exc, request_locale(request)) from exc
     except (ValueError, json.JSONDecodeError) as exc:
         raise http_exception(ValueError(str(exc)), request_locale(request)) from exc
     finally:
-        await file.close()
+        file.file.close()
     return asset_response(item)
 
 
@@ -381,7 +386,7 @@ def register_asset(
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.register_renderer_asset(project_id=project_id, **payload.model_dump())
-    except ValueError as exc:
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)
 
@@ -396,7 +401,7 @@ def set_asset_status(
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.set_asset_status(asset_id=asset_id, status=payload.status)
-    except ValueError as exc:
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)
 
@@ -411,20 +416,6 @@ def promote_image(
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.promote_image(image_id=image_id, **payload.model_dump())
-    except ValueError as exc:
+    except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)
-
-
-@router.get("/assets/{asset_id}/file")
-def get_asset_file(
-    asset_id: int,
-    request: Request,
-    session: Session = Depends(get_session),
-) -> FileResponse:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        path, mime_type = service.asset_file(asset_id)
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-    return FileResponse(path, media_type=mime_type)

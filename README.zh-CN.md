@@ -30,8 +30,7 @@ Comaic 是一个本地优先的 AI 漫画生成工作台。它把“故事大纲
 Comaic/
 ├── backend/      # FastAPI + LangChain + SQLAlchemy
 ├── frontend/     # Vue 3 + Vite + Element Plus
-├── data/         # SQLite，本地开发数据
-├── outputs/      # ComfyUI 生成图片保存目录
+├── data/         # SQLite、本地对象存储（data/objects/）与临时工作目录（data/work/）
 ├── workflows/    # 可选：本地 workflow_api.json 备份
 ├── start.ps1     # 推荐的 Windows PowerShell 启动入口
 ├── start.py      # 同终端启动前后端，支持后端重载和 Vite HMR
@@ -120,6 +119,9 @@ DEEPSEEK_MODEL=deepseek-v4-flash
 DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 
 DATABASE_URL=sqlite:///data/comaic.sqlite3
+STORAGE_BACKEND=local
+STORAGE_LOCAL_ROOT=data/objects
+WORK_DIR=data/work
 COMFYUI_BASE_URL=http://127.0.0.1:8188
 
 VISTORYBENCH_ROOT=third_party/vistorybench
@@ -277,7 +279,7 @@ Comaic 不猜测 workflow 中的模型和采样配置。ComfyUI 工具至少需�
 4. 默认补齐还没有任何候选图的页面；需要重画时勾选页面，界面会显示本次页数和候选数。
 5. 确认已完成生图准备后点击生成；轮询、Seed 等参数保留在高级设置。
 
-生成前，后端从实时脚本、角色、造型、场景和参考素材计算逐页来源 Hash；提示词缺少或过期时，在任何上传和提交前拒绝，需返回生图准备显式重新准备。改一页不会让其它页过期，修改角色或场景只影响引用该设定的页面。三类提示词共享一份 ShotPlan，出图使用工具所需的类型与已准备的语言，不调用语言模型。Seed 按所选的逐页或跨页共用候选策略分配；共用策略在所有页面复用同一候选序号的 seed。结果统一保存到 `outputs/`。
+生成前，后端从实时脚本、角色、造型、场景和参考素材计算逐页来源 Hash；提示词缺少或过期时，在任何上传和提交前拒绝，需返回生图准备显式重新准备。改一页不会让其它页过期，修改角色或场景只影响引用该设定的页面。三类提示词共享一份 ShotPlan，出图使用工具所需的类型与已准备的语言，不调用语言模型。Seed 按所选的逐页或跨页共用候选策略分配；共用策略在所有页面复用同一候选序号的 seed。结果统一经 `ObjectStore`（本地默认 `data/objects/`）持久化保存。
 
 所有页面在第一次上传或生成请求前先完成本地检查。批次会冻结页 ID、ImageSpec、实际传图顺序、编号 Prompt、工具参数和 seed；继续同一批次时沿用保存的输入，不随素材库、工具设置或 Prompt 编译器变化重新选图或重写描述，但仍检查冻结原图是否可读且内容未变。API Key 读取当前本地配置，不写入该快照。旧连续性流程产生但尚未开始生图的规格需要重新准备。缺少冻结输入快照的历史批次无法还原已知的参考图输入顺序。
 
@@ -352,7 +354,7 @@ pybabel compile -d backend/locales
 ## 本地数据
 
 - SQLite 默认保存到 `data/comaic.sqlite3`
-- 生成图片默认保存到 `outputs/`
+- 上传与生成的图片默认经 `ObjectStore` 保存到 `data/objects/`（统一通过 `/api/objects/{id}/content` 访问）
 - `.env`、`data/`、`outputs/`、`frontend/node_modules/`、`frontend/dist/` 不应提交到 Git
 
 项目使用 Alembic 管理 SQLite schema，后端启动时会自动升级到当前 revision。开发数据不重要时也可以删除本地数据库后重建：

@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
-import json
 import secrets
-from io import BytesIO
-from pathlib import Path
-
-from PIL import Image, UnidentifiedImageError
 
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
@@ -56,16 +52,12 @@ from backend.services.renderer_backends import backend_for_preset
 from backend.services.task_runtime import RuntimeTaskType, running_task_registry
 from backend.services.visual_settings_service import VisualSettingsService
 from backend.services.workflow_compiler import parse_bindings, parse_capabilities
+from backend.storage.base import ObjectStorageError, ObjectStore, object_url
+from backend.storage.factory import get_object_store
+from backend.storage.ingest import ImageIngestService, validate_image_bytes
 from backend.tools.comfyui_client import ComfyUIClient
-from backend.utils.json_utils import canonical_json
-from backend.utils.prompt_loader import PromptLoader
 
 
-IMAGE_FORMATS = {
-    "PNG": ("image/png", ".png"),
-    "JPEG": ("image/jpeg", ".jpg"),
-    "WEBP": ("image/webp", ".webp"),
-}
 MAX_PROMPT_LENGTH = 30_000
 
 
@@ -77,16 +69,14 @@ class ReferenceGenerationService:
         repository: ReferenceGenerationRepository,
         *,
         comfy_client: ComfyUIClient | None = None,
-        output_dir: str | Path = "outputs",
-        asset_root: str | Path = "data/visual-assets",
+        store: ObjectStore | None = None,
         prompt_compiler: ReferencePromptCompiler | None = None,
     ) -> None:
         self.repository = repository
         self.comfy_client = comfy_client or ComfyUIClient(
             get_settings().comfyui_base_url
         )
-        self.output_dir = Path(output_dir)
-        self.asset_root = Path(asset_root)
+        self.store = store or get_object_store()
         self.prompt_compiler = prompt_compiler or ReferencePromptCompiler()
         self.preview_visual_profiles: list[dict] = []
 
@@ -154,10 +144,10 @@ class ReferenceGenerationService:
             source_mode=source_mode,
             source_asset_ids=source_asset_ids or [],
         )
-        capabilities = parse_capabilities(tool.capabilities_json)
+        capabilities = parse_capabilities(tool.capabilities)
         capacity = capabilities.reference_images.max_images
         if tool.provider == ImageGenerationProvider.COMFYUI:
-            capacity = min(capacity, len(parse_bindings(tool.bindings_json).reference_slots))
+            capacity = min(capacity, len(parse_bindings(tool.bindings).reference_slots))
         elif capabilities.reference_images.transport == ReferenceImageTransport.NONE:
             capacity = 0
         warnings: list[str] = []
@@ -364,7 +354,7 @@ class ReferenceGenerationService:
                 raise AppError("reference.prompts_invalid", status_code=422)
             normalized[role.value] = {"positive": positive, "negative": negative}
         tool = context["tool"]
-        capabilities = parse_capabilities(tool.capabilities_json)
+        capabilities = parse_capabilities(tool.capabilities)
         specs = {}
         actual_ids: list[int] = []
         for role in roles:
@@ -407,11 +397,11 @@ class ReferenceGenerationService:
                     raise AppError("reference.input.configuration_invalid", status_code=422)
                 spec["reference_canvas"] = self._reference_item(context["canvas"], 1)
             # 参考图任务显式选择的输入仍须完整冻结，不能悄悄省略人工选择的原图。
-            spec = prepare_renderer_spec(spec, tool, strict_capacity=True)
+            spec = prepare_renderer_spec(spec, tool, strict_capacity=True, store=self.store)
             if role.value in context["sizes"] and tool.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
                 size = context["sizes"][role.value]
                 spec["renderer_config"]["size"] = f"{size['width']}x{size['height']}"
-            validate_renderer_spec(spec, tool, 0)
+            validate_renderer_spec(spec, tool, 0, store=self.store)
             specs[role.value] = spec
             actual_ids.extend(
                 item["asset_id"]
@@ -574,11 +564,12 @@ class ReferenceGenerationService:
         try:
             tool = self._get_tool(task.tool_preset_id)
             if task.runs:
-                tool = frozen_preset(tool, json.loads(task.runs[0].applied_spec_json))
+                tool = frozen_preset(tool, task.runs[0].applied_spec or {})
             self._ensure_tool_configured(tool)
             renderer = backend_for_preset(
                 tool,
                 default_comfy_client=self.comfy_client,
+                store=self.store,
             )
         except Exception as exc:
             error = app_error_from_exception(exc)
@@ -618,11 +609,11 @@ class ReferenceGenerationService:
                         error_message=None,
                         finished_at=None,
                     )
-                    spec = json.loads(run.applied_spec_json)
+                    spec = deepcopy(run.applied_spec or {})
                     # 先保存真实输入和工具参数，再进行外部提交；暂停继续复用此快照。
-                    spec = prepare_renderer_spec(spec, tool)
+                    spec = prepare_renderer_spec(spec, tool, store=self.store)
                     spec.setdefault("render", {})["seed"] = run.seed
-                    run = self.repository.update_run(run.id, applied_spec_json=canonical_json(spec))
+                    run = self.repository.update_run(run.id, applied_spec=deepcopy(spec))
                     submission = await renderer.submit(
                         spec=spec,
                         seed=run.seed,
@@ -632,14 +623,10 @@ class ReferenceGenerationService:
                         status=GenerationRunStatus.QUEUED,
                         external_request_id=submission.external_id,
                         seed_applied=submission.seed_applied,
-                        workflow_json=(
-                            canonical_json(submission.workflow)
-                            if submission.workflow is not None
-                            else None
-                        ),
+                        workflow=deepcopy(submission.workflow) if submission.workflow is not None else None,
                         workflow_hash=submission.workflow_hash,
-                        degradation_json=canonical_json(submission.degradations),
-                        applied_spec_json=canonical_json(submission.applied_spec),
+                        degradations=deepcopy(submission.degradations),
+                        applied_spec=deepcopy(submission.applied_spec),
                     )
                     self.repository.update_run(
                         run.id,
@@ -656,34 +643,34 @@ class ReferenceGenerationService:
                             status_code=502,
                             debug_message=f"Renderer returned no reference image for run {run.id}",
                         )
+                    ingest_service = ImageIngestService(self.repository.session, self.store)
                     for artifact_index, artifact in enumerate(artifacts, start=1):
                         if any(image.artifact_index == artifact_index for image in run.images):
                             continue
-                        metadata = self._image_metadata(artifact.content)
+                        try:
+                            _content_type, _ext, width, height, _sha = validate_image_bytes(artifact.content)
+                        except AppError as exc:
+                            raise AppError(
+                                "reference_generation.invalid_image",
+                                status_code=502,
+                                debug_message=exc.debug_message or "Renderer returned an invalid image.",
+                            ) from exc
                         requested = spec.get("render", {})
                         if (
                             requested.get("width")
                             and requested.get("height")
-                            and (metadata[3], metadata[4]) != (requested["width"], requested["height"])
+                            and (width, height) != (requested["width"], requested["height"])
                         ):
                             raise AppError("reference.size_mismatch", status_code=502)
-                        local_path = self._save_image_file(
-                            task=current_task,
-                            run=run,
-                            request_id=submission.external_id,
-                            artifact_index=artifact_index,
-                            filename=artifact.filename,
-                            content=artifact.content,
-                            suffix=metadata[1],
-                        )
+                        ingested = ingest_service.ingest(artifact.content)
                         self.repository.add_image(
                             run_id=run.id,
                             artifact_index=artifact_index,
-                            local_path=str(local_path),
-                            mime_type=metadata[0],
-                            sha256=metadata[2],
-                            width=metadata[3],
-                            height=metadata[4],
+                            object_id=ingested.stored_object.id,
+                            mime_type=ingested.content_type,
+                            sha256=ingested.sha256,
+                            width=ingested.width,
+                            height=ingested.height,
                         )
                     self.repository.update_run(
                         run.id,
@@ -770,8 +757,7 @@ class ReferenceGenerationService:
                         f"Candidate set {candidate_index} role {role.value} is incomplete."
                     ),
                 )
-            path = Path(primary.local_path)
-            if not path.is_file():
+            if primary.stored_object is None or not self.store.exists(primary.stored_object.key):
                 raise AppError(
                     "reference_generation.image_missing",
                     status_code=404,
@@ -781,7 +767,7 @@ class ReferenceGenerationService:
 
         visual_service = VisualSettingsService(
             VisualSettingsRepository(self.repository.session),
-            asset_root=self.asset_root,
+            store=self.store,
         )
         try:
             for role, primary in primaries.items():
@@ -792,7 +778,7 @@ class ReferenceGenerationService:
                         commit=False,
                     )
                     continue
-                asset = visual_service.upload_asset(
+                asset = visual_service.create_asset_from_object(
                     project_id=task.project_id,
                     entity_type=task.entity_type,
                     entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
@@ -800,7 +786,11 @@ class ReferenceGenerationService:
                     reference_subject_id=task.reference_subject_id,
                     outfit_variant_id=task.outfit_variant_id,
                     role=role,
-                    content=Path(primary.local_path).read_bytes(),
+                    object_id=primary.object_id,
+                    mime_type=primary.mime_type or primary.stored_object.content_type,
+                    sha256=primary.sha256,
+                    width=primary.width,
+                    height=primary.height,
                     source=VisualAssetSource.GENERATED_IMAGE,
                     approve=True,
                     commit=False,
@@ -827,13 +817,17 @@ class ReferenceGenerationService:
         if run.status != GenerationRunStatus.SUCCEEDED:
             raise AppError("reference_generation.candidate_incomplete", status_code=409)
         task = run.task
-        path, _ = self.artifact_file(image_id)
-        content = path.read_bytes()
+        if image.stored_object is None:
+            raise AppError("reference_generation.image_missing", status_code=404)
+        try:
+            content = self.store.read_bytes(image.stored_object.key)
+        except (ObjectStorageError, OSError) as exc:
+            raise AppError("reference_generation.image_missing", status_code=404) from exc
         if image.sha256 and hashlib.sha256(content).hexdigest() != image.sha256:
             raise AppError("reference.input.file_changed", status_code=409)
         service = VisualSettingsService(
             VisualSettingsRepository(self.repository.session),
-            asset_root=self.asset_root,
+            store=self.store,
         )
         try:
             if image.promoted_asset_id is not None:
@@ -842,7 +836,7 @@ class ReferenceGenerationService:
                     asset_id=image.promoted_asset_id,
                     status=ApprovalStatus.APPROVED,
                 )
-            asset = service.upload_asset(
+            asset = service.create_asset_from_object(
                 project_id=task.project_id,
                 entity_type=task.entity_type,
                 entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
@@ -850,7 +844,11 @@ class ReferenceGenerationService:
                 reference_subject_id=task.reference_subject_id,
                 outfit_variant_id=task.outfit_variant_id,
                 role=run.role,
-                content=content,
+                object_id=image.object_id,
+                mime_type=image.mime_type or image.stored_object.content_type,
+                sha256=image.sha256,
+                width=image.width,
+                height=image.height,
                 source=VisualAssetSource.GENERATED_IMAGE,
                 approve=True,
                 commit=False,
@@ -862,24 +860,6 @@ class ReferenceGenerationService:
         except Exception:
             self.repository.rollback()
             raise
-
-    def artifact_file(self, image_id: int) -> tuple[Path, str | None]:
-        image = self.repository.get_image(image_id)
-        if image is None:
-            raise AppError(
-                "reference_generation.image_not_found",
-                status_code=404,
-                debug_message=f"ReferenceImage not found: {image_id}",
-            )
-        path = Path(image.local_path).resolve()
-        root = self.output_dir.resolve()
-        if root not in path.parents or not path.is_file():
-            raise AppError(
-                "reference_generation.image_missing",
-                status_code=404,
-                debug_message=f"Reference image file missing: {image_id}",
-            )
-        return path, image.mime_type
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1040,7 +1020,9 @@ class ReferenceGenerationService:
             "version": asset.version,
             "role": asset.role.value,
             "order": order,
-            "local_path": asset.local_path,
+            "object_id": asset.object_id,
+            "object_key": asset.stored_object.key if asset.stored_object else None,
+            "object_url": object_url(asset.object_id),
             "renderer_locator": asset.renderer_locator,
             "storage_kind": asset.storage_kind.value,
             "sha256": asset.sha256,
@@ -1092,7 +1074,7 @@ class ReferenceGenerationService:
     @staticmethod
     def _ensure_tool_configured(tool: ImageGenerationToolPreset) -> None:
         """运行兼容图生图工具；新任务创建时另按实际输入检查能力。"""
-        if tool.provider == ImageGenerationProvider.COMFYUI and not tool.workflow_json:
+        if tool.provider == ImageGenerationProvider.COMFYUI and not isinstance(tool.workflow, dict):
             raise AppError(
                 "reference_generation.tool_invalid",
                 status_code=409,
@@ -1109,7 +1091,7 @@ class ReferenceGenerationService:
 
     @classmethod
     def _ensure_txt2img_tool(cls, tool: ImageGenerationToolPreset) -> None:
-        capabilities = parse_capabilities(tool.capabilities_json)
+        capabilities = parse_capabilities(tool.capabilities)
         if WorkflowCapability.TXT2IMG not in capabilities.features:
             raise AppError(
                 "reference_generation.txt2img_required",
@@ -1164,77 +1146,11 @@ class ReferenceGenerationService:
 
     @staticmethod
     def _set_progress(task: ReferenceGenerationTask) -> None:
-        task.progress_json = canonical_json(
-            {
-                "completed": sum(
-                    run.status == GenerationRunStatus.SUCCEEDED and bool(run.images)
-                    for run in task.runs
-                ),
-                "failed": sum(run.status == GenerationRunStatus.FAILED for run in task.runs),
-                "total": len(task.runs),
-            }
-        )
-
-    @staticmethod
-    def _image_metadata(content: bytes) -> tuple[str, str, str, int | None, int | None]:
-        try:
-            with Image.open(BytesIO(content)) as image:
-                image.verify()
-            with Image.open(BytesIO(content)) as image:
-                image_format = str(image.format or "").upper()
-                width, height = image.size
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise AppError(
-                "reference_generation.invalid_image",
-                status_code=502,
-                debug_message="Renderer returned an invalid image.",
-            ) from exc
-        if image_format not in IMAGE_FORMATS:
-            raise AppError(
-                "reference_generation.invalid_image",
-                status_code=502,
-                debug_message=f"Unsupported renderer image format: {image_format}",
-            )
-        mime_type, suffix = IMAGE_FORMATS[image_format]
-        return (
-            mime_type,
-            suffix,
-            hashlib.sha256(content).hexdigest(),
-            width,
-            height,
-        )
-
-    def _save_image_file(
-        self,
-        *,
-        task: ReferenceGenerationTask,
-        run: ReferenceGenerationRun,
-        request_id: str,
-        artifact_index: int,
-        filename: str,
-        content: bytes,
-        suffix: str,
-    ) -> Path:
-        owner_id = task.reference_subject_id or task.entity_id or task.outline_character_id or 0
-        directory = (
-            self.output_dir
-            / f"project_{task.project_id}"
-            / "references"
-            / f"{task.entity_type.value}_{owner_id}"
-            / f"task_{task.id}"
-            / f"candidate_{run.candidate_index}"
-        )
-        directory.mkdir(parents=True, exist_ok=True)
-        safe_request = "".join(
-            character if character.isalnum() or character in "-_." else "_"
-            for character in request_id
-        )
-        original_suffix = Path(filename).suffix.lower()
-        chosen_suffix = (
-            original_suffix
-            if original_suffix in {".png", ".jpg", ".jpeg", ".webp"}
-            else suffix
-        )
-        path = directory / f"{run.role.value}_{safe_request}_{artifact_index}{chosen_suffix}"
-        path.write_bytes(content)
-        return path
+        task.progress = {
+            "completed": sum(
+                run.status == GenerationRunStatus.SUCCEEDED and bool(run.images)
+                for run in task.runs
+            ),
+            "failed": sum(run.status == GenerationRunStatus.FAILED for run in task.runs),
+            "total": len(task.runs),
+        }

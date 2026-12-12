@@ -15,7 +15,7 @@ const helperPath = path.resolve(__dirname, '../src/components/referenceLibrary/r
 const helper = new Module(helperPath, module)
 helper._compile(ts.transpileModule(fs.readFileSync(helperPath, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, helperPath)
 const roles = { character: ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'], scene: ['scene_master'], prop: ['prop_reference'] }
-const asset = (id, overrides = {}) => ({ id, project_id: 1, entity_type: 'character', entity_id: 11, role: 'identity_face', status: 'approved', version: id, local_path: 'fixture.png', ...overrides })
+const asset = (id, overrides = {}) => ({ id, project_id: 1, entity_type: 'character', entity_id: 11, role: 'identity_face', status: 'approved', version: id, object_id: id, object_url: `/api/objects/${id}/content`, ...overrides })
 const subject = (id, kind = 'scene', projectId = 1) => ({ id, entity_type: kind, project_id: projectId, key: `subject-${id}`, name: `对象 ${id}`, description: '蓝色', negative_constraints: '不改变颜色' })
 const referenceTask = (id, subjectId, overrides = {}) => {
   const values = { id, project_id: 1, entity_type: 'scene', entity_id: null, reference_subject_id: subjectId,
@@ -23,7 +23,7 @@ const referenceTask = (id, subjectId, overrides = {}) => {
     selected_roles: ['scene_master'], progress: { completed: 1, total: 1 }, ...overrides }
   return { ...values, candidates: values.selected_roles.map((role, index) => ({ candidate_index: index + 1,
     roles: { [role]: { status: 'succeeded', review_status: 'draft', images: [{ id: id * 10 + index,
-      image_url: 'fixture.png', promoted_asset_id: null }] } } })) }
+      object_id: id * 10 + index, object_url: `/api/objects/${id * 10 + index}/content`, promoted_asset_id: null }] } } })) }
 }
 const harness = (query = {}) => {
   const props = vue.reactive({ projectId: 1, scriptTaskId: null, characters: [{ id: 11, label: '林夏' }], outfits: [{ id: 51, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'] }],
@@ -360,7 +360,7 @@ test('目录读取失败时不悄悄回退硬编码创作类别，刷新后可�
 test('自动脸图和手选来源排除没有本地原图的素材，与后端选图一致', async () => {
   const h = harness()
   try {
-    h.props.assets = [asset(4, { local_path: null }), asset(2)]
+    h.props.assets = [asset(4, { object_id: null, object_url: null }), asset(2)]
     await h.flush(); h.state.openGenerator('identity_side'); await h.flush()
     assert.equal(h.state.autoSource.value.id, 2)
     assert.deepEqual(h.state.sourceOptions.value.map(item => item.id), [2])
@@ -370,7 +370,7 @@ test('自动脸图和手选来源排除没有本地原图的素材，与后端�
 test('ComfyUI 手选保留 renderer locator 参考和画布，外部 API 仅提供本地原图', async () => {
   const h = harness()
   try {
-    h.props.assets = [asset(4, { local_path: null, storage_kind: 'renderer_locator', renderer_locator: 'legacy/original.png' }), asset(2)]
+    h.props.assets = [asset(4, { object_id: null, object_url: null, storage_kind: 'renderer_locator', renderer_locator: 'legacy/original.png' }), asset(2)]
     h.props.tools[1].provider = 'comfyui'
     h.props.tools[1].bindings = { bindings: [{ source: 'render.width' }, { source: 'render.height' }], reference_slots: [{ node_id: '1' }, { node_id: '2' }] }
     h.props.tools[1].capabilities.reference_images.requires_canvas = true

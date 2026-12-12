@@ -14,7 +14,7 @@ const pages = [16, 0, 2, 1].map((count, index) => ({
   page_id: 100 + index, page_no: index + 1, status: 'spec_ready', selected_image_id: null,
   latest_spec_id: index + 1, positive_prompt: '离线候选画面', prompt_type: 'natural_language', spec_warnings: [], completed_candidates: count,
   images: Array.from({ length: count }, (_, imageIndex) => ({ id: 1000 + index * 100 + imageIndex,
-    page_id: 100 + index, image_url: `/api/fixtures/${index}-${imageIndex}.svg`,
+    page_id: 100 + index, object_id: 1000 + index * 100 + imageIndex, object_url: `/api/fixtures/${index}-${imageIndex}.svg`,
     is_selected: false, generation_run_id: null, seed: imageIndex, ...stamp })),
 }))
 let context, page, failNext = false

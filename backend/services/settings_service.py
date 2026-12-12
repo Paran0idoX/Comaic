@@ -1,5 +1,3 @@
-import json
-
 from langchain_core.messages import HumanMessage
 
 from backend.i18n.errors import AppError
@@ -106,8 +104,8 @@ class SettingsService:
             name=self._required_text(name, "LLM config name"),
             provider=provider,
             base_url=self._normalize_base_url(provider=provider, base_url=base_url),
-            model_names=json.dumps(normalized_models, ensure_ascii=False),
-            model_system_prompt_defaults_json=initial_model_prompt_defaults(provider, normalized_models),
+            model_names=normalized_models,
+            model_system_prompt_defaults=initial_model_prompt_defaults(provider, normalized_models),
             default_model=normalized_default,
             api_key=self._optional_text(api_key),
             is_active=is_active,
@@ -138,8 +136,8 @@ class SettingsService:
             name=self._required_text(name, "LLM config name"),
             provider=provider,
             base_url=self._normalize_base_url(provider=provider, base_url=base_url),
-            model_names=json.dumps(normalized_models, ensure_ascii=False),
-            model_system_prompt_defaults_json=initial_model_prompt_defaults(provider, normalized_models),
+            model_names=normalized_models,
+            model_system_prompt_defaults=initial_model_prompt_defaults(provider, normalized_models),
             default_model=normalized_default,
             api_key=normalized_api_key if normalized_api_key is not None else KEEP_EXISTING_VALUE,
             clear_api_key=clear_api_key,
@@ -215,12 +213,9 @@ class SettingsService:
 
     @staticmethod
     def model_names_from_config(config: LLMConfig) -> list[str]:
-        """解析 llm_config.model_names JSON 字段。"""
+        """读取 llm_config.model_names 列表字段。"""
 
-        try:
-            value = json.loads(config.model_names or "[]")
-        except json.JSONDecodeError:
-            return []
+        value = config.model_names
         if not isinstance(value, list):
             return []
         return [str(item).strip() for item in value if str(item).strip()]

@@ -68,7 +68,8 @@ export type VisualAsset = {
   outfit_variant_id?: number | null
   role: VisualAssetRole
   storage_kind: 'local_file' | 'renderer_locator'
-  local_path: string | null
+  object_id: number | null
+  object_url: string | null
   renderer_locator: string | null
   mime_type: string | null
   sha256: string | null

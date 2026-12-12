@@ -9,7 +9,7 @@ def supports_reference_size(tool) -> bool:
     """宽高必须同时绑定；外部图片 API 通过其 size 参数传递。"""
     if tool.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
         return True
-    sources = {item.source for item in parse_bindings(tool.bindings_json).bindings}
+    sources = {item.source for item in parse_bindings(tool.bindings).bindings}
     return {"render.width", "render.height"}.issubset(sources)
 
 

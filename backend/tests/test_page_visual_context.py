@@ -50,7 +50,7 @@ def test_each_page_reads_its_bound_section_and_does_not_inherit_state(context_se
     alternate = OutfitVariant(
         project_id=task.project_id, outline_character_id=original.outline_character_id,
         key="home", version=1, name="Home clothes", status=ApprovalStatus.APPROVED,
-        garment_components_json='["green sweater"]', accessories_json='["wristwatch"]',
+        garment_components=["green sweater"], accessories=["wristwatch"],
     )
     second_character = ScriptCharacter(
         section=second_section, outline_character=original.outline_character,
@@ -273,7 +273,7 @@ def test_live_hash_changes_only_for_pages_bound_to_changed_settings(context_serv
     if change == "appearance":
         character.outline_character.appearance = "green eyes"
     elif change == "outfit":
-        character.outfit_variant.garment_components_json = '["green coat"]'
+        character.outfit_variant.garment_components = ["green coat"]
     elif change == "asset":
         asset = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.IDENTITY_FACE))
         asset.version += 1

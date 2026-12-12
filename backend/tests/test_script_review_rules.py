@@ -70,14 +70,14 @@ def seed_page(sessions):
         baseline = OutlineCharacter(outline_version_id=outline.id, **ctx["outline_characters"][0]); db.add(baseline); db.flush()
         task = ScriptGenerationTask(project_id=project.id, outline_version_id=outline.id, total_pages=1,
             mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.SUCCEEDED,
-            section_plan=json.dumps([ctx["current_section"]], ensure_ascii=False)); db.add(task); db.flush()
+            section_plan=[ctx["current_section"]]); db.add(task); db.flush()
         section = ScriptSection(task_id=task.id, section_no=1, page_start=1, page_end=1); db.add(section); db.flush()
         scene = ScriptScene(task_id=task.id, **{k:v for k,v in ctx["section_scenes"][0].items() if k in ScriptScene.__table__.columns})
         char = ScriptCharacter(section_id=section.id, outline_character_id=baseline.id,
             **{k:v for k,v in ctx["section_characters"][0].items() if k in ScriptCharacter.__table__.columns})
         db.add_all([scene,char]); db.flush()
         page = ComicPage(project_id=project.id, section_id=section.id, scene_id=scene.id, page_no=1,
-            scene_conditions_json=json.dumps(ctx["pages"][0]["scene_conditions"]),
+            scene_conditions=ctx["pages"][0]["scene_conditions"],
             **{k:ctx["pages"][0][k] for k in ["summary","characters","clothing","scene","composition","character_action","dialogue"]})
         page.visual_characters = [char]; db.add(page); db.commit()
         return page.id
@@ -92,7 +92,7 @@ def db_snapshot(sessions):
 async def test_settings_default_save_all_off_and_model_isolation(rules_app):
     app, sessions = rules_app
     with sessions() as db:
-        db.add(AppSettings(id=1, system_prompts_json='{"script_writer":"CUSTOM"}'))
+        db.add(AppSettings(id=1, system_prompts={"script_writer": "CUSTOM"}))
         db.add(JevConfig(id=1, api_key="test-only", script_supervisor_enabled=False)); db.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         result = (await client.get('/api/settings/script-review-rules')).json()
@@ -106,7 +106,7 @@ async def test_settings_default_save_all_off_and_model_isolation(rules_app):
         assert reloaded == response.json() and not any(r['enabled'] for r in reloaded['rules'])
         assert reloaded['defaults'][0]['criterion'] != '调整判定边界'
     with sessions() as db:
-        assert db.get(AppSettings,1).system_prompts_json == '{"script_writer":"CUSTOM"}'
+        assert db.get(AppSettings,1).system_prompts == {"script_writer": "CUSTOM"}
         assert db.get(JevConfig,1).api_key == 'test-only' and not db.get(JevConfig,1).script_supervisor_enabled
         assert db.scalar(select(LLMConfig)) is None
     assert not get_script_review_rule_snapshot().enabled

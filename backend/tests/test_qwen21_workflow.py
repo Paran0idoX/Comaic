@@ -94,7 +94,7 @@ def test_registration_payload_passes_current_backend_validation_from_any_directo
     values = repository.create_image_generation_tool_preset.call_args.kwargs
 
     assert values["comfy_base_url"] == "http://127.0.0.1:18188"
-    parsed_bindings = json.loads(values["bindings_json"])
+    parsed_bindings = values["bindings"]
     by_source = {item["source"]: item for item in parsed_bindings["bindings"]}
     assert by_source["prompt.positive"]["input_name"] == "prompt"
     assert by_source["prompt.negative"]["input_name"] == "negative_prompt"

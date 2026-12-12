@@ -52,7 +52,7 @@ const customSizes = computed(() => Boolean(selectedTool.value && supportsSize(se
 const needsCanvas = computed(() => Boolean(selectedTool.value?.capabilities.reference_images?.requires_canvas))
 const canvasOptions = computed(() => props.assets.filter(asset => asset.project_id === props.projectId && asset.status === 'approved' &&
   ['character', 'scene', 'prop'].includes(asset.entity_type) &&
-  (Boolean(asset.local_path) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))))
+  (Boolean(asset.object_url) || selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))))
 const outfitOptions = (owner: ReferenceOwner) => props.outfits.filter(outfit => outfit.outline_character_id === owner.characterId && outfit.status !== 'archived')
 const selectAllOutfits = (owner: ReferenceOwner) => {
   selections[owner.key]!.outfitIds = outfitOptions(owner).map(outfit => outfit.id)
