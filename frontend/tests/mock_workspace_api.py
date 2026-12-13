@@ -44,12 +44,102 @@ SCRIPT_CHARACTER = dict(id=401, task_id=101, section_id=201, section_no=1,
                         emotion="好奇", temporary_changes="",
                         negative_constraints="人物年龄不变", outline_character=CHARACTER, **STAMP)
 SCRIPT_CHARACTERS = [SCRIPT_CHARACTER]
-PAGES = [dict(id=1000+n, project_id=1, task_id=101, section_id=201, section_no=1, scene_id=301,
-              scene_key="harbor", character_keys=["hero"], page_no=n,
-              summary=f"第 {n} 页：林夏发现机器发出奇怪的声音", characters="林夏",
-              clothing="蓝色工作服", scene="雾港维修店", composition="三格漫画", character_action="检查齿轮",
-              dialogue="这声音是谁留下的？", status="spec_ready", script_source="generated",
-              script_review_status="passed", script_review_error=None, **STAMP) for n in (1, 2)]
+MOCK_PAGE2_ANNOTATIONS = [
+    dict(
+        rule_id="single_moment",
+        rule_name="单一瞬间",
+        reason="人物动作同时包含放下扳手、转身和拉开抽屉三个先后动作，超出单一瞬间画面范围。",
+        source_path="/pages/2/character_action",
+        target_field="character_action",
+        quote="放下扳手后转身拉开抽屉检查齿轮",
+        revision_suggestions=["将动作收敛为手握扳手弯腰检查桌面上齿轮的单一瞬间"],
+        evidence=[
+            dict(
+                source_path="/pages/2/character_action",
+                quote="放下扳手后转身拉开抽屉检查齿轮",
+            )
+        ],
+    ),
+    dict(
+        rule_id="scene_conditions",
+        rule_name="页面条件一致",
+        reason="环境条件天气填写为“薄雾”，但画面正文描写了室外倾盆暴雨打湿窗玻璃。",
+        source_path="/pages/2/scene_conditions/weather",
+        target_field="scene_conditions.weather",
+        quote="薄雾",
+        revision_suggestions=["将天气条件改为“暴雨”，或将画面窗外天气统一改为清晨薄雾"],
+        evidence=[
+            dict(
+                source_path="/pages/2/scene_conditions/weather",
+                quote="薄雾",
+            )
+        ],
+    ),
+]
+PAGES = [
+    dict(
+        id=1001,
+        project_id=1,
+        task_id=101,
+        section_id=201,
+        section_no=1,
+        scene_id=301,
+        scene_key="harbor",
+        scene_name="雾港维修店",
+        reference_subject_id=51,
+        reference_subject_name="雾港维修店",
+        character_keys=["hero"],
+        character_bindings=[
+            dict(id=401, name="林夏", outline_character_id=11, outfit_variant_id=601)
+        ],
+        scene_conditions=dict(time_of_day="清晨", weather="薄雾", lighting="暖灯", atmosphere="静谧"),
+        page_no=1,
+        summary="第 1 页：林夏在雾港维修店发现旧机器发出微弱的节律声",
+        characters="林夏",
+        clothing="蓝色工作服",
+        scene="雾港维修店工作台前",
+        composition="中景平视，暖灯从上方照亮机械外壳",
+        character_action="俯身贴近外壳倾听机械运转声",
+        dialogue="这声音是谁留下的？",
+        status="spec_ready",
+        script_source="generated",
+        script_review_status="passed",
+        script_review_error=None,
+        script_review_annotations=[],
+        **STAMP,
+    ),
+    dict(
+        id=1002,
+        project_id=1,
+        task_id=101,
+        section_id=201,
+        section_no=1,
+        scene_id=301,
+        scene_key="harbor",
+        scene_name="雾港维修店",
+        reference_subject_id=51,
+        reference_subject_name="雾港维修店",
+        character_keys=["hero"],
+        character_bindings=[
+            dict(id=401, name="林夏", outline_character_id=11, outfit_variant_id=601)
+        ],
+        scene_conditions=dict(time_of_day="清晨", weather="薄雾", lighting="暖灯", atmosphere="紧张"),
+        page_no=2,
+        summary="第 2 页：林夏检查工作台上的黄铜齿轮，注意到窗外暴雨敲打圆窗",
+        characters="林夏",
+        clothing="蓝色工作服，工具包挂在腰侧",
+        scene="雾港维修店圆窗与木制工作台，窗外倾盆暴雨",
+        composition="斜侧中近景，前景为黄铜齿轮与圆窗雨痕",
+        character_action="放下扳手后转身拉开抽屉检查齿轮",
+        dialogue="齿轮刻度里刻着父亲的缩写。",
+        status="spec_ready",
+        script_source="manual",
+        script_review_status="failed",
+        script_review_error="第 2 页：存在先后动作链；天气条件与画面矛盾；修改意见：将动作收敛为单一瞬间；统一天气条件与画面描述",
+        script_review_annotations=list(MOCK_PAGE2_ANNOTATIONS),
+        **STAMP,
+    ),
+]
 OUTFITS = [dict(id=601, project_id=1, outline_character_id=11, key="work-outfit", version=1,
                 name="维修工作服", garment_components=["蓝色外套", "长裤"], layer_order=["内衫", "外套"],
                 colors=["蓝色"], materials=["棉布"], patterns=["无图案"], accessories=["工具包"],
@@ -984,10 +1074,36 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/image-generation/tools": return self.send({"items": [TOOL]})
         if path == "/api/image-specs/presets": return self.send(PRESETS)
         if path == "/api/settings/app": return self.send({"script_section_max_concurrency": 2})
-        if path == "/api/settings/llm": return self.send({"items": [], "active_config_id": None})
+        if path == "/api/settings/llm":
+            if getattr(self.server, "no_llm", False):
+                return self.send({"items": [], "active_config_id": None})
+            return self.send(
+                {
+                    "active_config_id": 1,
+                    "items": [
+                        dict(
+                            id=1,
+                            name="Mock Local LLM",
+                            provider="ollama",
+                            base_url="http://127.0.0.1:11434",
+                            model_names=["mock-local-llm"],
+                            default_model="mock-local-llm",
+                            api_key=None,
+                            api_key_set=False,
+                            is_active=True,
+                            **STAMP,
+                        )
+                    ],
+                }
+            )
         if path == "/api/settings/llm/providers":
-            return self.send([dict(value="openai_compatible", label="OpenAI Compatible", requires_base_url=True, model_prefixes=[]),
-                              dict(value="deepseek", label="DeepSeek", requires_base_url=False, model_prefixes=[])])
+            return self.send(
+                [
+                    dict(value="ollama", label="Ollama", requires_base_url=False, model_prefixes=[]),
+                    dict(value="openai_compatible", label="OpenAI Compatible", requires_base_url=True, model_prefixes=[]),
+                    dict(value="deepseek", label="DeepSeek", requires_base_url=False, model_prefixes=[]),
+                ]
+            )
         if path == "/api/settings/consistency-evaluation":
             return self.send(dict(cids_cross_min=.5, cids_self_min=.5, csd_cross_min=.5, csd_self_min=.5, occm_min=.5, copy_paste_max=.5,
                 metric_version="mock", runtime=dict(ready=False, python_executable="mock-python", source_root="mock-source", pretrain_root="mock-weights",
@@ -1194,7 +1310,8 @@ class Handler(BaseHTTPRequestHandler):
                                  characters="林夏", clothing="蓝色工作服", scene="雾港维修店",
                                  composition="中景", character_action="检查齿轮", dialogue="无",
                                  status="script_ready", script_source="generated",
-                                 script_review_status="passed", script_review_error=None, **STAMP)
+                                 script_review_status="passed", script_review_error=None,
+                                 script_review_annotations=[], **STAMP)
                         PAGES.append(p)
                         append_mock_job_event(job["id"], "progress", {
                             "kind": "page", "task_id": task_id, "project_id": project_id,
@@ -1290,6 +1407,7 @@ class Handler(BaseHTTPRequestHandler):
                         for idx, target in enumerate(review_targets, start=1):
                             target["script_review_status"] = "passed"
                             target["script_review_error"] = None
+                            target["script_review_annotations"] = []
                             append_mock_job_event(job["id"], "progress", {
                                 "kind": "page", "task_id": task_id, "project_id": stask["project_id"],
                                 "completed": idx, "failed": 0, "total": total,
@@ -1323,12 +1441,14 @@ class Handler(BaseHTTPRequestHandler):
                             # 人工编辑页只复审不重写正文与 script_source。
                             existing["script_review_status"] = "passed"
                             existing["script_review_error"] = None
+                            existing["script_review_annotations"] = []
                             p = existing
                         elif existing is not None:
                             existing["summary"] = existing["summary"] or f"第 {pno} 页续跑脚本"
                             existing["script_source"] = "generated"
                             existing["script_review_status"] = "passed"
                             existing["script_review_error"] = None
+                            existing["script_review_annotations"] = []
                             p = existing
                         else:
                             p = dict(id=task_id * 100 + pno, project_id=stask["project_id"], task_id=task_id,
@@ -1337,7 +1457,8 @@ class Handler(BaseHTTPRequestHandler):
                                      summary=f"第 {pno} 页续跑脚本", characters="林夏", clothing="蓝色工作服",
                                      scene="雾港维修店", composition="中景", character_action="检查齿轮", dialogue="无",
                                      status="script_ready", script_source="generated",
-                                     script_review_status="passed", script_review_error=None, **STAMP)
+                                     script_review_status="passed", script_review_error=None,
+                                     script_review_annotations=[], **STAMP)
                             PAGES.append(p)
                         append_mock_job_event(job["id"], "progress", {
                             "kind": "page", "task_id": task_id, "project_id": stask["project_id"],
@@ -1381,12 +1502,16 @@ class Handler(BaseHTTPRequestHandler):
                         section_id=sec["id"] if sec else 201, section_no=sec["section_no"] if sec else 1,
                         scene_id=data.get("scene_id") or 301, scene_key="harbor", character_keys=["hero"],
                         page_no=pno, status="script_ready", script_source="manual",
-                        script_review_status="unreviewed", script_review_error=None, **STAMP,
+                        script_review_status="unreviewed", script_review_error=None,
+                        script_review_annotations=[], **STAMP,
                     )
                     PAGES.append(target)
                 target.update({k: v for k, v in data.items() if k in {"summary", "characters", "clothing", "scene", "composition", "character_action", "dialogue", "scene_id", "scene_conditions"}})
+                target["status"] = "script_ready"
                 target["script_source"] = "manual"
                 target["script_review_status"] = "unreviewed"
+                target["script_review_error"] = None
+                target["script_review_annotations"] = []
                 return self.send(dict(target))
         if match := re.fullmatch(r"/api/references/projects/(\d+)/subjects", path):
             subject = dict(data, id=100+len(SUBJECTS), project_id=int(match[1]), key=data.get("key") or f"subject-{len(SUBJECTS)}", **STAMP)
@@ -1560,8 +1685,11 @@ class Handler(BaseHTTPRequestHandler):
             target = next((p for p in PAGES if p["project_id"] == pid and p["page_no"] == pno and (tid is None or p["task_id"] == tid)), None)
             if target is not None:
                 target.update({k: v for k, v in data.items() if k in {"summary", "characters", "clothing", "scene", "composition", "character_action", "dialogue", "scene_id", "scene_conditions"}})
+                target["status"] = "script_ready"
                 target["script_source"] = "manual"
                 target["script_review_status"] = "unreviewed"
+                target["script_review_error"] = None
+                target["script_review_annotations"] = []
                 return self.send(target)
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
 
@@ -1617,7 +1745,8 @@ class Handler(BaseHTTPRequestHandler):
                 target.update(summary=None, characters=None, clothing=None, scene=None,
                               composition=None, character_action=None, dialogue=None,
                               scene_id=None, status="draft", script_source="generated",
-                              script_review_status="unreviewed", script_review_error=None)
+                              script_review_status="unreviewed", script_review_error=None,
+                              script_review_annotations=[])
                 return self.send(dict(target))
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
 
@@ -1628,10 +1757,12 @@ if __name__ == "__main__":
     parser.add_argument("--prompt-delay", type=float, default=0, help="模拟 Prompt 请求耗时（秒）")
     parser.add_argument("--job-delay", type=float, default=0, help="模拟后台 Job 每个步骤耗时（秒）")
     parser.add_argument("--fail-first-prop-preview", action="store_true", help="模拟首个物品 Prompt 请求失败")
+    parser.add_argument("--no-llm", action="store_true", help="模拟未配置任何可用 LLM")
     args = parser.parse_args()
     print(f"Mock workspace API: http://127.0.0.1:{args.port} (in-memory only)", flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.prompt_delay = max(0, args.prompt_delay)
     server.job_delay = max(0, args.job_delay)
     server.fail_prop_once = args.fail_first_prop_preview
+    server.no_llm = args.no_llm
     server.serve_forever()

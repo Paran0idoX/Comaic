@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import InfoTip from '@/components/workspace/InfoTip.vue'
 import {
+  ArrowRight,
   Delete,
   Document,
   EditPen,
@@ -8,19 +8,22 @@ import {
   Plus,
   Refresh,
   Search,
+  Setting,
   Tickets,
-  VideoPause,
   View,
+  WarningFilled,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, unref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, type LocationQueryRaw, type RouteLocationRaw } from 'vue-router'
 
-import { resolveOutlineSession, type OutlineVersion } from '@/api/outline'
 import { ApiError, apiErrorMessage } from '@/api/errors'
-import { isActiveJobStatus, type BackgroundJob, type JobStreamEvent } from '@/api/jobs'
+import { listImageSpecs, type ImageSpec } from '@/api/imageSpecs'
+import { isActiveJobStatus, type BackgroundJob, type JobStatus, type JobStreamEvent } from '@/api/jobs'
+import { resolveOutlineSession, type OutlineVersion } from '@/api/outline'
+import type { Project } from '@/api/projects'
 import {
   clearPageScript,
   continueScriptGeneration,
@@ -28,20 +31,48 @@ import {
   deleteAllProjectPages,
   deleteScriptTaskSections,
   listProjectScriptTasks,
-  listScriptTaskPages,
   listScriptTaskCharacters,
+  listScriptTaskPages,
   listScriptTaskScenes,
   listScriptTaskSections,
   reviewScriptPages,
   startBatchScriptGeneration,
   updatePageScript,
-  type ScriptPage,
+  type SceneConditions,
   type ScriptCharacter,
+  type ScriptPage,
   type ScriptScene,
   type ScriptSection,
   type ScriptTask,
-  type SceneConditions,
 } from '@/api/scripts'
+import { listLLMConfigs } from '@/api/settings'
+import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
+import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
+import { buildSettingsTabLocation } from '@/components/layout/shellNavigation'
+import { isActiveLlmConfigReady } from '@/components/outline/outlineUi'
+import ScriptPageDetailDrawer from '@/components/scripts/ScriptPageDetailDrawer.vue'
+import ScriptPageEditorDrawer from '@/components/scripts/ScriptPageEditorDrawer.vue'
+import ScriptProgressDrawer, {
+  type ScriptTimelineEvent,
+} from '@/components/scripts/ScriptProgressDrawer.vue'
+import ScriptRunConfigDrawer from '@/components/scripts/ScriptRunConfigDrawer.vue'
+import {
+  buildScriptStageItems,
+  formatFolioList,
+  isPageDownstreamAffected,
+  normalizeDialogueForEditor,
+  parsePositiveQueryInt,
+  parseScriptStatusFilter,
+  parseScriptTab,
+  parseSearchQuery,
+  type ScriptEditorFormState,
+  type ScriptPageStatusFilter,
+  type ScriptWorkspaceTab,
+} from '@/components/scripts/scriptUi'
+import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
+import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
+import StageStatusStrip from '@/components/workspace/StageStatusStrip.vue'
+import WorkspaceContextBar from '@/components/workspace/WorkspaceContextBar.vue'
 import { useJob } from '@/composables/useJob'
 import {
   applyScriptRunToTask,
@@ -52,25 +83,22 @@ import {
   type ScriptJobKind,
   type ScriptRunState,
 } from '@/runs/scriptGeneration'
-import { formatLocalDateTime, formatLocalNowTime } from '@/utils/datetime'
-import { normalizeActivityStatus } from '@/utils/workspaceActivity'
-import { useProjectContextStore } from '@/stores/projectContext'
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
+import { useProjectContextStore } from '@/stores/projectContext'
+import { formatLocalDateTime, formatLocalNowTime } from '@/utils/datetime'
+import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 
 type TimelineLevel = 'primary' | 'success' | 'warning' | 'danger' | 'info'
-
-type ProgressEvent = {
-  id: number
-  title: string
-  content: string
-  timestamp: string
-  type: TimelineLevel
-}
 
 const route = useRoute()
 const router = useRouter()
 const { locale, t } = useI18n()
+
+const isZhLocale = computed(() => locale.value.toLowerCase().startsWith('zh'))
+const listSeparator = computed(() => (isZhLocale.value ? '、' : ', '))
+const semicolonSeparator = computed(() => (isZhLocale.value ? '；' : '; '))
+const colonSeparator = computed(() => (isZhLocale.value ? '：' : ': '))
 const projectContext = useProjectContextStore()
 const activityCenter = useActivityCenterStore()
 const jobsStore = useJobsStore()
@@ -82,30 +110,43 @@ const sections = ref<ScriptSection[]>([])
 const scenes = ref<ScriptScene[]>([])
 const visualCharacters = ref<ScriptCharacter[]>([])
 const pages = ref<ScriptPage[]>([])
+const taskImageSpecs = ref<ImageSpec[]>([])
+const editedDownstreamStalePageNos = ref<number[]>([])
+const staleBannerDismissed = ref(false)
+const llmConfigMissing = ref(false)
+const projectManagerVisible = ref(false)
+
 const selectedOutlineVersionId = ref<number | null>(null)
 const selectedTaskId = ref<number | null>(null)
 const unavailableTaskId = ref<number | null>(null)
-const selectedSectionNo = ref<number | null>(null)
-const showGenerationConfiguration = ref(false)
+const selectedSectionNo = ref<number | null>(parsePositiveQueryInt(route.query.section))
+
+// 生成配置与运行日志收拢至右侧抽屉。
+const configurationExpanded = ref(false)
+const progressDrawerVisible = ref(false)
+
 const totalPages = ref(12)
 const userRequirement = ref('')
-const localProgressEvents = ref<ProgressEvent[]>([])
+const localProgressEvents = ref<ScriptTimelineEvent[]>([])
 const selectedPage = ref<ScriptPage | null>(null)
 const detailVisible = ref(false)
 const scriptDialogVisible = ref(false)
 const scriptDialogMode = ref<'create' | 'edit'>('create')
 const scriptFormPageNo = ref(1)
-const scriptForm = reactive({
-  scene_id: null as number | null,
-  character_ids: [] as number[],
-  scene_conditions: { time_of_day: '', weather: '', lighting: '', atmosphere: '' } as SceneConditions,
+const editingPageId = ref<number | null>(null)
+const scriptEditorRef = ref<{ syncBaseline: () => void } | null>(null)
+
+const scriptForm = reactive<ScriptEditorFormState>({
+  scene_id: null,
+  character_ids: [],
+  scene_conditions: { time_of_day: '', weather: '', lighting: '', atmosphere: '' },
   summary: '',
   characters: '',
   clothing: '',
   scene: '',
   composition: '',
   character_action: '',
-  dialogue: '无',
+  dialogue: '',
 })
 const savingScript = ref(false)
 
@@ -121,27 +162,37 @@ const suspendingJob = ref(false)
 const lastSubmittedAction = ref<'batch' | 'continue' | 'review'>('batch')
 const needsOutline = ref(false)
 const eventSequence = ref(1)
-const activeScriptTab = ref<'pages' | 'visual'>(
-  (localStorage.getItem('comaic-script-workspace-tab') as 'pages' | 'visual') || 'pages',
-)
-const pageSearch = ref(localStorage.getItem('comaic-script-page-search') ?? '')
-const pageStatusFilter = ref<'all' | 'passed' | 'pending' | 'failed'>('all')
+
+const activeScriptTab = ref<ScriptWorkspaceTab>(parseScriptTab(route.query.tab))
+const pageSearch = ref(parseSearchQuery(route.query.q))
+const pageStatusFilter = ref<ScriptPageStatusFilter>(parseScriptStatusFilter(route.query.status))
 const pageTablePage = ref(1)
 const pageTablePageSize = ref(20)
+
+// 4 档断点：<768px 切卡片视图；768–1023px 精简更新时间列避免窄屏挤压。
+const isMobileViewport = ref(false)
+const isCompactTableViewport = ref(false)
+let mobileMediaQuery: MediaQueryList | null = null
+let compactTableMediaQuery: MediaQueryList | null = null
+
+const syncViewportMedia = () => {
+  if (mobileMediaQuery) isMobileViewport.value = mobileMediaQuery.matches
+  if (compactTableMediaQuery) isCompactTableViewport.value = compactTableMediaQuery.matches
+}
 
 const selectedProject = computed(() =>
   projects.value.find((project) => project.id === selectedProjectId.value),
 )
 
-const rawCurrentTask = computed(() =>
-  scriptTasks.value.find((task) => task.id === selectedTaskId.value) ?? null,
+const rawCurrentTask = computed(
+  () => scriptTasks.value.find((task) => task.id === selectedTaskId.value) ?? null,
 )
 const selectedOutlineVersion = computed(
-  () => outlineVersions.value.find((version) => version.version_id === selectedOutlineVersionId.value) ?? null,
+  () =>
+    outlineVersions.value.find((version) => version.version_id === selectedOutlineVersionId.value) ??
+    null,
 )
-const isSelectedOutlineConfirmed = computed(() =>
-  Boolean(selectedOutlineVersion.value?.confirmed_at),
-)
+const isSelectedOutlineConfirmed = computed(() => Boolean(selectedOutlineVersion.value?.confirmed_at))
 
 const latestJobKindForSelectedTask = (): ScriptJobKind | null => {
   if (selectedTaskId.value === null) return null
@@ -154,6 +205,7 @@ let viewMounted = true
 let jobFinalizing = false
 let lastNotifiedTerminalJobId: number | null = null
 let submittedTaskSwitchingId: number | null = null
+let specsRequest = 0
 
 const scriptJob = useJob<ScriptRunState>('script_generation_task', selectedTaskId, {
   reducer: reduceScriptRunEvent,
@@ -203,7 +255,12 @@ const mergedSections = computed<ScriptSection[]>(() =>
 
 const mergedPages = computed<ScriptPage[]>(() =>
   scriptJob.isActive.value
-    ? mergeScriptPages(pages.value, scriptJob.state.value.pagesById, selectedProjectId.value, selectedTaskId.value)
+    ? mergeScriptPages(
+        pages.value,
+        scriptJob.state.value.pagesById,
+        selectedProjectId.value,
+        selectedTaskId.value,
+      )
     : pages.value,
 )
 
@@ -217,6 +274,7 @@ const displayedPages = computed(() => {
   }
   return sortedPages.value.filter((page) => page.section_no === selectedSectionNo.value)
 })
+
 const filteredPages = computed(() => {
   const query = pageSearch.value.trim().toLowerCase()
   return displayedPages.value.filter((page) => {
@@ -226,7 +284,10 @@ const filteredPages = computed(() => {
       (pageStatusFilter.value === 'pending' &&
         page.summary !== null &&
         !['passed', 'failed'].includes(page.script_review_status)) ||
-      (pageStatusFilter.value === 'failed' && page.script_review_status === 'failed')
+      (pageStatusFilter.value === 'failed' && page.script_review_status === 'failed') ||
+      (pageStatusFilter.value === 'manual' &&
+        page.script_source === 'manual' &&
+        Boolean(page.summary))
     if (!statusMatches) return false
     if (!query) return true
     return [page.page_no, page.summary, page.scene, page.characters, page.dialogue]
@@ -234,10 +295,18 @@ const filteredPages = computed(() => {
       .some((value) => String(value).toLowerCase().includes(query))
   })
 })
+
 const paginatedPages = computed(() => {
   const start = (pageTablePage.value - 1) * pageTablePageSize.value
   return filteredPages.value.slice(start, start + pageTablePageSize.value)
 })
+
+const hasActivePageFilters = computed(
+  () =>
+    pageSearch.value.trim().length > 0 ||
+    pageStatusFilter.value !== 'all' ||
+    selectedSectionNo.value !== null,
+)
 
 const taskTotalPages = computed(() => {
   if (currentTask.value === null) return totalPages.value
@@ -246,12 +315,44 @@ const taskTotalPages = computed(() => {
 const completedPageCount = computed(
   () => mergedPages.value.filter((page) => page.script_review_status === 'passed').length,
 )
+const failedPageCount = computed(
+  () => mergedPages.value.filter((page) => page.script_review_status === 'failed').length,
+)
+const manualPendingPages = computed(() =>
+  mergedPages.value.filter(
+    (page) =>
+      page.script_source === 'manual' &&
+      Boolean(page.summary) &&
+      page.script_review_status !== 'passed',
+  ),
+)
 const completionPercentage = computed(() => {
   if (currentTask.value === null || taskTotalPages.value <= 0) {
     return 0
   }
   return Math.min(100, Math.round((completedPageCount.value / taskTotalPages.value) * 100))
 })
+
+const activeProgressPercentage = computed(() => {
+  if (selectedTaskHasActiveJob.value && scriptJob.state.value.total > 0) {
+    return scriptJob.state.value.percentage
+  }
+  return completionPercentage.value
+})
+
+const activeProgressSummary = computed(() => {
+  if (selectedTaskHasActiveJob.value && currentJobKind.value === 'script_review') {
+    const processed = scriptJob.state.value.completed + scriptJob.state.value.failed
+    const total = scriptJob.state.value.total || pendingReviewCount.value
+    return t('scripts.taskProgress.completed', { completed: processed, total }, total)
+  }
+  return t(
+    'scripts.taskProgress.completed',
+    { completed: completedPageCount.value, total: taskTotalPages.value },
+    taskTotalPages.value,
+  )
+})
+
 const currentTaskErrorMessage = computed<string | null>(() => {
   const task = currentTask.value
   if (!task || selectedTaskHasActiveJob.value) return null
@@ -264,6 +365,7 @@ const currentTaskErrorMessage = computed<string | null>(() => {
   }
   return task.error_message || null
 })
+
 const expandedCharacterGroups = ref<string[]>([])
 const groupedVisualCharacters = computed(() => {
   const groups = new Map<
@@ -338,6 +440,7 @@ const canGenerate = computed(
     selectedProjectId.value !== null &&
     selectedOutlineVersionId.value !== null &&
     isSelectedOutlineConfirmed.value &&
+    !llmConfigMissing.value &&
     !needsOutline.value &&
     !loadingOutlineVersions.value &&
     !loadingTasks.value &&
@@ -346,8 +449,6 @@ const canGenerate = computed(
 )
 
 const generationDisabled = computed(() => !canGenerate.value)
-const completedTask = computed(() => currentTask.value?.status === 'succeeded')
-const configurationExpanded = computed(() => !completedTask.value || showGenerationConfiguration.value)
 const canEditScripts = computed(
   () =>
     selectedProjectId.value !== null &&
@@ -373,6 +474,15 @@ const canReviewPages = computed(
   () =>
     currentTask.value?.status === 'succeeded' &&
     pendingReviewCount.value > 0 &&
+    !llmConfigMissing.value &&
+    !anySubmitting.value &&
+    !selectedTaskHasActiveJob.value,
+)
+const canReviewManualPages = computed(
+  () =>
+    currentTask.value?.status === 'succeeded' &&
+    manualPendingPages.value.length > 0 &&
+    !llmConfigMissing.value &&
     !anySubmitting.value &&
     !selectedTaskHasActiveJob.value,
 )
@@ -381,30 +491,106 @@ const canContinueBatch = computed(
     currentTask.value !== null &&
     ['batch', 'single'].includes(currentTask.value.mode) &&
     ['suspended', 'failed'].includes(currentTask.value.status) &&
+    !llmConfigMissing.value &&
     !anySubmitting.value &&
     !selectedTaskHasActiveJob.value,
 )
 const canSuspendCurrentJob = computed(() => selectedTaskHasActiveJob.value)
 
-const formatDateTime = (value: string) => {
-  return formatLocalDateTime(value, locale.value, {
+const editingPage = computed<ScriptPage | null>(() => {
+  if (scriptDialogMode.value !== 'edit') return null
+  if (editingPageId.value !== null) {
+    return mergedPages.value.find((page) => page.id === editingPageId.value) ?? null
+  }
+  return mergedPages.value.find((page) => page.page_no === scriptFormPageNo.value) ?? null
+})
+
+// 汇总本任务所有下游已过期页码（服务端 spec_stale + 本次手工修改已触达页）。
+const staleDownstreamPageNos = computed<number[]>(() => {
+  const pageSet = new Set<number>(editedDownstreamStalePageNos.value)
+  for (const spec of taskImageSpecs.value) {
+    if (spec.spec_stale && Number.isInteger(spec.page_no) && spec.page_no > 0) {
+      pageSet.add(spec.page_no)
+    }
+  }
+  return [...pageSet].sort((a, b) => a - b)
+})
+
+const visualSettingsHandoffLocation = computed<RouteLocationRaw | null>(() => {
+  if (selectedProjectId.value === null) return null
+  return {
+    path: '/visual-settings',
+    query: {
+      project_id: String(selectedProjectId.value),
+      ...(selectedTaskId.value !== null ? { script_task_id: String(selectedTaskId.value) } : {}),
+    },
+  }
+})
+
+const imageSpecsRecompileLocation = computed<RouteLocationRaw | null>(() => {
+  if (selectedProjectId.value === null) return null
+  return {
+    path: '/image-specs',
+    query: {
+      project_id: String(selectedProjectId.value),
+      ...(selectedTaskId.value !== null ? { script_task_id: String(selectedTaskId.value) } : {}),
+    },
+  }
+})
+
+const settingsApiLocation = computed<RouteLocationRaw>(() =>
+  buildSettingsTabLocation('api', route.path, route.fullPath, route.query.return_to),
+)
+
+const activeBannerStatus = computed<JobStatus | null>(() => {
+  if (selectedTaskHasActiveJob.value) {
+    const rawStatus = activeJobOnSelectedTask.value?.status ?? scriptJob.status.value
+    if (rawStatus === 'queued' || rawStatus === 'running') return rawStatus
+    return 'running'
+  }
+  if (currentTask.value?.status === 'suspended') return 'suspended'
+  if (currentTask.value?.status === 'failed') return 'failed'
+  return null
+})
+
+const showInlineJobBanner = computed(
+  () =>
+    selectedTaskHasActiveJob.value ||
+    (currentTask.value !== null && ['suspended', 'failed'].includes(currentTask.value.status)),
+)
+
+const inlineBannerTitle = computed(() => {
+  if (selectedTaskHasActiveJob.value) {
+    if (currentJobKind.value === 'script_review') return t('scripts.banner.reviewingTitle')
+    if (lastSubmittedAction.value === 'continue') return t('scripts.banner.continuingTitle')
+    return t('scripts.banner.generatingTitle')
+  }
+  if (currentTask.value?.status === 'suspended') return t('scripts.banner.suspendedTitle')
+  return t('scripts.banner.failedTitle')
+})
+
+const progressDrawerStatus = computed<JobStatus | null>(() => {
+  if (activeBannerStatus.value) return activeBannerStatus.value
+  if (currentTask.value?.status === 'succeeded') return 'succeeded'
+  return null
+})
+
+const formatDateTime = (value: string) =>
+  formatLocalDateTime(value, locale.value, {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
   })
-}
 
 const nowLabel = () => formatLocalNowTime(locale.value)
 
-// 脚本表格只展示摘要，完整结构化脚本通过详情弹窗查看，避免表格被长文本撑开。
 const scriptSummary = (summary: string | null) => {
   if (!summary) {
     return t('scripts.pages.noScript')
   }
-
   const compact = summary.replace(/\s+/g, ' ').trim()
-  return compact.length > 86 ? `${compact.slice(0, 86)}...` : compact
+  return compact.length > 104 ? `${compact.slice(0, 104)}…` : compact
 }
 
 const resetScriptForm = () => {
@@ -417,12 +603,12 @@ const resetScriptForm = () => {
   scriptForm.scene = ''
   scriptForm.composition = ''
   scriptForm.character_action = ''
-  scriptForm.dialogue = '无'
+  scriptForm.dialogue = ''
 }
 
 const fillScriptForm = (page: ScriptPage) => {
   scriptForm.scene_id = page.scene_id ?? null
-  scriptForm.character_ids = pageCharacterBindings(page).map(character => character.id)
+  scriptForm.character_ids = pageCharacterBindings(page).map((character) => character.id)
   scriptForm.scene_conditions = { ...pageConditions(page) }
   scriptForm.summary = page.summary ?? ''
   scriptForm.characters = page.characters ?? ''
@@ -430,7 +616,7 @@ const fillScriptForm = (page: ScriptPage) => {
   scriptForm.scene = page.scene ?? ''
   scriptForm.composition = page.composition ?? ''
   scriptForm.character_action = page.character_action ?? ''
-  scriptForm.dialogue = page.dialogue ?? '无'
+  scriptForm.dialogue = normalizeDialogueForEditor(page.dialogue)
 }
 
 const buildScriptPayload = () => ({
@@ -443,7 +629,7 @@ const buildScriptPayload = () => ({
   scene: scriptForm.scene.trim(),
   composition: scriptForm.composition.trim(),
   character_action: scriptForm.character_action.trim(),
-  dialogue: scriptForm.dialogue.trim() || '无',
+  dialogue: scriptForm.dialogue.trim(),
 })
 
 const requiredScriptFieldsFilled = () =>
@@ -456,34 +642,61 @@ const requiredScriptFieldsFilled = () =>
       scriptForm.character_action.trim(),
   )
 
-// ID 决定关联，名称只用于阅读；历史响应缺少摘要时从当前批次的锁定设定回填。
-const pageCharacterBindings = (page: ScriptPage) => page.character_bindings ?? visualCharacters.value
-  .filter(character => character.section_id === page.section_id && (page.character_keys ?? []).includes(character.character_key))
-const pageSceneName = (page: ScriptPage) => page.reference_subject_name || page.scene_name ||
-  scenes.value.find(scene => scene.id === page.scene_id)?.name || t('scripts.bindings.unbound')
+const pageCharacterBindings = (page: ScriptPage) =>
+  page.character_bindings ??
+  visualCharacters.value.filter(
+    (character) =>
+      character.section_id === page.section_id &&
+      (page.character_keys ?? []).includes(character.character_key),
+  )
+
+const pageSceneName = (page: ScriptPage) =>
+  page.reference_subject_name ||
+  page.scene_name ||
+  scenes.value.find((scene) => scene.id === page.scene_id)?.name ||
+  t('scripts.bindings.unbound')
+
 const pageConditions = (page: ScriptPage): SceneConditions => {
-  const scene = scenes.value.find(item => item.id === page.scene_id)
-  return page.scene_conditions ?? { time_of_day: scene?.time_of_day || '', weather: scene?.weather || '', lighting: scene?.lighting || '', atmosphere: '' }
+  const scene = scenes.value.find((item) => item.id === page.scene_id)
+  return (
+    page.scene_conditions ?? {
+      time_of_day: scene?.time_of_day || '',
+      weather: scene?.weather || '',
+      lighting: scene?.lighting || '',
+      atmosphere: '',
+    }
+  )
 }
-const pageCharacterDetails = (page: ScriptPage) => pageCharacterBindings(page)
-  .map(binding => visualCharacters.value.find(character => character.id === binding.id))
-  .filter((character): character is ScriptCharacter => Boolean(character))
-const pageSceneDetails = (page: ScriptPage) => scenes.value.find(scene => scene.id === page.scene_id)
-// 直接展示已保存字段，不把自由描述推断成新的设定；基准与分段变化分组阅读。
-const baselineFields = ['name', 'role', 'background', 'appearance', 'default_hairstyle', 'default_clothing', 'default_accessories', 'default_color_palette', 'negative_constraints'] as const
-const sectionCharacterFields = ['section_role', 'current_hairstyle', 'current_clothing', 'current_accessories', 'current_state', 'emotion', 'temporary_changes', 'negative_constraints'] as const
-const fixedSceneFields = ['location_type', 'environment_details', 'color_palette', 'negative_constraints'] as const
-const detailFieldValue = (value: unknown) => typeof value === 'string' && value.trim() ? value : t('scripts.bindings.unspecified')
-const editorSection = computed(() => scriptDialogMode.value === 'edit'
-  ? mergedSections.value.find(section => section.id === mergedPages.value.find(page => page.page_no === scriptFormPageNo.value)?.section_id)
-  : mergedSections.value.find(section => section.page_start <= scriptFormPageNo.value && section.page_end >= scriptFormPageNo.value))
-const editorCharacters = computed(() => visualCharacters.value.filter(character => character.section_id === editorSection.value?.id))
+
+const pageCharacterDetails = (page: ScriptPage) =>
+  pageCharacterBindings(page)
+    .map((binding) => visualCharacters.value.find((character) => character.id === binding.id))
+    .filter((character): character is ScriptCharacter => Boolean(character))
+
+const pageSceneDetails = (page: ScriptPage) =>
+  scenes.value.find((scene) => scene.id === page.scene_id) ?? null
+
+const editorSection = computed(() =>
+  scriptDialogMode.value === 'edit'
+    ? mergedSections.value.find(
+        (section) =>
+          section.id ===
+          mergedPages.value.find((page) => page.page_no === scriptFormPageNo.value)?.section_id,
+      )
+    : mergedSections.value.find(
+        (section) =>
+          section.page_start <= scriptFormPageNo.value && section.page_end >= scriptFormPageNo.value,
+      ),
+)
+const editorCharacters = computed(() =>
+  visualCharacters.value.filter((character) => character.section_id === editorSection.value?.id),
+)
+
 watch(scriptFormPageNo, () => {
   if (scriptDialogMode.value !== 'create') return
-  const allowed = new Set(editorCharacters.value.map(character => character.id))
-  scriptForm.character_ids = scriptForm.character_ids.filter(id => allowed.has(id))
+  const allowed = new Set(editorCharacters.value.map((character) => character.id))
+  scriptForm.character_ids = scriptForm.character_ids.filter((id) => allowed.has(id))
 })
-const conditionFields: Array<keyof SceneConditions> = ['time_of_day', 'weather', 'lighting', 'atmosphere']
 
 const reviewStatusLabel = (status: string) => {
   const key = `scripts.reviewStatus.${status}`
@@ -491,16 +704,10 @@ const reviewStatusLabel = (status: string) => {
   return translated === key ? status : translated
 }
 
-const reviewStatusTagType = (status: string) => {
-  if (status === 'passed') {
-    return 'success'
-  }
-  if (status === 'failed') {
-    return 'danger'
-  }
-  if (status === 'reviewing') {
-    return 'warning'
-  }
+const reviewStatusTagType = (status: string): 'success' | 'danger' | 'warning' | 'info' => {
+  if (status === 'passed') return 'success'
+  if (status === 'failed') return 'danger'
+  if (status === 'reviewing') return 'warning'
   return 'info'
 }
 
@@ -510,13 +717,9 @@ const sectionStatusLabel = (status: string) => {
   return translated === key ? status : translated
 }
 
-const sectionStatusTagType = (status: string) => {
-  if (status === 'completed') {
-    return 'success'
-  }
-  if (status === 'failed') {
-    return 'danger'
-  }
+const sectionStatusTagType = (status: string): 'success' | 'danger' | 'warning' => {
+  if (status === 'completed') return 'success'
+  if (status === 'failed') return 'danger'
   return 'warning'
 }
 
@@ -544,7 +747,11 @@ const taskModeLabel = (mode: string) => {
 }
 
 const scriptTaskLabel = (task: ScriptTask) =>
-  `#${task.id} · ${taskModeLabel(task.mode)} · ${taskStatusLabel(task.status)} · ${t('scripts.config.pagesCount', { count: task.total_pages })} · ${formatDateTime(task.updated_at)}`
+  `#${task.id} · ${taskModeLabel(task.mode)} · ${taskStatusLabel(task.status)} · ${t(
+    'scripts.config.pagesCount',
+    { count: task.total_pages },
+    task.total_pages,
+  )} · ${formatDateTime(task.updated_at)}`
 
 const sectionPageRange = (section: ScriptSection) =>
   `${t('scripts.pages.pageNoPrefix')}${section.page_start}-${section.page_end}${t('scripts.pages.pageNoSuffix')}`
@@ -554,7 +761,9 @@ const firstMissingPageNo = () => {
     return currentTask.value.target_page_no
   }
   const total = currentTask.value?.total_pages ?? totalPages.value
-  const completed = new Set(mergedPages.value.filter((page) => page.summary).map((page) => page.page_no))
+  const completed = new Set(
+    mergedPages.value.filter((page) => page.summary).map((page) => page.page_no),
+  )
   for (let pageNo = 1; pageNo <= total; pageNo += 1) {
     if (!completed.has(pageNo)) {
       return pageNo
@@ -594,14 +803,15 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
       outfitCount,
       sceneCount,
     }
-    // count 缺失时显式传复数档 2，防止 vue-i18n 在英文管道文案中回退为单数 “1 page”。
     const translated = t(key, eventParams, numericCount ?? 2)
     if (translated !== key) {
       return translated
     }
     const errorKey = `backendErrors.${payload.code}`
     const errorParams =
-      payload.error_params && typeof payload.error_params === 'object' && !Array.isArray(payload.error_params)
+      payload.error_params &&
+      typeof payload.error_params === 'object' &&
+      !Array.isArray(payload.error_params)
         ? (payload.error_params as Record<string, unknown>)
         : {}
     const errorText = t(errorKey, errorParams)
@@ -629,12 +839,16 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
   if (event === 'section_pages') {
     const section = payload.section as Record<string, unknown> | undefined
     const pageCount = Array.isArray(payload.pages) ? payload.pages.length : 0
-    return t('scripts.events.sectionPagesSaved', {
-      sectionNo: String(section?.section_no ?? '-'),
-      pageStart: String(section?.page_start ?? '-'),
-      pageEnd: String(section?.page_end ?? '-'),
-      count: pageCount,
-    })
+    return t(
+      'scripts.events.sectionPagesSaved',
+      {
+        sectionNo: String(section?.section_no ?? '-'),
+        pageStart: String(section?.page_start ?? '-'),
+        pageEnd: String(section?.page_end ?? '-'),
+        count: pageCount,
+      },
+      pageCount,
+    )
   }
   if (event === 'section') {
     const rawSection = (payload.section ?? payload) as Record<string, unknown>
@@ -653,25 +867,40 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
   }
   if (event === 'review') {
     const pageNo = payload.page_no
-    const source = payload.review_source === 'jev' ? t('scripts.events.reviewJev')
-      : payload.review_source === 'llm' ? t('scripts.events.reviewLlm')
-        : payload.review_source === 'structural' ? t('scripts.events.reviewStructural') : ''
+    const source =
+      payload.review_source === 'jev'
+        ? t('scripts.events.reviewJev')
+        : payload.review_source === 'llm'
+          ? t('scripts.events.reviewLlm')
+          : payload.review_source === 'structural'
+            ? t('scripts.events.reviewStructural')
+            : ''
     const sourcePrefix = source ? `[${source}] ` : ''
-    const summary = payload.summary_code === 'script.review.jev_passed'
-      ? t('scripts.events.jevPassed') : payload.summary_code === 'script.review.semantic_disabled'
-        ? t('scripts.events.semanticDisabled') : payload.summary_code === 'script.review.llm_uncertain'
-          ? t('scripts.events.llmUncertain') : payload.summary_code === 'script.review.llm_passed'
-            ? t('reviewRules.llmPassed') : String(payload.summary ?? t('scripts.events.reviewDone'))
+    const summary =
+      payload.summary_code === 'script.review.jev_passed'
+        ? t('scripts.events.jevPassed')
+        : payload.summary_code === 'script.review.semantic_disabled'
+          ? t('scripts.events.semanticDisabled')
+          : payload.summary_code === 'script.review.llm_uncertain'
+            ? t('scripts.events.llmUncertain')
+            : payload.summary_code === 'script.review.llm_passed'
+              ? t('reviewRules.llmPassed')
+              : String(payload.summary ?? t('scripts.events.reviewDone'))
     const suggestions = Array.isArray(payload.revision_suggestions)
-      ? payload.revision_suggestions.map((item) => String(item)).filter(Boolean).join('；')
+      ? payload.revision_suggestions
+          .map((item) => String(item))
+          .filter(Boolean)
+          .join(semicolonSeparator.value)
       : ''
     if (pageNo !== undefined && suggestions) {
-      return `${sourcePrefix}${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}：${suggestions}`
+      return `${sourcePrefix}${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}${colonSeparator.value}${suggestions}`
     }
     if (pageNo !== undefined) {
-      return `${sourcePrefix}${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}：${summary}`
+      return `${sourcePrefix}${t('scripts.pages.pageNoPrefix')}${String(pageNo)}${t('scripts.pages.pageNoSuffix')}${colonSeparator.value}${summary}`
     }
-    return String(payload.message ?? payload.result ?? payload.comment ?? payload.summary ?? t('scripts.events.reviewDone'))
+    return String(
+      payload.message ?? payload.result ?? payload.comment ?? payload.summary ?? t('scripts.events.reviewDone'),
+    )
   }
   if (event === 'error') {
     return String(payload.message ?? t('scripts.errors.batchFailed'))
@@ -684,15 +913,9 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
 }
 
 const eventType = (event: string): TimelineLevel => {
-  if (event === 'done' || event === 'page' || event === 'section_pages') {
-    return 'success'
-  }
-  if (event === 'review' || event === 'suspended') {
-    return 'warning'
-  }
-  if (event === 'error') {
-    return 'danger'
-  }
+  if (event === 'done' || event === 'page' || event === 'section_pages') return 'success'
+  if (event === 'review' || event === 'suspended') return 'warning'
+  if (event === 'error') return 'danger'
   return 'primary'
 }
 
@@ -712,8 +935,8 @@ const addLocalProgressEvent = (event: string, payload: Record<string, unknown> =
   eventSequence.value += 1
 }
 
-const progressEvents = computed<ProgressEvent[]>(() => {
-  const jobEntries: ProgressEvent[] = scriptJob.state.value.timeline.map((entry, index) => ({
+const progressEvents = computed<ScriptTimelineEvent[]>(() => {
+  const jobEntries: ScriptTimelineEvent[] = scriptJob.state.value.timeline.map((entry, index) => ({
     id: entry.seq > 0 ? entry.seq * 1000 + index : index + 1,
     title: eventTitle(entry.kind),
     content: describePayload(entry.kind, entry.payload),
@@ -727,7 +950,6 @@ const upsertPageInList = (page: ScriptPage) => {
   if (page.project_id !== selectedProjectId.value || page.task_id !== selectedTaskId.value) return
   pagesRequest += 1
   loadingPages.value = false
-  // 同一项目的不同脚本任务可以拥有相同页码，前端合并时必须以页面主键为准。
   const index = pages.value.findIndex((item) => item.id === page.id)
   if (index === -1) {
     pages.value = [...pages.value, page]
@@ -749,12 +971,24 @@ const upsertTaskInList = (task: ScriptTask) => {
   }
 }
 
+const checkLlmConfig = async () => {
+  try {
+    const response = await listLLMConfigs()
+    llmConfigMissing.value = !isActiveLlmConfigReady(response)
+  } catch {
+    llmConfigMissing.value = false
+  }
+}
+
 const loadProjects = async () => {
   try {
     await projectContext.refreshProjects()
 
     const queryProjectId = route.path === '/scripts' ? Number(route.query.project_id) : NaN
-    if (Number.isFinite(queryProjectId) && projects.value.some((project) => project.id === queryProjectId)) {
+    if (
+      Number.isFinite(queryProjectId) &&
+      projects.value.some((project) => project.id === queryProjectId)
+    ) {
       selectedProjectId.value = queryProjectId
       return
     }
@@ -780,12 +1014,40 @@ const clearTaskView = () => {
   sections.value = []
   scenes.value = []
   visualCharacters.value = []
-  selectedSectionNo.value = null
+  taskImageSpecs.value = []
+  editedDownstreamStalePageNos.value = []
+  staleBannerDismissed.value = false
   selectedPage.value = null
   detailVisible.value = false
   scriptDialogVisible.value = false
+  editingPageId.value = null
   localProgressEvents.value = []
   lastStructureRevision = 0
+}
+
+const loadTaskImageSpecs = async () => {
+  const request = ++specsRequest
+  const projectId = selectedProjectId.value
+  const taskId = selectedTaskId.value
+  if (taskId === null) {
+    taskImageSpecs.value = []
+    return
+  }
+  try {
+    const items = await listImageSpecs(taskId)
+    if (
+      request === specsRequest &&
+      projectId === selectedProjectId.value &&
+      taskId === selectedTaskId.value
+    ) {
+      taskImageSpecs.value = items
+    }
+  } catch {
+    // 规格列表仅作下游过期提示，读取失败时不打断脚本主流程。
+    if (request === specsRequest && taskId === selectedTaskId.value) {
+      taskImageSpecs.value = []
+    }
+  }
 }
 
 const loadPages = async () => {
@@ -801,9 +1063,17 @@ const loadPages = async () => {
   loadingPages.value = true
   try {
     const items = await listScriptTaskPages(taskId)
-    if (request === pagesRequest && projectId === selectedProjectId.value && taskId === selectedTaskId.value) pages.value = items
+    if (
+      request === pagesRequest &&
+      projectId === selectedProjectId.value &&
+      taskId === selectedTaskId.value
+    ) {
+      pages.value = items
+    }
   } catch {
-    if (request === pagesRequest && taskId === selectedTaskId.value) ElMessage.error(t('scripts.errors.loadPages'))
+    if (request === pagesRequest && taskId === selectedTaskId.value) {
+      ElMessage.error(t('scripts.errors.loadPages'))
+    }
   } finally {
     if (request === pagesRequest) loadingPages.value = false
   }
@@ -822,9 +1092,17 @@ const loadSections = async () => {
   loadingSections.value = true
   try {
     const items = await listScriptTaskSections(taskId)
-    if (request === sectionsRequest && projectId === selectedProjectId.value && taskId === selectedTaskId.value) sections.value = items
+    if (
+      request === sectionsRequest &&
+      projectId === selectedProjectId.value &&
+      taskId === selectedTaskId.value
+    ) {
+      sections.value = items
+    }
   } catch {
-    if (request === sectionsRequest && taskId === selectedTaskId.value) ElMessage.error(t('scripts.errors.loadSections'))
+    if (request === sectionsRequest && taskId === selectedTaskId.value) {
+      ElMessage.error(t('scripts.errors.loadSections'))
+    }
   } finally {
     if (request === sectionsRequest) loadingSections.value = false
   }
@@ -847,12 +1125,18 @@ const loadVisualSettings = async () => {
       listScriptTaskScenes(taskId),
       listScriptTaskCharacters(taskId),
     ])
-    if (request === visualRequest && projectId === selectedProjectId.value && taskId === selectedTaskId.value) {
+    if (
+      request === visualRequest &&
+      projectId === selectedProjectId.value &&
+      taskId === selectedTaskId.value
+    ) {
       scenes.value = sceneItems
       visualCharacters.value = characterItems
     }
   } catch {
-    if (request === visualRequest && taskId === selectedTaskId.value) ElMessage.error(t('scripts.errors.loadVisualSettings'))
+    if (request === visualRequest && taskId === selectedTaskId.value) {
+      ElMessage.error(t('scripts.errors.loadVisualSettings'))
+    }
   } finally {
     if (request === visualRequest) loadingVisualSettings.value = false
   }
@@ -862,9 +1146,7 @@ let refreshingTaskStructure = false
 let pendingTaskStructureRefresh = false
 
 const refreshTaskStructure = () => {
-  if (selectedTaskId.value === null) {
-    return
-  }
+  if (selectedTaskId.value === null) return
   if (refreshingTaskStructure) {
     pendingTaskStructureRefresh = true
     return
@@ -878,6 +1160,15 @@ const refreshTaskStructure = () => {
       refreshTaskStructure()
     }
   })
+}
+
+const clearStaleCachedScriptTask = (projectId: number | null, invalidTaskId?: number | null) => {
+  if (projectId === null) return
+  const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
+  if (cachedTaskId === null) return
+  if (invalidTaskId === undefined || invalidTaskId === null || cachedTaskId === invalidTaskId) {
+    projectContext.clearLastScriptTaskId?.(projectId)
+  }
 }
 
 const loadScriptTasks = async (preferredTaskId?: number | null) => {
@@ -896,23 +1187,56 @@ const loadScriptTasks = async (preferredTaskId?: number | null) => {
     const items = await listProjectScriptTasks(projectId, {
       outlineVersionId: outlineId,
     })
-    if (request !== tasksRequest || projectId !== selectedProjectId.value || outlineId !== selectedOutlineVersionId.value) return
+    if (
+      request !== tasksRequest ||
+      projectId !== selectedProjectId.value ||
+      outlineId !== selectedOutlineVersionId.value
+    ) {
+      return
+    }
     scriptTasks.value = items
-    const routeTaskId = route.path === '/scripts' && Number(route.query.project_id) === projectId ? Number(route.query.script_task_id) : NaN
-    const requestedTaskId = preferredTaskId ?? (Number.isSafeInteger(routeTaskId) && routeTaskId > 0 ? routeTaskId : null)
-    unavailableTaskId.value = requestedTaskId !== null && !items.some((task) => task.id === requestedTaskId) ? requestedTaskId : null
+    const routeTaskId =
+      route.path === '/scripts' && Number(route.query.project_id) === projectId
+        ? Number(route.query.script_task_id)
+        : NaN
+    const requestedTaskId =
+      preferredTaskId ?? (Number.isSafeInteger(routeTaskId) && routeTaskId > 0 ? routeTaskId : null)
+    unavailableTaskId.value =
+      requestedTaskId !== null && !items.some((task) => task.id === requestedTaskId)
+        ? requestedTaskId
+        : null
+
+    if (unavailableTaskId.value !== null) {
+      clearStaleCachedScriptTask(projectId, unavailableTaskId.value)
+    }
+
+    const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
     const candidates = [
       preferredTaskId,
       Number.isFinite(routeTaskId) ? routeTaskId : null,
       selectedTaskId.value,
+      cachedTaskId,
       scriptTasks.value[0]?.id ?? null,
     ]
     selectedTaskId.value =
-      unavailableTaskId.value !== null || route.query.activity_legacy === '1' && preferredTaskId == null ? null : candidates.find(
-        (taskId) => taskId !== null && scriptTasks.value.some((task) => task.id === taskId),
-      ) ?? null
+      unavailableTaskId.value !== null ||
+      (route.query.activity_legacy === '1' && preferredTaskId == null)
+        ? null
+        : (candidates.find(
+            (taskId) => taskId !== null && scriptTasks.value.some((task) => task.id === taskId),
+          ) ?? null)
+
+    if (selectedTaskId.value !== null) {
+      projectContext.setLastScriptTaskId?.(projectId, selectedTaskId.value)
+    }
   } catch {
-    if (request !== tasksRequest || projectId !== selectedProjectId.value || outlineId !== selectedOutlineVersionId.value) return
+    if (
+      request !== tasksRequest ||
+      projectId !== selectedProjectId.value ||
+      outlineId !== selectedOutlineVersionId.value
+    ) {
+      return
+    }
     ElMessage.error(t('scripts.errors.loadTasks'))
     scriptTasks.value = []
     selectedTaskId.value = null
@@ -926,16 +1250,32 @@ const syncProjectQuery = () => {
     return
   }
 
-  const query = {
-      project_id: String(selectedProjectId.value),
-      ...(selectedOutlineVersionId.value !== null
-        ? { outline_version_id: String(selectedOutlineVersionId.value) }
-        : {}),
-      ...(selectedTaskId.value !== null || unavailableTaskId.value !== null ? { script_task_id: String(selectedTaskId.value ?? unavailableTaskId.value) } : {}),
-      ...(route.query.activity_legacy === '1' && selectedTaskId.value === null ? { activity_legacy: '1' } : {}),
+  const trimmedSearch = pageSearch.value.trim()
+  const query: Record<string, string> = {
+    project_id: String(selectedProjectId.value),
+    ...(selectedOutlineVersionId.value !== null
+      ? { outline_version_id: String(selectedOutlineVersionId.value) }
+      : {}),
+    ...(selectedTaskId.value !== null || unavailableTaskId.value !== null
+      ? { script_task_id: String(selectedTaskId.value ?? unavailableTaskId.value) }
+      : {}),
+    ...(route.query.activity_legacy === '1' && selectedTaskId.value === null
+      ? { activity_legacy: '1' }
+      : {}),
+    ...(activeScriptTab.value !== 'pages' ? { tab: activeScriptTab.value } : {}),
+    ...(pageStatusFilter.value !== 'all' ? { status: pageStatusFilter.value } : {}),
+    ...(selectedSectionNo.value !== null ? { section: String(selectedSectionNo.value) } : {}),
+    ...(trimmedSearch ? { q: trimmedSearch } : {}),
   }
-  if (Object.keys(route.query).length === Object.keys(query).length && Object.entries(query).every(([key, value]) => route.query[key] === value)) return
-  void router.replace({ path: '/scripts', query })
+  const currentKeys = Object.keys(route.query)
+  const nextKeys = Object.keys(query)
+  if (
+    currentKeys.length === nextKeys.length &&
+    nextKeys.every((key) => route.query[key] === query[key])
+  ) {
+    return
+  }
+  void router.replace({ path: '/scripts', query: query as LocationQueryRaw })
 }
 
 const loadOutlineVersions = async (projectId: number) => {
@@ -970,8 +1310,7 @@ const loadOutlineVersions = async (projectId: number) => {
 
 const isOutlineMissingError = (error: unknown) =>
   error instanceof ApiError &&
-  (error.code === 'outline.required' ||
-    error.code === 'outline.version_not_found')
+  (error.code === 'outline.required' || error.code === 'outline.version_not_found')
 
 const handleGenerationError = (error: unknown, fallback: string) => {
   if (isOutlineMissingError(error)) {
@@ -1103,7 +1442,7 @@ const notifyJobTerminalMessage = (finishedJob: BackgroundJob, finalState?: Scrip
       if (failed > 0) {
         ElMessage.warning(t('scripts.messages.reviewPartial', { passed, failed }, failed))
       } else {
-        ElMessage.success(t('scripts.messages.reviewSuccess', { count: passed }))
+        ElMessage.success(t('scripts.messages.reviewSuccess', { count: passed }, passed))
       }
     } else if (finishedJob.status === 'suspended') {
       ElMessage.warning(t('scripts.messages.reviewSuspended'))
@@ -1151,7 +1490,6 @@ const handleJobDone = async (finishedJob: BackgroundJob, finalState: ScriptRunSt
     return
   }
 
-  // 在退出活跃叠加态前把最终增量合入基线，避免 DB 回读完成前界面闪烁。
   sections.value = mergeScriptSections(sections.value, finalState.sectionsById, taskId)
   pages.value = mergeScriptPages(pages.value, finalState.pagesById, selectedProjectId.value, taskId)
   const base = rawCurrentTask.value
@@ -1177,14 +1515,23 @@ const handleJobDone = async (finishedJob: BackgroundJob, finalState: ScriptRunSt
   }
 }
 
-/** 打开新任务配置；实际创建仍由批量生成提交，历史任务保留在选择列表中。 */
+/** 打开新任务配置抽屉；实际创建仍由批量生成提交，历史任务保留在选择列表中。 */
 const startNewScriptTask = () => {
   if (!canGenerate.value) return
   selectedTaskId.value = null
   unavailableTaskId.value = null
+  selectedSectionNo.value = null
   clearTaskView()
-  showGenerationConfiguration.value = true
+  configurationExpanded.value = true
   syncProjectQuery()
+}
+
+const openConfigDrawer = () => {
+  configurationExpanded.value = true
+}
+
+const openProgressDrawer = () => {
+  progressDrawerVisible.value = true
 }
 
 const generateBatch = async () => {
@@ -1217,6 +1564,8 @@ const generateBatch = async () => {
       unavailableTaskId.value = null
       submittedTaskSwitchingId = task.id
       selectedTaskId.value = task.id
+      projectContext.setLastScriptTaskId?.(projectId, task.id)
+      configurationExpanded.value = false
       scriptJob.attach(job)
       syncProjectQuery()
     }
@@ -1247,6 +1596,7 @@ const continueBatch = async () => {
     lastStructureRevision = 0
     upsertTaskInList(task)
     jobsStore.upsertJob(job)
+    configurationExpanded.value = false
     if (selectedTaskId.value === taskId) {
       scriptJob.attach(job)
     }
@@ -1259,7 +1609,11 @@ const continueBatch = async () => {
   }
 }
 
-const reviewPendingPages = async () => {
+const submitReviewPagesInternal = async (
+  pageNos: number[] | undefined,
+  confirmMessage: string,
+  confirmTitle: string,
+) => {
   if (selectedTaskId.value === null || !canReviewPages.value) {
     ElMessage.warning(t('scripts.errors.noPagesToReview'))
     return
@@ -1268,15 +1622,11 @@ const reviewPendingPages = async () => {
   const projectId = selectedProjectId.value
 
   try {
-    await ElMessageBox.confirm(
-      t('scripts.messages.reviewConfirm', { count: pendingReviewCount.value }),
-      t('scripts.actions.reviewPending'),
-      {
-        type: 'warning',
-        confirmButtonText: t('scripts.actions.reviewPending'),
-        cancelButtonText: t('projects.cancel'),
-      },
-    )
+    await ElMessageBox.confirm(confirmMessage, confirmTitle, {
+      type: 'warning',
+      confirmButtonText: confirmTitle,
+      cancelButtonText: t('projects.cancel'),
+    })
   } catch (error) {
     if (error === 'cancel' || error === 'close') {
       return
@@ -1284,12 +1634,19 @@ const reviewPendingPages = async () => {
     throw error
   }
 
-  if (taskId !== selectedTaskId.value || projectId !== selectedProjectId.value || !canReviewPages.value) return
+  if (
+    taskId !== selectedTaskId.value ||
+    projectId !== selectedProjectId.value ||
+    !canReviewPages.value
+  ) {
+    return
+  }
   submittingReview.value = true
   lastSubmittedAction.value = 'review'
 
   try {
-    const { job, task } = await reviewScriptPages(taskId, {})
+    const payload = pageNos && pageNos.length > 0 ? { page_nos: pageNos } : {}
+    const { job, task } = await reviewScriptPages(taskId, payload)
     localProgressEvents.value = []
     lastStructureRevision = 0
     jobsStore.upsertJob(job)
@@ -1303,6 +1660,26 @@ const reviewPendingPages = async () => {
   } finally {
     submittingReview.value = false
   }
+}
+
+const reviewPendingPages = () =>
+  submitReviewPagesInternal(
+    undefined,
+    t('scripts.messages.reviewConfirm', { count: pendingReviewCount.value }, pendingReviewCount.value),
+    t('scripts.actions.reviewPending', { count: pendingReviewCount.value }),
+  )
+
+const reviewEditedPages = () => {
+  const editedNos = manualPendingPages.value.map((page) => page.page_no)
+  if (editedNos.length === 0) {
+    ElMessage.warning(t('scripts.errors.noPagesToReview'))
+    return Promise.resolve()
+  }
+  return submitReviewPagesInternal(
+    editedNos,
+    t('scripts.messages.reviewEditedConfirm', { count: editedNos.length }, editedNos.length),
+    t('scripts.actions.reviewEditedShort'),
+  )
 }
 
 const suspendJob = async (explicitJob?: BackgroundJob | null) => {
@@ -1366,6 +1743,7 @@ const openCreateScript = () => {
     return
   }
   scriptDialogMode.value = 'create'
+  editingPageId.value = null
   scriptFormPageNo.value = firstMissingPageNo()
   resetScriptForm()
   scriptDialogVisible.value = true
@@ -1373,10 +1751,33 @@ const openCreateScript = () => {
 
 const openEditScript = (page: ScriptPage) => {
   if (!canEditScripts.value) return
+  detailVisible.value = false
   scriptDialogMode.value = 'edit'
+  editingPageId.value = page.id
   scriptFormPageNo.value = page.page_no
   fillScriptForm(page)
   scriptDialogVisible.value = true
+}
+
+const updateScriptFormField = (
+  field: Exclude<keyof ScriptEditorFormState, 'scene_conditions'>,
+  value: unknown,
+) => {
+  if (field === 'scene_id') {
+    scriptForm.scene_id = typeof value === 'number' ? value : null
+    return
+  }
+  if (field === 'character_ids') {
+    scriptForm.character_ids = Array.isArray(value)
+      ? value.filter((item): item is number => typeof item === 'number')
+      : []
+    return
+  }
+  scriptForm[field] = typeof value === 'string' ? value : ''
+}
+
+const updateScriptFormCondition = (field: keyof SceneConditions, value: string) => {
+  scriptForm.scene_conditions[field] = value
 }
 
 const saveManualScript = async () => {
@@ -1402,7 +1803,10 @@ const saveManualScript = async () => {
   const taskId = selectedTaskId.value
   const pageNo = scriptFormPageNo.value
   const mode = scriptDialogMode.value
+  const existingBeforeSave = mergedPages.value.find((item) => item.page_no === pageNo) ?? null
+  const hadDownstreamSpecs = isPageDownstreamAffected(existingBeforeSave, taskImageSpecs.value)
   const payload = buildScriptPayload()
+
   savingScript.value = true
   try {
     const page =
@@ -1418,9 +1822,20 @@ const saveManualScript = async () => {
           })
     upsertPageInList(page)
     if (projectId === selectedProjectId.value && taskId === selectedTaskId.value) {
+      scriptEditorRef.value?.syncBaseline()
       await loadSections()
       scriptDialogVisible.value = false
       ElMessage.success(t('scripts.messages.scriptSaved'))
+      if (hadDownstreamSpecs) {
+        if (!editedDownstreamStalePageNos.value.includes(page.page_no)) {
+          editedDownstreamStalePageNos.value = [
+            ...editedDownstreamStalePageNos.value,
+            page.page_no,
+          ].sort((a, b) => a - b)
+        }
+        staleBannerDismissed.value = false
+        void loadTaskImageSpecs()
+      }
     }
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('scripts.errors.saveScriptFailed')))
@@ -1430,9 +1845,7 @@ const saveManualScript = async () => {
 }
 
 const clearManualScript = async (page: ScriptPage) => {
-  if (selectedProjectId.value === null) {
-    return
-  }
+  if (selectedProjectId.value === null) return
   const projectId = page.project_id
   const taskId = page.task_id
 
@@ -1459,14 +1872,17 @@ const clearManualScript = async (page: ScriptPage) => {
   }
 }
 
+/** 危险操作（清空全项目脚本）：从单任务工具栏移出至生成配置危险区，强制二次确认。 */
 const deleteAllScripts = async () => {
   if (selectedProjectId.value === null) {
     ElMessage.warning(t('scripts.errors.selectProject'))
     return
   }
   const projectId = selectedProjectId.value
+  const projectTitle = selectedProject.value?.title?.trim() || `#${projectId}`
 
   try {
+    // 第一重确认：说明跨任务、跨阶段清空影响
     await ElMessageBox.confirm(
       t('scripts.messages.deleteAllConfirm'),
       t('scripts.actions.deleteAllScripts'),
@@ -1474,14 +1890,38 @@ const deleteAllScripts = async () => {
         type: 'warning',
         confirmButtonText: t('scripts.actions.deleteAllScripts'),
         cancelButtonText: t('projects.cancel'),
+        distinguishCancelAndClose: true,
       },
     )
+    // 第二重确认：要求手动输入项目名称，彻底防止误点清空全项目脚本
+    const promptResult = await ElMessageBox.prompt(
+      t('scripts.messages.deleteAllStep2Message', { project: projectTitle }),
+      t('scripts.messages.deleteAllStep2Title'),
+      {
+        type: 'error',
+        confirmButtonText: t('scripts.messages.deleteAllStep2Confirm'),
+        cancelButtonText: t('projects.cancel'),
+        inputPlaceholder: t('scripts.messages.deleteAllStep2Placeholder', { project: projectTitle }),
+        distinguishCancelAndClose: true,
+      },
+    )
+    const typed = typeof promptResult === 'object' && promptResult !== null
+      ? String((promptResult as { value?: unknown }).value ?? '').trim()
+      : ''
+    if (typed !== projectTitle) {
+      ElMessage.warning(t('scripts.messages.deleteAllStep2Mismatch'))
+      return
+    }
+
     await deleteAllProjectPages(projectId)
     if (projectId === selectedProjectId.value) {
       pages.value = []
+      taskImageSpecs.value = []
+      editedDownstreamStalePageNos.value = []
       await loadSections()
       selectedPage.value = null
       detailVisible.value = false
+      configurationExpanded.value = false
       ElMessage.success(t('scripts.messages.allScriptsDeleted'))
     }
   } catch (error) {
@@ -1501,10 +1941,10 @@ const deleteCurrentTaskSections = async () => {
   try {
     await ElMessageBox.confirm(
       t('scripts.messages.deleteTaskSectionsConfirm', { taskId }),
-      t('scripts.actions.deleteAllSections'),
+      t('scripts.actions.deleteTaskSections'),
       {
         type: 'warning',
-        confirmButtonText: t('scripts.actions.deleteAllSections'),
+        confirmButtonText: t('scripts.actions.deleteTaskSections'),
         cancelButtonText: t('projects.cancel'),
       },
     )
@@ -1514,6 +1954,9 @@ const deleteCurrentTaskSections = async () => {
     sections.value = []
     scenes.value = []
     visualCharacters.value = []
+    taskImageSpecs.value = []
+    editedDownstreamStalePageNos.value = []
+    selectedSectionNo.value = null
     selectedPage.value = selectedPage.value?.task_id === taskId ? null : selectedPage.value
     if (selectedPage.value === null) {
       detailVisible.value = false
@@ -1530,29 +1973,97 @@ const deleteCurrentTaskSections = async () => {
 }
 
 const goOutline = () => {
-  if (selectedProjectId.value === null) {
-    return
-  }
-
-  router.push({
+  if (selectedProjectId.value === null) return
+  void router.push({
     path: '/outline',
-    query: {
-      project_id: String(selectedProjectId.value),
-    },
+    query: { project_id: String(selectedProjectId.value) },
   })
 }
 
-const loadTaskView = () => Promise.all([loadSections(), loadVisualSettings(), loadPages()])
+const goRecompileImageSpecs = () => {
+  if (!imageSpecsRecompileLocation.value) return
+  void router.push(imageSpecsRecompileLocation.value)
+}
 
-/** 深链接先解析所属大纲，再选择批次；同路由导航与历史返回采用同一入口。 */
+const resetPageFilters = () => {
+  pageSearch.value = ''
+  pageStatusFilter.value = 'all'
+  selectedSectionNo.value = null
+}
+
+const focusFailedPages = () => {
+  activeScriptTab.value = 'pages'
+  pageStatusFilter.value = 'failed'
+  selectedSectionNo.value = null
+}
+
+const viewSectionPages = (sectionNo: number) => {
+  selectedSectionNo.value = sectionNo
+  activeScriptTab.value = 'pages'
+}
+
+const stageItems = computed(() =>
+  buildScriptStageItems({
+    projectId: selectedProjectId.value,
+    hasOutlineVersion: selectedOutlineVersion.value !== null,
+    outlineVersionNo: selectedOutlineVersion.value?.version_no ?? null,
+    isOutlineConfirmed: isSelectedOutlineConfirmed.value,
+    llmConfigMissing: llmConfigMissing.value,
+    settingsApiTo: settingsApiLocation.value,
+    hasTask: currentTask.value !== null,
+    taskStatus: currentTask.value?.status ?? null,
+    totalPages: taskTotalPages.value,
+    completedPages: completedPageCount.value,
+    failedPages: failedPageCount.value,
+    manualPendingPages: manualPendingPages.value.length,
+    pendingReviewPages: pendingReviewCount.value,
+    canContinue: canContinueBatch.value,
+    canReview: canReviewPages.value,
+    canGenerate: canGenerate.value,
+    isActiveJob: selectedTaskHasActiveJob.value,
+    staleDownstreamPageNos: staleDownstreamPageNos.value,
+    recompileTo: imageSpecsRecompileLocation.value,
+    onOpenConfig: openConfigDrawer,
+    onFilterFailed: focusFailedPages,
+    onReviewManual: () => {
+      void reviewEditedPages()
+    },
+    onReviewPending: () => {
+      void reviewPendingPages()
+    },
+    onContinue: () => {
+      void continueBatch()
+    },
+    t,
+  }),
+)
+
+const loadTaskView = () =>
+  Promise.all([loadSections(), loadVisualSettings(), loadPages(), loadTaskImageSpecs()])
+
+/** 深链接先解析所属大纲与缓存任务，失效任务自动清理 projectContext 残留。 */
 const applyRouteSelection = async () => {
   if (route.path !== '/scripts') return
+  activeScriptTab.value = parseScriptTab(route.query.tab)
+  pageStatusFilter.value = parseScriptStatusFilter(route.query.status)
+  selectedSectionNo.value = parsePositiveQueryInt(route.query.section)
+  pageSearch.value = parseSearchQuery(route.query.q)
+
   const projectId = Number(route.query.project_id) || selectedProjectId.value
   if (projectId === null || !projects.value.some((project) => project.id === projectId)) return
   const taskId = Number(route.query.script_task_id) || null
   const outlineId = Number(route.query.outline_version_id) || null
   const legacy = route.query.activity_legacy === '1'
-  if (projectId === selectedProjectId.value && (!legacy || selectedTaskId.value === null) && (!taskId || taskId === selectedTaskId.value) && (!outlineId || outlineId === selectedOutlineVersionId.value) && outlineVersions.value.length > 0) return
+  if (
+    projectId === selectedProjectId.value &&
+    (!legacy || selectedTaskId.value === null) &&
+    (!taskId || taskId === selectedTaskId.value) &&
+    (!outlineId || outlineId === selectedOutlineVersionId.value) &&
+    outlineVersions.value.length > 0
+  ) {
+    return
+  }
+
   const request = ++routeSelectionRequest
   applyingRouteSelection = true
   try {
@@ -1563,20 +2074,50 @@ const applyRouteSelection = async () => {
     clearTaskView()
     await loadOutlineVersions(projectId)
     if (request !== routeSelectionRequest || selectedProjectId.value !== projectId) return
+
+    let preferredTaskId: number | null = taskId
     if (taskId !== null) {
       const projectTasks = await listProjectScriptTasks(projectId)
       if (request !== routeSelectionRequest || selectedProjectId.value !== projectId) return
       const target = projectTasks.find((task) => task.id === taskId)
-      if (target?.outline_version_id !== null && target?.outline_version_id !== undefined) selectedOutlineVersionId.value = target.outline_version_id
+      if (target) {
+        if (target.outline_version_id !== null && target.outline_version_id !== undefined) {
+          selectedOutlineVersionId.value = target.outline_version_id
+        }
+      } else {
+        // 深链接指向不存在或已删除任务时，主动清理 projectContext 中的失效 script_task_id 缓存。
+        clearStaleCachedScriptTask(projectId, taskId)
+      }
+    } else if (!legacy && outlineId === null) {
+      const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
+      if (cachedTaskId !== null) {
+        const projectTasks = await listProjectScriptTasks(projectId)
+        if (request !== routeSelectionRequest || selectedProjectId.value !== projectId) return
+        const cachedTarget = projectTasks.find((task) => task.id === cachedTaskId)
+        if (cachedTarget) {
+          if (
+            cachedTarget.outline_version_id !== null &&
+            cachedTarget.outline_version_id !== undefined
+          ) {
+            selectedOutlineVersionId.value = cachedTarget.outline_version_id
+          }
+          preferredTaskId = cachedTarget.id
+        } else {
+          clearStaleCachedScriptTask(projectId, cachedTaskId)
+        }
+      }
     }
-    await loadScriptTasks(taskId)
+
+    await loadScriptTasks(preferredTaskId)
     if (request !== routeSelectionRequest || selectedProjectId.value !== projectId) return
     await nextTick()
     if (request !== routeSelectionRequest) return
     clearTaskView()
     await Promise.all([loadTaskView(), discoverActiveJobForTask(selectedTaskId.value)])
   } catch (error) {
-    if (request === routeSelectionRequest) ElMessage.error(apiErrorMessage(error, t, t('scripts.errors.loadTasks')))
+    if (request === routeSelectionRequest) {
+      ElMessage.error(apiErrorMessage(error, t, t('scripts.errors.loadTasks')))
+    }
   } finally {
     if (request === routeSelectionRequest) {
       applyingRouteSelection = false
@@ -1592,6 +2133,9 @@ watch(selectedProjectId, async (projectId) => {
   selectedOutlineVersionId.value = null
   selectedTaskId.value = null
   unavailableTaskId.value = null
+  selectedSectionNo.value = null
+  pageStatusFilter.value = 'all'
+  pageSearch.value = ''
   scriptTasks.value = []
   outlineVersions.value = []
   clearTaskView()
@@ -1607,34 +2151,70 @@ watch(selectedOutlineVersionId, async () => {
   const projectId = selectedProjectId.value
   const outlineId = selectedOutlineVersionId.value
   selectedTaskId.value = null
+  selectedSectionNo.value = null
   clearTaskView()
   await loadScriptTasks()
-  if (projectId === selectedProjectId.value && outlineId === selectedOutlineVersionId.value) syncProjectQuery()
+  if (projectId === selectedProjectId.value && outlineId === selectedOutlineVersionId.value) {
+    syncProjectQuery()
+  }
 })
 
 watch(selectedTaskId, async () => {
   if (applyingRouteSelection) return
   const taskId = selectedTaskId.value
   if (taskId !== null && submittedTaskSwitchingId === taskId) {
-    // 刚由 generateBatch 同步清空视图并附着新 Job，避免微任务再次清空或重复发现竞态覆盖早到事件。
     submittedTaskSwitchingId = null
-    showGenerationConfiguration.value = false
+    configurationExpanded.value = false
     if (rawCurrentTask.value !== null) totalPages.value = rawCurrentTask.value.total_pages
     return
   }
   submittedTaskSwitchingId = null
-  if (taskId !== null) unavailableTaskId.value = null
+  if (taskId !== null) {
+    unavailableTaskId.value = null
+    if (selectedProjectId.value !== null) {
+      projectContext.setLastScriptTaskId?.(selectedProjectId.value, taskId)
+    }
+  }
   const projectId = selectedProjectId.value
+  selectedSectionNo.value = null
   clearTaskView()
-  showGenerationConfiguration.value = false
+  if (taskId !== null) {
+    configurationExpanded.value = false
+  }
   if (rawCurrentTask.value !== null) totalPages.value = rawCurrentTask.value.total_pages
   await Promise.all([loadTaskView(), discoverActiveJobForTask(taskId)])
-  if (projectId === selectedProjectId.value && taskId === selectedTaskId.value) syncProjectQuery()
+  if (projectId === selectedProjectId.value && taskId === selectedTaskId.value) {
+    syncProjectQuery()
+  }
 })
 
-watch(() => [route.path, route.query.project_id, route.query.script_task_id, route.query.outline_version_id, route.query.activity_legacy], () => {
-  if (route.path === '/scripts') void applyRouteSelection()
-})
+watch(
+  () => [
+    route.path,
+    route.query.project_id,
+    route.query.script_task_id,
+    route.query.outline_version_id,
+    route.query.activity_legacy,
+  ],
+  () => {
+    if (route.path === '/scripts') void applyRouteSelection()
+  },
+)
+
+watch(
+  () => [route.path, route.query.tab, route.query.status, route.query.section, route.query.q],
+  () => {
+    if (route.path !== '/scripts' || applyingRouteSelection) return
+    const nextTab = parseScriptTab(route.query.tab)
+    const nextStatus = parseScriptStatusFilter(route.query.status)
+    const nextSection = parsePositiveQueryInt(route.query.section)
+    const nextSearch = parseSearchQuery(route.query.q)
+    if (activeScriptTab.value !== nextTab) activeScriptTab.value = nextTab
+    if (pageStatusFilter.value !== nextStatus) pageStatusFilter.value = nextStatus
+    if (selectedSectionNo.value !== nextSection) selectedSectionNo.value = nextSection
+    if (pageSearch.value !== nextSearch) pageSearch.value = nextSearch
+  },
+)
 
 watch(groupedVisualCharacters, (groups) => {
   const validKeys = new Set(groups.map((group) => group.character_key))
@@ -1644,20 +2224,20 @@ watch(groupedVisualCharacters, (groups) => {
   }
 })
 
-watch(progressEvents, async () => {
-  await nextTick()
-})
-
-watch([pageSearch, pageStatusFilter, selectedSectionNo], () => {
+watch([activeScriptTab, pageSearch, pageStatusFilter, selectedSectionNo], () => {
   pageTablePage.value = 1
-  localStorage.setItem('comaic-script-page-search', pageSearch.value)
+  syncProjectQuery()
 })
 
-watch(activeScriptTab, (value) => localStorage.setItem('comaic-script-workspace-tab', value))
+let lastWindowFocusRefreshAt = 0
 
 const handleWindowFocus = () => {
   if (!viewMounted || anySubmitting.value || jobFinalizing) return
+  const now = Date.now()
+  if (now - lastWindowFocusRefreshAt < 1500) return
+  lastWindowFocusRefreshAt = now
   void jobsStore.fetchActiveJobs().catch(() => [])
+  void checkLlmConfig()
   if (selectedTaskId.value === null) return
   if (selectedTaskHasActiveJob.value) {
     if (scriptJob.connectionState.value === 'idle') {
@@ -1672,8 +2252,19 @@ const handleWindowFocus = () => {
   ])
 }
 
+const handleProjectCreated = (project: Project) => {
+  selectedProjectId.value = project.id
+}
+
 onMounted(async () => {
-  await loadProjects()
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQuery = window.matchMedia('(max-width: 767.98px)')
+    compactTableMediaQuery = window.matchMedia('(max-width: 1023.98px)')
+    syncViewportMedia()
+    mobileMediaQuery.addEventListener('change', syncViewportMedia)
+    compactTableMediaQuery.addEventListener('change', syncViewportMedia)
+  }
+  await Promise.all([loadProjects(), checkLlmConfig()])
   await jobsStore.fetchActiveJobs().catch(() => [])
   await applyRouteSelection()
   if (typeof window !== 'undefined') {
@@ -1684,6 +2275,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   viewMounted = false
   scriptJob.stop()
+  mobileMediaQuery?.removeEventListener('change', syncViewportMedia)
+  compactTableMediaQuery?.removeEventListener('change', syncViewportMedia)
   if (typeof window !== 'undefined') {
     window.removeEventListener('focus', handleWindowFocus)
   }
@@ -1691,923 +2284,1429 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="script-page">
-    <el-alert v-if="unavailableTaskId !== null" :title="t('activityCenter.targetUnavailable')" type="warning" show-icon :closable="false" />
+  <section class="script-workspace-page">
+    <!-- 顶部单行工作台上下文栏：选大纲版本、选脚本任务、核心生成/配置/日志按钮与右侧交接 -->
+    <WorkspaceContextBar
+      :aria-label="t('scripts.title')"
+      :next-label="t('scripts.handoff.toVisualSettings')"
+      :next-to="visualSettingsHandoffLocation"
+      :next-disabled="selectedProjectId === null || selectedTaskId === null || mergedPages.length === 0"
+      :next-hint="t('scripts.handoff.toVisualSettingsHint')"
+    >
+      <div class="script-context__selectors">
+        <div class="script-context__field">
+          <span class="script-context__label">{{ t('scripts.config.outlineVersion') }}</span>
+          <el-select
+            v-model="selectedOutlineVersionId"
+            size="default"
+            :loading="loadingOutlineVersions"
+            :placeholder="t('scripts.config.outlineVersionPlaceholder')"
+            :aria-label="t('scripts.config.outlineVersion')"
+            :disabled="selectedProjectId === null || outlineVersions.length === 0"
+            filterable
+            class="script-context__select script-context__select--outline"
+          >
+            <el-option
+              v-for="version in outlineVersions"
+              :key="version.version_id"
+              :label="outlineVersionLabel(version)"
+              :value="version.version_id"
+            />
+          </el-select>
+        </div>
+
+        <div class="script-context__field">
+          <span class="script-context__label">{{ t('scripts.config.scriptTask') }}</span>
+          <el-select
+            v-model="selectedTaskId"
+            size="default"
+            :loading="loadingTasks"
+            :placeholder="t('scripts.config.scriptTaskPlaceholder')"
+            :aria-label="t('scripts.config.scriptTask')"
+            :disabled="selectedOutlineVersionId === null || scriptTasks.length === 0"
+            filterable
+            class="script-context__select script-context__select--task"
+          >
+            <el-option
+              v-for="task in scriptTasks"
+              :key="task.id"
+              :label="scriptTaskLabel(task)"
+              :value="task.id"
+            />
+          </el-select>
+        </div>
+      </div>
+
+      <template #meta>
+        <span v-if="currentTask" class="count-pill tabular">
+          {{ completedPageCount }} / {{ taskTotalPages }}
+        </span>
+      </template>
+
+      <template #actions>
+        <!-- 全页至多 1 处 AI 渐变按钮：抽屉打开时由抽屉提交钮承接渐变预算 -->
+        <el-button
+          v-if="canContinueBatch"
+          :class="{ 'ai-gradient-button': !configurationExpanded }"
+          type="primary"
+          :icon="Refresh"
+          :loading="continuingBatch"
+          :disabled="selectedTaskHasActiveJob"
+          @click="continueBatch"
+        >
+          {{ t('scripts.actions.continueBatch') }}
+        </el-button>
+        <el-button
+          v-else
+          :class="{ 'ai-gradient-button': !configurationExpanded && !generationDisabled }"
+          type="primary"
+          :icon="Tickets"
+          :loading="generatingBatch"
+          :disabled="generationDisabled"
+          @click="startNewScriptTask"
+        >
+          {{ currentTask ? t('scripts.actions.newTask') : t('scripts.actions.generateBatch') }}
+        </el-button>
+
+        <el-button
+          plain
+          :icon="Setting"
+          :disabled="selectedProjectId === null"
+          @click="openConfigDrawer"
+        >
+          {{ t('scripts.actions.openConfig') }}
+        </el-button>
+
+        <el-button plain :icon="Tickets" @click="openProgressDrawer">
+          <span>{{ t('scripts.actions.openProgress') }}</span>
+          <span v-if="progressEvents.length > 0" class="count-pill script-btn-pill tabular">
+            {{ progressEvents.length }}
+          </span>
+        </el-button>
+      </template>
+    </WorkspaceContextBar>
+
+    <!-- 40px 单行阶段状态条：全部就绪自动收折，存在待审/异常/过期时展开 -->
+    <StageStatusStrip
+      v-if="selectedProjectId !== null && !needsOutline"
+      :items="stageItems"
+    />
+
+    <!-- 当前任务活跃 / 暂停 / 失败横幅（含整轨渐变进度条、只读锁提示与暂停按钮） -->
+    <JobInlineBanner
+      v-if="showInlineJobBanner && activeBannerStatus"
+      :status="activeBannerStatus"
+      lane="llm"
+      :title="inlineBannerTitle"
+      :summary="activeProgressSummary"
+      :percentage="activeProgressPercentage"
+      :locked="selectedTaskHasActiveJob"
+      :read-only-lock-note="t('scripts.banner.readOnlyLock')"
+      :error-code="activeJobOnSelectedTask?.error_code ?? currentTask?.error_code ?? null"
+      :error-params="activeJobOnSelectedTask?.error_params ?? null"
+      :error-message="currentTaskErrorMessage"
+      :can-pause="canSuspendCurrentJob"
+      :pausing="suspendingJob"
+      :cancel-requested="Boolean(activeJobOnSelectedTask?.cancel_requested)"
+      :pause-label="
+        currentJobKind === 'script_review'
+          ? t('scripts.actions.suspendReview')
+          : t('scripts.actions.suspendBatch')
+      "
+      @pause="suspendJob()"
+    >
+      <template #actions>
+        <el-button
+          v-if="!selectedTaskHasActiveJob && canContinueBatch"
+          size="small"
+          type="primary"
+          plain
+          :icon="Refresh"
+          :loading="continuingBatch"
+          @click="continueBatch"
+        >
+          {{ t('scripts.actions.continueBatch') }}
+        </el-button>
+        <el-button size="small" plain @click="openProgressDrawer">
+          {{ t('scripts.actions.openProgress') }}
+        </el-button>
+      </template>
+    </JobInlineBanner>
+
+    <!-- 后台其它脚本任务运行提示 -->
+    <JobInlineBanner
+      v-if="otherActiveScriptJob !== null"
+      :status="otherActiveScriptJob.status"
+      lane="llm"
+      :title="t('scripts.banner.otherActiveTitle', { taskId: otherActiveScriptJob.target_id })"
+      :summary="t('scripts.banner.otherActiveSummary')"
+      :show-progress="false"
+      :can-pause="true"
+      :pausing="suspendingJob"
+      :cancel-requested="otherActiveScriptJob.cancel_requested"
+      :pause-label="
+        otherActiveScriptJob.kind === 'script_review'
+          ? t('scripts.actions.suspendReview')
+          : t('scripts.actions.suspendBatch')
+      "
+      @pause="suspendJob(otherActiveScriptJob)"
+    >
+      <template #actions>
+        <el-button size="small" plain @click="returnToRunningTask(otherActiveScriptJob)">
+          {{ t('scripts.actions.viewRunningTask') }}
+        </el-button>
+      </template>
+    </JobInlineBanner>
+
+    <!-- 失效深链接提示 -->
     <el-alert
-      v-if="needsOutline"
-      class="script-page__alert"
-      :title="t('scripts.needsOutline.title')"
-      :description="t('scripts.needsOutline.description')"
+      v-if="unavailableTaskId !== null"
       type="warning"
       show-icon
       :closable="false"
+      :title="t('activityCenter.targetUnavailable')"
+    />
+
+    <!-- 手工编辑已有下游生图规格页面后的显式过期提醒 + 前往重编直达链接 -->
+    <section
+      v-if="editedDownstreamStalePageNos.length > 0 && !staleBannerDismissed"
+      class="script-stale-notice sheet"
+      role="status"
     >
-      <template #default>
-        <el-button type="warning" plain @click="goOutline">
-          {{ t('scripts.needsOutline.action') }}
-        </el-button>
-      </template>
-    </el-alert>
-
-    <section class="panel script-context">
-      <el-form label-position="top" class="script-context__form">
-            <el-form-item :label="t('scripts.config.outlineVersion')">
-              <el-select
-                v-model="selectedOutlineVersionId"
-                :loading="loadingOutlineVersions"
-                :placeholder="t('scripts.config.outlineVersionPlaceholder')"
-                :disabled="selectedProjectId === null || outlineVersions.length === 0"
-                filterable
-                class="script-config__control"
-              >
-                <el-option
-                  v-for="version in outlineVersions"
-                  :key="version.version_id"
-                  :label="outlineVersionLabel(version)"
-                  :value="version.version_id"
-                />
-              </el-select>
-              <p
-                v-if="selectedProjectId !== null && outlineVersions.length === 0 && !loadingOutlineVersions"
-                class="script-config__hint"
-              >
-                {{ t('scripts.config.emptyOutlineVersions') }}
-              </p>
-            </el-form-item>
-
-            <el-form-item :label="t('scripts.config.scriptTask')">
-              <el-select
-                v-model="selectedTaskId"
-                :loading="loadingTasks"
-                :placeholder="t('scripts.config.scriptTaskPlaceholder')"
-                :disabled="selectedOutlineVersionId === null || scriptTasks.length === 0"
-                filterable
-                class="script-config__control"
-              >
-                <el-option
-                  v-for="task in scriptTasks"
-                  :key="task.id"
-                  :label="scriptTaskLabel(task)"
-                  :value="task.id"
-                />
-              </el-select>
-              <p
-                v-if="selectedOutlineVersionId !== null && scriptTasks.length === 0 && !loadingTasks"
-                class="script-config__hint"
-              >
-                {{ t('scripts.config.emptyTasks') }}
-              </p>
-            </el-form-item>
-
-      </el-form>
-      <div class="script-context__actions">
-        <template v-if="currentTask">
-          <span>{{ t('ux.currentBatch') }} #{{ currentTask.id }}</span>
-          <el-tag effect="light">{{ taskStatusLabel(currentTask.status) }}</el-tag>
-        </template>
-        <el-button type="primary" plain :icon="Plus" :disabled="generationDisabled" @click="startNewScriptTask">
-          {{ t('scripts.actions.newTask') }}
-        </el-button>
-      </div>
-    </section>
-
-    <section v-if="currentTask !== null" class="panel script-task-progress">
-      <div class="script-task-progress__meta">
+      <div class="script-stale-notice__copy">
+        <el-icon class="script-stale-notice__icon" aria-hidden="true">
+          <WarningFilled />
+        </el-icon>
         <div>
-          <strong>{{ t('scripts.taskProgress.title') }}</strong>
-          <span>
+          <strong>{{ t('scripts.downstreamStale.title') }}</strong>
+          <p class="tabular">
             {{
-              t(
-                'scripts.taskProgress.completed',
-                {
-                  completed: completedPageCount,
-                  total: taskTotalPages,
-                },
-                taskTotalPages,
-              )
+              t('scripts.downstreamStale.description', {
+                pages: formatFolioList(editedDownstreamStalePageNos),
+              })
             }}
-          </span>
+          </p>
         </div>
-        <el-tag effect="light">{{ taskStatusLabel(currentTask.status) }}</el-tag>
       </div>
-      <el-progress :percentage="completionPercentage" :stroke-width="10" />
-      <el-alert
-        v-if="currentTaskErrorMessage"
-        class="script-task-progress__error"
-        :type="currentTask.status === 'suspended' ? 'warning' : 'error'"
-        :title="currentTaskErrorMessage"
-        :closable="false"
-        show-icon
-      />
+      <div class="script-stale-notice__actions">
+        <el-button type="primary" size="small" plain @click="goRecompileImageSpecs">
+          <span>{{ t('scripts.actions.goRecompile') }}</span>
+          <el-icon class="script-inline-arrow" aria-hidden="true"><ArrowRight /></el-icon>
+        </el-button>
+        <el-button link size="small" @click="staleBannerDismissed = true">
+          {{ t('scripts.actions.close') }}
+        </el-button>
+      </div>
     </section>
 
-    <el-alert v-if="otherActiveScriptJob !== null" type="info" :closable="false" show-icon>
-      <template #title>{{ t('scripts.taskStatus.running') }} · {{ t('ux.currentBatch') }} #{{ otherActiveScriptJob.target_id }}</template>
-      <el-button link type="primary" @click="returnToRunningTask(otherActiveScriptJob)">{{ t('scripts.actions.viewDetail') }}</el-button>
-      <el-button link type="warning" :loading="suspendingJob" :disabled="suspendingJob" @click="suspendJob(otherActiveScriptJob)">
-        {{ otherActiveScriptJob.kind === 'script_review' ? t('scripts.actions.suspendReview') : t('scripts.actions.suspendBatch') }}
-      </el-button>
-    </el-alert>
+    <!-- 前置空态诊断：缺项目 / 缺大纲 / 缺 LLM（无任务时）/ 无脚本任务 -->
+    <EmptyGuidance
+      v-if="projects.length === 0 && !loadingProjects"
+      kind="missing-project"
+      @action="projectManagerVisible = true"
+    />
 
-    <div class="script-workspace" :class="{ 'script-workspace--completed': completedTask }">
-      <div class="script-sidebar">
-        <section class="panel script-config">
-          <div class="panel__heading">
-            <el-icon><EditPen /></el-icon>
-            <div>
-              <div class="title-with-info"><h2>{{ t('scripts.config.title') }}</h2><InfoTip :content="t('scripts.config.description')" :label="t('scripts.config.title')" /></div>
-            </div>
-          </div>
+    <EmptyGuidance
+      v-else-if="needsOutline && !loadingOutlineVersions"
+      kind="missing-outline"
+      @action="goOutline"
+    />
 
-          <div v-if="!configurationExpanded" class="script-config__summary">
-            <strong>{{ t('ux.currentBatch') }} #{{ currentTask?.id }}</strong>
-            <span>{{ t('scripts.taskProgress.completed', { completed: completedPageCount, total: taskTotalPages }, taskTotalPages) }}</span>
-            <el-button link type="primary" @click="showGenerationConfiguration = true">{{ t('ux.showConfiguration') }}</el-button>
-          </div>
-          <el-form v-show="configurationExpanded" label-position="top" class="script-config__form">
-            <el-form-item :label="t('scripts.config.totalPages')">
-              <el-input-number v-model="totalPages" :min="1" :max="300" />
-            </el-form-item>
+    <EmptyGuidance
+      v-else-if="llmConfigMissing && scriptTasks.length === 0 && !loadingTasks"
+      kind="missing-llm"
+    />
 
-            <el-form-item :label="t('scripts.config.requirement')">
+    <EmptyGuidance
+      v-else-if="
+        selectedProjectId !== null &&
+        selectedOutlineVersionId !== null &&
+        scriptTasks.length === 0 &&
+        !loadingTasks &&
+        unavailableTaskId === null
+      "
+      kind="custom"
+      :title="t('scripts.messages.emptyTasksTitle')"
+      :description="
+        isSelectedOutlineConfirmed
+          ? t('scripts.messages.emptyTasksDescription')
+          : t('backendErrors.outline.version_not_confirmed')
+      "
+      :action-label="
+        isSelectedOutlineConfirmed
+          ? t('scripts.actions.generateBatch')
+          : t('scripts.needsOutline.action')
+      "
+      @action="isSelectedOutlineConfirmed ? openConfigDrawer() : goOutline()"
+    />
+
+    <!-- 100% 宽度主工作区：单层 3 页签（页面脚本 / 分段规划 / 分段角色与场景） -->
+    <div v-else class="script-main">
+      <el-tabs v-model="activeScriptTab" class="workspace-tabs script-content-tabs">
+        <!-- Tab 1：页面脚本 -->
+        <el-tab-pane name="pages">
+          <template #label>
+            <span class="script-tab-label">
+              <el-icon aria-hidden="true"><Document /></el-icon>
+              <span>{{ t('scripts.tabs.pages') }}</span>
+              <span v-if="mergedPages.length > 0" class="count-pill tabular">
+                {{ mergedPages.length }}
+              </span>
+            </span>
+          </template>
+
+          <section v-loading="loadingPages" class="sheet script-pages-sheet">
+            <div class="script-pages-toolbar workspace-toolbar">
               <el-input
-                v-model="userRequirement"
-                type="textarea"
-                :rows="4"
-                :placeholder="t('scripts.config.requirementPlaceholder')"
+                v-model="pageSearch"
+                clearable
+                :prefix-icon="Search"
+                :placeholder="t('scripts.filters.search')"
+                :aria-label="t('scripts.filters.search')"
+                class="script-pages-toolbar__search"
               />
-            </el-form-item>
-          </el-form>
-
-          <div v-if="configurationExpanded || pendingReviewCount > 0 || canSuspendCurrentJob" class="script-config__actions">
-            <el-button
-              v-if="configurationExpanded"
-              class="ai-gradient-button"
-              type="success"
-              :icon="Tickets"
-              :loading="generatingBatch"
-              :disabled="generationDisabled"
-              @click="generateBatch"
-            >
-              {{ t('scripts.actions.generateBatch') }}
-            </el-button>
-            <el-button
-              v-if="canContinueBatch"
-              type="primary"
-              :icon="Refresh"
-              :loading="continuingBatch"
-              @click="continueBatch"
-            >
-              {{ t('scripts.actions.continueBatch') }}
-            </el-button>
-            <el-button
-              v-if="pendingReviewCount > 0"
-              type="primary"
-              plain
-              :icon="Refresh"
-              :loading="reviewingPages"
-              :disabled="!canReviewPages"
-              @click="reviewPendingPages"
-            >
-              {{ t('scripts.actions.reviewPending', { count: pendingReviewCount }) }}
-            </el-button>
-            <el-button
-              v-if="canSuspendCurrentJob"
-              type="warning"
-              :icon="VideoPause"
-              :loading="suspendingJob"
-              :disabled="suspendingJob"
-              @click="suspendJob()"
-            >
-              {{ currentJobKind === 'script_review' ? t('scripts.actions.suspendReview') : t('scripts.actions.suspendBatch') }}
-            </el-button>
-          </div>
-
-          <el-empty
-            v-if="projects.length === 0 && !loadingProjects"
-            :description="t('scripts.config.emptyProjects')"
-            :image-size="90"
-          />
-        </section>
-
-        <section class="panel script-progress">
-          <div class="panel__heading">
-            <el-icon><Tickets /></el-icon>
-            <div>
-              <div class="title-with-info"><h2>{{ t('scripts.progress.title') }}</h2><InfoTip :content="t('scripts.progress.description')" :label="t('scripts.progress.title')" /></div>
-            </div>
-          </div>
-
-          <el-scrollbar class="script-progress__scroll">
-            <el-empty
-              v-if="progressEvents.length === 0"
-              :description="t('scripts.progress.empty')"
-              :image-size="96"
-            />
-            <el-timeline v-else>
-              <el-timeline-item
-                v-for="event in progressEvents"
-                :key="event.id"
-                :timestamp="event.timestamp"
-                :type="event.type"
+              <el-select
+                v-model="pageStatusFilter"
+                :aria-label="t('scripts.filters.status')"
+                class="script-pages-toolbar__select"
               >
-                <strong>{{ event.title }}</strong>
-                <p>{{ event.content }}</p>
-              </el-timeline-item>
-            </el-timeline>
-          </el-scrollbar>
-        </section>
-      </div>
+                <el-option :label="t('scripts.filters.all')" value="all" />
+                <el-option :label="t('scripts.reviewStatus.passed')" value="passed" />
+                <el-option :label="t('scripts.filters.pending')" value="pending" />
+                <el-option :label="t('scripts.reviewStatus.failed')" value="failed" />
+                <el-option :label="t('scripts.filters.manual')" value="manual" />
+              </el-select>
 
-      <div class="script-main">
-        <el-tabs v-model="activeScriptTab" class="workspace-tabs script-content-tabs">
-          <el-tab-pane name="pages">
-            <template #label>
-              <el-icon><Document /></el-icon>{{ t('scripts.tabs.pages') }}
-              <el-badge :value="filteredPages.length" :max="999" />
-            </template>
-        <section class="panel script-sections">
-          <div class="panel__heading script-sections__heading">
-            <div class="panel__heading-main">
-              <el-icon><Tickets /></el-icon>
-              <div>
-                <div class="title-with-info"><h2>{{ t('scripts.sections.title') }}</h2><InfoTip :content="t('scripts.sections.description')" :label="t('scripts.sections.title')" /></div>
+              <el-select
+                v-if="mergedSections.length > 0"
+                v-model="selectedSectionNo"
+                clearable
+                :placeholder="t('scripts.filters.allSections')"
+                :aria-label="t('scripts.sections.title')"
+                class="script-pages-toolbar__section-select"
+              >
+                <el-option
+                  v-for="section in mergedSections"
+                  :key="section.id"
+                  :label="`${t('scripts.sections.sectionNo', { sectionNo: section.section_no })} · ${section.title}`"
+                  :value="section.section_no"
+                />
+              </el-select>
+
+              <el-button v-if="hasActivePageFilters" link type="primary" @click="resetPageFilters">
+                {{ t('scripts.filters.clearFilters') }}
+              </el-button>
+
+              <span class="workspace-toolbar__spacer" />
+
+              <span class="script-pages-toolbar__count tabular">
+                {{ t('scripts.filters.resultCount', { count: filteredPages.length }, filteredPages.length) }}
+              </span>
+
+              <div class="script-pages-toolbar__actions">
+                <el-button
+                  v-if="manualPendingPages.length > 0"
+                  plain
+                  type="primary"
+                  :icon="Refresh"
+                  :loading="reviewingPages"
+                  :disabled="!canReviewManualPages"
+                  @click="reviewEditedPages"
+                >
+                  {{
+                    t(
+                      'scripts.actions.reviewEdited',
+                      { count: manualPendingPages.length },
+                      manualPendingPages.length,
+                    )
+                  }}
+                </el-button>
+
+                <el-button
+                  v-if="pendingReviewCount > 0 && pendingReviewCount > manualPendingPages.length"
+                  plain
+                  :icon="Refresh"
+                  :loading="reviewingPages"
+                  :disabled="!canReviewPages"
+                  @click="reviewPendingPages"
+                >
+                  {{ t('scripts.actions.reviewPending', { count: pendingReviewCount }) }}
+                </el-button>
+
+                <el-button
+                  type="primary"
+                  :icon="Plus"
+                  :disabled="!canEditScripts"
+                  @click="openCreateScript"
+                >
+                  {{ t('scripts.actions.addScript') }}
+                </el-button>
               </div>
             </div>
-            <el-dropdown trigger="click">
-              <el-button :icon="MoreFilled" :aria-label="t('scripts.actions.more')" />
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item
+
+            <!-- <768px 卡片视图 -->
+            <div v-if="isMobileViewport && paginatedPages.length > 0" class="script-page-cards">
+              <article
+                v-for="row in paginatedPages"
+                :key="row.id"
+                class="script-page-card"
+              >
+                <header class="script-page-card__head">
+                  <div class="script-page-card__folio">
+                    <PageFolioBadge :page-no="row.page_no" size="sm" />
+                    <span v-if="row.section_no" class="count-pill tabular">S{{ row.section_no }}</span>
+                  </div>
+                  <div class="script-status-tags">
+                    <el-tag
+                      size="small"
+                      :type="reviewStatusTagType(row.script_review_status)"
+                      effect="light"
+                    >
+                      {{ reviewStatusLabel(row.script_review_status) }}
+                    </el-tag>
+                    <el-tooltip
+                      v-if="row.script_source === 'manual' && row.summary"
+                      :content="t('scripts.scriptSource.manualHint')"
+                      placement="top"
+                    >
+                      <el-tag size="small" type="info" effect="plain">
+                        {{ t('scripts.scriptSource.manual') }}
+                      </el-tag>
+                    </el-tooltip>
+                  </div>
+                </header>
+
+                <p class="script-page-card__summary prose-measure">
+                  {{ scriptSummary(row.summary) }}
+                </p>
+
+                <div
+                  v-if="row.script_review_status === 'failed' && (row.script_review_annotations?.length ?? 0) > 0"
+                  class="script-page-card__blockers tabular"
+                >
+                  <el-icon aria-hidden="true"><WarningFilled /></el-icon>
+                  <span>
+                    {{
+                      t(
+                        'scripts.annotations.countBadge',
+                        { count: row.script_review_annotations?.length ?? 0 },
+                        row.script_review_annotations?.length ?? 0,
+                      )
+                    }}
+                  </span>
+                </div>
+
+                <dl class="script-page-card__meta">
+                  <div>
+                    <dt>{{ t('scripts.bindings.scene') }}</dt>
+                    <dd>{{ pageSceneName(row) }}</dd>
+                  </div>
+                  <div>
+                    <dt>{{ t('scripts.bindings.characters') }}</dt>
+                    <dd>
+                      {{
+                        pageCharacterBindings(row)
+                          .map((character) => character.name)
+                          .join(listSeparator) || t('scripts.bindings.noCharacters')
+                      }}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{{ t('scripts.pages.columns.updatedAt') }}</dt>
+                    <dd class="tabular">{{ formatDateTime(row.updated_at) }}</dd>
+                  </div>
+                </dl>
+
+                <footer class="script-page-card__actions">
+                  <el-button size="small" plain :icon="View" @click="openDetail(row)">
+                    {{ t('scripts.actions.viewDetail') }}
+                  </el-button>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="EditPen"
+                    :disabled="!canEditScripts"
+                    @click="openEditScript(row)"
+                  >
+                    {{ t('projects.edit') }}
+                  </el-button>
+                  <el-button
+                    size="small"
+                    link
+                    type="danger"
                     :icon="Delete"
-                    :disabled="!canDeleteTaskSections"
-                    @click="deleteCurrentTaskSections"
-                  >{{ t('scripts.actions.deleteAllSections') }}</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-          <div v-loading="loadingSections" class="script-sections__scroll">
+                    :disabled="!canEditScripts"
+                    @click="clearManualScript(row)"
+                  >
+                    {{ t('scripts.actions.clearScript') }}
+                  </el-button>
+                </footer>
+              </article>
+            </div>
+
+            <!-- >=768px 弹性列宽表格：不固定操作列，消除 1024px 表头覆盖 -->
+            <el-table
+              v-else-if="paginatedPages.length > 0"
+              :data="paginatedPages"
+              class="script-results__table"
+              :aria-label="t('scripts.pages.title')"
+            >
+              <el-table-column :label="t('scripts.pages.columns.pageNo')" width="78">
+                <template #default="{ row }">
+                  <div class="script-folio-cell">
+                    <PageFolioBadge :page-no="row.page_no" size="sm" />
+                    <span v-if="row.section_no" class="script-folio-cell__section tabular">
+                      S{{ row.section_no }}
+                    </span>
+                  </div>
+                </template>
+              </el-table-column>
+
+              <el-table-column :label="t('scripts.pages.columns.status')" width="150">
+                <template #default="{ row }">
+                  <div class="script-status-tags">
+                    <el-tooltip
+                      :disabled="!row.script_review_error"
+                      :content="row.script_review_error || ''"
+                      placement="top"
+                    >
+                      <el-tag
+                        size="small"
+                        :type="reviewStatusTagType(row.script_review_status)"
+                        effect="light"
+                      >
+                        {{ reviewStatusLabel(row.script_review_status) }}
+                      </el-tag>
+                    </el-tooltip>
+                    <el-tooltip
+                      v-if="row.script_source === 'manual' && row.summary"
+                      :content="t('scripts.scriptSource.manualHint')"
+                      placement="top"
+                    >
+                      <el-tag size="small" type="info" effect="plain">
+                        {{ t('scripts.scriptSource.manual') }}
+                      </el-tag>
+                    </el-tooltip>
+                    <span
+                      v-if="
+                        row.script_review_status === 'failed' &&
+                        (row.script_review_annotations?.length ?? 0) > 0
+                      "
+                      class="script-blocker-chip tabular"
+                    >
+                      {{
+                        t(
+                          'scripts.annotations.countBadge',
+                          { count: row.script_review_annotations?.length ?? 0 },
+                          row.script_review_annotations?.length ?? 0,
+                        )
+                      }}
+                    </span>
+                  </div>
+                </template>
+              </el-table-column>
+
+              <el-table-column :label="t('scripts.pages.columns.summary')" min-width="180">
+                <template #default="{ row }">
+                  <div class="script-summary-cell">
+                    <span class="script-results__summary prose-measure">
+                      {{ scriptSummary(row.summary) }}
+                    </span>
+                    <span
+                      v-if="isCompactTableViewport"
+                      class="script-summary-cell__time tabular"
+                    >
+                      {{ formatDateTime(row.updated_at) }}
+                    </span>
+                  </div>
+                </template>
+              </el-table-column>
+
+              <el-table-column :label="t('scripts.bindings.characters')" min-width="104">
+                <template #default="{ row }">
+                  <span class="script-cell-text">
+                    {{
+                      pageCharacterBindings(row)
+                        .map((character) => character.name)
+                        .join(listSeparator) || t('scripts.bindings.noCharacters')
+                    }}
+                  </span>
+                </template>
+              </el-table-column>
+
+              <el-table-column :label="t('scripts.bindings.scene')" min-width="108">
+                <template #default="{ row }">
+                  <span class="script-cell-text">{{ pageSceneName(row) }}</span>
+                </template>
+              </el-table-column>
+
+              <el-table-column
+                v-if="!isCompactTableViewport"
+                :label="t('scripts.pages.columns.updatedAt')"
+                width="106"
+              >
+                <template #default="{ row }">
+                  <span class="script-updated-cell tabular">{{ formatDateTime(row.updated_at) }}</span>
+                </template>
+              </el-table-column>
+
+              <el-table-column :label="t('scripts.pages.columns.actions')" width="144">
+                <template #default="{ row }">
+                  <div class="table-actions">
+                    <el-button link type="primary" :icon="View" @click="openDetail(row)">
+                      {{ t('scripts.actions.viewDetail') }}
+                    </el-button>
+                    <el-button
+                      link
+                      type="primary"
+                      :icon="EditPen"
+                      :disabled="!canEditScripts"
+                      @click="openEditScript(row)"
+                    >
+                      {{ t('projects.edit') }}
+                    </el-button>
+                    <el-dropdown trigger="click">
+                      <el-button link :icon="MoreFilled" :aria-label="t('ux.moreActions')" />
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item
+                            :icon="Delete"
+                            :disabled="!canEditScripts"
+                            @click="clearManualScript(row)"
+                          >
+                            {{ t('scripts.actions.clearScript') }}
+                          </el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
+                  </div>
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <el-empty
+              v-else
+              class="script-results__empty"
+              :description="
+                hasActivePageFilters ? t('scripts.messages.emptyFilteredTitle') : t('scripts.pages.empty')
+              "
+              :image-size="96"
+            >
+              <el-button v-if="hasActivePageFilters" plain @click="resetPageFilters">
+                {{ t('scripts.filters.clearFilters') }}
+              </el-button>
+            </el-empty>
+
+            <div v-if="filteredPages.length > pageTablePageSize" class="script-results__pagination">
+              <el-pagination
+                v-model:current-page="pageTablePage"
+                v-model:page-size="pageTablePageSize"
+                :total="filteredPages.length"
+                :page-sizes="[10, 20, 50]"
+                layout="total, sizes, prev, pager, next, jumper"
+                background
+              />
+            </div>
+          </section>
+        </el-tab-pane>
+
+        <!-- Tab 2：分段规划 -->
+        <el-tab-pane name="sections">
+          <template #label>
+            <span class="script-tab-label">
+              <el-icon aria-hidden="true"><Tickets /></el-icon>
+              <span>{{ t('scripts.tabs.sections') }}</span>
+              <span v-if="mergedSections.length > 0" class="count-pill tabular">
+                {{ mergedSections.length }}
+              </span>
+            </span>
+          </template>
+
+          <section v-loading="loadingSections" class="sheet script-sections-sheet">
+            <header class="script-sheet-header">
+              <div>
+                <h2>{{ t('scripts.sections.title') }}</h2>
+                <p>{{ t('scripts.sections.description') }}</p>
+              </div>
+              <el-button
+                v-if="mergedSections.length > 0"
+                type="danger"
+                plain
+                size="small"
+                :icon="Delete"
+                :disabled="!canDeleteTaskSections"
+                @click="deleteCurrentTaskSections"
+              >
+                {{ t('scripts.actions.deleteTaskSections') }}
+              </el-button>
+            </header>
+
             <el-empty
               v-if="mergedSections.length === 0"
               class="script-sections__empty"
               :description="t('scripts.sections.empty')"
-              :image-size="72"
+              :image-size="88"
             />
-            <div v-else class="script-sections__track">
-              <button
+
+            <div v-else class="script-sections__grid">
+              <article
                 v-for="section in mergedSections"
                 :key="section.id"
-                class="script-section-item"
-                :class="{ 'script-section-item--active': selectedSectionNo === section.section_no }"
-                type="button"
-                @click="
-                  selectedSectionNo =
-                    selectedSectionNo === section.section_no ? null : section.section_no
-                "
+                class="script-section-card"
+                :class="{ 'script-section-card--active': selectedSectionNo === section.section_no }"
               >
-                <span class="script-section-item__title">
-                  {{ t('scripts.sections.sectionNo', { sectionNo: section.section_no }) }}
-                  · {{ sectionPageRange(section) }}
-                </span>
-                <span>{{ section.title }}</span>
-                <small>{{ section.description }}</small>
-                <el-tag :type="sectionStatusTagType(section.status)" effect="light">
-                  {{ sectionStatusLabel(section.status) }}
-                </el-tag>
-                <small v-if="section.error_message" class="script-section-item__error">
-                  {{ section.error_message }}
-                </small>
-              </button>
-            </div>
-          </div>
-        </section>
+                <div class="script-section-card__top">
+                  <div class="script-section-card__identity">
+                    <span class="count-pill tabular">
+                      {{ t('scripts.sections.sectionNo', { sectionNo: section.section_no }) }}
+                    </span>
+                    <span class="script-section-card__range tabular">
+                      {{ sectionPageRange(section) }}
+                    </span>
+                  </div>
+                  <el-tag :type="sectionStatusTagType(section.status)" size="small" effect="light">
+                    {{ sectionStatusLabel(section.status) }}
+                  </el-tag>
+                </div>
 
-        <section v-loading="loadingPages" class="panel script-results">
-          <div class="panel__heading script-results__heading">
-            <div class="panel__heading-main">
-              <el-icon><Document /></el-icon>
-              <div>
-                <h2>{{ t('scripts.pages.title') }}</h2>
-                <p>
-                  {{
-                    selectedProject
-                      ? t('scripts.filters.projectContext', { project: selectedProject.title })
-                      : t('scripts.pages.noProject')
-                  }}
+                <h3 class="script-section-card__title">{{ section.title }}</h3>
+                <p class="script-section-card__desc prose-measure">{{ section.description }}</p>
+
+                <p v-if="section.error_message" class="script-section-card__error">
+                  {{ section.error_message }}
                 </p>
+
+                <div class="script-section-card__footer">
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    @click="viewSectionPages(section.section_no)"
+                  >
+                    <span>{{ t('scripts.actions.filterSectionPages') }}</span>
+                    <el-icon class="script-inline-arrow" aria-hidden="true"><ArrowRight /></el-icon>
+                  </el-button>
+                </div>
+              </article>
+            </div>
+          </section>
+        </el-tab-pane>
+
+        <!-- Tab 3：分段角色与场景（英文 Section Cast & Scenes） -->
+        <el-tab-pane name="cast-scenes">
+          <template #label>
+            <span class="script-tab-label">
+              <el-icon aria-hidden="true"><View /></el-icon>
+              <span>{{ t('scripts.tabs.castScenes') }}</span>
+              <span v-if="visualCharacters.length + scenes.length > 0" class="count-pill tabular">
+                {{ visualCharacters.length + scenes.length }}
+              </span>
+            </span>
+          </template>
+
+          <section v-loading="loadingVisualSettings" class="sheet script-cast-sheet">
+            <header class="script-sheet-header">
+              <div>
+                <h2>{{ t('scripts.visual.title') }}</h2>
+                <p>{{ t('scripts.visual.description') }}</p>
+              </div>
+            </header>
+
+            <div class="visual-settings__grid">
+              <div class="visual-settings__column">
+                <div class="visual-settings__col-head">
+                  <h3>{{ t('scripts.visual.characters') }}</h3>
+                  <span v-if="groupedVisualCharacters.length > 0" class="count-pill tabular">
+                    {{ groupedVisualCharacters.length }}
+                  </span>
+                </div>
+
+                <el-empty
+                  v-if="groupedVisualCharacters.length === 0"
+                  :description="t('scripts.visual.emptyCharacters')"
+                  :image-size="72"
+                />
+
+                <el-collapse
+                  v-else
+                  v-model="expandedCharacterGroups"
+                  class="visual-character-groups"
+                >
+                  <el-collapse-item
+                    v-for="group in groupedVisualCharacters"
+                    :key="group.character_key"
+                    :name="group.character_key"
+                  >
+                    <template #title>
+                      <span class="visual-character-group__title">
+                        <span>{{ group.name || t('imageGeneration.emptyText') }}</span>
+                        <span class="count-pill tabular">{{ group.items.length }}</span>
+                      </span>
+                    </template>
+                    <details class="script-technical-details">
+                      <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
+                      <p class="technical-detail">
+                        {{ t('scripts.visual.characterKeys') }} · {{ group.character_key }}
+                      </p>
+                    </details>
+                    <article
+                      v-for="character in group.items"
+                      :key="character.id"
+                      class="visual-card"
+                    >
+                      <div class="visual-card__head">
+                        <span v-if="character.section_no" class="count-pill tabular">
+                          S{{ character.section_no }}
+                        </span>
+                        <strong>
+                          {{
+                            character.section_role ||
+                            character.current_state ||
+                            t('imageGeneration.emptyText')
+                          }}
+                        </strong>
+                      </div>
+                      <p class="prose-measure">
+                        {{ character.current_clothing || character.current_state || character.section_role }}
+                      </p>
+                    </article>
+                  </el-collapse-item>
+                </el-collapse>
+              </div>
+
+              <div class="visual-settings__column">
+                <div class="visual-settings__col-head">
+                  <h3>{{ t('scripts.visual.scenes') }}</h3>
+                  <span v-if="scenes.length > 0" class="count-pill tabular">
+                    {{ scenes.length }}
+                  </span>
+                </div>
+
+                <el-empty
+                  v-if="scenes.length === 0"
+                  :description="t('scripts.visual.emptyScenes')"
+                  :image-size="72"
+                />
+
+                <div v-else class="visual-scene-list">
+                  <article v-for="scene in scenes" :key="scene.id" class="visual-card">
+                    <strong>{{ scene.name }}</strong>
+                    <p class="prose-measure">{{ scene.environment_details }}</p>
+                    <details class="script-technical-details">
+                      <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
+                      <p class="technical-detail">
+                        {{ t('scripts.visual.sceneKey') }} · {{ scene.scene_key }}
+                      </p>
+                    </details>
+                  </article>
+                </div>
               </div>
             </div>
-            <div class="script-results__actions">
-              <el-button type="primary" :icon="Plus" :disabled="!canEditScripts" @click="openCreateScript">
-                {{ t('scripts.actions.addScript') }}
-              </el-button>
-              <el-dropdown trigger="click">
-                <el-button :icon="MoreFilled" :aria-label="t('scripts.actions.more')" />
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item :icon="Delete" :disabled="!canDeleteAllScripts" @click="deleteAllScripts">
-                      {{ t('scripts.actions.deleteAllScripts') }}
-                    </el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
-            </div>
-          </div>
-
-          <div class="script-results__toolbar workspace-toolbar">
-            <el-input
-              v-model="pageSearch"
-              clearable
-              :prefix-icon="Search"
-              :placeholder="t('scripts.filters.search')"
-              :aria-label="t('scripts.filters.search')"
-            />
-            <el-select
-              v-model="pageStatusFilter"
-              :aria-label="t('scripts.filters.status')"
-            >
-              <el-option :label="t('scripts.filters.all')" value="all" />
-              <el-option :label="t('scripts.reviewStatus.passed')" value="passed" />
-              <el-option :label="t('scripts.filters.pending')" value="pending" />
-              <el-option :label="t('scripts.reviewStatus.failed')" value="failed" />
-            </el-select>
-            <el-tag v-if="selectedSectionNo !== null" closable @close="selectedSectionNo = null">
-              {{ t('scripts.sections.sectionNo', { sectionNo: selectedSectionNo }) }}
-            </el-tag>
-            <span class="workspace-toolbar__spacer" />
-            <span class="script-results__count">
-              {{ t('scripts.filters.resultCount', { count: filteredPages.length }) }}
-            </span>
-          </div>
-
-          <el-table
-            v-if="paginatedPages.length > 0"
-            :data="paginatedPages"
-            class="script-results__table"
-            max-height="520"
-            :aria-label="t('scripts.pages.title')"
-          >
-            <el-table-column prop="page_no" :label="t('scripts.pages.columns.pageNo')" width="88" />
-            <el-table-column :label="t('scripts.pages.columns.status')" width="180">
-              <template #default="{ row }">
-                <div class="script-status-tags">
-                  <el-tooltip
-                    :disabled="!row.script_review_error"
-                    :content="row.script_review_error"
-                    placement="top"
-                  >
-                    <el-tag :type="reviewStatusTagType(row.script_review_status)" effect="light">
-                      {{ reviewStatusLabel(row.script_review_status) }}
-                    </el-tag>
-                  </el-tooltip>
-                  <el-tooltip
-                    v-if="row.script_source === 'manual' && row.summary"
-                    :content="t('scripts.scriptSource.manualHint')"
-                    placement="top"
-                  >
-                    <el-tag size="small" type="info" effect="plain">
-                      {{ t('scripts.scriptSource.manual') }}
-                    </el-tag>
-                  </el-tooltip>
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scripts.pages.columns.updatedAt')" width="136">
-              <template #default="{ row }">
-                {{ formatDateTime(row.updated_at) }}
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scripts.pages.columns.summary')" min-width="260">
-              <template #default="{ row }">
-                <span class="script-results__summary">{{ scriptSummary(row.summary) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scripts.bindings.characters')" min-width="150">
-              <template #default="{ row }">
-                <span>{{ pageCharacterBindings(row).map(character => character.name).join('、') || t('scripts.bindings.noCharacters') }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('scripts.bindings.scene')" min-width="170">
-              <template #default="{ row }">{{ pageSceneName(row) }}</template>
-            </el-table-column>
-            <el-table-column :label="t('scripts.pages.columns.actions')" width="200" fixed="right">
-              <template #default="{ row }">
-                <div class="table-actions">
-                <el-button link type="primary" :icon="View" @click="openDetail(row)">
-                  {{ t('scripts.actions.viewDetail') }}
-                </el-button>
-                <el-button link type="primary" :icon="EditPen" :disabled="!canEditScripts" @click="openEditScript(row)">
-                  {{ t('projects.edit') }}
-                </el-button>
-                <el-dropdown trigger="click">
-                  <el-button link :icon="MoreFilled" :aria-label="t('ux.moreActions')" />
-                  <template #dropdown><el-dropdown-menu>
-                    <el-dropdown-item :icon="Delete" :disabled="!canEditScripts" @click="clearManualScript(row)">{{ t('scripts.actions.clearScript') }}</el-dropdown-item>
-                  </el-dropdown-menu></template>
-                </el-dropdown>
-                </div>
-              </template>
-            </el-table-column>
-          </el-table>
-          <el-empty
-            v-else
-            class="script-results__empty"
-            :description="t('scripts.pages.empty')"
-            :image-size="108"
-          />
-          <div v-if="filteredPages.length > pageTablePageSize" class="script-results__pagination">
-            <el-pagination
-              v-model:current-page="pageTablePage"
-              v-model:page-size="pageTablePageSize"
-              :total="filteredPages.length"
-              :page-sizes="[10, 20, 50]"
-              layout="total, sizes, prev, pager, next, jumper"
-              background
-            />
-          </div>
-        </section>
-          </el-tab-pane>
-
-          <el-tab-pane name="visual">
-            <template #label>
-              <el-icon><View /></el-icon>{{ t('scripts.tabs.visual') }}
-              <el-badge :value="visualCharacters.length + scenes.length" :max="999" />
-            </template>
-      <section class="panel visual-settings">
-        <div class="panel__heading">
-          <div class="panel__heading-main">
-            <el-icon><View /></el-icon>
-            <div>
-              <div class="title-with-info"><h2>{{ t('scripts.visual.title') }}</h2><InfoTip :content="t('scripts.visual.description')" :label="t('scripts.visual.title')" /></div>
-            </div>
-          </div>
-        </div>
-        <div v-loading="loadingVisualSettings" class="visual-settings__grid">
-          <div class="visual-settings__column">
-            <h3>{{ t('scripts.visual.characters') }}</h3>
-            <el-empty
-              v-if="groupedVisualCharacters.length === 0"
-              :description="t('scripts.visual.emptyCharacters')"
-              :image-size="72"
-            />
-            <el-collapse v-else v-model="expandedCharacterGroups" class="visual-character-groups">
-              <el-collapse-item
-                v-for="group in groupedVisualCharacters"
-                :key="group.character_key"
-                :name="group.character_key"
-              >
-                <template #title>
-                  <span class="visual-character-group__title">
-                    <span>{{ group.name || t('imageGeneration.emptyText') }}</span>
-                    <el-tag size="small" effect="plain">
-                      {{ group.items.length }}
-                    </el-tag>
-                  </span>
-                </template>
-                <details class="script-technical-details">
-                  <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
-                  <p>{{ t('scripts.visual.characterKeys') }} · {{ group.character_key }}</p>
-                </details>
-                <article
-                  v-for="character in group.items"
-                  :key="character.id"
-                  class="visual-card visual-card--compact"
-                >
-                  <strong>
-                    <span v-if="character.section_no">S{{ character.section_no }} · </span>
-                    {{ character.section_role || character.current_state || t('imageGeneration.emptyText') }}
-                  </strong>
-                  <p>{{ character.current_clothing || character.current_state || character.section_role }}</p>
-                </article>
-              </el-collapse-item>
-            </el-collapse>
-          </div>
-          <div class="visual-settings__column">
-            <h3>{{ t('scripts.visual.scenes') }}</h3>
-            <el-empty v-if="scenes.length === 0" :description="t('scripts.visual.emptyScenes')" :image-size="72" />
-            <template v-else>
-              <article v-for="scene in scenes" :key="scene.id" class="visual-card">
-                <strong>{{ scene.name }}</strong>
-                <p>{{ scene.environment_details }}</p>
-                <details class="script-technical-details">
-                  <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
-                  <p>{{ t('scripts.visual.sceneKey') }} · {{ scene.scene_key }}</p>
-                </details>
-              </article>
-            </template>
-          </div>
-        </div>
-      </section>
-          </el-tab-pane>
-        </el-tabs>
-      </div>
+          </section>
+        </el-tab-pane>
+      </el-tabs>
     </div>
 
-    <el-dialog
-      v-model="detailVisible"
-      :title="`${t('scripts.detail.title')} ${selectedPage?.page_no ?? ''}`"
-      width="720px"
-    >
-      <div v-if="selectedPage?.summary" class="script-detail">
-        <div v-if="selectedPage.script_source === 'manual'" class="script-detail__source-banner">
-          <el-tag size="small" type="info" effect="plain">{{ t('scripts.scriptSource.manual') }}</el-tag>
-          <span>{{ t('scripts.scriptSource.manualHint') }}</span>
-        </div>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.bindings.characters') }}</strong>
-          <p>{{ pageCharacterBindings(selectedPage).map(character => character.name).join('、') || t('scripts.bindings.noCharacters') }}</p>
-          <details v-for="binding in pageCharacterBindings(selectedPage)" :key="`${selectedPage.id}-${binding.id}`" class="script-detail__entry">
-            <summary>{{ binding.name }}</summary>
-            <template v-for="character in pageCharacterDetails(selectedPage).filter(item => item.id === binding.id)" :key="character.id">
-              <h4>{{ t('scripts.bindings.identity') }}</h4>
-              <dl v-if="character.outline_character" class="script-detail__fields">
-                <div v-for="field in baselineFields" :key="field">
-                  <dt>{{ t(`scripts.bindings.attributes.${field}`) }}</dt>
-                  <dd>{{ detailFieldValue(character.outline_character[field]) }}</dd>
-                </div>
-              </dl>
-              <p v-else>{{ t('scripts.bindings.unbound') }}</p>
-              <h4>{{ t('scripts.bindings.sectionSettings') }}</h4>
-              <dl class="script-detail__fields">
-                <div v-for="field in sectionCharacterFields" :key="field">
-                  <dt>{{ t(`scripts.bindings.attributes.${field}`) }}</dt>
-                  <dd>{{ detailFieldValue(character[field]) }}</dd>
-                </div>
-              </dl>
-            </template>
-            <p v-if="!pageCharacterDetails(selectedPage).some(item => item.id === binding.id)">{{ t('scripts.bindings.detailsUnavailable') }}</p>
-          </details>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.bindings.scene') }}</strong>
-          <details v-if="selectedPage.scene_id" :key="`${selectedPage.id}-${selectedPage.scene_id}`" class="script-detail__entry">
-            <summary>{{ pageSceneName(selectedPage) }}</summary>
-            <dl v-if="pageSceneDetails(selectedPage)" class="script-detail__fields">
-              <div v-for="field in fixedSceneFields" :key="field">
-                <dt>{{ t(`scripts.bindings.attributes.${field}`) }}</dt>
-                <dd>{{ detailFieldValue(pageSceneDetails(selectedPage)?.[field]) }}</dd>
-              </div>
-            </dl>
-            <p v-else>{{ t('scripts.bindings.detailsUnavailable') }}</p>
-          </details>
-          <p v-else>{{ t('scripts.bindings.unbound') }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.bindings.conditions') }}</strong>
-          <dl class="script-detail__fields">
-            <div v-for="field in conditionFields" :key="field">
-              <dt>{{ t(`scripts.bindings.${field}`) }}</dt>
-              <dd>{{ detailFieldValue(pageConditions(selectedPage)[field]) }}</dd>
-            </div>
-          </dl>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.summary') }}</strong>
-          <p>{{ selectedPage.summary }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.characters') }}</strong>
-          <p>{{ selectedPage.characters }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.clothing') }}</strong>
-          <p>{{ selectedPage.clothing }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.scene') }}</strong>
-          <p>{{ selectedPage.scene }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.composition') }}</strong>
-          <p>{{ selectedPage.composition }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.characterAction') }}</strong>
-          <p>{{ selectedPage.character_action }}</p>
-        </section>
-        <section class="script-detail__block">
-          <strong>{{ t('scripts.fields.dialogue') }}</strong>
-          <p>{{ selectedPage.dialogue }}</p>
-        </section>
-        <details :key="selectedPage.id" class="script-technical-details">
-          <summary>{{ t('visualSettings.review.technicalDetails') }}</summary>
-          <section class="script-detail__block">
-            <strong>{{ t('scripts.visual.sceneKey') }}</strong>
-            <p>{{ selectedPage.scene_key || '-' }}</p>
-          </section>
-          <section class="script-detail__block">
-            <strong>{{ t('scripts.visual.characterKeys') }}</strong>
-            <p>{{ selectedPage.character_keys.join(', ') || '-' }}</p>
-          </section>
-        </details>
-      </div>
-      <el-empty v-else :description="t('scripts.pages.noScript')" :image-size="96" />
-      <template #footer>
-        <el-button @click="detailVisible = false">{{ t('scripts.actions.close') }}</el-button>
-      </template>
-    </el-dialog>
+    <!-- 右侧抽屉 1：生成配置与危险操作 -->
+    <ScriptRunConfigDrawer
+      v-model:visible="configurationExpanded"
+      v-model:total-pages="totalPages"
+      v-model:user-requirement="userRequirement"
+      :selected-outline-version="selectedOutlineVersion"
+      :is-selected-outline-confirmed="isSelectedOutlineConfirmed"
+      :current-task="currentTask"
+      :can-generate="canGenerate"
+      :can-continue="canContinueBatch"
+      :generating-batch="generatingBatch"
+      :continuing-batch="continuingBatch"
+      :can-delete-task-sections="canDeleteTaskSections"
+      :can-delete-all-scripts="canDeleteAllScripts"
+      :is-read-only-locked="selectedTaskHasActiveJob"
+      @generate-batch="generateBatch"
+      @continue-batch="continueBatch"
+      @delete-task-sections="deleteCurrentTaskSections"
+      @delete-all-scripts="deleteAllScripts"
+      @go-outline="goOutline"
+    />
 
-    <el-dialog
-      v-model="scriptDialogVisible"
-      :title="
-        scriptDialogMode === 'create'
-          ? t('scripts.editor.createTitle')
-          : t('scripts.editor.editTitle', { pageNo: scriptFormPageNo })
+    <!-- 右侧抽屉 2：运行日志与时间线 -->
+    <ScriptProgressDrawer
+      v-model:visible="progressDrawerVisible"
+      :events="progressEvents"
+      :job-status="progressDrawerStatus"
+      :is-active="selectedTaskHasActiveJob"
+      :percentage="activeProgressPercentage"
+      :progress-summary="activeProgressSummary"
+      :can-suspend="canSuspendCurrentJob"
+      :suspending="suspendingJob"
+      :cancel-requested="Boolean(activeJobOnSelectedTask?.cancel_requested)"
+      :suspend-label="
+        currentJobKind === 'script_review'
+          ? t('scripts.actions.suspendReview')
+          : t('scripts.actions.suspendBatch')
       "
-      width="720px"
-    >
-      <el-form label-position="top">
-        <el-form-item :label="t('scripts.bindings.scene')" required>
-          <el-select v-model="scriptForm.scene_id" filterable :loading="loadingVisualSettings" :placeholder="t('scripts.bindings.selectScene')" style="width:100%">
-            <el-option v-for="scene in scenes" :key="scene.id" :value="scene.id" :label="scene.name" />
-          </el-select>
-        </el-form-item>
-        <el-form-item :label="t('scripts.bindings.characters')">
-          <el-select v-model="scriptForm.character_ids" multiple filterable :loading="loadingVisualSettings" :placeholder="t('scripts.bindings.selectCharacters')" style="width:100%">
-            <el-option v-for="character in editorCharacters" :key="character.id" :value="character.id" :label="character.name" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-for="field in conditionFields" :key="field" :label="t(`scripts.bindings.${field}`)">
-          <el-input v-model="scriptForm.scene_conditions[field]" :placeholder="t('scripts.bindings.unspecified')" />
-        </el-form-item>
-        <p>{{ t('scripts.bindings.editHelp') }}</p>
-        <el-form-item :label="t('scripts.pages.columns.pageNo')">
-          <el-input-number
-            v-model="scriptFormPageNo"
-            :min="1"
-            :max="currentTask?.total_pages ?? totalPages"
-            :disabled="scriptDialogMode === 'edit' || (currentTask?.mode === 'single' && currentTask?.target_page_no !== null)"
-          />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.summary')">
-          <el-input
-            v-model="scriptForm.summary"
-            type="textarea"
-            :rows="2"
-            :placeholder="t('scripts.editor.summaryPlaceholder')"
-          />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.characters')">
-          <el-input v-model="scriptForm.characters" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.clothing')">
-          <el-input v-model="scriptForm.clothing" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.scene')">
-          <el-input v-model="scriptForm.scene" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.composition')">
-          <el-input v-model="scriptForm.composition" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.characterAction')">
-          <el-input v-model="scriptForm.character_action" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item :label="t('scripts.fields.dialogue')">
-          <el-input
-            v-model="scriptForm.dialogue"
-            type="textarea"
-            :rows="3"
-            :placeholder="t('scripts.editor.dialoguePlaceholder')"
-          />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="scriptDialogVisible = false">{{ t('projects.cancel') }}</el-button>
-        <el-button type="primary" :loading="savingScript" :disabled="!canEditScripts || savingScript" @click="saveManualScript">
-          {{ t('projects.save') }}
-        </el-button>
-      </template>
-    </el-dialog>
+      @suspend="suspendJob()"
+    />
+
+    <!-- 右侧抽屉 3：页面详情 -->
+    <ScriptPageDetailDrawer
+      v-model:visible="detailVisible"
+      :page="selectedPage"
+      :character-bindings="selectedPage ? pageCharacterBindings(selectedPage) : []"
+      :character-details="selectedPage ? pageCharacterDetails(selectedPage) : []"
+      :scene-name="selectedPage ? pageSceneName(selectedPage) : ''"
+      :scene-details="selectedPage ? pageSceneDetails(selectedPage) : null"
+      :conditions="
+        selectedPage
+          ? pageConditions(selectedPage)
+          : { time_of_day: '', weather: '', lighting: '', atmosphere: '' }
+      "
+      :can-edit="canEditScripts"
+      :review-status-label="selectedPage ? reviewStatusLabel(selectedPage.script_review_status) : ''"
+      :review-status-tag-type="
+        selectedPage ? reviewStatusTagType(selectedPage.script_review_status) : 'info'
+      "
+      @edit="openEditScript"
+    />
+
+    <!-- 右侧抽屉 4：双栏页面编辑抽屉（880px，含字段级 blocked 批注、未保存拦截与 Ctrl/Cmd+S） -->
+    <ScriptPageEditorDrawer
+      ref="scriptEditorRef"
+      v-model:visible="scriptDialogVisible"
+      v-model:page-no="scriptFormPageNo"
+      :mode="scriptDialogMode"
+      :max-page-no="currentTask?.total_pages ?? totalPages"
+      :disable-page-no="
+        currentTask?.mode === 'single' && currentTask?.target_page_no !== null
+      "
+      :page="editingPage"
+      :form="scriptForm"
+      :scenes="scenes"
+      :characters="editorCharacters"
+      :loading-visual-settings="loadingVisualSettings"
+      :can-save="canEditScripts"
+      :saving="savingScript"
+      :is-read-only-locked="selectedTaskHasActiveJob"
+      @update-field="updateScriptFormField"
+      @update-condition="updateScriptFormCondition"
+      @save="saveManualScript"
+    />
+
+    <!-- 空项目引导直开项目管理弹窗 -->
+    <ProjectManagerDialog
+      v-model="projectManagerVisible"
+      @created="handleProjectCreated"
+    />
   </section>
 </template>
 
 <style scoped>
-.table-actions { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
-.table-actions :deep(.el-button) { margin-left: 0; }
-.script-status-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.script-detail__source-banner { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 6px; background: var(--el-fill-color-light); color: var(--el-text-color-secondary); font-size: 13px; }
-.script-page {
+.script-workspace-page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-}
-
-.script-page__alert {
-  border-radius: 8px;
-}
-
-.script-context {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 14px 18px;
-}
-
-.script-context__form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
-  flex: 1;
-  min-width: 0;
   gap: 14px;
-}
-
-.script-context__form .el-form-item {
   min-width: 0;
-  margin-bottom: 0;
 }
 
-.script-context__actions {
+.script-context__selectors {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.script-context__field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.script-context__label {
+  flex: 0 0 auto;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.script-context__select--outline {
+  width: min(100%, 240px);
+}
+
+.script-context__select--task {
+  width: min(100%, 290px);
+}
+
+.script-btn-pill {
+  margin-left: 6px;
+}
+
+.script-stale-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border-color: var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+}
+
+.script-stale-notice__copy {
+  display: flex;
+  align-items: flex-start;
   gap: 10px;
+  min-width: 0;
 }
 
-.script-workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1.85fr) minmax(280px, 0.65fr);
-  gap: 18px;
-  align-items: start;
+.script-stale-notice__icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--c-job-suspended-fg);
+  font-size: 16px;
 }
 
-.script-sidebar {
-  display: grid;
-  gap: 18px;
-  order: 2;
+.script-stale-notice__copy strong {
+  display: block;
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.script-stale-notice__copy p {
+  margin: 2px 0 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.script-stale-notice__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.script-inline-arrow {
+  margin-left: 4px;
+  font-size: 13px;
 }
 
 .script-main {
-  display: grid;
   min-width: 0;
-  gap: 18px;
-  order: 1;
-}
-
-.script-workspace--completed {
-  grid-template-columns: 1fr;
-}
-
-.script-workspace--completed .script-sidebar {
-  grid-template-columns: minmax(280px, 1fr) minmax(0, 1.6fr);
-}
-
-.script-workspace--completed .script-results {
-  order: 1;
-}
-
-.script-workspace--completed .script-sections {
-  order: 2;
-}
-
-.script-config__summary {
-  display: grid;
-  gap: 10px;
-  padding: 18px 22px;
-}
-
-.script-config__summary .el-button {
-  justify-self: start;
-}
-
-.script-config__summary span {
-  color: var(--c-ink-muted);
+  width: 100%;
 }
 
 .script-content-tabs {
   min-width: 0;
 }
 
-.script-content-tabs :deep(.el-tabs__item) {
+.script-tab-label {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
 }
 
-.script-content-tabs :deep(.el-badge__content) {
-  transform: translateY(-5px) translateX(6px) scale(0.82);
-}
-
-.script-content-tabs :deep(.el-tab-pane) {
-  display: grid;
-  gap: 18px;
-}
-
-.panel {
+.script-pages-sheet,
+.script-sections-sheet,
+.script-cast-sheet {
+  overflow: hidden;
   min-width: 0;
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  background: #ffffff;
-  box-shadow: var(--shadow-sheet);
 }
 
-.panel__heading {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 20px 22px 16px;
+.script-pages-toolbar {
+  padding: 12px 16px;
   border-bottom: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
 }
 
-.panel__heading h2 {
-  margin: 0;
-  font-size: 18px;
+.script-pages-toolbar__search {
+  width: min(100%, 260px);
 }
 
-.panel__heading p {
-  margin: 6px 0 0;
+.script-pages-toolbar__select {
+  width: 136px;
+}
+
+.script-pages-toolbar__section-select {
+  width: 180px;
+}
+
+.script-pages-toolbar__count {
   color: var(--c-ink-muted);
-  line-height: 1.5;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
-.panel__heading-main {
+.script-pages-toolbar__actions {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.script-config__form {
-  padding: 18px 22px 0;
-}
-
-.script-config__control {
-  width: 100%;
-}
-
-.script-config__hint {
-  margin: 8px 0 0;
-  color: var(--c-ink-muted);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.script-config__numbers {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.script-config__actions {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 10px;
-  padding: 4px 22px 22px;
-}
-
-.script-config__actions .el-button {
-  width: 100%;
+.script-pages-toolbar__actions :deep(.el-button + .el-button) {
   margin-left: 0;
 }
 
+.script-results__table {
+  width: 100%;
+}
+
+.script-folio-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.script-folio-cell__section {
+  color: var(--c-ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.script-status-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.script-blocker-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--c-job-failed-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.script-summary-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.script-results__summary {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.script-summary-cell__time,
+.script-updated-cell {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.script-cell-text {
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.table-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.table-actions :deep(.el-button) {
+  margin-left: 0;
+}
+
+.script-results__pagination {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--c-border);
+}
+
+.script-results__empty {
+  padding: 48px 16px;
+}
+
+/* <768px 移动端页面脚本卡片视图 */
+.script-page-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.script-page-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+}
+
+.script-page-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.script-page-card__folio {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.script-page-card__summary {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.script-page-card__blockers {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 3px 8px;
+  border: 1px solid var(--c-job-failed-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.script-page-card__meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--c-border);
+}
+
+.script-page-card__meta dt {
+  color: var(--c-ink-muted);
+  font-size: 11px;
+}
+
+.script-page-card__meta dd {
+  margin: 2px 0 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.script-page-card__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--c-border);
+}
+
+.script-page-card__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+/* Tab 2：分段规划 */
+.script-sheet-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 16px 18px 14px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.script-sheet-header h2 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.script-sheet-header p {
+  margin: 4px 0 0;
+  color: var(--c-ink-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.script-sections__empty {
+  padding: 36px 16px;
+}
+
+.script-sections__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+  padding: 16px 18px 18px;
+}
+
+.script-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.script-section-card:hover {
+  border-color: var(--c-border-strong);
+}
+
+.script-section-card--active {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+}
+
+.script-section-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.script-section-card__identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.script-section-card__range {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.script-section-card__title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.script-section-card__desc {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.script-section-card__error {
+  margin: 0;
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.script-section-card__footer {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--c-border);
+}
+
+/* Tab 3：分段角色与场景 */
 .visual-settings__grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  /* 两列内容独立靠顶，场景列表的高度不能撑开人物列和收起的卡片。 */
   align-items: start;
   gap: 16px;
-  padding: 18px 22px 22px;
+  padding: 16px 18px 18px;
 }
 
 .visual-settings__column {
-  display: grid;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
   min-width: 0;
 }
 
-.visual-settings__column h3 {
+.visual-settings__col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.visual-settings__col-head h3 {
   margin: 0;
-  font-size: 15px;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.visual-scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .visual-card {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
   min-width: 0;
-  padding: 12px;
+  padding: 12px 14px;
   border: 1px solid var(--c-border);
-  border-radius: 8px;
-  background: #f8fafc;
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
 }
 
-.visual-card p,
-.visual-card small {
+.visual-card__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.visual-card strong {
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.visual-card p {
   margin: 0;
-  color: var(--c-ink-muted);
-  line-height: 1.45;
-}
-
-.visual-card--compact {
-  margin-bottom: 8px;
-}
-
-.visual-card--compact:last-child {
-  margin-bottom: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .visual-character-groups {
-  display: grid;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
   border: 0;
 }
@@ -2615,16 +3714,17 @@ onBeforeUnmount(() => {
 .visual-character-groups :deep(.el-collapse-item) {
   overflow: hidden;
   border: 1px solid var(--c-border);
-  border-radius: 8px;
-  background: #ffffff;
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
 }
 
 .visual-character-groups :deep(.el-collapse-item__header) {
   height: 44px;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 0 14px;
   border-bottom: 0;
-  font-weight: 700;
+  font-weight: 600;
+  color: var(--c-ink-primary);
 }
 
 .visual-character-groups :deep(.el-collapse-item__wrap) {
@@ -2632,9 +3732,10 @@ onBeforeUnmount(() => {
 }
 
 .visual-character-groups :deep(.el-collapse-item__content) {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  padding: 0 12px 12px;
+  padding: 0 14px 14px;
 }
 
 .visual-character-group__title {
@@ -2650,301 +3751,56 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.script-task-progress {
-  padding: 16px 18px;
-}
-
-.script-task-progress__meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 12px;
-}
-
-.script-task-progress__meta div {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-}
-
-.script-task-progress__meta span {
-  color: var(--c-ink-muted);
-  font-size: 13px;
-}
-
-.script-task-progress__error {
-  margin-top: 12px;
-}
-
-.script-sections__heading {
-  align-items: flex-start;
-  justify-content: space-between;
-}
-
-.script-sections {
-  overflow: hidden;
-}
-
-.script-sections__scroll {
-  width: 100%;
-  max-width: 100%;
-  overflow: auto;
-}
-
-.script-sections__empty {
-  padding: 14px 16px;
-}
-
-.script-sections__track {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  width: 100%;
-  max-height: 390px;
-  gap: 12px;
-  padding: 14px 16px 18px;
-}
-
-.script-section-item {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  width: 100%;
-  min-height: 148px;
-  margin: 0 0 10px;
-  padding: 12px;
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  background: #ffffff;
-  color: #1f2937;
-  text-align: left;
-  cursor: pointer;
-}
-
-.script-section-item:hover,
-.script-section-item--active {
-  border-color: #60a5fa;
-  background: #eff6ff;
-}
-
-.script-section-item__title {
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.script-section-item small {
-  display: -webkit-box;
-  overflow: hidden;
-  color: var(--c-ink-muted);
-  line-height: 1.5;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-}
-
-.script-section-item__error {
-  color: #dc2626 !important;
-  -webkit-line-clamp: 2 !important;
-}
-
-.script-progress__scroll {
-  height: 360px;
-  padding: 14px 18px 8px;
-}
-
-.script-progress :deep(.el-timeline) {
-  padding-left: 2px;
-}
-
-.script-progress :deep(.el-timeline-item__content strong) {
-  display: block;
-  margin-bottom: 6px;
-}
-
-.script-progress :deep(.el-timeline-item__content p) {
-  margin: 0;
-  color: var(--c-ink-muted);
-  line-height: 1.55;
-  word-break: break-word;
-}
-
-.script-results {
-  overflow: hidden;
-}
-
-.script-results__heading {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 16px;
-}
-
-/* 主操作与更多菜单作为同一组靠右，避免三个元素被均分到标题栏中间。 */
-.script-results__actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 12px;
-  margin-left: auto;
-}
-
-.script-results__table {
-  width: 100%;
-}
-
-.script-results__toolbar {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--c-border);
-  background: #fbfcff;
-}
-
-.script-results__toolbar :deep(.el-input) {
-  width: min(100%, 320px);
-}
-
-.script-results__toolbar :deep(.el-select) {
-  width: 160px;
-}
-
-.script-results__count {
-  color: var(--c-ink-muted);
-  font-size: 13px;
-}
-
-.script-results__pagination {
-  display: flex;
-  justify-content: flex-end;
-  padding: 14px 16px 18px;
-  border-top: 1px solid var(--c-border);
-}
-
-.script-results__empty {
-  min-height: 480px;
-}
-
-.script-results__summary {
-  color: #334155;
-  line-height: 1.55;
-}
-
-.script-detail__entry {
-  margin-top: 10px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
-  padding: 12px;
-}
-
-.script-detail__entry summary {
-  cursor: pointer;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.script-detail__entry h4 {
-  margin: 16px 0 8px;
-}
-
-.script-detail__fields {
-  margin: 8px 0 0;
-}
-
-.script-detail__fields > div {
-  display: grid;
-  grid-template-columns: minmax(90px, 25%) minmax(0, 1fr);
-  gap: 12px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-}
-
-.script-detail__fields dt {
-  color: var(--el-text-color-secondary);
-  overflow-wrap: anywhere;
-}
-
-.script-detail__fields dd {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  line-height: 1.6;
-}
-
-.script-detail {
-  display: grid;
-  gap: 12px;
-  max-height: 58vh;
-  margin: 0;
-  padding: 16px;
-  overflow: auto;
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  background: #f8fafc;
-  color: #1f2937;
-  line-height: 1.7;
-  word-break: break-word;
-}
-
-.script-detail__block {
-  display: grid;
-  gap: 6px;
-}
-
-.script-detail__block strong {
-  color: #0f172a;
-}
-
-.script-detail__block p {
-  margin: 0;
-  white-space: pre-wrap;
-}
-
 .script-technical-details {
   color: var(--c-ink-muted);
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .script-technical-details summary {
   cursor: pointer;
 }
 
-.script-technical-details .script-detail__block {
-  margin-top: 10px;
+.script-technical-details p {
+  margin: 4px 0 0;
 }
 
-@media (max-width: 1320px) {
-  .script-workspace:not(.script-workspace--completed) {
-    grid-template-columns: minmax(420px, 1.28fr) minmax(280px, 0.72fr);
+@media (max-width: 1023.98px) {
+  .visual-settings__grid {
+    grid-template-columns: 1fr;
+  }
+
+  .script-context__select--outline,
+  .script-context__select--task {
+    width: min(100%, 220px);
   }
 }
 
-@media (max-width: 980px) {
-  .script-context {
+@media (max-width: 767.98px) {
+  .script-context__selectors {
     flex-direction: column;
     align-items: stretch;
   }
 
-  .script-context__form {
-    grid-template-columns: 1fr;
+  .script-context__field {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
   }
 
-  .script-workspace,
-  .script-workspace:not(.script-workspace--completed),
-  .script-workspace--completed .script-sidebar {
-    grid-template-columns: 1fr;
-  }
-
-  .script-config__numbers {
-    grid-template-columns: 1fr;
-  }
-
-  .script-section-item {
+  .script-context__select--outline,
+  .script-context__select--task {
     width: 100%;
   }
 
-  .script-progress__scroll {
-    height: 420px;
+  .script-pages-toolbar__search,
+  .script-pages-toolbar__select,
+  .script-pages-toolbar__section-select {
+    width: 100%;
   }
 
-  .visual-settings__grid {
-    grid-template-columns: 1fr;
+  .script-pages-toolbar__actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 }
 </style>

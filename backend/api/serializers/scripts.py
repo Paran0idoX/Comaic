@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+
+from pydantic import ValidationError
 
 from backend.api.schemas.script import (
     ScriptCharacterResponse,
     ScriptPageResponse,
+    ScriptPageReviewAnnotation,
     ScriptSceneResponse,
     ScriptSectionResponse,
     ScriptTaskResponse,
@@ -19,8 +23,124 @@ from backend.models.comic import (
     ScriptScene,
     ScriptSection,
 )
-from backend.models.enums import PageScriptSource
+from backend.models.enums import PageScriptSource, ScriptReviewDecision
 from backend.models.scene_conditions import page_binding_payload
+from backend.models.script_review_rules import ScriptReviewEvidence
+
+
+_PAGE_POINTER_RE = re.compile(r"^/pages/\d+/(.+)$")
+_PAGE_DIRECT_FIELDS = frozenset(
+    {
+        "scene_key",
+        "summary",
+        "characters",
+        "clothing",
+        "scene",
+        "composition",
+        "character_action",
+        "dialogue",
+    }
+)
+_SCENE_CONDITION_SUBFIELDS = frozenset({"time_of_day", "weather", "lighting", "atmosphere"})
+
+
+def parse_page_pointer_target_field(source_path: str | None) -> str | None:
+    """将监督证据中的 JSON Pointer 归一化为页面字段路径，便于前端定位到具体表单项。"""
+
+    if not isinstance(source_path, str):
+        return None
+    match = _PAGE_POINTER_RE.match(source_path.strip())
+    if match is None:
+        return None
+    segments = [
+        token.replace("~1", "/").replace("~0", "~")
+        for token in match.group(1).split("/")
+    ]
+    if not segments:
+        return None
+    head = segments[0]
+    if head in _PAGE_DIRECT_FIELDS:
+        return head
+    if head == "character_keys":
+        return "character_keys"
+    if head == "scene_conditions":
+        if len(segments) >= 2 and segments[1] in _SCENE_CONDITION_SUBFIELDS:
+            return f"scene_conditions.{segments[1]}"
+        return "scene_conditions"
+    return None
+
+
+def extract_blocked_review_annotations(
+    review: dict[str, Any] | None,
+    *,
+    rule_names: dict[str, str] | None = None,
+) -> list[ScriptPageReviewAnnotation]:
+    """从单页监督结论中提取逐规则 blocked 批注；通过或无逐项结果时返回空列表。"""
+
+    if not isinstance(review, dict) or review.get("passed") is True:
+        return []
+    raw_results = review.get("rule_results")
+    if not isinstance(raw_results, list):
+        return []
+    raw_page_no = review.get("page_no")
+    page_prefix = (
+        f"/pages/{raw_page_no}/"
+        if isinstance(raw_page_no, int) and not isinstance(raw_page_no, bool) and raw_page_no > 0
+        else None
+    )
+    resolved_names = rule_names or {}
+    annotations: list[ScriptPageReviewAnnotation] = []
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        decision = str(item.get("decision") or "").strip().lower()
+        if decision != ScriptReviewDecision.BLOCKED.value:
+            continue
+        rule_id = str(item.get("rule_id") or "").strip()
+        if not rule_id:
+            continue
+        reason = str(item.get("reason") or "").strip()
+        evidence_list: list[ScriptReviewEvidence] = []
+        raw_evidence = item.get("evidence")
+        if isinstance(raw_evidence, list):
+            for entry in raw_evidence:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    evidence_list.append(ScriptReviewEvidence.model_validate(entry))
+                except ValidationError:
+                    continue
+        primary_evidence: ScriptReviewEvidence | None = None
+        if page_prefix is not None:
+            primary_evidence = next(
+                (entry for entry in evidence_list if entry.source_path.startswith(page_prefix)),
+                None,
+            )
+        if primary_evidence is None:
+            primary_evidence = next(
+                (entry for entry in evidence_list if _PAGE_POINTER_RE.match(entry.source_path)),
+                evidence_list[0] if evidence_list else None,
+            )
+        raw_suggestions = item.get("revision_suggestions")
+        suggestions = (
+            [str(entry).strip() for entry in raw_suggestions if str(entry).strip()]
+            if isinstance(raw_suggestions, list)
+            else []
+        )
+        source_path = primary_evidence.source_path if primary_evidence is not None else None
+        annotations.append(
+            ScriptPageReviewAnnotation(
+                rule_id=rule_id,
+                rule_name=resolved_names.get(rule_id) or rule_id,
+                reason=reason,
+                source_path=source_path,
+                target_field=parse_page_pointer_target_field(source_path),
+                quote=primary_evidence.quote if primary_evidence is not None else None,
+                revision_suggestions=suggestions,
+                evidence=evidence_list,
+            )
+        )
+    return annotations
 
 
 def task_to_response(task: ScriptGenerationTask) -> ScriptTaskResponse:
@@ -47,7 +167,11 @@ def task_to_response(task: ScriptGenerationTask) -> ScriptTaskResponse:
     )
 
 
-def page_to_response(page: ComicPage) -> ScriptPageResponse:
+def page_to_response(
+    page: ComicPage,
+    *,
+    review_annotations: list[ScriptPageReviewAnnotation] | None = None,
+) -> ScriptPageResponse:
     """把页面 ORM 对象转换为脚本页面响应。"""
 
     raw_source = getattr(page, "script_source", PageScriptSource.GENERATED)
@@ -77,6 +201,7 @@ def page_to_response(page: ComicPage) -> ScriptPageResponse:
         script_source=script_source,
         script_review_status=page.script_review_status.value,
         script_review_error=page.script_review_error,
+        script_review_annotations=list(review_annotations or []),
         created_at=page.created_at,
         updated_at=page.updated_at,
     )
@@ -152,11 +277,16 @@ def section_to_response(
     section: ScriptSection,
     *,
     include_pages: bool = True,
+    annotations_by_page_id: dict[int, list[ScriptPageReviewAnnotation]] | None = None,
 ) -> ScriptSectionResponse:
     """把脚本分段 ORM 对象转换为 API 响应。"""
 
+    annotation_map = annotations_by_page_id or {}
     pages = (
-        [page_to_response(page) for page in sorted(section.pages, key=lambda item: item.page_no)]
+        [
+            page_to_response(page, review_annotations=annotation_map.get(page.id))
+            for page in sorted(section.pages, key=lambda item: item.page_no)
+        ]
         if include_pages
         else []
     )
@@ -176,10 +306,14 @@ def section_to_response(
     )
 
 
-def serialize_script_page(page: ComicPage) -> dict[str, Any]:
+def serialize_script_page(
+    page: ComicPage,
+    *,
+    review_annotations: list[ScriptPageReviewAnnotation] | None = None,
+) -> dict[str, Any]:
     """生成与 HTTP ScriptPageResponse 完全一致的 JSON 字典，供 job_event 使用。"""
 
-    return page_to_response(page).model_dump(mode="json")
+    return page_to_response(page, review_annotations=review_annotations).model_dump(mode="json")
 
 
 def serialize_script_section(

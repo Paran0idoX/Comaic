@@ -450,6 +450,30 @@ class JobRepository:
         )
         return list(self.session.scalars(statement))
 
+    def list_review_progress_events_for_targets(
+        self,
+        *,
+        target_type: str,
+        target_ids: list[int],
+        kinds: tuple[JobKind, ...] = (JobKind.SCRIPT_GENERATION, JobKind.SCRIPT_REVIEW),
+    ) -> list[tuple[BackgroundJob, JobEvent]]:
+        """按最新 Job 与事件倒序读取目标任务的 progress 事件，用于只读聚合逐规则审查批注。"""
+
+        if not target_ids:
+            return []
+        statement = (
+            select(BackgroundJob, JobEvent)
+            .join(JobEvent, JobEvent.job_id == BackgroundJob.id)
+            .where(
+                BackgroundJob.target_type == target_type,
+                BackgroundJob.target_id.in_(target_ids),
+                BackgroundJob.kind.in_(kinds),
+                JobEvent.type == "progress",
+            )
+            .order_by(BackgroundJob.id.desc(), JobEvent.seq.desc())
+        )
+        return [(job, event) for job, event in self.session.execute(statement).all()]
+
     def list_expired_running_candidates(
         self,
         *,

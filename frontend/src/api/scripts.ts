@@ -6,6 +6,22 @@ export type PageCharacterBinding = { id: number; name: string; outline_character
 
 export type PageScriptSource = 'generated' | 'manual'
 
+export type ScriptReviewEvidence = {
+  source_path: string
+  quote: string
+}
+
+export type ScriptPageReviewAnnotation = {
+  rule_id: string
+  rule_name: string
+  reason: string
+  source_path: string | null
+  target_field: string | null
+  quote: string | null
+  revision_suggestions: string[]
+  evidence?: ScriptReviewEvidence[]
+}
+
 export type ScriptPage = {
   id: number
   project_id: number
@@ -32,6 +48,7 @@ export type ScriptPage = {
   script_source?: PageScriptSource | string
   script_review_status: string
   script_review_error: string | null
+  script_review_annotations?: ScriptPageReviewAnnotation[]
   created_at: string
   updated_at: string
 }

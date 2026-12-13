@@ -259,6 +259,7 @@ class ScriptReviewHandler:
                             ctx=ctx,
                             page_id=page_id,
                             review=review,
+                            rules_snapshot=rules_snapshot,
                         )
                         if bool(review["passed"]):
                             passed_count += 1
@@ -352,12 +353,14 @@ class ScriptReviewHandler:
         ctx: JobContext,
         page_id: int,
         review: dict[str, Any],
+        rules_snapshot: Any | None = None,
     ) -> dict[str, Any]:
         def _write(session: Session) -> dict[str, Any]:
             service = self._service_factory(session)
             updated = service.persist_page_review_outcome(
                 page_id=page_id,
                 review=review,
+                rules_snapshot=rules_snapshot,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(

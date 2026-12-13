@@ -465,6 +465,7 @@ class ScriptGenerationHandler:
                             ctx=ctx,
                             section_id=section.id,
                             review=review,
+                            rules_snapshot=rules_snapshot,
                         )
                         if bool(review["passed"]):
                             passed_page_ids.add(int(updated_payload["id"]))
@@ -754,12 +755,14 @@ class ScriptGenerationHandler:
         ctx: JobContext,
         section_id: int,
         review: dict[str, Any],
+        rules_snapshot: Any | None = None,
     ) -> dict[str, Any]:
         def _write(session: Session) -> dict[str, Any]:
             service = self._service_factory(session)
             updated = service.persist_page_review_outcome(
                 section_id=section_id,
                 review=review,
+                rules_snapshot=rules_snapshot,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(

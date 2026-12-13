@@ -193,7 +193,13 @@ def list_script_task_pages(
         pages = service.list_script_task_pages(task_id=task_id)
     except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return ScriptPageListResponse(items=[page_to_response(page) for page in pages])
+    annotations_by_page_id = service.get_page_review_annotations(pages)
+    return ScriptPageListResponse(
+        items=[
+            page_to_response(page, review_annotations=annotations_by_page_id.get(page.id))
+            for page in pages
+        ]
+    )
 
 
 @router.get("/tasks/{task_id}/sections", response_model=ScriptSectionListResponse)
@@ -209,7 +215,14 @@ def list_script_task_sections(
         sections = service.list_script_task_sections(task_id=task_id)
     except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return ScriptSectionListResponse(items=[section_to_response(section) for section in sections])
+    all_pages = [page for section in sections for page in section.pages]
+    annotations_by_page_id = service.get_page_review_annotations(all_pages)
+    return ScriptSectionListResponse(
+        items=[
+            section_to_response(section, annotations_by_page_id=annotations_by_page_id)
+            for section in sections
+        ]
+    )
 
 
 @router.get("/tasks/{task_id}/scenes", response_model=ScriptSceneListResponse)
@@ -275,7 +288,13 @@ def list_project_pages(
         pages = service.list_project_pages(project_id=project_id)
     except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return ScriptPageListResponse(items=[page_to_response(page) for page in pages])
+    annotations_by_page_id = service.get_page_review_annotations(pages)
+    return ScriptPageListResponse(
+        items=[
+            page_to_response(page, review_annotations=annotations_by_page_id.get(page.id))
+            for page in pages
+        ]
+    )
 
 
 @project_pages_router.get("/{project_id}/script-tasks", response_model=list[ScriptTaskResponse])

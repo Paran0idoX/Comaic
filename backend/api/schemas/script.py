@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from backend.api.schemas.jobs import JobResponse
 from backend.models.scene_conditions import SceneConditions
+from backend.models.script_review_rules import ScriptReviewEvidence
 
 
 class GenerateSinglePageScriptRequest(BaseModel):
@@ -86,6 +87,19 @@ class PageCharacterBinding(BaseModel):
     outfit_variant_id: int | None = None
 
 
+class ScriptPageReviewAnnotation(BaseModel):
+    """单页逐规则 blocked 监督批注（只读增量透出，来源于最近一次未通过审查结果）。"""
+
+    rule_id: str
+    rule_name: str
+    reason: str
+    source_path: str | None = None
+    target_field: str | None = None
+    quote: str | None = None
+    revision_suggestions: list[str] = Field(default_factory=list)
+    evidence: list[ScriptReviewEvidence] = Field(default_factory=list)
+
+
 class ScriptPageResponse(BaseModel):
     """页面脚本响应体。"""
 
@@ -114,6 +128,7 @@ class ScriptPageResponse(BaseModel):
     script_source: str = "generated"
     script_review_status: str
     script_review_error: str | None = None
+    script_review_annotations: list[ScriptPageReviewAnnotation] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

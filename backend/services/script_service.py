@@ -11,14 +11,19 @@ from typing import Any, TypeVar
 from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.agents.script_planning_agent import ScriptPlanningAgent
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent, JEV_REVIEW_CONCURRENCY, LLM_REVIEW_CONCURRENCY
+from backend.api.schemas.script import ScriptPageReviewAnnotation
 from backend.api.serializers.scripts import (
+    extract_blocked_review_annotations,
     serialize_script_page,
     serialize_script_section,
 )
 from backend.decision_clients.factory import get_jev_config_snapshot
 from backend.decision_clients.models import JevConfigInput
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
-from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot
+from backend.utils.script_review_rule_loader import (
+    default_script_review_rules,
+    get_script_review_rule_snapshot,
+)
 from backend.i18n.errors import AppError
 from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository
@@ -1332,12 +1337,99 @@ class ScriptService:
             self.repository.session.flush()
         return updated_payloads
 
+    @staticmethod
+    def _rule_name_map_from_snapshot(
+        rules_snapshot: ScriptReviewRuleSnapshot | None,
+    ) -> dict[str, str]:
+        if rules_snapshot is None:
+            return {}
+        return {rule.id: rule.name for rule in rules_snapshot.rules}
+
+    @staticmethod
+    def _rule_name_map_from_job_params(params: Any) -> dict[str, str]:
+        if not isinstance(params, dict):
+            return {}
+        raw = params.get("rules_snapshot")
+        if isinstance(raw, dict):
+            raw = raw.get("rules")
+        if not isinstance(raw, list):
+            return {}
+        names: dict[str, str] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            rule_id = str(item.get("id") or "").strip()
+            rule_name = str(item.get("name") or "").strip()
+            if rule_id and rule_name:
+                names[rule_id] = rule_name
+        return names
+
+    def get_page_review_annotations(
+        self,
+        pages: list[ComicPage],
+    ) -> dict[int, list[ScriptPageReviewAnnotation]]:
+        """只读读取未通过页面的最新逐规则 blocked 批注；不改表结构，已通过或未审页始终返回空。"""
+
+        pending_by_key: dict[tuple[int, int], list[int]] = {}
+        task_ids: set[int] = set()
+        for page in pages:
+            if page.script_review_status != PageScriptReviewStatus.FAILED:
+                continue
+            task_id = page.section.task_id if page.section is not None else None
+            if task_id is None:
+                continue
+            task_ids.add(task_id)
+            pending_by_key.setdefault((task_id, page.page_no), []).append(page.id)
+
+        if not pending_by_key:
+            return {}
+
+        session = getattr(self.repository, "session", None)
+        if session is None:
+            return {}
+
+        try:
+            fallback_names = self._rule_name_map_from_snapshot(
+                get_script_review_rule_snapshot(session=session)
+            )
+        except Exception:
+            fallback_names = self._rule_name_map_from_snapshot(default_script_review_rules())
+
+        rows = JobRepository(session).list_review_progress_events_for_targets(
+            target_type=JobTargetType.SCRIPT_GENERATION_TASK.value,
+            target_ids=sorted(task_ids),
+        )
+        result: dict[int, list[ScriptPageReviewAnnotation]] = {}
+        for job, event in rows:
+            data = event.data
+            if not isinstance(data, dict) or data.get("kind") != "review":
+                continue
+            raw_page_no = data.get("page_no")
+            if not isinstance(raw_page_no, int) or isinstance(raw_page_no, bool):
+                continue
+            key = (int(job.target_id), raw_page_no)
+            page_ids = pending_by_key.pop(key, None)
+            if page_ids is None:
+                continue
+            rule_names = {
+                **fallback_names,
+                **self._rule_name_map_from_job_params(job.params),
+            }
+            annotations = extract_blocked_review_annotations(data, rule_names=rule_names)
+            if annotations:
+                for page_id in page_ids:
+                    result[page_id] = annotations
+            if not pending_by_key:
+                break
+        return result
+
     def persist_page_review_outcome(
         self,
         *,
         section_id: int | None = None,
         page_id: int | None = None,
         review: dict[str, Any],
+        rules_snapshot: ScriptReviewRuleSnapshot | None = None,
         commit: bool = False,
     ) -> dict[str, Any]:
         """落库单页监督审查结论，不改写页面正文与 script_source。"""
@@ -1364,7 +1456,19 @@ class ScriptService:
             error_message=None if passed else self._review_feedback([review]),
             commit=commit,
         )
-        return serialize_script_page(updated)
+        annotations: list[ScriptPageReviewAnnotation] = []
+        if not passed:
+            rule_names = self._rule_name_map_from_snapshot(rules_snapshot)
+            if not rule_names:
+                session = getattr(self.repository, "session", None)
+                try:
+                    rule_names = self._rule_name_map_from_snapshot(
+                        get_script_review_rule_snapshot(session=session)
+                    )
+                except Exception:
+                    rule_names = self._rule_name_map_from_snapshot(default_script_review_rules())
+            annotations = extract_blocked_review_annotations(review, rule_names=rule_names)
+        return serialize_script_page(updated, review_annotations=annotations)
 
     def complete_section_after_review(
         self,
@@ -1426,9 +1530,16 @@ class ScriptService:
             self.repository.session.commit()
         else:
             self.repository.session.flush()
+        annotations_by_page_id = self.get_page_review_annotations(failed_pages)
         return (
             serialize_script_section(section, include_pages=False),
-            [serialize_script_page(page) for page in failed_pages],
+            [
+                serialize_script_page(
+                    page,
+                    review_annotations=annotations_by_page_id.get(page.id),
+                )
+                for page in failed_pages
+            ],
         )
 
     @staticmethod

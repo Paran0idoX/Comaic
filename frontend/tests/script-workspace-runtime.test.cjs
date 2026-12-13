@@ -150,6 +150,9 @@ const harness = (options = {}) => {
   const useJobMod = srcLoader.load('composables/useJob.ts')
   const scriptRunMod = srcLoader.load('runs/scriptGeneration.ts')
   const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const scriptUiMod = srcLoader.load('components/scripts/scriptUi.ts')
+  const outlineUiMod = srcLoader.load('components/outline/outlineUi.ts')
+  const shellNavigationMod = srcLoader.load('components/layout/shellNavigation.ts')
   const jobsStore = jobsStoreMod.useJobsStore()
 
   const api = {
@@ -262,6 +265,35 @@ const harness = (options = {}) => {
       pinia: { storeToRefs: (store) => store },
       'vue-router': { useRoute: () => route, useRouter: () => router },
       '@/components/workspace/InfoTip.vue': {},
+      '@/components/jobs/JobInlineBanner.vue': {},
+      '@/components/layout/ProjectManagerDialog.vue': {},
+      '@/components/layout/shellNavigation': shellNavigationMod,
+      '@/components/outline/outlineUi': outlineUiMod,
+      '@/components/scripts/ScriptPageDetailDrawer.vue': {},
+      '@/components/scripts/ScriptPageEditorDrawer.vue': {},
+      '@/components/scripts/ScriptProgressDrawer.vue': {},
+      '@/components/scripts/ScriptRunConfigDrawer.vue': {},
+      '@/components/scripts/scriptUi': scriptUiMod,
+      '@/components/workspace/EmptyGuidance.vue': {},
+      '@/components/workspace/PageFolioBadge.vue': {},
+      '@/components/workspace/StageStatusStrip.vue': {},
+      '@/components/workspace/WorkspaceContextBar.vue': {},
+      '@/api/imageSpecs': { listImageSpecs: async () => [] },
+      '@/api/settings': {
+        listLLMConfigs: async () => ({
+          active_config_id: 1,
+          items: [
+            {
+              id: 1,
+              provider: 'deepseek',
+              base_url: '',
+              default_model: 'deepseek-chat',
+              api_key_set: true,
+              is_active: true,
+            },
+          ],
+        }),
+      },
       'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
       'element-plus': {
         ElMessage: {
