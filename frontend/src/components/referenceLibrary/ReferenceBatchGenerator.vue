@@ -23,10 +23,12 @@ import {
   visualProfileRefs,
 } from '@/api/references'
 import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualSettings'
+import type { AIOutputLanguageOverride } from '@/api/settings'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
 import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import { useJob } from '@/composables/useJob'
 import {
   createReferencePromptBatchRunState,
@@ -78,6 +80,7 @@ const form = reactive({
     | number
     | null,
   candidateCount: 2,
+  outputLanguage: null as AIOutputLanguageOverride,
   sourceMode: 'auto' as 'auto' | 'none',
   keys: { character: [], scene: [], prop: [] } as Record<ReferenceCategory, string[]>,
   roles: Object.fromEntries(
@@ -445,6 +448,7 @@ function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }>
         sizes: customSizes.value
           ? Object.fromEntries(variant.roles.map((role) => [role, { ...form.sizes[role] }]))
           : {},
+        ...(form.outputLanguage ? { output_language: form.outputLanguage } : {}),
       },
     }))
   })
@@ -460,6 +464,7 @@ const requestKey = (owner: ReferenceOwner, request: ReferenceRequest) =>
     request.outfit_variant_id,
     request.source_mode,
     request.canvas_asset_id,
+    request.output_language ?? null,
     [...request.roles].sort(),
   ])
 
@@ -541,6 +546,7 @@ const toPreviewRequest = (request: ReferenceTaskRequest): ReferenceRequest => ({
   canvas_asset_id: request.canvas_asset_id,
   sizes: request.sizes,
   refresh_visual_profiles: request.refresh_visual_profiles,
+  ...(request.output_language ? { output_language: request.output_language } : {}),
 })
 
 const prepareRow = async (
@@ -761,6 +767,7 @@ const prepare = async () => {
     const { job } = await submitReferencePromptBatch(
       props.projectId,
       batchRows.map((row) => toPreviewRequest(row.request)),
+      form.outputLanguage,
     )
     if (disposed || token !== sequence) return
     jobsStore.upsertJob(job)
@@ -915,7 +922,7 @@ const submit = async () => {
   try {
     // 冻结本次输入，后来返回修改不会写入正在生成或已完成的任务。
     const items: ReferenceTaskRequest[] = JSON.parse(currentInput.value)
-    const submissions = await createReferenceBatch(props.projectId, items)
+    const submissions = await createReferenceBatch(props.projectId, items, form.outputLanguage)
     const jobs = submissions.map((entry) => entry.job)
     const tasks = submissions.map((entry) => entry.task)
     jobsStore.upsertJobs(jobs)
@@ -1013,6 +1020,20 @@ onBeforeUnmount(() => cleanupSubscription())
         </el-form-item>
         <el-form-item :label="t('referenceLibrary.candidateCount')">
           <el-input-number v-model="form.candidateCount" class="tabular" :min="1" :max="4" />
+        </el-form-item>
+        <el-form-item :label="t('aiOutputLanguage.label')">
+          <template #label>
+            <span class="field-with-info">
+              {{ t('aiOutputLanguage.label') }}
+              <InfoTip :content="t('aiOutputLanguage.runHelp')" :label="t('aiOutputLanguage.label')" />
+            </span>
+          </template>
+          <OutputLanguageSelect
+            v-model="form.outputLanguage"
+            variant="form"
+            :disabled="selectionLocked"
+            test-id="reference-batch-output-language"
+          />
         </el-form-item>
       </div>
       <section v-for="kind in categories" :key="kind" class="batch-category">

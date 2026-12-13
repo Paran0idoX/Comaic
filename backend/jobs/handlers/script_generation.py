@@ -146,6 +146,7 @@ class ScriptGenerationHandler:
             rules_snapshot = context["rules_snapshot"]
             llm_config = context["llm_config"]
             jev_config = context["jev_config"]
+            output_language = context["output_language"]
 
             if context["status"] == ScriptGenerationTaskStatus.SUCCEEDED:
                 return JobRunOutcome(status=JobStatus.SUCCEEDED, result=_result_summary())
@@ -172,6 +173,7 @@ class ScriptGenerationHandler:
                     scene_catalog=scene_catalog,
                     user_requirement=user_requirement,
                     llm_config=llm_config,
+                    output_language=output_language,
                     progress_fields=_progress_fields,
                 )
                 if normalized_sections is None:
@@ -259,6 +261,7 @@ class ScriptGenerationHandler:
                         script_service_module.PageScriptWriterAgent(
                             llm_config=llm_config,
                             rules_snapshot=rules_snapshot,
+                            output_language=output_language,
                         ),
                         script_service_module.ScriptSupervisorAgent(
                             llm_config=llm_config if rules_snapshot.enabled else None,
@@ -266,6 +269,7 @@ class ScriptGenerationHandler:
                             rules_snapshot=rules_snapshot,
                             decision_slots=slots.decision,
                             llm_slots=slots.llm,
+                            output_language=output_language,
                         ),
                     )
                     for _ in works
@@ -582,11 +586,13 @@ class ScriptGenerationHandler:
         scene_catalog: list[dict],
         user_requirement: str,
         llm_config: Any,
+        output_language: Any,
         progress_fields: Callable[[], dict[str, Any]],
     ) -> list[dict] | None:
         planning_agent = await asyncio.to_thread(
             script_service_module.ScriptPlanningAgent,
             llm_config=llm_config,
+            output_language=output_language,
         )
         planning_feedback = ""
         for attempt in range(1, 4):

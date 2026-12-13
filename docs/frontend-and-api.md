@@ -13,7 +13,7 @@ frontend/src/
 ├── i18n/         # messages.ts 中英文 UI 文案、vue-i18n 复数管道与进度时间线文案
 ├── router/       # index.ts 路由定义（/outline /scripts /visual-settings /image-specs /image-generation /settings）
 ├── runs/         # 后台 Job 事件流的纯函数 reducer（types.ts、referenceGeneration.ts、referencePromptBatch.ts、consistencyEvaluation.ts、imageSpecCompile.ts、imageGeneration.ts、scriptGeneration.ts、outlineSnapshot.ts）
-├── stores/       # Pinia 全局状态（projectContext.ts 当前项目与按项目记忆的 script_task_id、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
+├── stores/       # Pinia 全局状态（projectContext.ts 当前项目与按项目记忆的 script_task_id、appSettings.ts 全局运行设置缓存、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
 ├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动路由与唯一状态归一化入口
 └── views/        # 6 大工作台视图（Outline / Script / VisualSettings / ImageSpec / ImageGeneration / Settings）
 ```
@@ -32,7 +32,7 @@ frontend/src/
   - `frontend/src/main.ts` 按序加载 `tokens.css` → `element-overrides.css` → `surfaces.css`（已移除 `global.css` 与历史 `--color-*` 别名），采用浅色冷蓝灰侧栏（`#EEF2F8`）、纯纸面边框、最多 3 处渐变预算、`clip-path` 整轨定锚渐变进度条（`JobProgressBar.vue`）、`tabular-nums` 等宽数字、4 档响应式断点（`wide >=1440`、`desktop 1024-1439`、`tablet 768-1023`、`mobile <768`），并禁用系统 Emoji 与普通计数场景的红色 `el-badge`。
 - **外壳与共享业务组件**：
   - `TopBar.vue` 仅保留页面唯一 `<h1>`、纯净项目切换（新建/重命名/删除收拢至独立 `ProjectManagerDialog.vue`；在 `/settings` 隐藏项目下拉并显示全局作用域胶囊）、后台任务聚合胶囊（点击打开 `JobActivityDrawer.vue`，无 5 秒定时轮询）和语言切换；`SettingsView.vue` 采用吸顶水平 5 项分段导航（`api` / `image-tools` / `prompts` / `review-rules` / `evaluation`，兼容 `?tab=general` 映射至 `evaluation`）、卡片独立保存配合 `useUnsavedGuard` 切页拦截；`AppShell.vue` 同步 `<html lang>` 并移除 `<KeepAlive>`；`projectContext.ts` 按 `projectId` 记住最近操作的 `script_task_id`，切页自动继承并在深链目标失效时清理残留缓存。
-  - 各工作台统一复用 `WorkspaceContextBar.vue`（单行上下文与下一工序交接）、`StageStatusStrip.vue`（40px 单行状态条，替代已移除的 `WorkflowReadiness.vue`，全部就绪自动收折）、`JobInlineBanner.vue`、`PageFolioBadge.vue`、`UnifiedQuickPicker.vue`（暗室选图，统一承接 `ComicQuickPicker.vue` 与 `ReferenceQuickPicker.vue`）、`ComicStripPreviewModal.vue`（整本终稿暗室连看）、`EmptyGuidance.vue`（缺项目/大纲/LLM/生图工具前置引导，跳转 `/settings` 时带 `return_to` 供 `ReturnToWorkspaceBar.vue` 返回）及 `useUnsavedGuard.ts`（统一路由离开与关闭拦截）。
+  - 各工作台统一复用 `WorkspaceContextBar.vue`（单行上下文与下一工序交接）、`StageStatusStrip.vue`（40px 单行状态条，替代已移除的 `WorkflowReadiness.vue`，全部就绪自动收折）、`JobInlineBanner.vue`、`OutputLanguageSelect.vue`（全站统一的运行前 AI 输出语言选择器，接入 `stores/appSettings.ts` 实时显示全局默认与界面语言）、`PageFolioBadge.vue`、`UnifiedQuickPicker.vue`（暗室选图，统一承接 `ComicQuickPicker.vue` 与 `ReferenceQuickPicker.vue`）、`ComicStripPreviewModal.vue`（整本终稿暗室连看）、`EmptyGuidance.vue`（缺项目/大纲/LLM/生图工具前置引导，跳转 `/settings` 时带 `return_to` 供 `ReturnToWorkspaceBar.vue` 返回）及 `useUnsavedGuard.ts`（统一路由离开与关闭拦截）。
 - **无组件级 `KeepAlive`**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 不再缓存 `ScriptWorkspaceView` 实例；长任务状态与重放全部由后端 `background_job` / `job_event` 与前端 `stores/jobs` 接管。
 - **富文本安全渲染**：大纲、脚本等 LLM 输出按 Markdown 展示时使用 `markdown-it` 等成熟库，默认关闭原始 HTML 解析（`html: false`），禁止将模型输出当可执行 HTML 渲染。
 - **后台任务导航与流隔离**：切项目/切任务时避免旧流串写到新视图状态；任务变更需同步 `activityCenter` 状态，具体单测位于 `frontend/tests/*.test.cjs`。
@@ -68,7 +68,8 @@ frontend/src/
   pybabel update -i backend/locales/messages.pot -d backend/locales
   pybabel compile -d backend/locales
   ```
-- **不纳入 UI 国际化的内容**：Agent 输出、用户输入、Prompt 文件、后端日志与代码注释。
+- **不纳入 UI 国际化的内容**：用户输入、Prompt 模板原文、后端日志与代码注释。
+- **AI 文本输出语言控制**：全局默认配置保存在 `app_settings.ai_output_language`（`GET/PUT /api/settings/app` 支持独立保存 `ai_output_language` 或 `script_section_max_concurrency`，互不覆盖；在「设置 → 模型与 API」配置，默认 `follow_ui`）。所有触发 AI 文本输出的接口（大纲对话流、脚本批量/单页/续跑/复审、规则只读试审、参考图预览/批量准备/任务提交、ImageSpec 编译）统一接收可选 `output_language`（`follow_ui` / `zh` / `en`，省略表示跟随全局默认），在入口按 `运行前覆盖 > 全局默认 > X-Locale / Accept-Language > zh` 解析并冻结为 `zh` 或 `en`。
 
 ## 4. 后台 Job 与 SSE 长任务流约定
 

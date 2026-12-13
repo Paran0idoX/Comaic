@@ -21,7 +21,7 @@ from backend.i18n.errors import AppError
 from backend.models.comic import (ComicImage, ComicPage, ComicProject, OutfitVariant,
     SceneVisualVersion, ScriptGenerationTask, ScriptScene)
 from backend.models.enums import (ApprovalStatus, GenerationRunStatus, GenerationTaskStatus, ImageGenerationProvider,
-    ReferenceSourceMode, ScriptGenerationMode, VisualAssetRole, VisualEntityType)
+    ReferenceSourceMode, ResolvedOutputLanguage, ScriptGenerationMode, VisualAssetRole, VisualEntityType)
 from backend.repositories.reference_generation_repository import ReferenceGenerationRepository
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
@@ -271,6 +271,7 @@ def test_automatic_face_falls_back_for_text_tool_and_freezes_actual_images(catal
     fixture = catalog_fixture
     face = _face(fixture)
     selection = _selection(fixture)
+    selection["output_language"] = ResolvedOutputLanguage.ENGLISH
     preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
     assert preview["sources"] == []
     assert preview["warnings"] == ["reference.auto.text_only_tool"]

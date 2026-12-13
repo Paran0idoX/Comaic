@@ -66,9 +66,16 @@ export type TestLLMConfigPayload = {
   clear_api_key?: boolean
 }
 
+export type AIOutputLanguage = 'follow_ui' | 'zh' | 'en'
+export type ResolvedOutputLanguage = 'zh' | 'en'
+export type AIOutputLanguageOverride = AIOutputLanguage | null
+
 export type AppSettings = {
   script_section_max_concurrency: number
+  ai_output_language: AIOutputLanguage
 }
+
+export type UpdateAppSettingsPayload = Partial<AppSettings>
 
 export type SystemPrompt = {
   key: string
@@ -102,7 +109,7 @@ export const listLLMConfigs = (): Promise<LLMConfigListResponse> =>
 export const getAppSettings = (): Promise<AppSettings> =>
   request<AppSettings>('/api/settings/app')
 
-export const updateAppSettings = (payload: AppSettings): Promise<AppSettings> =>
+export const updateAppSettings = (payload: UpdateAppSettingsPayload): Promise<AppSettings> =>
   request<AppSettings>('/api/settings/app', {
     method: 'PUT',
     body: JSON.stringify(payload),
@@ -202,7 +209,18 @@ export const getScriptReviewRules = (): Promise<ScriptReviewRules> => request('/
 export const updateScriptReviewRules = (rules: ScriptReviewRule[]): Promise<ScriptReviewRules> =>
   request('/api/settings/script-review-rules', { method: 'PUT', body: JSON.stringify({ rules }) })
 export const testScriptReviewRules = (
-  pageId: number, rules: ScriptReviewRule[], signal: AbortSignal,
-): Promise<ScriptReviewTrial> => request('/api/settings/script-review-rules/test', {
-  method: 'POST', body: JSON.stringify({ page_id: pageId, rules }), signal,
-})
+  pageId: number,
+  rules: ScriptReviewRule[],
+  signal: AbortSignal,
+  outputLanguage?: AIOutputLanguage | null,
+): Promise<ScriptReviewTrial> => {
+  const payload: Record<string, unknown> = { page_id: pageId, rules }
+  if (outputLanguage) {
+    payload.output_language = outputLanguage
+  }
+  return request('/api/settings/script-review-rules/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    signal,
+  })
+}

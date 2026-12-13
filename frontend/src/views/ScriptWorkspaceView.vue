@@ -44,7 +44,7 @@ import {
   type ScriptSection,
   type ScriptTask,
 } from '@/api/scripts'
-import { listLLMConfigs } from '@/api/settings'
+import { listLLMConfigs, type AIOutputLanguageOverride } from '@/api/settings'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import { buildSettingsTabLocation } from '@/components/layout/shellNavigation'
@@ -55,6 +55,7 @@ import ScriptProgressDrawer, {
   type ScriptTimelineEvent,
 } from '@/components/scripts/ScriptProgressDrawer.vue'
 import ScriptRunConfigDrawer from '@/components/scripts/ScriptRunConfigDrawer.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import {
   buildScriptStageItems,
   isPageDownstreamAffected,
@@ -124,6 +125,7 @@ const progressDrawerVisible = ref(false)
 
 const totalPages = ref(12)
 const userRequirement = ref('')
+const outputLanguage = ref<AIOutputLanguageOverride>(null)
 const localProgressEvents = ref<ScriptTimelineEvent[]>([])
 const selectedPage = ref<ScriptPage | null>(null)
 const detailVisible = ref(false)
@@ -1555,6 +1557,7 @@ const generateBatch = async () => {
       total_pages: totalPages.value,
       outline_version_id: outlineVersionId,
       user_requirement: requirement,
+      ...(outputLanguage.value ? { output_language: outputLanguage.value } : {}),
     })
     jobsStore.upsertJob(job)
     if (selectedProjectId.value === projectId && selectedOutlineVersionId.value === outlineVersionId) {
@@ -1590,6 +1593,7 @@ const continueBatch = async () => {
   try {
     const { job, task } = await continueScriptGeneration(taskId, {
       user_requirement: requirement,
+      ...(outputLanguage.value ? { output_language: outputLanguage.value } : {}),
     })
     localProgressEvents.value = []
     lastStructureRevision = 0
@@ -1644,7 +1648,10 @@ const submitReviewPagesInternal = async (
   lastSubmittedAction.value = 'review'
 
   try {
-    const payload = pageNos && pageNos.length > 0 ? { page_nos: pageNos } : {}
+    const payload = {
+      ...(pageNos && pageNos.length > 0 ? { page_nos: pageNos } : {}),
+      ...(outputLanguage.value ? { output_language: outputLanguage.value } : {}),
+    }
     const { job, task } = await reviewScriptPages(taskId, payload)
     localProgressEvents.value = []
     lastStructureRevision = 0
@@ -2599,6 +2606,12 @@ onBeforeUnmount(() => {
               </span>
 
               <div class="script-pages-toolbar__actions">
+                <OutputLanguageSelect
+                  v-model="outputLanguage"
+                  variant="compact"
+                  :disabled="selectedTaskHasActiveJob"
+                  test-id="script-toolbar-output-language"
+                />
                 <el-button
                   v-if="manualPendingPages.length > 0"
                   plain
@@ -3120,6 +3133,7 @@ onBeforeUnmount(() => {
       v-model:visible="configurationExpanded"
       v-model:total-pages="totalPages"
       v-model:user-requirement="userRequirement"
+      v-model:output-language="outputLanguage"
       :selected-outline-version="selectedOutlineVersion"
       :is-selected-outline-confirmed="isSelectedOutlineConfirmed"
       :can-generate="canGenerate"

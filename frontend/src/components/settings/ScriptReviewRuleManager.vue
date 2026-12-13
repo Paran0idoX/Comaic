@@ -16,11 +16,13 @@ import {
   getScriptReviewRules,
   testScriptReviewRules,
   updateScriptReviewRules,
+  type AIOutputLanguageOverride,
   type ScriptReviewContextSource,
   type ScriptReviewRule,
   type ScriptReviewTrial,
 } from '@/api/settings'
 import InfoTip from '@/components/workspace/InfoTip.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 
 const emit = defineEmits<{
   'dirty-change': [dirty: boolean]
@@ -72,6 +74,7 @@ const pages = ref<ScriptPage[]>([])
 const projectId = ref<number>()
 const taskId = ref<number>()
 const pageId = ref<number>()
+const trialOutputLanguage = ref<AIOutputLanguageOverride>(null)
 const loadingTargets = ref(false)
 const trial = ref<ScriptReviewTrial>()
 const trialRules = ref<ScriptReviewRule[]>([])
@@ -258,7 +261,12 @@ async function test() {
       jev_context_sources: [...rule.jev_context_sources],
     }))
   try {
-    trial.value = await testScriptReviewRules(pageId.value, rules.value, controller.signal)
+    trial.value = await testScriptReviewRules(
+      pageId.value,
+      rules.value,
+      controller.signal,
+      trialOutputLanguage.value,
+    )
   } catch (error) {
     if (!controller.signal.aborted) {
       trialError.value = apiErrorMessage(error, t, t('reviewRules.testFailed'))
@@ -582,6 +590,12 @@ defineExpose({
           </el-select>
         </div>
         <div class="trial-actions">
+          <OutputLanguageSelect
+            v-model="trialOutputLanguage"
+            variant="compact"
+            :disabled="testing"
+            test-id="review-rules-trial-output-language"
+          />
           <el-button
             type="primary"
             :loading="testing"

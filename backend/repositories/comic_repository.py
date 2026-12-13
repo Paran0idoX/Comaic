@@ -28,6 +28,7 @@ from backend.models.comic import (
     ScriptSection,
 )
 from backend.models.enums import (
+    AIOutputLanguage,
     ComicPageStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
@@ -244,17 +245,44 @@ class ComicRepository:
 
         settings = self.session.get(AppSettings, 1)
         if settings is None:
-            settings = AppSettings(id=1, script_section_max_concurrency=10)
+            settings = AppSettings(
+                id=1,
+                script_section_max_concurrency=10,
+                ai_output_language=AIOutputLanguage.FOLLOW_UI,
+            )
             self.session.add(settings)
             self.session.commit()
             self.session.refresh(settings)
         return settings
 
-    def update_app_settings(self, *, script_section_max_concurrency: int) -> AppSettings:
-        """更新应用全局设置。"""
+    def get_ai_output_language(self) -> AIOutputLanguage:
+        """只读读取全局默认 AI 输出语言，不隐式创建配置行。"""
+
+        value = self.session.scalar(
+            select(AppSettings.ai_output_language).where(AppSettings.id == 1)
+        )
+        if isinstance(value, AIOutputLanguage):
+            return value
+        if isinstance(value, str) and value:
+            try:
+                return AIOutputLanguage(value)
+            except ValueError:
+                return AIOutputLanguage.FOLLOW_UI
+        return AIOutputLanguage.FOLLOW_UI
+
+    def update_app_settings(
+        self,
+        *,
+        script_section_max_concurrency: int | None = None,
+        ai_output_language: AIOutputLanguage | None = None,
+    ) -> AppSettings:
+        """按传入字段增量更新应用全局设置，避免不同设置卡片互相覆写。"""
 
         settings = self.get_app_settings()
-        settings.script_section_max_concurrency = script_section_max_concurrency
+        if script_section_max_concurrency is not None:
+            settings.script_section_max_concurrency = script_section_max_concurrency
+        if ai_output_language is not None:
+            settings.ai_output_language = ai_output_language
         self.session.commit()
         self.session.refresh(settings)
         return settings

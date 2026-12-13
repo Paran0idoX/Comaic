@@ -19,10 +19,11 @@ from backend.models.enums import (
     JobKind,
     JobLane,
     JobStatus,
-    PromptLanguage,
+    ResolvedOutputLanguage,
 )
 from backend.repositories.image_spec_repository import ImageSpecRepository
 import backend.services.image_spec_service as image_spec_service_module
+from backend.utils.output_language import coerce_resolved_output_language
 
 
 def _default_service_factory(session: Session) -> image_spec_service_module.ImageSpecService:
@@ -95,7 +96,10 @@ class ImageSpecCompileHandler:
         reused_page_nos = [int(item) for item in ctx.params.get("reused_page_nos", [])]
         pending_pages = list(ctx.params.get("pending_pages") or [])
         concurrency = max(1, min(int(ctx.params.get("concurrency", 8)), 20))
-        prompt_language = PromptLanguage(ctx.params.get("prompt_language", PromptLanguage.ORIGINAL.value))
+        output_language = coerce_resolved_output_language(
+            ctx.params.get("output_language") or ctx.params.get("prompt_language"),
+            default=ResolvedOutputLanguage.CHINESE,
+        )
         planner_preset_snapshot = ctx.params.get("planner_preset_snapshot")
         negative_preset_snapshot = ctx.params.get("negative_preset_snapshot")
         planner_system_prompt = str(ctx.params.get("planner_system_prompt", ""))
@@ -126,7 +130,8 @@ class ImageSpecCompileHandler:
                 "total_specs": total_specs,
                 "reused_page_nos": reused_page_nos,
                 "failed_pages": [],
-                "prompt_language": prompt_language.value,
+                "output_language": output_language.value,
+                "prompt_language": output_language.value,
             }
         )
 
@@ -144,31 +149,27 @@ class ImageSpecCompileHandler:
                 ),
             )
 
-        needs_planner = prompt_language != PromptLanguage.ORIGINAL or any(
-            page_snapshot.get("reusable_shot_plan") is None
-            for page_snapshot in pending_pages
-        )
         planner = None
-        if needs_planner:
-            try:
-                llm_config = await ctx.db(
-                    lambda session: self._service_factory(
-                        session
-                    ).load_llm_config_for_compilation(llm_config_id)
-                )
-                planner = await asyncio.to_thread(
-                    image_spec_service_module.ShotPlannerAgent,
-                    llm_config=llm_config,
-                    system_prompt=planner_system_prompt,
-                    language_system_prompt=language_system_prompt,
-                )
-            except Exception as exc:  # noqa: BLE001 - 模型初始化异常映射为稳定错误码
-                error = app_error_from_exception(exc)
-                return JobRunOutcome(
-                    status=JobStatus.FAILED,
-                    error_code=error.code,
-                    error_params=dict(error.params),
-                )
+        try:
+            llm_config = await ctx.db(
+                lambda session: self._service_factory(
+                    session
+                ).load_llm_config_for_compilation(llm_config_id)
+            )
+            planner = await asyncio.to_thread(
+                image_spec_service_module.ShotPlannerAgent,
+                llm_config=llm_config,
+                system_prompt=planner_system_prompt,
+                language_system_prompt=language_system_prompt,
+                output_language=output_language,
+            )
+        except Exception as exc:  # noqa: BLE001 - 模型初始化异常映射为稳定错误码
+            error = app_error_from_exception(exc)
+            return JobRunOutcome(
+                status=JobStatus.FAILED,
+                error_code=error.code,
+                error_params=dict(error.params),
+            )
 
         ctx.raise_if_cancelled()
 
@@ -192,7 +193,7 @@ class ImageSpecCompileHandler:
                         await image_spec_service_module.ImageSpecService.plan_page_from_snapshot(
                             page_snapshot,
                             planner=planner,
-                            prompt_language=prompt_language,
+                            output_language=output_language,
                             negative_preset_snapshot=negative_preset_snapshot,
                         )
                     )
@@ -327,7 +328,7 @@ class ImageSpecCompileHandler:
                             global_system_prompt_hash=global_system_prompt_hash,
                             llm_model=llm_model,
                             negative_preset_snapshot=negative_preset_snapshot,
-                            prompt_language=prompt_language,
+                            output_language=output_language,
                             completed_pages=next_completed_pages,
                             completed_specs=next_completed_specs,
                             failed_pages=failed_pages,
@@ -464,7 +465,7 @@ class ImageSpecCompileHandler:
         global_system_prompt_hash: str,
         llm_model: str | None,
         negative_preset_snapshot: dict[str, Any] | None,
-        prompt_language: PromptLanguage,
+        output_language: ResolvedOutputLanguage,
         completed_pages: int,
         completed_specs: int,
         failed_pages: list[dict[str, Any]],
@@ -483,7 +484,7 @@ class ImageSpecCompileHandler:
                 global_system_prompt_hash=global_system_prompt_hash,
                 llm_model=llm_model,
                 negative_preset_snapshot=negative_preset_snapshot,
-                prompt_language=prompt_language,
+                output_language=output_language,
                 completed_pages=completed_pages,
                 completed_specs=completed_specs,
                 failed_pages=failed_pages,

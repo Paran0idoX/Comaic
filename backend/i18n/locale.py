@@ -37,8 +37,11 @@ def locale_from_headers(x_locale: str | None, accept_language: str | None) -> st
 def request_locale(request: Request) -> str:
     """从 FastAPI Request 中读取本次响应应使用的语言。"""
 
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return DEFAULT_LOCALE
     return locale_from_headers(
-        request.headers.get("X-Locale"),
-        request.headers.get("Accept-Language"),
+        headers.get("X-Locale"),
+        headers.get("Accept-Language"),
     )
 

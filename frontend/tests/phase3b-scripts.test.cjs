@@ -553,6 +553,7 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
     '@/components/scripts/ScriptRunConfigDrawer.vue': {},
     '@/components/scripts/scriptUi': scriptUiMod,
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/OutputLanguageSelect.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},

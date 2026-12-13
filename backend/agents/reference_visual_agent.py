@@ -4,13 +4,24 @@ import json
 from langchain_core.messages import HumanMessage
 from backend.agents.agent_factory import create_structured_agent
 from backend.agents.structured_output import ainvoke_structured_with_retries
-from backend.models.enums import ReferenceProfileKind
+from backend.models.enums import ReferenceProfileKind, ResolvedOutputLanguage
 from backend.models.reference_visual import ReferenceVisualExtraction, FixedSceneVisualExtraction
+from backend.utils.output_language import (
+    append_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 
 
 class ReferenceVisualAgent:
-    def __init__(self, llm=None, *, llm_config=None, system_prompt: str | None = None):
+    def __init__(
+        self,
+        llm=None,
+        *,
+        llm_config=None,
+        system_prompt: str | None = None,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
+    ):
         if llm is None:
             from backend.i18n.errors import AppError
             from backend.llm_clients.factory import create_chat_model
@@ -21,7 +32,16 @@ class ReferenceVisualAgent:
             except ValueError as exc:
                 raise AppError("reference.profile_model_missing", status_code=422) from exc
         self.llm = llm
-        self.prompt = system_prompt or PromptLoader.load_system("reference_visual_extraction_prompt.md")
+        self.output_language = coerce_resolved_output_language(
+            output_language,
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
+        base_prompt = system_prompt or PromptLoader.load_system("reference_visual_extraction_prompt.md")
+        self.prompt = append_output_language_protocol(
+            base_prompt,
+            language=self.output_language,
+            scope="reference_visual_extraction",
+        )
         self.agent = create_structured_agent(model=llm,
             system_prompt=self.prompt,
             response_model=ReferenceVisualExtraction, name="reference_visual_agent")

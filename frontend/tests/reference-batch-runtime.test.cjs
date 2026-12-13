@@ -193,6 +193,7 @@ const harness = (overrides = {}) => {
         return activeJobHandle
       },
     },
+    '@/components/workspace/OutputLanguageSelect.vue': {},
     './referenceLibrary': helper.exports,
   }[id] || require(id))
   runtime._compile(compiled, file)

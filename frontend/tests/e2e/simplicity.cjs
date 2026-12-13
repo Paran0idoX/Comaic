@@ -215,6 +215,7 @@ async function prepare(query, { language: value } = {}) {
     await page.locator('.page-result').nth(1).getByRole('button', { name: '生成本页', exact: true }).click()
     const after = await waitState(s => s.pages[1].images.length === before.pages[1].images.length + 1 && s.batches.at(-1)?.status === 'succeeded')
     assert.equal(requests.at(-1).data.prompt_language, undefined)
+    assert.equal(requests.at(-1).data.output_language, undefined)
     assert.deepEqual(after.planned, before.planned)
     assert.equal(after.specs.length, before.specs.length)
     const frozen = after.batches.at(-1).snapshot.pages[String(fixture.page_ids[1])].spec

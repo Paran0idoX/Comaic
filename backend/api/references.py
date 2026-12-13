@@ -363,6 +363,7 @@ async def prepare_preview(
     project_id: int,
     payload: ReferencePromptPreviewRequest,
     *,
+    ui_locale: str | None = None,
     session_factory: sessionmaker[Session] | None = None,
 ) -> ReferencePromptPreviewResponse:
     """两阶段短会话准备单项预览：数据库读写在工作线程内独立开闭，模型调用在事件循环异步执行。"""
@@ -373,6 +374,7 @@ async def prepare_preview(
         with active_factory() as session:
             return service(session).plan_reference_prompt_preview(
                 project_id=project_id,
+                ui_locale=ui_locale,
                 **payload_kwargs,
             )
 
@@ -386,6 +388,7 @@ async def prepare_preview(
         plan["cached"],
         llm_config=plan["llm_config"],
         system_prompt=plan.get("system_prompt"),
+        output_language=plan.get("output_language"),
     )
     finalize_kwargs = {
         key: value
@@ -414,10 +417,16 @@ async def preview(
     request: Request,
     session_factory: sessionmaker[Session] = Depends(get_session_factory),
 ):
+    locale = request_locale(request)
     try:
-        return await prepare_preview(project_id, payload, session_factory=session_factory)
+        return await prepare_preview(
+            project_id,
+            payload,
+            ui_locale=locale,
+            session_factory=session_factory,
+        )
     except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
+        raise http_exception(exc, locale) from exc
 
 
 @router.post(
@@ -433,14 +442,17 @@ def preview_batch(
     runtime: JobRuntime = Depends(get_job_runtime),
 ) -> ReferencePromptBatchJobResponse:
     """同步校验批次请求并提交 llm 通道后台 Job，进度通过 /api/jobs/{id}/events 订阅。"""
+    locale = request_locale(request)
     try:
         job = service(session).submit_reference_prompt_batch(
             project_id=project_id,
             items=[item.model_dump(mode="json") for item in payload.items],
+            output_language=payload.output_language,
+            ui_locale=locale,
         )
         result = ReferencePromptBatchJobResponse(job=job_to_response(job))
     except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
 
@@ -499,9 +511,11 @@ def create_task(
     session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
 ):
+    locale = request_locale(request)
     try:
         task, job = service(session).submit_reference_task(
             project_id=project_id,
+            ui_locale=locale,
             **payload.model_dump(),
         )
         result = ReferenceTaskJobResponse(
@@ -509,7 +523,7 @@ def create_task(
             task=reference_task_response(task),
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.RENDER)
     return result
 
@@ -527,10 +541,13 @@ def create_batch(
     runtime: JobRuntime = Depends(get_job_runtime),
 ):
     """整批单事务冻结任务并提交后台 Job，关闭页面不会中断后续对象的生成。"""
+    locale = request_locale(request)
     try:
         pairs = service(session).submit_reference_tasks(
             project_id=project_id,
             items=[item.model_dump() for item in payload.items],
+            output_language=payload.output_language,
+            ui_locale=locale,
         )
         result = ReferenceTaskBatchJobResponse(
             items=[
@@ -542,7 +559,7 @@ def create_batch(
             ]
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.RENDER)
     return result
 

@@ -474,7 +474,7 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
     # 1) 协作暂停：在提取期间发出 suspend_job，Job 立即转 suspended 且不落库。
     entered = Event()
 
-    async def slow_extract(missing, cached, *, llm_config=None, system_prompt=None, agent_factory=None):
+    async def slow_extract(missing, cached, *, llm_config=None, system_prompt=None, agent_factory=None, output_language=None):
         entered.set()
         await asyncio.get_running_loop().create_future()
         raise AssertionError("Should have been cancelled before resuming")
@@ -530,7 +530,7 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         # 2) 失租围栏：模拟提取完成前租约被其他实例抢占/失效，finalize 必须拒绝写库。
         from backend.tests.reference_visual_fakes import FakeVisualAgent
 
-        async def lease_losing_extract(missing, cached, *, llm_config=None, system_prompt=None, agent_factory=None):
+        async def lease_losing_extract(missing, cached, *, llm_config=None, system_prompt=None, agent_factory=None, output_language=None):
             result = await FakeVisualAgent().extract(missing, cached)
             with factory() as other:
                 running = other.scalar(

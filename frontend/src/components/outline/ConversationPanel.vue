@@ -3,10 +3,12 @@ import { ArrowDown, Promotion, VideoPause } from '@element-plus/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import type { AIOutputLanguageOverride } from '@/api/settings'
 import {
   FOLLOW_BOTTOM_THRESHOLD_PX,
   isScrolledAwayFromBottom,
 } from '@/components/outline/outlineUi'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 
 export type ConversationMessage = {
   id: number
@@ -16,20 +18,31 @@ export type ConversationMessage = {
   cancelled?: boolean
 }
 
-const props = defineProps<{
-  messages: ConversationMessage[]
-  threadId: string
-  loading: boolean
-  streaming: boolean
-  disabled: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    messages: ConversationMessage[]
+    threadId: string
+    loading: boolean
+    streaming: boolean
+    disabled: boolean
+    outputLanguage?: AIOutputLanguageOverride
+  }>(),
+  {
+    outputLanguage: null,
+  },
+)
 
 const emit = defineEmits<{
   send: [message: string]
   cancel: []
+  'update:outputLanguage': [value: AIOutputLanguageOverride]
 }>()
 
 const { t } = useI18n()
+const localOutputLanguage = computed<AIOutputLanguageOverride>({
+  get: () => props.outputLanguage ?? null,
+  set: (value) => emit('update:outputLanguage', value),
+})
 const draft = ref('')
 const scrollContainerRef = ref<HTMLElement | null>(null)
 const autoFollow = ref(true)
@@ -302,6 +315,12 @@ onBeforeUnmount(() => {
           {{ streaming ? t('outline.conversation.streamingHint') : t('outline.conversation.readyHint') }}
         </span>
         <div class="conversation-panel__buttons">
+          <OutputLanguageSelect
+            v-model="localOutputLanguage"
+            variant="compact"
+            :disabled="disabled || streaming"
+            test-id="outline-output-language"
+          />
           <el-button
             v-if="streaming"
             plain

@@ -18,7 +18,7 @@ The current version is not designed to automate every creative decision. Instead
 - Image generation (`/image-generation`): configure ComfyUI or OpenAI Images-compatible tools by prompt type, generate page candidates in the background, and run optional ViStoryBench consistency evaluation.
 - Resilient background tasks: closing, refreshing, or switching pages never interrupts running tasks; progress replays automatically via `/api/jobs` and the top-bar Background Tasks drawer.
 - Manual selection: choose the final image for each page.
-- Multilingual frontend: Chinese and English are currently supported.
+- Multilingual UI & AI output language: Chinese and English UI with a global default AI output language (Follow UI / Chinese / English) and per-run overrides across all AI text-generation workflows.
 
 ## Tech Stack
 
@@ -249,7 +249,7 @@ Confirming a reference is a single choice per subject, purpose and applicability
 
 Choose a reference category to generate or upload an image, preview it, and confirm that it can be used. Character images carry their character and purpose; body references can also be associated with a clothing version. You do not need all four character views or a separate clothing image. “Full Details” shows the complete setting. Editing from a current section character or scene offers “Save and Apply”: create an approved version and bind it to the named target in one action, or choose “Save Draft Only”. Copies opened from the library still default to drafts. Other sections and historical versions remain unchanged.
 
-Reference prompts now use `source settings → cached visual summary → per-view compilation → manual review → frozen generation`. First preparation uses the active language model; view, tool and size changes reuse cached summaries. The Visual Summary panel lets you edit English facts and choose one appearance from alternatives. Source or format changes invalidate the cache; revision conflicts require preparing again. Single and batch task creation, running and continuation use frozen summaries and edited prompts without language-model calls. Preparation failures preserve edits and block submission. No new style source is applied.
+Reference prompts now use `source settings → cached visual summary → per-view compilation → manual review → frozen generation`. First preparation uses the active language model in the chosen output language (Chinese or English); view, tool and size changes reuse cached summaries for the same language. The Visual Summary panel lets you edit extracted visual facts and choose one appearance from alternatives. Source, output language or format changes invalidate the cache; revision conflicts require preparing again. Single and batch task creation, running and continuation use frozen summaries and edited prompts without language-model calls. Preparation failures preserve edits and block submission. No new style source is applied.
 
 Reference images are optional. Missing character, scene or visible-object references produce warnings and generation keeps the shared text settings. There is no Relaxed/Strict selector. Files that will actually be sent must be readable and unchanged; invalid files or tool configurations block submission before any upload.
 
@@ -257,7 +257,7 @@ After scripts are complete, open Image Preparation to select the output language
 
 1. Select a project and a completed script task.
 2. Maintain ShotPlanner and Negative Prompt presets when needed.
-   Final comic prompt language can be Original, Chinese or English; the language is selected only in Image Preparation. Explicit language choices use the current model to translate the four positive/negative components once per page, shared by all three formats. Source scripts and settings remain unchanged. After changing language, run preparation again; frozen batches retain their original prompts.
+   Final comic prompt language follows the global AI output language setting by default and can be overridden per run (Follow UI / Chinese / English) in Image Preparation. The resolved language (`zh` or `en`) is frozen for ShotPlanner, bilingual compilation templates, and once-per-page component conversion shared by all three formats. Source scripts and settings remain unchanged. After changing language, run preparation again; frozen batches retain their original prompts.
 3. Explicitly prepare the page prompts and review any missing-reference warnings.
 4. Review the tag, natural-language, and hybrid tabs for each page.
 

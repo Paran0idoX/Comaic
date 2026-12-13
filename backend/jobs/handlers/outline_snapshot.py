@@ -16,6 +16,7 @@ from backend.jobs.registry import JobRunOutcome
 from backend.models.enums import JobKind, JobLane, JobStatus
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.outline_service import OutlineService
+from backend.utils.output_language import coerce_resolved_output_language
 
 
 def _default_service_factory(session: Session) -> OutlineService:
@@ -83,6 +84,7 @@ class OutlineSnapshotHandler:
         outline = str(ctx.params.get("outline", ""))
         user_message = str(ctx.params.get("user_message", ""))
         llm_config_id = ctx.params.get("llm_config_id")
+        output_language = coerce_resolved_output_language(ctx.params.get("output_language"))
 
         ctx.raise_if_cancelled()
         await ctx.progress(
@@ -118,6 +120,7 @@ class OutlineSnapshotHandler:
                     previous_characters=inputs["previous_characters"],
                     user_message=user_message,
                     llm_config=inputs["llm_config"],
+                    output_language=output_language,
                 ),
                 ctx.cancel_token,
                 ctx.job_id,

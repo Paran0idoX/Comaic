@@ -260,7 +260,9 @@ async def test_reference_visual_extraction_prompt_override_affects_agent_and_cac
     monkeypatch.setattr(visual_agent_module, "create_structured_agent", fake_create_structured_agent)
     agent = visual_agent_module.ReferenceVisualAgent(llm=object(), system_prompt=custom_plan["system_prompt"])
     await agent.extract([source], [])
-    assert seen_prompts == ["CUSTOM REFERENCE EXTRACTION PROMPT", "CUSTOM REFERENCE EXTRACTION PROMPT"]
+    assert len(seen_prompts) == 2
+    assert all(prompt.startswith("CUSTOM REFERENCE EXTRACTION PROMPT") for prompt in seen_prompts)
+    assert all("## Output Language Protocol" in prompt for prompt in seen_prompts)
 
     restored = service.update_system_prompt(key=SystemPromptKey.REFERENCE_VISUAL_EXTRACTION, content=None)
     assert not restored["is_overridden"]

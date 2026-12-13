@@ -275,6 +275,7 @@ const harness = (options = {}) => {
       '@/components/scripts/ScriptRunConfigDrawer.vue': {},
       '@/components/scripts/scriptUi': scriptUiMod,
       '@/components/workspace/EmptyGuidance.vue': {},
+      '@/components/workspace/OutputLanguageSelect.vue': {},
       '@/components/workspace/PageFolioBadge.vue': {},
       '@/components/workspace/StageStatusStrip.vue': {},
       '@/components/workspace/WorkspaceContextBar.vue': {},

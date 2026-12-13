@@ -26,7 +26,7 @@
 - `scene_visual_version`：场景视觉版本（只保留固定空间与固有色，不保存光照或临时物件状态；结构化字段均为 `JSONType`）。
 - `reference_subject`：场景与物品的参考对象目录。
 - `visual_asset`：独立参考原图资产与元数据（类别、用途、适用范围、`object_id`、SHA256、审批状态等）。
-- `reference_visual_profile`：参考图缓存的英文视觉摘要（`data` 列为 `JSONType`）。
+- `reference_visual_profile`：参考图缓存的视觉摘要（含 `output_language` 与 `data` 列；`data` 为 `JSONType`，历史行迁移默认 `en`）。
 - `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图单次/批量生成任务、逐次执行记录与候选原图（`reference_image.object_id` 非空；已迁移至 `background_job`，不再保存 `heartbeat_at`）。
 
 ### 生图准备（ImageSpec）
@@ -48,7 +48,7 @@
 ### 全局配置
 - `llm_config`：多组 LLM API 配置（含 `model_names`、`default_model`、`api_key` 及 `model_system_prompts` / `model_system_prompt_defaults`）。
 - `jev_config`：独立的 Jev 决策服务连接、Key、开关与自动放行阈值配置。
-- `app_settings`：全局并发数、`system_prompts`（任务提示词覆盖）、`script_review_rules`（可配置脚本审查规则覆盖）。
+- `app_settings`：全局并发数、`ai_output_language`（默认 `follow_ui`，支持 `follow_ui` / `zh` / `en`）、`system_prompts`（任务提示词覆盖）、`script_review_rules`（可配置脚本审查规则覆盖）。
 
 ## 2. 方言隔离、可移植类型、命名约定与外键策略
 
@@ -66,7 +66,7 @@
 
 应用启动调用 `init_db()` 时，会通过 [`backend/migrations/bootstrap.py`](../backend/migrations/bootstrap.py) 自动执行 `alembic upgrade head`。
 
-**`backend/migrations/versions/0001_initial.py` 已随架构重构收尾冻结为初始基线，禁止再直接修改该文件。** 后续所有表结构变更均恢复“每次变更新增一个增量迁移”的规范。
+**`backend/migrations/versions/0001_initial.py` 已随架构重构收尾冻结为初始基线，禁止再直接修改该文件。** 后续表结构变更统一按顺序新增增量迁移脚本（当前已包含 `0002_gemini_provider_enum`、`0003_ai_output_language`）。
 
 ### 改动表结构时的必做步骤
 

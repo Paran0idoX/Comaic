@@ -55,6 +55,7 @@ def generate_single_page_script(
     """单事务校验、冻结快照并提交单页脚本生成后台 Job，立即返回 202。"""
 
     service = ScriptService(ComicRepository(db_session))
+    locale = request_locale(http_request)
     try:
         task, job = service.submit_single_page_script_task(
             project_id=request.project_id,
@@ -62,13 +63,15 @@ def generate_single_page_script(
             total_pages=request.total_pages,
             outline_version_id=request.outline_version_id,
             user_requirement=request.user_requirement,
+            output_language=request.output_language,
+            ui_locale=locale,
         )
         result = ScriptTaskJobResponse(
             job=job_to_response(job),
             task=task_to_response(task),
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
 
@@ -87,19 +90,22 @@ def start_batch_script_generation(
     """单事务校验、冻结快照并提交批量分页脚本生成后台 Job，立即返回 202。"""
 
     service = ScriptService(ComicRepository(db_session))
+    locale = request_locale(http_request)
     try:
         task, job = service.submit_batch_script_task(
             project_id=request.project_id,
             total_pages=request.total_pages,
             outline_version_id=request.outline_version_id,
             user_requirement=request.user_requirement,
+            output_language=request.output_language,
+            ui_locale=locale,
         )
         result = ScriptTaskJobResponse(
             job=job_to_response(job),
             task=task_to_response(task),
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
 
@@ -119,17 +125,20 @@ def continue_script_generation(
     """单事务校验并续跑未完成的批量或单页脚本任务，立即返回 202。"""
 
     service = ScriptService(ComicRepository(db_session))
+    locale = request_locale(http_request)
     try:
         task, job = service.submit_continue_script_task(
             task_id=task_id,
             user_requirement=request.user_requirement,
+            output_language=request.output_language,
+            ui_locale=locale,
         )
         result = ScriptTaskJobResponse(
             job=job_to_response(job),
             task=task_to_response(task),
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
 
@@ -149,17 +158,20 @@ def review_script_pages(
     """单事务校验并提交已有脚本复审后台 Job；与生成任务共享 target active_key 互斥。"""
 
     service = ScriptService(ComicRepository(db_session))
+    locale = request_locale(http_request)
     try:
         task, job = service.submit_review_script_pages(
             task_id=task_id,
             page_nos=request.page_nos,
+            output_language=request.output_language,
+            ui_locale=locale,
         )
         result = ScriptTaskJobResponse(
             job=job_to_response(job),
             task=task_to_response(task),
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
 

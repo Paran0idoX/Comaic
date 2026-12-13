@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
+    AIOutputLanguage,
     ApprovalStatus,
     CharacterVisualType,
     GenerationRunStatus,
@@ -15,6 +16,7 @@ from backend.models.enums import (
     ImageGenerationProvider,
     ImagePromptType,
     ReferenceSourceMode,
+    ResolvedOutputLanguage,
     VisualAssetRole,
     VisualEntityType,
 )
@@ -82,6 +84,7 @@ class ReferencePromptPreviewRequest(BaseModel):
     canvas_asset_id: int | None = Field(default=None, gt=0)
     sizes: dict[str, dict[str, StrictInt]] = Field(default_factory=dict)
     refresh_visual_profiles: bool = False
+    output_language: AIOutputLanguage | None = None
 
     @model_validator(mode="after")
     def validate_selection(self):
@@ -103,6 +106,7 @@ class ReferencePromptBatchPreviewRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     items: list[ReferencePromptPreviewRequest] = Field(min_length=1, max_length=100)
+    output_language: AIOutputLanguage | None = None
 
     @model_validator(mode="after")
     def distinct_slots(self):
@@ -120,6 +124,7 @@ class CreateReferenceBatchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     items: list[CreateReferenceTaskRequest] = Field(min_length=1, max_length=100)
+    output_language: AIOutputLanguage | None = None
 
 
 class ReferencePromptPreviewResponse(BaseModel):
@@ -131,6 +136,7 @@ class ReferencePromptPreviewResponse(BaseModel):
     subject_name: str
     tool_preset_id: int
     prompt_type: str
+    output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH
     selected_roles: list[VisualAssetRole]
     source_asset_ids: list[int]
     canvas_asset_id: int | None = None

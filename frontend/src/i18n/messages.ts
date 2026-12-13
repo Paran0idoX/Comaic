@@ -279,9 +279,9 @@ export const messages = {
     },
     ux: {
       informationFor: '{label}说明', hideConfiguration: '收起配置',
-      promptLanguage: '最终提示词语言',
+      promptLanguage: 'AI 输出语言',
       promptLanguages: { original: '保持原文', zh: '中文', en: '英文' },
-      promptLanguageHelp: '同时设置三种格式的正向和负向提示词语言。保持原文可能含多种语言；已提交任务不变。',
+      promptLanguageHelp: '指定本次准备时镜头规划、生图模板与最终正负提示词的输出语言；已提交任务不变。',
       "advancedSettings": "高级设置",
       "moreActions": "更多操作",
       "notStarted": "尚未开始",
@@ -301,6 +301,23 @@ export const messages = {
       "runningInAnotherProject": "其他项目的任务正在生成，可在任务中心查看。",
       "createProjectHint": "请在顶部选择项目，或点击“管理项目…”新建。"
 },
+    aiOutputLanguage: {
+      label: 'AI 输出语言',
+      cardTitle: 'AI 文本输出语言',
+      defaultLabel: '全局默认输出语言',
+      defaultHelp: '控制所有 AI 文本生成环节的默认语言（含大纲、角色、脚本、审查、参考图摘要与生图提示词）；每次运行前仍可单独覆盖。',
+      runHelp: '仅影响本次运行的 AI 文本输出；留作“跟随全局默认”则使用系统设置中的语言。',
+      saveAction: '保存语言设置',
+      saved: '全局默认 AI 输出语言已保存',
+      useGlobalDefault: '全局默认（{current}）',
+      followUiWithCurrent: '跟随界面语言（{current}）',
+      names: { zh: '中文', en: 'English' },
+      options: {
+        follow_ui: '跟随界面语言',
+        zh: '中文',
+        en: 'English',
+      },
+    },
     app: {
       productName: 'Comaic',
       productSubtitle: 'AI 漫画工作台',
@@ -2414,9 +2431,9 @@ export const messages = {
     },
     ux: {
       informationFor: 'About {label}', hideConfiguration: 'Hide settings',
-      promptLanguage: 'Final prompt language',
+      promptLanguage: 'AI output language',
       promptLanguages: { original: 'Keep original', zh: 'Chinese', en: 'English' },
-      promptLanguageHelp: 'Sets the positive and negative prompt language for all three formats. Original text may mix languages. Submitted tasks keep their original prompts.',
+      promptLanguageHelp: 'Controls shot planning, compiler templates, and all final prompt components for this run. Submitted tasks keep their frozen prompts.',
       "advancedSettings": "Advanced Settings",
       "moreActions": "More Actions",
       "notStarted": "Not Started",
@@ -2436,6 +2453,23 @@ export const messages = {
       "runningInAnotherProject": "A task in another project is running. View it in Background Tasks.",
       "createProjectHint": "Select a project at the top, or click “Manage Projects…” to create one."
 },
+    aiOutputLanguage: {
+      label: 'AI output language',
+      cardTitle: 'AI Text Output Language',
+      defaultLabel: 'Global default output language',
+      defaultHelp: 'Sets the default language for all AI text outputs (outline, characters, scripts, reviews, reference summaries, and image prompts). You can still override it before each run.',
+      runHelp: 'Applies only to this run; leave on global default to inherit the system setting.',
+      saveAction: 'Save Language',
+      saved: 'Default AI output language saved',
+      useGlobalDefault: 'Global default ({current})',
+      followUiWithCurrent: 'Follow UI language ({current})',
+      names: { zh: 'Chinese', en: 'English' },
+      options: {
+        follow_ui: 'Follow UI language',
+        zh: '中文',
+        en: 'English',
+      },
+    },
     app: {
       productName: 'Comaic',
       productSubtitle: 'AI Comics Workspace',

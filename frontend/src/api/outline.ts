@@ -1,6 +1,7 @@
 import type { ApiError } from './errors'
 import { request } from './http'
 import type { BackgroundJob } from './jobs'
+import type { AIOutputLanguage } from './settings'
 import { parseSseJsonData, ssePayloadToApiError, streamSse } from './sse'
 
 export type OutlineVersion = {
@@ -47,6 +48,7 @@ export type OutlineMessage = {
 export type StreamOutlineChatOptions = {
   threadId: string
   message: string
+  outputLanguage?: AIOutputLanguage | null
   signal?: AbortSignal
   onToken: (text: string) => void
   onOutline?: (outline: OutlineVersion) => void
@@ -70,6 +72,7 @@ export const confirmOutlineVersion = (versionId: number): Promise<OutlineVersion
 export const streamOutlineChat = async ({
   threadId,
   message,
+  outputLanguage,
   signal,
   onToken,
   onOutline,
@@ -77,13 +80,17 @@ export const streamOutlineChat = async ({
   onDone,
   onError,
 }: StreamOutlineChatOptions): Promise<void> => {
+  const body: Record<string, unknown> = {
+    thread_id: threadId,
+    message,
+  }
+  if (outputLanguage) {
+    body.output_language = outputLanguage
+  }
   await streamSse({
     url: '/api/outline/chat/stream',
     method: 'POST',
-    body: {
-      thread_id: threadId,
-      message,
-    },
+    body,
     signal,
     onEvent: (frame) => {
       const payload = parseSseJsonData<Record<string, unknown>>(frame)

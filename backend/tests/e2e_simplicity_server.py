@@ -215,7 +215,7 @@ def state():
                           for page in repo.list_script_task_pages(FIXTURE["task_id"])],
                 "specs": [{"id": spec.id, "page_id": spec.page_id, "type": spec.prompt_type.value,
                            "shot_plan_id": spec.shot_plan_id,
-                           "language": (spec.spec or {}).get("prompt_language", "original")}
+                           "language": (spec.spec or {}).get("prompt_language", "zh")}
                           for spec in db.scalars(select(ImageSpec).order_by(ImageSpec.id))],
                 "batches": [{"id": batch.id, "status": batch.status.value,
                              "snapshot": batch.input_snapshot or {}}

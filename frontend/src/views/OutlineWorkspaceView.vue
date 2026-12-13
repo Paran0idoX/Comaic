@@ -14,7 +14,7 @@ import {
   type OutlineVersion,
 } from '@/api/outline'
 import type { Project } from '@/api/projects'
-import { listLLMConfigs } from '@/api/settings'
+import { listLLMConfigs, type AIOutputLanguageOverride } from '@/api/settings'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import ConversationPanel, {
@@ -52,6 +52,7 @@ const { selectedProjectId, projects, loadingProjects } = storeToRefs(projectCont
 const loading = ref(false)
 const streaming = ref(false)
 const confirming = ref(false)
+const outputLanguage = ref<AIOutputLanguageOverride>(null)
 const pausingSnapshot = ref(false)
 const llmConfigMissing = ref(false)
 const projectManagerVisible = ref(false)
@@ -443,6 +444,7 @@ const sendMessage = async (content: string) => {
     await streamOutlineChat({
       threadId: conversationThread,
       message: content,
+      outputLanguage: outputLanguage.value,
       signal: controller.signal,
       onToken: (text) => {
         if (!isCurrentConversation() || controller.signal.aborted) return
@@ -674,6 +676,7 @@ watch(routeProjectId, (nextProjectId) => {
       >
         <div class="outline-workspace__chat-col">
           <ConversationPanel
+            v-model:output-language="outputLanguage"
             :messages="messages"
             :thread-id="threadId"
             :loading="loading"

@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from backend.models.enums import AIOutputLanguage
+
 
 class CreateOutlineSessionRequest(BaseModel):
     """创建大纲会话的请求体。"""
@@ -70,3 +72,4 @@ class OutlineChatStreamRequest(BaseModel):
 
     thread_id: str = Field(min_length=1)
     message: str = Field(min_length=1)
+    output_language: AIOutputLanguage | None = None

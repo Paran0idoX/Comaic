@@ -119,7 +119,7 @@ class ScriptRuleAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     rule_id: str
     decision: ScriptReviewDecision = Field(description="满足且足以判断为 pass；明确违规为 blocked；必要材料不足为 uncertain。")
-    reason: str = Field(min_length=1, max_length=300, description="中文简短最终说明，仅依据当前规则和事实。")
+    reason: str = Field(min_length=1, max_length=300, description="简短最终说明，遵循本次输出语言协议，仅依据当前规则和事实。")
     evidence: list[ScriptReviewEvidence] = Field(default_factory=list, description="blocked 必须引用可验证原文，至少一项来自当前待审页；其它结论可为空。")
     revision_suggestions: list[str] = Field(default_factory=list, description="blocked 时给出最小修订；pass/uncertain 时必须为空。")
 

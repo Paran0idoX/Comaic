@@ -86,7 +86,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         connection.execute(job_insert, (None, "succeeded", timestamp, timestamp))
         connection.execute(job_insert, (None, "suspended", timestamp, timestamp))
 
-    assert revision == "0001_initial"
+    assert revision == "0003_ai_output_language"
     assert {
         "stored_object",
         "background_job",
@@ -109,7 +109,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "continuity_event",
         "visual_state_snapshot",
     }.isdisjoint(tables)
-    assert {"project_id", "kind", "owner_id", "source_hash", "format_version", "revision", "data"} <= profile_columns
+    assert {"project_id", "kind", "owner_id", "source_hash", "output_language", "format_version", "revision", "data"} <= profile_columns
 
     _run_python(
         "from alembic import command; from alembic.config import Config; "

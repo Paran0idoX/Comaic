@@ -5,15 +5,19 @@ from langchain_core.messages import HumanMessage
 from backend.agents.agent_factory import create_structured_agent
 from backend.agents.structured_output import ainvoke_structured_with_retries
 from backend.agents.visual_agent_models import ShotPlanResponse, PromptLanguageResponse
-from backend.models.enums import PromptLanguage
+from backend.models.enums import ResolvedOutputLanguage
 from backend.utils.json_utils import canonical_json
+from backend.utils.output_language import (
+    append_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 
 
 class ShotPlannerAgent:
     """规划当前页镜头、动作和可见局部状态，不改写固定视觉设定。"""
 
-    VERSION = "8"
+    VERSION = "9"
 
     def __init__(
         self,
@@ -23,10 +27,17 @@ class ShotPlannerAgent:
         system_prompt: str | None = None,
         language_system_prompt: str | None = None,
         max_structured_retries: int = 3,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         self.llm = llm if llm is not None else self._build_llm(llm_config)
+        self.output_language = coerce_resolved_output_language(output_language)
         self.max_structured_retries = max_structured_retries
-        self.prompt = system_prompt or PromptLoader.load_system("shot_planner_prompt.md")
+        base_prompt = system_prompt or PromptLoader.load_system("shot_planner_prompt.md")
+        self.prompt = append_output_language_protocol(
+            base_prompt,
+            language=self.output_language,
+            scope="shot_planner",
+        )
         self.language_prompt = language_system_prompt or PromptLoader.load_system("image_spec_language_prompt.md")
         self.reference_protocol = PromptLoader.load("shot_planner_reference_protocol.md")
         self._agent = create_structured_agent(
@@ -145,8 +156,13 @@ class ShotPlannerAgent:
             plan["warnings"] = []
         return plan
 
-    async def translate_prompt_components(self, components: dict[str, str], language: PromptLanguage) -> dict[str, str]:
+    async def translate_prompt_components(
+        self,
+        components: dict[str, str],
+        language: ResolvedOutputLanguage | str,
+    ) -> dict[str, str]:
         """沿用当前模型转换最终文本，不改动镜头、绑定或原始视觉事实。"""
+        resolved = coerce_resolved_output_language(language)
         agent = create_structured_agent(
             model=self.llm,
             system_prompt=self.language_prompt,
@@ -160,7 +176,7 @@ class ShotPlannerAgent:
 
         response = await ainvoke_structured_with_retries(
             agent=agent,
-            messages=[HumanMessage(content=canonical_json({"output_language": language.value, "components": components}))],
+            messages=[HumanMessage(content=canonical_json({"output_language": resolved.value, "components": components}))],
             response_model=PromptLanguageResponse,
             operation="image_spec_prompt_language",
             max_retries=self.max_structured_retries,

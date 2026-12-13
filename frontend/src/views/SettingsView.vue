@@ -31,6 +31,7 @@ import {
   testLLMConfig,
   updateAppSettings,
   updateLLMConfig,
+  type AIOutputLanguage,
   type LLMConfig,
   type LLMProvider,
   type LLMProviderOption,
@@ -48,15 +49,18 @@ import {
 } from '@/components/settings/settingsUi'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+import { useAppSettingsStore } from '@/stores/appSettings'
 import { formatLocalDateTime } from '@/utils/datetime'
 
 const { locale, t } = useI18n()
 const route = useRoute()
 const router = useRouter()
+const appSettingsStore = useAppSettingsStore()
 
 const loading = ref(false)
 const saving = ref(false)
 const savingAppSettings = ref(false)
+const savingAiOutputLanguage = ref(false)
 const loadingConsistencySettings = ref(false)
 const savingConsistencySettings = ref(false)
 const testing = ref(false)
@@ -82,9 +86,11 @@ const runtimeDetailsExpanded = ref(false)
 const appSettingsLoaded = ref(false)
 const appSettings = reactive({
   script_section_max_concurrency: 10,
+  ai_output_language: 'follow_ui' as AIOutputLanguage,
 })
 const savedAppSettings = reactive({
   script_section_max_concurrency: 10,
+  ai_output_language: 'follow_ui' as AIOutputLanguage,
 })
 
 const recommendedConsistencyThresholds: ConsistencyThresholds = {
@@ -140,6 +146,12 @@ const appSettingsDirty = computed(
     appSettings.script_section_max_concurrency !== savedAppSettings.script_section_max_concurrency,
 )
 
+const aiOutputLanguageDirty = computed(
+  () =>
+    appSettingsLoaded.value &&
+    appSettings.ai_output_language !== savedAppSettings.ai_output_language,
+)
+
 const consistencySettingsDirty = computed(
   () =>
     consistencyLoaded.value &&
@@ -154,7 +166,11 @@ const llmFormDirty = computed(
 
 const unsavedChangeCount = computed(() => {
   if (activeSettingsTab.value === 'api') {
-    return (llmFormDirty.value ? 1 : 0) + (jevConnectionDirty.value ? 1 : 0)
+    return (
+      (llmFormDirty.value ? 1 : 0) +
+      (aiOutputLanguageDirty.value ? 1 : 0) +
+      (jevConnectionDirty.value ? 1 : 0)
+    )
   }
   if (activeSettingsTab.value === 'image-tools') {
     return imageToolDirty.value ? 1 : 0
@@ -271,6 +287,10 @@ const discardAppSettings = () => {
   appSettings.script_section_max_concurrency = savedAppSettings.script_section_max_concurrency
 }
 
+const discardAiOutputLanguage = () => {
+  appSettings.ai_output_language = savedAppSettings.ai_output_language
+}
+
 const discardConsistencySettings = () => {
   try {
     const parsed = JSON.parse(savedConsistencyJson.value) as ConsistencyThresholds
@@ -292,6 +312,7 @@ const resetChildDirtyFlags = () => {
 const discardActiveTabChanges = () => {
   if (activeSettingsTab.value === 'api') {
     discardLlmForm()
+    discardAiOutputLanguage()
     jevConnectionRef.value?.discard()
     return
   }
@@ -338,6 +359,9 @@ const loadConfigs = async () => {
     providerOptions.value = providers
     appSettings.script_section_max_concurrency = appResult.script_section_max_concurrency
     savedAppSettings.script_section_max_concurrency = appResult.script_section_max_concurrency
+    appSettings.ai_output_language = appResult.ai_output_language ?? 'follow_ui'
+    savedAppSettings.ai_output_language = appResult.ai_output_language ?? 'follow_ui'
+    appSettingsStore.syncFromServer(appResult)
     appSettingsLoaded.value = true
     configs.value = result.items
     activeConfigId.value = result.active_config_id
@@ -372,6 +396,7 @@ const saveAppSettings = async (): Promise<boolean> => {
     })
     appSettings.script_section_max_concurrency = result.script_section_max_concurrency
     savedAppSettings.script_section_max_concurrency = result.script_section_max_concurrency
+    appSettingsStore.syncFromServer(result)
     appSettingsLoaded.value = true
     ElMessage.success(t('settings.messages.appSaved'))
     return true
@@ -380,6 +405,26 @@ const saveAppSettings = async (): Promise<boolean> => {
     return false
   } finally {
     savingAppSettings.value = false
+  }
+}
+
+const saveAiOutputLanguage = async (): Promise<boolean> => {
+  savingAiOutputLanguage.value = true
+  try {
+    const result = await updateAppSettings({
+      ai_output_language: appSettings.ai_output_language,
+    })
+    appSettings.ai_output_language = result.ai_output_language ?? 'follow_ui'
+    savedAppSettings.ai_output_language = result.ai_output_language ?? 'follow_ui'
+    appSettingsStore.syncFromServer(result)
+    appSettingsLoaded.value = true
+    ElMessage.success(t('aiOutputLanguage.saved'))
+    return true
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('settings.errors.appSaveFailed')))
+    return false
+  } finally {
+    savingAiOutputLanguage.value = false
   }
 }
 
@@ -901,6 +946,56 @@ onBeforeUnmount(() => {
                   {{ t('settings.actions.save') }}
                 </el-button>
               </div>
+            </footer>
+          </div>
+        </section>
+
+        <section class="sheet ai-language-card" data-testid="settings-ai-output-language-card">
+          <header class="panel-header">
+            <div class="panel-header__copy">
+              <h2>{{ t('aiOutputLanguage.cardTitle') }}</h2>
+            </div>
+          </header>
+          <div class="ai-language-card__body">
+            <el-form label-position="top" class="ai-language-card__form">
+              <el-form-item :label="t('aiOutputLanguage.defaultLabel')">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('aiOutputLanguage.defaultLabel') }}
+                    <InfoTip
+                      :content="t('aiOutputLanguage.defaultHelp')"
+                      :label="t('aiOutputLanguage.defaultLabel')"
+                    />
+                  </span>
+                </template>
+                <el-select
+                  v-model="appSettings.ai_output_language"
+                  :aria-label="t('aiOutputLanguage.defaultLabel')"
+                  data-testid="settings-ai-output-language-select"
+                >
+                  <el-option
+                    value="follow_ui"
+                    :label="
+                      t('aiOutputLanguage.followUiWithCurrent', {
+                        current: t(`aiOutputLanguage.names.${locale === 'en' ? 'en' : 'zh'}`),
+                      })
+                    "
+                  />
+                  <el-option value="zh" :label="t('aiOutputLanguage.options.zh')" />
+                  <el-option value="en" :label="t('aiOutputLanguage.options.en')" />
+                </el-select>
+              </el-form-item>
+            </el-form>
+            <footer class="ai-language-card__footer">
+              <el-button
+                type="primary"
+                :icon="Select"
+                :loading="savingAiOutputLanguage"
+                data-testid="settings-ai-output-language-save"
+                @click="saveAiOutputLanguage"
+              >
+                {{ t('aiOutputLanguage.saveAction') }}
+              </el-button>
             </footer>
           </div>
         </section>
@@ -1598,6 +1693,41 @@ onBeforeUnmount(() => {
 
 .settings-footer > .settings-actions {
   margin-left: auto;
+}
+
+/* AI 文本输出语言全局默认卡片 */
+.ai-language-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.ai-language-card__body {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 18px 24px 20px;
+}
+
+.ai-language-card__form {
+  flex: 1 1 280px;
+  max-width: 360px;
+}
+
+.ai-language-card__form :deep(.el-form-item) {
+  margin-bottom: 0;
+}
+
+.ai-language-card__form :deep(.el-select) {
+  width: 100%;
+}
+
+.ai-language-card__footer {
+  display: flex;
+  align-items: center;
 }
 
 /* 脚本与监督顶部双区合并面板 */

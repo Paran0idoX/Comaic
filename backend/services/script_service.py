@@ -43,11 +43,13 @@ from backend.models.comic import (
     ScriptSection,
 )
 from backend.models.enums import (
+    AIOutputLanguage,
     JobKind,
     JobLane,
     JobTargetType,
     PageScriptReviewStatus,
     PageScriptSource,
+    ResolvedOutputLanguage,
     ScriptReviewSource,
     ScriptReviewStageStatus,
     ScriptGenerationMode,
@@ -62,6 +64,10 @@ from backend.repositories.visual_settings_repository import VisualSettingsReposi
 from backend.services.visual_settings_service import (
     VisualSettingsDraftSummary,
     VisualSettingsService,
+)
+from backend.utils.output_language import (
+    coerce_resolved_output_language,
+    resolve_app_output_language,
 )
 from backend.utils.prompt_loader import PromptLoader
 
@@ -420,8 +426,14 @@ class ScriptService:
             )
         )
 
-    def _freeze_common_job_params(self) -> dict[str, Any]:
-        """在提交事务内冻结规则快照、并发上限与模型配置 ID；严禁把 API Key 写入 params。"""
+    def _freeze_common_job_params(
+        self,
+        *,
+        output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
+        fallback_resolved_language: ResolvedOutputLanguage | None = None,
+    ) -> dict[str, Any]:
+        """在提交事务内冻结规则快照、并发上限、输出语言与模型配置 ID；严禁把 API Key 写入 params。"""
 
         session = getattr(self.repository, "session", None)
         rules_snapshot = get_script_review_rule_snapshot(session=session)
@@ -434,11 +446,37 @@ class ScriptService:
             active_llm = self.repository.get_active_llm_config()
             if active_llm is not None:
                 llm_config_id = active_llm.id
+        if output_language is None and fallback_resolved_language is not None:
+            resolved_language = fallback_resolved_language
+        else:
+            resolved_language = resolve_app_output_language(
+                self.repository,
+                requested=output_language,
+                ui_locale=ui_locale,
+            )
         return {
             "rules_snapshot": [rule.model_dump(mode="json") for rule in rules_snapshot.rules],
             "section_max_concurrency": section_limit,
             "llm_config_id": llm_config_id,
+            "output_language": resolved_language.value,
         }
+
+    def _previous_task_output_language(self, task_id: int) -> ResolvedOutputLanguage | None:
+        """续跑未指定输出语言时，优先沿用该任务最近一次生成 Job 冻结的语言。"""
+
+        session = getattr(self.repository, "session", None)
+        if session is None:
+            return None
+        previous_jobs = JobRepository(session).list_jobs(
+            target_type=JobTargetType.SCRIPT_GENERATION_TASK.value,
+            target_id=task_id,
+            kind=JobKind.SCRIPT_GENERATION,
+            limit=1,
+        )
+        if not previous_jobs:
+            return None
+        raw = (previous_jobs[0].params or {}).get("output_language")
+        return coerce_resolved_output_language(raw) if raw else None
 
     @staticmethod
     def rules_snapshot_from_params(
@@ -478,6 +516,8 @@ class ScriptService:
         total_pages: int,
         outline_version_id: int | None = None,
         user_requirement: str | None = None,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> tuple[ScriptGenerationTask, BackgroundJob]:
         """单事务完成参数校验、冻结快照、创建单页脚本任务并提交后台 llm Job。"""
 
@@ -486,7 +526,10 @@ class ScriptService:
             project_id=project_id,
             outline_version_id=outline_version_id,
         )
-        frozen = self._freeze_common_job_params()
+        frozen = self._freeze_common_job_params(
+            output_language=output_language,
+            ui_locale=ui_locale,
+        )
         task = self.repository.create_script_task(
             project_id=project_id,
             outline_version_id=outline_version.id,
@@ -526,6 +569,8 @@ class ScriptService:
         total_pages: int,
         outline_version_id: int | None = None,
         user_requirement: str | None = None,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> tuple[ScriptGenerationTask, BackgroundJob]:
         """单事务完成参数校验、冻结快照、创建批量脚本任务并提交后台 llm Job。"""
 
@@ -534,7 +579,10 @@ class ScriptService:
             project_id=project_id,
             outline_version_id=outline_version_id,
         )
-        frozen = self._freeze_common_job_params()
+        frozen = self._freeze_common_job_params(
+            output_language=output_language,
+            ui_locale=ui_locale,
+        )
         task = self.repository.create_script_task(
             project_id=project_id,
             outline_version_id=outline_version.id,
@@ -571,6 +619,8 @@ class ScriptService:
         *,
         task_id: int,
         user_requirement: str | None = None,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> tuple[ScriptGenerationTask, BackgroundJob]:
         """单事务校验并续跑未完成的批量或单页脚本任务，同目标活跃任务互斥。"""
 
@@ -591,7 +641,11 @@ class ScriptService:
         if outline_version is None:
             raise ValueError(f"OutlineVersion not found: {task.outline_version_id}")
 
-        frozen = self._freeze_common_job_params()
+        frozen = self._freeze_common_job_params(
+            output_language=output_language,
+            ui_locale=ui_locale,
+            fallback_resolved_language=self._previous_task_output_language(task.id),
+        )
         effective_requirement = (
             user_requirement if user_requirement is not None else (task.user_requirement or "")
         )
@@ -646,6 +700,8 @@ class ScriptService:
         *,
         task_id: int,
         page_nos: list[int] | None = None,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> tuple[ScriptGenerationTask, BackgroundJob]:
         """单事务校验并提交已有脚本复审 Job；与生成任务共享 active_key 互斥且不改任务状态。"""
 
@@ -690,7 +746,10 @@ class ScriptService:
             task_id=task.id,
             page_nos=normalized_requested,
         )
-        frozen = self._freeze_common_job_params()
+        frozen = self._freeze_common_job_params(
+            output_language=output_language,
+            ui_locale=ui_locale,
+        )
         params = {
             **frozen,
             "task_id": task.id,
@@ -1031,6 +1090,9 @@ class ScriptService:
             "rules_snapshot": rules_snapshot,
             "llm_config": self.load_llm_config_for_job(llm_config_id),
             "jev_config": self.load_jev_config_for_job(),
+            "output_language": coerce_resolved_output_language(
+                (params or {}).get("output_language")
+            ),
         }
 
     def prepare_section_generation_works(
@@ -1250,6 +1312,9 @@ class ScriptService:
                 else None
             ),
             "jev_config": self.load_jev_config_for_job(),
+            "output_language": coerce_resolved_output_language(
+                (params or {}).get("output_language")
+            ),
         }
 
     def persist_generated_page(
@@ -1554,12 +1619,24 @@ class ScriptService:
             status=section.status.value,
         )
 
-    async def trial_review_page(self, *, page_id: int, rules_snapshot: ScriptReviewRuleSnapshot) -> dict:
+    async def trial_review_page(
+        self,
+        *,
+        page_id: int,
+        rules_snapshot: ScriptReviewRuleSnapshot,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
+    ) -> dict:
         """读取原任务和实际绑定进行试审，全程不更新任务、页面或审查状态。"""
         from backend.i18n.errors import translate
         import time
 
         started = time.monotonic()
+        resolved_language = resolve_app_output_language(
+            self.repository,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
         page = self.repository.get_page(page_id)
         if page is None:
             raise AppError("script.trial.page_not_found", status_code=404)
@@ -1584,7 +1661,7 @@ class ScriptService:
             self._normalize_single_page(pages=[payload], section=section, page_no=page.page_no)
             self._validate_page_visual_references(pages=[payload], visual_context=visual)
         except ValueError as exc:
-            message = translate("script.trial.structure_invalid", "zh")
+            message = translate("script.trial.structure_invalid", resolved_language.value)
             return {"page_id": page.id, "review": {"page_no": page.page_no, "passed": False,
                 "summary": message, "summary_code": "script.trial.structure_invalid", "revision_suggestions": [str(exc)],
                 "violated_rule_ids": [], "review_source": ScriptReviewSource.STRUCTURAL.value},
@@ -1600,6 +1677,7 @@ class ScriptService:
             rules_snapshot=rules_snapshot,
             include_rule_results=True,
             read_only=True,
+            output_language=resolved_language,
         )
         result = await supervisor.review_section_pages(
             outline=outline.content, current_section=self._section_agent_context(section, visual),

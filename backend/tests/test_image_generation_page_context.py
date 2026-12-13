@@ -33,6 +33,7 @@ from backend.models.enums import (
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
+    ResolvedOutputLanguage,
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
     ScriptSectionStatus,
@@ -517,7 +518,10 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
         )[page1.id]
         shot1.context_hash = real_hash
         shot1.plan_hash = spec_service._shot_plan_source_hash(
-            plan=shot1.plan or {}, planner_preset=None, planner_model=shot1.planner_model
+            plan=shot1.plan or {},
+            planner_preset=None,
+            planner_model=shot1.planner_model,
+            output_language=ResolvedOutputLanguage.ENGLISH,
         )
         hybrid_spec = ImageSpec(
             page_id=page1.id,
@@ -525,7 +529,7 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
             context_hash=real_hash,
             prompt_type=ImagePromptType.HYBRID,
             spec={
-                "prompt_language": "original",
+                "prompt_language": ResolvedOutputLanguage.ENGLISH.value,
                 "reference_plan": {
                     "schema_version": 1,
                     "items": [
@@ -548,6 +552,7 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
                 plan_hash=shot1.plan_hash,
                 prompt_type=ImagePromptType.HYBRID,
                 negative_preset=None,
+                output_language=ResolvedOutputLanguage.ENGLISH,
             ),
             spec_hash="spec-hybrid-1",
             compiler_key="test",

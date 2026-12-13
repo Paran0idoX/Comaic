@@ -1,5 +1,6 @@
 import { request } from './http'
 import type { BackgroundJob } from './jobs'
+import type { AIOutputLanguage } from './settings'
 
 export type SceneConditions = { time_of_day: string; weather: string; lighting: string; atmosphere: string }
 export type PageCharacterBinding = { id: number; name: string; outline_character_id: number | null; outfit_variant_id: number | null }
@@ -122,6 +123,7 @@ export type GenerateSinglePageScriptPayload = {
   total_pages: number
   outline_version_id?: number
   user_requirement?: string
+  output_language?: AIOutputLanguage | null
 }
 
 export type GenerateBatchScriptPayload = {
@@ -129,14 +131,17 @@ export type GenerateBatchScriptPayload = {
   total_pages: number
   outline_version_id?: number
   user_requirement?: string
+  output_language?: AIOutputLanguage | null
 }
 
 export type ContinueBatchScriptPayload = {
   user_requirement?: string
+  output_language?: AIOutputLanguage | null
 }
 
 export type ReviewScriptPagesPayload = {
   page_nos?: number[]
+  output_language?: AIOutputLanguage | null
 }
 
 export type ListProjectScriptTasksOptions = {

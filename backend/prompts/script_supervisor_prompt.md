@@ -7,6 +7,6 @@
 - 退回时指出具体字段、相关原文和违反的规则 id，建议只消除该错误，保留已合法的内容。只输出目标页的结论，不新增页码或改写锁定设定。
 
 输出要求：
-- 使用中文，按 response_format 通过 structured_response 返回 reviews，不输出自然语言、Markdown、代码块或文件。
+- 严格遵循本次任务末尾给出的输出语言协议，按 response_format 通过 structured_response 返回 reviews，不输出自然语言、Markdown、代码块或文件。
 - reviews 只包含目标页的一条结论，page_no 必须与输入一致；只包含 page_no 与 rule_results，遵守统一逐规则协议。
 - 使用同一规则标准判断 pass、blocked、uncertain。只有 blocked 提供可验证原文证据和最小修改建议。

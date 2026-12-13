@@ -170,9 +170,11 @@ def compile_task(
     """单事务同步校验、冻结页面快照并提交后台 llm 通道编译 Job，立即返回 202。"""
 
     service = ImageSpecService(ImageSpecRepository(session))
+    locale = request_locale(request)
     try:
         compilation, job = service.submit_compile_task(
             task_id=task_id,
+            ui_locale=locale,
             **payload.model_dump(),
         )
         result = ImageSpecCompilationJobResponse(
@@ -182,6 +184,6 @@ def compile_task(
             ),
         )
     except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
+        raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result

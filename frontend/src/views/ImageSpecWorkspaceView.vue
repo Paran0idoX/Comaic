@@ -900,7 +900,7 @@ const compile = async () => {
     const { job, task: compilation } = await compileImageSpecs(scriptTaskId, {
       shot_planner_preset_id: shotPresetId.value,
       negative_prompt_preset_id: negativePresetId.value,
-      prompt_language: promptLanguage.value,
+      ...(promptLanguage.value ? { output_language: promptLanguage.value } : {}),
       concurrency: concurrency.value,
       resume_existing: true,
     })

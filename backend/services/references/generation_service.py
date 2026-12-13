@@ -23,6 +23,7 @@ from backend.models.comic import (
     ReferenceImage,
 )
 from backend.models.enums import (
+    AIOutputLanguage,
     ApprovalStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
@@ -34,6 +35,7 @@ from backend.models.enums import (
     ReferenceProfileKind,
     ReferencePurpose,
     ReferenceSourceMode,
+    ResolvedOutputLanguage,
     VisualAssetRole,
     VisualAssetSource,
     VisualEntityType,
@@ -58,6 +60,10 @@ from backend.services.references.catalog import (
     selected_task_roles,
 )
 from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.utils.output_language import (
+    coerce_resolved_output_language,
+    resolve_app_output_language,
+)
 from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.services.renderer_backends import backend_for_preset
 from backend.services.visual_settings_service import VisualSettingsService
@@ -233,6 +239,7 @@ class ReferenceGenerationService:
         canvas_asset_id: int | None,
         profiles: list[dict[str, Any]],
         profile_warnings: list[str],
+        output_language: ResolvedOutputLanguage,
     ) -> dict[str, Any]:
         """把上下文与视觉摘要编译为纯字典预览响应，避免 ORM 对象跨线程传递。"""
         compiled_prompts = self.prompt_compiler.compile(
@@ -240,6 +247,7 @@ class ReferenceGenerationService:
             prompt_type=context["tool"].prompt_type,
             roles=context["roles"],
             identity_from_reference_roles=context["reference_roles"],
+            output_language=output_language,
         )
         return {
             "entity_type": entity_type.value,
@@ -249,6 +257,7 @@ class ReferenceGenerationService:
             "subject_name": context["snapshot"]["name"],
             "tool_preset_id": context["tool"].id,
             "prompt_type": context["tool"].prompt_type.value,
+            "output_language": output_language.value,
             "selected_roles": [role.value for role in context["roles"]],
             "source_asset_ids": [asset.id for asset in context["sources"]],
             "prompts": compiled_prompts,
@@ -273,8 +282,15 @@ class ReferenceGenerationService:
         canvas_asset_id=None,
         sizes=None,
         refresh_visual_profiles=False,
+        output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> dict[str, Any]:
         """短会话阶段一：校验输入并检查视觉摘要缓存；全部命中时直接编译返回，否则返回不可变提炼计划。"""
+        resolved_language = resolve_app_output_language(
+            self.repository.session,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
@@ -299,6 +315,7 @@ class ReferenceGenerationService:
             project_id,
             identities,
             force=refresh_visual_profiles,
+            output_language=resolved_language,
         )
         if not plan["missing"]:
             return {
@@ -312,6 +329,7 @@ class ReferenceGenerationService:
                     canvas_asset_id=canvas_asset_id,
                     profiles=plan["cached"],
                     profile_warnings=plan["warnings"],
+                    output_language=resolved_language,
                 ),
             }
         return {
@@ -337,8 +355,15 @@ class ReferenceGenerationService:
         identities,
         plan,
         extraction,
+        output_language=None,
+        ui_locale=None,
     ) -> dict[str, Any]:
         """短会话阶段三：校验并落库新提炼的视觉摘要，重新读取最新工具绑定后编译返回纯字典预览。"""
+        del output_language, ui_locale
+        resolved_language = coerce_resolved_output_language(
+            plan.get("output_language"),
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
         profile_service = ReferenceVisualProfileService(self.repository.session)
         profiles, profile_warnings = profile_service.commit_prepared(
             project_id,
@@ -368,6 +393,7 @@ class ReferenceGenerationService:
             canvas_asset_id=canvas_asset_id,
             profiles=profiles,
             profile_warnings=profile_warnings,
+            output_language=resolved_language,
         )
 
     async def preview_reference_prompts(
@@ -385,9 +411,16 @@ class ReferenceGenerationService:
         canvas_asset_id=None,
         sizes=None,
         refresh_visual_profiles=False,
+        output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
         _compile=True,
     ):
-        """通用参考图提示词预览：支持人物、服装、场景与物品，并缓存英文视觉摘要。"""
+        """通用参考图提示词预览：支持人物、服装、场景与物品，并缓存目标语言视觉摘要。"""
+        resolved_language = resolve_app_output_language(
+            self.repository.session,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
@@ -414,6 +447,7 @@ class ReferenceGenerationService:
             project_id,
             identities,
             force=refresh_visual_profiles,
+            output_language=resolved_language,
         )
         # 模型调用释放事务后重新读取工具和绑定，避免使用提炼期间改变的配置。
         refreshed = self.resolve_reference_context(
@@ -434,7 +468,9 @@ class ReferenceGenerationService:
             prompt_type=refreshed["tool"].prompt_type,
             roles=refreshed["roles"],
             identity_from_reference_roles=refreshed["reference_roles"],
+            output_language=resolved_language,
         )
+        refreshed["output_language"] = resolved_language.value
         refreshed["visual_profiles"] = profiles
         refreshed["warnings"].extend(profile_warnings)
         return refreshed
@@ -445,8 +481,10 @@ class ReferenceGenerationService:
         project_id: int,
         items: list[dict[str, Any]],
         concurrency: int = REFERENCE_PROMPT_BATCH_CONCURRENCY,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> BackgroundJob:
-        """同步校验项目与批次去重约束，在单事务内创建 llm 通道参考图批量提示词准备 Job。"""
+        """同步校验项目与批次去重约束，在单事务内冻结每项输出语言并创建 llm 通道批量提示词准备 Job。"""
         if self.repository.get_project(project_id) is None:
             raise AppError(
                 code="project.not_found",
@@ -456,11 +494,20 @@ class ReferenceGenerationService:
         if not items or len(items) > 100:
             raise AppError("reference.batch_invalid", status_code=422)
         slots: set = set()
+        frozen_items: list[dict[str, Any]] = []
         for item in items:
             selected = reference_selection_slots(**item)
             if slots.intersection(selected):
                 raise AppError("reference.batch_duplicate", status_code=422)
             slots.update(selected)
+            frozen_item = deepcopy(item)
+            resolved_item_language = resolve_app_output_language(
+                self.repository.session,
+                requested=frozen_item.get("output_language") or output_language,
+                ui_locale=ui_locale,
+            )
+            frozen_item["output_language"] = resolved_item_language.value
+            frozen_items.append(frozen_item)
         bounded_concurrency = max(1, min(int(concurrency), REFERENCE_PROMPT_BATCH_CONCURRENCY))
         job_repo = JobRepository(self.repository.session)
         return job_repo.create_job(
@@ -471,7 +518,7 @@ class ReferenceGenerationService:
             target_id=project_id,
             params={
                 "project_id": project_id,
-                "items": deepcopy(items),
+                "items": frozen_items,
                 "concurrency": bounded_concurrency,
             },
             commit=True,
@@ -580,6 +627,8 @@ class ReferenceGenerationService:
         *,
         project_id: int,
         items: list[dict],
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
     ) -> list[tuple[ReferenceGenerationTask, BackgroundJob]]:
         """单事务批量冻结参考图任务并逐一创建后台 Job，任一校验失败全部回滚。"""
 
@@ -595,10 +644,15 @@ class ReferenceGenerationService:
         try:
             pairs: list[tuple[int, int]] = []
             for item in items:
+                item_payload = dict(item)
+                if item_payload.get("output_language") is None and output_language is not None:
+                    item_payload["output_language"] = output_language
+                if ui_locale is not None:
+                    item_payload.setdefault("ui_locale", ui_locale)
                 task = self.create_reference_task(
                     project_id=project_id,
                     commit=False,
-                    **item,
+                    **item_payload,
                 )
                 job = job_repo.create_job(
                     kind=JobKind.REFERENCE_GENERATION,
@@ -628,20 +682,42 @@ class ReferenceGenerationService:
         commit=True,
         visual_profile_refs=None,
         refresh_visual_profiles=False,
+        output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
         **selection,
     ) -> ReferenceGenerationTask:
-        """冻结已审阅的提示词、参考输入与尺寸快照并创建参考图生成任务。"""
+        """冻结已审阅的提示词、输出语言、参考输入与尺寸快照并创建参考图生成任务。"""
         del refresh_visual_profiles
+        explicit_language = (
+            resolve_app_output_language(
+                self.repository.session,
+                requested=output_language,
+                ui_locale=ui_locale,
+            )
+            if (output_language is not None or ui_locale is not None)
+            else None
+        )
         context = self.resolve_reference_context(
             project_id=project_id,
             **selection,
         )
         profile_service = ReferenceVisualProfileService(self.repository.session)
-        context["snapshot"]["visual_profiles"] = profile_service.check_refs(
+        checked_profiles = profile_service.check_refs(
             project_id,
             profile_service.identities(**selection),
             visual_profile_refs,
+            output_language=explicit_language,
         )
+        resolved_language = explicit_language or (
+            coerce_resolved_output_language(
+                checked_profiles[0].get("output_language"),
+                default=ResolvedOutputLanguage.ENGLISH,
+            )
+            if checked_profiles
+            else resolve_app_output_language(self.repository.session)
+        )
+        context["snapshot"]["visual_profiles"] = checked_profiles
+        context["snapshot"]["prompt_language"] = resolved_language.value
         roles = context["roles"]
         if not 1 <= candidate_count <= 4:
             raise AppError("reference_generation.candidate_count_invalid", status_code=422)
@@ -674,6 +750,7 @@ class ReferenceGenerationService:
                 raise AppError("reference.tool_capability_missing", status_code=409)
             items = [self._reference_item(asset, index) for index, asset in enumerate(sources, start=1)]
             spec = {
+                "prompt_language": resolved_language.value,
                 "prompt": normalized[role.value],
                 "render": dict(context["sizes"].get(role.value, {})),
                 "subjects": [],
@@ -738,6 +815,7 @@ class ReferenceGenerationService:
                 project_id,
                 profile_service.identities(**selection),
                 visual_profile_refs,
+                output_language=explicit_language,
             )
             if commit:
                 self.repository.commit()

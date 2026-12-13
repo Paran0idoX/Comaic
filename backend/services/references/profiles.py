@@ -9,6 +9,7 @@ from backend.models.enums import (
     ReferenceFactKind as F,
     ReferenceFactPolarity,
     ReferenceProfileKind as K,
+    ResolvedOutputLanguage,
     VisualAssetRole as R,
     VisualEntityType,
 )
@@ -18,16 +19,40 @@ from backend.repositories.reference_visual_profile_repository import (
     profile_response,
 )
 from backend.utils.json_utils import canonical_json
+from backend.utils.output_language import coerce_resolved_output_language
 
 CHARACTER_VIEWS = {R.IDENTITY_FACE, R.IDENTITY_FULL_BODY, R.IDENTITY_SIDE, R.IDENTITY_BACK}
 OUTFIT_KINDS = {F.CLOTHING, F.WEARABLE, F.COLOR}
 FIXED_SCENE_KINDS = {F.ENVIRONMENT, F.LAYOUT, F.MATERIAL, F.COLOR}
 # 肤色与颈部结构跨脸图/身体图可见，不能与身高、腰臀等完整身形一概拒绝。
 FACE_VISIBLE_BODY_ATTRIBUTES = {"skin_tone", "skin_color", "skin_texture", "neck_shape", "neck_length"}
+PLACEHOLDER_NATURAL_VALUES = {
+    "not specified",
+    "none",
+    "n/a",
+    "unspecified",
+    "未指定",
+    "无",
+    "不适用",
+    "未知",
+}
 
 
-def source_hash(source, *, system_prompt_hash: str | None = None):
-    payload = {"version": PROFILE_FORMAT_VERSION, "source": source}
+def source_hash(
+    source,
+    *,
+    system_prompt_hash: str | None = None,
+    output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
+):
+    resolved_language = coerce_resolved_output_language(
+        output_language,
+        default=ResolvedOutputLanguage.ENGLISH,
+    )
+    payload = {
+        "version": PROFILE_FORMAT_VERSION,
+        "output_language": resolved_language.value,
+        "source": source,
+    }
     if system_prompt_hash is not None:
         payload["system_prompt_hash"] = system_prompt_hash
     return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
@@ -92,7 +117,7 @@ def validate_data(data, source, *, extracted=False):
         for option in fact.options:
             if any(not tag.strip() for tag in option.tags):
                 raise ValueError("Generated visual tags must be nonempty")
-            if option.natural.strip().lower() in {"not specified", "none", "n/a", "unspecified"}:
+            if option.natural.strip().lower() in PLACEHOLDER_NATURAL_VALUES:
                 raise ValueError("Omit unknown visual facts rather than placeholders")
 
 
@@ -234,21 +259,48 @@ class ReferenceVisualProfileService:
             return active_prompt, None
         return active_prompt, hashlib.sha256(active_prompt.encode("utf-8")).hexdigest()
 
-    def _source_hash(self, source, *, system_prompt_hash: str | None = None) -> str:
-        return source_hash(source, system_prompt_hash=system_prompt_hash)
+    def _source_hash(
+        self,
+        source,
+        *,
+        system_prompt_hash: str | None = None,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
+    ) -> str:
+        return source_hash(
+            source,
+            system_prompt_hash=system_prompt_hash,
+            output_language=output_language,
+        )
 
-    def prepare_plan(self, project_id, identities, *, force=False):
-        """在短会话内计算来源哈希、缓存命中与缺失摘要，并冻结只读模型配置与系统提示词快照。"""
+    def prepare_plan(
+        self,
+        project_id,
+        identities,
+        *,
+        force=False,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
+    ):
+        """在短会话内计算来源哈希、缓存命中与缺失摘要，并冻结只读模型配置、语言与系统提示词快照。"""
+        resolved_language = coerce_resolved_output_language(
+            output_language,
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
         system_prompt, prompt_hash = self._extraction_system_prompt()
         sources, cached, missing, revisions, warnings = [], [], [], {}, []
         for kind, owner_id in identities:
             source = self.source(project_id, kind, owner_id)
             sources.append(source)
             record = self.repo.find(project_id, kind, owner_id)
+            expected_hash = self._source_hash(
+                source,
+                system_prompt_hash=prompt_hash,
+                output_language=resolved_language,
+            )
             if (
                 record is not None
                 and not force
-                and record.source_hash == self._source_hash(source, system_prompt_hash=prompt_hash)
+                and record.source_hash == expected_hash
+                and record.output_language == resolved_language
                 and record.format_version == PROFILE_FORMAT_VERSION
             ):
                 cached.append(profile_response(record).model_dump(mode="json"))
@@ -276,6 +328,7 @@ class ReferenceVisualProfileService:
             "llm_config": llm_config,
             "system_prompt": system_prompt,
             "system_prompt_hash": prompt_hash,
+            "output_language": resolved_language.value,
         }
 
     @staticmethod
@@ -285,13 +338,22 @@ class ReferenceVisualProfileService:
         *,
         llm_config=None,
         system_prompt: str | None = None,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
         agent_factory=None,
     ) -> ReferenceVisualExtraction:
         """在当前事件循环异步提炼缺失视觉摘要，执行期间不持有数据库会话。"""
+        resolved_language = coerce_resolved_output_language(
+            output_language,
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
         if agent_factory is None:
             from backend.agents.reference_visual_agent import ReferenceVisualAgent
 
-            factory = lambda: ReferenceVisualAgent(llm_config=llm_config, system_prompt=system_prompt)
+            factory = lambda: ReferenceVisualAgent(
+                llm_config=llm_config,
+                system_prompt=system_prompt,
+                output_language=resolved_language,
+            )
         else:
             factory = agent_factory
         try:
@@ -313,6 +375,10 @@ class ReferenceVisualProfileService:
         revisions = plan["revisions"]
         warnings = list(plan["warnings"])
         planned_prompt_hash = plan.get("system_prompt_hash")
+        resolved_language = coerce_resolved_output_language(
+            plan.get("output_language"),
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
         try:
             self.repo.expire_all()
             _, current_prompt_hash = self._extraction_system_prompt()
@@ -321,12 +387,22 @@ class ReferenceVisualProfileService:
             # 也检查缓存基准修订，防止提炼新造型时依据了旧身份或旧场景。
             for profile in cached:
                 current = self.repo.get(profile["id"])
-                if current is None or current.revision != profile["revision"]:
+                if (
+                    current is None
+                    or current.revision != profile["revision"]
+                    or current.output_language != resolved_language
+                ):
                     raise AppError("reference.profile_conflict", status_code=409)
             for source in sources:
                 current = self.source(project_id, K(source["kind"]), source["owner_id"])
-                if self._source_hash(current, system_prompt_hash=current_prompt_hash) != self._source_hash(
-                    source, system_prompt_hash=planned_prompt_hash
+                if self._source_hash(
+                    current,
+                    system_prompt_hash=current_prompt_hash,
+                    output_language=resolved_language,
+                ) != self._source_hash(
+                    source,
+                    system_prompt_hash=planned_prompt_hash,
+                    output_language=resolved_language,
                 ):
                     raise AppError("reference.profile_stale", status_code=409)
             for profile in result.profiles:
@@ -339,9 +415,14 @@ class ReferenceVisualProfileService:
                     project_id=project_id,
                     kind=profile.kind,
                     owner_id=profile.owner_id,
-                    source_hash=self._source_hash(source, system_prompt_hash=current_prompt_hash),
+                    source_hash=self._source_hash(
+                        source,
+                        system_prompt_hash=current_prompt_hash,
+                        output_language=resolved_language,
+                    ),
                     data=profile.data.model_dump(mode="json"),
                     expected_revision=revisions[(profile.kind, profile.owner_id)],
+                    output_language=resolved_language,
                 )
             self.repo.commit()
         except Exception:
@@ -352,9 +433,21 @@ class ReferenceVisualProfileService:
             for kind, owner_id in identities
         ], warnings
 
-    async def prepare(self, project_id, identities, *, force=False):
+    async def prepare(
+        self,
+        project_id,
+        identities,
+        *,
+        force=False,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
+    ):
         """异步提炼并缓存视觉摘要；外部模型调用前释放只读事务，不嵌套 asyncio.run。"""
-        plan = self.prepare_plan(project_id, identities, force=force)
+        plan = self.prepare_plan(
+            project_id,
+            identities,
+            force=force,
+            output_language=output_language,
+        )
         if not plan["missing"]:
             return plan["cached"], plan["warnings"]
         # 此方法只用于准备预览；创建任务不能调用它，以免回滚半批任务。
@@ -364,27 +457,48 @@ class ReferenceVisualProfileService:
             plan["cached"],
             llm_config=plan["llm_config"],
             system_prompt=plan["system_prompt"],
+            output_language=plan["output_language"],
             agent_factory=self.agent_factory,
         )
         return self.commit_prepared(project_id, identities, plan, result)
 
-    def check_refs(self, project_id, identities, refs):
+    def check_refs(
+        self,
+        project_id,
+        identities,
+        refs,
+        *,
+        output_language: ResolvedOutputLanguage | str | None = None,
+    ):
         """新界面必须使用准确摘要修订，旧手写 Prompt 客户端可不传引用。"""
         if refs is None:
             return []
         _, current_prompt_hash = self._extraction_system_prompt()
         expected = set(identities)
+        expected_language = (
+            coerce_resolved_output_language(output_language, default=ResolvedOutputLanguage.ENGLISH)
+            if output_language is not None
+            else None
+        )
         profiles = []
         for ref in refs:
             record = self.repo.get(ref["id"])
             if record is None or record.project_id != project_id or (record.kind, record.owner_id) not in expected:
+                raise AppError("reference.profile_stale", status_code=409)
+            record_language = record.output_language or ResolvedOutputLanguage.ENGLISH
+            if expected_language is not None and record_language != expected_language:
                 raise AppError("reference.profile_stale", status_code=409)
             source = self.source(project_id, record.kind, record.owner_id)
             if (
                 record.format_version != PROFILE_FORMAT_VERSION
                 or record.revision != ref["revision"]
                 or record.source_hash != ref["source_hash"]
-                or record.source_hash != self._source_hash(source, system_prompt_hash=current_prompt_hash)
+                or record.source_hash
+                != self._source_hash(
+                    source,
+                    system_prompt_hash=current_prompt_hash,
+                    output_language=record_language,
+                )
             ):
                 raise AppError("reference.profile_stale", status_code=409)
             profiles.append(profile_response(record).model_dump(mode="json"))
@@ -397,8 +511,13 @@ class ReferenceVisualProfileService:
         if record is None:
             raise AppError("reference.profile_not_found", status_code=404)
         _, current_prompt_hash = self._extraction_system_prompt()
+        record_language = record.output_language or ResolvedOutputLanguage.ENGLISH
         source = self.source(record.project_id, record.kind, record.owner_id)
-        if record.source_hash != self._source_hash(source, system_prompt_hash=current_prompt_hash):
+        if record.source_hash != self._source_hash(
+            source,
+            system_prompt_hash=current_prompt_hash,
+            output_language=record_language,
+        ):
             raise AppError("reference.profile_stale", status_code=409)
         try:
             validate_data(data, source)
@@ -412,6 +531,7 @@ class ReferenceVisualProfileService:
                 source_hash=record.source_hash,
                 data=data.model_dump(mode="json"),
                 expected_revision=expected_revision,
+                output_language=record_language,
             )
             self.repo.commit()
             return profile_response(saved)

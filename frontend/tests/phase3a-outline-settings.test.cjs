@@ -161,6 +161,7 @@ test('ConversationPanel 距底超过 80px 暂停自动跟底并显示回到底�
     '@element-plus/icons-vue': {},
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
     '@/components/outline/outlineUi': outlineUi,
+    '@/components/workspace/OutputLanguageSelect.vue': {},
   })
 
   const props = vue.reactive({
@@ -729,6 +730,8 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
   let routeUpdateGuard = null
   let mountedHook = null
   let savedConcurrency = 10
+  let savedAiOutputLanguage = 'follow_ui'
+  const syncedAppSettings = []
 
   const comp = compileSfcSetup('views/SettingsView.vue', {
     vue: {
@@ -776,10 +779,21 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
         items: [{ id: 1, name: 'DeepSeek', provider: 'deepseek', base_url: '', model_names: ['deepseek-chat'], default_model: 'deepseek-chat', api_key: 'sk-1', api_key_set: true, is_active: true, updated_at: '2026-12-12T00:00:00Z' }],
       }),
       listLLMProviders: async () => [{ value: 'deepseek', label: 'DeepSeek', requires_base_url: false, model_prefixes: ['deepseek'] }],
-      getAppSettings: async () => ({ script_section_max_concurrency: savedConcurrency }),
+      getAppSettings: async () => ({
+        script_section_max_concurrency: savedConcurrency,
+        ai_output_language: savedAiOutputLanguage,
+      }),
       updateAppSettings: async (payload) => {
-        savedConcurrency = payload.script_section_max_concurrency
-        return { script_section_max_concurrency: savedConcurrency }
+        if (payload.script_section_max_concurrency !== undefined) {
+          savedConcurrency = payload.script_section_max_concurrency
+        }
+        if (payload.ai_output_language !== undefined) {
+          savedAiOutputLanguage = payload.ai_output_language
+        }
+        return {
+          script_section_max_concurrency: savedConcurrency,
+          ai_output_language: savedAiOutputLanguage,
+        }
       },
       createLLMConfig: async () => ({ id: 2 }),
       updateLLMConfig: async () => ({ id: 1 }),
@@ -794,6 +808,11 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     '@/components/settings/SystemPromptManager.vue': {},
     '@/components/settings/settingsUi': settingsUi,
     '@/components/workspace/InfoTip.vue': {},
+    '@/stores/appSettings': {
+      useAppSettingsStore: () => ({
+        syncFromServer: (settings) => { syncedAppSettings.push(settings) },
+      }),
+    },
     '@/composables/useUnsavedGuard': {
       useUnsavedGuard: ({ isDirty }) => ({
         dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
@@ -844,6 +863,16 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     assert.deepEqual(replacements.at(-1), {
       query: { tab: 'api', return_to: '/outline?project_id=3' },
     })
+
+    // API 页签：独立修改 AI 输出语言 -> 仅影响 API 页签脏态，保存不覆盖并发数
+    state.appSettings.ai_output_language = 'en'
+    assert.equal(state.aiOutputLanguageDirty.value, true)
+    assert.equal(state.unsavedChangeCount.value, 1)
+    assert.equal(await state.saveAiOutputLanguage(), true)
+    assert.equal(savedAiOutputLanguage, 'en')
+    assert.equal(savedConcurrency, 6)
+    assert.equal(state.aiOutputLanguageDirty.value, false)
+    assert.equal(syncedAppSettings.at(-1)?.ai_output_language, 'en')
 
     // API 页签：LLM 表单存在未保存修改时点击「激活配置」，只同步列表状态而不覆盖未保存表单
     state.form.name = 'DeepSeek 改名'
@@ -972,6 +1001,7 @@ test('JevSettingsCard 与 ScriptReviewRuleManager 正确跟踪脏态、放弃修
     'vue-i18n': { useI18n: () => ({ t: (k) => k, te: () => true }) },
     '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
     '@/components/workspace/InfoTip.vue': {},
+    '@/components/workspace/OutputLanguageSelect.vue': {},
     '@/api/projects': { listProjects: async () => [] },
     '@/api/scripts': { listProjectScriptTasks: async () => [], listScriptTaskPages: async () => [] },
     '@/api/settings': {

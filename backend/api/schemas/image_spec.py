@@ -5,17 +5,17 @@ from pydantic import BaseModel, Field
 
 from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
+    AIOutputLanguage,
     ImagePromptPresetKind,
     ImagePromptType,
     ImageSpecStaleReason,
-    PromptLanguage,
 )
 
 
 class CompileImageSpecsRequest(BaseModel):
     shot_planner_preset_id: int | None = Field(default=None, gt=0)
     negative_prompt_preset_id: int | None = Field(default=None, gt=0)
-    prompt_language: PromptLanguage = PromptLanguage.ORIGINAL
+    output_language: AIOutputLanguage | None = None
     concurrency: int = Field(default=8, ge=1, le=20)
     resume_existing: bool = True
 

@@ -122,6 +122,7 @@ class ScriptReviewHandler:
             rules_snapshot = plan["rules_snapshot"]
             llm_config = plan["llm_config"]
             jev_config = plan["jev_config"]
+            output_language = plan["output_language"]
             total = len(target_page_nos)
 
             ctx.raise_if_cancelled()
@@ -165,6 +166,7 @@ class ScriptReviewHandler:
                         rules_snapshot=rules_snapshot,
                         decision_slots=slots.decision,
                         llm_slots=slots.llm,
+                        output_language=output_language,
                     )
                     for _ in works
                 ]

@@ -86,10 +86,13 @@ async def test_script_review_rules(
     try:
         rules = ScriptReviewRuleService(ScriptReviewRuleRepository(session))
         snapshot = rules.snapshot(request.rules if request.rules is not None else rules.get_config()["rules"])
+        locale = request_locale(http_request)
         pending = asyncio.create_task(
             ScriptService(ComicRepository(session)).trial_review_page(
                 page_id=request.page_id,
                 rules_snapshot=snapshot,
+                output_language=request.output_language,
+                ui_locale=locale,
             )
         )
 
@@ -259,6 +262,7 @@ def get_app_settings(
         settings = service.get_app_settings()
         return AppSettingsResponse(
             script_section_max_concurrency=settings.script_section_max_concurrency,
+            ai_output_language=settings.ai_output_language,
         )
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
@@ -277,6 +281,7 @@ def update_app_settings(
         settings = service.update_app_settings(**request.model_dump())
         return AppSettingsResponse(
             script_section_max_concurrency=settings.script_section_max_concurrency,
+            ai_output_language=settings.ai_output_language,
         )
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc

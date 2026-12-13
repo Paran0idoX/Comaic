@@ -29,13 +29,19 @@ from backend.models.comic import (
     OutlineVersion,
 )
 from backend.models.enums import (
+    AIOutputLanguage,
     JobKind,
     JobLane,
     JobTargetType,
     OutlineVersionStatus,
+    ResolvedOutputLanguage,
     SessionPurpose,
 )
 from backend.repositories.comic_repository import ComicRepository
+from backend.utils.output_language import (
+    coerce_resolved_output_language,
+    resolve_app_output_language,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -96,8 +102,14 @@ class OutlineService:
                 return version.content
         return versions[-1].content if versions else ""
 
-    def prepare_chat_context(self, *, thread_id: str) -> dict[str, Any]:
-        """同步校验会话并冻结流式对话所需的上下文与模型配置快照，绝不在流式对话期间持有 Session。"""
+    def prepare_chat_context(
+        self,
+        *,
+        thread_id: str,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
+    ) -> dict[str, Any]:
+        """同步校验会话并冻结流式对话所需的上下文、输出语言与模型配置快照，绝不在流式对话期间持有 Session。"""
 
         session = self.repository.get_session_by_thread_id(thread_id)
         if session is None:
@@ -120,6 +132,11 @@ class OutlineService:
         current_outline = self.get_current_outline(session_id=session.id)
         llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=True)
         active_llm = self.repository.get_active_llm_config()
+        resolved_language = resolve_app_output_language(
+            self.repository,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
         return {
             "session_id": session.id,
             "project_id": session.project_id,
@@ -127,6 +144,7 @@ class OutlineService:
             "current_outline": current_outline,
             "llm_config": llm_config,
             "llm_config_id": active_llm.id if active_llm is not None else None,
+            "output_language": resolved_language.value,
         }
 
     def submit_outline_snapshot(
@@ -136,6 +154,7 @@ class OutlineService:
         outline: str,
         user_message: str = "",
         llm_config_id: int | None = None,
+        output_language: ResolvedOutputLanguage | str | None = None,
     ) -> BackgroundJob:
         """单事务提交 llm 通道的 outline_snapshot 后台 Job；参数快照不含 API Key。"""
 
@@ -149,6 +168,11 @@ class OutlineService:
         if resolved_config_id is None:
             active_llm = self.repository.get_active_llm_config()
             resolved_config_id = active_llm.id if active_llm is not None else None
+        resolved_language = (
+            coerce_resolved_output_language(output_language)
+            if output_language is not None
+            else resolve_app_output_language(self.repository)
+        )
 
         job_repo = JobRepository(self.repository.session)
         return job_repo.create_job(
@@ -164,6 +188,7 @@ class OutlineService:
                 "outline": outline,
                 "user_message": user_message,
                 "llm_config_id": resolved_config_id,
+                "output_language": resolved_language.value,
             },
             commit=True,
         )
@@ -176,6 +201,7 @@ class OutlineService:
         outline: str,
         user_message: str,
         llm_config_id: int | None,
+        output_language: str | None = None,
     ) -> BackgroundJob:
         """使用独立短会话提交大纲快照 Job，并分离标量对象供上层序列化。"""
 
@@ -186,6 +212,7 @@ class OutlineService:
                 outline=outline,
                 user_message=user_message,
                 llm_config_id=llm_config_id,
+                output_language=output_language,
             )
             db_session.refresh(job)
             db_session.expunge(job)
@@ -206,6 +233,7 @@ class OutlineService:
         current_outline = str(chat_context["current_outline"])
         llm_config: LLMConfigInput = chat_context["llm_config"]
         llm_config_id: int | None = chat_context.get("llm_config_id")
+        output_language = coerce_resolved_output_language(chat_context.get("output_language"))
 
         enqueued = False
         pending_outline: str | None = None
@@ -222,6 +250,7 @@ class OutlineService:
                     outline=outline_text,
                     user_message=message,
                     llm_config_id=llm_config_id,
+                    output_language=output_language.value,
                 )
                 enqueued = True
                 if runtime is not None:
@@ -229,12 +258,16 @@ class OutlineService:
                 return job
 
         try:
-            async with OutlineAgent(llm_config=llm_config) as agent:
+            async with OutlineAgent(
+                llm_config=llm_config,
+                output_language=output_language,
+            ) as agent:
                 agent_ref = agent
                 async for token in agent.chat(
                     thread_id=thread_id,
                     user_message=message,
                     current_outline=current_outline,
+                    output_language=output_language,
                 ):
                     yield ("token", {"text": token})
                 pending_outline = agent.consume_updated_outline()
@@ -325,11 +358,15 @@ class OutlineService:
         previous_characters: list[dict[str, Any]],
         user_message: str = "",
         llm_config: LLMConfigInput,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ) -> list[dict[str, Any]]:
         """在无数据库事务状态下执行角色分类提取与规范化；模型配置错误保持原错误类型。"""
 
         # 模型配置错误仍由已有错误映射处理，不能伪装成角色分类失败。
-        agent = OutlineCharacterAgent(llm_config=llm_config)
+        agent = OutlineCharacterAgent(
+            llm_config=llm_config,
+            output_language=output_language,
+        )
         try:
             characters = await agent.generate_characters(
                 outline=outline,
@@ -369,6 +406,7 @@ class OutlineService:
         thread_id: str,
         outline: str,
         user_message: str = "",
+        output_language: ResolvedOutputLanguage | str | None = None,
     ) -> OutlineVersion:
         """角色提取通过后才切换活动大纲，失败不留下空角色版本。"""
 
@@ -389,11 +427,17 @@ class OutlineService:
             ]
 
         llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
+        resolved_language = (
+            coerce_resolved_output_language(output_language)
+            if output_language is not None
+            else resolve_app_output_language(self.repository)
+        )
         normalized = await self.extract_outline_characters(
             outline=outline,
             previous_characters=previous_characters,
             user_message=user_message,
             llm_config=llm_config,
+            output_language=resolved_language,
         )
 
         return self.repository.create_outline_version(

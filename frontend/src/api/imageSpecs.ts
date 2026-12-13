@@ -1,5 +1,6 @@
 import { request } from './http'
 import type { BackgroundJob } from './jobs'
+import type { AIOutputLanguage } from './settings'
 
 export type ImagePromptType = 'tag' | 'natural_language' | 'hybrid'
 export type ImageSpecPresetKind = 'shot_planner_system_prompt' | 'negative_prompt'
@@ -67,7 +68,7 @@ export type ImageSpec = {
 }
 
 export type CompileImageSpecsPayload = {
-  prompt_language?: 'original' | 'zh' | 'en'
+  output_language?: AIOutputLanguage | null
   shot_planner_preset_id: number | null
   negative_prompt_preset_id: number | null
   concurrency: number

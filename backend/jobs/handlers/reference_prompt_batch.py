@@ -127,6 +127,7 @@ class ReferencePromptBatchHandler:
                 plan["cached"],
                 llm_config=plan["llm_config"],
                 system_prompt=plan.get("system_prompt"),
+                output_language=plan.get("output_language"),
             ),
             ctx.cancel_token,
             ctx.job_id,

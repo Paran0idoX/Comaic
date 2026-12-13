@@ -19,6 +19,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from backend.db.base import Base
 from backend.db.types import JSONType, enum_column as db_enum_column
 from backend.models.enums import (
+    AIOutputLanguage,
     ApprovalStatus,
     CharacterVisualType,
     ComicPageStatus,
@@ -36,6 +37,7 @@ from backend.models.enums import (
     PageScriptReviewStatus,
     PageScriptSource,
     ReferenceProfileKind,
+    ResolvedOutputLanguage,
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
     ScriptSectionStatus,
@@ -93,6 +95,10 @@ class ReferenceVisualProfile(Base):
     kind: Mapped[ReferenceProfileKind] = enum_column(ReferenceProfileKind)
     owner_id: Mapped[int] = mapped_column(Integer)
     source_hash: Mapped[str] = mapped_column(String(64))
+    output_language: Mapped[ResolvedOutputLanguage] = enum_column(
+        ResolvedOutputLanguage,
+        default=ResolvedOutputLanguage.ENGLISH,
+    )
     format_version: Mapped[int] = mapped_column(Integer, default=1)
     revision: Mapped[int] = mapped_column(Integer, default=1)
     data: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
@@ -250,6 +256,11 @@ class AppSettings(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     # 生成和审查分别使用此上限，各自独立领取名额。
     script_section_max_concurrency: Mapped[int] = mapped_column(Integer, default=10)
+    # 全局默认 AI 文本输出语言；各功能运行前可单独覆盖。
+    ai_output_language: Mapped[AIOutputLanguage] = enum_column(
+        AIOutputLanguage,
+        default=AIOutputLanguage.FOLLOW_UI,
+    )
     # 仅保存任务提示词覆盖，恢复默认时删除对应 key，继续读取仓库 Markdown。
     system_prompts: Mapped[Optional[dict[str, str]]] = mapped_column(JSONType, nullable=True)
     # 空值读取文件默认规则；显式全关闭与未配置分开表达。

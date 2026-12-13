@@ -118,6 +118,8 @@ def stream_outline_chat(
         with session_factory() as db_session:
             chat_context = OutlineService(ComicRepository(db_session)).prepare_chat_context(
                 thread_id=request.thread_id,
+                output_language=request.output_language,
+                ui_locale=locale,
             )
     except Exception as exc:
         raise http_exception(exc, locale) from exc

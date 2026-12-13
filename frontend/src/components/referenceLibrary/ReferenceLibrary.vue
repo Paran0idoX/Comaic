@@ -18,6 +18,7 @@ import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 import { apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
 import type { BackgroundJob } from '@/api/jobs'
+import type { AIOutputLanguageOverride } from '@/api/settings'
 import {
   approveReferenceImage,
   bindSceneReferenceSubject,
@@ -52,6 +53,7 @@ import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
 import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import {
   createFocusThrottle,
   FOCUS_REFRESH_COOLDOWN_MS,
@@ -193,6 +195,7 @@ const generateForm = reactive({
   tool_preset_id: null as number | null,
   roles: ['identity_face'] as ReferenceRole[],
   candidate_count: 2,
+  output_language: null as AIOutputLanguageOverride,
   outfit_variant_id: null as number | null,
   canvas_asset_id: null as number | null,
   scene_scope: 0,
@@ -1231,6 +1234,7 @@ const requestPayload = (): ReferenceRequest | null => {
         : generateForm.source_mode,
     source_asset_ids:
       generateForm.source_mode === 'manual' ? [...generateForm.source_asset_ids] : [],
+    ...(generateForm.output_language ? { output_language: generateForm.output_language } : {}),
   }
 }
 
@@ -1320,6 +1324,7 @@ const openGenerator = (role: ReferenceRole) => {
     roles: [role],
     sizes: Object.fromEntries(roleOptions.value.map((item) => [item, defaultReferenceSize(item)])),
     candidate_count: 2,
+    output_language: null,
     outfit_variant_id: null,
     source_mode: 'auto',
     source_asset_ids: [],
@@ -2332,6 +2337,22 @@ onBeforeUnmount(() => {
               />
             </el-form-item>
           </div>
+
+          <el-form-item :label="t('aiOutputLanguage.label')">
+            <template #label>
+              <span class="field-with-info">
+                {{ t('aiOutputLanguage.label') }}
+                <InfoTip :content="t('aiOutputLanguage.runHelp')" :label="t('aiOutputLanguage.label')" />
+              </span>
+            </template>
+            <OutputLanguageSelect
+              v-model="generateForm.output_language"
+              variant="form"
+              :disabled="promptLoading || submitting"
+              test-id="reference-single-output-language"
+              @change="configurationChanged"
+            />
+          </el-form-item>
 
           <el-form-item :label="t('referenceLibrary.selectedPurposes')">
             <el-checkbox-group v-model="generateForm.roles" @change="rolesChanged">

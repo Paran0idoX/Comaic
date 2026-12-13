@@ -4,26 +4,33 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { OutlineVersion } from '@/api/outline'
+import type { AIOutputLanguageOverride } from '@/api/settings'
+import InfoTip from '@/components/workspace/InfoTip.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 
-/** 点击“批量生成脚本 / 新建脚本任务”时弹出的居中配置弹窗，承接总页数与补充要求并直接发起生成。 */
+/** 点击“批量生成脚本 / 新建脚本任务”时弹出的居中配置弹窗，承接总页数、输出语言与补充要求并直接发起生成。 */
 const props = withDefaults(
   defineProps<{
     visible: boolean
     totalPages: number
     userRequirement: string
+    outputLanguage?: AIOutputLanguageOverride
     selectedOutlineVersion: OutlineVersion | null
     isSelectedOutlineConfirmed: boolean
     canGenerate: boolean
     generatingBatch: boolean
     isReadOnlyLocked: boolean
   }>(),
-  {},
+  {
+    outputLanguage: null,
+  },
 )
 
 const emit = defineEmits<{
   'update:visible': [value: boolean]
   'update:totalPages': [value: number]
   'update:userRequirement': [value: string]
+  'update:outputLanguage': [value: AIOutputLanguageOverride]
   generateBatch: []
   goOutline: []
 }>()
@@ -47,6 +54,11 @@ const localTotalPages = computed({
 const localRequirement = computed({
   get: () => props.userRequirement,
   set: (value: string) => emit('update:userRequirement', value),
+})
+
+const localOutputLanguage = computed<AIOutputLanguageOverride>({
+  get: () => props.outputLanguage ?? null,
+  set: (value) => emit('update:outputLanguage', value),
 })
 </script>
 
@@ -109,6 +121,21 @@ const localRequirement = computed({
             :min="1"
             :max="300"
             :disabled="isReadOnlyLocked"
+          />
+        </el-form-item>
+
+        <el-form-item :label="t('aiOutputLanguage.label')">
+          <template #label>
+            <span class="field-with-info">
+              {{ t('aiOutputLanguage.label') }}
+              <InfoTip :content="t('aiOutputLanguage.runHelp')" :label="t('aiOutputLanguage.label')" />
+            </span>
+          </template>
+          <OutputLanguageSelect
+            v-model="localOutputLanguage"
+            variant="form"
+            :disabled="isReadOnlyLocked"
+            test-id="script-batch-output-language"
           />
         </el-form-item>
 

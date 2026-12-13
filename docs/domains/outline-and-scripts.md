@@ -20,7 +20,9 @@
   - 在同一次结构化调用中区分角色、道具、场景和抽象设定（`OutlineEntityKind`）；只有具有独立身份与形象的故事参与者进入 `outline_character` 基准表（动物、机器人、拟人角色允许）。
   - 历史角色必须重新判断，不能仅凭已有 key 保留；若最近版本合法地不含角色，不得回退更旧版本复活已删除角色。
   - 新大纲必须在角色分类和设定校验通过后才与合法角色一起落库；提取重试耗尽返回 `outline.characters_invalid`，不得切换活动版本或修改历史角色。分类信息只供 Agent 内部使用，不入库、不进入公开 API。
-- **Prompt 文件**：`outline_conversation_prompt.md`、`outline_update_prompt.md`、`outline_finalize_prompt.md`、`outline_snapshot_prompt.md`、`outline_character_prompt.md`（不得硬编码在 Python 中）。
+- **输出语言控制与冻结**：
+  - `POST /api/outline/chat/stream` 接收可选 `output_language`；本轮解析为 `zh` 或 `en` 后，通过 [`backend/prompts/output_language_protocol.json`](../backend/prompts/output_language_protocol.json) 在请求边界为 `OutlineAgent` 与 `OutlineUpdateAgent` 尾部追加输出语言协议（不写入 LangGraph checkpoint），并在触发大纲快照时冻结到 `outline_snapshot` 的 `job.params["output_language"]` 供 `OutlineCharacterAgent` 消费（同时严禁翻译 `character_key` 与枚举值）。
+- **Prompt 文件**：`outline_conversation_prompt.md`、`outline_update_prompt.md`、`outline_finalize_prompt.md`、`outline_snapshot_prompt.md`、`outline_character_prompt.md`、`output_language_protocol.json`（不得硬编码在 Python 中）。
 
 ## 2. 分页脚本编排（Planning / Writer / Supervisor）
 
@@ -78,7 +80,7 @@
   - `Settings → Script review rules` 管理 Writer、Jev 与 LLM 监督共用的全局规则（内置 8 条可改文案/启停/恢复默认，可增删自定义规则），并可为每条规则配置 Jev 上下文类别（页面脚本始终必传；上下文选择仅影响 Jev，Writer 与 LLM 保留全量上下文）。
   - 同次运行所有 worker 共享不可变规则快照；全部规则关闭时跳过语义监督，记录审查来源为 `structural`。
   - 生产复审与只读试审共用逐规则协议：`pass`（有充分证据满足）、`blocked`（明确违规，须附 JSON Pointer、原文引用与最小修订建议）、`uncertain`（信息不足或歧义）。**只有 `blocked` 触发 Writer 修订**，纯文字优化或 `uncertain` 不触发重试。页面脚本 HTTP 响应（`/api/scripts/tasks/{id}/pages`、`/sections`、`/api/projects/{id}/pages`）及审查事件在不新增数据库表的前提下，通过 `ScriptPageResponse.script_review_annotations` 只读透出最近未通过审查的逐规则 `blocked` 批注，人工编辑或新审查通过/结构失败后自动清空。
-  - **全局提示词隔离**：Supervisor 使用独立配置快照，**不注入模型的创意全局提示词**（其可配置任务提示词照常生效）；Writer 与其它生成调用保留全局提示词。
+  - **全局提示词隔离与输出语言协议**：Supervisor 使用独立配置快照，**不注入模型的创意全局提示词**（其可配置任务提示词照常生效）；Writer 与其它生成调用保留全局提示词。批量/单页/续跑/复审及只读试审均支持可选 `output_language` 并冻结在 `job.params` 中（续跑省略该字段时优先沿用原批次上次冻结语言）；`ScriptPlanningAgent`、`PageScriptWriterAgent` 与 `ScriptSupervisorAgent` 统一在尾部注入目标语言协议，严格保留 `scene_key`、`character_keys` 与 `evidence.quote` 原文不翻译，监督回退文案与错误分隔符同步按本次输出语言本地化。
   - **只读试审**：读取未保存的规则表单与已保存的模型配置，不保存规则、不改写页面、不调用 Writer、不改变页面审查状态。
 - **LangSmith Tracing（可选）**：
   - 仅由本地 `.env` 开启（`LANGSMITH_TRACING=true`），与 SQLite 中的 Jev Key 独立；链路结构为 `script_supervisor.review_section → script_supervisor.review_page → jev.evaluate → TypeSafeClassifier`，严禁把 Agent 对象、DB 回调或凭据写入 trace 输入。

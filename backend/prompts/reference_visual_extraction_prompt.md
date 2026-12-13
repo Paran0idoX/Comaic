@@ -2,7 +2,7 @@
 
 只输出 sources 中要求提炼的 kind/owner_id，不改写 cached_profiles。每个 source.fields 是原始字段；输出的 source_field 必须是其中的准确字段名，source_excerpt 必须是该字段中连续的原文片段。一个对象的基准与服装/场景版本可以在同一次调用提炼，但事实仍分别归属。
 
-全部 natural、tags、selection_reason 使用简短英文。不要复述原文长段落。每条事实只描述一个视觉属性或明确排除项。attribute 使用稳定英文属性名（如 hair_style、hair_color、glasses、torso_garment、leg_garment、wall_material、lighting、window_state）；同一属性在基准/版本间必须复用同一个 attribute 和 kind，优先沿用 cached_profiles 的键。只覆盖版本明确规定的对应属性，不能因为某一新配饰删除其它配饰、因为某一地标删除全部建筑。must_keep=true 标记原文明示必须保持的视觉特征。natural 是短句，tags 是短英文视觉标签，不是整句指令。不要填 unspecified、none、N/A，不要编造未知颜色、材质、年龄、服装、发型或物件。原文人名只用于归属，不用关系比较定义外观。
+全部 natural、tags、selection_reason 必须严格遵循本次输出语言协议指定的目标语言，简短准确。不要复述原文长段落。每条事实只描述一个视觉属性或明确排除项。attribute 使用稳定英文属性名（如 hair_style、hair_color、glasses、torso_garment、leg_garment、wall_material、lighting、window_state）；同一属性在基准/版本间必须复用同一个 attribute 和 kind，优先沿用 cached_profiles 的键。只覆盖版本明确规定的对应属性，不能因为某一新配饰删除其它配饰、因为某一地标删除全部建筑。must_keep=true 标记原文明示必须保持的视觉特征。natural 是短句，tags 是简短视觉标签，不是整句指令。不要填 unspecified、none、N/A、未指定、无、不适用，不要编造未知颜色、材质、年龄、服装、发型或物件。原文人名只用于归属，不用关系比较定义外观。
 
 过滤剧情阶段、沉沦/心理/性格变化、身份关系、道德评价、程序化行为、动作过程、某幕表情、语速，以及“仅默认/脚本可覆盖”等说明。保留明确、稳定、画面中可以直接看见的外形；身体相对他人的高矮比较不进入单人图。中性参考图不表达剧情动作。
 

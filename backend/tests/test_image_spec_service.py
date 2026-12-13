@@ -54,6 +54,9 @@ class FakeShotPlannerAgent:
     def __init__(self, **_kwargs):
         pass
 
+    async def translate_prompt_components(self, components, _language):
+        return dict(components)
+
     async def plan(self, *, snapshot, **_kwargs):
         return {
             "camera": {

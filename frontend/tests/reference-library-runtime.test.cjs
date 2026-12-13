@@ -135,6 +135,7 @@ const harness = (query = {}) => {
     vue: { ...vue, onMounted: fn => { lifecycle.mounted = fn }, onBeforeUnmount: fn => { lifecycle.unmounted = fn } },
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/OutputLanguageSelect.vue': {},
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,

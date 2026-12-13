@@ -1,5 +1,6 @@
 import { request } from './http'
 import type { BackgroundJob } from './jobs'
+import type { AIOutputLanguage, ResolvedOutputLanguage } from './settings'
 import type { VisualAsset, VisualAssetRole } from './visualSettings'
 
 export type ReferenceCategory = 'character' | 'scene' | 'prop'
@@ -88,6 +89,7 @@ export type VisualProfile = VisualProfileRef & {
   project_id: number
   kind: 'character' | 'outfit' | 'scene_subject' | 'scene_version' | 'prop_subject'
   owner_id: number
+  output_language?: ResolvedOutputLanguage
   format_version: number
   data: { human: boolean; facts: VisualFact[] }
 }
@@ -123,11 +125,13 @@ export type ReferenceRequest = {
   canvas_asset_id?: number | null
   sizes?: Partial<Record<ReferenceRole, ReferenceSize>>
   refresh_visual_profiles?: boolean
+  output_language?: AIOutputLanguage | null
 }
 
 export type ReferencePromptPreview = {
   visual_profiles?: VisualProfile[]
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
+  output_language?: ResolvedOutputLanguage
   prompts: Partial<Record<ReferenceRole, ReferencePromptPair>>
   source_asset_ids?: number[]
   canvas_asset_id?: number | null
@@ -242,11 +246,20 @@ export const previewReferencePrompts = (projectId: number, payload: ReferenceReq
 export const submitReferencePromptBatch = (
   projectId: number,
   items: ReferenceRequest[],
-): Promise<ReferencePromptBatchSubmission> =>
-  request<ReferencePromptBatchSubmission>(`/api/references/projects/${projectId}/prompt-preview/batch`, {
-    method: 'POST',
-    body: JSON.stringify({ items }),
-  })
+  outputLanguage?: AIOutputLanguage | null,
+): Promise<ReferencePromptBatchSubmission> => {
+  const payload: Record<string, unknown> = { items }
+  if (outputLanguage) {
+    payload.output_language = outputLanguage
+  }
+  return request<ReferencePromptBatchSubmission>(
+    `/api/references/projects/${projectId}/prompt-preview/batch`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
+}
 
 export const updateVisualProfile = (profile: VisualProfile) =>
   request<VisualProfile>(`/api/references/visual-profiles/${profile.id}`, {
@@ -266,12 +279,17 @@ export const createReferenceTask = (
 export const createReferenceBatch = async (
   projectId: number,
   items: ReferenceTaskRequest[],
+  outputLanguage?: AIOutputLanguage | null,
 ): Promise<ReferenceTaskSubmission[]> => {
+  const payload: Record<string, unknown> = { items }
+  if (outputLanguage) {
+    payload.output_language = outputLanguage
+  }
   const result = await request<{ items: ReferenceTaskSubmission[] }>(
     `/api/references/projects/${projectId}/generation-tasks/batch`,
     {
       method: 'POST',
-      body: JSON.stringify({ items }),
+      body: JSON.stringify(payload),
     },
   )
   return result.items

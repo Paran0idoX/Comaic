@@ -9,6 +9,7 @@ import {
   type ImageSpecDrawerSection,
 } from '@/components/imageSpecs/imageSpecUi'
 import InfoTip from '@/components/workspace/InfoTip.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import type { PromptLanguage } from '@/composables/usePromptLanguage'
 
 // 编译配置与提示词规则右侧抽屉：收敛全部准备参数与规则管理，默认让主画布直接展示逐页提示词结果。
@@ -176,18 +177,13 @@ const handleTabKeydown = (event: KeyboardEvent) => {
                 <InfoTip :content="t('ux.promptLanguageHelp')" :label="t('ux.promptLanguage')" />
               </span>
             </template>
-            <el-select
+            <OutputLanguageSelect
               v-model="localPromptLanguage"
+              variant="form"
               :disabled="compiling"
               :aria-label="t('ux.promptLanguage')"
-            >
-              <el-option
-                v-for="value in ['original', 'zh', 'en'] as const"
-                :key="value"
-                :label="t(`ux.promptLanguages.${value}`)"
-                :value="value"
-              />
-            </el-select>
+              test-id="image-spec-output-language"
+            />
           </el-form-item>
 
           <el-form-item :label="t('imageSpecs.shotPlanner')">

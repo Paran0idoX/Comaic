@@ -35,7 +35,8 @@
 核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/references/profiles.py`、`reference_prompt_service.py`、`backend/services/references/prompt_compiler.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
 
 - **流水线**：`source settings → cached visual summary → per-view compilation → manual review → frozen generation`。
-- 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。提炼任务提示词（`SystemPromptKey.REFERENCE_VISUAL_EXTRACTION`，默认模板 `reference_visual_extraction_prompt.md`）已纳入设置页可配置白名单，并在短会话规划阶段冻结传给提炼 Agent。
+- 首次准备按本次冻结的 `output_language`（`zh` / `en`）调用当前 active 语言模型提取视觉摘要并缓存（`reference_visual_profile.output_language` 纳入 `source_hash`，切换语言独立缓存重建，同语言切换视角、工具或尺寸复用缓存摘要）。提炼任务提示词（`SystemPromptKey.REFERENCE_VISUAL_EXTRACTION`，默认模板 `reference_visual_extraction_prompt.md`）已纳入设置页可配置白名单，在短会话规划阶段冻结传给提炼 Agent，并在尾部追加语言协议（保留英文 snake_case `attribute` 与原文 `source_excerpt` 不翻译）。
+- `ReferencePromptCompiler` 与 `_apply_reference_generation_prompt` 配套双语构图与参考输入协议（`reference_visual_framing_zh.json`、`reference_generation_input_protocol_zh.json`）；单项预览、批量准备与单次/批量参考图生成接口均接受可选 `output_language` 并在提交时冻结。
 - 源设定、格式版本或自定义提炼系统提示词变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
 - **异步两阶段预览与后台批处理（`reference_prompt_batch`）**：
   - `ReferenceVisualProfileService` 全链路异步化（无 `asyncio.run(`）：将短会话规划（`prepare_plan`）、无会话异步模型提炼（`extract_profiles`）与短事务落库（`commit_prepared`）解耦。单项预览 `POST /api/references/projects/{id}/prompt-preview` 保持短请求同步返回 `200`。
@@ -75,7 +76,7 @@
   - 组合大纲级 `outline_character`、分段级 `script_character`、任务级 `script_scene`、已批准视觉资产、单页结构化脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
   - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由页面脚本直接表达。
 - **输出语言与显式准备边界**：
-  - 最终提示词输出语言（原文 / 中文 / 英文）只在生图准备中显式选择，显式语言转换每页翻译 4 个正/负向组件一次，三类格式共用，不修改源脚本和设定。
+  - 生图准备通过 `output_language`（`follow_ui` / `zh` / `en`，省略时跟随全局默认）在提交编译时解析并冻结为 `zh` 或 `en`。`ShotPlannerAgent` 直接按冻结语言规划镜头（`output_language` 纳入 `ShotPlan` 缓存 Hash 实现跨语言隔离），`BaseImageSpecCompiler` 使用对应双语模板（`image_spec_compiler_templates.json`、`image_spec_scene_prompts_zh.json`、`image_spec_accessory_prompts_zh.json`），随后每页统一转换一次 4 个正/负向组件并由三类格式共用，不修改源脚本和设定；历史已落库的 `"original"` 规格读取不报错并自动标为过期。
   - 三类 `ImageSpec` 全部成功后，页面状态更新为 `ComicPageStatus.SPEC_READY`。
   - **漫画出图只消费已有且未过期的 ImageSpec**，绝不自动调 LLM 补齐、翻译或重新准备。
 - **逐页来源 Hash 与局部失效**：

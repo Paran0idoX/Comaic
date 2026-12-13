@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, model_validator
 
 from backend.api.schemas.jobs import JobResponse
+from backend.models.enums import AIOutputLanguage
 from backend.models.scene_conditions import SceneConditions
 from backend.models.script_review_rules import ScriptReviewEvidence
 
@@ -15,6 +16,7 @@ class GenerateSinglePageScriptRequest(BaseModel):
     total_pages: int = Field(gt=0)
     outline_version_id: int | None = Field(default=None, gt=0)
     user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class GenerateBatchScriptRequest(BaseModel):
@@ -24,18 +26,21 @@ class GenerateBatchScriptRequest(BaseModel):
     total_pages: int = Field(gt=0)
     outline_version_id: int | None = Field(default=None, gt=0)
     user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class ContinueBatchScriptRequest(BaseModel):
     """继续批量脚本生成请求体。"""
 
     user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class ReviewScriptPagesRequest(BaseModel):
     """复审已落库页面；不传页码时只审查当前未通过页面。"""
 
     page_nos: list[int] | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class PageVisualBindingsRequest(BaseModel):

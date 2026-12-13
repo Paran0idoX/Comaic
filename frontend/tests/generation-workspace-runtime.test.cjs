@@ -26,7 +26,11 @@ const harness = (kind = 'image', query = {}) => {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText
   const local = new Map()
-  global.localStorage = { getItem: (key) => local.get(key) ?? null, setItem: (key, value) => local.set(key, value) }
+  global.localStorage = {
+    getItem: (key) => local.get(key) ?? null,
+    setItem: (key, value) => local.set(key, value),
+    removeItem: (key) => local.delete(key),
+  }
   const route = vue.reactive({ path: kind === 'image' ? '/image-generation' : '/image-specs', query: { project_id: '1', script_task_id: '11', ...query } })
   const selectedProjectId = vue.ref(1)
   const projects = vue.ref([])
@@ -1310,16 +1314,22 @@ test('工作台不提供模式选择，生图请求不携带模式字段', async
 test('生图准备语言按脚本保存，与界面语言独立', () => {
   const h = harness('image')
   try {
+    localStorage.setItem('comaic-prompt-language-13', 'original')
     const first = h.modeModule.exports.usePromptLanguage(vue.ref(11))
     const same = h.modeModule.exports.usePromptLanguage(vue.ref(11))
     const other = h.modeModule.exports.usePromptLanguage(vue.ref(12))
-    assert.equal(first.value, 'original')
+    const legacy = h.modeModule.exports.usePromptLanguage(vue.ref(13))
+    assert.equal(first.value, null)
+    assert.equal(legacy.value, null)
     first.value = 'zh'
     assert.equal(same.value, 'zh')
-    assert.equal(other.value, 'original')
+    assert.equal(other.value, null)
     assert.equal(localStorage.getItem('comaic-prompt-language-11'), 'zh')
     same.value = 'en'
     assert.equal(first.value, 'en')
+    same.value = null
+    assert.equal(first.value, null)
+    assert.equal(localStorage.getItem('comaic-prompt-language-11'), null)
   } finally { h.close() }
 })
 
@@ -1331,6 +1341,7 @@ test('出图仅使用已准备的提示词，不提供语言和准备重试入�
     assert.equal(h.state.retryPreparation, undefined)
     await h.state.generatePage(h.page(11)); await h.flush()
     assert.equal(h.generated[0].payload.prompt_language, undefined)
+    assert.equal(h.generated[0].payload.output_language, undefined)
   } finally { h.close() }
 })
 
@@ -1360,7 +1371,7 @@ test('浏览器禁用存储时提示词语言仍保留；页面刷新清除失�
     await h.lifecycle.mounted(); await h.flush()
     global.localStorage = { getItem: () => { throw Error('disabled') }, setItem: () => { throw Error('disabled') } }
     const language = h.modeModule.exports.usePromptLanguage(vue.ref(90))
-    assert.equal(language.value, 'original')
+    assert.equal(language.value, null)
     language.value = 'en'
     assert.equal(h.modeModule.exports.usePromptLanguage(vue.ref(90)).value, 'en')
     h.state.togglePageSelection(110, true)

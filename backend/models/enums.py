@@ -221,10 +221,17 @@ class ImageGenerationProvider(str, Enum):
     GEMINI_GENERATE_CONTENT = "gemini_generate_content"
 
 
-class PromptLanguage(str, Enum):
-    """最终漫画提示词的输出语言；原文模式兼容现有编译结果。"""
+class AIOutputLanguage(str, Enum):
+    """全局默认及各功能运行前可选的 AI 文本输出语言配置。"""
 
-    ORIGINAL = "original"
+    FOLLOW_UI = "follow_ui"
+    CHINESE = "zh"
+    ENGLISH = "en"
+
+
+class ResolvedOutputLanguage(str, Enum):
+    """请求入口解析并冻结后的确定性 AI 输出语言。"""
+
     CHINESE = "zh"
     ENGLISH = "en"
 

@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.i18n.errors import AppError
 from backend.models.comic import ComicProject, OutfitVariant, ReferenceVisualProfile
 from backend.models.enums import (ReferenceProfileKind as K, VisualAssetRole as R, ApprovalStatus,
-    GenerationTaskStatus, VisualEntityType)
+    GenerationTaskStatus, ResolvedOutputLanguage, VisualEntityType)
 from backend.models.reference_visual import ReferenceVisualData
 from backend.services.references.profiles import ReferenceVisualProfileService, validate_data
 from backend.tests.test_reference_image_service import catalog_fixture, _selection, _face, _image_tool
@@ -153,6 +153,7 @@ def test_failed_extraction_preserves_profile_without_raw_fallback(catalog_fixtur
 def test_create_and_resume_freeze_edits_profiles_and_actual_prompt_without_llm(catalog_fixture, monkeypatch):
     f = catalog_fixture; face = _face(f); tool = _image_tool(f)
     selection = _selection(f, (R.IDENTITY_BACK,), tool_preset_id=tool.id)
+    selection["output_language"] = ResolvedOutputLanguage.ENGLISH
     preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
     prompts = {"identity_back": {"positive": "  手工背面描述\nkeep whitespace  ", "negative": "手工排除"}}
     import backend.agents.reference_visual_agent as agent_module
