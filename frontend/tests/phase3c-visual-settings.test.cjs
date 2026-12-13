@@ -65,8 +65,8 @@ test('visualSettingsUi 解析单层 2 页签与历史别名、构建 O(1) 绑定
   assert.equal(ui.parseVisualSettingsTab('library'), 'bindings')
   assert.equal(ui.parseVisualSettingsTab('assets'), 'references')
   assert.equal(ui.parseVisualSettingsTab(['assignments', 'drafts']), 'bindings')
-  assert.equal(ui.parseVisualSettingsTab('unknown'), 'references')
-  assert.equal(ui.parseVisualSettingsTab(undefined), 'references')
+  assert.equal(ui.parseVisualSettingsTab('unknown'), 'bindings')
+  assert.equal(ui.parseVisualSettingsTab(undefined), 'bindings')
 
   // 角色评测人脸类型归一化（防止空值导致 36px 空白下拉）
   assert.equal(ui.normalizeCharacterVisualType('realistic_human'), 'realistic_human')
@@ -821,6 +821,10 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.equal(viewSrc.includes('ai-gradient-button'), false)
   assert.equal((viewTpl.match(/<el-tabs\b/g) || []).length, 1, 'must flatten to single-layer el-tabs')
   assert.equal((viewTpl.match(/<el-tab-pane\b/g) || []).length, 2, 'must merge into 2 top-level tabs')
+  assert.ok(
+    viewTpl.indexOf('name="bindings"') < viewTpl.indexOf('name="references"'),
+    '造型与场景（bindings）页签须位于参考素材库（references）左侧',
+  )
   assert.equal(viewTpl.includes('.filter('), false, 'bindings/drafts templates must not run O(N*M) .filter()')
   assert.equal(viewTpl.includes('.find('), false, 'bindings/drafts templates must not run O(N*M) .find()')
 
@@ -1178,10 +1182,13 @@ test('复审回归：VisualSettingsWorkspaceView 清空脚本任务兼容 undefi
     assert.equal(state.librarySceneVersions.value.length, 1, '清空任务后应回退展示项目全量场景版本')
     assert.equal(state.outlineCharacterOptions.value[0].visual_type, 'non_human', '清空任务后不得回滚已保存的评测类型')
 
-    // 4. URL 移除 ?tab（如浏览器后退或侧栏直达）时回退默认页签 references；别名重复进入也规范化 URL
-    route.query = { project_id: '1' }
+    // 4. URL 移除 ?tab（如浏览器后退或侧栏直达）时回退默认页签 bindings；?tab=assets 别名仍规范化为 references
+    route.query = { project_id: '1', tab: 'references' }
     await flush()
     assert.equal(state.activeBibleTab.value, 'references')
+    route.query = { project_id: '1' }
+    await flush()
+    assert.equal(state.activeBibleTab.value, 'bindings')
     route.query = { project_id: '1', tab: 'assets' }
     await flush()
     assert.equal(state.activeBibleTab.value, 'references')

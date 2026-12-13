@@ -1113,7 +1113,7 @@ watch(selectedTaskId, (nextValue) => {
 
 watch(activeBibleTab, (tab) => {
   if (route.query.tab === tab) return
-  if (tab === 'references' && route.query.tab === undefined) return
+  if (tab === 'bindings' && route.query.tab === undefined) return
   void router.replace({ query: { ...route.query, tab } })
 })
 
@@ -1196,31 +1196,7 @@ onMounted(async () => {
       <StageStatusStrip :items="readinessItems" />
 
       <el-tabs v-model="activeBibleTab" class="workspace-tabs visual-settings-tabs">
-        <!-- Tab 1：参考素材库（默认首屏） -->
-        <el-tab-pane name="references">
-          <template #label>
-            <el-icon aria-hidden="true"><Picture /></el-icon>
-            <span>{{ t('visualSettings.tabs.references') }}</span>
-          </template>
-          <ReferenceLibrary
-            :project-id="selectedProjectId"
-            :script-task-id="selectedTaskId"
-            :characters="referenceCharacterProps"
-            :outfits="outfits"
-            :current-characters="characters"
-            :scenes="scenes"
-            :scene-versions="sceneVersions"
-            :assets="assets"
-            :tools="generationTools"
-            :approving-outfit-id="approvingOutfitId"
-            @changed="loadProjectData"
-            @task="syncReferenceImageActivity"
-            @bound="handleReferenceSceneBound"
-            @approve-outfit="approveConfig('outfit', $event)"
-          />
-        </el-tab-pane>
-
-        <!-- Tab 2：造型与场景（融合当前任务绑定与就地确认，历史版本管理收进右侧版本库抽屉） -->
+        <!-- Tab 1：造型与场景（默认首屏，融合当前任务绑定与就地确认，历史版本管理收进右侧版本库抽屉） -->
         <el-tab-pane name="bindings">
           <template #label>
             <el-icon aria-hidden="true"><Setting /></el-icon>
@@ -1613,6 +1589,30 @@ onMounted(async () => {
               </el-collapse>
             </section>
           </div>
+        </el-tab-pane>
+
+        <!-- Tab 2：参考素材库 -->
+        <el-tab-pane name="references">
+          <template #label>
+            <el-icon aria-hidden="true"><Picture /></el-icon>
+            <span>{{ t('visualSettings.tabs.references') }}</span>
+          </template>
+          <ReferenceLibrary
+            :project-id="selectedProjectId"
+            :script-task-id="selectedTaskId"
+            :characters="referenceCharacterProps"
+            :outfits="outfits"
+            :current-characters="characters"
+            :scenes="scenes"
+            :scene-versions="sceneVersions"
+            :assets="assets"
+            :tools="generationTools"
+            :approving-outfit-id="approvingOutfitId"
+            @changed="loadProjectData"
+            @task="syncReferenceImageActivity"
+            @bound="handleReferenceSceneBound"
+            @approve-outfit="approveConfig('outfit', $event)"
+          />
         </el-tab-pane>
       </el-tabs>
     </template>
