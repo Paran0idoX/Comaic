@@ -664,7 +664,14 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
 
   const comp = compileSfcSetup('components/layout/AppShell.vue', {
     'vue-i18n': { useI18n: () => ({ locale, t: (k) => k }) },
-    'vue-router': { useRoute: () => route },
+    'vue-router': {
+      useRoute: () => route,
+      useRouter: () => ({
+        beforeEach: () => () => {},
+        afterEach: () => () => {},
+        onError: () => () => {},
+      }),
+    },
     '@/components/layout/SidebarNav.vue': {},
     '@/components/layout/TopBar.vue': {},
     '@/components/layout/shellNavigation': shellNavigation,
@@ -708,6 +715,161 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
     if (originalDocument === undefined) delete global.document
     else global.document = originalDocument
   }
+})
+
+test('AppShell 懒加载路由顶栏进度条仅在跨路径慢切换（>120ms）显示并在卸载时清理钩子', () => {
+  const loader = createSrcLoader()
+  const shellNavigation = loader.load('components/layout/shellNavigation.ts')
+  const workspaceActivity = loader.load('utils/workspaceActivity.ts')
+
+  const originalSetTimeout = globalThis.setTimeout
+  const originalClearTimeout = globalThis.clearTimeout
+  let now = 0
+  let nextTimerId = 1
+  const timers = new Map()
+  const advanceTime = (ms) => {
+    now += ms
+    while (true) {
+      let dueEntry = null
+      for (const entry of timers.values()) {
+        if (entry.dueAt <= now && (dueEntry === null || entry.dueAt < dueEntry.dueAt)) {
+          dueEntry = entry
+        }
+      }
+      if (!dueEntry) break
+      timers.delete(dueEntry.id)
+      dueEntry.fn()
+    }
+  }
+  globalThis.setTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++
+    timers.set(id, { id, fn, dueAt: now + Number(delay) })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id)
+  }
+
+  let beforeEachHook = null
+  let afterEachHook = null
+  let onErrorHook = null
+  let unregisteredCount = 0
+
+  const route = vue.reactive({
+    path: '/outline',
+    fullPath: '/outline?project_id=1',
+    query: { project_id: '1' },
+    meta: { titleKey: 'routeTitles.outline' },
+  })
+
+  const comp = compileSfcSetup('components/layout/AppShell.vue', {
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    'vue-router': {
+      useRoute: () => route,
+      useRouter: () => ({
+        beforeEach: (fn) => {
+          beforeEachHook = fn
+          return () => {
+            unregisteredCount += 1
+          }
+        },
+        afterEach: (fn) => {
+          afterEachHook = fn
+          return () => {
+            unregisteredCount += 1
+          }
+        },
+        onError: (fn) => {
+          onErrorHook = fn
+          return () => {
+            unregisteredCount += 1
+          }
+        },
+      }),
+    },
+    '@/components/layout/SidebarNav.vue': {},
+    '@/components/layout/TopBar.vue': {},
+    '@/components/layout/shellNavigation': shellNavigation,
+    '@/stores/projectContext': {
+      useProjectContextStore: () => ({
+        selectedProjectId: vue.ref(1),
+        setLastScriptTaskId: () => {},
+      }),
+    },
+    '@/utils/workspaceActivity': workspaceActivity,
+  })
+
+  const scope = vue.effectScope()
+  try {
+    const state = scope.run(() => comp.setup({}, { expose() {} }))
+    assert.equal(state.routeBarVisible.value, false)
+
+    // 同路径仅改 query（切项目/切页签）：永不触发顶栏进度条
+    beforeEachHook(
+      { path: '/outline', matched: [{}] },
+      { path: '/outline', matched: [{}] },
+    )
+    advanceTime(500)
+    assert.equal(state.routeBarVisible.value, false)
+    afterEachHook()
+
+    // 首次进入（from.matched 为空）：不触发顶栏进度条
+    beforeEachHook(
+      { path: '/outline', matched: [{}] },
+      { path: '/', matched: [] },
+    )
+    advanceTime(500)
+    assert.equal(state.routeBarVisible.value, false)
+    afterEachHook()
+
+    // 快切（<120ms）：不闪现进度条
+    beforeEachHook(
+      { path: '/scripts', matched: [{}] },
+      { path: '/outline', matched: [{}] },
+    )
+    advanceTime(80)
+    assert.equal(state.routeBarVisible.value, false)
+    afterEachHook()
+    advanceTime(500)
+    assert.equal(state.routeBarVisible.value, false)
+
+    // 慢切（>120ms）：显示进度条、推进并在导航完成后收尾隐藏
+    beforeEachHook(
+      { path: '/visual-settings', matched: [{}] },
+      { path: '/scripts', matched: [{}] },
+    )
+    advanceTime(120)
+    assert.equal(state.routeBarVisible.value, true)
+    assert.equal(state.routeBarScale.value, 0.32)
+    advanceTime(240)
+    assert.equal(state.routeBarScale.value, 0.82)
+    afterEachHook()
+    assert.equal(state.routeBarScale.value, 1)
+    assert.equal(state.routeBarFinishing.value, true)
+    advanceTime(180)
+    assert.equal(state.routeBarVisible.value, false)
+    assert.equal(state.routeBarFinishing.value, false)
+    assert.equal(state.routeBarScale.value, 0)
+
+    // 懒加载异常（onError）：同样安全收尾
+    beforeEachHook(
+      { path: '/image-generation', matched: [{}] },
+      { path: '/visual-settings', matched: [{}] },
+    )
+    advanceTime(130)
+    assert.equal(state.routeBarVisible.value, true)
+    onErrorHook(new Error('chunk failed'))
+    assert.equal(state.routeBarFinishing.value, true)
+    advanceTime(180)
+    assert.equal(state.routeBarVisible.value, false)
+  } finally {
+    scope.stop()
+    globalThis.setTimeout = originalSetTimeout
+    globalThis.clearTimeout = originalClearTimeout
+  }
+
+  assert.equal(unregisteredCount, 3)
+  assert.equal(timers.size, 0)
 })
 
 test('activityCenter.clearFinished 按项目范围只清理目标项目已完成任务，传 null 时清理全部', () => {
@@ -804,23 +966,28 @@ test('Phase 1 外壳与视觉红线结构自检：无 KeepAlive、无 legacy CSS
   const progressSource = fs.readFileSync(path.join(SRC_ROOT, 'components/jobs/JobProgressBar.vue'), 'utf8')
   const mainSource = fs.readFileSync(path.join(SRC_ROOT, 'main.ts'), 'utf8')
 
-  // AppShell 无 KeepAlive，有 skip-link，同步 html lang，移动端抽屉仅在 isMobile 挂载
+  // AppShell 无 KeepAlive，有 skip-link，同步 html lang，移动端抽屉仅在 isMobile 挂载，切页过渡按 route.path 建 key
   assert.doesNotMatch(appShellSource, /<KeepAlive/i)
   assert.match(appShellSource, /class="skip-link"/)
   assert.match(appShellSource, /document\.documentElement\.lang/)
   assert.match(appShellSource, /<el-drawer[\s\S]*?v-if="isMobile"/)
+  assert.match(appShellSource, /<Transition\s+name="workspace-route"\s+mode="out-in"/)
+  assert.match(appShellSource, /:key="currentRoute\.path"/)
+  assert.match(appShellSource, /app-shell__route-bar/)
 
   // element-overrides.css 不破坏全屏对话窗且仅对左右抽屉设置 100dvh
   const overridesSource = fs.readFileSync(path.join(SRC_ROOT, 'assets/styles/element-overrides.css'), 'utf8')
   assert.match(overridesSource, /\.el-dialog:not\(\.is-fullscreen\)/)
   assert.match(overridesSource, /\.el-drawer\.ltr,\s*\.el-drawer\.rtl/)
 
-  // SidebarNav 使用 RouterLink 而非 el-menu，覆盖 01-05 与 settings
+  // SidebarNav 使用 RouterLink 而非 el-menu，覆盖 01-05 与 settings，并包含滑移指示条
   assert.doesNotMatch(sidebarSource, /<el-menu/i)
   assert.match(sidebarSource, /<RouterLink/)
   assert.match(sidebarSource, /\/settings/)
+  assert.match(sidebarSource, /sidebar-nav__active-indicator/)
 
-  // TopBar 承载唯一 h1，移除 local 标签与重复设置按钮，空列表不重复渲染管理项目按钮
+  // TopBar 承载唯一 h1，带轻淡切换过渡，移除 local 标签与重复设置按钮，空列表不重复渲染管理项目按钮
+  assert.match(topBarSource, /<Transition\s+name="topbar-title"\s+mode="out-in"/)
   assert.match(topBarSource, /<h1\b/)
   assert.doesNotMatch(topBarSource, /app\.env/)
   assert.doesNotMatch(topBarSource, /router\.push\('\/settings'\)/)

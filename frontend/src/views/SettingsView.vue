@@ -682,7 +682,8 @@ onBeforeUnmount(() => {
     </nav>
 
     <div class="settings-content">
-      <template v-if="activeSettingsTab === 'api'">
+      <Transition name="settings-panel" mode="out-in">
+        <div v-if="activeSettingsTab === 'api'" key="api" class="settings-panel-group">
         <section
           class="sheet api-workspace"
           :class="{ 'api-workspace--single': configs.length === 0 }"
@@ -909,21 +910,27 @@ onBeforeUnmount(() => {
           mode="connection"
           @dirty-change="jevConnectionDirty = $event"
         />
-      </template>
+        </div>
 
-      <ImageToolManager
-        v-else-if="activeSettingsTab === 'image-tools'"
-        ref="imageToolManagerRef"
-        @dirty-change="imageToolDirty = $event"
-      />
+        <ImageToolManager
+          v-else-if="activeSettingsTab === 'image-tools'"
+          key="image-tools"
+          ref="imageToolManagerRef"
+          @dirty-change="imageToolDirty = $event"
+        />
 
-      <SystemPromptManager
-        v-else-if="activeSettingsTab === 'prompts'"
-        ref="systemPromptManagerRef"
-        @dirty-change="onSystemPromptsDirtyChange"
-      />
+        <SystemPromptManager
+          v-else-if="activeSettingsTab === 'prompts'"
+          key="prompts"
+          ref="systemPromptManagerRef"
+          @dirty-change="onSystemPromptsDirtyChange"
+        />
 
-      <template v-else-if="activeSettingsTab === 'review-rules'">
+        <div
+          v-else-if="activeSettingsTab === 'review-rules'"
+          key="review-rules"
+          class="settings-panel-group"
+        >
         <!-- 合并脚本并发数与 Jev 监督开关至一张单纸面双区面板，消除孤立稀疏大卡与嵌套边框。 -->
         <section class="sheet scripts-runtime-panel">
           <div class="scripts-runtime-panel__concurrency">
@@ -976,9 +983,13 @@ onBeforeUnmount(() => {
           ref="reviewRuleManagerRef"
           @dirty-change="reviewRulesDirty = $event"
         />
-      </template>
+        </div>
 
-      <template v-else-if="activeSettingsTab === 'evaluation'">
+        <div
+          v-else-if="activeSettingsTab === 'evaluation'"
+          key="evaluation"
+          class="settings-panel-group"
+        >
         <!-- 卡片 1，只读本地评测环境，与可编辑阈值彻底解耦。 -->
         <section v-loading="loadingConsistencySettings" class="sheet settings-card">
           <header class="panel-header">
@@ -1230,7 +1241,8 @@ onBeforeUnmount(() => {
             </div>
           </footer>
         </section>
-      </template>
+        </div>
+      </Transition>
     </div>
   </section>
 </template>
@@ -1302,6 +1314,27 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
+}
+
+.settings-panel-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+}
+
+/* 设置页二级页签切换，纯透明度轻淡过渡，零位移、零渐变。 */
+.settings-panel-leave-active {
+  transition: opacity 70ms ease-in;
+}
+
+.settings-panel-enter-active {
+  transition: opacity 110ms ease-out;
+}
+
+.settings-panel-enter-from,
+.settings-panel-leave-to {
+  opacity: 0;
 }
 
 .settings-card {

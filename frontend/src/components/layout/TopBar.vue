@@ -174,7 +174,9 @@ const jobPillCompactCount = computed<number | null>(() => {
         <el-icon aria-hidden="true"><Expand /></el-icon>
       </button>
 
-      <h1 class="top-bar__title">{{ title }}</h1>
+      <Transition name="topbar-title" mode="out-in">
+        <h1 :key="title" class="top-bar__title">{{ title }}</h1>
+      </Transition>
 
       <span
         v-if="isSettingsRoute"
@@ -340,6 +342,32 @@ const jobPillCompactCount = computed<number | null>(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 顶栏标题切换与主视口节奏同步：轻淡微移，不抢占操作注意力。 */
+.topbar-title-leave-active {
+  transition: opacity 60ms ease-in;
+}
+
+.topbar-title-enter-active {
+  transition:
+    opacity 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.topbar-title-enter-from {
+  opacity: 0;
+  transform: translateY(2px);
+}
+
+.topbar-title-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topbar-title-enter-from {
+    transform: none;
+  }
 }
 
 .top-bar__project {

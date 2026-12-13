@@ -10,7 +10,7 @@ import {
   Tickets,
 } from '@element-plus/icons-vue'
 import { storeToRefs } from 'pinia'
-import { computed, type Component } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 
@@ -65,6 +65,85 @@ const stepLocation = (path: string) =>
   buildWorkflowLocation(path, selectedProjectId.value, selectedProjectLastScriptTaskId.value)
 
 const settingsLocation = computed(() => buildSettingsLocation(route.path, route.fullPath))
+
+// 工作流 01–05 共用左侧 3px 渐变指示条：仅在工作流步骤之间切换时滑移，从设置页切回时原地渐显。
+const stepItemRefs = ref<(HTMLElement | null)[]>([])
+const activeStepIndex = computed(() =>
+  workflowSteps.findIndex((step) => isActivePath(step.path)),
+)
+const indicatorTop = ref(11)
+const indicatorHeight = ref(26)
+const indicatorReady = ref(false)
+const indicatorSnapping = ref(false)
+let indicatorFrameId: number | null = null
+
+const setStepItemRef = (el: unknown, index: number) => {
+  stepItemRefs.value[index] = el instanceof HTMLElement ? el : null
+}
+
+const measureActiveIndicator = (index: number) => {
+  if (index < 0) return
+  const itemEl = stepItemRefs.value[index]
+  if (itemEl && itemEl.offsetHeight > 0) {
+    // 激活卡片有 1px 边框且伪元素上下各缩进 6px，此处保持像素级一致。
+    indicatorTop.value = itemEl.offsetTop + 7
+    indicatorHeight.value = Math.max(16, itemEl.offsetHeight - 14)
+    return
+  }
+  indicatorTop.value = 11 + index * 44
+  indicatorHeight.value = 26
+}
+
+const scheduleIndicatorReady = () => {
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+    indicatorReady.value = true
+    indicatorSnapping.value = false
+    return
+  }
+  if (indicatorFrameId !== null) {
+    window.cancelAnimationFrame(indicatorFrameId)
+  }
+  indicatorFrameId = window.requestAnimationFrame(() => {
+    indicatorFrameId = null
+    indicatorReady.value = true
+    indicatorSnapping.value = false
+  })
+}
+
+const indicatorStyle = computed(() => ({
+  transform: `translateY(${indicatorTop.value}px)`,
+  height: `${indicatorHeight.value}px`,
+}))
+
+onMounted(() => {
+  measureActiveIndicator(activeStepIndex.value)
+  scheduleIndicatorReady()
+})
+
+watch(activeStepIndex, async (nextIdx, prevIdx) => {
+  if (nextIdx < 0) return
+  const enteringFromOutside = prevIdx < 0
+  if (enteringFromOutside) {
+    indicatorSnapping.value = true
+  }
+  await nextTick()
+  measureActiveIndicator(nextIdx)
+  if (enteringFromOutside) {
+    scheduleIndicatorReady()
+  }
+})
+
+watch(isCollapsed, async () => {
+  await nextTick()
+  measureActiveIndicator(activeStepIndex.value)
+})
+
+onBeforeUnmount(() => {
+  if (indicatorFrameId !== null && typeof window !== 'undefined') {
+    window.cancelAnimationFrame(indicatorFrameId)
+    indicatorFrameId = null
+  }
+})
 </script>
 
 <template>
@@ -107,31 +186,48 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
       </el-tooltip>
     </div>
 
-    <ol class="sidebar-nav__list">
-      <li v-for="step in workflowSteps" :key="step.path" class="sidebar-nav__item">
-        <el-tooltip
-          :content="`${step.code} ${t(step.labelKey)}`"
-          placement="right"
-          :disabled="!isCollapsed"
-          :show-after="180"
+    <div class="sidebar-nav__list-wrap">
+      <span
+        aria-hidden="true"
+        class="sidebar-nav__active-indicator"
+        :class="{
+          'is-visible': activeStepIndex >= 0,
+          'is-ready': indicatorReady,
+          'is-snapping': indicatorSnapping,
+        }"
+        :style="indicatorStyle"
+      />
+      <ol class="sidebar-nav__list">
+        <li
+          v-for="(step, idx) in workflowSteps"
+          :key="step.path"
+          :ref="(el) => setStepItemRef(el, idx)"
+          class="sidebar-nav__item"
         >
-          <RouterLink
-            :to="stepLocation(step.path)"
-            class="sidebar-nav__link"
-            :class="{ 'is-active': isActivePath(step.path) }"
-            :aria-current="isActivePath(step.path) ? 'page' : undefined"
-            :aria-label="isCollapsed ? `${step.code} ${t(step.labelKey)}` : undefined"
-            @click="emit('navigate')"
+          <el-tooltip
+            :content="`${step.code} ${t(step.labelKey)}`"
+            placement="right"
+            :disabled="!isCollapsed"
+            :show-after="180"
           >
-            <el-icon class="sidebar-nav__icon" aria-hidden="true">
-              <component :is="step.icon" />
-            </el-icon>
-            <span v-if="!isCollapsed" class="sidebar-nav__code tabular">{{ step.code }}</span>
-            <span v-if="!isCollapsed" class="sidebar-nav__label">{{ t(step.labelKey) }}</span>
-          </RouterLink>
-        </el-tooltip>
-      </li>
-    </ol>
+            <RouterLink
+              :to="stepLocation(step.path)"
+              class="sidebar-nav__link"
+              :class="{ 'is-active': isActivePath(step.path) }"
+              :aria-current="isActivePath(step.path) ? 'page' : undefined"
+              :aria-label="isCollapsed ? `${step.code} ${t(step.labelKey)}` : undefined"
+              @click="emit('navigate')"
+            >
+              <el-icon class="sidebar-nav__icon" aria-hidden="true">
+                <component :is="step.icon" />
+              </el-icon>
+              <span v-if="!isCollapsed" class="sidebar-nav__code tabular">{{ step.code }}</span>
+              <span v-if="!isCollapsed" class="sidebar-nav__label">{{ t(step.labelKey) }}</span>
+            </RouterLink>
+          </el-tooltip>
+        </li>
+      </ol>
+    </div>
 
     <div class="sidebar-nav__footer">
       <el-tooltip
@@ -227,6 +323,41 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
   line-height: 1.2;
 }
 
+.sidebar-nav__list-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+/* 工作流 01–05 共用的 3px 品牌渐变指示条（预算内渐变），随选中步骤平滑滑移。 */
+.sidebar-nav__active-indicator {
+  position: absolute;
+  top: 0;
+  left: 1px;
+  z-index: 2;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--c-brand-gradient);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar-nav__active-indicator.is-visible {
+  opacity: 1;
+}
+
+.sidebar-nav__active-indicator.is-ready {
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 160ms ease,
+    opacity 140ms ease;
+}
+
+.sidebar-nav__active-indicator.is-snapping {
+  transition: opacity 140ms ease;
+}
+
 .sidebar-nav__list {
   display: flex;
   flex: 1;
@@ -269,7 +400,7 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
   color: var(--c-ink-primary);
 }
 
-/* 激活导航项：纯白卡片 + 品牌深蓝文字 + 左侧 3px 品牌渐变竖条（预算内渐变）。 */
+/* 激活导航项：纯白卡片 + 品牌深蓝文字；系统设置项因位于页脚独立区域，保留伪元素 3px 竖条。 */
 .sidebar-nav__link.is-active {
   border-color: var(--c-rail-border);
   background: var(--c-surface);
@@ -278,7 +409,7 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
   box-shadow: var(--shadow-sheet);
 }
 
-.sidebar-nav__link.is-active::before {
+.sidebar-nav__footer .sidebar-nav__link.is-active::before {
   content: '';
   position: absolute;
   top: 6px;
