@@ -26,8 +26,11 @@ FIXED_SCENE_KINDS = {F.ENVIRONMENT, F.LAYOUT, F.MATERIAL, F.COLOR}
 FACE_VISIBLE_BODY_ATTRIBUTES = {"skin_tone", "skin_color", "skin_texture", "neck_shape", "neck_length"}
 
 
-def source_hash(source):
-    return hashlib.sha256(canonical_json({"version": PROFILE_FORMAT_VERSION, "source": source}).encode()).hexdigest()
+def source_hash(source, *, system_prompt_hash: str | None = None):
+    payload = {"version": PROFILE_FORMAT_VERSION, "source": source}
+    if system_prompt_hash is not None:
+        payload["system_prompt_hash"] = system_prompt_hash
+    return hashlib.sha256(canonical_json(payload).encode()).hexdigest()
 
 
 def validate_data(data, source, *, extracted=False):
@@ -217,8 +220,26 @@ class ReferenceVisualProfileService:
             items.append((K.SCENE_VERSION, entity_id))
         return items
 
+    def _extraction_system_prompt(self) -> tuple[str, str | None]:
+        """在当前短会话内解析任务提示词；仅自定义覆盖参与来源 Hash，避免默认状态误使历史缓存失效。"""
+        from backend.utils.prompt_loader import PromptLoader
+
+        default_prompt = PromptLoader.load("reference_visual_extraction_prompt.md")
+        active_prompt = PromptLoader.load_system(
+            "reference_visual_extraction_prompt.md",
+            fallback=default_prompt,
+            session=self.repo.session,
+        )
+        if active_prompt == default_prompt:
+            return active_prompt, None
+        return active_prompt, hashlib.sha256(active_prompt.encode("utf-8")).hexdigest()
+
+    def _source_hash(self, source, *, system_prompt_hash: str | None = None) -> str:
+        return source_hash(source, system_prompt_hash=system_prompt_hash)
+
     def prepare_plan(self, project_id, identities, *, force=False):
-        """在短会话内计算来源哈希、缓存命中与缺失摘要，并冻结只读模型配置快照。"""
+        """在短会话内计算来源哈希、缓存命中与缺失摘要，并冻结只读模型配置与系统提示词快照。"""
+        system_prompt, prompt_hash = self._extraction_system_prompt()
         sources, cached, missing, revisions, warnings = [], [], [], {}, []
         for kind, owner_id in identities:
             source = self.source(project_id, kind, owner_id)
@@ -227,7 +248,7 @@ class ReferenceVisualProfileService:
             if (
                 record is not None
                 and not force
-                and record.source_hash == source_hash(source)
+                and record.source_hash == self._source_hash(source, system_prompt_hash=prompt_hash)
                 and record.format_version == PROFILE_FORMAT_VERSION
             ):
                 cached.append(profile_response(record).model_dump(mode="json"))
@@ -253,6 +274,8 @@ class ReferenceVisualProfileService:
             "revisions": revisions,
             "warnings": warnings,
             "llm_config": llm_config,
+            "system_prompt": system_prompt,
+            "system_prompt_hash": prompt_hash,
         }
 
     @staticmethod
@@ -261,13 +284,14 @@ class ReferenceVisualProfileService:
         cached,
         *,
         llm_config=None,
+        system_prompt: str | None = None,
         agent_factory=None,
     ) -> ReferenceVisualExtraction:
         """在当前事件循环异步提炼缺失视觉摘要，执行期间不持有数据库会话。"""
         if agent_factory is None:
             from backend.agents.reference_visual_agent import ReferenceVisualAgent
 
-            factory = lambda: ReferenceVisualAgent(llm_config=llm_config)
+            factory = lambda: ReferenceVisualAgent(llm_config=llm_config, system_prompt=system_prompt)
         else:
             factory = agent_factory
         try:
@@ -288,8 +312,12 @@ class ReferenceVisualProfileService:
         missing = plan["missing"]
         revisions = plan["revisions"]
         warnings = list(plan["warnings"])
+        planned_prompt_hash = plan.get("system_prompt_hash")
         try:
             self.repo.expire_all()
+            _, current_prompt_hash = self._extraction_system_prompt()
+            if current_prompt_hash != planned_prompt_hash:
+                raise AppError("reference.profile_stale", status_code=409)
             # 也检查缓存基准修订，防止提炼新造型时依据了旧身份或旧场景。
             for profile in cached:
                 current = self.repo.get(profile["id"])
@@ -297,7 +325,9 @@ class ReferenceVisualProfileService:
                     raise AppError("reference.profile_conflict", status_code=409)
             for source in sources:
                 current = self.source(project_id, K(source["kind"]), source["owner_id"])
-                if source_hash(current) != source_hash(source):
+                if self._source_hash(current, system_prompt_hash=current_prompt_hash) != self._source_hash(
+                    source, system_prompt_hash=planned_prompt_hash
+                ):
                     raise AppError("reference.profile_stale", status_code=409)
             for profile in result.profiles:
                 source = next(
@@ -309,7 +339,7 @@ class ReferenceVisualProfileService:
                     project_id=project_id,
                     kind=profile.kind,
                     owner_id=profile.owner_id,
-                    source_hash=source_hash(source),
+                    source_hash=self._source_hash(source, system_prompt_hash=current_prompt_hash),
                     data=profile.data.model_dump(mode="json"),
                     expected_revision=revisions[(profile.kind, profile.owner_id)],
                 )
@@ -333,6 +363,7 @@ class ReferenceVisualProfileService:
             plan["missing"],
             plan["cached"],
             llm_config=plan["llm_config"],
+            system_prompt=plan["system_prompt"],
             agent_factory=self.agent_factory,
         )
         return self.commit_prepared(project_id, identities, plan, result)
@@ -341,6 +372,7 @@ class ReferenceVisualProfileService:
         """新界面必须使用准确摘要修订，旧手写 Prompt 客户端可不传引用。"""
         if refs is None:
             return []
+        _, current_prompt_hash = self._extraction_system_prompt()
         expected = set(identities)
         profiles = []
         for ref in refs:
@@ -352,7 +384,7 @@ class ReferenceVisualProfileService:
                 record.format_version != PROFILE_FORMAT_VERSION
                 or record.revision != ref["revision"]
                 or record.source_hash != ref["source_hash"]
-                or record.source_hash != source_hash(source)
+                or record.source_hash != self._source_hash(source, system_prompt_hash=current_prompt_hash)
             ):
                 raise AppError("reference.profile_stale", status_code=409)
             profiles.append(profile_response(record).model_dump(mode="json"))
@@ -364,8 +396,9 @@ class ReferenceVisualProfileService:
         record = self.repo.get(profile_id)
         if record is None:
             raise AppError("reference.profile_not_found", status_code=404)
+        _, current_prompt_hash = self._extraction_system_prompt()
         source = self.source(record.project_id, record.kind, record.owner_id)
-        if record.source_hash != source_hash(source):
+        if record.source_hash != self._source_hash(source, system_prompt_hash=current_prompt_hash):
             raise AppError("reference.profile_stale", status_code=409)
         try:
             validate_data(data, source)

@@ -70,6 +70,7 @@ def test_task_override_restores_live_markdown_and_keeps_other_settings(settings_
     ("script_planning_agent", "ScriptPlanningAgent", SystemPromptKey.SCRIPT_PLANNING),
     ("page_script_writer_agent", "PageScriptWriterAgent", SystemPromptKey.SCRIPT_WRITER),
     ("script_supervisor_agent", "ScriptSupervisorAgent", SystemPromptKey.SCRIPT_SUPERVISOR),
+    ("reference_visual_agent", "ReferenceVisualAgent", SystemPromptKey.REFERENCE_VISUAL_EXTRACTION),
     ("shot_planner_agent", "ShotPlannerAgent", SystemPromptKey.SHOT_PLANNER),
 ])
 def test_agent_constructors_consume_task_settings(settings_db, monkeypatch, module_name, class_name, key):
@@ -164,6 +165,113 @@ def test_global_and_language_settings_change_preparation_sources(settings_db):
 
 
 @pytest.mark.asyncio
+async def test_reference_visual_extraction_prompt_override_affects_agent_and_cache(settings_db, monkeypatch):
+    import backend.agents.reference_visual_agent as visual_agent_module
+    from backend.models.comic import ComicProject, ReferenceSubject, ReferenceVisualProfile
+    from backend.models.enums import ReferenceProfileKind, VisualEntityType
+    from backend.services.references.profiles import ReferenceVisualProfileService, source_hash
+
+    session, service = settings_db
+    project = ComicProject(title="Prompt Test")
+    session.add(project)
+    session.flush()
+    subject = ReferenceSubject(
+        project_id=project.id,
+        entity_type=VisualEntityType.SCENE,
+        key="hall",
+        name="旧礼堂",
+        description="木制长椅与高窗。",
+    )
+    session.add(subject)
+    session.commit()
+
+    profile_service = ReferenceVisualProfileService(session)
+    source = profile_service.source(project.id, ReferenceProfileKind.SCENE_SUBJECT, subject.id)
+    default_hash = source_hash(source)
+    # 预置默认提示词对应的缓存记录
+    session.add(
+        ReferenceVisualProfile(
+            project_id=project.id,
+            kind=ReferenceProfileKind.SCENE_SUBJECT,
+            owner_id=subject.id,
+            source_hash=default_hash,
+            format_version=1,
+            revision=1,
+            data={"human": False, "facts": []},
+        )
+    )
+    session.commit()
+
+    default_plan = profile_service.prepare_plan(
+        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+    )
+    assert default_plan["missing"] == []
+    assert default_plan["system_prompt"] == PromptLoader.load("reference_visual_extraction_prompt.md")
+    assert default_plan["system_prompt_hash"] is None
+
+    service.update_system_prompt(
+        key=SystemPromptKey.REFERENCE_VISUAL_EXTRACTION,
+        content="CUSTOM REFERENCE EXTRACTION PROMPT",
+    )
+    custom_plan = profile_service.prepare_plan(
+        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+    )
+    assert len(custom_plan["missing"]) == 1
+    assert "reference.profile_rebuilt" in custom_plan["warnings"]
+    assert custom_plan["system_prompt"] == "CUSTOM REFERENCE EXTRACTION PROMPT"
+    assert custom_plan["system_prompt_hash"] is not None
+    assert source_hash(source, system_prompt_hash=custom_plan["system_prompt_hash"]) != default_hash
+
+    seen_prompts = []
+
+    class StubAgent:
+        async def ainvoke(self, state, config=None):
+            return {
+                "structured_response": {
+                    "profiles": [
+                        {
+                            "kind": "scene_subject",
+                            "owner_id": subject.id,
+                            "data": {
+                                "human": False,
+                                "facts": [
+                                    {
+                                        "kind": "environment",
+                                        "attribute": "benches",
+                                        "polarity": "required",
+                                        "views": ["scene_master"],
+                                        "source_field": "description",
+                                        "source_excerpt": "木制长椅",
+                                        "options": [{"natural": "Wooden benches.", "tags": ["wooden benches"]}],
+                                        "default_index": 0,
+                                        "selected": 0,
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            }
+
+    def fake_create_structured_agent(**kwargs):
+        seen_prompts.append(kwargs["system_prompt"])
+        return StubAgent()
+
+    monkeypatch.setattr(visual_agent_module, "create_structured_agent", fake_create_structured_agent)
+    agent = visual_agent_module.ReferenceVisualAgent(llm=object(), system_prompt=custom_plan["system_prompt"])
+    await agent.extract([source], [])
+    assert seen_prompts == ["CUSTOM REFERENCE EXTRACTION PROMPT", "CUSTOM REFERENCE EXTRACTION PROMPT"]
+
+    restored = service.update_system_prompt(key=SystemPromptKey.REFERENCE_VISUAL_EXTRACTION, content=None)
+    assert not restored["is_overridden"]
+    restored_plan = profile_service.prepare_plan(
+        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+    )
+    assert restored_plan["missing"] == []
+    assert restored_plan["system_prompt_hash"] is None
+
+
+@pytest.mark.asyncio
 async def test_settings_http_routes_validate_keys_and_model_names(settings_db):
     from backend.main import app
     _, service = settings_db
@@ -171,6 +279,7 @@ async def test_settings_http_routes_validate_keys_and_model_names(settings_db):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert len((await client.get("/api/settings/system-prompts")).json()) == len(SystemPromptKey)
         assert (await client.put("/api/settings/system-prompts/script_writer", json={"content": "CUSTOM"})).json()["content"] == "CUSTOM"
+        assert (await client.put("/api/settings/system-prompts/reference_visual_extraction", json={"content": "CUSTOM REF"})).json()["content"] == "CUSTOM REF"
         assert (await client.put("/api/settings/system-prompts/not_a_prompt", json={"content": "bad"})).status_code == 422
         response = await client.put("/api/settings/system-prompts/script_writer", json={"content": " "})
         assert response.status_code == 400 and response.json()["detail"]["code"] == "settings.prompt_empty"

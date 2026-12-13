@@ -71,6 +71,7 @@ class SystemPromptKey(str, Enum):
     SCRIPT_PLANNING = "script_planning"
     SCRIPT_WRITER = "script_writer"
     SCRIPT_SUPERVISOR = "script_supervisor"
+    REFERENCE_VISUAL_EXTRACTION = "reference_visual_extraction"
     SHOT_PLANNER = "shot_planner"
     SHOT_LANGUAGE = "shot_language"
 

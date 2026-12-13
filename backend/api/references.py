@@ -385,6 +385,7 @@ async def prepare_preview(
         plan["missing"],
         plan["cached"],
         llm_config=plan["llm_config"],
+        system_prompt=plan.get("system_prompt"),
     )
     finalize_kwargs = {
         key: value

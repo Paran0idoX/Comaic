@@ -10,7 +10,7 @@ const artifacts = path.join(root, '.codex-artifacts', `system-prompts-${Date.now
 fs.mkdirSync(artifacts, { recursive: true })
 const prompt = (key, content) => ({ key, content, default_content: content, is_overridden: false, default_files: [`${key}.md`] })
 const tasks = ['outline_conversation', 'outline_update', 'outline_character', 'outline_snapshot',
-  'script_planning', 'script_writer', 'script_supervisor', 'shot_planner', 'shot_language'].map(key => prompt(key, `DEFAULT ${key}`))
+  'script_planning', 'script_writer', 'script_supervisor', 'reference_visual_extraction', 'shot_planner', 'shot_language'].map(key => prompt(key, `DEFAULT ${key}`))
 const models = [prompt('same/model', 'DEFAULT GLOBAL'), prompt('other-model', '')]
 const config = { id: 1, name: 'Local API', provider: 'deepseek', base_url: '', model_names: models.map(item => item.key),
   default_model: 'same/model', api_key: null, api_key_set: false, is_active: true, updated_at: '2026-10-04T00:00:00Z' }

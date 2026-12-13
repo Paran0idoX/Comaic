@@ -44,6 +44,7 @@ const pending = ref(new Set<string>())
 const taskGroups = [
   { key: 'outline', items: ['outline_conversation', 'outline_update', 'outline_character', 'outline_snapshot'] },
   { key: 'script', items: ['script_planning', 'script_writer', 'script_supervisor'] },
+  { key: 'reference', items: ['reference_visual_extraction'] },
   { key: 'shot', items: ['shot_planner', 'shot_language'] },
 ]
 
@@ -103,6 +104,7 @@ const expandedKeys = computed(() => [
   'tasks',
   'outline',
   'script',
+  'reference',
   'shot',
   ...modelGroups.value.map((group) => `api-${group.id}`),
 ])

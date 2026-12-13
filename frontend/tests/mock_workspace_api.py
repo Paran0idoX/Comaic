@@ -1162,6 +1162,13 @@ class Handler(BaseHTTPRequestHandler):
                         is_overridden=False,
                         default_files=["backend/prompts/script_writer_prompt.md"],
                     ),
+                    dict(
+                        key="reference_visual_extraction",
+                        content="默认参考图视觉摘要提炼系统提示词（模拟验收用）。",
+                        default_content="默认参考图视觉摘要提炼系统提示词（模拟验收用）。",
+                        is_overridden=False,
+                        default_files=["reference_visual_extraction_prompt.md"],
+                    ),
                 ]
             )
         if re.fullmatch(r"/api/settings/llm/configs/\d+/system-prompts", path):

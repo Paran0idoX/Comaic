@@ -116,9 +116,10 @@ export const messages = {
       default: '默认', custom: '已自定义', save: '保存提示词', restore: '恢复默认', discard: '撤销未保存修改', unsaved: '未保存',
       viewDefault: '查看默认提示词', defaultFiles: '默认模板', emptyDefault: '默认不添加全局提示词',
       emptyHint: '保存空文本可关闭此模型的全局提示词。', saved: '提示词已保存', saveFailed: '保存提示词失败', loadFailed: '加载提示词失败', retry: '重新加载',
-      groups: { outline: '大纲生成', script: '脚本生成', shot: 'Shot 生成' },
+      groups: { outline: '大纲生成', script: '脚本生成', reference: '参考图生成', shot: 'Shot 生成' },
       labels: { outline_conversation: '大纲对话', outline_update: '大纲更新', outline_character: '角色分类与提取', outline_snapshot: '大纲快照',
         script_planning: '分段与逐页规划', script_writer: '分页脚本编写', script_supervisor: '脚本监督审查',
+        reference_visual_extraction: '参考图视觉摘要提炼',
         shot_planner: 'Shot 规划', shot_language: '提示词输出语言转换' },
     },
     reference: { selection: {
@@ -2250,9 +2251,10 @@ export const messages = {
       default: 'Default', custom: 'Customized', save: 'Save Prompt', restore: 'Restore Default', discard: 'Discard Unsaved Changes', unsaved: 'Unsaved',
       viewDefault: 'View Default Prompt', defaultFiles: 'Default Templates', emptyDefault: 'No global prompt by default',
       emptyHint: 'Save empty text to disable the global prompt for this model.', saved: 'Prompt saved', saveFailed: 'Failed to save prompt', loadFailed: 'Failed to load prompts', retry: 'Reload',
-      groups: { outline: 'Outline Generation', script: 'Script Generation', shot: 'Shot Generation' },
+      groups: { outline: 'Outline Generation', script: 'Script Generation', reference: 'Reference Generation', shot: 'Shot Generation' },
       labels: { outline_conversation: 'Outline Conversation', outline_update: 'Outline Update', outline_character: 'Character Classification and Extraction', outline_snapshot: 'Outline Snapshot',
         script_planning: 'Section and Page Planning', script_writer: 'Page Script Writing', script_supervisor: 'Script Review',
+        reference_visual_extraction: 'Reference Visual Summary Extraction',
         shot_planner: 'Shot Planning', shot_language: 'Prompt Output Language Conversion' },
     },
     reference: { selection: {

@@ -10,7 +10,7 @@ from backend.utils.prompt_loader import PromptLoader
 
 
 class ReferenceVisualAgent:
-    def __init__(self, llm=None, *, llm_config=None):
+    def __init__(self, llm=None, *, llm_config=None, system_prompt: str | None = None):
         if llm is None:
             from backend.i18n.errors import AppError
             from backend.llm_clients.factory import create_chat_model
@@ -21,8 +21,9 @@ class ReferenceVisualAgent:
             except ValueError as exc:
                 raise AppError("reference.profile_model_missing", status_code=422) from exc
         self.llm = llm
+        self.prompt = system_prompt or PromptLoader.load_system("reference_visual_extraction_prompt.md")
         self.agent = create_structured_agent(model=llm,
-            system_prompt=PromptLoader.load("reference_visual_extraction_prompt.md"),
+            system_prompt=self.prompt,
             response_model=ReferenceVisualExtraction, name="reference_visual_agent")
 
     async def extract(self, sources, cached):
@@ -33,7 +34,7 @@ class ReferenceVisualAgent:
         if sources and all(source["kind"] == ReferenceProfileKind.SCENE_SUBJECT.value for source in sources):
             response_model = FixedSceneVisualExtraction
             agent = create_structured_agent(model=self.llm,
-                system_prompt=PromptLoader.load("reference_visual_extraction_prompt.md"),
+                system_prompt=self.prompt,
                 response_model=response_model, name="reference_visual_agent")
         result = await ainvoke_structured_with_retries(agent,
             messages=[HumanMessage(content=json.dumps({"sources": sources, "cached_profiles": cached}, ensure_ascii=False))],

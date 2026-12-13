@@ -35,8 +35,8 @@
 核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/references/profiles.py`、`reference_prompt_service.py`、`backend/services/references/prompt_compiler.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
 
 - **流水线**：`source settings → cached visual summary → per-view compilation → manual review → frozen generation`。
-- 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。
-- 源设定或格式变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
+- 首次准备调用当前 active 语言模型提取英文视觉摘要并缓存（`reference_visual_profile`）；切换视角、工具或尺寸复用缓存摘要。提炼任务提示词（`SystemPromptKey.REFERENCE_VISUAL_EXTRACTION`，默认模板 `reference_visual_extraction_prompt.md`）已纳入设置页可配置白名单，并在短会话规划阶段冻结传给提炼 Agent。
+- 源设定、格式版本或自定义提炼系统提示词变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
 - **异步两阶段预览与后台批处理（`reference_prompt_batch`）**：
   - `ReferenceVisualProfileService` 全链路异步化（无 `asyncio.run(`）：将短会话规划（`prepare_plan`）、无会话异步模型提炼（`extract_profiles`）与短事务落库（`commit_prepared`）解耦。单项预览 `POST /api/references/projects/{id}/prompt-preview` 保持短请求同步返回 `200`。
   - 批量提示词准备 `POST /api/references/projects/{id}/prompt-preview/batch` 同步校验项目存在、数量上限（1–100）与槽位去重，单事务创建 `reference_prompt_batch` 后台 Job（`llm` 通道，`target_type="comic_project"`）并返回 `202 { job }`（同项目活跃期重复提交返回 `409 job.already_active`）。

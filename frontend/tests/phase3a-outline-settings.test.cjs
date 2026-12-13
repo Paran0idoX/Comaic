@@ -628,6 +628,7 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
       listSystemPrompts: async () => [
         { key: 'outline_conversation', content: 'A', default_content: 'A', is_overridden: false, default_files: [] },
         { key: 'script_writer', content: 'B', default_content: 'B', is_overridden: false, default_files: [] },
+        { key: 'reference_visual_extraction', content: 'C', default_content: 'C', is_overridden: false, default_files: ['reference_visual_extraction_prompt.md'] },
       ],
       listLLMConfigs: async () => ({ items: [], active_config_id: null }),
       listModelSystemPrompts: async () => [],
@@ -654,6 +655,10 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
     assert.equal(state.selectedId.value, 'task-outline_conversation')
 
     const writerNode = state.allNodes.value.find((n) => n.id === 'task-script_writer')
+    const referenceNode = state.allNodes.value.find((n) => n.id === 'task-reference_visual_extraction')
+    assert.ok(referenceNode, 'reference_visual_extraction node should appear under reference group')
+    state.handleCurrentChange(referenceNode)
+    assert.equal(state.selectedId.value, 'task-reference_visual_extraction')
     state.handleCurrentChange(writerNode)
     assert.equal(state.selectedId.value, 'task-script_writer')
 
