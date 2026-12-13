@@ -233,9 +233,13 @@ export const getGenerationBatch = (batchTaskId: number): Promise<GenerationTask>
 export const selectGeneratedImage = (
   pageId: number,
   imageId: number,
+  options: {
+    promptType?: 'tag' | 'natural_language' | 'hybrid'
+  } = {},
 ): Promise<ImageGenerationPage> =>
   request<ImageGenerationPage>(`/api/image-generation/pages/${pageId}/images/${imageId}/select`, {
     method: 'POST',
+    query: options.promptType ? { prompt_type: options.promptType } : undefined,
   })
 
 export const getGenerationRun = (runId: number): Promise<GenerationRun> =>

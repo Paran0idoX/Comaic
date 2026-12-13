@@ -87,6 +87,19 @@ const scopeText = computed(() =>
     ),
   }),
 )
+
+const handleTabKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    activeSection.value = activeSection.value === 'config' ? 'presets' : 'config'
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    activeSection.value = 'config'
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    activeSection.value = 'presets'
+  }
+}
 </script>
 
 <template>
@@ -109,23 +122,30 @@ const scopeText = computed(() =>
         class="spec-config-drawer__switch"
         role="tablist"
         :aria-label="t('imageSpecs.configDrawerTitle')"
+        @keydown="handleTabKeydown"
       >
         <button
+          id="spec-drawer-tab-config"
           type="button"
           role="tab"
           class="spec-config-drawer__tab"
           :class="{ 'is-active': activeSection === 'config' }"
           :aria-selected="activeSection === 'config'"
+          :tabindex="activeSection === 'config' ? 0 : -1"
+          aria-controls="spec-drawer-panel-config"
           @click="activeSection = 'config'"
         >
           <span>{{ t('imageSpecs.drawerTabs.config') }}</span>
         </button>
         <button
+          id="spec-drawer-tab-presets"
           type="button"
           role="tab"
           class="spec-config-drawer__tab"
           :class="{ 'is-active': activeSection === 'presets' }"
           :aria-selected="activeSection === 'presets'"
+          :tabindex="activeSection === 'presets' ? 0 : -1"
+          aria-controls="spec-drawer-panel-presets"
           @click="activeSection = 'presets'"
         >
           <span>{{ t('imageSpecs.drawerTabs.presets') }}</span>
@@ -133,7 +153,13 @@ const scopeText = computed(() =>
         </button>
       </div>
 
-      <section v-if="activeSection === 'config'" class="spec-config-drawer__section">
+      <section
+        v-if="activeSection === 'config'"
+        id="spec-drawer-panel-config"
+        role="tabpanel"
+        aria-labelledby="spec-drawer-tab-config"
+        class="spec-config-drawer__section"
+      >
         <el-form label-position="top" class="spec-config-drawer__form">
           <el-form-item :label="t('ux.promptLanguage')">
             <template #label>
@@ -222,7 +248,13 @@ const scopeText = computed(() =>
         </div>
       </section>
 
-      <section v-else class="spec-config-drawer__section">
+      <section
+        v-else
+        id="spec-drawer-panel-presets"
+        role="tabpanel"
+        aria-labelledby="spec-drawer-tab-presets"
+        class="spec-config-drawer__section"
+      >
         <div class="spec-config-drawer__presets-bar">
           <div class="title-with-info">
             <h3>{{ t('imageSpecs.presets.title') }}</h3>

@@ -90,6 +90,7 @@ const llmConfigMissing = ref(false)
 const projectManagerVisible = ref(false)
 const configDrawerVisible = ref(false)
 const configDrawerSection = ref<ImageSpecDrawerSection>('config')
+const drawerOpenedAutomatically = ref(false)
 const dismissedAutoDrawerTaskId = ref<number | null>(null)
 const selectedPromptType = ref<ImagePromptType>(
   parsePromptType(
@@ -459,7 +460,7 @@ const historicalCompileBanner = computed<{
     }
   }
   const comp = latestSpecCompilation.value
-  if (!comp || comp.status === 'succeeded') return null
+  if (!comp || (comp.status === 'succeeded' && comp.failed_pages.length === 0)) return null
   const percentage =
     comp.total_specs > 0 ? Math.min(100, Math.round((comp.completed_specs * 100) / comp.total_specs)) : null
   const summary = t('imageSpecs.compilationStatus.summary', {
@@ -474,9 +475,13 @@ const historicalCompileBanner = computed<{
       comp.total_specs,
     ),
   })
+  const effectiveStatus = comp.status === 'suspended' ? 'suspended' : 'failed'
   return {
-    status: comp.status === 'suspended' ? 'suspended' : 'failed',
-    title: t(`imageSpecs.compilationStatus.statuses.${comp.status}`),
+    status: effectiveStatus,
+    title:
+      comp.status === 'succeeded'
+        ? t('imageSpecs.compilationStatus.statuses.failed')
+        : t(`imageSpecs.compilationStatus.statuses.${comp.status}`),
     summary,
     percentage,
     errorCode: comp.error_code ?? null,
@@ -568,6 +573,23 @@ const paginatedSpecsByPage = computed(() => {
   return filteredSpecsByPage.value.slice(start, start + specListPageSize.value)
 })
 
+const paginatedPageEntries = computed(() =>
+  paginatedSpecsByPage.value.map(([pageNo, pageSpecs]) => {
+    const activeSpec = resolvePageSpecForType(pageSpecs, selectedPromptType.value)
+    const isStale = pageSpecs.some((spec) => spec.spec_stale)
+    const isReady = pageSpecsReady(pageSpecs)
+    return {
+      pageNo,
+      pageSpecs,
+      activeSpec,
+      isStale,
+      isReady,
+      staleReasons: isStale ? staleReasonsForPage(pageSpecs) : [],
+      referencePlan: activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan,
+    }
+  }),
+)
+
 const taskOptionLabel = (task: ScriptTask) =>
   `#${task.id} · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
 
@@ -593,14 +615,21 @@ const canHandoffToGeneration = computed(
 )
 
 const openConfigDrawer = (section: ImageSpecDrawerSection = 'config') => {
+  drawerOpenedAutomatically.value = false
   configDrawerSection.value = section
   configDrawerVisible.value = true
 }
 
 const handleConfigDrawerVisibleChange = (visible: boolean) => {
   configDrawerVisible.value = visible
-  if (!visible && selectedTaskId.value !== null) {
-    dismissedAutoDrawerTaskId.value = selectedTaskId.value
+  if (!visible) {
+    drawerOpenedAutomatically.value = false
+    if (selectedTaskId.value !== null) {
+      dismissedAutoDrawerTaskId.value = selectedTaskId.value
+    }
+    if (activeSpecTab.value === 'presets') {
+      activeSpecTab.value = 'results'
+    }
   }
 }
 
@@ -744,8 +773,11 @@ const loadProject = async () => {
     const taskItems = await listProjectScriptTasks(projectId, { status: 'succeeded' })
     if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
     tasks.value = taskItems
+    const queryProjectId = queryId(route.query.project_id)
     const requestedTaskId =
-      queryId(route.query.project_id) === projectId ? queryId(route.query.script_task_id) : null
+      queryProjectId === null || queryProjectId === projectId
+        ? queryId(route.query.script_task_id)
+        : null
     taskLocationUnavailable.value =
       !legacyActivityLocation.value &&
       requestedTaskId !== null &&
@@ -837,11 +869,14 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
         targetUnavailable: targetUnavailable.value,
         legacyLocation: legacyActivityLocation.value,
         dismissedForTask: dismissedAutoDrawerTaskId.value === taskId,
+        llmConfigMissing: llmConfigMissing.value,
       })
     ) {
+      drawerOpenedAutomatically.value = true
       configDrawerSection.value = 'config'
       configDrawerVisible.value = true
-    } else if (specs.value.length > 0 && activeSpecTab.value !== 'presets') {
+    } else if (specs.value.length > 0 && drawerOpenedAutomatically.value) {
+      drawerOpenedAutomatically.value = false
       configDrawerVisible.value = false
     }
     syncContextQuery()
@@ -882,6 +917,7 @@ const compile = async () => {
     compilationLocationUnavailable.value = false
     selectedCompilationId.value = compilation.id
     replaceCompilation(compilation, { updateBaseline: true })
+    drawerOpenedAutomatically.value = false
     configDrawerVisible.value = false
     syncContextQuery()
     compileJob.attach(job)
@@ -1440,94 +1476,76 @@ onBeforeUnmount(() => {
           </span>
         </div>
 
-        <section v-if="paginatedSpecsByPage.length > 0" class="spec-list">
+        <section v-if="paginatedPageEntries.length > 0" class="spec-list">
           <article
-            v-for="[pageNo, pageSpecs] in paginatedSpecsByPage"
-            :key="pageNo"
+            v-for="entry in paginatedPageEntries"
+            :key="entry.pageNo"
             class="sheet spec-card"
           >
             <header class="spec-card__header">
               <div class="spec-card__title-group">
                 <PageFolioBadge
-                  :page-no="pageNo"
-                  :tone="
-                    pageSpecs.some((spec) => spec.spec_stale)
-                      ? 'warning'
-                      : pageSpecsReady(pageSpecs)
-                        ? 'success'
-                        : 'default'
-                  "
+                  :page-no="entry.pageNo"
+                  :tone="entry.isStale ? 'warning' : entry.isReady ? 'success' : 'default'"
                 />
-                <h2>{{ t('imageSpecs.page', { page: pageNo }) }}</h2>
+                <h2>{{ t('imageSpecs.page', { page: entry.pageNo }) }}</h2>
                 <el-tag
                   size="small"
-                  :type="
-                    pageSpecs.some((spec) => spec.spec_stale)
-                      ? 'warning'
-                      : pageSpecsReady(pageSpecs)
-                        ? 'success'
-                        : 'info'
-                  "
+                  :type="entry.isStale ? 'warning' : entry.isReady ? 'success' : 'info'"
                 >
                   {{
                     t(
-                      pageSpecs.some((spec) => spec.spec_stale)
+                      entry.isStale
                         ? 'imageSpecs.freshness.stale'
-                        : pageSpecsReady(pageSpecs)
+                        : entry.isReady
                           ? 'imageSpecs.freshness.ready'
                           : 'imageSpecs.freshness.incomplete',
                     )
                   }}
                 </el-tag>
-                <el-tag
-                  v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)"
-                  size="small"
-                  effect="plain"
-                >
+                <el-tag v-if="entry.activeSpec" size="small" effect="plain">
                   {{
                     t(
-                      `ux.promptLanguages.${resolvePageSpecForType(pageSpecs, selectedPromptType)?.spec?.prompt_language || 'original'}`,
+                      `ux.promptLanguages.${entry.activeSpec.spec?.prompt_language || 'original'}`,
                     )
                   }}
                 </el-tag>
                 <el-tag
-                  v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)?.warnings.length"
+                  v-if="entry.activeSpec?.warnings.length"
                   size="small"
                   type="warning"
+                  class="tabular"
                 >
                   {{
                     t(
                       'imageSpecs.warningCount',
-                      {
-                        count:
-                          resolvePageSpecForType(pageSpecs, selectedPromptType)?.warnings.length ?? 0,
-                      },
-                      resolvePageSpecForType(pageSpecs, selectedPromptType)?.warnings.length ?? 0,
+                      { count: entry.activeSpec.warnings.length },
+                      entry.activeSpec.warnings.length,
                     )
                   }}
                 </el-tag>
               </div>
 
               <el-button
-                v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)"
+                v-if="entry.activeSpec"
                 link
                 type="primary"
                 :icon="View"
-                @click="openDetail(resolvePageSpecForType(pageSpecs, selectedPromptType)!)"
+                @click="openDetail(entry.activeSpec)"
               >
                 {{ t('imageSpecs.detail') }}
               </el-button>
             </header>
 
             <el-alert
-              v-if="pageSpecs.some((spec) => spec.spec_stale)"
+              v-if="entry.isStale"
               class="spec-card__stale-alert"
               type="warning"
               :closable="false"
               :title="t('imageSpecs.freshness.staleHelp')"
             >
               <p
-                v-for="reason in staleReasonsForPage(pageSpecs)"
+                v-for="reason in entry.staleReasons"
                 :key="reason"
                 class="spec-card__stale-reason"
               >
@@ -1536,12 +1554,9 @@ onBeforeUnmount(() => {
             </el-alert>
 
             <div class="spec-card__body">
-              <div
-                v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)"
-                class="spec-card__prompt-block"
-              >
+              <div v-if="entry.activeSpec" class="spec-card__prompt-block">
                 <p class="spec-card__prompt-text">
-                  {{ resolvePageSpecForType(pageSpecs, selectedPromptType)?.positive_prompt }}
+                  {{ entry.activeSpec.positive_prompt }}
                 </p>
               </div>
               <p v-else class="spec-card__missing-format">
@@ -1550,14 +1565,17 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="spec-card__references">
-              <ReferenceImagePlan
-                :plan="
-                  resolvePageSpecForType(pageSpecs, selectedPromptType)?.spec?.reference_plan ??
-                  pageSpecs[0]?.spec?.reference_plan
-                "
-              />
+              <ReferenceImagePlan :plan="entry.referencePlan" />
             </div>
           </article>
+        </section>
+
+        <section v-else-if="specsByPage.length > 0" class="sheet spec-list__empty">
+          <el-empty :description="t('imageSpecs.emptyFiltered')">
+            <el-button plain type="primary" @click="specPageSearch = ''">
+              {{ t('imageSpecs.actions.clearSearch') }}
+            </el-button>
+          </el-empty>
         </section>
 
         <section v-else class="sheet spec-list__empty">

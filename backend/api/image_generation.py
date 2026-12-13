@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -102,7 +103,8 @@ def image_to_response(image: ComicImage) -> ComicImageResponse:
     )
 
 
-_SAFE_REFERENCE_URL_PREFIXES = ("/api/objects/", "http://", "https://")
+_SAFE_OBJECT_CONTENT_RE = re.compile(r"^/api/objects/[1-9]\d*/content$")
+_SAFE_HTTP_PREFIXES = ("http://", "https://")
 
 
 def _safe_reference_object_url(
@@ -122,8 +124,11 @@ def _safe_reference_object_url(
             return valid_id, resolved
     if isinstance(raw_object_url, str):
         candidate = raw_object_url.strip()
-        if candidate and candidate.startswith(_SAFE_REFERENCE_URL_PREFIXES):
-            return valid_id, candidate
+        if candidate and not any(ch.isspace() for ch in candidate):
+            if _SAFE_OBJECT_CONTENT_RE.fullmatch(candidate):
+                return valid_id, candidate
+            if candidate.startswith(_SAFE_HTTP_PREFIXES):
+                return valid_id, candidate
     return None, None
 
 
@@ -607,9 +612,10 @@ def select_image(
     page_id: int,
     image_id: int,
     http_request: Request,
+    prompt_type: ImagePromptType | None = None,
     db_session: Session = Depends(get_session),
 ) -> ImageGenerationPageResponse:
-    """人工选择某页最终图片。"""
+    """人工选择某页最终图片，并保持与列表接口一致的提示词类型、过期标记及只读上下文。"""
 
     repo = ComicRepository(db_session)
     service = ImageGenerationService(repo)
@@ -617,13 +623,30 @@ def select_image(
         page = service.select_image(page_id=page_id, image_id=image_id)
     except ValueError as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    prompt_type = ImagePromptType.NATURAL_LANGUAGE
-    selected_image = next((img for img in repo.list_page_images(page.id) if img.id == image_id), None)
-    if selected_image is not None and selected_image.generation_run_id is not None:
-        selected_run = GenerationRepository(db_session).get_run(selected_image.generation_run_id)
-        if selected_run is not None:
-            prompt_type = selected_run.prompt_type
-    return page_to_response(page, repo, prompt_type=prompt_type)
+    resolved_prompt_type = prompt_type
+    if resolved_prompt_type is None:
+        resolved_prompt_type = ImagePromptType.NATURAL_LANGUAGE
+        selected_image = next((img for img in repo.list_page_images(page.id) if img.id == image_id), None)
+        if selected_image is not None and selected_image.generation_run_id is not None:
+            selected_run = GenerationRepository(db_session).get_run(selected_image.generation_run_id)
+            if selected_run is not None:
+                resolved_prompt_type = selected_run.prompt_type
+    current_context_hash: str | None = None
+    if page.section is not None:
+        try:
+            current_hashes = ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
+                page.section.task_id,
+                page_ids=[page.id],
+            )
+            current_context_hash = current_hashes.get(page.id)
+        except (ValueError, AppError):
+            current_context_hash = None
+    return page_to_response(
+        page,
+        repo,
+        prompt_type=resolved_prompt_type,
+        current_context_hash=current_context_hash,
+    )
 
 
 @router.get("/runs/{run_id}", response_model=GenerationRunResponse)

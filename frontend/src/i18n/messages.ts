@@ -1793,6 +1793,7 @@ export const messages = {
       promptTypeSwitchLabel: '全局提示词格式',
       missingFormat: '当前格式尚未生成，可重新准备以补齐。',
       emptyHint: '点击右上角“准备每页提示词”生成标签式、描述式与混合式提示词。',
+      emptyFiltered: '没有匹配的页面提示词',
       refresh: '刷新',
       project: '项目',
       task: '脚本任务',
@@ -1906,6 +1907,7 @@ export const messages = {
         recompileStale: '仅重编过期页',
         goToGeneration: '前往漫画出图',
         retryCompile: '重新准备',
+        clearSearch: '清空筛选',
       },
       messages: {
         compiled: '生图准备编译完成',
@@ -3477,7 +3479,7 @@ export const messages = {
         dimensions: 'Size',
         widthLabel: 'Width',
         heightLabel: 'Height',
-        scopeSummary: '{pages}p × {candidates} = {total} imgs',
+        scopeSummary: '{pages}p × {candidates} = 1 img | {pages}p × {candidates} = {total} imgs',
       },
       advancedDrawer: {
         title: 'Advanced Settings & Batches',
@@ -4000,6 +4002,7 @@ export const messages = {
       promptTypeSwitchLabel: 'Prompt Format',
       missingFormat: 'This prompt format has not been prepared yet. Run preparation again to fill it.',
       emptyHint: 'Use “Prepare Page Prompts” to generate Tag, Natural Language, and Hybrid prompts.',
+      emptyFiltered: 'No matching page prompts',
       refresh: 'Refresh',
       project: 'Project',
       task: 'Script Task',
@@ -4116,6 +4119,7 @@ export const messages = {
         recompileStale: 'Recompile Stale Pages',
         goToGeneration: 'Open Comic Images',
         retryCompile: 'Prepare Again',
+        clearSearch: 'Clear Filter',
       },
       messages: {
         compiled: 'Prompts prepared',

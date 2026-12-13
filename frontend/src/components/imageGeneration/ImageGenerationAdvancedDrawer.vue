@@ -81,6 +81,19 @@ const openToolsSettings = async () => {
   drawerVisible.value = false
   await router.push(props.settingsToolsLocation)
 }
+
+const handleTabKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    currentTab.value = currentTab.value === 'params' ? 'batches' : 'params'
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    currentTab.value = 'params'
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    currentTab.value = 'batches'
+  }
+}
 </script>
 
 <template>
@@ -107,23 +120,30 @@ const openToolsSettings = async () => {
         class="generation-advanced-drawer__switch"
         role="tablist"
         :aria-label="t('imageGeneration.advancedDrawer.title')"
+        @keydown="handleTabKeydown"
       >
         <button
+          id="gen-drawer-tab-params"
           type="button"
           role="tab"
           class="generation-advanced-drawer__tab"
           :class="{ 'is-active': currentTab === 'params' }"
           :aria-selected="currentTab === 'params'"
+          :tabindex="currentTab === 'params' ? 0 : -1"
+          aria-controls="gen-drawer-panel-params"
           @click="currentTab = 'params'"
         >
           <span>{{ t('imageGeneration.advancedDrawer.tabs.params') }}</span>
         </button>
         <button
+          id="gen-drawer-tab-batches"
           type="button"
           role="tab"
           class="generation-advanced-drawer__tab"
           :class="{ 'is-active': currentTab === 'batches' }"
           :aria-selected="currentTab === 'batches'"
+          :tabindex="currentTab === 'batches' ? 0 : -1"
+          aria-controls="gen-drawer-panel-batches"
           @click="currentTab = 'batches'"
         >
           <span>{{ t('imageGeneration.advancedDrawer.tabs.batches') }}</span>
@@ -131,7 +151,13 @@ const openToolsSettings = async () => {
         </button>
       </div>
 
-      <section v-if="currentTab === 'params'" class="generation-advanced-drawer__section">
+      <section
+        v-if="currentTab === 'params'"
+        id="gen-drawer-panel-params"
+        role="tabpanel"
+        aria-labelledby="gen-drawer-tab-params"
+        class="generation-advanced-drawer__section"
+      >
         <el-form label-position="top" class="generation-advanced-drawer__form">
           <el-form-item :label="t('imageGeneration.generation.pollInterval')">
             <el-input-number
@@ -187,7 +213,13 @@ const openToolsSettings = async () => {
         </div>
       </section>
 
-      <section v-else class="generation-advanced-drawer__section">
+      <section
+        v-else
+        id="gen-drawer-panel-batches"
+        role="tabpanel"
+        aria-labelledby="gen-drawer-tab-batches"
+        class="generation-advanced-drawer__section"
+      >
         <div class="generation-advanced-drawer__block">
           <h3 class="generation-advanced-drawer__subhead">
             {{ t('imageGeneration.advancedDrawer.batchesTitle') }}

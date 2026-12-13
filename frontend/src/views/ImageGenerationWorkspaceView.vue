@@ -163,6 +163,7 @@ const consistencyLoading = ref(false)
 const consistencySubmitting = ref(false)
 const consistencySuspending = ref(false)
 const adoptingTrackId = ref<number | null>(null)
+const adoptConfirming = ref(false)
 const activeGenerationTab = ref<'consistency' | 'results'>(
   ['consistency', 'results'].includes(String(route.query.tab))
     ? (String(route.query.tab) as 'consistency' | 'results')
@@ -399,6 +400,30 @@ const openAdvancedDrawer = (tab: ImageGenerationAdvancedTab = 'params') => {
   advancedDrawerTab.value = tab
   advancedDrawerVisible.value = true
 }
+
+const handleViewTabKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    activeGenerationTab.value = activeGenerationTab.value === 'results' ? 'consistency' : 'results'
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    activeGenerationTab.value = 'results'
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    activeGenerationTab.value = 'consistency'
+  }
+}
+
+const normalizedDimension = (value: unknown, fallback: number) => {
+  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value / 32) * 32 : fallback
+  return Math.max(256, Math.min(2048, num))
+}
+
+const normalizedCandidatesPerPage = computed(() => {
+  const raw = generationForm.candidates_per_page
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 1
+  return Math.max(1, Math.min(4, Math.trunc(raw)))
+})
 
 const canGenerate = computed(
   () =>
@@ -993,12 +1018,20 @@ const progressEvents = computed<GenerationTimelineEvent[]>(() => {
 })
 
 const streamPayload = () => ({
-  width: generationForm.width,
-  height: generationForm.height,
+  width: normalizedDimension(generationForm.width, 1024),
+  height: normalizedDimension(generationForm.height, 1536),
   tool_preset_id: selectedWorkflowId.value ?? 0,
-  poll_interval_seconds: generationForm.poll_interval_seconds,
-  wait_timeout_seconds: generationForm.wait_timeout_seconds,
-  candidates_per_page: generationForm.candidates_per_page,
+  poll_interval_seconds:
+    typeof generationForm.poll_interval_seconds === 'number' &&
+    Number.isFinite(generationForm.poll_interval_seconds)
+      ? generationForm.poll_interval_seconds
+      : 2,
+  wait_timeout_seconds:
+    typeof generationForm.wait_timeout_seconds === 'number' &&
+    Number.isFinite(generationForm.wait_timeout_seconds)
+      ? generationForm.wait_timeout_seconds
+      : 600,
+  candidates_per_page: normalizedCandidatesPerPage.value,
   seed_strategy: generationForm.seed_strategy,
 })
 
@@ -1018,8 +1051,11 @@ const loadWorkflows = async () => {
   workflows.value = await listImageGenerationTools()
   const defaultWorkflow =
     workflows.value.find((workflow) => workflow.is_default) ?? workflows.value[0]
-  if (selectedWorkflowId.value === null && defaultWorkflow !== undefined) {
-    selectedWorkflowId.value = defaultWorkflow.id
+  if (
+    selectedWorkflowId.value === null ||
+    !workflows.value.some((workflow) => workflow.id === selectedWorkflowId.value)
+  ) {
+    selectedWorkflowId.value = defaultWorkflow?.id ?? null
   }
 }
 
@@ -1037,8 +1073,11 @@ const loadTasks = async () => {
     const items = await listProjectScriptTasks(projectId, { status: 'succeeded' })
     if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
     tasks.value = items
+    const queryProjectId = queryId(route.query.project_id)
     const requested =
-      queryId(route.query.project_id) === projectId ? queryId(route.query.script_task_id) : null
+      queryProjectId === null || queryProjectId === projectId
+        ? queryId(route.query.script_task_id)
+        : null
     taskLocationUnavailable.value =
       !legacyActivityLocation.value &&
       requested !== null &&
@@ -1494,15 +1533,21 @@ const suspendConsistencyEvaluation = async () => {
   }
 }
 
-/** 整套采用会批量覆写多页终稿，执行前必须经过明确告知影响页数的二次确认。 */
+/** 整套采用会批量覆写多页终稿，执行前必须经过明确告知影响页数的二次确认，且禁止并发重入。 */
 const adoptTrack = async (track: ConsistencyTrack) => {
-  if (!['passed', 'failed'].includes(track.status) || consistencyTask.value?.status !== 'succeeded') {
+  if (
+    adoptingTrackId.value !== null ||
+    adoptConfirming.value ||
+    !['passed', 'failed'].includes(track.status) ||
+    consistencyTask.value?.status !== 'succeeded'
+  ) {
     return
   }
   const projectId = selectedProjectId.value
   const scriptTaskId = selectedTaskId.value
   const evaluationId = consistencyTask.value.id
   const affectedCount = countTrackAdoptedPages(track)
+  adoptConfirming.value = true
   try {
     await ElMessageBox.confirm(
       t(
@@ -1520,6 +1565,8 @@ const adoptTrack = async (track: ConsistencyTrack) => {
   } catch (error) {
     if (error === 'cancel' || error === 'close') return
     return
+  } finally {
+    adoptConfirming.value = false
   }
   if (
     projectId !== selectedProjectId.value ||
@@ -1637,7 +1684,9 @@ const selectFinalImage = async (page: ImageGenerationPage, image: GeneratedImage
   const scriptTaskId = selectedTaskId.value
   selectingImageId.value = image.id
   try {
-    const nextPage = await selectGeneratedImage(page.page_id, image.id)
+    const nextPage = await selectGeneratedImage(page.page_id, image.id, {
+      promptType: selectedWorkflow.value?.prompt_type,
+    })
     if (
       !viewMounted ||
       projectId !== selectedProjectId.value ||
@@ -2177,7 +2226,7 @@ onBeforeUnmount(() => {
       />
 
       <section
-        v-if="workflows.length > 0 && selectedTaskId !== null"
+        v-if="workflows.length > 0 && selectedTaskId !== null && !targetUnavailable"
         class="sheet generation-param-bar"
         :aria-label="t('imageGeneration.generation.title')"
       >
@@ -2198,7 +2247,7 @@ onBeforeUnmount(() => {
           </el-select>
         </div>
 
-        <label class="generation-param-bar__item">
+        <div class="generation-param-bar__item">
           <span class="generation-param-bar__label">
             {{ t('imageGeneration.generation.candidates') }}
           </span>
@@ -2208,10 +2257,11 @@ onBeforeUnmount(() => {
             class="generation-param-bar__num tabular"
             :min="1"
             :max="4"
+            :value-on-clear="1"
             :disabled="generationRunning"
             :aria-label="t('imageGeneration.generation.candidates')"
           />
-        </label>
+        </div>
 
         <div class="generation-param-bar__item generation-param-bar__dims">
           <span class="generation-param-bar__label">
@@ -2224,6 +2274,7 @@ onBeforeUnmount(() => {
             :min="256"
             :max="2048"
             :step="32"
+            :value-on-clear="1024"
             step-strictly
             :controls="false"
             :disabled="generationRunning"
@@ -2237,6 +2288,7 @@ onBeforeUnmount(() => {
             :min="256"
             :max="2048"
             :step="32"
+            :value-on-clear="1536"
             step-strictly
             :controls="false"
             :disabled="generationRunning"
@@ -2247,11 +2299,15 @@ onBeforeUnmount(() => {
         <div class="generation-param-bar__scope">
           <span class="count-pill tabular">
             {{
-              t('imageGeneration.paramBar.scopeSummary', {
-                pages: targetPages.length,
-                candidates: generationForm.candidates_per_page,
-                total: targetPages.length * generationForm.candidates_per_page,
-              })
+              t(
+                'imageGeneration.paramBar.scopeSummary',
+                {
+                  pages: targetPages.length,
+                  candidates: normalizedCandidatesPerPage,
+                  total: targetPages.length * normalizedCandidatesPerPage,
+                },
+                targetPages.length * normalizedCandidatesPerPage,
+              )
             }}
           </span>
           <el-button
@@ -2306,18 +2362,22 @@ onBeforeUnmount(() => {
         </template>
       </JobInlineBanner>
 
-      <nav
+      <div
         v-if="selectedTaskId !== null && !targetUnavailable"
         class="generation-view-tabs sheet"
         role="tablist"
         :aria-label="t('imageGeneration.tabs.switchLabel')"
+        @keydown="handleViewTabKeydown"
       >
         <button
+          id="gen-view-tab-results"
           type="button"
           role="tab"
           class="generation-view-tabs__btn"
           :class="{ 'is-active': activeGenerationTab === 'results' }"
           :aria-selected="activeGenerationTab === 'results'"
+          :tabindex="activeGenerationTab === 'results' ? 0 : -1"
+          aria-controls="gen-view-panel-results"
           @click="activeGenerationTab = 'results'"
         >
           <span>{{ t('imageGeneration.tabs.results') }}</span>
@@ -2326,11 +2386,14 @@ onBeforeUnmount(() => {
           </span>
         </button>
         <button
+          id="gen-view-tab-consistency"
           type="button"
           role="tab"
           class="generation-view-tabs__btn"
           :class="{ 'is-active': activeGenerationTab === 'consistency' }"
           :aria-selected="activeGenerationTab === 'consistency'"
+          :tabindex="activeGenerationTab === 'consistency' ? 0 : -1"
+          aria-controls="gen-view-panel-consistency"
           @click="activeGenerationTab = 'consistency'"
         >
           <span>{{ t('imageGeneration.tabs.consistency') }}</span>
@@ -2341,10 +2404,13 @@ onBeforeUnmount(() => {
             size="sm"
           />
         </button>
-      </nav>
+      </div>
 
       <section
         v-if="activeGenerationTab === 'consistency' && selectedTaskId !== null && !targetUnavailable"
+        id="gen-view-panel-consistency"
+        role="tabpanel"
+        aria-labelledby="gen-view-tab-consistency"
         class="sheet consistency-panel"
       >
         <header class="panel-header consistency-header">
@@ -2470,7 +2536,7 @@ onBeforeUnmount(() => {
           <JobInlineBanner
             v-if="
               consistencyTask &&
-              ['pending', 'waiting_resource', 'running', 'suspended', 'failed'].includes(
+              ['pending', 'waiting_resource', 'running', 'suspended', 'failed', 'error'].includes(
                 consistencyTask.status,
               )
             "
@@ -2483,6 +2549,7 @@ onBeforeUnmount(() => {
             :error-message="consistencyTask.error_message"
             :can-pause="consistencyRunning"
             :pausing="consistencySuspending"
+            :cancel-requested="Boolean(consistencyJob.job.value?.cancel_requested)"
             :pause-label="t('imageGeneration.consistency.suspend')"
             @pause="suspendConsistencyEvaluation"
           />
@@ -2529,6 +2596,8 @@ onBeforeUnmount(() => {
                   type="success"
                   :loading="adoptingTrackId === track.id"
                   :disabled="
+                    adoptingTrackId !== null ||
+                    adoptConfirming ||
                     !['passed', 'failed'].includes(track.status) ||
                     consistencyTask?.status !== 'succeeded'
                   "
@@ -2570,6 +2639,9 @@ onBeforeUnmount(() => {
 
       <section
         v-if="activeGenerationTab === 'results' && selectedTaskId !== null && !targetUnavailable"
+        id="gen-view-panel-results"
+        role="tabpanel"
+        aria-labelledby="gen-view-tab-results"
         class="sheet result-panel"
       >
         <div class="result-toolbar workspace-toolbar">
@@ -2715,7 +2787,7 @@ onBeforeUnmount(() => {
                         : t('imageGeneration.pages.specMissing')
                   }}
                 </el-tag>
-                <el-tag v-if="page.spec_warnings.length" size="small" type="warning">
+                <el-tag v-if="page.spec_warnings.length" size="small" type="warning" class="tabular">
                   {{
                     t(
                       'imageGeneration.pages.warningCount',
@@ -2901,6 +2973,7 @@ onBeforeUnmount(() => {
       <el-image
         v-if="detailImage?.object_url"
         :src="detailImage.object_url"
+        :alt="t('imageGeneration.detail.title')"
         fit="contain"
         class="detail-image"
       />
@@ -2925,7 +2998,7 @@ onBeforeUnmount(() => {
         <template v-if="generationRun">
           <el-descriptions :column="2" border>
             <el-descriptions-item :label="t('imageGeneration.provenance.status')">
-              {{ generationRun.status }}
+              <JobStatusBadge :status="generationRun.status" size="sm" />
             </el-descriptions-item>
             <el-descriptions-item :label="t('imageGeneration.provenance.preparedPrompt')">
               <span class="tabular">#{{ generationRun.image_spec_id }}</span>
@@ -2938,7 +3011,7 @@ onBeforeUnmount(() => {
             </el-descriptions-item>
             <el-descriptions-item :label="t('imageGeneration.provenance.seed')">
               <span class="tabular">
-                {{ generationRun.seed }} ·
+                {{ generationRun.seed ?? '-' }} ·
                 {{
                   generationRun.seed_strategy === 'shared_candidate'
                     ? t('imageGeneration.generation.sharedCandidateSeed')

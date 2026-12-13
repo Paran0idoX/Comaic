@@ -361,6 +361,8 @@ def test_select_image_returns_consistent_readonly_script_and_reference_context(t
         selected_page1 = select_resp.json()
 
         assert selected_page1["selected_image_id"] == ctx["image1"].id
+        assert selected_page1["spec_stale"] == listed_page1["spec_stale"]
+        assert selected_page1["spec_stale"] is True
         assert selected_page1["script_summary"] == listed_page1["script_summary"]
         assert selected_page1["script_character_action"] == listed_page1["script_character_action"]
         assert selected_page1["script_dialogue"] == listed_page1["script_dialogue"]
@@ -445,6 +447,11 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
                     "object_url": "file:///etc/passwd",
                     "label": "危险路径",
                 },
+                {
+                    "object_id": None,
+                    "object_url": "/api/objects/../../etc/passwd",
+                    "label": "路径穿越",
+                },
             ],
             degradations=[],
             applied_spec={},
@@ -486,6 +493,88 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
                 "label": "林夏标签参考",
                 "role": VisualAssetRole.IDENTITY_FACE.value,
                 "slot_label": "image_1",
+            }
+        ]
+    finally:
+        ctx["session"].close()
+        ctx["engine"].dispose()
+
+
+def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stale_state(tmp_path: Path):
+    """切换不同 prompt_type 工具后单页选图，应按调用方传入的 prompt_type 返回规格、过期态与参考图。"""
+
+    from backend.repositories.image_spec_repository import ImageSpecRepository
+    from backend.services.image_spec_service import ImageSpecService
+
+    ctx = _seed_two_pages(tmp_path)
+    try:
+        session: Session = ctx["session"]
+        page1 = ctx["page1"]
+        shot1 = session.query(PageShotPlan).filter(PageShotPlan.page_id == page1.id).one()
+        spec_service = ImageSpecService(ImageSpecRepository(session))
+        real_hash = spec_service.current_page_context_hashes(
+            ctx["script_task"].id, page_ids=[page1.id]
+        )[page1.id]
+        shot1.context_hash = real_hash
+        shot1.plan_hash = spec_service._shot_plan_source_hash(
+            plan=shot1.plan or {}, planner_preset=None, planner_model=shot1.planner_model
+        )
+        hybrid_spec = ImageSpec(
+            page_id=page1.id,
+            shot_plan_id=shot1.id,
+            context_hash=real_hash,
+            prompt_type=ImagePromptType.HYBRID,
+            spec={
+                "prompt_language": "original",
+                "reference_plan": {
+                    "schema_version": 1,
+                    "items": [
+                        {
+                            "asset_id": 501,
+                            "object_id": ctx["ref_plan_only"].id,
+                            "owner": {"category": "prop", "key": "gear", "name": "混合模式齿轮"},
+                            "role": VisualAssetRole.PROP_REFERENCE.value,
+                            "order": 1,
+                        }
+                    ],
+                },
+            },
+            positive_prompt="Hybrid prompt for page 1",
+            negative_prompt="",
+            required_capabilities=["txt2img"],
+            warnings=[],
+            source_hash=spec_service._image_spec_source_hash(
+                context_hash=real_hash,
+                plan_hash=shot1.plan_hash,
+                prompt_type=ImagePromptType.HYBRID,
+                negative_preset=None,
+            ),
+            spec_hash="spec-hybrid-1",
+            compiler_key="test",
+        )
+        session.add(hybrid_spec)
+        session.commit()
+
+        client = _build_client(session)
+        # image1 来自 natural_language run，但当前工作台选中 hybrid 工具，应保留 hybrid 上下文且 spec_stale=False
+        resp = client.post(
+            f"/api/image-generation/pages/{page1.id}/images/{ctx['image1'].id}/select",
+            params={"prompt_type": ImagePromptType.HYBRID.value},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["selected_image_id"] == ctx["image1"].id
+        assert body["prompt_type"] == ImagePromptType.HYBRID.value
+        assert body["latest_spec_id"] == hybrid_spec.id
+        assert body["spec_stale"] is False
+        assert body["positive_prompt"] == "Hybrid prompt for page 1"
+        assert body["reference_images"] == [
+            {
+                "object_id": ctx["ref_plan_only"].id,
+                "object_url": object_url(ctx["ref_plan_only"].id),
+                "label": "混合模式齿轮",
+                "role": VisualAssetRole.PROP_REFERENCE.value,
+                "slot_label": "#1",
             }
         ]
     finally:

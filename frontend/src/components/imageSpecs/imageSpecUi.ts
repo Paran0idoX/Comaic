@@ -33,9 +33,10 @@ export type AutoOpenSpecDrawerParams = {
   targetUnavailable: boolean
   legacyLocation: boolean
   dismissedForTask: boolean
+  llmConfigMissing?: boolean
 }
 
-/** 仅当已选中有效脚本任务、尚无已编译规格且当前没有活跃编译时自动展开编译配置抽屉。 */
+/** 仅当已选中有效脚本任务、尚无已编译规格、无活跃编译且已配置 LLM 时自动展开编译配置抽屉。 */
 export const shouldAutoOpenSpecConfigDrawer = (params: AutoOpenSpecDrawerParams): boolean =>
   params.hasValidTask &&
   !params.targetUnavailable &&
@@ -43,6 +44,7 @@ export const shouldAutoOpenSpecConfigDrawer = (params: AutoOpenSpecDrawerParams)
   !params.compilationActive &&
   !params.submitting &&
   !params.dismissedForTask &&
+  !params.llmConfigMissing &&
   params.specsCount === 0
 
 export type ImageSpecStageItemsInput = {

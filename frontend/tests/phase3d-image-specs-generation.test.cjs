@@ -107,6 +107,19 @@ test('imageSpecUi 正确解析格式、控制空结果自动展开抽屉并构�
     }),
     false,
   )
+  assert.equal(
+    ui.shouldAutoOpenSpecConfigDrawer({
+      specsCount: 0,
+      compilationActive: false,
+      submitting: false,
+      hasValidTask: true,
+      targetUnavailable: false,
+      legacyLocation: false,
+      dismissedForTask: false,
+      llmConfigMissing: true,
+    }),
+    false,
+  )
 
   let recompiled = 0
   const staleItems = ui.buildImageSpecStageItems({
@@ -473,6 +486,54 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     await flush()
     assert.equal(compilePayloads.length, 1)
     assert.equal(compilePayloads[0].payload.resume_existing, true)
+
+    // 手动打开抽屉后，焦点刷新（loadTask）不得强行关闭用户正在编辑的抽屉
+    state.specCompilations.value = [
+      {
+        id: 302,
+        task_id: 101,
+        source_hash: 'h',
+        status: 'succeeded',
+        total_pages: 2,
+        completed_pages: 1,
+        total_specs: 6,
+        completed_specs: 3,
+        failed_pages: [{ page_no: 2 }],
+        error_code: null,
+        error_message: null,
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      },
+    ]
+    state.selectedCompilationId.value = 302
+    // 刷新后 status='succeeded' 但存在 failed_pages 时，历史失败横幅仍应展示失败页
+    assert.ok(state.historicalCompileBanner.value)
+    assert.equal(state.historicalCompileBanner.value.status, 'failed')
+    assert.deepEqual(state.historicalCompileBanner.value.failedPages, [2])
+
+    state.openConfigDrawer('config')
+    assert.equal(state.configDrawerVisible.value, true)
+    await state.loadTask()
+    await flush()
+    assert.equal(state.configDrawerVisible.value, true)
+
+    // 通过 ?tab=presets 打开后关闭抽屉，应重置 activeSpecTab='results' 避免后续 query 变化重复弹出
+    route.query = { project_id: '1', script_task_id: '101', tab: 'presets' }
+    await flush()
+    assert.equal(state.configDrawerVisible.value, true)
+    state.handleConfigDrawerVisibleChange(false)
+    await flush()
+    assert.equal(state.configDrawerVisible.value, false)
+    assert.equal(state.activeSpecTab.value, 'results')
+
+    // 省略 project_id 且携带失效 script_task_id 深链时，也必须识别失效并清理缓存
+    cachedTasks.set(1, 101)
+    clearedProjects.length = 0
+    route.query = { script_task_id: '9999' }
+    await state.loadProject()
+    await flush()
+    assert.equal(state.taskLocationUnavailable.value, true)
+    assert.ok(clearedProjects.includes(1))
   } finally {
     unmountedHook?.()
     scope.stop()
@@ -519,7 +580,9 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
 
   const confirmCalls = []
   let shouldConfirmAdopt = false
+  let pendingConfirmResolve = null
   const adoptedIds = []
+  const selectedImageCalls = []
   const cachedTasks = new Map([[1, 888]])
   const clearedProjects = []
   const selectedProjectId = vue.ref(1)
@@ -564,6 +627,15 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
       ElMessageBox: {
         confirm: async (message, title) => {
           confirmCalls.push({ message, title })
+          if (pendingConfirmResolve) {
+            await new Promise((resolve) => {
+              const prev = pendingConfirmResolve
+              pendingConfirmResolve = () => {
+                prev?.()
+                resolve()
+              }
+            })
+          }
           if (!shouldConfirmAdopt) throw 'cancel'
         },
       },
@@ -577,8 +649,29 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [
         { id: 1, name: '测试工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true },
+        { id: 2, name: '混合工具', provider: 'comfyui', prompt_type: 'hybrid', is_default: false },
       ],
       listGenerationBatches: async () => [],
+      selectGeneratedImage: async (pageId, imageId, options) => {
+        selectedImageCalls.push({ pageId, imageId, options })
+        return {
+          page_id: pageId,
+          page_no: pageId === 1001 ? 1 : 2,
+          prompt_type: options?.promptType ?? 'natural_language',
+          positive_prompt: '选图后保留提示词',
+          status: 'spec_ready',
+          selected_image_id: imageId,
+          latest_spec_id: 22,
+          spec_stale: true,
+          spec_warnings: [],
+          completed_candidates: 1,
+          images: [{ id: imageId, page_id: pageId, object_id: imageId, object_url: `/api/objects/${imageId}/content`, is_selected: true }],
+          script_summary: '第二页剧情摘要',
+          script_character_action: '举起齿轮观察',
+          script_dialogue: '这是父亲的缩写',
+          reference_images: [],
+        }
+      },
       listImageGenerationPages: async () => [
         {
           page_id: 1002,
@@ -728,6 +821,49 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     await state.adoptTrack(track)
     assert.equal(confirmCalls.length, 2)
     assert.deepEqual(adoptedIds, [77])
+
+    // 4. adoptTrack 确认框打开期间并发重复点击不得弹出第二个确认框或并发采用
+    pendingConfirmResolve = () => {}
+    shouldConfirmAdopt = false
+    const pendingAdopt = state.adoptTrack(track)
+    await state.adoptTrack({ ...track, id: 78, candidate_index: 3 })
+    assert.equal(confirmCalls.length, 3)
+    const finishConfirm = pendingConfirmResolve
+    pendingConfirmResolve = null
+    finishConfirm()
+    await pendingAdopt
+    assert.deepEqual(adoptedIds, [77])
+
+    // 5. 切换为 hybrid 工具后选图必须透传当前工具的 promptType，避免覆盖提示词类型与过期标记
+    state.selectedWorkflowId.value = 2
+    await flush()
+    const targetPage = state.pages.value.find((p) => p.page_id === 1002)
+    await state.selectFinalImage(targetPage, targetPage.images[0])
+    assert.equal(selectedImageCalls.length, 1)
+    assert.deepEqual(selectedImageCalls[0], {
+      pageId: 1002,
+      imageId: 902,
+      options: { promptType: 'hybrid' },
+    })
+    assert.equal(state.pages.value.find((p) => p.page_id === 1002).spec_stale, true)
+
+    // 6. 清空数字输入时不得出现 NaN
+    state.generationForm.width = undefined
+    state.generationForm.height = undefined
+    state.generationForm.candidates_per_page = undefined
+    assert.equal(state.normalizedCandidatesPerPage.value, 1)
+    assert.equal(state.streamPayload().width, 1024)
+    assert.equal(state.streamPayload().height, 1536)
+    assert.equal(state.streamPayload().candidates_per_page, 1)
+
+    // 7. 省略 project_id 且携带失效 script_task_id 深链时，也必须识别失效并清理缓存
+    cachedTasks.set(1, 101)
+    clearedProjects.length = 0
+    route.query = { script_task_id: '9999' }
+    await state.loadTasks()
+    await flush()
+    assert.equal(state.taskLocationUnavailable.value, true)
+    assert.ok(clearedProjects.includes(1))
   } finally {
     unmountedHook?.()
     scope.stop()
@@ -763,6 +899,7 @@ test('Phase 3D 静态红线校验：零 el-badge、零空 el-tab-pane、零 110p
     assert.equal(/\$\{[^}]*total_pages\}p/.test(content), false, `${rel} must not hardcode 2p suffix`)
     assert.equal(emojiRe.test(content), false, `${rel} must not contain system emojis`)
     assert.equal(legacyVarRe.test(content), false, `${rel} must not use legacy CSS vars`)
+    assert.equal(/<nav[^>]*role="tablist"/.test(content), false, `${rel} must not override <nav> with role="tablist"`)
   }
 
   // 验证 i18n 中英文键对称且新增文案无系统 Emoji
