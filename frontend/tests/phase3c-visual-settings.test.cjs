@@ -843,7 +843,19 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   }
   assert.ok(libTpl.includes('type="file"'))
   assert.ok(libTpl.includes(':id="uploadFileInputId"'))
-  assert.ok(libTpl.includes(':for="uploadFileInputId"'))
+  assert.equal(
+    (libTpl.match(/:for="uploadFileInputId"/g) || []).length,
+    1,
+    'upload file input should have exactly one associated label',
+  )
+  const labelSlotBlocks = libTpl.match(/<template #label>[\s\S]*?<\/template>/g) || []
+  for (const block of labelSlotBlocks) {
+    assert.equal(
+      /<label\b/.test(block),
+      false,
+      `must not nest <label> inside el-form-item #label: ${block}`,
+    )
+  }
   assert.ok(libSrc.includes('min(960px, calc(100vw - 32px))'))
   assert.ok(libSrc.includes('formatLocalDateTime'))
 
@@ -879,4 +891,495 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.equal(zh.referenceLibrary.confirmOutfitNow, '立即确认')
   assert.equal(zh.referenceLibrary.goRecompile, '前往重编')
   assert.equal(zh.visualSettings.next.handoffToSpecs, '前往生图准备')
+})
+
+test('复审回归：VisualProfileEditor 多摘要部分保存不重提已成功条目，且 WeakMap 键兼容原始对象与响应式 Proxy', async () => {
+  const loader = createSrcLoader()
+  const profileUi = loader.load('components/referenceLibrary/visualProfileUi.ts')
+
+  // 1. createFactKeyRegistry 对原始对象与 Vue reactive Proxy 返回同一稳定键
+  const rawFact = {
+    kind: 'head',
+    attribute: 'hair',
+    must_keep: true,
+    polarity: 'required',
+    source_field: 'appearance',
+    source_excerpt: '黑发',
+    views: ['identity_face'],
+    selected: 0,
+    default_index: 0,
+    selection_reason: 'explicit',
+    options: [{ natural: 'Black hair', tags: ['black hair'] }],
+  }
+  const registry = profileUi.createFactKeyRegistry()
+  const reactiveFact = vue.reactive(rawFact)
+  assert.equal(registry.keyOf(rawFact), registry.keyOf(reactiveFact))
+
+  // 2. 多条摘要保存：第 0 条成功、第 1 条冲突失败，重试时仅提交第 1 条
+  const makeProfile = (id, kind, text) => ({
+    id,
+    revision: 1,
+    source_hash: 'c'.repeat(64),
+    kind,
+    project_id: 1,
+    owner_id: id,
+    format_version: 1,
+    data: {
+      human: true,
+      facts: [
+        {
+          ...rawFact,
+          attribute: `${kind}_attr`,
+          options: [{ natural: text, tags: [kind] }],
+        },
+      ],
+    },
+  })
+
+  const submitted = []
+  let failSecond = true
+  const comp = compileSfcSetup('components/referenceLibrary/VisualProfileEditor.vue', {
+    './visualProfileUi': profileUi,
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    'element-plus': { ElMessage: { error() {} } },
+    '@/api/errors': { apiErrorMessage: (e) => e.message },
+    '@/api/references': {
+      updateVisualProfile: async (profile) => {
+        submitted.push({ id: profile.id, revision: profile.revision })
+        if (profile.id === 2 && failSecond) {
+          throw new Error('reference.profile_conflict')
+        }
+        return { ...profile, revision: profile.revision + 1 }
+      },
+    },
+  })
+
+  const props = vue.reactive({
+    disabled: false,
+    confirmReplacement: async () => true,
+    profiles: [makeProfile(1, 'character', 'Initial char'), makeProfile(2, 'outfit', 'Initial outfit')],
+  })
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup(props, { emit() {}, expose() {} }))
+  try {
+    state.drafts.value[0].data.facts[0].options[0].natural = 'Updated char'
+    state.drafts.value[1].data.facts[0].options[0].natural = 'Updated outfit'
+    await vue.nextTick()
+    assert.equal(state.dirty.value, true)
+
+    await state.save()
+    assert.deepEqual(submitted, [
+      { id: 1, revision: 1 },
+      { id: 2, revision: 1 },
+    ])
+    assert.equal(state.drafts.value[0].revision, 2)
+    assert.equal(state.dirty.value, true, '第 1 条未保存成功，仍保持脏态')
+
+    failSecond = false
+    await state.save()
+    assert.deepEqual(
+      submitted,
+      [
+        { id: 1, revision: 1 },
+        { id: 2, revision: 1 },
+        { id: 2, revision: 1 },
+      ],
+      '重试时不得重复提交已成功的第 0 条摘要',
+    )
+    assert.equal(state.dirty.value, false)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('复审回归：VisualSettingsWorkspaceView 清空脚本任务兼容 undefined、保留角色评测类型、回退默认页签并隔离任务切换期自动应用', async () => {
+  const route = vue.reactive({
+    path: '/visual-settings',
+    query: { project_id: '1', script_task_id: '999', tab: 'bindings' },
+  })
+  const selectedProjectId = vue.ref(1)
+  const cachedScriptTasks = new Map([[1, 11]])
+  const clearedProjects = []
+  const warnings = []
+  const successes = []
+  const fetchedCharacterTaskIds = []
+  const outfitAssignments = []
+  let resolveStatus = null
+
+  const loader = createSrcLoader({})
+  const visualSettingsUiMod = loader.load('components/visualSettings/visualSettingsUi.ts')
+  const workspaceActivityMod = loader.load('utils/workspaceActivity.ts')
+
+  const task11 = { id: 11, project_id: 1, outline_version_id: 110, status: 'succeeded', total_pages: 4 }
+  const task12 = { id: 12, project_id: 1, outline_version_id: 110, status: 'succeeded', total_pages: 4 }
+  const draftOutfit = {
+    id: 31,
+    project_id: 1,
+    outline_character_id: 101,
+    key: 'k-31',
+    version: 1,
+    name: '雨衣',
+    status: 'draft',
+    garment_components: ['雨衣'],
+    layer_order: [],
+    colors: [],
+    materials: [],
+    patterns: [],
+    accessories: [],
+    trigger_tokens: [],
+    negative_constraints: '',
+  }
+  const outfitsData = [draftOutfit]
+  let mountedHook = null
+
+  const comp = compileSfcSetup('views/VisualSettingsWorkspaceView.vue', {
+    vue: { ...vue, onMounted: (fn) => { mountedHook = fn } },
+    pinia: { storeToRefs: (store) => store },
+    'vue-router': {
+      useRoute: () => route,
+      useRouter: () => ({
+        replace: async (next) => { route.query = { ...next.query } },
+        push: async (next) => { route.path = next.path; route.query = { ...next.query } },
+        resolve: (next) => ({ fullPath: next.path }),
+      }),
+    },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: {
+        error() {},
+        warning: (msg) => warnings.push(msg),
+        success: (msg) => successes.push(msg),
+      },
+      ElMessageBox: { confirm: async () => {} },
+    },
+    '@/api/errors': loader.load('api/errors.ts'),
+    '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
+    '@/api/references': {
+      listProjectReferenceCharacters: async () => [
+        { id: 101, name: '林夏', character_key: 'linxia', visual_type: 'realistic_human' },
+      ],
+      listOutlineReferenceCharacters: async () => [
+        { id: 101, name: '林夏', character_key: 'linxia', visual_type: 'realistic_human' },
+      ],
+    },
+    '@/api/scripts': {
+      listProjectScriptTasks: async () => [task11, task12],
+      listScriptTaskCharacters: async (taskId) => {
+        fetchedCharacterTaskIds.push(taskId)
+        return [
+          {
+            id: taskId * 100,
+            outline_character_id: 101,
+            name: '林夏',
+            character_key: 'linxia',
+            section_no: 1,
+            outfit_variant_id: null,
+            outline_character: null,
+          },
+        ]
+      },
+      listScriptTaskScenes: async (taskId) => [
+        { id: taskId * 10, task_id: taskId, name: `场景 ${taskId}`, selected_visual_version_id: null },
+      ],
+    },
+    '@/api/visualSettings': {
+      listOutfits: async () => outfitsData,
+      listSceneVersions: async () => [
+        {
+          id: 41,
+          project_id: 1,
+          script_scene_id: 110,
+          version: 1,
+          status: 'draft',
+          landmarks: [],
+          spatial_relations: {},
+          camera_presets: [],
+          object_states: {},
+          color_palette: [],
+          lighting_state: {},
+        },
+      ],
+      listVisualAssets: async () => [],
+      createOutfit: async (_pid, payload) => payload,
+      createSceneVersion: async (_pid, payload) => payload,
+      setConfigurationStatus: async (_kind, id, status) => {
+        if (resolveStatus) await resolveStatus()
+        outfitsData.find((item) => item.id === id).status = status
+        return { id, status }
+      },
+      assignOutfitVariant: async (charId, outfitId) => {
+        outfitAssignments.push({ charId, outfitId })
+        return { id: charId, outfit_variant_id: outfitId }
+      },
+      selectSceneVisualVersion: async () => ({}),
+      getConfigurationUsage: async () => ({ id: 1, binding_count: 0, bindings: [] }),
+      deleteConfigurationDraft: async () => ({ id: 1 }),
+      updateOutlineCharacterVisualType: async (id, visual_type) => ({ id, visual_type }),
+    },
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/referenceLibrary/ReferenceLibrary.vue': {},
+    '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/VisualSettingDetails.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
+    '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity() {} }) },
+    '@/stores/jobs': { useJobsStore: () => ({ getLatestJobForTarget: () => null }) },
+    '@/stores/projectContext': {
+      useProjectContextStore: () => ({
+        selectedProjectId,
+        getLastScriptTaskId: (pid) => cachedScriptTasks.get(pid) ?? null,
+        setLastScriptTaskId: (pid, tid) => cachedScriptTasks.set(pid, tid),
+        clearLastScriptTaskId: (pid) => {
+          clearedProjects.push(pid)
+          cachedScriptTasks.delete(pid)
+        },
+      }),
+    },
+    '@/utils/workspaceActivity': workspaceActivityMod,
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup({}, { emit() {}, expose() {} }))
+  try {
+    await mountedHook()
+    await flush()
+
+    // 1. 失效 script_task_id 仅告警一次，再次刷新不重复弹警告
+    assert.equal(warnings.length, 1)
+    await state.loadProjectData()
+    await flush()
+    assert.equal(warnings.length, 1, '同一失效深链重复刷新不得重复弹告警')
+
+    // 2. 切到任务 11 后，outlineCharacterOptions 不得被空 outline_character 覆盖为 stylized_human
+    route.query = { project_id: '1', script_task_id: '11', tab: 'bindings' }
+    await flush()
+    assert.equal(state.selectedTaskId.value, 11)
+    assert.equal(state.outlineCharacterOptions.value[0].visual_type, 'realistic_human')
+
+    // 3. 修改角色评测类型后同步更新 projectOutlineCharacters，清空任务（含 Element Plus clearable 发出 undefined）不回滚且不请求 undefined 任务
+    await state.handleCharacterVisualTypeChange(101, 'non_human')
+    assert.equal(state.outlineCharacterOptions.value[0].visual_type, 'non_human')
+
+    fetchedCharacterTaskIds.length = 0
+    clearedProjects.length = 0
+    state.selectedTaskId.value = undefined
+    state.handleScriptTaskSelection(undefined)
+    await flush()
+    assert.equal(state.selectedTaskId.value, null)
+    assert.deepEqual(fetchedCharacterTaskIds, [], '清空下拉不得以 undefined 请求脚本任务接口')
+    assert.ok(clearedProjects.includes(1), '清空下拉应清理 projectContext 脚本任务缓存')
+    assert.equal(route.query.script_task_id, undefined)
+    assert.equal(state.librarySceneVersions.value.length, 1, '清空任务后应回退展示项目全量场景版本')
+    assert.equal(state.outlineCharacterOptions.value[0].visual_type, 'non_human', '清空任务后不得回滚已保存的评测类型')
+
+    // 4. URL 移除 ?tab（如浏览器后退或侧栏直达）时回退默认页签 references；别名重复进入也规范化 URL
+    route.query = { project_id: '1' }
+    await flush()
+    assert.equal(state.activeBibleTab.value, 'references')
+    route.query = { project_id: '1', tab: 'assets' }
+    await flush()
+    assert.equal(state.activeBibleTab.value, 'references')
+    assert.equal(route.query.tab, 'references')
+
+    // 5. 「确认并应用」期间切换脚本任务，不得将草稿绑定到新任务的角色
+    route.query = { project_id: '1', script_task_id: '11', tab: 'drafts' }
+    await flush()
+    assert.equal(state.selectedTaskId.value, 11)
+    let releaseApproval
+    resolveStatus = () => new Promise((resolve) => { releaseApproval = resolve })
+    const pendingApprove = state.approveAndApplyDraft('outfit', draftOutfit)
+    await flush()
+    route.query = { project_id: '1', script_task_id: '12', tab: 'drafts' }
+    await flush()
+    releaseApproval()
+    await pendingApprove
+    await flush()
+    assert.deepEqual(outfitAssignments, [], '审批期间切换任务后不得自动绑定到新任务')
+    assert.equal(successes.at(-1), 'visualSettings.messages.saved')
+  } finally {
+    scope.stop()
+  }
+})
+
+test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过、切换上下文清理 bindSceneId、槽位缩略图兼容无本地预览资产', async () => {
+  const { FakeEventSource } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  const originalWindow = global.window
+  global.EventSource = FakeEventSource
+  global.window = { addEventListener() {}, removeEventListener() {} }
+
+  let singletonJobs = null
+  const loader = createSrcLoader({
+    '@/api/jobs': {
+      isActiveJobStatus: (s) => s === 'queued' || s === 'running',
+      isTerminalJobStatus: (s) => ['succeeded', 'failed', 'suspended'].includes(s),
+      jobEventsUrl: (id) => `/api/jobs/${id}/events`,
+      listJobs: async () => [],
+      getJob: async () => ({ id: 1, status: 'succeeded' }),
+      suspendJob: async () => ({ id: 1, status: 'suspended' }),
+    },
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!singletonJobs) singletonJobs = setup()
+        return singletonJobs
+      },
+    },
+  })
+  const jobsStoreMod = loader.load('stores/jobs.ts')
+  const useJobMod = loader.load('composables/useJob.ts')
+  const refRunMod = loader.load('runs/referenceGeneration.ts')
+  const refLibHelper = loader.load('components/referenceLibrary/referenceLibrary.ts')
+  const visualSettingsUiMod = loader.load('components/visualSettings/visualSettingsUi.ts')
+  const datetimeMod = loader.load('utils/datetime.ts')
+
+  const props = vue.reactive({
+    projectId: 1,
+    scriptTaskId: 11,
+    characters: [{ id: 11, label: '林夏' }],
+    outfits: [
+      { id: 51, outline_character_id: 11, name: '工装', version: 1, status: 'approved', accessories: [] },
+      { id: 52, outline_character_id: 11, name: '雨衣', version: 1, status: 'approved', accessories: [] },
+    ],
+    currentCharacters: [
+      { outline_character_id: 11, outfit_variant_id: 51 },
+      { outline_character_id: 11, outfit_variant_id: 52 },
+    ],
+    scenes: [{ id: 71, name: '码头', reference_subject_id: null }],
+    sceneVersions: [],
+    assets: [
+      {
+        id: 10,
+        project_id: 1,
+        entity_type: 'character',
+        entity_id: 11,
+        reference_subject_id: null,
+        outfit_variant_id: null,
+        role: 'identity_face',
+        status: 'approved',
+        version: 2,
+        object_id: null,
+        object_url: null,
+        renderer_locator: 'comfy/face.png',
+      },
+      {
+        id: 9,
+        project_id: 1,
+        entity_type: 'character',
+        entity_id: 11,
+        reference_subject_id: null,
+        outfit_variant_id: null,
+        role: 'identity_face',
+        status: 'approved',
+        version: 1,
+        object_id: 9,
+        object_url: '/api/objects/9/content',
+      },
+    ],
+    tools: [
+      {
+        id: 2,
+        name: 'EditTool',
+        provider: 'openai_images_compatible',
+        is_default: true,
+        capabilities: {
+          features: ['txt2img', 'img2img'],
+          reference_images: { max_images: 2, requires_canvas: true, transport: 'multipart' },
+        },
+      },
+    ],
+  })
+
+  const route = vue.reactive({ path: '/visual-settings', query: { project_id: '1' } })
+  const comp = compileSfcSetup('components/referenceLibrary/ReferenceLibrary.vue', {
+    vue: { ...vue, onMounted: () => {}, onBeforeUnmount: () => {} },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    'vue-router': {
+      useRoute: () => route,
+      useRouter: () => ({ replace: async (next) => { route.query = { ...next.query } }, push: async () => {} }),
+    },
+    'element-plus': { ElMessage: { success() {}, error() {}, warning() {} }, ElMessageBox: { confirm: async () => {} } },
+    '@element-plus/icons-vue': {},
+    '@/api/errors': loader.load('api/errors.ts'),
+    '@/api/references': {
+      visualProfileRefs: (profiles) => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
+      listReferenceCategories: async () => [
+        {
+          entity_type: 'character',
+          roles: [
+            { role: 'identity_face', label_key: 'identity_face' },
+            { role: 'identity_full_body', label_key: 'identity_full_body' },
+          ],
+        },
+        { entity_type: 'scene', roles: [{ role: 'scene_master', label_key: 'scene_master' }] },
+      ],
+      listReferenceSubjects: async () => [{ id: 21, project_id: 1, entity_type: 'scene', name: '码头', description: '', negative_constraints: '' }],
+      listReferenceTasks: async () => [],
+      getReferenceTask: async () => ({}),
+      createReferenceSubject: async () => ({}),
+      updateReferenceSubject: async () => ({}),
+      bindSceneReferenceSubject: async () => ({}),
+      previewReferencePrompts: async (_pid, payload) => ({
+        visual_profiles: [{ id: 1, revision: 1, source_hash: 'a'.repeat(64), kind: 'character', project_id: 1, owner_id: 11, format_version: 1, data: { human: true, facts: [] } }],
+        prompts: Object.fromEntries(payload.roles.map((r) => [r, { positive: `prompt ${r}`, negative: '' }])),
+      }),
+      createReferenceTask: async () => ({}),
+      continueReferenceTask: async () => ({}),
+      approveReferenceImage: async () => ({}),
+    },
+    '@/api/visualSettings': { uploadVisualAsset: async () => ({}), setVisualAssetStatus: async () => ({}) },
+    '@/components/jobs/JobProgressBar.vue': {},
+    '@/components/jobs/JobStatusBadge.vue': {},
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/InfoTip.vue': {},
+    '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/composables/useJob': useJobMod,
+    '@/runs/referenceGeneration': refRunMod,
+    '@/stores/jobs': jobsStoreMod,
+    '@/utils/datetime': datetimeMod,
+    './referenceLibrary': refLibHelper,
+    './ReferenceBatchGenerator.vue': {},
+    './ReferenceQuickPicker.vue': {},
+    './VisualProfileEditor.vue': {},
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup(props, { emit() {}, expose() {} }))
+  try {
+    await flush()
+
+    // 1. 槽位缩略图跳过无 object_url 的 renderer_locator，优先命中可预览已确认图
+    assert.equal(state.approvedSlotMap.value.get('identity_face')?.length, 2)
+    assert.equal(state.slotPreviewAsset('identity_face')?.id, 9)
+    assert.deepEqual(state.slotPreviewUrls('identity_face'), ['/api/objects/9/content'])
+    assert.equal(state.approvedCount(state.selectedOwner.value), 2)
+
+    // 2. clearable 发出 undefined 时，多造型和必选画布校验仍严格拦截
+    state.openGenerator('identity_full_body')
+    await flush()
+    state.generateForm.outfit_variant_id = 51
+    state.generateForm.canvas_asset_id = 9
+    assert.equal(state.canCreate.value, true)
+    state.generateForm.outfit_variant_id = undefined
+    assert.equal(state.canCreate.value, false, '清空造型发出 undefined 时不得绕过多造型校验')
+    state.generateForm.outfit_variant_id = 51
+    state.generateForm.canvas_asset_id = undefined
+    assert.equal(state.canCreate.value, false, '清空画布发出 undefined 时不得绕过画布必选校验')
+
+    // 3. 切换 scriptTaskId 或 projectId 时清空 bindSceneId，防止跨任务/跨项目误绑
+    state.bindSceneId.value = 71
+    props.scriptTaskId = 12
+    await flush()
+    assert.equal(state.bindSceneId.value, null)
+    state.bindSceneId.value = 71
+    props.projectId = 2
+    await flush()
+    assert.equal(state.bindSceneId.value, null)
+  } finally {
+    scope.stop()
+    jobsStoreMod.useJobsStore().disposeAll()
+    global.EventSource = originalEventSource
+    global.window = originalWindow
+  }
 })

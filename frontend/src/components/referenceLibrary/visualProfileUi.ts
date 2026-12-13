@@ -1,3 +1,4 @@
+import { toRaw } from 'vue'
 import type { ReferenceRole, VisualFact, VisualProfile } from '@/api/references'
 
 const CHARACTER_VIEWS: readonly ReferenceRole[] = [
@@ -114,17 +115,18 @@ export type FactKeyRegistry = {
   keyOf: (fact: VisualFact) => string
 }
 
-/** 为每条 VisualFact 分配生命周期内唯一的稳定渲染键，不污染提交后端的 JSON 数据。 */
+/** 为每条 VisualFact 分配生命周期内唯一的稳定渲染键（对 Vue 响应式 Proxy 自动解包），不污染提交后端的 JSON 数据。 */
 export const createFactKeyRegistry = (): FactKeyRegistry => {
   let sequence = 0
   const keys = new WeakMap<VisualFact, string>()
 
   const keyOf = (fact: VisualFact): string => {
-    const existing = keys.get(fact)
+    const raw = toRaw(fact)
+    const existing = keys.get(raw)
     if (existing) return existing
     sequence += 1
     const next = `visual-fact-${sequence}`
-    keys.set(fact, next)
+    keys.set(raw, next)
     return next
   }
 

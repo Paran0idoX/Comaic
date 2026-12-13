@@ -55,6 +55,7 @@ import {
   formatArrayText,
   normalizeCharacterVisualType,
   parseJsonArray,
+  parseValidCharacterVisualType,
   parseVisualSettingsTab,
   resolveAutoApplyCharacterForDraftOutfit,
   resolveAutoApplySceneForDraftVersion,
@@ -175,6 +176,12 @@ const canApplyScene = computed(
 
 let projectLoadSequence = 0
 let taskLoadSequence = 0
+let lastWarnedUnavailableTaskKey: string | null = null
+const CHARACTER_VISUAL_TYPES: readonly CharacterVisualType[] = [
+  'realistic_human',
+  'stylized_human',
+  'non_human',
+]
 
 const copyData = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 const arrayText = formatArrayText
@@ -199,11 +206,17 @@ const outlineCharacterOptions = computed(() => {
   })
   characters.value.forEach((item) => {
     if (item.outline_character_id) {
+      const existing = values.get(item.outline_character_id)
+      // 分段角色未附带有效评测类型时保留大纲基准值，避免覆盖已配置的写实/非人类型。
+      const visualType =
+        parseValidCharacterVisualType(item.outline_character?.visual_type) ??
+        existing?.visual_type ??
+        'stylized_human'
       values.set(item.outline_character_id, {
         id: item.outline_character_id,
         label: item.name,
         character_key: item.character_key,
-        visual_type: normalizeCharacterVisualType(item.outline_character?.visual_type),
+        visual_type: visualType,
       })
     }
   })
@@ -242,7 +255,7 @@ const unresolvedBindingCount = computed(
 
 // 场景版本归属于脚本任务；项目级缓存仍供参考素材复用，审核列表与批量确认共用任务范围。
 const librarySceneVersions = computed(() => {
-  if (selectedTaskId.value === null) return sceneVersions.value
+  if (selectedTaskId.value == null) return sceneVersions.value
   const sceneIds = new Set(
     scenes.value.filter((scene) => scene.task_id === selectedTaskId.value).map((scene) => scene.id),
   )
@@ -271,15 +284,15 @@ const filteredSceneVersions = computed(() => filterByLibraryStatus(librarySceneV
 
 const workspaceQuery = computed(() => ({
   ...route.query,
-  project_id: selectedProjectId.value === null ? undefined : String(selectedProjectId.value),
-  script_task_id: selectedTaskId.value === null ? undefined : String(selectedTaskId.value),
+  project_id: selectedProjectId.value == null ? undefined : String(selectedProjectId.value),
+  script_task_id: selectedTaskId.value == null ? undefined : String(selectedTaskId.value),
 }))
 
 const imageSpecsHandoffTo = computed<RouteLocationRaw>(() => ({
   path: '/image-specs',
   query: {
-    project_id: selectedProjectId.value === null ? undefined : String(selectedProjectId.value),
-    script_task_id: selectedTaskId.value === null ? undefined : String(selectedTaskId.value),
+    project_id: selectedProjectId.value == null ? undefined : String(selectedProjectId.value),
+    script_task_id: selectedTaskId.value == null ? undefined : String(selectedTaskId.value),
   },
 }))
 
@@ -587,7 +600,13 @@ const loadProjectData = async () => {
               : (tasks.value[0]?.id ?? null)
 
     if (requestedTaskId !== null && !requestedExists) {
-      ElMessage.warning(t('visualSettings.errors.targetUnavailable'))
+      const warnKey = `${projectId}:${requestedTaskId}`
+      if (lastWarnedUnavailableTaskKey !== warnKey) {
+        lastWarnedUnavailableTaskKey = warnKey
+        ElMessage.warning(t('visualSettings.errors.targetUnavailable'))
+      }
+    } else {
+      lastWarnedUnavailableTaskKey = null
     }
     if (nextTaskId !== selectedTaskId.value) {
       selectedTaskId.value = nextTaskId
@@ -605,7 +624,7 @@ const loadProjectData = async () => {
 
 const loadTaskVisuals = async () => {
   const projectId = selectedProjectId.value
-  const taskId = selectedTaskId.value
+  const taskId = typeof selectedTaskId.value === 'number' ? selectedTaskId.value : null
   const requestId = ++taskLoadSequence
   if (projectId === null) return
   taskVisualLoading.value = true
@@ -740,6 +759,7 @@ const saveScene = async (apply = false) => {
 
 const approveConfig = async (kind: SettingKind, id: number) => {
   const projectId = selectedProjectId.value
+  if (kind === 'outfit' && approvingOutfitId.value === id) return
   if (kind === 'outfit') approvingOutfitId.value = id
   try {
     await setConfigurationStatus(kind, id, 'approved')
@@ -757,13 +777,21 @@ const approveConfig = async (kind: SettingKind, id: number) => {
   }
 }
 
-/** 草稿审核箱一键「确认并应用」：确认状态，并在绑定目标唯一且未冲突时自动应用到当前脚本任务。 */
+/** 草稿审核箱一键「确认并应用」：确认状态，并在任务上下文未切换且目标唯一无冲突时自动应用到当前脚本任务。 */
 const approveAndApplyDraft = async (kind: SettingKind, item: SettingVersion) => {
   const projectId = selectedProjectId.value
+  const taskId = selectedTaskId.value
   const key = `${kind}-${item.id}`
-  if (approvingDraftKey.value !== null || removingConfiguration.value !== null) return
+  if (
+    approvingDraftKey.value !== null ||
+    removingConfiguration.value !== null ||
+    batchApprovingKind.value !== null
+  ) {
+    return
+  }
   approvingDraftKey.value = key
   let statusApproved = false
+  let appliedOrBound = false
   try {
     await setConfigurationStatus(kind, item.id, 'approved')
     statusApproved = true
@@ -771,30 +799,48 @@ const approveAndApplyDraft = async (kind: SettingKind, item: SettingVersion) => 
       detailVersion.value.status = 'approved'
     }
     if (projectId === selectedProjectId.value) {
-      if (kind === 'outfit') {
-        const autoTarget = resolveAutoApplyCharacterForDraftOutfit(
-          item as OutfitVariant,
-          characters.value,
-          bindingLookups.value.outfitById,
-        )
-        if (autoTarget) {
-          await assignOutfitVariant(autoTarget.id, item.id)
-          autoTarget.outfit_variant_id = item.id
-        }
-      } else {
-        const autoScene = resolveAutoApplySceneForDraftVersion(
-          item as SceneVisualVersion,
-          bindingLookups.value.sceneById,
-          bindingLookups.value.sceneVersionById,
-        )
-        if (autoScene) {
-          await selectSceneVisualVersion(autoScene.id, item.id)
-          autoScene.selected_visual_version_id = item.id
+      const sameTaskContext = taskId === selectedTaskId.value && !taskVisualLoading.value
+      if (sameTaskContext) {
+        if (kind === 'outfit') {
+          const outfit = item as OutfitVariant
+          const alreadyBound = characters.value.some(
+            (character) => character.outfit_variant_id === outfit.id,
+          )
+          const autoTarget = resolveAutoApplyCharacterForDraftOutfit(
+            outfit,
+            characters.value,
+            bindingLookups.value.outfitById,
+          )
+          if (autoTarget) {
+            await assignOutfitVariant(autoTarget.id, outfit.id)
+            autoTarget.outfit_variant_id = outfit.id
+            appliedOrBound = true
+          } else if (alreadyBound) {
+            appliedOrBound = true
+          }
+        } else {
+          const version = item as SceneVisualVersion
+          const existingScene = bindingLookups.value.sceneById.get(version.script_scene_id)
+          const alreadyBound = existingScene?.selected_visual_version_id === version.id
+          const autoScene = resolveAutoApplySceneForDraftVersion(
+            version,
+            bindingLookups.value.sceneById,
+            bindingLookups.value.sceneVersionById,
+          )
+          if (autoScene) {
+            await selectSceneVisualVersion(autoScene.id, version.id)
+            autoScene.selected_visual_version_id = version.id
+            appliedOrBound = true
+          } else if (alreadyBound) {
+            appliedOrBound = true
+          }
         }
       }
       await loadProjectData()
     }
-    ElMessage.success(t('visualSettings.review.approvedAndApplied'))
+    ElMessage.success(
+      t(appliedOrBound ? 'visualSettings.review.approvedAndApplied' : 'visualSettings.messages.saved'),
+    )
   } catch (error) {
     if (statusApproved && projectId === selectedProjectId.value) {
       await loadProjectData()
@@ -806,7 +852,14 @@ const approveAndApplyDraft = async (kind: SettingKind, item: SettingVersion) => 
 }
 
 const removeConfiguration = async (kind: SettingKind, item: SettingVersion) => {
-  if (removingConfiguration.value || item.status === 'archived') return
+  if (
+    removingConfiguration.value !== null ||
+    approvingDraftKey.value !== null ||
+    batchApprovingKind.value !== null ||
+    item.status === 'archived'
+  ) {
+    return
+  }
   const projectId = selectedProjectId.value
   const action = item.status === 'draft' ? 'delete' : 'archive'
   removingConfiguration.value = `${kind}-${item.id}`
@@ -856,6 +909,13 @@ const removeConfiguration = async (kind: SettingKind, item: SettingVersion) => {
 }
 
 const approveAllDrafts = async (kind: SettingKind) => {
+  if (
+    batchApprovingKind.value !== null ||
+    approvingDraftKey.value !== null ||
+    removingConfiguration.value !== null
+  ) {
+    return
+  }
   const projectId = selectedProjectId.value
   const taskId = selectedTaskId.value
   if (kind === 'scene' && taskVisualLoading.value) return
@@ -918,9 +978,11 @@ const handleCharacterVisualTypeChange = async (characterId: number, value: unkno
   if (value !== 'realistic_human' && value !== 'stylized_human' && value !== 'non_human') {
     return
   }
+  const projectId = selectedProjectId.value
   savingCharacterTypeIds.value = [...savingCharacterTypeIds.value, characterId]
   try {
     const result = await updateOutlineCharacterVisualType(characterId, value)
+    if (projectId !== selectedProjectId.value) return
     characters.value.forEach((character) => {
       if (character.outline_character_id === characterId) {
         character.outline_character = {
@@ -931,9 +993,13 @@ const handleCharacterVisualTypeChange = async (characterId: number, value: unkno
     })
     const outlineCharacter = outlineCharacters.value.find((item) => item.id === characterId)
     if (outlineCharacter) outlineCharacter.visual_type = result.visual_type
+    const projectCharacter = projectOutlineCharacters.value.find((item) => item.id === characterId)
+    if (projectCharacter) projectCharacter.visual_type = result.visual_type
     ElMessage.success(t('visualSettings.messages.characterTypeSaved'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.characterTypeSave')))
+    if (projectId === selectedProjectId.value) {
+      ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.characterTypeSave')))
+    }
   } finally {
     savingCharacterTypeIds.value = savingCharacterTypeIds.value.filter((id) => id !== characterId)
   }
@@ -946,8 +1012,20 @@ const handleProjectCreated = (project: Project) => {
   selectedProjectId.value = project.id
 }
 
-const handleScriptTaskSelection = () => {
-  if (selectedProjectId.value !== null && selectedTaskId.value === null) {
+const handleScriptTaskSelection = (value?: unknown) => {
+  // Element Plus clearable 兼容：将空值统一归一化为 null，避免产生 script_task_id=undefined。
+  const normalized =
+    value === undefined
+      ? typeof selectedTaskId.value === 'number'
+        ? selectedTaskId.value
+        : null
+      : typeof value === 'number'
+        ? value
+        : null
+  if (selectedTaskId.value !== normalized) {
+    selectedTaskId.value = normalized
+  }
+  if (selectedProjectId.value !== null && normalized === null) {
     projectContext.clearLastScriptTaskId?.(selectedProjectId.value)
   }
   void router.replace({
@@ -957,6 +1035,7 @@ const handleScriptTaskSelection = () => {
 
 watch(selectedProjectId, () => {
   taskLoadSequence += 1
+  lastWarnedUnavailableTaskKey = null
   tasks.value = []
   characters.value = []
   scenes.value = []
@@ -975,28 +1054,33 @@ watch(selectedProjectId, () => {
   void loadProjectData()
 })
 
-watch(selectedTaskId, () => {
+watch(selectedTaskId, (nextValue) => {
+  if (nextValue === undefined) {
+    selectedTaskId.value = null
+    return
+  }
   characters.value = []
   scenes.value = []
-  if (selectedProjectId.value !== null && selectedTaskId.value !== null) {
-    projectContext.setLastScriptTaskId?.(selectedProjectId.value, selectedTaskId.value)
+  if (selectedProjectId.value !== null && nextValue !== null) {
+    projectContext.setLastScriptTaskId?.(selectedProjectId.value, nextValue)
   }
   void loadTaskVisuals()
 })
 
 watch(activeBibleTab, (tab) => {
   if (route.query.tab === tab) return
+  if (tab === 'references' && route.query.tab === undefined) return
   void router.replace({ query: { ...route.query, tab } })
 })
 
 watch(
   () => route.query,
   (query) => {
-    if (query.tab !== undefined) {
-      const nextTab = parseVisualSettingsTab(query.tab)
-      if (activeBibleTab.value !== nextTab) {
-        activeBibleTab.value = nextTab
-      }
+    const nextTab = parseVisualSettingsTab(query.tab)
+    if (activeBibleTab.value !== nextTab) {
+      activeBibleTab.value = nextTab
+    } else if (query.tab !== undefined && query.tab !== nextTab) {
+      void router.replace({ query: { ...query, tab: nextTab } })
     }
     const projectId = queryId(query.project_id)
     if (projectId !== null && projectId !== selectedProjectId.value) {
@@ -1004,7 +1088,7 @@ watch(
       return
     }
     const taskId = queryId(query.script_task_id)
-    if (taskId !== null && taskId !== selectedTaskId.value && tasks.value.length > 0) {
+    if (taskId !== null && !loading.value && taskId !== selectedTaskId.value) {
       const exists = tasks.value.some((item) => item.id === taskId)
       if (!exists && selectedProjectId.value !== null) {
         projectContext.clearLastScriptTaskId?.(selectedProjectId.value)
@@ -1046,7 +1130,9 @@ onMounted(async () => {
           v-model="selectedTaskId"
           class="script-task-select"
           clearable
+          :value-on-clear="null"
           filterable
+          :disabled="tasks.length === 0"
           :placeholder="t('visualSettings.scriptTaskPlaceholder')"
           :aria-label="t('visualSettings.scriptTask')"
           @change="handleScriptTaskSelection"
@@ -1130,6 +1216,7 @@ onMounted(async () => {
 
                   <el-table
                     :data="outlineCharacterOptions"
+                    row-key="id"
                     class="binding-table face-type-table"
                   >
                     <el-table-column :label="t('visualSettings.character')" min-width="200">
@@ -1150,7 +1237,7 @@ onMounted(async () => {
                           @change="handleCharacterVisualTypeChange(row.id, $event)"
                         >
                           <el-option
-                            v-for="value in ['realistic_human', 'stylized_human', 'non_human']"
+                            v-for="value in CHARACTER_VISUAL_TYPES"
                             :key="value"
                             :label="t(`visualSettings.characterVisualTypes.${value}`)"
                             :value="value"
@@ -1167,7 +1254,7 @@ onMounted(async () => {
                   :description="t('visualSettings.assignments.emptyCharacters')"
                 />
 
-                <el-table v-else :data="characters" max-height="460" class="binding-table">
+                <el-table v-else :data="characters" row-key="id" max-height="460" class="binding-table">
                   <el-table-column :label="t('visualSettings.character')" min-width="190">
                     <template #default="{ row }">
                       <strong>{{ row.name }}</strong>
@@ -1184,6 +1271,7 @@ onMounted(async () => {
                         class="binding-select"
                         :model-value="row.outfit_variant_id"
                         clearable
+                        :value-on-clear="null"
                         :aria-label="`${row.name} · ${t('visualSettings.outfits.title')}`"
                         :placeholder="t('visualSettings.assignments.defaultOutfit')"
                         @change="handleCharacterOutfitChange(row, $event)"
@@ -1257,7 +1345,7 @@ onMounted(async () => {
                   :description="t('visualSettings.assignments.emptyScenes')"
                 />
 
-                <el-table v-else :data="scenes" max-height="480" class="binding-table">
+                <el-table v-else :data="scenes" row-key="id" max-height="480" class="binding-table">
                   <el-table-column :label="t('visualSettings.scenes.scene')" min-width="240">
                     <template #default="{ row }">
                       <strong>{{ row.name }}</strong>
@@ -1269,6 +1357,7 @@ onMounted(async () => {
                         class="binding-select"
                         :model-value="row.selected_visual_version_id"
                         clearable
+                        :value-on-clear="null"
                         :aria-label="`${row.name} · ${t('visualSettings.scenes.title')}`"
                         :placeholder="t('visualSettings.assignments.noSceneVersion')"
                         @change="handleSceneVersionChange(row, $event)"
@@ -1378,6 +1467,11 @@ onMounted(async () => {
                       plain
                       :icon="Check"
                       :loading="batchApprovingKind === 'outfit'"
+                      :disabled="
+                        approvingDraftKey !== null ||
+                        removingConfiguration !== null ||
+                        (batchApprovingKind !== null && batchApprovingKind !== 'outfit')
+                      "
                       @click="approveAllDrafts('outfit')"
                     >
                       {{ t('visualSettings.review.approveAllCount', { count: draftOutfits.length }) }}
@@ -1426,7 +1520,11 @@ onMounted(async () => {
                         plain
                         :icon="Check"
                         :loading="approvingDraftKey === `outfit-${item.id}`"
-                        :disabled="removingConfiguration !== null || batchApprovingKind !== null"
+                        :disabled="
+                          removingConfiguration !== null ||
+                          batchApprovingKind !== null ||
+                          (approvingDraftKey !== null && approvingDraftKey !== `outfit-${item.id}`)
+                        "
                         @click="approveAndApplyDraft('outfit', item)"
                       >
                         {{ t('visualSettings.review.approveAndApply') }}
@@ -1475,6 +1573,11 @@ onMounted(async () => {
                       plain
                       :icon="Check"
                       :loading="batchApprovingKind === 'scene'"
+                      :disabled="
+                        approvingDraftKey !== null ||
+                        removingConfiguration !== null ||
+                        (batchApprovingKind !== null && batchApprovingKind !== 'scene')
+                      "
                       @click="approveAllDrafts('scene')"
                     >
                       {{ t('visualSettings.review.approveAllCount', { count: draftScenes.length }) }}
@@ -1523,7 +1626,11 @@ onMounted(async () => {
                         plain
                         :icon="Check"
                         :loading="approvingDraftKey === `scene-${item.id}`"
-                        :disabled="removingConfiguration !== null || batchApprovingKind !== null"
+                        :disabled="
+                          removingConfiguration !== null ||
+                          batchApprovingKind !== null ||
+                          (approvingDraftKey !== null && approvingDraftKey !== `scene-${item.id}`)
+                        "
                         @click="approveAndApplyDraft('scene', item)"
                       >
                         {{ t('visualSettings.review.approveAndApply') }}

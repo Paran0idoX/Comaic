@@ -17,11 +17,17 @@ export const parseVisualSettingsTab = (raw: unknown): VisualSettingsTab => {
   return 'references'
 }
 
-/** 将角色评测类型收敛到已知枚举，避免历史空值导致下拉框呈现空白。 */
-export const normalizeCharacterVisualType = (value: unknown): CharacterVisualType => {
-  if (value === 'realistic_human' || value === 'non_human') return value
-  return 'stylized_human'
+/** 判断输入是否为已知角色评测类型枚举值，用于合并时保留有效基准值。 */
+export const parseValidCharacterVisualType = (value: unknown): CharacterVisualType | null => {
+  if (value === 'realistic_human' || value === 'stylized_human' || value === 'non_human') {
+    return value
+  }
+  return null
 }
+
+/** 将角色评测类型收敛到已知枚举，避免历史空值导致下拉框呈现空白。 */
+export const normalizeCharacterVisualType = (value: unknown): CharacterVisualType =>
+  parseValidCharacterVisualType(value) ?? 'stylized_human'
 
 export const FOCUS_REFRESH_COOLDOWN_MS = 1500
 

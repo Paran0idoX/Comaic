@@ -305,6 +305,12 @@ const activeCategoryRoles = computed(() => categoryRoles(category.value))
 const approvedSlotMap = computed(() =>
   buildApprovedSlotMap(currentAssets.value, activeCategoryRoles.value, matchesOutfitScope),
 )
+const slotPreviewAsset = (role: ReferenceRole): VisualAsset | null =>
+  (approvedSlotMap.value.get(role) ?? []).find((asset) => Boolean(assetImageUrl(asset))) ?? null
+const slotPreviewUrls = (role: ReferenceRole): string[] =>
+  (approvedSlotMap.value.get(role) ?? [])
+    .map((asset) => assetImageUrl(asset))
+    .filter((url): url is string => Boolean(url))
 const roleOptions = computed(() => categoryRoles(editorOwner.value?.category ?? category.value))
 const outfitOptions = computed(() =>
   editorOutfits.value.filter(
@@ -355,7 +361,9 @@ const requiresCanvas = computed(() =>
   Boolean(selectedTool.value?.capabilities.reference_images?.requires_canvas),
 )
 // 切换为不消费画布的工具后，隐藏字段不能继续参与容量检查或请求。
-const effectiveCanvasId = computed(() => (requiresCanvas.value ? generateForm.canvas_asset_id : null))
+const effectiveCanvasId = computed(() =>
+  requiresCanvas.value ? (generateForm.canvas_asset_id ?? null) : null,
+)
 const imageCapacity = computed(() => {
   const tool = selectedTool.value
   const config = tool?.capabilities.reference_images
@@ -434,7 +442,7 @@ const canCreate = computed(
   () =>
     canSubmit.value &&
     selectedSourcesAvailable.value &&
-    (!requiresCanvas.value || generateForm.canvas_asset_id !== null) &&
+    (!requiresCanvas.value || generateForm.canvas_asset_id != null) &&
     withinCapacity.value &&
     (editorOwner.value?.category !== 'scene' ||
       generateForm.scene_scope === 0 ||
@@ -443,7 +451,7 @@ const canCreate = computed(
       )) &&
     (!ambiguousOutfits.value ||
       generateForm.roles.every((role) => role === 'identity_face') ||
-      generateForm.outfit_variant_id !== null),
+      generateForm.outfit_variant_id != null),
 )
 const requestCount = computed(() => generateForm.roles.length * generateForm.candidate_count)
 const boundScenes = computed(() =>
@@ -485,12 +493,34 @@ const recompileSpecsLocation = computed<RouteLocationRaw>(() => ({
   },
 }))
 
-const approvedCount = (owner: ReferenceOwner) =>
-  props.projectId === null
-    ? 0
-    : ownerAssets(availableAssets.value, owner, props.projectId).filter(
-        (asset) => asset.status === 'approved',
-      ).length
+// 单趟预计算各对象已确认数量，避免下拉项渲染期重复执行 O(N×M log M) 筛选排序。
+const approvedCountByOwnerKey = computed(() => {
+  const counts = new Map<string, number>()
+  if (props.projectId === null) return counts
+  for (const asset of availableAssets.value) {
+    if (asset.project_id !== props.projectId || asset.status !== 'approved') continue
+    const key =
+      asset.entity_type === 'character'
+        ? asset.entity_id !== null
+          ? `character:${asset.entity_id}`
+          : null
+        : asset.reference_subject_id != null
+          ? `${asset.entity_type}:${asset.reference_subject_id}`
+          : null
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return counts
+})
+
+const approvedCount = (owner: ReferenceOwner) => {
+  if (props.projectId === null) return 0
+  if (owner.sceneVersionId === undefined) {
+    return approvedCountByOwnerKey.value.get(owner.key) ?? 0
+  }
+  return ownerAssets(availableAssets.value, owner, props.projectId).filter(
+    (asset) => asset.status === 'approved',
+  ).length
+}
 
 const taskRoles = (task: ReferenceTask) =>
   task.selected_roles?.length
@@ -1187,7 +1217,7 @@ const requestPayload = (): ReferenceRequest | null => {
     entity_type: editorOwner.value.category,
     entity_id: editorOwner.value.category === 'scene' ? null : editorOwner.value.characterId,
     reference_subject_id: editorOwner.value.subjectId,
-    outfit_variant_id: generateForm.outfit_variant_id,
+    outfit_variant_id: generateForm.outfit_variant_id ?? null,
     tool_preset_id: generateForm.tool_preset_id,
     roles: [...generateForm.roles],
     sizes: toolSupportsSize.value
@@ -1632,6 +1662,7 @@ watch(
     resetQuickPicker()
     approvedAssets.value = {}
     downstreamStaleNotice.value = false
+    bindSceneId.value = null
     focusRefreshThrottle.reset()
     loadSequence += 1
     // 已打开的批量弹窗仍属于原项目，只保留其生成订阅，其余列表订阅随项目切换释放。
@@ -1650,6 +1681,7 @@ watch(
   () => {
     resetQuickPicker()
     downstreamStaleNotice.value = false
+    bindSceneId.value = null
   },
 )
 watch(
@@ -1695,14 +1727,16 @@ const handleWindowFocus = () => {
   void refreshLibrary()
 }
 
-onMounted(() => window.addEventListener('focus', handleWindowFocus))
+onMounted(() => {
+  if (typeof window !== 'undefined') window.addEventListener('focus', handleWindowFocus)
+})
 onBeforeUnmount(() => {
   libraryDisposed = true
   resetQuickPicker()
   loadSequence += 1
   promptSequence += 1
   referenceWatchers.stopAll()
-  window.removeEventListener('focus', handleWindowFocus)
+  if (typeof window !== 'undefined') window.removeEventListener('focus', handleWindowFocus)
 })
 </script>
 
@@ -1716,7 +1750,7 @@ onBeforeUnmount(() => {
       <div class="library-heading__actions">
         <el-button
           type="primary"
-          :class="{ 'ai-gradient-button': canOpenBatch && !generateDialog && !batchContext }"
+          :class="{ 'ai-gradient-button': canOpenBatch && !generateDialog && !batchContext && !quickDialog }"
           :icon="MagicStick"
           :disabled="!canOpenBatch"
           @click="openBatchGenerator"
@@ -1906,14 +1940,18 @@ onBeforeUnmount(() => {
 
           <div class="role-card__thumb">
             <el-image
-              v-if="approvedSlotMap.get(role)?.[0] && assetImageUrl(approvedSlotMap.get(role)![0]!)"
-              :src="assetImageUrl(approvedSlotMap.get(role)![0]!)!"
-              :preview-src-list="[assetImageUrl(approvedSlotMap.get(role)![0]!)!]"
-              :alt="slotThumbnailAlt(role, approvedSlotMap.get(role)![0]!)"
-              fit="cover"
+              v-if="slotPreviewAsset(role)"
+              :src="assetImageUrl(slotPreviewAsset(role)!)!"
+              :preview-src-list="slotPreviewUrls(role)"
+              :alt="slotThumbnailAlt(role, slotPreviewAsset(role)!)"
+              fit="contain"
               lazy
               preview-teleported
             />
+            <div v-else-if="(approvedSlotMap.get(role)?.length ?? 0) > 0" class="role-card__empty">
+              <el-icon aria-hidden="true"><Picture /></el-icon>
+              <span>{{ t('visualSettings.assets.noLocalPreview') }}</span>
+            </div>
             <div v-else class="role-card__empty">
               <el-icon aria-hidden="true"><Picture /></el-icon>
               <span>{{ t('referenceLibrary.slotEmpty') }}</span>
@@ -2035,6 +2073,7 @@ onBeforeUnmount(() => {
           <JobProgressBar
             :percentage="taskProgress(displayedTask)"
             :status="displayedTask.status"
+            :label="t('referenceLibrary.history')"
             show-text
           />
           <el-alert
@@ -2200,6 +2239,7 @@ onBeforeUnmount(() => {
           <el-select
             v-model="uploadForm.outfit_variant_id"
             clearable
+            :value-on-clear="null"
             :placeholder="t('referenceLibrary.anyOutfit')"
           >
             <el-option
@@ -2212,16 +2252,12 @@ onBeforeUnmount(() => {
         </el-form-item>
         <el-form-item>
           <template #label>
-            <label :for="uploadFileInputId" class="field-with-info upload-label">
+            <span class="field-with-info">
               {{ t('visualSettings.image') }}
               <InfoTip :content="t('referenceLibrary.uploadHelp')" :label="t('visualSettings.image')" />
-            </label>
+            </span>
           </template>
           <div class="upload-file-box">
-            <label :for="uploadFileInputId" class="upload-file-trigger">
-              <el-icon aria-hidden="true"><Upload /></el-icon>
-              <span>{{ t('referenceLibrary.chooseFiles') }}</span>
-            </label>
             <input
               :id="uploadFileInputId"
               :key="fileInputKey"
@@ -2232,6 +2268,10 @@ onBeforeUnmount(() => {
               :disabled="saving"
               @change="selectedFiles = Array.from(($event.target as HTMLInputElement).files || [])"
             />
+            <label :for="uploadFileInputId" class="upload-file-trigger">
+              <el-icon aria-hidden="true"><Upload /></el-icon>
+              <span>{{ t('referenceLibrary.chooseFiles') }}</span>
+            </label>
           </div>
           <p v-if="selectedFiles.length" class="help tabular">
             {{ t('referenceLibrary.pendingUploads', { count: selectedFiles.length }, selectedFiles.length) }}{{ colonSeparator }}{{ selectedFiles.map((file) => file.name).join(listSeparator) }}
@@ -2309,6 +2349,7 @@ onBeforeUnmount(() => {
             <el-select
               v-model="generateForm.outfit_variant_id"
               clearable
+              :value-on-clear="null"
               :placeholder="t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')"
               @change="configurationChanged"
             >
@@ -2319,7 +2360,7 @@ onBeforeUnmount(() => {
                 :label="outfitLabel(outfit)"
               />
             </el-select>
-            <p v-if="ambiguousOutfits && generateForm.outfit_variant_id === null" class="help">
+            <p v-if="ambiguousOutfits && generateForm.outfit_variant_id == null" class="help">
               {{ t('referenceLibrary.ambiguousOutfits') }}
             </p>
           </el-form-item>
@@ -2445,6 +2486,7 @@ onBeforeUnmount(() => {
             <el-select
               v-model="generateForm.canvas_asset_id"
               clearable
+              :value-on-clear="null"
               :placeholder="t('referenceLibrary.selectCanvas')"
               @change="configurationChanged"
             >
@@ -2457,7 +2499,7 @@ onBeforeUnmount(() => {
             </el-select>
           </el-form-item>
           <el-alert
-            v-if="requiresCanvas && generateForm.canvas_asset_id === null"
+            v-if="requiresCanvas && generateForm.canvas_asset_id == null"
             class="gen-dialog-alert"
             type="warning"
             :closable="false"
@@ -2999,16 +3041,25 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.upload-label {
-  cursor: pointer;
-}
-
 .upload-file-box {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
   width: 100%;
+}
+
+.upload-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .upload-file-trigger {
@@ -3030,16 +3081,23 @@ onBeforeUnmount(() => {
   color: var(--c-accent-text);
 }
 
-.upload-file-input {
-  max-width: 100%;
-  font-size: 13px;
-  color: var(--c-ink-secondary);
+.upload-file-input:focus-visible + .upload-file-trigger {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+}
+
+.upload-file-input:disabled + .upload-file-trigger {
+  border-color: var(--c-border);
+  background: var(--c-disabled-bg);
+  color: var(--c-disabled-fg);
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 /* 单对象参考图生成 960px 双栏拆分 */
 .gen-dialog-split {
   display: grid;
-  grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 380px) minmax(0, 1fr);
   gap: 20px;
   align-items: start;
 }
@@ -3100,7 +3158,7 @@ onBeforeUnmount(() => {
 }
 
 .size-inline-input {
-  width: 96px;
+  width: 88px;
 }
 
 .size-inline-row__sep {

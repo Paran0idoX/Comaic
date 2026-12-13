@@ -1142,6 +1142,7 @@ onBeforeUnmount(() => cleanupSubscription())
           <el-select
             v-model="selections[owner.key]!.canvasId"
             clearable
+            :value-on-clear="null"
             :placeholder="t('referenceLibrary.selectCanvas')"
           >
             <el-option
@@ -1357,6 +1358,7 @@ onBeforeUnmount(() => cleanupSubscription())
         <JobProgressBar
           :percentage="taskProgress(task).percentage"
           :status="task.status"
+          :label="t('referenceLibrary.batch.imageProgress', taskProgress(task))"
           show-text
         />
         <p class="batch-help tabular">

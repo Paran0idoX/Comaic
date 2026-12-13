@@ -7,6 +7,7 @@ import { apiErrorMessage } from '@/api/errors'
 import { updateVisualProfile, type VisualFact, type VisualProfile } from '@/api/references'
 import {
   areVisualProfilesEqual,
+  cloneVisualProfile,
   cloneVisualProfiles,
   createFactKeyRegistry,
   isVisualProfileEqual,
@@ -69,8 +70,9 @@ const save = async () => {
       const updated = await updateVisualProfile(profile)
       factKeys.assignProfiles([updated])
       drafts.value[index] = updated
+      // 逐条成功即刷新该条基线，避免后续条目冲突重试时重复提交已保存修订。
+      baselineProfiles.value[index] = cloneVisualProfile(updated)
     }
-    baselineProfiles.value = cloneVisualProfiles(drafts.value)
     emit('updated', cloneVisualProfiles(drafts.value))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.visual.saveFailed')))
