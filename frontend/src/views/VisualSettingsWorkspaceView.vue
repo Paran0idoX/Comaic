@@ -107,8 +107,15 @@ const approvingOutfitId = ref<number | null>(null)
 const approvingDraftKey = ref<string | null>(null)
 const activeBibleTab = ref<VisualSettingsTab>(parseVisualSettingsTab(route.query.tab))
 const libraryStatusFilter = ref<'draft' | 'approved' | 'archived' | 'all'>('draft')
+const versionLibraryDrawer = ref(false)
+const faceEvalExpanded = ref<string[]>([])
 const removingConfiguration = ref<string | null>(null)
 const batchApprovingKind = ref<SettingKind | null>(null)
+
+const openVersionLibrary = (status?: 'draft' | 'approved' | 'archived' | 'all') => {
+  if (status) libraryStatusFilter.value = status
+  versionLibraryDrawer.value = true
+}
 
 const outfitDialog = ref(false)
 const sceneDialog = ref(false)
@@ -267,6 +274,24 @@ const draftOutfits = computed(() => outfits.value.filter((item) => item.status =
 const draftScenes = computed(() =>
   librarySceneVersions.value.filter((item) => item.status === 'draft'),
 )
+const boundDraftOutfits = computed(() => {
+  const map = new Map<number, OutfitVariant>()
+  for (const character of characters.value) {
+    if (character.outfit_variant_id === null) continue
+    const outfit = bindingLookups.value.outfitById.get(character.outfit_variant_id)
+    if (outfit?.status === 'draft') map.set(outfit.id, outfit)
+  }
+  return [...map.values()]
+})
+const boundDraftScenes = computed(() => {
+  const map = new Map<number, SceneVisualVersion>()
+  for (const scene of scenes.value) {
+    if (scene.selected_visual_version_id === null) continue
+    const version = bindingLookups.value.sceneVersionById.get(scene.selected_visual_version_id)
+    if (version?.status === 'draft') map.set(version.id, version)
+  }
+  return [...map.values()]
+})
 const pendingDraftCount = computed(() => draftOutfits.value.length + draftScenes.value.length)
 const editableAssets = computed(() =>
   assets.value.filter(
@@ -411,7 +436,15 @@ const readinessItems = computed<StageStatusItem[]>(() => [
     to:
       selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0
         ? { path: '/scripts', query: { project_id: selectedProjectId.value ?? undefined } }
-        : { path: '/visual-settings', query: { ...workspaceQuery.value, tab: 'drafts' } },
+        : { path: '/visual-settings', query: { ...workspaceQuery.value, tab: 'bindings' } },
+    onAction:
+      selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0
+        ? undefined
+        : () => {
+            if (selectedTaskId.value === null || unresolvedBindingCount.value === 0) {
+              openVersionLibrary('draft')
+            }
+          },
     actionLabel: t(
       selectedTaskId.value === null && outfits.value.length + librarySceneVersions.value.length === 0
         ? 'scripts.actions.generateBatch'
@@ -706,7 +739,8 @@ const saveOutfit = async (apply = false) => {
       if (target) {
         if (selectedTaskId.value === target.taskId) activeBibleTab.value = 'bindings'
       } else {
-        activeBibleTab.value = 'drafts'
+        activeBibleTab.value = 'bindings'
+        versionLibraryDrawer.value = true
         libraryStatusFilter.value = 'draft'
         openSettingDetails('outfit', created)
       }
@@ -745,7 +779,8 @@ const saveScene = async (apply = false) => {
       if (target) {
         if (selectedTaskId.value === target.taskId) activeBibleTab.value = 'bindings'
       } else {
-        activeBibleTab.value = 'drafts'
+        activeBibleTab.value = 'bindings'
+        versionLibraryDrawer.value = true
         libraryStatusFilter.value = 'draft'
         openSettingDetails('scene', created)
       }
@@ -909,7 +944,7 @@ const removeConfiguration = async (kind: SettingKind, item: SettingVersion) => {
   }
 }
 
-const approveAllDrafts = async (kind: SettingKind) => {
+const approveAllDrafts = async (kind: SettingKind, scope: 'bound' | 'library' = 'library') => {
   if (
     batchApprovingKind.value !== null ||
     approvingDraftKey.value !== null ||
@@ -919,8 +954,15 @@ const approveAllDrafts = async (kind: SettingKind) => {
   }
   const projectId = selectedProjectId.value
   const taskId = selectedTaskId.value
-  if (kind === 'scene' && taskVisualLoading.value) return
-  const items = kind === 'outfit' ? draftOutfits.value : draftScenes.value
+  if ((kind === 'scene' || scope === 'bound') && taskVisualLoading.value) return
+  const items =
+    kind === 'outfit'
+      ? scope === 'bound'
+        ? boundDraftOutfits.value
+        : draftOutfits.value
+      : scope === 'bound'
+        ? boundDraftScenes.value
+        : draftScenes.value
   if (items.length === 0) return
   try {
     await ElMessageBox.confirm(
@@ -931,10 +973,11 @@ const approveAllDrafts = async (kind: SettingKind) => {
   } catch {
     return
   }
-  // 确认弹窗期间若切换了任务，不再提交旧范围的场景审批。
+  // 确认弹窗期间若切换了任务，不再提交旧范围的审批。
   if (
     projectId !== selectedProjectId.value ||
-    (kind === 'scene' && (taskId !== selectedTaskId.value || taskVisualLoading.value))
+    ((kind === 'scene' || scope === 'bound') &&
+      (taskId !== selectedTaskId.value || taskVisualLoading.value))
   ) {
     return
   }
@@ -1177,7 +1220,7 @@ onMounted(async () => {
           />
         </el-tab-pane>
 
-        <!-- Tab 2：脚本视觉绑定（上下分区：服装绑定 / 场景绑定，无嵌套子页签） -->
+        <!-- Tab 2：造型与场景（融合当前任务绑定与就地确认，历史版本管理收进右侧版本库抽屉） -->
         <el-tab-pane name="bindings">
           <template #label>
             <el-icon aria-hidden="true"><Setting /></el-icon>
@@ -1187,16 +1230,22 @@ onMounted(async () => {
             </span>
           </template>
 
-          <EmptyGuidance
-            v-if="selectedTaskId === null"
-            kind="missing-script"
-            compact
-          />
+          <div v-if="selectedTaskId === null" class="bindings-empty-stack">
+            <EmptyGuidance kind="missing-script" compact />
+            <div v-if="outfits.length + sceneVersions.length > 0" class="bindings-empty-library">
+              <el-button plain :icon="Collection" @click="openVersionLibrary()">
+                <span>{{ t('visualSettings.tabs.library') }}</span>
+                <span v-if="pendingDraftCount > 0" class="count-pill tabular btn-pill">
+                  {{ pendingDraftCount }}
+                </span>
+              </el-button>
+            </div>
+          </div>
 
           <div v-else class="bindings-stack">
-            <!-- 上区：服装绑定与评测人脸类型 -->
+            <!-- 上区：服装绑定与就地确认 -->
             <section class="sheet section-card">
-              <header class="section-card__heading">
+              <header class="section-card__heading section-card__heading--row">
                 <div class="section-card__title-group">
                   <div class="title-with-info">
                     <h2>{{ t('visualSettings.assignments.outfitBindings') }}</h2>
@@ -1209,52 +1258,38 @@ onMounted(async () => {
                     {{ characters.length }}
                   </span>
                 </div>
+                <div class="review-toolbar">
+                  <el-button
+                    v-if="boundDraftOutfits.length > 0"
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="Check"
+                    :loading="batchApprovingKind === 'outfit'"
+                    :disabled="
+                      approvingDraftKey !== null ||
+                      removingConfiguration !== null ||
+                      (batchApprovingKind !== null && batchApprovingKind !== 'outfit')
+                    "
+                    @click="approveAllDrafts('outfit', 'bound')"
+                  >
+                    {{ t('visualSettings.review.approveAllCount', { count: boundDraftOutfits.length }) }}
+                  </el-button>
+                  <el-button
+                    size="small"
+                    plain
+                    :icon="Collection"
+                    @click="openVersionLibrary()"
+                  >
+                    <span>{{ t('visualSettings.tabs.library') }}</span>
+                    <span v-if="pendingDraftCount > 0" class="count-pill tabular btn-pill">
+                      {{ pendingDraftCount }}
+                    </span>
+                  </el-button>
+                </div>
               </header>
 
               <div class="section-card__body">
-                <div v-if="outlineCharacterOptions.length > 0" class="face-type-section">
-                  <div class="face-type-section__header title-with-info">
-                    <h3>{{ t('visualSettings.assignments.faceEvalType') }}</h3>
-                    <InfoTip
-                      :content="t('visualSettings.assignments.characterTypesHint')"
-                      :label="t('visualSettings.assignments.faceEvalType')"
-                    />
-                  </div>
-
-                  <el-table
-                    :data="outlineCharacterOptions"
-                    row-key="id"
-                    class="binding-table face-type-table"
-                  >
-                    <el-table-column :label="t('visualSettings.character')" min-width="200">
-                      <template #default="{ row }">
-                        <strong>{{ row.label }}</strong>
-                      </template>
-                    </el-table-column>
-                    <el-table-column
-                      :label="t('visualSettings.assignments.faceEvalType')"
-                      min-width="240"
-                    >
-                      <template #default="{ row }">
-                        <el-select
-                          class="face-type-select"
-                          :model-value="row.visual_type"
-                          :aria-label="`${row.label} · ${t('visualSettings.assignments.faceEvalType')}`"
-                          :loading="savingCharacterTypeIds.includes(row.id)"
-                          @change="handleCharacterVisualTypeChange(row.id, $event)"
-                        >
-                          <el-option
-                            v-for="value in CHARACTER_VISUAL_TYPES"
-                            :key="value"
-                            :label="t(`visualSettings.characterVisualTypes.${value}`)"
-                            :value="value"
-                          />
-                        </el-select>
-                      </template>
-                    </el-table-column>
-                  </el-table>
-                </div>
-
                 <el-empty
                   v-if="characters.length === 0"
                   :image-size="56"
@@ -1262,17 +1297,17 @@ onMounted(async () => {
                 />
 
                 <el-table v-else :data="characters" row-key="id" max-height="460" class="binding-table">
-                  <el-table-column :label="t('visualSettings.character')" min-width="190">
+                  <el-table-column :label="t('visualSettings.character')" min-width="170">
                     <template #default="{ row }">
                       <strong>{{ row.name }}</strong>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualSettings.review.section')" width="96">
+                  <el-table-column :label="t('visualSettings.review.section')" width="84">
                     <template #default="{ row }">
                       <span class="tabular">§{{ row.section_no ?? '-' }}</span>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualSettings.outfits.title')" min-width="300">
+                  <el-table-column :label="t('visualSettings.outfits.title')" min-width="260">
                     <template #default="{ row }">
                       <el-select
                         class="binding-select"
@@ -1292,9 +1327,55 @@ onMounted(async () => {
                       </el-select>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualSettings.actionsColumn')" min-width="180">
+                  <el-table-column :label="t('visualSettings.details.status')" width="124">
+                    <template #default="{ row }">
+                      <el-tag
+                        v-if="
+                          row.outfit_variant_id !== null &&
+                          bindingLookups.outfitById.get(row.outfit_variant_id)
+                        "
+                        size="small"
+                        :type="
+                          statusTagType(bindingLookups.outfitById.get(row.outfit_variant_id)!.status)
+                        "
+                      >
+                        {{
+                          t(
+                            `visualSettings.status.${bindingLookups.outfitById.get(row.outfit_variant_id)!.status}`,
+                          )
+                        }}
+                      </el-tag>
+                      <span v-else class="binding-status-muted">-</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column :label="t('visualSettings.actionsColumn')" min-width="240">
                     <template #default="{ row }">
                       <div class="table-row-actions">
+                        <el-button
+                          v-if="
+                            row.outfit_variant_id !== null &&
+                            bindingLookups.outfitById.get(row.outfit_variant_id)?.status === 'draft'
+                          "
+                          size="small"
+                          type="primary"
+                          plain
+                          :icon="Check"
+                          :loading="approvingDraftKey === `outfit-${row.outfit_variant_id}`"
+                          :disabled="
+                            removingConfiguration !== null ||
+                            batchApprovingKind !== null ||
+                            (approvingDraftKey !== null &&
+                              approvingDraftKey !== `outfit-${row.outfit_variant_id}`)
+                          "
+                          @click="
+                            approveAndApplyDraft(
+                              'outfit',
+                              bindingLookups.outfitById.get(row.outfit_variant_id)!,
+                            )
+                          "
+                        >
+                          {{ t('visualSettings.approve') }}
+                        </el-button>
                         <el-button
                           v-if="
                             row.outfit_variant_id !== null &&
@@ -1334,14 +1415,31 @@ onMounted(async () => {
               </div>
             </section>
 
-            <!-- 下区：场景绑定 -->
+            <!-- 中区：场景绑定与就地确认 -->
             <section class="sheet section-card">
-              <header class="section-card__heading">
+              <header class="section-card__heading section-card__heading--row">
                 <div class="section-card__title-group">
                   <h2>{{ t('visualSettings.assignments.sceneBindings') }}</h2>
                   <span v-if="scenes.length > 0" class="count-pill tabular">
                     {{ scenes.length }}
                   </span>
+                </div>
+                <div v-if="boundDraftScenes.length > 0" class="review-toolbar">
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="Check"
+                    :loading="batchApprovingKind === 'scene'"
+                    :disabled="
+                      approvingDraftKey !== null ||
+                      removingConfiguration !== null ||
+                      (batchApprovingKind !== null && batchApprovingKind !== 'scene')
+                    "
+                    @click="approveAllDrafts('scene', 'bound')"
+                  >
+                    {{ t('visualSettings.review.approveAllCount', { count: boundDraftScenes.length }) }}
+                  </el-button>
                 </div>
               </header>
 
@@ -1353,12 +1451,12 @@ onMounted(async () => {
                 />
 
                 <el-table v-else :data="scenes" row-key="id" max-height="480" class="binding-table">
-                  <el-table-column :label="t('visualSettings.scenes.scene')" min-width="240">
+                  <el-table-column :label="t('visualSettings.scenes.scene')" min-width="210">
                     <template #default="{ row }">
                       <strong>{{ row.name }}</strong>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualSettings.scenes.title')" min-width="320">
+                  <el-table-column :label="t('visualSettings.scenes.title')" min-width="260">
                     <template #default="{ row }">
                       <el-select
                         class="binding-select"
@@ -1378,9 +1476,59 @@ onMounted(async () => {
                       </el-select>
                     </template>
                   </el-table-column>
-                  <el-table-column :label="t('visualSettings.actionsColumn')" min-width="180">
+                  <el-table-column :label="t('visualSettings.details.status')" width="124">
+                    <template #default="{ row }">
+                      <el-tag
+                        v-if="
+                          row.selected_visual_version_id !== null &&
+                          bindingLookups.sceneVersionById.get(row.selected_visual_version_id)
+                        "
+                        size="small"
+                        :type="
+                          statusTagType(
+                            bindingLookups.sceneVersionById.get(row.selected_visual_version_id)!
+                              .status,
+                          )
+                        "
+                      >
+                        {{
+                          t(
+                            `visualSettings.status.${bindingLookups.sceneVersionById.get(row.selected_visual_version_id)!.status}`,
+                          )
+                        }}
+                      </el-tag>
+                      <span v-else class="binding-status-muted">-</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column :label="t('visualSettings.actionsColumn')" min-width="240">
                     <template #default="{ row }">
                       <div class="table-row-actions">
+                        <el-button
+                          v-if="
+                            row.selected_visual_version_id !== null &&
+                            bindingLookups.sceneVersionById.get(row.selected_visual_version_id)
+                              ?.status === 'draft'
+                          "
+                          size="small"
+                          type="primary"
+                          plain
+                          :icon="Check"
+                          :loading="approvingDraftKey === `scene-${row.selected_visual_version_id}`"
+                          :disabled="
+                            removingConfiguration !== null ||
+                            batchApprovingKind !== null ||
+                            (approvingDraftKey !== null &&
+                              approvingDraftKey !== `scene-${row.selected_visual_version_id}`)
+                          "
+                          @click="
+                            approveAndApplyDraft(
+                              'scene',
+                              bindingLookups.sceneVersionById.get(row.selected_visual_version_id)!,
+                            )
+                          "
+                        >
+                          {{ t('visualSettings.approve') }}
+                        </el-button>
                         <el-button
                           v-if="
                             row.selected_visual_version_id !== null &&
@@ -1418,250 +1566,292 @@ onMounted(async () => {
                 </el-table>
               </div>
             </section>
+
+            <!-- 下区：可选的一致性评测人脸类型（默认折叠，不抢占造型与场景首屏） -->
+            <section v-if="outlineCharacterOptions.length > 0" class="sheet section-card face-eval-card">
+              <el-collapse v-model="faceEvalExpanded" class="face-eval-collapse">
+                <el-collapse-item
+                  name="face-eval"
+                  :title="t('visualSettings.assignments.faceEvalTypeOptional')"
+                >
+                  <p class="face-eval-hint">
+                    {{ t('visualSettings.assignments.characterTypesHint') }}
+                  </p>
+                  <el-table
+                    :data="outlineCharacterOptions"
+                    row-key="id"
+                    class="binding-table face-type-table"
+                  >
+                    <el-table-column :label="t('visualSettings.character')" min-width="200">
+                      <template #default="{ row }">
+                        <strong>{{ row.label }}</strong>
+                      </template>
+                    </el-table-column>
+                    <el-table-column
+                      :label="t('visualSettings.assignments.faceEvalType')"
+                      min-width="240"
+                    >
+                      <template #default="{ row }">
+                        <el-select
+                          class="face-type-select"
+                          :model-value="row.visual_type"
+                          :aria-label="`${row.label} · ${t('visualSettings.assignments.faceEvalType')}`"
+                          :loading="savingCharacterTypeIds.includes(row.id)"
+                          @change="handleCharacterVisualTypeChange(row.id, $event)"
+                        >
+                          <el-option
+                            v-for="value in CHARACTER_VISUAL_TYPES"
+                            :key="value"
+                            :label="t(`visualSettings.characterVisualTypes.${value}`)"
+                            :value="value"
+                          />
+                        </el-select>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-collapse-item>
+              </el-collapse>
+            </section>
           </div>
-        </el-tab-pane>
-
-        <!-- Tab 3：草稿审核箱（单层上下分区：服装版本 / 场景版本，右侧操作横向并排） -->
-        <el-tab-pane name="drafts">
-          <template #label>
-            <el-icon aria-hidden="true"><Collection /></el-icon>
-            <span>{{ t('visualSettings.tabs.drafts') }}</span>
-            <span v-if="pendingDraftCount > 0" class="count-pill tabular">
-              {{ pendingDraftCount }}
-            </span>
-          </template>
-
-          <section class="sheet section-card review-inbox">
-            <header class="section-card__heading section-card__heading--row">
-              <h2>{{ t('visualSettings.tabs.drafts') }}</h2>
-              <el-segmented
-                v-model="libraryStatusFilter"
-                :options="[
-                  { label: t('visualSettings.review.draft'), value: 'draft' },
-                  { label: t('visualSettings.review.approved'), value: 'approved' },
-                  { label: t('visualSettings.status.archived'), value: 'archived' },
-                  { label: t('visualSettings.review.all'), value: 'all' },
-                ]"
-              />
-            </header>
-
-            <div class="section-card__body drafts-stack">
-              <!-- 服装版本分区 -->
-              <section class="drafts-group">
-                <div class="drafts-group__bar">
-                  <div class="section-card__title-group">
-                    <h3>{{ t('visualSettings.outfits.title') }}</h3>
-                    <span v-if="filteredOutfits.length > 0" class="count-pill tabular">
-                      {{ filteredOutfits.length }}
-                    </span>
-                  </div>
-                  <div class="review-toolbar">
-                    <el-button
-                      size="small"
-                      :icon="Plus"
-                      :disabled="selectedProjectId === null"
-                      @click="openOutfitEditor()"
-                    >
-                      {{ t('visualSettings.add') }}
-                    </el-button>
-                    <el-button
-                      v-if="draftOutfits.length > 0"
-                      size="small"
-                      type="primary"
-                      plain
-                      :icon="Check"
-                      :loading="batchApprovingKind === 'outfit'"
-                      :disabled="
-                        approvingDraftKey !== null ||
-                        removingConfiguration !== null ||
-                        (batchApprovingKind !== null && batchApprovingKind !== 'outfit')
-                      "
-                      @click="approveAllDrafts('outfit')"
-                    >
-                      {{ t('visualSettings.review.approveAllCount', { count: draftOutfits.length }) }}
-                    </el-button>
-                  </div>
-                </div>
-
-                <div class="review-list">
-                  <el-empty
-                    v-if="filteredOutfits.length === 0"
-                    :image-size="52"
-                    :description="t('visualSettings.empty')"
-                  />
-                  <article v-for="item in filteredOutfits" :key="item.id" class="review-row">
-                    <div class="review-row__content">
-                      <div class="review-row__title">
-                        <strong class="tabular">{{ item.name }} · v{{ item.version }}</strong>
-                        <el-tag size="small" :type="statusTagType(item.status)">
-                          {{ t(`visualSettings.status.${item.status}`) }}
-                        </el-tag>
-                      </div>
-                      <p v-if="item.garment_components.length">{{ arrayText(item.garment_components) }}</p>
-                      <div class="review-row__links">
-                        <el-button link type="primary" @click="openSettingDetails('outfit', item)">
-                          {{ t('ux.details') }}
-                        </el-button>
-                        <el-button link type="primary" @click="openOutfitEditor(item)">
-                          {{ t('ux.copyAndEdit') }}
-                        </el-button>
-                        <el-popover placement="bottom-start" :width="340" trigger="click">
-                          <template #reference>
-                            <el-button link :icon="InfoFilled">
-                              {{ t('visualSettings.review.technicalDetails') }}
-                            </el-button>
-                          </template>
-                          <span class="technical-detail">{{ item.key }}</span>
-                        </el-popover>
-                      </div>
-                    </div>
-
-                    <div class="review-row-actions">
-                      <el-button
-                        v-if="item.status === 'draft'"
-                        size="small"
-                        type="primary"
-                        plain
-                        :icon="Check"
-                        :loading="approvingDraftKey === `outfit-${item.id}`"
-                        :disabled="
-                          removingConfiguration !== null ||
-                          batchApprovingKind !== null ||
-                          (approvingDraftKey !== null && approvingDraftKey !== `outfit-${item.id}`)
-                        "
-                        @click="approveAndApplyDraft('outfit', item)"
-                      >
-                        {{ t('visualSettings.review.approveAndApply') }}
-                      </el-button>
-                      <el-button
-                        v-if="item.status !== 'archived'"
-                        size="small"
-                        type="danger"
-                        plain
-                        :disabled="
-                          removingConfiguration !== null ||
-                          batchApprovingKind !== null ||
-                          approvingDraftKey !== null
-                        "
-                        @click="removeConfiguration('outfit', item)"
-                      >
-                        {{ t(`visualSettings.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}
-                      </el-button>
-                    </div>
-                  </article>
-                </div>
-              </section>
-
-              <!-- 场景版本分区 -->
-              <section class="drafts-group">
-                <div class="drafts-group__bar">
-                  <div class="section-card__title-group">
-                    <h3>{{ t('visualSettings.scenes.title') }}</h3>
-                    <span v-if="filteredSceneVersions.length > 0" class="count-pill tabular">
-                      {{ filteredSceneVersions.length }}
-                    </span>
-                  </div>
-                  <div class="review-toolbar">
-                    <el-button
-                      size="small"
-                      :icon="Plus"
-                      :disabled="selectedProjectId === null"
-                      @click="openSceneEditor()"
-                    >
-                      {{ t('visualSettings.add') }}
-                    </el-button>
-                    <el-button
-                      v-if="draftScenes.length > 0"
-                      size="small"
-                      type="primary"
-                      plain
-                      :icon="Check"
-                      :loading="batchApprovingKind === 'scene'"
-                      :disabled="
-                        approvingDraftKey !== null ||
-                        removingConfiguration !== null ||
-                        (batchApprovingKind !== null && batchApprovingKind !== 'scene')
-                      "
-                      @click="approveAllDrafts('scene')"
-                    >
-                      {{ t('visualSettings.review.approveAllCount', { count: draftScenes.length }) }}
-                    </el-button>
-                  </div>
-                </div>
-
-                <div class="review-list">
-                  <el-empty
-                    v-if="filteredSceneVersions.length === 0"
-                    :image-size="52"
-                    :description="t('visualSettings.empty')"
-                  />
-                  <article v-for="item in filteredSceneVersions" :key="item.id" class="review-row">
-                    <div class="review-row__content">
-                      <div class="review-row__title">
-                        <strong class="tabular">{{ sceneVersionLabel(item) }}</strong>
-                        <el-tag size="small" :type="statusTagType(item.status)">
-                          {{ t(`visualSettings.status.${item.status}`) }}
-                        </el-tag>
-                      </div>
-                      <p v-if="item.landmarks.length">{{ arrayText(item.landmarks) }}</p>
-                      <div class="review-row__links">
-                        <el-button link type="primary" @click="openSettingDetails('scene', item)">
-                          {{ t('ux.details') }}
-                        </el-button>
-                        <el-button link type="primary" @click="openSceneEditor(item)">
-                          {{ t('ux.copyAndEdit') }}
-                        </el-button>
-                        <el-popover placement="bottom-start" :width="340" trigger="click">
-                          <template #reference>
-                            <el-button link :icon="InfoFilled">
-                              {{ t('visualSettings.review.technicalDetails') }}
-                            </el-button>
-                          </template>
-                          <span class="technical-detail tabular">scene #{{ item.script_scene_id }}</span>
-                        </el-popover>
-                      </div>
-                    </div>
-
-                    <div class="review-row-actions">
-                      <el-button
-                        v-if="item.status === 'draft'"
-                        size="small"
-                        type="primary"
-                        plain
-                        :icon="Check"
-                        :loading="approvingDraftKey === `scene-${item.id}`"
-                        :disabled="
-                          removingConfiguration !== null ||
-                          batchApprovingKind !== null ||
-                          (approvingDraftKey !== null && approvingDraftKey !== `scene-${item.id}`)
-                        "
-                        @click="approveAndApplyDraft('scene', item)"
-                      >
-                        {{ t('visualSettings.review.approveAndApply') }}
-                      </el-button>
-                      <el-button
-                        v-if="item.status !== 'archived'"
-                        size="small"
-                        type="danger"
-                        plain
-                        :disabled="
-                          removingConfiguration !== null ||
-                          batchApprovingKind !== null ||
-                          approvingDraftKey !== null
-                        "
-                        @click="removeConfiguration('scene', item)"
-                      >
-                        {{ t(`visualSettings.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}
-                      </el-button>
-                    </div>
-                  </article>
-                </div>
-              </section>
-            </div>
-          </section>
         </el-tab-pane>
       </el-tabs>
     </template>
+
+    <!-- 版本库抽屉：管理项目全量服装/场景版本、未绑定草稿、新增、删除与归档 -->
+    <el-drawer
+      v-model="versionLibraryDrawer"
+      :title="t('visualSettings.tabs.library')"
+      size="min(680px, 96vw)"
+      append-to-body
+    >
+      <div class="version-library-drawer">
+        <div class="version-library-drawer__filter">
+          <el-segmented
+            v-model="libraryStatusFilter"
+            :options="[
+              { label: t('visualSettings.review.draft'), value: 'draft' },
+              { label: t('visualSettings.review.approved'), value: 'approved' },
+              { label: t('visualSettings.status.archived'), value: 'archived' },
+              { label: t('visualSettings.review.all'), value: 'all' },
+            ]"
+          />
+        </div>
+
+        <div class="drafts-stack">
+          <!-- 服装版本分区 -->
+          <section class="drafts-group">
+            <div class="drafts-group__bar">
+              <div class="section-card__title-group">
+                <h3>{{ t('visualSettings.outfits.title') }}</h3>
+                <span v-if="filteredOutfits.length > 0" class="count-pill tabular">
+                  {{ filteredOutfits.length }}
+                </span>
+              </div>
+              <div class="review-toolbar">
+                <el-button
+                  size="small"
+                  :icon="Plus"
+                  :disabled="selectedProjectId === null"
+                  @click="openOutfitEditor()"
+                >
+                  {{ t('visualSettings.add') }}
+                </el-button>
+                <el-button
+                  v-if="draftOutfits.length > 0"
+                  size="small"
+                  type="primary"
+                  plain
+                  :icon="Check"
+                  :loading="batchApprovingKind === 'outfit'"
+                  :disabled="
+                    approvingDraftKey !== null ||
+                    removingConfiguration !== null ||
+                    (batchApprovingKind !== null && batchApprovingKind !== 'outfit')
+                  "
+                  @click="approveAllDrafts('outfit')"
+                >
+                  {{ t('visualSettings.review.approveAllCount', { count: draftOutfits.length }) }}
+                </el-button>
+              </div>
+            </div>
+
+            <div class="review-list">
+              <el-empty
+                v-if="filteredOutfits.length === 0"
+                :image-size="52"
+                :description="t('visualSettings.empty')"
+              />
+              <article v-for="item in filteredOutfits" :key="item.id" class="review-row">
+                <div class="review-row__content">
+                  <div class="review-row__title">
+                    <strong class="tabular">{{ item.name }} · v{{ item.version }}</strong>
+                    <el-tag size="small" :type="statusTagType(item.status)">
+                      {{ t(`visualSettings.status.${item.status}`) }}
+                    </el-tag>
+                  </div>
+                  <p v-if="item.garment_components.length">{{ arrayText(item.garment_components) }}</p>
+                  <div class="review-row__links">
+                    <el-button link type="primary" @click="openSettingDetails('outfit', item)">
+                      {{ t('ux.details') }}
+                    </el-button>
+                    <el-button link type="primary" @click="openOutfitEditor(item)">
+                      {{ t('ux.copyAndEdit') }}
+                    </el-button>
+                    <el-popover placement="bottom-start" :width="340" trigger="click">
+                      <template #reference>
+                        <el-button link :icon="InfoFilled">
+                          {{ t('visualSettings.review.technicalDetails') }}
+                        </el-button>
+                      </template>
+                      <span class="technical-detail">{{ item.key }}</span>
+                    </el-popover>
+                  </div>
+                </div>
+
+                <div class="review-row-actions">
+                  <el-button
+                    v-if="item.status === 'draft'"
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="Check"
+                    :loading="approvingDraftKey === `outfit-${item.id}`"
+                    :disabled="
+                      removingConfiguration !== null ||
+                      batchApprovingKind !== null ||
+                      (approvingDraftKey !== null && approvingDraftKey !== `outfit-${item.id}`)
+                    "
+                    @click="approveAndApplyDraft('outfit', item)"
+                  >
+                    {{ t('visualSettings.review.approveAndApply') }}
+                  </el-button>
+                  <el-button
+                    v-if="item.status !== 'archived'"
+                    size="small"
+                    type="danger"
+                    plain
+                    :disabled="
+                      removingConfiguration !== null ||
+                      batchApprovingKind !== null ||
+                      approvingDraftKey !== null
+                    "
+                    @click="removeConfiguration('outfit', item)"
+                  >
+                    {{ t(`visualSettings.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}
+                  </el-button>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- 场景版本分区 -->
+          <section class="drafts-group">
+            <div class="drafts-group__bar">
+              <div class="section-card__title-group">
+                <h3>{{ t('visualSettings.scenes.title') }}</h3>
+                <span v-if="filteredSceneVersions.length > 0" class="count-pill tabular">
+                  {{ filteredSceneVersions.length }}
+                </span>
+              </div>
+              <div class="review-toolbar">
+                <el-button
+                  size="small"
+                  :icon="Plus"
+                  :disabled="selectedProjectId === null"
+                  @click="openSceneEditor()"
+                >
+                  {{ t('visualSettings.add') }}
+                </el-button>
+                <el-button
+                  v-if="draftScenes.length > 0"
+                  size="small"
+                  type="primary"
+                  plain
+                  :icon="Check"
+                  :loading="batchApprovingKind === 'scene'"
+                  :disabled="
+                    approvingDraftKey !== null ||
+                    removingConfiguration !== null ||
+                    (batchApprovingKind !== null && batchApprovingKind !== 'scene')
+                  "
+                  @click="approveAllDrafts('scene')"
+                >
+                  {{ t('visualSettings.review.approveAllCount', { count: draftScenes.length }) }}
+                </el-button>
+              </div>
+            </div>
+
+            <div class="review-list">
+              <el-empty
+                v-if="filteredSceneVersions.length === 0"
+                :image-size="52"
+                :description="t('visualSettings.empty')"
+              />
+              <article v-for="item in filteredSceneVersions" :key="item.id" class="review-row">
+                <div class="review-row__content">
+                  <div class="review-row__title">
+                    <strong class="tabular">{{ sceneVersionLabel(item) }}</strong>
+                    <el-tag size="small" :type="statusTagType(item.status)">
+                      {{ t(`visualSettings.status.${item.status}`) }}
+                    </el-tag>
+                  </div>
+                  <p v-if="item.landmarks.length">{{ arrayText(item.landmarks) }}</p>
+                  <div class="review-row__links">
+                    <el-button link type="primary" @click="openSettingDetails('scene', item)">
+                      {{ t('ux.details') }}
+                    </el-button>
+                    <el-button link type="primary" @click="openSceneEditor(item)">
+                      {{ t('ux.copyAndEdit') }}
+                    </el-button>
+                    <el-popover placement="bottom-start" :width="340" trigger="click">
+                      <template #reference>
+                        <el-button link :icon="InfoFilled">
+                          {{ t('visualSettings.review.technicalDetails') }}
+                        </el-button>
+                      </template>
+                      <span class="technical-detail tabular">scene #{{ item.script_scene_id }}</span>
+                    </el-popover>
+                  </div>
+                </div>
+
+                <div class="review-row-actions">
+                  <el-button
+                    v-if="item.status === 'draft'"
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="Check"
+                    :loading="approvingDraftKey === `scene-${item.id}`"
+                    :disabled="
+                      removingConfiguration !== null ||
+                      batchApprovingKind !== null ||
+                      (approvingDraftKey !== null && approvingDraftKey !== `scene-${item.id}`)
+                    "
+                    @click="approveAndApplyDraft('scene', item)"
+                  >
+                    {{ t('visualSettings.review.approveAndApply') }}
+                  </el-button>
+                  <el-button
+                    v-if="item.status !== 'archived'"
+                    size="small"
+                    type="danger"
+                    plain
+                    :disabled="
+                      removingConfiguration !== null ||
+                      batchApprovingKind !== null ||
+                      approvingDraftKey !== null
+                    "
+                    @click="removeConfiguration('scene', item)"
+                  >
+                    {{ t(`visualSettings.review.${item.status === 'draft' ? 'delete' : 'archive'}`) }}
+                  </el-button>
+                </div>
+              </article>
+            </div>
+          </section>
+        </div>
+      </div>
+    </el-drawer>
 
     <ProjectManagerDialog v-model="projectManagerVisible" @created="handleProjectCreated" />
 
@@ -2014,21 +2204,64 @@ onMounted(async () => {
   min-width: 0;
 }
 
-.face-type-section {
-  margin-bottom: 18px;
-  padding-bottom: 18px;
-  border-bottom: 1px solid var(--c-border);
+.bindings-empty-stack {
+  display: grid;
+  gap: 12px;
 }
 
-.face-type-section__header {
-  margin-bottom: 10px;
+.bindings-empty-library {
+  display: flex;
+  justify-content: flex-end;
 }
 
-.face-type-section__header h3 {
-  margin: 0;
+.btn-pill {
+  margin-left: 6px;
+}
+
+.binding-status-muted {
+  color: var(--c-ink-muted);
+}
+
+.face-eval-card {
+  padding: 0;
+}
+
+.face-eval-collapse {
+  border: 0;
+}
+
+.face-eval-collapse :deep(.el-collapse-item__header) {
+  padding: 14px 20px;
   color: var(--c-ink-primary);
   font-size: 14px;
   font-weight: 600;
+  border-bottom-color: var(--c-border);
+}
+
+.face-eval-collapse :deep(.el-collapse-item__wrap) {
+  border-bottom: 0;
+}
+
+.face-eval-collapse :deep(.el-collapse-item__content) {
+  padding: 14px 20px 20px;
+}
+
+.face-eval-hint {
+  margin: 0 0 12px;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.version-library-drawer {
+  display: grid;
+  gap: 16px;
+}
+
+.version-library-drawer__filter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
 }
 
 .face-type-select,

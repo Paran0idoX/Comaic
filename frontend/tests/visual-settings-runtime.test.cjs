@@ -163,7 +163,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 10; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, tasks, activities, eventSources, jobsStore, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, flush, visualApi, confirmations,
+  return { state, route, selectedProjectId, tasks, activities, eventSources, jobsStore, saved, warnings, lifecycle, referenceTask, outfits, scene, sceneVersions, flush, visualApi, confirmations,
     setConfirmation(fn) { confirmation = fn },
     holdCharacters(taskId) { pendingCharacters = { taskId, ...deferred() }; return pendingCharacters },
     close() { lifecycle.unmounted?.(); scope.stop(); jobsStore.disposeAll(); global.EventSource = originalEventSource },
@@ -236,6 +236,21 @@ test('批量确认只提交当前任务的场景草稿，历史任务与已确�
     assert.equal(otherTaskDraft.status, 'draft')
     assert.equal(h.state.draftScenes.value.length, 0)
     assert.equal(h.state.readinessItems.value.find(item => item.key === 'drafts').status, 'ready')
+  } finally { h.close() }
+})
+
+test('造型与场景卡片内批量确认只提交当前任务已绑定的服装草稿，不误确认未绑定的历史草稿', async () => {
+  const h = harness()
+  try {
+    h.outfits[0].status = 'draft'
+    const unboundDraft = { ...fixtureOutfit(1), id: 99, key: 'old-draft', name: '旧任务草稿', status: 'draft' }
+    h.outfits.push(unboundDraft)
+    await h.lifecycle.mounted(); await h.flush()
+    assert.deepEqual(h.state.boundDraftOutfits.value.map(item => item.id), [10])
+    await h.state.approveAllDrafts('outfit', 'bound'); await h.flush()
+    assert.deepEqual(h.saved.statuses, [{ kind: 'outfit', id: 10, status: 'approved' }])
+    assert.equal(unboundDraft.status, 'draft')
+    assert.deepEqual(h.state.boundDraftOutfits.value, [])
   } finally { h.close() }
 })
 

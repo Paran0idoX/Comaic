@@ -53,16 +53,16 @@ const flush = async () => {
   }
 }
 
-test('visualSettingsUi 解析单层 3 页签与历史别名、构建 O(1) 绑定查找表、区分场景新增与复制、节流回焦刷新', () => {
+test('visualSettingsUi 解析单层 2 页签与历史别名、构建 O(1) 绑定查找表、区分场景新增与复制、节流回焦刷新', () => {
   const loader = createSrcLoader()
   const ui = loader.load('components/visualSettings/visualSettingsUi.ts')
 
   // 页签与历史深链别名解析
   assert.equal(ui.parseVisualSettingsTab('references'), 'references')
   assert.equal(ui.parseVisualSettingsTab('bindings'), 'bindings')
-  assert.equal(ui.parseVisualSettingsTab('drafts'), 'drafts')
+  assert.equal(ui.parseVisualSettingsTab('drafts'), 'bindings')
   assert.equal(ui.parseVisualSettingsTab('assignments'), 'bindings')
-  assert.equal(ui.parseVisualSettingsTab('library'), 'drafts')
+  assert.equal(ui.parseVisualSettingsTab('library'), 'bindings')
   assert.equal(ui.parseVisualSettingsTab('assets'), 'references')
   assert.equal(ui.parseVisualSettingsTab(['assignments', 'drafts']), 'bindings')
   assert.equal(ui.parseVisualSettingsTab('unknown'), 'references')
@@ -730,15 +730,16 @@ test('VisualSettingsWorkspaceView 同步单层 3 页签与旧别名、清理失�
     // 2. 角色评测类型空值归一化为 stylized_human
     assert.equal(state.outlineCharacterOptions.value[0].visual_type, 'stylized_human')
 
-    // 3. 双向同步 URL ?tab=drafts / ?tab=library 别名
+    // 3. 历史 ?tab=drafts / ?tab=library 别名自动归一化到合并后的 bindings（造型与场景）
     route.query = { ...route.query, tab: 'library' }
     await flush()
-    assert.equal(state.activeBibleTab.value, 'drafts')
-    assert.equal(route.query.tab, 'drafts')
+    assert.equal(state.activeBibleTab.value, 'bindings')
+    assert.equal(route.query.tab, 'bindings')
 
-    // 4. 切到有效脚本任务 11，测试「确认并应用」草稿自动审批并绑定唯一未定角色与场景
+    // 4. 切到有效脚本任务 11，测试就地「确认可用 / 确认并应用」草稿自动审批并绑定唯一未定角色与场景
     route.query = { project_id: '1', script_task_id: '11', tab: 'drafts' }
     await flush()
+    assert.equal(state.activeBibleTab.value, 'bindings')
     assert.equal(state.selectedTaskId.value, 11)
     await state.approveAndApplyDraft('outfit', draftOutfit)
     await flush()
@@ -819,6 +820,7 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.equal(viewSrc.includes('scripts.config.pagesCount'), true)
   assert.equal(viewSrc.includes('ai-gradient-button'), false)
   assert.equal((viewTpl.match(/<el-tabs\b/g) || []).length, 1, 'must flatten to single-layer el-tabs')
+  assert.equal((viewTpl.match(/<el-tab-pane\b/g) || []).length, 2, 'must merge into 2 top-level tabs')
   assert.equal(viewTpl.includes('.filter('), false, 'bindings/drafts templates must not run O(N*M) .filter()')
   assert.equal(viewTpl.includes('.find('), false, 'bindings/drafts templates must not run O(N*M) .find()')
 
@@ -883,8 +885,8 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   )
   const { zh, en } = exportsObj.messages
   assert.equal(zh.visualSettings.tabs.references, '参考素材库')
-  assert.equal(zh.visualSettings.tabs.bindings, '脚本视觉绑定')
-  assert.equal(zh.visualSettings.tabs.drafts, '草稿审核箱')
+  assert.equal(zh.visualSettings.tabs.bindings, '造型与场景')
+  assert.equal(zh.visualSettings.tabs.library, '版本库')
   assert.equal(zh.visualSettings.actionsColumn, '操作')
   assert.equal(en.visualSettings.actionsColumn, 'Actions')
   assert.equal(zh.visualSettings.assignments.faceEvalType, '评测人脸类型')

@@ -123,7 +123,8 @@ async function check(name, fn) {
     await widths('04-outfit', true); await closeDialog()
     await page.locator('.binding-section--scenes').getByRole('button', { name: '复制并修改', exact: true }).first().click()
     await widths('04-scene', true); await closeDialog()
-    await page.getByRole('tab', { name: /草稿审核箱/ }).click(); await widths('04-setting-drafts')
+    await page.getByRole('button', { name: /版本库/ }).click(); await widths('04-setting-library')
+    await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
   })
   await check('参考素材分类、上传、单个生成、新建对象与批量步骤', async () => {
     await open(`/visual-settings?${query}&tab=references`); await widths('05-reference-library')

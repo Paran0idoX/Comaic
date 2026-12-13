@@ -5,14 +5,15 @@ import type {
   SceneVisualVersion,
 } from '@/api/visualSettings'
 
-export type VisualSettingsTab = 'references' | 'bindings' | 'drafts'
+export type VisualSettingsTab = 'references' | 'bindings'
 
-/** 解析画面设定页单层 3 页签参数，兼容历史 assignments / library / assets 深链别名。 */
+/** 解析画面设定页单层 2 页签参数，兼容历史 assignments / drafts / library / assets 深链别名。 */
 export const parseVisualSettingsTab = (raw: unknown): VisualSettingsTab => {
   const first = Array.isArray(raw) ? raw[0] : raw
   const value = typeof first === 'string' ? first.trim() : ''
-  if (value === 'bindings' || value === 'assignments') return 'bindings'
-  if (value === 'drafts' || value === 'library') return 'drafts'
+  if (value === 'bindings' || value === 'assignments' || value === 'drafts' || value === 'library') {
+    return 'bindings'
+  }
   if (value === 'references' || value === 'assets') return 'references'
   return 'references'
 }

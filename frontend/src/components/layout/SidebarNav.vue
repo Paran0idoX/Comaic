@@ -74,15 +74,37 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
     :aria-label="t('shell.primaryNav')"
   >
     <div class="sidebar-nav__brand">
-      <img
-        class="sidebar-nav__mark"
-        :src="logoUrl"
-        :alt="t('app.productName')"
-      />
-      <div v-if="!isCollapsed" class="sidebar-nav__brand-text">
-        <strong class="sidebar-nav__name">{{ t('app.productName') }}</strong>
-        <span class="sidebar-nav__subtitle">{{ t('app.productSubtitle') }}</span>
+      <div class="sidebar-nav__identity">
+        <img
+          class="sidebar-nav__mark"
+          :src="logoUrl"
+          :alt="t('app.productName')"
+        />
+        <div v-if="!isCollapsed" class="sidebar-nav__brand-text">
+          <strong class="sidebar-nav__name">{{ t('app.productName') }}</strong>
+          <span class="sidebar-nav__subtitle">{{ t('app.productSubtitle') }}</span>
+        </div>
       </div>
+
+      <el-tooltip
+        v-if="!inDrawer"
+        :content="isCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')"
+        placement="right"
+        :show-after="180"
+      >
+        <button
+          type="button"
+          class="sidebar-nav__collapse-btn"
+          :aria-label="isCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')"
+          :aria-expanded="!isCollapsed"
+          @click="emit('toggle-collapse')"
+        >
+          <el-icon class="sidebar-nav__icon" aria-hidden="true">
+            <Expand v-if="isCollapsed" />
+            <Fold v-else />
+          </el-icon>
+        </button>
+      </el-tooltip>
     </div>
 
     <ol class="sidebar-nav__list">
@@ -132,30 +154,6 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
           <span v-if="!isCollapsed" class="sidebar-nav__label">{{ t('nav.settings') }}</span>
         </RouterLink>
       </el-tooltip>
-
-      <el-tooltip
-        v-if="!inDrawer"
-        :content="t('shell.expandSidebar')"
-        placement="right"
-        :disabled="!isCollapsed"
-        :show-after="180"
-      >
-        <button
-          type="button"
-          class="sidebar-nav__collapse-btn"
-          :aria-label="isCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')"
-          :aria-expanded="!isCollapsed"
-          @click="emit('toggle-collapse')"
-        >
-          <el-icon class="sidebar-nav__icon" aria-hidden="true">
-            <Expand v-if="isCollapsed" />
-            <Fold v-else />
-          </el-icon>
-          <span v-if="!isCollapsed" class="sidebar-nav__collapse-text">
-            {{ t('shell.collapseSidebar') }}
-          </span>
-        </button>
-      </el-tooltip>
     </div>
   </nav>
 </template>
@@ -173,15 +171,25 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
 .sidebar-nav__brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
   min-height: 44px;
-  padding: 2px 8px 14px;
+  padding: 2px 4px 14px 8px;
   margin-bottom: 6px;
   border-bottom: 1px solid var(--c-rail-border);
 }
 
+.sidebar-nav__identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .sidebar-nav.is-collapsed .sidebar-nav__brand {
+  flex-direction: column;
   justify-content: center;
+  gap: 10px;
   padding-inline: 0;
 }
 
@@ -316,35 +324,32 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
 }
 
 .sidebar-nav__collapse-btn {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-height: 36px;
-  padding: 0 10px 0 12px;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--c-ink-muted);
-  font-size: 12px;
-  font-weight: 500;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
 }
 
 .sidebar-nav.is-collapsed .sidebar-nav__collapse-btn {
-  justify-content: center;
-  padding: 0;
+  width: 32px;
+  height: 32px;
 }
 
 .sidebar-nav__collapse-btn:hover {
-  background: rgba(255, 255, 255, 0.55);
+  border-color: var(--c-rail-border);
+  background: rgba(255, 255, 255, 0.72);
   color: var(--c-ink-primary);
-}
-
-.sidebar-nav__collapse-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 </style>
