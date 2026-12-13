@@ -36,7 +36,7 @@ class FakeVisualAgent:
                     facts[0]["kind"] = "identity"
                     facts[0]["views"] = VIEWS
             elif kind == "outfit":
-                for field, fact_kind in [("garment_components_json", "clothing"), ("accessories_json", "wearable"), ("colors_json", "color")]:
+                for field, fact_kind in [("garment_components", "clothing"), ("accessories", "wearable"), ("colors", "color")]:
                     values = json.loads(fields[field] or "[]")
                     if values:
                         facts.append(fact(field, fields[field], ", ".join(str(value) for value in values), fact_kind, VIEWS[1:]))
@@ -49,8 +49,8 @@ class FakeVisualAgent:
                     facts.append(fact("negative_constraints", negative, exclusions[negative], "shape" if kind == "prop_subject" else "environment", views, "forbidden"))
                 for field, value in fields.items():
                     if value and field not in {"negative_constraints", "reference_subject_id"}:
-                        item = fact(field, value, value, {"color_palette_json": "color", "lighting_state_json": "lighting",
-                            "object_states_json": "object_state", "camera_presets_json": "layout"}.get(field, "shape" if kind == "prop_subject" else "environment"), views)
+                        item = fact(field, value, value, {"color_palette": "color", "lighting_state": "lighting",
+                            "object_states": "object_state", "camera_presets": "layout"}.get(field, "shape" if kind == "prop_subject" else "environment"), views)
                         item["attribute"] = field
                         facts.append(item)
             result.append({"kind": kind, "owner_id": source["owner_id"], "data": {"human": kind == "character", "facts": facts}})

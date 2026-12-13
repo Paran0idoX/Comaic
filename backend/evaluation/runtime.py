@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field
 from functools import lru_cache
@@ -13,7 +15,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from typing import Any
+
+from backend.config import REPO_ROOT, get_settings
+from backend.jobs.context import JobCancelledError
 
 
 VISTORYBENCH_COMMIT = "b44ec9108668cc2bcc8c5280886b235e9fb8bea9"
@@ -182,25 +188,15 @@ def _invalid_hashes(
 
 
 def repository_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return REPO_ROOT
 
 
 def vistorybench_root() -> Path:
-    configured = os.getenv("VISTORYBENCH_ROOT")
-    return (
-        Path(configured).resolve()
-        if configured
-        else repository_root() / "third_party" / "vistorybench"
-    )
+    return get_settings().resolved_vistorybench_root
 
 
 def pretrain_root() -> Path:
-    configured = os.getenv("VISTORYBENCH_PRETRAIN_PATH")
-    return (
-        Path(configured).resolve()
-        if configured
-        else repository_root() / "data" / "models" / "vistorybench"
-    )
+    return get_settings().resolved_vistorybench_pretrain_path
 
 
 def onnx_cuda_ready() -> bool:
@@ -263,8 +259,84 @@ class RuntimeReadiness:
         }
 
 
+_GPU_PROBE_CACHE_LOCK = threading.Lock()
+_GPU_PROBE_CACHE: dict[tuple[str, bool, bool], dict[str, Any]] = {}
+
+
+def _probe_gpu_in_subprocess(
+    python_executable: str,
+    check_torch: bool,
+    check_onnx: bool,
+) -> dict[str, Any]:
+    """在独立 eval 子进程中探测 torch/CUDA 与 ONNX GPU 并仅缓存成功结果，避免 Web 进程加载 torch。"""
+
+    default_payload: dict[str, Any] = {
+        "onnx_cuda_available": False,
+        "torch_version": None,
+        "cuda_available": False,
+        "cuda_device": None,
+        "detail": None,
+    }
+    if not check_torch and not check_onnx:
+        return default_payload
+    cache_key = (python_executable, check_torch, check_onnx)
+    with _GPU_PROBE_CACHE_LOCK:
+        cached = _GPU_PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+    command = [python_executable, "-m", "backend.evaluation.probe_worker"]
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=repository_root(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {**default_payload, "detail": f"GPU probe subprocess failed: {exc}"}
+
+    if completed.returncode != 0:
+        message = (completed.stderr or completed.stdout or "GPU probe subprocess failed")[-2000:]
+        return {
+            **default_payload,
+            "detail": f"GPU probe exited with {completed.returncode}: {message}",
+        }
+
+    lines = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
+    for line in reversed(lines):
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            result = {
+                "onnx_cuda_available": bool(parsed.get("onnx_cuda_available", False)) if check_onnx else False,
+                "torch_version": str(parsed["torch_version"]) if check_torch and parsed.get("torch_version") is not None else None,
+                "cuda_available": bool(parsed.get("cuda_available", False)) if check_torch else False,
+                "cuda_device": str(parsed["cuda_device"]) if check_torch and parsed.get("cuda_device") is not None else None,
+                "detail": str(parsed["detail"]) if parsed.get("detail") is not None else None,
+            }
+            with _GPU_PROBE_CACHE_LOCK:
+                if len(_GPU_PROBE_CACHE) >= 8:
+                    _GPU_PROBE_CACHE.clear()
+                _GPU_PROBE_CACHE[cache_key] = dict(result)
+            return result
+    return {**default_payload, "detail": "GPU probe subprocess returned invalid JSON"}
+
+
+def clear_runtime_probe_cache() -> None:
+    """清空子进程 GPU 探测缓存，供测试或环境变更后重新探测。"""
+
+    with _GPU_PROBE_CACHE_LOCK:
+        _GPU_PROBE_CACHE.clear()
+
+
 def probe_runtime() -> RuntimeReadiness:
-    """不触发下载，只报告代码、依赖、权重和 CUDA 是否就绪。"""
+    """不触发下载且不在 Web 进程导入 torch，只报告代码、依赖、权重和 CUDA 是否就绪。"""
 
     source_root = vistorybench_root()
     weights_root = pretrain_root()
@@ -284,23 +356,16 @@ def probe_runtime() -> RuntimeReadiness:
         normalize_newlines=True,
     )
     invalid_weights = _invalid_hashes(weights_root, REQUIRED_WEIGHT_HASHES)
-    torch_version = None
-    cuda_available = False
-    cuda_device = None
-    detail = None
-    onnx_cuda_available = False
-    if "onnxruntime" not in missing_modules:
-        onnx_cuda_available = onnx_cuda_ready()
-    if "torch" not in missing_modules:
-        try:
-            import torch
-
-            torch_version = str(torch.__version__)
-            cuda_available = bool(torch.cuda.is_available())
-            if cuda_available:
-                cuda_device = str(torch.cuda.get_device_name(0))
-        except Exception as exc:  # noqa: BLE001 - readiness 必须返回诊断而不是导致启动失败
-            detail = str(exc)
+    gpu_info = _probe_gpu_in_subprocess(
+        sys.executable,
+        "torch" not in missing_modules,
+        "onnxruntime" not in missing_modules,
+    )
+    onnx_cuda_available = bool(gpu_info["onnx_cuda_available"])
+    torch_version = gpu_info["torch_version"]
+    cuda_available = bool(gpu_info["cuda_available"])
+    cuda_device = gpu_info["cuda_device"]
+    detail = gpu_info["detail"]
     ready = not (
         missing_modules
         or missing_source_files
@@ -328,23 +393,39 @@ def probe_runtime() -> RuntimeReadiness:
     )
 
 
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+    """先温和终止再强杀评测子进程，避免暂停或停机后残留占显存的孤儿子进程。"""
+
+    if proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(Exception):
+            await proc.wait()
+
+
 class ViStoryBenchProcessRunner:
     """使用当前 comaic 解释器运行官方指标，并读取结构化结果文件。"""
 
     def __init__(self, *, timeout_seconds: float = 7200.0):
         self.timeout_seconds = timeout_seconds
 
-    def run(
-        self,
+    @staticmethod
+    def _prepare_command(
         *,
         manifest: dict[str, Any],
         work_dir: Path,
-    ) -> dict[str, Any]:
+    ) -> tuple[Path, Path, list[str]]:
         # worker 会切换到仓库目录导入代码；先固定调用方的产物目录，避免读错相对路径。
-        work_dir = work_dir.resolve()
-        work_dir.mkdir(parents=True, exist_ok=True)
-        manifest_path = work_dir / "manifest.json"
-        result_path = work_dir / "result.json"
+        resolved_dir = work_dir.resolve()
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = resolved_dir / "manifest.json"
+        result_path = resolved_dir / "result.json"
         manifest_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -358,8 +439,49 @@ class ViStoryBenchProcessRunner:
             "--result",
             str(result_path),
             "--work-dir",
-            str(work_dir),
+            str(resolved_dir),
         ]
+        return resolved_dir, result_path, command
+
+    @staticmethod
+    def _finalize_result(
+        *,
+        work_dir: Path,
+        result_path: Path,
+        returncode: int,
+        stdout: str,
+        stderr: str,
+    ) -> dict[str, Any]:
+        (work_dir / "worker.stdout.log").write_text(
+            stdout[-200_000:], encoding="utf-8"
+        )
+        (work_dir / "worker.stderr.log").write_text(
+            stderr[-200_000:], encoding="utf-8"
+        )
+        if returncode != 0:
+            message = (stderr or stdout or "ViStoryBench worker failed")[-4000:]
+            raise RuntimeError(
+                f"ViStoryBench worker exited with {returncode}: {message}"
+            )
+        if not result_path.exists():
+            raise RuntimeError("ViStoryBench worker did not create result.json")
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("tracks"), list):
+            raise RuntimeError(
+                "ViStoryBench worker returned an invalid result contract"
+            )
+        return payload
+
+    def run(
+        self,
+        *,
+        manifest: dict[str, Any],
+        work_dir: Path,
+    ) -> dict[str, Any]:
+        resolved_dir, result_path, command = self._prepare_command(
+            manifest=manifest,
+            work_dir=work_dir,
+        )
         completed = subprocess.run(
             command,
             cwd=repository_root(),
@@ -370,24 +492,83 @@ class ViStoryBenchProcessRunner:
             timeout=self.timeout_seconds,
             check=False,
         )
-        (work_dir / "worker.stdout.log").write_text(
-            completed.stdout[-200_000:], encoding="utf-8"
+        return self._finalize_result(
+            work_dir=resolved_dir,
+            result_path=result_path,
+            returncode=completed.returncode,
+            stdout=completed.stdout,
+            stderr=completed.stderr,
         )
-        (work_dir / "worker.stderr.log").write_text(
-            completed.stderr[-200_000:], encoding="utf-8"
+
+    async def arun(
+        self,
+        *,
+        manifest: dict[str, Any],
+        work_dir: Path,
+        cancel_token: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        """异步子进程执行入口：支持通过 cancel_token 或协程取消立即终止 eval 子进程。"""
+
+        if cancel_token is not None and cancel_token.is_set():
+            raise JobCancelledError("Consistency evaluation cancelled before worker start")
+        resolved_dir, result_path, command = self._prepare_command(
+            manifest=manifest,
+            work_dir=work_dir,
         )
-        if completed.returncode != 0:
-            message = (
-                completed.stderr or completed.stdout or "ViStoryBench worker failed"
-            )[-4000:]
-            raise RuntimeError(
-                f"ViStoryBench worker exited with {completed.returncode}: {message}"
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(repository_root()),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        comm_task = asyncio.create_task(proc.communicate())
+        cancel_task = (
+            asyncio.create_task(cancel_token.wait())
+            if cancel_token is not None
+            else None
+        )
+        try:
+            wait_tasks = [comm_task]
+            if cancel_task is not None:
+                wait_tasks.append(cancel_task)
+            done, pending = await asyncio.wait(
+                wait_tasks,
+                timeout=self.timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-        if not result_path.exists():
-            raise RuntimeError("ViStoryBench worker did not create result.json")
-        payload = json.loads(result_path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or not isinstance(payload.get("tracks"), list):
-            raise RuntimeError(
-                "ViStoryBench worker returned an invalid result contract"
-            )
-        return payload
+            if not done:
+                await _terminate_subprocess(proc)
+                comm_task.cancel()
+                with suppress(BaseException):
+                    await comm_task
+                raise RuntimeError(
+                    f"ViStoryBench worker timed out after {self.timeout_seconds}s"
+                )
+            if cancel_task is not None and cancel_task in done and comm_task not in done:
+                await _terminate_subprocess(proc)
+                comm_task.cancel()
+                with suppress(BaseException):
+                    await comm_task
+                raise JobCancelledError("Consistency evaluation worker terminated by cancel_token")
+            stdout_bytes, stderr_bytes = await comm_task
+        except asyncio.CancelledError:
+            await _terminate_subprocess(proc)
+            comm_task.cancel()
+            with suppress(BaseException):
+                await comm_task
+            raise
+        finally:
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_task
+
+        stdout_text = (stdout_bytes or b"").decode("utf-8", errors="replace")
+        stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace")
+        return self._finalize_result(
+            work_dir=resolved_dir,
+            result_path=result_path,
+            returncode=int(proc.returncode or 0),
+            stdout=stdout_text,
+            stderr=stderr_text,
+        )

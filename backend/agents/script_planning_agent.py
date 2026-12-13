@@ -8,6 +8,11 @@ from backend.agents.agent_factory import create_structured_agent
 from backend.agents.script_agent_models import StoryPacingResponse
 from backend.agents.script_prompt_formatters import format_outline_characters
 from backend.agents.structured_output import ainvoke_structured_with_retries
+from backend.models.enums import ResolvedOutputLanguage
+from backend.utils.output_language import (
+    build_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 
 
@@ -21,16 +26,20 @@ class ScriptPlanningAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "script_planning_prompt.md",
         max_structured_retries: int = 3,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         """初始化规划 Agent；使用结构化输出约束 section_plan。"""
 
-        self.llm = llm or self._default_llm()
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
+        self.output_language = coerce_resolved_output_language(output_language)
         self.max_structured_retries = max_structured_retries
         self.prompt = "\n\n".join([
             PromptLoader.load_system(prompt_name),
             PromptLoader.load("script_visual_context_protocol.md"),
+            build_output_language_protocol(self.output_language, scope="script_planning"),
         ])
         logger.info("Initializing ScriptPlanningAgent prompt=%s", prompt_name)
         self._agent = create_structured_agent(
@@ -133,9 +142,11 @@ class ScriptPlanningAgent:
         return "\n\n".join(parts)
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建脚本规划 ChatModel。"""
+    def _build_llm(llm_config: Any | None) -> Any:
+        """按调用方注入的配置快照创建脚本规划 ChatModel。"""
 
-        from backend.llm_clients.factory import get_tool_chat_model
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_tool_chat_model()
+        if llm_config is None:
+            raise ValueError("ScriptPlanningAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

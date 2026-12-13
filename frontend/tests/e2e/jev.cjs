@@ -46,6 +46,14 @@ async function waitFor(fn) {
   }
   throw Error('Timed out waiting for E2E state')
 }
+async function runScriptJob(url, body) {
+  const accepted = await api(url, body)
+  assert.ok(accepted.job && accepted.task, `Expected 202 { job, task } from ${url}`)
+  const events = await api(`/api/jobs/${accepted.job.id}/events`)
+  return { ...accepted, events }
+}
+const progressEvents = (events, kind) =>
+  events.filter(item => item.event === 'progress' && item.data?.kind === kind)
 async function check(name, action) { await action(); checks.push(name); console.log(`PASS ${name}`) }
 
 ;(async () => {
@@ -62,7 +70,7 @@ async function check(name, action) { await action(); checks.push(name); console.
   const page = await context.newPage()
   page.on('pageerror', error => errors.push(error.message))
   await page.goto(frontend + '/settings?tab=api')
-  await page.getByRole('button', { name: 'API 设置', exact: true }).click()
+  await page.getByRole('tab', { name: '模型与 API', exact: true }).click()
   const card = page.getByTestId('jev-settings')
   await card.waitFor()
   const input = name => card.locator(`input[data-testid="${name}"], [data-testid="${name}"] input`).first()
@@ -148,17 +156,18 @@ async function check(name, action) { await action(); checks.push(name); console.
   const request = { project_id: fixture.project_id, outline_version_id: fixture.outline_id, total_pages: 2 }
   let taskId
   await check('Batch mixed review, local Writer revision and complete SSE sync', async () => {
-    const events = await api('/api/scripts/batch/stream', request)
+    const { task, events } = await runScriptJob('/api/scripts/batch', request)
     assert.equal(events.at(-1).event, 'done', JSON.stringify(events.at(-1)))
-    const reviews = events.filter(item => item.event === 'review')
+    assert.equal(events.at(-1).data.status, 'succeeded')
+    const reviews = progressEvents(events, 'review')
     assert.ok(reviews.some(item => item.data.review_source === 'jev'))
     assert.ok(reviews.some(item => item.data.review_source === 'llm' && !item.data.passed))
     const state = await api('/__e2e/state')
-    taskId = state.tasks.at(-1).id
+    taskId = task.id
     assert.deepEqual(state.pages.map(page => page.script_review_status), ['passed', 'passed'])
     assert.equal(state.counts.writer, 3)
     assert.ok(state.llm_pages.every(numbers => numbers.length === 1 && numbers[0] === 2))
-    assert.equal(events.filter(item => item.event === 'section_pages').at(-1).data.pages.length, 2)
+    assert.equal(progressEvents(events, 'section_pages').at(-1).data.pages.length, 2)
   })
   await check('Manual review changes status only, Jev failure falls back', async () => {
     const before = await api('/__e2e/state'), original = before.pages[0]
@@ -166,50 +175,76 @@ async function check(name, action) { await action(); checks.push(name); console.
     const edited = Object.fromEntries(fields.map(key => [key, original[key]]))
     await api(`/api/projects/${fixture.project_id}/pages/1/script`, { ...edited, task_id: taskId }, 'PUT')
     await api('/__e2e/control', { force_error: true })
-    const events = await api(`/api/scripts/tasks/${taskId}/review/stream`, { page_nos: [1] })
+    const { events } = await runScriptJob(`/api/scripts/tasks/${taskId}/review`, { page_nos: [1] })
     assert.equal(events.at(-1).event, 'done')
-    assert.equal(events.find(item => item.event === 'review').data.review_source, 'llm')
+    assert.equal(progressEvents(events, 'review')[0].data.review_source, 'llm')
     const after = await api('/__e2e/state')
     assert.equal(after.counts.writer, before.counts.writer)
     assert.deepEqual(fields.map(key => after.pages[0][key]), fields.map(key => edited[key]))
     await api('/__e2e/control', { force_error: false })
   })
   await check('Single page uses Jev and keeps existing state transitions', async () => {
-    const response = await api('/api/scripts/pages/generate', { ...request, page_no: 3, total_pages: 3 })
-    const page = (await api(`/api/scripts/tasks/${response.task_id}/pages`)).items[0]
+    const { task, events } = await runScriptJob('/api/scripts/pages/generate', { ...request, page_no: 3, total_pages: 3 })
+    assert.equal(events.at(-1).data.status, 'succeeded')
+    const page = (await api(`/api/scripts/tasks/${task.id}/pages`)).items[0]
     assert.equal(page.script_review_status, 'passed')
-    assert.equal((await api(`/api/scripts/tasks/${response.task_id}`)).status, 'succeeded')
+    assert.equal((await api(`/api/scripts/tasks/${task.id}`)).status, 'succeeded')
   })
   await check('Pause cancels decision immediately and continue completes', async () => {
     await api('/__e2e/control', { slow: true, entered: false })
-    const pending = api('/api/scripts/batch/stream', { ...request, total_pages: 1 })
-    const state = await waitFor(async () => { const state = await api('/__e2e/state'); return state.control.entered ? state : false })
-    const pausedId = state.tasks.at(-1).id
-    await api(`/api/scripts/tasks/${pausedId}/suspend`, {})
-    const events = await pending
-    assert.ok(events.some(item => item.event === 'suspended'))
+    const accepted = await api('/api/scripts/batch', { ...request, total_pages: 1 })
+    const pausedId = accepted.task.id
+    const jobId = accepted.job.id
+    await waitFor(async () => (await api('/__e2e/state')).control.entered)
+    await api(`/api/jobs/${jobId}/suspend`, {})
+    const events = await api(`/api/jobs/${jobId}/events`)
+    assert.equal(events.at(-1).event, 'done')
+    assert.equal(events.at(-1).data.status, 'suspended')
     assert.ok((await api('/__e2e/state')).counts.cancelled > 0)
     await api('/__e2e/control', { slow: false })
-    const resumed = await api(`/api/scripts/tasks/${pausedId}/continue/stream`, {})
-    assert.equal(resumed.at(-1).event, 'done')
+    const resumed = await runScriptJob(`/api/scripts/tasks/${pausedId}/continue`, {})
+    assert.equal(resumed.events.at(-1).event, 'done')
+    assert.equal(resumed.events.at(-1).data.status, 'succeeded')
     assert.equal((await api('/__e2e/state')).tasks.at(-1).status, 'succeeded')
   })
   const ruleCard = page.getByTestId('script-review-rules')
+  const trialDrawer = page.getByTestId('rule-trial-drawer')
   const ruleInput = name => ruleCard.locator(`input[data-testid="${name}"], textarea[data-testid="${name}"], [data-testid="${name}"] input, [data-testid="${name}"] textarea`).first()
+  const ensureContextsExpanded = async () => {
+    const toggle = ruleCard.getByTestId('rule-contexts-toggle')
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+      await toggle.click()
+    }
+  }
+  const ensureTrialDrawerOpen = async () => {
+    if (!(await trialDrawer.isVisible())) {
+      await ruleCard.getByTestId('rules-open-trial').click()
+      await trialDrawer.waitFor()
+    }
+  }
+  const closeTrialDrawer = async () => {
+    if (await trialDrawer.isVisible()) {
+      await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
+      await trialDrawer.waitFor({ state: 'hidden' })
+    }
+  }
   const saveRules = async () => {
+    await closeTrialDrawer()
     const saved = page.waitForResponse(response => response.url().endsWith('/api/settings/script-review-rules') && response.request().method() === 'PUT')
     await ruleCard.getByTestId('rules-save').click(); assert.ok((await saved).ok())
   }
   const pick = async (id, label) => {
-    await ruleCard.getByTestId(id).click()
+    await ensureTrialDrawerOpen()
+    await trialDrawer.getByTestId(id).click()
     await page.getByRole('option', { name: label, exact: true }).click()
   }
   const runTrial = async () => {
+    await ensureTrialDrawerOpen()
     const response = page.waitForResponse(response => response.url().endsWith('/api/settings/script-review-rules/test'))
-    await ruleCard.getByTestId('rules-test').click()
+    await trialDrawer.getByTestId('rules-test').click()
     const result = await response; assert.ok(result.ok(), await result.text())
-    await ruleCard.getByTestId('rule-trial-result').waitFor()
-    await waitFor(() => ruleCard.getByTestId('rules-test').isEnabled())
+    await trialDrawer.getByTestId('rule-trial-result').waitFor()
+    await waitFor(() => trialDrawer.getByTestId('rules-test').isEnabled())
     return result.json()
   }
   let trialTaskId, trialPageId
@@ -217,6 +252,7 @@ async function check(name, action) { await action(); checks.push(name); console.
   await check('Rule editor saves toggles and restores default content without reenabling', async () => {
     await page.goto(frontend + '/settings?tab=review-rules'); await ruleCard.waitFor()
     await ruleInput('rule-criterion').waitFor()
+    await ensureContextsExpanded()
     const row = ruleCard.locator('[data-rule-id="single_moment"]')
     await row.getByRole('button').click(); await row.locator('.el-switch').click()
     await ruleInput('rule-criterion').fill('临时修改标准')
@@ -231,6 +267,7 @@ async function check(name, action) { await action(); checks.push(name); console.
   })
   await check('Context choices save/reload; text editing preserves choices; page is always included', async () => {
     await ruleCard.locator('[data-rule-id="single_space"]').getByRole('button').click()
+    await ensureContextsExpanded()
     const contexts = ruleCard.getByTestId('rule-contexts')
     assert.equal(await contexts.getByRole('checkbox', { checked: true }).count(), 1)
     await contexts.locator('[data-context-source="bound_scene"]').click()
@@ -239,6 +276,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     let config = await api('/api/settings/script-review-rules')
     assert.deepEqual(config.rules.find(rule => rule.id === 'single_space').jev_context_sources, ['bound_scene'])
     await page.reload(); await ruleInput('rule-criterion').waitFor()
+    await ensureContextsExpanded()
     assert.equal(await contexts.getByRole('checkbox', { checked: true }).count(), 2)
     await ruleCard.getByTestId('contexts-page-only').click(); await saveRules()
     config = await api('/api/settings/script-review-rules')
@@ -247,6 +285,7 @@ async function check(name, action) { await action(); checks.push(name); console.
   })
   await check('Unsaved custom rule trial uses actual bindings, routes to LLM and preserves page/config', async () => {
     await ruleCard.getByTestId('rule-add').click()
+    await ensureContextsExpanded()
     assert.equal(await ruleCard.getByTestId('rule-contexts').getByRole('checkbox', { checked: true }).count(), 11)
     await ruleCard.getByTestId('contexts-page-only').click()
     await ruleInput('rule-name').fill('合成对白规则'); await ruleInput('rule-criterion').fill('对白必须为无。')
@@ -264,14 +303,15 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.deepEqual(custom.context_sources, [])
     assert.equal(custom.model, 'jev-1.13.0'); assert.ok(custom.queue_ms >= 0 && custom.elapsed_ms >= 0)
     assert.deepEqual(result.jev.usage, { input_tokens: result.jev.rule_results.length * 42, output_tokens: result.jev.rule_results.length * 8 })
-    await ruleCard.locator('.el-table__expand-icon').last().click()
-    await ruleCard.locator(`[data-diagnostic-rule="${custom.rule_id}"]`).getByText('Jev 所需上下文', { exact: true }).waitFor()
-    await ruleCard.locator(`[data-diagnostic-rule="${custom.rule_id}"]`).getByText('原文证据', { exact: true }).waitFor()
-    await ruleCard.locator(`[data-diagnostic-rule="${custom.rule_id}"]`).getByText(rejected.evidence[0].quote, { exact: true }).waitFor()
+    await trialDrawer.locator('.el-table__expand-icon').last().click()
+    await trialDrawer.locator(`[data-diagnostic-rule="${custom.rule_id}"]`).getByText('Jev 所需上下文', { exact: true }).waitFor()
+    await trialDrawer.locator(`[data-diagnostic-rule="${custom.rule_id}"]`).getByText('原文证据', { exact: true }).waitFor()
+    await trialDrawer.locator(`[data-diagnostic-rule="${custom.rule_id}"]`).getByText(rejected.evidence[0].quote, { exact: true }).waitFor()
     assert.equal((await api('/__e2e/state')).counts.writer, before.counts.writer)
     assert.deepEqual((await api('/__e2e/state')).pages, before.pages)
     assert.deepEqual(await api('/api/settings/script-review-rules'), savedBefore)
     await page.screenshot({ path: path.join(artifacts, 'rule-trial-desktop.png'), fullPage: true, animations: 'disabled' })
+    await closeTrialDrawer()
     await ruleCard.locator('.rule-row').last().locator('.el-switch').click()
     assert.equal((await runTrial()).review.review_source, 'jev')
   })
@@ -283,6 +323,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.equal(result.jev.status, 'skipped'); assert.equal(result.jev.usage, null)
     assert.ok(result.llm.rule_results.every(rule => rule.reason && rule.probabilities === null))
     assert.equal(result.review.review_source, 'llm')
+    await closeTrialDrawer()
     await ruleCard.getByTestId('rule-delete').click(); await saveRules()
     assert.equal((await api('/api/settings/script-review-rules')).rules.length, 8)
     await api('/api/settings/jev', { ...config, api_key: '', script_supervisor_enabled: true }, 'PUT')
@@ -296,26 +337,27 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.deepEqual(result.review.revision_suggestions, []); assert.deepEqual(result.review.violated_rule_ids, [])
     const item = result.llm.rule_results.find(rule => rule.rule_id === 'consistent_state')
     assert.equal(item.decision, 'uncertain'); assert.equal(item.passed, true); assert.deepEqual(item.evidence, [])
-    await ruleCard.getByText('未发现明确违规，部分规则依据不足', { exact: true }).waitFor()
-    await ruleCard.locator('.trial-heading').getByText('未发现明确违规', { exact: true }).waitFor()
-    await ruleCard.getByText('依据不足：必要依据不足', { exact: true }).waitFor()
+    await trialDrawer.getByText('未发现明确违规，部分规则依据不足', { exact: true }).waitFor()
+    await trialDrawer.locator('.trial-heading').getByText('未发现明确违规', { exact: true }).waitFor()
+    await trialDrawer.getByText('依据不足：必要依据不足', { exact: true }).waitFor()
     assert.deepEqual((await api('/__e2e/state')).pages, before.pages)
-    const review = await api(`/api/scripts/tasks/${trialTaskId}/review/stream`, { page_nos: [1] })
-    assert.equal(review.find(event => event.event === 'review').data.summary_code, 'script.review.llm_uncertain')
+    const review = await runScriptJob(`/api/scripts/tasks/${trialTaskId}/review`, { page_nos: [1] })
+    assert.equal(progressEvents(review.events, 'review')[0].data.summary_code, 'script.review.llm_uncertain')
     assert.equal((await api('/__e2e/state')).counts.writer, before.counts.writer)
     await api('/__e2e/control', { uncertain: false })
     await api('/api/settings/jev', { ...config, api_key: '', script_supervisor_enabled: true }, 'PUT')
   })
   await check('All rules off skip models in trial, single generation and manual review; structure still enforced', async () => {
+    await closeTrialDrawer()
     for (const row of await ruleCard.locator('.rule-row').all()) {
       if (await row.getByRole('switch').getAttribute('aria-checked') === 'true') await row.locator('.el-switch').click()
     }
     await saveRules(); const before = await api('/__e2e/state')
     assert.equal((await runTrial()).review.review_source, 'structural')
-    await ruleCard.getByText('语义监督已关闭，结构校验通过', { exact: true }).waitFor()
-    const review = await api(`/api/scripts/tasks/${trialTaskId}/review/stream`, { page_nos: [1] })
-    assert.equal(review.find(item => item.event === 'review').data.review_source, 'structural')
-    await api('/api/scripts/pages/generate', { ...request, page_no: 4, total_pages: 4 })
+    await trialDrawer.getByText('语义监督已关闭，结构校验通过', { exact: true }).waitFor()
+    const review = await runScriptJob(`/api/scripts/tasks/${trialTaskId}/review`, { page_nos: [1] })
+    assert.equal(progressEvents(review.events, 'review')[0].data.review_source, 'structural')
+    await runScriptJob('/api/scripts/pages/generate', { ...request, page_no: 4, total_pages: 4 })
     const after = await api('/__e2e/state')
     assert.equal(after.counts.jev, before.counts.jev); assert.equal(after.counts.llm, before.counts.llm)
     const original = before.pages.find(page => page.id === trialPageId)
@@ -328,24 +370,29 @@ async function check(name, action) { await action(); checks.push(name); console.
   await check('Parallel workers share one frozen snapshot; resumed run reads changed rules', async () => {
     await api('/api/settings/script-review-rules', { rules: defaultRules }, 'PUT')
     await api('/__e2e/control', { slow: true, entered: false, multi_sections: true })
-    const before = await api('/__e2e/state'), pending = api('/api/scripts/batch/stream', { ...request, total_pages: 4 })
+    const before = await api('/__e2e/state')
+    const accepted = await api('/api/scripts/batch', { ...request, total_pages: 4 })
     const running = await waitFor(async () => { const state = await api('/__e2e/state'); return state.control.entered && state.rule_instances.length >= before.rule_instances.length + 4 ? state : false })
     const instances = running.rule_instances.slice(before.rule_instances.length)
     assert.equal(instances.length, 4); assert.equal(new Set(instances.map(item => item.snapshot)).size, 1)
     assert.ok(instances.every(item => item.enabled.length === 8))
     assert.equal(new Set(instances.filter(item => item.role === 'supervisor').map(item => item.slots)).size, 1)
-    assert.equal(running.counts.maximum, 10)
+    assert.equal(running.counts.maximum, 50)
     assert.ok(running.requests.every(item => item.rules.length === 1))
     const changedRules = defaultRules.map(rule => ({ ...rule, enabled: false,
       jev_context_sources: rule.id === 'single_space' ? ['outline'] : rule.jev_context_sources }))
     await api('/api/settings/script-review-rules', { rules: changedRules }, 'PUT')
     assert.ok(instances.filter(item => item.role === 'supervisor').every(item => item.contexts.single_space.length === 0))
-    const pausedId = running.tasks.at(-1).id
-    await api(`/api/scripts/tasks/${pausedId}/suspend`, {}); await pending
+    const pausedId = accepted.task.id
+    await api(`/api/jobs/${accepted.job.id}/suspend`, {})
+    const pausedEvents = await api(`/api/jobs/${accepted.job.id}/events`)
+    assert.equal(pausedEvents.at(-1).data.status, 'suspended')
     await api('/__e2e/control', { slow: false, multi_sections: false })
-    const paused = await api('/__e2e/state'), resumed = await api(`/api/scripts/tasks/${pausedId}/continue/stream`, {})
-    assert.equal(resumed.at(-1).event, 'done')
-    assert.ok(resumed.filter(item => item.event === 'review').every(item => item.data.review_source === 'structural'))
+    const paused = await api('/__e2e/state')
+    const resumed = await runScriptJob(`/api/scripts/tasks/${pausedId}/continue`, {})
+    assert.equal(resumed.events.at(-1).event, 'done')
+    assert.equal(resumed.events.at(-1).data.status, 'succeeded')
+    assert.ok(progressEvents(resumed.events, 'review').every(item => item.data.review_source === 'structural'))
     const after = await api('/__e2e/state')
     assert.ok(after.counts.maximum <= 10)
     assert.equal(after.counts.jev, paused.counts.jev); assert.equal(after.counts.llm, paused.counts.llm)
@@ -359,9 +406,9 @@ async function check(name, action) { await action(); checks.push(name); console.
     await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', `脚本任务 #${trialTaskId}`); await pick('trial-page', '第 1 页')
     await api('/__e2e/control', { slow: true, entered: false })
     const before = await api('/__e2e/state')
-    await ruleCard.getByTestId('rules-test').click()
+    await trialDrawer.getByTestId('rules-test').click()
     await waitFor(async () => (await api('/__e2e/state')).control.entered)
-    await ruleCard.getByRole('button', { name: '取消试审', exact: true }).click()
+    await trialDrawer.getByRole('button', { name: '取消试审', exact: true }).click()
     await waitFor(async () => (await api('/__e2e/state')).counts.cancelled > before.counts.cancelled)
     assert.deepEqual((await api('/__e2e/state')).pages, before.pages)
     await api('/__e2e/control', { slow: false })
@@ -369,13 +416,13 @@ async function check(name, action) { await action(); checks.push(name); console.
   await check('English/mobile settings layout', async () => {
     await page.setViewportSize({ width: 390, height: 844 })
     await page.goto(frontend + '/settings?tab=api')
-    await page.getByRole('button', { name: 'API 设置', exact: true }).click()
+    await page.getByRole('tab', { name: '模型与 API', exact: true }).click()
     await card.scrollIntoViewIfNeeded()
     const widths = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
     assert.ok(widths[0] <= widths[1] + 1)
     await page.evaluate(() => localStorage.setItem('comaic-locale', 'en'))
     await page.reload()
-    await page.getByRole('button', { name: 'API Settings', exact: true }).click()
+    await page.getByRole('tab', { name: 'Models & API', exact: true }).click()
     await card.getByText('Jev decision service', { exact: true }).waitFor()
     const enWidths = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
     assert.ok(enWidths[0] <= enWidths[1] + 1)
@@ -391,22 +438,24 @@ async function check(name, action) { await action(); checks.push(name); console.
     await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', `Script task #${trialTaskId}`); await pick('trial-page', 'Page 1')
     const before = await api('/__e2e/state'), uncertain = await runTrial()
     assert.equal(uncertain.review.summary_code, 'script.review.llm_uncertain')
-    await ruleCard.locator('.trial-heading').getByText('No clear violation', { exact: true }).waitFor()
-    await ruleCard.getByText('No clear violation found; some rules have insufficient evidence', { exact: true }).waitFor()
+    await trialDrawer.locator('.trial-heading').getByText('No clear violation', { exact: true }).waitFor()
+    await trialDrawer.getByText('No clear violation found; some rules have insufficient evidence', { exact: true }).waitFor()
     await page.screenshot({ path: path.join(artifacts, 'rules-uncertain-mobile-en.png'), fullPage: true, animations: 'disabled' })
     await api('/__e2e/control', { uncertain: false })
+    await closeTrialDrawer()
     await ruleCard.locator('[data-rule-id="single_space"]').getByRole('button').click()
     await ruleInput('rule-criterion').fill('对白必须为无')
     const blocked = await runTrial()
     const item = blocked.llm.rule_results.find(rule => rule.decision === 'blocked')
     assert.equal(blocked.review.passed, false); assert.ok(item.evidence.length)
-    await ruleCard.locator('.el-table__expand-icon').first().click()
-    await ruleCard.locator(`[data-diagnostic-rule="${item.rule_id}"]`).getByText('Source evidence', { exact: true }).waitFor()
-    await ruleCard.locator(`[data-diagnostic-rule="${item.rule_id}"]`).getByText(item.evidence[0].quote, { exact: true }).waitFor()
+    await trialDrawer.locator('.el-table__expand-icon').first().click()
+    await trialDrawer.locator(`[data-diagnostic-rule="${item.rule_id}"]`).getByText('Source evidence', { exact: true }).waitFor()
+    await trialDrawer.locator(`[data-diagnostic-rule="${item.rule_id}"]`).getByText(item.evidence[0].quote, { exact: true }).waitFor()
     assert.deepEqual((await api('/__e2e/state')).pages, before.pages)
     assert.equal((await api('/__e2e/state')).counts.writer, before.counts.writer)
     assert.equal((await api('/api/settings/script-review-rules')).rules[0].criterion, defaultRules[0].criterion)
     await api('/api/settings/jev', { ...config, api_key: '', script_supervisor_enabled: true }, 'PUT')
+    await closeTrialDrawer()
     const rulesWidths = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
     assert.ok(rulesWidths[0] <= rulesWidths[1] + 1)
     await page.screenshot({ path: path.join(artifacts, 'rules-mobile-en.png'), fullPage: true, animations: 'disabled' })

@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Any
 
 from sqlalchemy import select
@@ -5,7 +6,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
     ComicPage,
-    ContinuityCompilation,
     ImagePromptPreset,
     ImageSpec,
     ImageSpecCompilation,
@@ -17,14 +17,11 @@ from backend.models.comic import (
     ScriptGenerationTask,
     ScriptScene,
     ScriptSection,
-    StyleProfile,
     VisualAsset,
-    VisualStateSnapshot,
 )
 from backend.models.enums import (
     ApprovalStatus,
     CompilationStatus,
-    GenerationMode,
     ImagePromptPresetKind,
     ImagePromptType,
 )
@@ -86,7 +83,9 @@ class ImageSpecRepository:
         *,
         approved_only: bool = True,
     ) -> list[VisualAsset]:
-        statement = select(VisualAsset).where(VisualAsset.project_id == project_id)
+        statement = select(VisualAsset).where(VisualAsset.project_id == project_id).options(
+            selectinload(VisualAsset.stored_object)
+        )
         if approved_only:
             statement = statement.where(VisualAsset.status == ApprovalStatus.APPROVED)
         return list(self.session.scalars(statement.order_by(VisualAsset.id)))
@@ -107,19 +106,16 @@ class ImageSpecRepository:
             statement = statement.where(OutfitVariant.status == ApprovalStatus.APPROVED)
         return list(self.session.scalars(statement.order_by(OutfitVariant.id)))
 
-    def get_style_profile(self, style_profile_id: int | None) -> StyleProfile | None:
-        if style_profile_id is None:
-            return None
-        return self.session.get(StyleProfile, style_profile_id)
-
     def get_prompt_preset(
         self,
         preset_id: int | None,
-        expected_kind: ImagePromptPresetKind,
+        expected_kind: ImagePromptPresetKind | None = None,
     ) -> ImagePromptPreset | None:
         if preset_id is None:
             return None
         preset = self.session.get(ImagePromptPreset, preset_id)
+        if expected_kind is None:
+            return preset
         if preset is None:
             raise ValueError(f"ImagePromptPreset not found: {preset_id}")
         if preset.kind != expected_kind:
@@ -214,183 +210,82 @@ class ImageSpecRepository:
             .limit(1)
         )
 
-    # Continuity compilation ------------------------------------------
-    def find_reusable_compilation(
-        self,
-        *,
-        task_id: int,
-        source_hash: str,
-    ) -> ContinuityCompilation | None:
-        return self.session.scalar(
-            select(ContinuityCompilation)
-            .where(
-                ContinuityCompilation.script_task_id == task_id,
-                ContinuityCompilation.source_hash == source_hash,
-                ContinuityCompilation.status == CompilationStatus.SUCCEEDED,
-            )
-            .options(
-                selectinload(ContinuityCompilation.events),
-                selectinload(ContinuityCompilation.snapshots),
-            )
-            .order_by(ContinuityCompilation.id.desc())
-            .limit(1)
-        )
-
-    def create_compilation(
-        self,
-        *,
-        task_id: int,
-        source_hash: str,
-        llm_config_id: int | None,
-        llm_model: str | None,
-        prompt_version: str,
-        reducer_version: str,
-    ) -> ContinuityCompilation:
-        item = ContinuityCompilation(
-            script_task_id=task_id,
-            source_hash=source_hash,
-            status=CompilationStatus.RUNNING,
-            llm_config_id=llm_config_id,
-            llm_model=llm_model,
-            prompt_version=prompt_version,
-            reducer_version=reducer_version,
-        )
-        self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
-        return item
-
-    def complete_compilation(
-        self,
-        *,
-        compilation: ContinuityCompilation,
-        snapshots: list[dict[str, Any]],
-    ) -> ContinuityCompilation:
-        """历史编译表继续承载只读页输入；新流程不再写入连续性事件。"""
-
-        for snapshot in snapshots:
-            self.session.add(
-                VisualStateSnapshot(
-                    compilation_id=compilation.id,
-                    page_id=int(snapshot["page_id"]),
-                    scene_visual_version_id=snapshot.get("scene_visual_version_id"),
-                    state_json=snapshot["state_json"],
-                    state_hash=snapshot["state_hash"],
-                    warnings_json=snapshot.get("warnings_json", "[]"),
-                )
-            )
-        compilation.status = CompilationStatus.SUCCEEDED
-        compilation.error_code = None
-        compilation.error_message = None
-        self.session.commit()
-        self.session.refresh(compilation)
-        return compilation
-
-    def fail_compilation(
-        self,
-        compilation: ContinuityCompilation,
-        *,
-        error_code: str,
-        error_message: str,
-    ) -> None:
-        compilation.status = CompilationStatus.FAILED
-        compilation.error_code = error_code
-        compilation.error_message = error_message
-        self.session.commit()
-
-    def get_compilation(self, compilation_id: int) -> ContinuityCompilation | None:
-        return self.session.scalar(
-            select(ContinuityCompilation)
-            .where(ContinuityCompilation.id == compilation_id)
-            .options(
-                selectinload(ContinuityCompilation.events),
-                selectinload(ContinuityCompilation.snapshots),
-            )
-        )
-
-    def list_compilations(self, task_id: int) -> list[ContinuityCompilation]:
-        return list(
-            self.session.scalars(
-                select(ContinuityCompilation)
-                .where(ContinuityCompilation.script_task_id == task_id)
-                .options(
-                    selectinload(ContinuityCompilation.events),
-                    selectinload(ContinuityCompilation.snapshots),
-                )
-                .order_by(ContinuityCompilation.id.desc())
-            )
-        )
-
     # Shot plans and specs ---------------------------------------------
     def add_shot_plan(
         self,
         *,
         page_id: int,
-        snapshot_id: int,
+        context: dict[str, Any],
+        context_hash: str,
         planner_preset_id: int | None,
-        plan_json: str,
+        plan: dict[str, Any],
         plan_hash: str,
         planner_model: str | None,
         prompt_version: str,
+        commit: bool = True,
     ) -> PageShotPlan:
         item = PageShotPlan(
             page_id=page_id,
-            snapshot_id=snapshot_id,
+            context=deepcopy(context),
+            context_hash=context_hash,
             planner_preset_id=planner_preset_id,
-            plan_json=plan_json,
+            plan=deepcopy(plan),
             plan_hash=plan_hash,
             planner_model=planner_model,
             prompt_version=prompt_version,
         )
         self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
         return item
 
     def add_image_spec(
         self,
         *,
         page_id: int,
-        snapshot_id: int,
         shot_plan_id: int,
+        context_hash: str,
         prompt_type: ImagePromptType,
-        style_profile_id: int | None,
         negative_prompt_preset_id: int | None,
-        generation_mode: GenerationMode,
-        spec_json: str,
+        spec: dict[str, Any],
         positive_prompt: str,
         negative_prompt: str,
-        required_capabilities_json: str,
-        warnings_json: str,
+        required_capabilities: list[str],
+        warnings: list[Any],
         source_hash: str,
         spec_hash: str,
         compiler_key: str,
         compiler_version: str,
+        commit: bool = True,
     ) -> ImageSpec:
         item = ImageSpec(
             page_id=page_id,
-            snapshot_id=snapshot_id,
             shot_plan_id=shot_plan_id,
+            context_hash=context_hash,
             prompt_type=prompt_type,
-            style_profile_id=style_profile_id,
             negative_prompt_preset_id=negative_prompt_preset_id,
-            generation_mode=generation_mode,
-            spec_json=spec_json,
+            spec=deepcopy(spec),
             positive_prompt=positive_prompt,
             negative_prompt=negative_prompt,
-            required_capabilities_json=required_capabilities_json,
-            warnings_json=warnings_json,
+            required_capabilities=deepcopy(required_capabilities),
+            warnings=deepcopy(warnings),
             source_hash=source_hash,
             spec_hash=spec_hash,
             compiler_key=compiler_key,
             compiler_version=compiler_version,
         )
         self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
         return item
 
-    def mark_pages_spec_ready(self, page_ids: list[int]) -> None:
+    def mark_pages_spec_ready(self, page_ids: list[int], *, commit: bool = True) -> None:
         """三种规格全部落库后再推进页面状态，避免半成品被生成链路读取。"""
 
         from backend.models.enums import ComicPageStatus
@@ -400,7 +295,10 @@ class ImageSpecRepository:
             if page is None:
                 raise ValueError(f"ComicPage not found: {page_id}")
             page.status = ComicPageStatus.SPEC_READY
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def list_latest_specs(
         self,
@@ -413,64 +311,66 @@ class ImageSpecRepository:
             .join(ComicPage, ImageSpec.page_id == ComicPage.id)
             .join(ScriptSection, ComicPage.section_id == ScriptSection.id)
             .where(ScriptSection.task_id == task_id)
-            .options(
-                selectinload(ImageSpec.snapshot),
-                selectinload(ImageSpec.shot_plan),
-            )
+            .options(selectinload(ImageSpec.shot_plan))
             .order_by(ImageSpec.page_id, ImageSpec.prompt_type, ImageSpec.id.desc())
         )
         if prompt_type is not None:
             statement = statement.where(ImageSpec.prompt_type == prompt_type)
         rows = list(self.session.scalars(statement))
-        latest: dict[tuple[int, ImagePromptType, GenerationMode], ImageSpec] = {}
+        latest: dict[tuple[int, ImagePromptType], ImageSpec] = {}
         for item in rows:
-            key = (item.page_id, item.prompt_type, item.generation_mode)
+            key = (item.page_id, item.prompt_type)
             latest.setdefault(key, item)
         return list(latest.values())
 
     # ImageSpec batch compilation ------------------------------------
+    def get_image_spec_compilation(self, compilation_id: int) -> ImageSpecCompilation | None:
+        return self.session.get(ImageSpecCompilation, compilation_id)
+
     def create_image_spec_compilation(
         self,
         *,
         task_id: int,
-        continuity_compilation_id: int,
         source_hash: str,
-        generation_mode: GenerationMode,
         total_pages: int,
         total_specs: int,
+        completed_pages: int = 0,
+        completed_specs: int = 0,
+        status: CompilationStatus = CompilationStatus.PENDING,
+        commit: bool = True,
     ) -> ImageSpecCompilation:
         item = ImageSpecCompilation(
             script_task_id=task_id,
-            continuity_compilation_id=continuity_compilation_id,
             source_hash=source_hash,
-            status=CompilationStatus.RUNNING,
-            generation_mode=generation_mode,
+            status=status,
             total_pages=total_pages,
-            completed_pages=0,
+            completed_pages=completed_pages,
             total_specs=total_specs,
-            completed_specs=0,
-            failed_pages_json="[]",
+            completed_specs=completed_specs,
+            failed_pages=[],
         )
         self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
         return item
 
     def list_shot_plans(
         self,
         *,
         page_id: int,
-        snapshot_hash: str,
+        context_hash: str,
     ) -> list[PageShotPlan]:
-        """跨编译批次按本页输入内容复用，保留计划最初的不可变快照归属。"""
+        """跨编译批次按本页输入 Hash 复用仍有效的镜头计划。"""
 
         return list(
             self.session.scalars(
                 select(PageShotPlan)
-                .join(VisualStateSnapshot, PageShotPlan.snapshot_id == VisualStateSnapshot.id)
                 .where(
                     PageShotPlan.page_id == page_id,
-                    VisualStateSnapshot.state_hash == snapshot_hash,
+                    PageShotPlan.context_hash == context_hash,
                 )
                 .order_by(PageShotPlan.id.desc())
             )
@@ -482,21 +382,75 @@ class ImageSpecRepository:
         *,
         completed_pages: int,
         completed_specs: int,
-        failed_pages_json: str = "[]",
+        failed_pages: list[dict[str, Any]] | None = None,
+        commit: bool = True,
     ) -> None:
         item.completed_pages = completed_pages
         item.completed_specs = completed_specs
-        item.failed_pages_json = failed_pages_json
-        self.session.commit()
+        item.failed_pages = deepcopy(failed_pages) if failed_pages is not None else []
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
-    def complete_image_spec_compilation(self, item: ImageSpecCompilation) -> None:
+    def sync_image_spec_compilation_status(
+        self,
+        compilation_id: int,
+        *,
+        status: CompilationStatus,
+        error_code: str | None = None,
+        completed_pages: int | None = None,
+        completed_specs: int | None = None,
+        failed_pages: list[dict[str, Any]] | None = None,
+        commit: bool = True,
+    ) -> ImageSpecCompilation | None:
+        """由后台 Job 生命周期钩子同步编译状态，仅写错误码不落库文案。"""
+
+        item = self.session.get(ImageSpecCompilation, compilation_id)
+        if item is None:
+            return None
+        item.status = status
+        if completed_pages is not None:
+            item.completed_pages = completed_pages
+        if completed_specs is not None:
+            item.completed_specs = completed_specs
+        if failed_pages is not None:
+            item.failed_pages = deepcopy(failed_pages)
+        if status == CompilationStatus.SUCCEEDED:
+            item.completed_pages = item.total_pages
+            item.completed_specs = item.total_specs
+            item.failed_pages = []
+            item.error_code = None
+            item.error_message = None
+        elif status == CompilationStatus.RUNNING:
+            item.error_code = None
+            item.error_message = None
+        else:
+            item.error_code = error_code
+            item.error_message = None
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
+        return item
+
+    def complete_image_spec_compilation(
+        self,
+        item: ImageSpecCompilation,
+        *,
+        commit: bool = True,
+    ) -> None:
         item.status = CompilationStatus.SUCCEEDED
         item.completed_pages = item.total_pages
         item.completed_specs = item.total_specs
-        item.failed_pages_json = "[]"
+        item.failed_pages = []
         item.error_code = None
         item.error_message = None
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def fail_image_spec_compilation(
         self,
@@ -504,17 +458,21 @@ class ImageSpecRepository:
         *,
         completed_pages: int,
         completed_specs: int,
-        failed_pages_json: str,
+        failed_pages: list[dict[str, Any]],
         error_code: str,
-        error_message: str,
+        error_message: str | None = None,
+        commit: bool = True,
     ) -> None:
         item.status = CompilationStatus.FAILED
         item.completed_pages = completed_pages
         item.completed_specs = completed_specs
-        item.failed_pages_json = failed_pages_json
+        item.failed_pages = deepcopy(failed_pages)
         item.error_code = error_code
         item.error_message = error_message
-        self.session.commit()
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def list_image_spec_compilations(self, task_id: int) -> list[ImageSpecCompilation]:
         return list(
@@ -529,8 +487,38 @@ class ImageSpecRepository:
         return self.session.scalar(
             select(ImageSpec)
             .where(ImageSpec.id == spec_id)
-            .options(
-                selectinload(ImageSpec.snapshot),
-                selectinload(ImageSpec.shot_plan),
-            )
+            .options(selectinload(ImageSpec.shot_plan))
         )
+
+    def ensure_default_prompt_preset(
+        self,
+        *,
+        kind: ImagePromptPresetKind,
+        name: str,
+        description: str,
+        content: str,
+        tag_content: str = "",
+        natural_language_content: str = "",
+    ) -> ImagePromptPreset:
+        existing = self.get_default_prompt_preset(kind)
+        if existing is not None:
+            return existing
+        item = ImagePromptPreset(
+            name=name,
+            description=description,
+            kind=kind,
+            content=content,
+            tag_content=tag_content,
+            natural_language_content=natural_language_content,
+            is_default=True,
+        )
+        self.session.add(item)
+        self.session.commit()
+        self.session.refresh(item)
+        return item
+
+    def commit(self) -> None:
+        self.session.commit()
+
+    def rollback(self) -> None:
+        self.session.rollback()

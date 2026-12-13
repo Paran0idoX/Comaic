@@ -1,10 +1,10 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
+from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
-    GenerationMode,
     ImageGenerationProvider,
     ImagePromptType,
     SeedStrategy,
@@ -27,12 +27,6 @@ class ImageGenerationToolPresetRequest(BaseModel):
     )
     comfy_base_url: str | None = None
     workflow_json: str | None = None
-    positive_node_id: str | None = None
-    positive_input_name: str | None = "text"
-    negative_node_id: str | None = None
-    negative_input_name: str | None = None
-    seed_node_id: str | None = None
-    seed_input_name: str | None = None
     api_base_url: str | None = None
     endpoint_path: str | None = "/images/generations"
     api_key: str | None = None
@@ -57,12 +51,6 @@ class ImageGenerationToolPresetResponse(BaseModel):
     bindings: dict
     comfy_base_url: str | None
     workflow_json: str | None
-    positive_node_id: str | None
-    positive_input_name: str | None
-    negative_node_id: str | None
-    negative_input_name: str | None
-    seed_node_id: str | None
-    seed_input_name: str | None
     api_base_url: str | None
     endpoint_path: str | None
     api_key: str | None
@@ -82,11 +70,6 @@ class ImageGenerationToolPresetListResponse(BaseModel):
     items: list[ImageGenerationToolPresetResponse]
 
 
-ComfyWorkflowPresetRequest = ImageGenerationToolPresetRequest
-ComfyWorkflowPresetResponse = ImageGenerationToolPresetResponse
-ComfyWorkflowPresetListResponse = ImageGenerationToolPresetListResponse
-
-
 class ComicImageResponse(BaseModel):
     """生成图片响应体。"""
 
@@ -94,8 +77,8 @@ class ComicImageResponse(BaseModel):
     page_id: int
     generation_run_id: int | None
     artifact_index: int
-    image_url: str | None
-    local_path: str | None
+    object_id: int
+    object_url: str
     seed: int | None
     workflow_name: str | None
     prompt: str | None
@@ -106,6 +89,16 @@ class ComicImageResponse(BaseModel):
     height: int | None
     is_selected: bool
     created_at: datetime
+
+
+class ImageGenerationReferenceItem(BaseModel):
+    """漫画出图页面实际传入或计划使用的只读参考图上下文条目。"""
+
+    object_id: int | None = None
+    object_url: str
+    label: str
+    role: str | None = None
+    slot_label: str | None = None
 
 
 class ImageGenerationPageResponse(BaseModel):
@@ -122,6 +115,10 @@ class ImageGenerationPageResponse(BaseModel):
     spec_warnings: list[dict] = Field(default_factory=list)
     completed_candidates: int = 0
     images: list[ComicImageResponse]
+    script_summary: str | None = None
+    script_character_action: str | None = None
+    script_dialogue: str | None = None
+    reference_images: list[ImageGenerationReferenceItem] = Field(default_factory=list)
 
 
 class ImageGenerationPageListResponse(BaseModel):
@@ -135,32 +132,14 @@ class ImageGenerationPageListResponse(BaseModel):
 class GenerateImagesRequest(BaseModel):
     """批量或单页图片生成请求体。"""
 
-
-    tool_preset_id: int | None = Field(default=None, gt=0)
-    workflow_preset_id: int | None = Field(default=None, gt=0)
+    tool_preset_id: int = Field(gt=0)
     poll_interval_seconds: float = Field(default=2.0, ge=0.5, le=20)
     wait_timeout_seconds: float = Field(default=600.0, ge=30, le=3600)
     candidates_per_page: int = Field(default=1, ge=1, le=4)
     width: int = Field(default=1024, ge=256, le=2048, multiple_of=32, strict=True)
     height: int = Field(default=1536, ge=256, le=2048, multiple_of=32, strict=True)
-    # 旧参数仅为兼容接受；新任务不按模式分流，续跑读取冻结批次。
-    generation_mode: GenerationMode = Field(default=GenerationMode.PREVIEW, deprecated=True)
     seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE
     page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(default=None, min_length=1)
-
-    @model_validator(mode="after")
-    def validate_preset_id(self):
-        """新字段 tool_preset_id 优先，兼容旧 workflow_preset_id。"""
-
-        if self.tool_preset_id is None and self.workflow_preset_id is None:
-            raise ValueError("tool_preset_id is required")
-        return self
-
-    @property
-    def effective_tool_preset_id(self) -> int:
-        """读取实际使用的工具配置 id。"""
-
-        return self.tool_preset_id or self.workflow_preset_id or 0
 
 
 class GenerationBatchProgress(BaseModel):
@@ -182,16 +161,23 @@ class GenerationTaskResponse(BaseModel):
     tool_preset_id: int | None
     parent_task_id: int | None
     task_kind: str
-    generation_mode: str | None
     seed_strategy: str | None
     candidate_count: int
     comfy_prompt_id: str | None
     status: str
     batch_size: int
+    error_code: str | None = None
     error_message: str | None
     created_at: datetime
     updated_at: datetime
     progress: GenerationBatchProgress | None = None
+
+
+class GenerationTaskJobResponse(BaseModel):
+    """漫画出图启动与续跑接口的统一 202 响应：包含后台 Job 与生成批次任务。"""
+
+    job: JobResponse
+    task: GenerationTaskResponse
 
 
 class GenerationBatchListResponse(BaseModel):
@@ -215,7 +201,6 @@ class GenerationRunResponse(BaseModel):
     seed: int | None
     seed_applied: bool
     seed_strategy: str
-    generation_mode: str
     status: str
     external_request_id: str | None
     workflow: dict | None

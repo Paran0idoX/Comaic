@@ -1,12 +1,10 @@
-import json
-
 from langchain_core.messages import HumanMessage
 
 from backend.i18n.errors import AppError
 from backend.llm_clients.factory import LLMConfigInput, create_chat_model, ensure_llm_configs
 from backend.models.comic import LLMConfig
 from backend.utils.system_prompt_catalog import model_prompt_overrides, model_prompt_default_files, initial_model_prompt_defaults, default_model_system_prompt
-from backend.models.enums import LLMProvider, SystemPromptKey
+from backend.models.enums import AIOutputLanguage, LLMProvider, SystemPromptKey
 from backend.repositories.comic_repository import ComicRepository, KEEP_EXISTING_VALUE
 
 
@@ -76,13 +74,21 @@ class SettingsService:
         self.repository.update_model_system_prompt(config_id=config_id, model=model, content=content)
         return next(item for item in self.list_model_system_prompts(config_id=config_id) if item["key"] == model)
 
-    def update_app_settings(self, *, script_section_max_concurrency: int):
-        """更新应用级运行设置。"""
+    def update_app_settings(
+        self,
+        *,
+        script_section_max_concurrency: int | None = None,
+        ai_output_language: AIOutputLanguage | None = None,
+    ):
+        """增量更新应用级运行设置。"""
 
-        if script_section_max_concurrency < 1 or script_section_max_concurrency > 20:
+        if script_section_max_concurrency is not None and (
+            script_section_max_concurrency < 1 or script_section_max_concurrency > 20
+        ):
             raise ValueError("script_section_max_concurrency must be between 1 and 20.")
         return self.repository.update_app_settings(
             script_section_max_concurrency=script_section_max_concurrency,
+            ai_output_language=ai_output_language,
         )
 
     def create_llm_config(
@@ -106,8 +112,8 @@ class SettingsService:
             name=self._required_text(name, "LLM config name"),
             provider=provider,
             base_url=self._normalize_base_url(provider=provider, base_url=base_url),
-            model_names=json.dumps(normalized_models, ensure_ascii=False),
-            model_system_prompt_defaults_json=initial_model_prompt_defaults(provider, normalized_models),
+            model_names=normalized_models,
+            model_system_prompt_defaults=initial_model_prompt_defaults(provider, normalized_models),
             default_model=normalized_default,
             api_key=self._optional_text(api_key),
             is_active=is_active,
@@ -138,8 +144,8 @@ class SettingsService:
             name=self._required_text(name, "LLM config name"),
             provider=provider,
             base_url=self._normalize_base_url(provider=provider, base_url=base_url),
-            model_names=json.dumps(normalized_models, ensure_ascii=False),
-            model_system_prompt_defaults_json=initial_model_prompt_defaults(provider, normalized_models),
+            model_names=normalized_models,
+            model_system_prompt_defaults=initial_model_prompt_defaults(provider, normalized_models),
             default_model=normalized_default,
             api_key=normalized_api_key if normalized_api_key is not None else KEEP_EXISTING_VALUE,
             clear_api_key=clear_api_key,
@@ -215,12 +221,9 @@ class SettingsService:
 
     @staticmethod
     def model_names_from_config(config: LLMConfig) -> list[str]:
-        """解析 llm_config.model_names JSON 字段。"""
+        """读取 llm_config.model_names 列表字段。"""
 
-        try:
-            value = json.loads(config.model_names or "[]")
-        except json.JSONDecodeError:
-            return []
+        value = config.model_names
         if not isinstance(value, list):
             return []
         return [str(item).strip() for item in value if str(item).strip()]

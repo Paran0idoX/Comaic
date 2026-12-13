@@ -17,8 +17,17 @@ from backend.decision_clients.factory import get_jev_config_snapshot
 from backend.decision_clients.jev import JevClient
 from backend.decision_clients.models import ChoiceQuestion, ChoiceAnswer, JevConfigInput
 from backend.i18n.errors import AppError, translate
-from backend.models.enums import ScriptReviewDecision, ScriptReviewSource, ScriptReviewStageStatus
+from backend.models.enums import (
+    ResolvedOutputLanguage,
+    ScriptReviewDecision,
+    ScriptReviewSource,
+    ScriptReviewStageStatus,
+)
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
+from backend.utils.output_language import (
+    build_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot, render_script_review_rules
 from backend.agents.structured_output import ainvoke_structured_with_retries, StructuredOutputError
 from backend.utils.prompt_loader import PromptLoader
@@ -43,6 +52,7 @@ class ScriptSupervisorAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "script_supervisor_prompt.md",
         max_structured_retries: int = 3,
         jev_config: JevConfigInput | None = None,
@@ -52,9 +62,12 @@ class ScriptSupervisorAgent:
         read_only: bool = False,
         decision_slots: asyncio.Semaphore | None = None,
         llm_slots: asyncio.Semaphore | None = None,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         """初始化监督 Agent；输出由 response_format 约束为 passed/reviews。"""
 
+        del read_only
+        self.output_language = coerce_resolved_output_language(output_language)
         self.llm = llm
         if llm is not None and getattr(llm, "global_system_prompt", None):
             # 外部注入的原生模型同样复制隔离，不能修改 Writer 正在共享的实例。
@@ -64,10 +77,8 @@ class ScriptSupervisorAgent:
         self.diagnostics = {}
         self._response_model = ScriptSupervisorAssessmentResponse
         self._llm_config = None
-        if llm is None and self.rules_snapshot.enabled:
-            from backend.llm_clients.factory import get_active_chat_config_snapshot
-            self._llm_config = replace(get_active_chat_config_snapshot(thinking_enabled=False, read_only=read_only),
-                                       global_system_prompt="")
+        if llm is None and self.rules_snapshot.enabled and llm_config is not None:
+            self._llm_config = replace(llm_config, global_system_prompt="")
         self.jev_config = jev_config if jev_config is not None else get_jev_config_snapshot()
         self._decision_client = decision_client
         # 并发分段由 Service 传入同一个控制器；单页和只读试审自行创建。
@@ -80,6 +91,7 @@ class ScriptSupervisorAgent:
             render_script_review_rules(self.rules_snapshot),
             PromptLoader.load("script_visual_context_protocol.md"),
             PromptLoader.load("script_review_assessment_protocol.md"),
+            build_output_language_protocol(self.output_language, scope="script_supervisor"),
         ])
         self._decision_protocol = PromptLoader.load("jev_script_review_protocol.md")
         self._decision_templates = json.loads(PromptLoader.load("jev_script_review_questions.json"))
@@ -124,7 +136,7 @@ class ScriptSupervisorAgent:
                 for stage in diagnostic.values():
                     stage["reason_code"] = "script.review.semantic_disabled"
             reviews = [{
-                "page_no": number, "passed": True, "summary": translate("script.review.semantic_disabled", "zh"),
+                "page_no": number, "passed": True, "summary": translate("script.review.semantic_disabled", self.output_language.value),
                 "revision_suggestions": [], "violated_rule_ids": [],
                 "review_source": ScriptReviewSource.STRUCTURAL.value,
                 "summary_code": "script.review.semantic_disabled",
@@ -175,7 +187,7 @@ class ScriptSupervisorAgent:
         if passed:
             review = {
                 "page_no": page_no, "passed": True,
-                "summary": translate("script.review.jev_passed", "zh"),
+                "summary": translate("script.review.jev_passed", self.output_language.value),
                 "revision_suggestions": [], "review_source": ScriptReviewSource.JEV.value,
                 "summary_code": "script.review.jev_passed",
             }
@@ -327,6 +339,8 @@ class ScriptSupervisorAgent:
             if self._agent is None:
                 if self.llm is None:
                     from backend.llm_clients.factory import create_chat_model
+                    if self._llm_config is None:
+                        raise ValueError("ScriptSupervisorAgent requires either llm or llm_config for LLM fallback.")
                     self.llm = create_chat_model(self._llm_config)
                 self._agent = create_structured_agent(
                     model=self.llm, system_prompt=self.prompt, response_model=self._response_model,
@@ -392,8 +406,9 @@ class ScriptSupervisorAgent:
         uncertain = any(check.decision == ScriptReviewDecision.UNCERTAIN for check in checks)
         code = ("script.review.llm_blocked" if blocked else
                 "script.review.llm_uncertain" if uncertain else "script.review.llm_passed")
+        separator = "；" if self.output_language == ResolvedOutputLanguage.CHINESE else "; "
         return {"page_no": review.page_no, "passed": not blocked,
-                "summary": "；".join(check.reason for check in blocked) if blocked else translate(code, "zh"),
+                "summary": separator.join(check.reason for check in blocked) if blocked else translate(code, self.output_language.value),
                 "violated_rule_ids": [check.rule_id for check in blocked],
                 "revision_suggestions": list(dict.fromkeys(value for check in blocked for value in check.revision_suggestions)),
                 "rule_results": [check.model_dump(mode="json") for check in checks]}

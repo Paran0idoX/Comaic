@@ -21,25 +21,33 @@ database = ARTIFACTS / "test.sqlite3"
 if database.exists():
     raise RuntimeError("Use a fresh E2E artifacts directory; existing databases are preserved.")
 os.environ["DATABASE_URL"] = "sqlite:///" + database.as_posix()
+os.environ["STORAGE_LOCAL_ROOT"] = str(ARTIFACTS / "objects")
 
+from copy import deepcopy
 import requests
 import uvicorn
 from sqlalchemy import select
+from backend.config import sqlite_url_for_path
+from backend.db.session import init_db, session_scope
 from backend.i18n.errors import AppError
 from backend.main import app
-from backend.models.database import SessionLocal, init_db
-from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationRun, GenerationTask, ImageSpec, ImageSpecCompilation, ReferenceSubject, VisualAsset
-from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationMode, GenerationTaskKind, GenerationTaskStatus, VisualAssetStorageKind, VisualEntityType
+from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationTask, ImageSpec, ImageSpecCompilation, ReferenceSubject, VisualAsset
+from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationTaskKind, GenerationTaskStatus, VisualAssetStorageKind, VisualEntityType
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.image_generation_service import ImageGenerationService
 import backend.api.image_generation as generation_api
 import backend.api.consistency_evaluation as evaluation_api
 import backend.api.settings as settings_api
-import backend.api.visual_bible as visual_api
+import backend.jobs.handlers.consistency_evaluation as evaluation_handler_module
+import backend.jobs.handlers.image_generation as generation_handler_module
+from backend.jobs.models import BackgroundJob
+from backend.jobs.runner import get_job_runtime
+import backend.services.image_generation_service as generation_service_module
 import backend.services.image_spec_service as spec_module
 import backend.services.renderer_backends as render_module
-import backend.services.consistency_evaluation_runtime as evaluation_runtime
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
 from backend.tests.test_consistency_evaluation_service import (
     BelowBenchmarkRunner, FakeComfyClient as EvaluationComfyClient, _ready_runtime,
 )
@@ -47,7 +55,6 @@ from backend.tests.test_image_spec_service import _seed_project
 from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, FakeComfyClient, _png
 from backend.tests.test_reference_inputs import _preset
 from backend.agents.outline_agent import OutlineAgent
-from backend.services.visual_bible_service import VisualBibleService
 from backend.services.workflow_compiler import parse_bindings, parse_capabilities
 
 
@@ -60,7 +67,10 @@ original_load_messages = OutlineAgent.load_conversation_messages
 
 
 async def isolated_load_messages(cls, *, thread_id, **kwargs):
-    return await original_load_messages(thread_id=thread_id, memory_path=ARTIFACTS / "outline-memory.sqlite3")
+    return await original_load_messages(
+        thread_id=thread_id,
+        checkpoint_database_url=sqlite_url_for_path(ARTIFACTS / "outline-memory.sqlite3"),
+    )
 
 
 OutlineAgent.load_conversation_messages = classmethod(isolated_load_messages)
@@ -89,13 +99,17 @@ class E2EClient(FakeComfyClient):
         result = super().queue_prompt(workflow)
         if CONTROL["pause_next"]:
             CONTROL["pause_next"] = False
-            with SessionLocal() as db:
-                batch = db.scalar(select(GenerationTask).where(
-                    GenerationTask.task_kind == GenerationTaskKind.BATCH,
-                    GenerationTask.status == GenerationTaskStatus.RUNNING,
-                ).order_by(GenerationTask.id.desc()))
-                batch.status = GenerationTaskStatus.SUSPENDED
-                db.commit()
+            with session_scope() as db:
+                job = db.scalar(
+                    select(BackgroundJob)
+                    .where(
+                        BackgroundJob.target_type == "generation_task",
+                        BackgroundJob.active_key.is_not(None),
+                    )
+                    .order_by(BackgroundJob.id.desc())
+                )
+                if job is not None:
+                    get_job_runtime().suspend_job(db, job.id)
         return result
 
 
@@ -105,71 +119,75 @@ render_module.ComfyUIClient = lambda *_args, **_kwargs: CLIENT
 
 
 class E2EGenerationService(ImageGenerationService):
-    def __init__(self, repository):
-        super().__init__(repository, comfy_client=CLIENT, output_dir=ARTIFACTS / "generated")
+    def __init__(self, repository, **kwargs):
+        super().__init__(repository, comfy_client=CLIENT, **kwargs)
 
 
 generation_api.ImageGenerationService = E2EGenerationService
+generation_service_module.ImageGenerationService = E2EGenerationService
+generation_handler_module._default_service_factory = lambda session, store=None: E2EGenerationService(
+    ComicRepository(session),
+    store=store,
+)
 
 
 class E2EEvaluationService(ConsistencyEvaluationService):
     """使用低于参考值的固定指标，验收真实评测入库及人工采用流程。"""
 
-    def __init__(self, repository):
-        super().__init__(repository, output_dir=ARTIFACTS, comfy_client=EvaluationComfyClient(),
-                         runtime_probe=_ready_runtime, process_runner=BelowBenchmarkRunner())
+    def __init__(self, repository, **kwargs):
+        super().__init__(
+            repository,
+            work_dir=ARTIFACTS / "eval-work",
+            comfy_client=EvaluationComfyClient(),
+            runtime_probe=_ready_runtime,
+            process_runner=BelowBenchmarkRunner(),
+            **kwargs,
+        )
 
 
 evaluation_api.ConsistencyEvaluationService = E2EEvaluationService
-evaluation_runtime.ConsistencyEvaluationService = E2EEvaluationService
+evaluation_handler_module.ConsistencyEvaluationService = E2EEvaluationService
 settings_api.ConsistencyEvaluationService = E2EEvaluationService
 
-
-class E2EVisualService(VisualBibleService):
-    def __init__(self, repository, **kwargs):
-        super().__init__(repository, asset_root=ARTIFACTS, **kwargs)
-
-
-visual_api.VisualBibleService = E2EVisualService
 init_db()
-with SessionLocal() as db:
-    task, pages, _ = _seed_project(db)
+get_job_runtime().start()
+with session_scope() as db:
+    task, pages = _seed_project(db)
     task.outline_version.confirmed_at = task.created_at
     subject = ReferenceSubject(project_id=task.project_id, entity_type=VisualEntityType.SCENE,
                                key="workshop-reference", name="Workshop reference")
     db.add(subject)
     db.flush()
     pages[0].script_scene.reference_subject_id = subject.id
+    ingest = ImageIngestService(db, get_object_store())
     for index, asset in enumerate(db.scalars(select(VisualAsset)), 1):
         if asset.entity_type == VisualEntityType.SCENE:
             # 目录通用原图仍可供新场景版本选择，不把旧版本专用图冒充通用图。
             asset.entity_id, asset.reference_subject_id = None, subject.id
-        original = ARTIFACTS / f"original-{asset.id}.png"
         content = _png((index * 20, 60, 90))
-        original.write_bytes(content)
-        ORIGINAL_BYTES[str(original)] = content
+        ingested = ingest.ingest(content)
+        ORIGINAL_BYTES[ingested.stored_object.key] = content
         asset.storage_kind = VisualAssetStorageKind.LOCAL_FILE
-        asset.local_path, asset.renderer_locator = str(original), None
-        asset.sha256 = hashlib.sha256(content).hexdigest()
-        asset.mime_type, asset.width, asset.height = "image/png", 16, 16
+        asset.object_id, asset.renderer_locator = ingested.stored_object.id, None
+        asset.sha256 = ingested.sha256
+        asset.mime_type, asset.width, asset.height = ingested.content_type, ingested.width, ingested.height
     tool = _preset(comfy=True)
-    bindings, workflow = json.loads(tool.bindings_json), json.loads(tool.workflow_json)
+    bindings, workflow = deepcopy(tool.bindings), deepcopy(tool.workflow)
     bindings["bindings"].append({"source": "prompt.negative", "node_id": "6", "input_name": "text"})
     workflow["6"] = {"inputs": {"text": "old negative"}}
-    tool.bindings_json = json.dumps(parse_bindings(json.dumps(bindings)).model_dump(mode="json"))
-    tool.workflow_json = json.dumps(workflow)
-    tool.capabilities_json = json.dumps(parse_capabilities(tool.capabilities_json).model_dump(mode="json"))
+    tool.bindings = parse_bindings(bindings).model_dump(mode="json")
+    tool.workflow = workflow
+    tool.capabilities = parse_capabilities(tool.capabilities).model_dump(mode="json")
     tool.name, tool.is_default = "E2E simulated ComfyUI", True
-    tool.seed_node_id, tool.seed_input_name = "2", "seed"
     tool.comfy_base_url = CLIENT.base_url
-    ORIGINAL_TOOL = {key: getattr(tool, key) for key in (
-        "seed_node_id", "seed_input_name", "workflow_json", "bindings_json", "capabilities_json",
+    ORIGINAL_TOOL = {key: deepcopy(getattr(tool, key)) for key in (
+        "workflow", "bindings", "capabilities",
     )}
     db.add(tool)
-    old_path = ARTIFACTS / "existing-candidate.png"
-    old_path.write_bytes(_png())
-    old = ComicImage(page=pages[0], local_path=str(old_path), seed=7, is_selected=True,
-                     width=16, height=16, prompt="Previous manually selected candidate")
+    old_ingested = ingest.ingest(_png())
+    old = ComicImage(page=pages[0], object_id=old_ingested.stored_object.id, seed=7, is_selected=True,
+                     sha256=old_ingested.sha256, width=old_ingested.width, height=old_ingested.height,
+                     prompt="Previous manually selected candidate")
     db.add(old)
     db.flush()
     pages[0].selected_image_id = old.id
@@ -184,7 +202,7 @@ with SessionLocal() as db:
 @app.get("/__e2e/state")
 def state():
     """仅测试进程提供观测接口，用数据库证据核对浏览器操作。"""
-    with SessionLocal() as db:
+    with session_scope() as db:
         repo = ComicRepository(db)
         batches = db.scalars(select(GenerationTask).where(
             GenerationTask.task_kind == GenerationTaskKind.BATCH,
@@ -196,16 +214,15 @@ def state():
                            "images": [{"id": image.id, "selected": image.is_selected} for image in page.images]}
                           for page in repo.list_script_task_pages(FIXTURE["task_id"])],
                 "specs": [{"id": spec.id, "page_id": spec.page_id, "type": spec.prompt_type.value,
-                           "mode": spec.generation_mode.value, "shot_plan_id": spec.shot_plan_id,
-                           "language": json.loads(spec.spec_json).get("prompt_language", "original")}
+                           "shot_plan_id": spec.shot_plan_id,
+                           "language": (spec.spec or {}).get("prompt_language", "zh")}
                           for spec in db.scalars(select(ImageSpec).order_by(ImageSpec.id))],
                 "batches": [{"id": batch.id, "status": batch.status.value,
-                             "mode": batch.generation_mode.value,
-                             "snapshot": json.loads(batch.input_snapshot_json or "{}")}
+                             "snapshot": batch.input_snapshot or {}}
                             for batch in batches],
                 "evaluations": [{"id": task.id, "status": task.status.value, "batch_id": task.batch_task_id,
                                  "tracks": [{"id": track.id, "status": track.status.value,
-                                             "image_ids": json.loads(track.image_ids_json),
+                                             "image_ids": dict(track.image_ids or {}),
                                              "adopted": track.adopted_at is not None} for track in task.tracks]}
                                 for task in db.scalars(select(ConsistencyEvaluationTask).order_by(ConsistencyEvaluationTask.id))]}
 
@@ -217,42 +234,28 @@ def control(values: dict):
         CONTROL["fail_page_no"] = values["fail_page_no"]
     if "pause_next" in values:
         CONTROL["pause_next"] = bool(values["pause_next"])
-    with SessionLocal() as db:
+    with session_scope() as db:
         if "stale_page_no" in values:
             page = db.scalar(select(ComicPage).where(ComicPage.page_no == values["stale_page_no"]))
             page.summary += " Visible E2E revision."
         if values.get("change_tool"):
             preset = ComicRepository(db).get_image_generation_tool_preset(FIXTURE["tool_id"])
-            preset.seed_node_id = preset.seed_input_name = None
-            preset.workflow_json = '{"invalid-current-tool": {"inputs": {}}}'
-            preset.bindings_json = '{"bindings": []}'
+            preset.workflow = {"invalid-current-tool": {"inputs": {}}}
+            preset.bindings = {"bindings": []}
         if values.get("restore_tool"):
             preset = ComicRepository(db).get_image_generation_tool_preset(FIXTURE["tool_id"])
             for key, value in ORIGINAL_TOOL.items():
-                setattr(preset, key, value)
+                setattr(preset, key, deepcopy(value))
         if "missing_references" in values:
             for asset in db.scalars(select(VisualAsset)):
                 asset.status = ApprovalStatus.DRAFT if values["missing_references"] else ApprovalStatus.APPROVED
-        if values.get("legacy_frozen_mode"):
-            # 构造旧已冻结批次；只改历史模式元数据，原 Prompt、工具、顺序和 seed 不变。
-            batch = db.scalar(select(GenerationTask).where(
-                GenerationTask.task_kind == GenerationTaskKind.BATCH,
-            ).order_by(GenerationTask.id.desc()))
-            batch.generation_mode = GenerationMode.FINAL
-            snapshot = json.loads(batch.input_snapshot_json)
-            for saved in snapshot["pages"].values():
-                saved["spec"]["generation_mode"] = GenerationMode.FINAL.value
-            batch.input_snapshot_json = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
-            for child in db.scalars(select(GenerationTask).where(GenerationTask.parent_task_id == batch.id)):
-                child.generation_mode = GenerationMode.FINAL
-            for run in db.scalars(select(GenerationRun).where(GenerationRun.batch_task_id == batch.id)):
-                run.generation_mode = GenerationMode.FINAL
         if values.get("corrupt_original"):
-            asset = db.scalar(select(VisualAsset).where(VisualAsset.entity_type == "character"))
-            Path(asset.local_path).write_bytes(b"changed original")
+            asset = db.scalar(select(VisualAsset).where(VisualAsset.entity_type == VisualEntityType.CHARACTER))
+            get_object_store().put(asset.stored_object.key, b"changed original", content_type="image/png")
         if values.get("restore_original"):
-            for original, content in ORIGINAL_BYTES.items():
-                Path(original).write_bytes(content)
+            store = get_object_store()
+            for object_key, content in ORIGINAL_BYTES.items():
+                store.put(object_key, content, content_type="image/png")
         db.commit()
     return {"ok": True}
 

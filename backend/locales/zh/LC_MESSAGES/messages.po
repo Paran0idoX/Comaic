@@ -30,7 +30,7 @@ msgid "image_generation.batch_recovery_unsupported"
 msgstr "当前生图服务不支持查询已提交请求，无法安全自动续跑。请先核对原请求的结果。"
 
 msgid "image_generation.batch_configuration_mismatch"
-msgstr "继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。"
+msgstr "继续生成时不能修改原批次的工具、Seed 策略或候选数。"
 
 msgid "consistency.runtime_not_ready"
 msgstr "ViStoryBench 依赖、权重或 CUDA 尚未就绪。"
@@ -43,9 +43,6 @@ msgstr "图片生成批次不存在。"
 
 msgid "consistency.batch_legacy"
 msgstr "旧版生成记录没有可靠轨道关系，请重新生成 FINAL 批次。"
-
-msgid "consistency.final_required"
-msgstr "只有 FINAL 图片生成批次可以进行准出评估。"
 
 msgid "consistency.batch_not_complete"
 msgstr "图片生成批次尚未完成。"
@@ -104,55 +101,52 @@ msgstr "评测进程没有返回该候选轨道的结果。"
 msgid "consistency.runtime_interrupted"
 msgstr "服务重启导致一致性评估中断，请重新提交。"
 
-msgid "character_reference.character_not_found"
+msgid "reference_generation.character_not_found"
 msgstr "角色基准设定不存在。"
 
-msgid "character_reference.task_not_found"
+msgid "reference_generation.task_not_found"
 msgstr "参考图生成任务不存在。"
 
-msgid "character_reference.tool_not_found"
+msgid "reference_generation.tool_not_found"
 msgstr "生图工具不存在。"
 
-msgid "character_reference.style_not_approved"
-msgstr "所选风格不存在、未确认或不属于当前项目。"
-
-msgid "character_reference.txt2img_required"
+msgid "reference_generation.txt2img_required"
 msgstr "所选工具不支持文生图能力。"
 
-msgid "character_reference.tool_invalid"
+msgid "reference_generation.tool_invalid"
 msgstr "所选生图工具配置不完整。"
 
-msgid "character_reference.candidate_count_invalid"
+msgid "reference_generation.candidate_count_invalid"
 msgstr "每类候选参考图数量必须在 1 到 4 之间。"
 
-msgid "character_reference.prompts_invalid"
+msgid "reference_generation.prompts_invalid"
 msgstr "脸部和全身参考图提示词必须完整且有效。"
 
-msgid "character_reference.task_state_invalid"
+msgid "reference_generation.task_state_invalid"
 msgstr "当前任务状态不允许执行此操作。"
 
-msgid "character_reference.no_image"
+msgid "reference_generation.no_image"
 msgstr "生图工具没有返回参考图片。"
 
-msgid "character_reference.partial_failure"
+msgid "reference_generation.partial_failure"
 msgstr "部分参考图生成失败，可继续补全缺失图片。"
 
-msgid "character_reference.candidate_incomplete"
+msgid "reference_generation.candidate_incomplete"
 msgstr "所选候选参考图尚未生成完整。"
 
-msgid "character_reference.already_approved"
+msgid "reference_generation.already_approved"
 msgstr "该任务已经确认了另一组参考图。"
 
-msgid "character_reference.image_not_found"
+msgid "reference_generation.image_not_found"
 msgstr "候选参考图不存在。"
 
-msgid "character_reference.image_missing"
+msgid "reference_generation.image_missing"
 msgstr "候选参考图文件不存在。"
 
-msgid "character_reference.invalid_image"
+msgid "reference_generation.invalid_image"
 msgstr "生图工具返回了无效的图片文件。"
 
-msgid "character_reference.runtime_interrupted"
+msgid "reference_generation.runtime_interrupted"
 msgstr "服务重启导致参考图生成中断，可继续补全缺失图片。"
 
 msgid "reference.project_not_found"
@@ -212,9 +206,6 @@ msgstr "该工具未配置可用的图片输入，本轮仅使用文字生成。
 msgid "reference.auto.text_only_no_face"
 msgstr "还没有已确认的脸部参考图，本轮仅使用文字生成。"
 
-msgid "image_spec.continuity_timeout"
-msgstr "连续性提取超过 {seconds} 秒总时限，已停止本次编译，请重试。"
-
 msgid "reference.size_invalid"
 msgstr "参考图宽高须为 256–2048 像素内的 32 的倍数，且用途必须属于本次选择。"
 
@@ -263,9 +254,6 @@ msgstr "视觉摘要不存在，请重新准备。"
 msgid "reference.profile_rebuilt"
 msgstr "来源或提炼格式已变化，视觉摘要已重新提炼。"
 
-msgid "image_spec.continuity_retired"
-msgstr "跨页连续性事件编辑已停用。请修改本页脚本或画面设定后重新准备提示词；历史记录仍可查看。"
-
 msgid "visual.configuration_apply_target_invalid"
 msgstr "当前应用目标与设定不匹配，请重新打开编辑器。"
 
@@ -288,7 +276,16 @@ msgid "script.character_binding_invalid"
 msgstr "请选择当前分段中的有效人物，不能重复选择。"
 
 msgid "script.edit_running"
-msgstr "脚本生成任务运行中，请在任务结束或暂停后编辑。"
+msgstr "脚本生成或复审任务进行中，请在任务结束或暂停后编辑。"
+
+msgid "script.manual_page_protected"
+msgstr "人工编辑的页面脚本不能被自动写作覆盖。"
+
+msgid "script.section_plan_invalid"
+msgstr "分段计划不合法或不完整。"
+
+msgid "script.task_state_invalid"
+msgstr "当前脚本任务状态不允许执行此操作。"
 
 msgid "settings.prompt_empty"
 msgstr "任务系统提示词不能为空。"
@@ -355,3 +352,42 @@ msgstr "未发现明确违规，部分规则依据不足。"
 
 msgid "script.review.response_invalid"
 msgstr "监督结果未通过规则覆盖或原文证据校验，请重试。"
+
+msgid "image_generation.tool_in_use"
+msgstr "该生图工具已被历史或运行中的生成任务引用，无法删除。"
+
+msgid "storage.object_not_found"
+msgstr "图片对象不存在。"
+
+msgid "storage.invalid_image"
+msgstr "图片格式不受支持或文件已损坏，仅支持 PNG、JPEG、WebP。"
+
+msgid "storage.image_too_large"
+msgstr "图片超过大小或分辨率上限（最大 25 MB，单边不超过 16384 px）。"
+
+msgid "job.not_found"
+msgstr "后台任务不存在。"
+
+msgid "job.already_active"
+msgstr "该目标已有正在排队或运行中的任务，请等待完成或暂停后再提交。"
+
+msgid "job.state_invalid"
+msgstr "当前后台任务状态不允许执行此操作。"
+
+msgid "job.interrupted"
+msgstr "服务重启或租约超时导致后台任务中断，请重新提交或继续。"
+
+msgid "job.handler_not_found"
+msgstr "未找到对应的后台任务处理器。"
+
+msgid "image_generation.partial_failure"
+msgstr "部分页面生成失败，已保存成功图片，可继续补齐缺失页面。"
+
+msgid "image_generation.runtime_interrupted"
+msgstr "服务重启或租约超时导致图片生成中断，可继续补齐缺失页面。"
+
+msgid "image_generation.no_batch_to_continue"
+msgstr "当前脚本任务还没有可续跑的图片生成批次，请先发起新的生成。"
+
+msgid "image_spec.compilation_not_found"
+msgstr "视觉规格编译记录不存在。"

@@ -1,29 +1,35 @@
+from copy import deepcopy
 from datetime import datetime
-import json
+from typing import Any
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session as SqlAlchemySession, defer
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session as SqlAlchemySession, defer, selectinload
 
+from backend.i18n.errors import AppError
 from backend.models.comic import (
     AppSettings,
     ComicImage,
     ComicPage,
     ComicProject,
+    ConversationSession,
+    GenerationRun,
     GenerationTask,
     ImageGenerationToolPreset,
     ImagePromptPreset,
+    ImageSpec,
     LLMConfig,
     OutlineCharacter,
     OutlineVersion,
+    ReferenceGenerationTask,
     ScriptCharacter,
+    ScriptGenerationTask,
     ScriptScene,
     ScriptSection,
-    ScriptGenerationTask,
-    Session as ComicSession,
 )
 from backend.models.enums import (
+    AIOutputLanguage,
     ComicPageStatus,
-    GenerationMode,
     GenerationTaskKind,
     GenerationTaskStatus,
     ImageGenerationProvider,
@@ -33,6 +39,7 @@ from backend.models.enums import (
     LLMProvider,
     OutlineVersionStatus,
     PageScriptReviewStatus,
+    PageScriptSource,
     ScriptGenerationMode,
     ScriptGenerationTaskStatus,
     ScriptSectionStatus,
@@ -133,11 +140,11 @@ class ComicRepository:
         name: str,
         provider: LLMProvider,
         base_url: str,
-        model_names: str,
+        model_names: list[str],
         default_model: str,
         api_key: str | None,
         is_active: bool = True,
-        model_system_prompt_defaults_json: str | None = None,
+        model_system_prompt_defaults: dict[str, str] | None = None,
     ) -> LLMConfig:
         """创建一组 LLM API 配置；active 配置仍保持全局唯一。"""
 
@@ -147,8 +154,8 @@ class ComicRepository:
             name=name,
             provider=provider,
             base_url=base_url,
-            model_names=model_names,
-            model_system_prompt_defaults_json=model_system_prompt_defaults_json,
+            model_names=list(model_names),
+            model_system_prompt_defaults=dict(model_system_prompt_defaults) if model_system_prompt_defaults is not None else None,
             default_model=default_model,
             api_key=api_key,
             is_active=is_active,
@@ -165,11 +172,11 @@ class ComicRepository:
         name: str,
         provider: LLMProvider,
         base_url: str,
-        model_names: str,
+        model_names: list[str],
         default_model: str,
         api_key: str | None | object,
         clear_api_key: bool = False,
-        model_system_prompt_defaults_json: str | None = None,
+        model_system_prompt_defaults: dict[str, str] | None = None,
     ) -> LLMConfig:
         """更新一组 LLM API 配置；api_key 为 sentinel 时保留旧值。"""
 
@@ -179,9 +186,9 @@ class ComicRepository:
         config.name = name
         config.provider = provider
         config.base_url = base_url
-        config.model_names = model_names
-        if model_system_prompt_defaults_json is not None:
-            config.model_system_prompt_defaults_json = model_system_prompt_defaults_json
+        config.model_names = list(model_names)
+        if model_system_prompt_defaults is not None:
+            config.model_system_prompt_defaults = dict(model_system_prompt_defaults)
         config.default_model = default_model
         if clear_api_key:
             config.api_key = None
@@ -238,25 +245,52 @@ class ComicRepository:
 
         settings = self.session.get(AppSettings, 1)
         if settings is None:
-            settings = AppSettings(id=1, script_section_max_concurrency=10)
+            settings = AppSettings(
+                id=1,
+                script_section_max_concurrency=10,
+                ai_output_language=AIOutputLanguage.FOLLOW_UI,
+            )
             self.session.add(settings)
             self.session.commit()
             self.session.refresh(settings)
         return settings
 
-    def update_app_settings(self, *, script_section_max_concurrency: int) -> AppSettings:
-        """更新应用全局设置。"""
+    def get_ai_output_language(self) -> AIOutputLanguage:
+        """只读读取全局默认 AI 输出语言，不隐式创建配置行。"""
+
+        value = self.session.scalar(
+            select(AppSettings.ai_output_language).where(AppSettings.id == 1)
+        )
+        if isinstance(value, AIOutputLanguage):
+            return value
+        if isinstance(value, str) and value:
+            try:
+                return AIOutputLanguage(value)
+            except ValueError:
+                return AIOutputLanguage.FOLLOW_UI
+        return AIOutputLanguage.FOLLOW_UI
+
+    def update_app_settings(
+        self,
+        *,
+        script_section_max_concurrency: int | None = None,
+        ai_output_language: AIOutputLanguage | None = None,
+    ) -> AppSettings:
+        """按传入字段增量更新应用全局设置，避免不同设置卡片互相覆写。"""
 
         settings = self.get_app_settings()
-        settings.script_section_max_concurrency = script_section_max_concurrency
+        if script_section_max_concurrency is not None:
+            settings.script_section_max_concurrency = script_section_max_concurrency
+        if ai_output_language is not None:
+            settings.ai_output_language = ai_output_language
         self.session.commit()
         self.session.refresh(settings)
         return settings
 
     def get_system_prompt_overrides(self) -> dict[str, str]:
         """只读任务提示词覆盖，不在 Agent 加载提示词时创建配置。"""
-        raw = self.session.scalar(select(AppSettings.system_prompts_json).where(AppSettings.id == 1))
-        return json.loads(raw or "{}")
+        raw = self.session.scalar(select(AppSettings.system_prompts).where(AppSettings.id == 1))
+        return dict(raw or {})
 
     def get_system_prompt_content(self, key: SystemPromptKey, *, fallback: str | None = None) -> str | None:
         """设置覆盖优先；旧 Shot preset 继续作为兼容回退，历史批次不改写。"""
@@ -275,12 +309,12 @@ class ComicRepository:
     def update_system_prompt(self, *, key: str, content: str | None, restore_shot_content: str | None = None) -> None:
         """只更新一个任务节点；None 删除覆盖并恢复文件默认值。"""
         settings = self.get_app_settings()
-        values = json.loads(settings.system_prompts_json or "{}")
+        values = dict(settings.system_prompts or {})
         if content is None:
             values.pop(key, None)
         else:
             values[key] = content
-        settings.system_prompts_json = json.dumps(values, ensure_ascii=False)
+        settings.system_prompts = values
         if restore_shot_content is not None:
             # 默认 Shot preset 是旧准备页的兼容入口，恢复操作与覆盖删除在同一事务完成。
             presets = self.session.scalars(select(ImagePromptPreset).where(
@@ -296,12 +330,12 @@ class ComicRepository:
         config = self.get_llm_config(config_id)
         if config is None:
             raise ValueError(f"LLMConfig not found: {config_id}")
-        values = json.loads(config.model_system_prompts_json or "{}")
+        values = dict(config.model_system_prompts or {})
         if content is None:
             values.pop(model, None)
         else:
             values[model] = content
-        config.model_system_prompts_json = json.dumps(values, ensure_ascii=False)
+        config.model_system_prompts = values
         self.session.commit()
 
     def create_session(
@@ -310,14 +344,14 @@ class ComicRepository:
         project_id: int,
         thread_id: str,
         purpose: SessionPurpose,
-    ) -> ComicSession:
+    ) -> ConversationSession:
         """为项目创建通用会话，thread_id 用于关联 Agent 记忆。"""
 
         project = self.session.get(ComicProject, project_id)
         if project is None:
             raise ValueError(f"ComicProject not found: {project_id}")
 
-        session = ComicSession(
+        session = ConversationSession(
             project_id=project_id,
             thread_id=thread_id,
             purpose=purpose,
@@ -327,10 +361,15 @@ class ComicRepository:
         self.session.refresh(session)
         return session
 
-    def get_session_by_thread_id(self, thread_id: str) -> ComicSession | None:
+    def get_session(self, session_id: int) -> ConversationSession | None:
+        """按主键查找通用业务会话。"""
+
+        return self.session.get(ConversationSession, session_id)
+
+    def get_session_by_thread_id(self, thread_id: str) -> ConversationSession | None:
         """通过公开的 thread_id 查找通用会话。"""
 
-        statement = select(ComicSession).where(ComicSession.thread_id == thread_id)
+        statement = select(ConversationSession).where(ConversationSession.thread_id == thread_id)
         return self.session.scalar(statement)
 
     def get_latest_session(
@@ -338,16 +377,16 @@ class ComicRepository:
         *,
         project_id: int,
         purpose: SessionPurpose,
-    ) -> ComicSession | None:
+    ) -> ConversationSession | None:
         """读取项目下某类业务的最近会话，用于刷新页面后继续上下文。"""
 
         statement = (
-            select(ComicSession)
+            select(ConversationSession)
             .where(
-                ComicSession.project_id == project_id,
-                ComicSession.purpose == purpose,
+                ConversationSession.project_id == project_id,
+                ConversationSession.purpose == purpose,
             )
-            .order_by(ComicSession.updated_at.desc(), ComicSession.id.desc())
+            .order_by(ConversationSession.updated_at.desc(), ConversationSession.id.desc())
             .limit(1)
         )
         return self.session.scalar(statement)
@@ -362,7 +401,7 @@ class ComicRepository:
     ) -> OutlineVersion:
         """在同一事务保存大纲及已校验角色，并保留最近 keep_latest 个版本。"""
 
-        session = self.session.get(ComicSession, session_id)
+        session = self.session.get(ConversationSession, session_id)
         if session is None:
             raise ValueError(f"Session not found: {session_id}")
 
@@ -523,7 +562,7 @@ class ComicRepository:
         target_page_no: int | None = None,
         user_requirement: str | None = None,
         status: ScriptGenerationTaskStatus = ScriptGenerationTaskStatus.PENDING,
-        scene_definition_version: int = 1,
+        commit: bool = True,
     ) -> ScriptGenerationTask:
         """创建分页脚本生成任务，用于跟踪单页或批量生成状态。"""
 
@@ -537,14 +576,15 @@ class ComicRepository:
             status=status,
             mode=mode,
             total_pages=total_pages,
-            scene_definition_version=scene_definition_version,
             target_page_no=target_page_no,
             user_requirement=user_requirement,
-            heartbeat_at=utc_now() if status == ScriptGenerationTaskStatus.RUNNING else None,
         )
         self.session.add(task)
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
     def upsert_script_section(
@@ -556,6 +596,7 @@ class ComicRepository:
         page_end: int,
         title: str = "",
         description: str = "",
+        commit: bool = True,
     ) -> ScriptSection:
         """按任务和分段编号创建或更新故事节奏分段。"""
 
@@ -583,8 +624,11 @@ class ComicRepository:
                 section.status = ScriptSectionStatus.GENERATING
                 section.error_message = None
 
-        self.session.commit()
-        self.session.refresh(section)
+        if commit:
+            self.session.commit()
+            self.session.refresh(section)
+        else:
+            self.session.flush()
         return section
 
     def update_script_section_status(
@@ -593,6 +637,7 @@ class ComicRepository:
         section_id: int,
         status: ScriptSectionStatus,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> ScriptSection:
         """更新分段生成状态，供继续生成和前端分段卡片使用。"""
 
@@ -602,18 +647,32 @@ class ComicRepository:
 
         section.status = status
         section.error_message = error_message
-        self.session.commit()
-        self.session.refresh(section)
+        if commit:
+            self.session.commit()
+            self.session.refresh(section)
+        else:
+            self.session.flush()
         return section
 
-    def reset_script_section_for_generation(self, section_id: int) -> ScriptSection:
+    def reset_script_section_for_generation(
+        self,
+        section_id: int,
+        *,
+        commit: bool = True,
+    ) -> ScriptSection:
         """继续生成前把失败/未完成分段重新置为生成中。"""
 
         return self.update_script_section_status(
             section_id=section_id,
             status=ScriptSectionStatus.GENERATING,
             error_message=None,
+            commit=commit,
         )
+
+    def get_script_section(self, section_id: int) -> ScriptSection | None:
+        """按主键读取脚本分段。"""
+
+        return self.session.get(ScriptSection, section_id)
 
     def get_script_section_by_no(self, *, task_id: int, section_no: int) -> ScriptSection | None:
         """读取某个脚本任务下指定编号的分段。"""
@@ -688,7 +747,13 @@ class ComicRepository:
         )
         return self.session.scalar(statement)
 
-    def upsert_script_scene(self, *, task_id: int, **payload) -> ScriptScene:
+    def upsert_script_scene(
+        self,
+        *,
+        task_id: int,
+        commit: bool = True,
+        **payload,
+    ) -> ScriptScene:
         """创建或补充任务内场景设定；已有场景设定不被后续输出覆盖。"""
 
         scene_key = str(payload["scene_key"]).strip()
@@ -710,20 +775,34 @@ class ComicRepository:
                 "negative_constraints",
             ],
         )
-        self.session.commit()
-        self.session.refresh(scene)
+        if commit:
+            self.session.commit()
+            self.session.refresh(scene)
+        else:
+            self.session.flush()
         return scene
 
-    def upsert_script_character(self, *, task_id: int, **payload) -> ScriptCharacter:
+    def upsert_script_character(
+        self,
+        *,
+        task_id: int,
+        commit: bool = True,
+        **payload,
+    ) -> ScriptCharacter:
         """兼容旧调用：按 payload 中的 section_id 保存分段角色设定。"""
 
         section_id = int(payload["section_id"])
-        return self.upsert_script_section_character(section_id=section_id, **payload)
+        return self.upsert_script_section_character(
+            section_id=section_id,
+            commit=commit,
+            **payload,
+        )
 
     def upsert_script_section_character(
         self,
         *,
         section_id: int,
+        commit: bool = True,
         **payload,
     ) -> ScriptCharacter:
         """创建或补充分段内角色设定；大纲基准锚点不在这里被覆盖。"""
@@ -754,8 +833,11 @@ class ComicRepository:
                 "negative_constraints",
             ],
         )
-        self.session.commit()
-        self.session.refresh(character)
+        if commit:
+            self.session.commit()
+            self.session.refresh(character)
+        else:
+            self.session.flush()
         return character
 
     def has_script_sections(self, task_id: int) -> bool:
@@ -859,14 +941,18 @@ class ComicRepository:
         return expected_page_nos.issubset(saved_page_nos)
 
     def delete_script_task_sections(self, task_id: int) -> None:
-        """硬删除脚本任务下全部分段，以及这些分段下的页面行。"""
+        """硬删除脚本任务下全部分段、关联页面、锁定场景，并清空分段计划快照。"""
 
         task = self.session.get(ScriptGenerationTask, task_id)
         if task is None:
             raise ValueError(f"ScriptGenerationTask not found: {task_id}")
 
         sections = self.list_script_sections(task_id)
-        if not sections:
+        scenes = self.list_script_scenes(task_id)
+        if not sections and not scenes:
+            if task.section_plan is not None:
+                task.section_plan = None
+                self.session.commit()
             return
 
         pages = [page for section in sections for page in section.pages]
@@ -888,6 +974,15 @@ class ComicRepository:
         for section in sections:
             self.session.delete(section)
 
+        if scenes:
+            # 断开与 scene_visual_version 的循环外键后再删除场景，避免续跑重规划被旧场景污染。
+            for scene in scenes:
+                scene.selected_visual_version_id = None
+            self.session.flush()
+            for scene in scenes:
+                self.session.delete(scene)
+
+        task.section_plan = None
         self.session.commit()
 
     def find_section_for_page(self, *, task_id: int, page_no: int) -> ScriptSection | None:
@@ -951,132 +1046,78 @@ class ComicRepository:
         )
         return list(self.session.scalars(statement))
 
-    def get_script_task_status(self, task_id: int) -> ScriptGenerationTaskStatus | None:
-        """从数据库刷新读取脚本任务状态，供长 SSE 连接感知外部暂停。"""
-
-        # 长任务持有的 session 可能缓存了旧 ORM 对象；先过期再读取最新状态。
-        self.session.expire_all()
-        task = self.session.get(ScriptGenerationTask, task_id)
-        return None if task is None else task.status
-
-    def suspend_script_task(self, task_id: int) -> ScriptGenerationTask:
-        """暂停脚本任务；接口保持幂等，非 running 任务直接返回当前状态。"""
-
-        task = self.session.get(ScriptGenerationTask, task_id)
-        if task is None:
-            raise ValueError(f"ScriptGenerationTask not found: {task_id}")
-        if task.status == ScriptGenerationTaskStatus.RUNNING:
-            task.status = ScriptGenerationTaskStatus.SUSPENDED
-            task.error_message = "任务已暂停。"
-            self.session.commit()
-            self.session.refresh(task)
-        return task
-
     def update_script_task(
         self,
         *,
         task_id: int,
         status: ScriptGenerationTaskStatus | None = None,
-        section_plan: str | None = None,
-        error_message: str | None = None,
-        heartbeat_at: datetime | None = None,
+        section_plan: list[dict[str, Any]] | None = None,
+        error_code: Any = KEEP_EXISTING_VALUE,
+        error_message: Any = KEEP_EXISTING_VALUE,
+        commit: bool = True,
     ) -> ScriptGenerationTask:
-        """更新分页脚本任务状态和过程信息。"""
+        """更新分页脚本任务状态、分段计划和错误码。"""
 
         task = self.session.get(ScriptGenerationTask, task_id)
         if task is None:
             raise ValueError(f"ScriptGenerationTask not found: {task_id}")
         if status is not None:
             task.status = status
-            # 继续执行或最终成功代表旧错误已被恢复；若不清空，前端会在成功任务上
-            # 继续展示上一轮失败原因，造成状态与错误信息互相矛盾。
+            # 排队、重新运行或最终成功代表旧错误已被恢复；若不清空，前端会继续展示上一轮失败原因。
             if status in {
+                ScriptGenerationTaskStatus.PENDING,
                 ScriptGenerationTaskStatus.RUNNING,
                 ScriptGenerationTaskStatus.SUCCEEDED,
             }:
+                task.error_code = None
                 task.error_message = None
-            if status == ScriptGenerationTaskStatus.RUNNING:
-                task.heartbeat_at = heartbeat_at or utc_now()
         if section_plan is not None:
-            task.section_plan = section_plan
-        if error_message is not None:
+            task.section_plan = deepcopy(section_plan)
+        if error_code is not KEEP_EXISTING_VALUE:
+            task.error_code = error_code
+        if error_message is not KEEP_EXISTING_VALUE:
             task.error_message = error_message
-        if heartbeat_at is not None:
-            task.heartbeat_at = heartbeat_at
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
-    def update_running_task_heartbeats(
+    def reset_script_task_in_flight_states(
         self,
+        task_id: int,
         *,
-        script_task_ids: set[int],
-        generation_task_ids: set[int],
-        heartbeat_at: datetime,
-    ) -> tuple[int, int]:
-        """刷新当前进程注册的 running 任务心跳，避免给旧僵尸任务续命。"""
+        reset_generating_sections: bool = False,
+        commit: bool = True,
+    ) -> None:
+        """把中断或收尾时残留的 reviewing 页面回退为 unreviewed，按需将 generating 分段转为 failed。"""
 
-        script_count = 0
-        if script_task_ids:
-            statement = select(ScriptGenerationTask).where(
-                ScriptGenerationTask.id.in_(script_task_ids),
+        for page in self.list_script_task_pages(task_id):
+            if page.script_review_status == PageScriptReviewStatus.REVIEWING:
+                page.script_review_status = PageScriptReviewStatus.UNREVIEWED
+                page.script_review_error = None
+        if reset_generating_sections:
+            for section in self.list_script_sections(task_id):
+                if section.status == ScriptSectionStatus.GENERATING:
+                    section.status = ScriptSectionStatus.FAILED
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+
+    def has_running_script_task_for_project(self, project_id: int) -> bool:
+        """检查项目下是否存在处于运行状态的脚本任务。"""
+
+        statement = (
+            select(ScriptGenerationTask.id)
+            .where(
+                ScriptGenerationTask.project_id == project_id,
                 ScriptGenerationTask.status == ScriptGenerationTaskStatus.RUNNING,
             )
-            for task in self.session.scalars(statement):
-                task.heartbeat_at = heartbeat_at
-                script_count += 1
-
-        generation_count = 0
-        if generation_task_ids:
-            statement = select(GenerationTask).where(
-                GenerationTask.id.in_(generation_task_ids),
-                GenerationTask.status == GenerationTaskStatus.RUNNING,
-            )
-            for task in self.session.scalars(statement):
-                task.heartbeat_at = heartbeat_at
-                generation_count += 1
-
-        if script_count or generation_count:
-            self.session.commit()
-        return script_count, generation_count
-
-    def suspend_stale_running_tasks(
-        self,
-        *,
-        stale_before: datetime,
-        error_message: str,
-    ) -> tuple[int, int]:
-        """把心跳超时的 running 任务改为 suspended，供用户后续继续生成。"""
-
-        script_statement = select(ScriptGenerationTask).where(
-            ScriptGenerationTask.status == ScriptGenerationTaskStatus.RUNNING,
-            or_(
-                ScriptGenerationTask.heartbeat_at.is_(None),
-                ScriptGenerationTask.heartbeat_at < stale_before,
-            ),
+            .limit(1)
         )
-        script_count = 0
-        for task in self.session.scalars(script_statement):
-            task.status = ScriptGenerationTaskStatus.SUSPENDED
-            task.error_message = error_message
-            script_count += 1
-
-        generation_statement = select(GenerationTask).where(
-            GenerationTask.status == GenerationTaskStatus.RUNNING,
-            or_(
-                GenerationTask.heartbeat_at.is_(None),
-                GenerationTask.heartbeat_at < stale_before,
-            ),
-        )
-        generation_count = 0
-        for task in self.session.scalars(generation_statement):
-            task.status = GenerationTaskStatus.SUSPENDED
-            task.error_message = error_message
-            generation_count += 1
-
-        if script_count or generation_count:
-            self.session.commit()
-        return script_count, generation_count
+        return self.session.scalar(statement) is not None
 
     def list_project_pages(self, project_id: int) -> list[ComicPage]:
         """按页码顺序读取某个项目的全部页面。"""
@@ -1127,8 +1168,10 @@ class ComicRepository:
         scene_id: int | None = None,
         character_ids: list[int] | None = None,
         scene_conditions: dict | None = None,
+        script_source: PageScriptSource | None = None,
         script_review_status: PageScriptReviewStatus = PageScriptReviewStatus.UNREVIEWED,
         script_review_error: str | None = None,
+        commit: bool = True,
     ) -> ComicPage:
         """按页码创建或更新结构化页面脚本，并标记为脚本已生成。"""
 
@@ -1142,7 +1185,12 @@ class ComicRepository:
             else self.get_project_page(project_id=project_id, page_no=page_no)
         )
         if page is None:
-            page = ComicPage(project_id=project_id, page_no=page_no, section_id=section_id)
+            page = ComicPage(
+                project_id=project_id,
+                page_no=page_no,
+                section_id=section_id,
+                script_source=script_source or PageScriptSource.GENERATED,
+            )
             self.session.add(page)
             script_changed = False
         else:
@@ -1166,6 +1214,8 @@ class ComicRepository:
             if character_ids is not None:
                 current_character_ids = sorted(character.id for character in page.visual_characters)
                 script_changed = script_changed or current_character_ids != sorted(character_ids)
+            if script_source is not None:
+                page.script_source = script_source
 
         page.summary = summary
         page.characters = characters
@@ -1175,9 +1225,9 @@ class ComicRepository:
         page.character_action = character_action
         page.dialogue = dialogue
         if scene_conditions is not None:
-            conditions_json = json.dumps(scene_conditions, ensure_ascii=False, sort_keys=True)
-            script_changed = script_changed or page.scene_conditions_json != conditions_json
-            page.scene_conditions_json = conditions_json
+            normalized_conditions = dict(scene_conditions)
+            script_changed = script_changed or page.scene_conditions != normalized_conditions
+            page.scene_conditions = normalized_conditions
         # 省略关联字段时保留原绑定；显式空人物列表才解除本页人物关联。
         if scene_id is not None:
             page.scene_id = scene_id
@@ -1195,8 +1245,11 @@ class ComicRepository:
         page.status = ComicPageStatus.SCRIPT_READY
         page.script_review_status = script_review_status
         page.script_review_error = script_review_error
-        self.session.commit()
-        self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            self.session.refresh(page)
+        else:
+            self.session.flush()
         return page
 
     def update_page_script_review_status(
@@ -1205,6 +1258,7 @@ class ComicRepository:
         page_id: int,
         status: PageScriptReviewStatus,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> ComicPage:
         """更新单页脚本审查状态。"""
 
@@ -1214,8 +1268,11 @@ class ComicRepository:
 
         page.script_review_status = status
         page.script_review_error = error_message
-        self.session.commit()
-        self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            self.session.refresh(page)
+        else:
+            self.session.flush()
         return page
 
     def update_section_pages_review_status(
@@ -1225,6 +1282,7 @@ class ComicRepository:
         page_nos: list[int],
         status: PageScriptReviewStatus,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> list[ComicPage]:
         """批量更新一个分段内指定页码的脚本审查状态。"""
 
@@ -1241,9 +1299,12 @@ class ComicRepository:
         for page in pages:
             page.script_review_status = status
             page.script_review_error = error_message
-        self.session.commit()
-        for page in pages:
-            self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            for page in pages:
+                self.session.refresh(page)
+        else:
+            self.session.flush()
         return pages
 
     def mark_section_pages_review_failed(
@@ -1253,6 +1314,7 @@ class ComicRepository:
         section_id: int,
         page_nos: list[int],
         error_message: str,
+        commit: bool = True,
     ) -> list[ComicPage]:
         """把分段内指定页面标记为脚本异常；缺失页面创建空占位，便于前端展示和继续生成。"""
 
@@ -1265,14 +1327,18 @@ class ComicRepository:
                     section_id=section_id,
                     page_no=page_no,
                     status=ComicPageStatus.DRAFT,
+                    script_source=PageScriptSource.GENERATED,
                 )
                 self.session.add(page)
             page.script_review_status = PageScriptReviewStatus.FAILED
             page.script_review_error = error_message
             pages.append(page)
-        self.session.commit()
-        for page in pages:
-            self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            for page in pages:
+                self.session.refresh(page)
+        else:
+            self.session.flush()
         return pages
 
     def clear_page_script(self, *, project_id: int, page_no: int) -> ComicPage:
@@ -1294,13 +1360,14 @@ class ComicRepository:
         page.characters = None
         page.clothing = None
         page.scene = None
-        page.scene_conditions_json = None
+        page.scene_conditions = None
         page.composition = None
         page.character_action = None
         page.dialogue = None
         page.scene_id = None
         page.visual_characters = []
         page.status = ComicPageStatus.DRAFT
+        page.script_source = PageScriptSource.GENERATED
         page.script_review_status = PageScriptReviewStatus.UNREVIEWED
         page.script_review_error = None
         self.session.commit()
@@ -1379,16 +1446,10 @@ class ComicRepository:
         prompt_type: ImagePromptType,
         description: str | None = None,
         is_default: bool = False,
-        capabilities_json: str = '{"features":["txt2img"],"limits":{}}',
-        bindings_json: str = '{"schema_version":1,"bindings":[]}',
+        capabilities: dict[str, Any] | None = None,
+        bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
-        workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = None,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
+        workflow: dict[str, Any] | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = None,
         api_key: str | None = None,
@@ -1397,7 +1458,7 @@ class ComicRepository:
         response_format: str | None = None,
         seed_field_name: str | None = None,
         negative_prompt_field_name: str | None = None,
-        extra_body_json: str | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> ImageGenerationToolPreset:
         """创建通用生图工具配置；同一时间只保留一个默认配置。"""
 
@@ -1409,16 +1470,10 @@ class ComicRepository:
             provider=provider,
             prompt_type=prompt_type,
             is_default=is_default,
-            capabilities_json=capabilities_json,
-            bindings_json=bindings_json,
+            capabilities=deepcopy(capabilities) if capabilities is not None else {"features": ["txt2img"], "limits": {}},
+            bindings=deepcopy(bindings) if bindings is not None else {"schema_version": 1, "bindings": []},
             comfy_base_url=comfy_base_url,
-            workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
+            workflow=deepcopy(workflow) if workflow is not None else None,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -1427,7 +1482,7 @@ class ComicRepository:
             response_format=response_format,
             seed_field_name=seed_field_name,
             negative_prompt_field_name=negative_prompt_field_name,
-            extra_body_json=extra_body_json,
+            extra_body=deepcopy(extra_body) if extra_body is not None else None,
         )
         self.session.add(preset)
         self.session.commit()
@@ -1443,16 +1498,10 @@ class ComicRepository:
         prompt_type: ImagePromptType,
         description: str | None = None,
         is_default: bool = False,
-        capabilities_json: str = '{"features":["txt2img"],"limits":{}}',
-        bindings_json: str = '{"schema_version":1,"bindings":[]}',
+        capabilities: dict[str, Any] | None = None,
+        bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
-        workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = None,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
+        workflow: dict[str, Any] | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = None,
         api_key: str | None = None,
@@ -1461,7 +1510,7 @@ class ComicRepository:
         response_format: str | None = None,
         seed_field_name: str | None = None,
         negative_prompt_field_name: str | None = None,
-        extra_body_json: str | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> ImageGenerationToolPreset:
         """更新通用生图工具配置。"""
 
@@ -1475,16 +1524,10 @@ class ComicRepository:
         preset.provider = provider
         preset.prompt_type = prompt_type
         preset.is_default = is_default
-        preset.capabilities_json = capabilities_json
-        preset.bindings_json = bindings_json
+        preset.capabilities = deepcopy(capabilities) if capabilities is not None else {"features": ["txt2img"], "limits": {}}
+        preset.bindings = deepcopy(bindings) if bindings is not None else {"schema_version": 1, "bindings": []}
         preset.comfy_base_url = comfy_base_url
-        preset.workflow_json = workflow_json
-        preset.positive_node_id = positive_node_id
-        preset.positive_input_name = positive_input_name
-        preset.negative_node_id = negative_node_id
-        preset.negative_input_name = negative_input_name
-        preset.seed_node_id = seed_node_id
-        preset.seed_input_name = seed_input_name
+        preset.workflow = deepcopy(workflow) if workflow is not None else None
         preset.api_base_url = api_base_url
         preset.endpoint_path = endpoint_path
         preset.api_key = api_key
@@ -1493,19 +1536,41 @@ class ComicRepository:
         preset.response_format = response_format
         preset.seed_field_name = seed_field_name
         preset.negative_prompt_field_name = negative_prompt_field_name
-        preset.extra_body_json = extra_body_json
+        preset.extra_body = deepcopy(extra_body) if extra_body is not None else None
         self.session.commit()
         self.session.refresh(preset)
         return preset
 
     def delete_image_generation_tool_preset(self, preset_id: int) -> None:
-        """删除通用生图工具配置；已生成图片不受影响。"""
+        """删除通用生图工具配置；若已被生成任务或运行记录引用则拒绝删除（409）。"""
 
         preset = self.session.get(ImageGenerationToolPreset, preset_id)
         if preset is None:
             raise ValueError(f"ImageGenerationToolPreset not found: {preset_id}")
+        in_use = (
+            self.session.scalar(
+                select(GenerationTask.id).where(GenerationTask.tool_preset_id == preset_id).limit(1)
+            )
+            is not None
+            or self.session.scalar(
+                select(GenerationRun.id).where(GenerationRun.tool_preset_id == preset_id).limit(1)
+            )
+            is not None
+            or self.session.scalar(
+                select(ReferenceGenerationTask.id)
+                .where(ReferenceGenerationTask.tool_preset_id == preset_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if in_use:
+            raise AppError("image_generation.tool_in_use", status_code=409)
         self.session.delete(preset)
-        self.session.commit()
+        try:
+            self.session.commit()
+        except IntegrityError as exc:
+            self.session.rollback()
+            raise AppError("image_generation.tool_in_use", status_code=409) from exc
 
     def _clear_default_image_generation_tool_presets(
         self,
@@ -1519,98 +1584,13 @@ class ComicRepository:
                 continue
             preset.is_default = False
 
-    def list_comfy_workflow_presets(self) -> list[ImageGenerationToolPreset]:
-        """旧接口别名：读取 ComfyUI 类型生图工具。"""
-
-        return self.list_image_generation_tool_presets(
-            provider=ImageGenerationProvider.COMFYUI
-        )
-
-    def get_comfy_workflow_preset(self, preset_id: int) -> ImageGenerationToolPreset | None:
-        """旧接口别名：读取 ComfyUI 类型生图工具。"""
-
-        preset = self.get_image_generation_tool_preset(preset_id)
-        if preset is None or preset.provider != ImageGenerationProvider.COMFYUI:
-            return None
-        return preset
-
-    def create_comfy_workflow_preset(
-        self,
-        *,
-        name: str,
-        workflow_json: str,
-        positive_node_id: str,
-        positive_input_name: str,
-        description: str | None = None,
-        is_default: bool = False,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
-    ) -> ImageGenerationToolPreset:
-        """旧接口别名：创建 ComfyUI 类型生图工具。"""
-
-        return self.create_image_generation_tool_preset(
-            name=name,
-            description=description,
-            provider=ImageGenerationProvider.COMFYUI,
-            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-            is_default=is_default,
-            workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
-        )
-
-    def update_comfy_workflow_preset(
-        self,
-        *,
-        preset_id: int,
-        name: str,
-        workflow_json: str,
-        positive_node_id: str,
-        positive_input_name: str,
-        description: str | None = None,
-        is_default: bool = False,
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
-    ) -> ImageGenerationToolPreset:
-        """旧接口别名：更新 ComfyUI 类型生图工具。"""
-
-        return self.update_image_generation_tool_preset(
-            preset_id=preset_id,
-            name=name,
-            description=description,
-            provider=ImageGenerationProvider.COMFYUI,
-            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-            is_default=is_default,
-            workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
-        )
-
-    def delete_comfy_workflow_preset(self, preset_id: int) -> None:
-        """旧接口别名：删除 ComfyUI 类型生图工具。"""
-
-        self.delete_image_generation_tool_preset(preset_id)
-
     def add_image(
         self,
         *,
         page_id: int,
         prompt: str,
+        object_id: int,
         negative_prompt: str | None = None,
-        image_url: str | None = None,
-        local_path: str | None = None,
         seed: int | None = None,
         workflow_name: str | None = None,
     ) -> ComicImage:
@@ -1620,8 +1600,7 @@ class ComicRepository:
             page_id=page_id,
             prompt=prompt,
             negative_prompt=negative_prompt,
-            image_url=image_url,
-            local_path=local_path,
+            object_id=object_id,
             seed=seed,
             workflow_name=workflow_name,
         )
@@ -1636,11 +1615,12 @@ class ComicRepository:
         statement = (
             select(ComicImage)
             .where(ComicImage.page_id == page_id)
+            .options(selectinload(ComicImage.stored_object))
             .order_by(ComicImage.created_at.desc(), ComicImage.id.desc())
         )
         return list(self.session.scalars(statement))
 
-    def mark_page_image_ready(self, page_id: int) -> ComicPage:
+    def mark_page_image_ready(self, page_id: int, *, commit: bool = True) -> ComicPage:
         """页面已有生成图片时推进页面状态；已选中最终图时不降级状态。"""
 
         page = self.session.get(ComicPage, page_id)
@@ -1648,8 +1628,11 @@ class ComicRepository:
             raise ValueError(f"ComicPage not found: {page_id}")
         if page.status != ComicPageStatus.IMAGE_SELECTED:
             page.status = ComicPageStatus.IMAGE_READY
-        self.session.commit()
-        self.session.refresh(page)
+        if commit:
+            self.session.commit()
+            self.session.refresh(page)
+        else:
+            self.session.flush()
         return page
 
     def select_image(self, page_id: int, image_id: int) -> ComicPage:
@@ -1684,9 +1667,10 @@ class ComicRepository:
         tool_preset_id: int | None = None,
         parent_task_id: int | None = None,
         task_kind: GenerationTaskKind = GenerationTaskKind.LEGACY,
-        generation_mode: GenerationMode | None = None,
         seed_strategy: SeedStrategy | None = None,
         candidate_count: int = 1,
+        input_snapshot: dict[str, Any] | None = None,
+        commit: bool = True,
     ) -> GenerationTask:
         """记录一次出图任务，后续可根据 comfy_prompt_id 查询任务结果。"""
 
@@ -1700,14 +1684,16 @@ class ComicRepository:
             tool_preset_id=tool_preset_id,
             parent_task_id=parent_task_id,
             task_kind=task_kind,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
             candidate_count=candidate_count,
-            heartbeat_at=utc_now() if status == GenerationTaskStatus.RUNNING else None,
+            input_snapshot=deepcopy(input_snapshot) if input_snapshot is not None else None,
         )
         self.session.add(task)
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
 
     def list_generation_batches(self, script_task_id: int) -> list[GenerationTask]:
@@ -1716,7 +1702,7 @@ class ComicRepository:
         return list(
             self.session.scalars(
                 select(GenerationTask)
-                .options(defer(GenerationTask.input_snapshot_json))
+                .options(defer(GenerationTask.input_snapshot))
                 .where(
                     GenerationTask.script_task_id == script_task_id,
                     GenerationTask.task_kind == GenerationTaskKind.BATCH,
@@ -1739,25 +1725,17 @@ class ComicRepository:
 
         return self.session.get(GenerationTask, task_id)
 
-    def get_generation_task_status(self, task_id: int) -> GenerationTaskStatus | None:
-        """刷新读取图片生成任务状态，供 SSE 长连接感知暂停。"""
+    def list_running_child_generation_tasks(self, parent_task_id: int) -> list[GenerationTask]:
+        """读取指定批次下仍处于 RUNNING 状态的页面子任务，供终态或租约对账收敛。"""
 
-        self.session.expire_all()
-        task = self.session.get(GenerationTask, task_id)
-        return None if task is None else task.status
-
-    def suspend_generation_task(self, task_id: int) -> GenerationTask:
-        """暂停图片生成批量任务；非 running 任务保持原状态返回。"""
-
-        task = self.session.get(GenerationTask, task_id)
-        if task is None:
-            raise ValueError(f"GenerationTask not found: {task_id}")
-        if task.status == GenerationTaskStatus.RUNNING:
-            task.status = GenerationTaskStatus.SUSPENDED
-            task.error_message = "任务已暂停。"
-            self.session.commit()
-            self.session.refresh(task)
-        return task
+        return list(
+            self.session.scalars(
+                select(GenerationTask).where(
+                    GenerationTask.parent_task_id == parent_task_id,
+                    GenerationTask.status == GenerationTaskStatus.RUNNING,
+                )
+            )
+        )
 
     def update_generation_task(
         self,
@@ -1765,31 +1743,86 @@ class ComicRepository:
         task_id: int,
         status: GenerationTaskStatus | None = None,
         comfy_prompt_id: str | None = None,
+        error_code: str | None = None,
+        clear_error_code: bool = False,
         error_message: str | None = None,
-        heartbeat_at: datetime | None = None,
+        clear_error_message: bool = False,
+        commit: bool = True,
     ) -> GenerationTask:
-        """更新 ComfyUI 生成任务状态和外部 prompt_id。"""
+        """更新出图任务状态、错误码和外部 prompt_id。"""
 
         task = self.session.get(GenerationTask, task_id)
         if task is None:
             raise ValueError(f"GenerationTask not found: {task_id}")
         if status is not None:
             task.status = status
-            # 重试和成功状态都不应携带历史 ComfyUI 错误；新的失败信息仍由下方
-            # error_message 参数显式覆盖。
+            # 重试和成功状态都不应携带历史错误；新的错误码/信息仍由下方参数显式覆盖。
             if status in {
+                GenerationTaskStatus.PENDING,
                 GenerationTaskStatus.RUNNING,
                 GenerationTaskStatus.SUCCEEDED,
             }:
+                task.error_code = None
                 task.error_message = None
-            if status == GenerationTaskStatus.RUNNING:
-                task.heartbeat_at = heartbeat_at or utc_now()
         if comfy_prompt_id is not None:
             task.comfy_prompt_id = comfy_prompt_id
-        if error_message is not None:
+        if clear_error_code:
+            task.error_code = None
+        elif error_code is not None:
+            task.error_code = error_code
+        if clear_error_message:
+            task.error_message = None
+        elif error_message is not None:
             task.error_message = error_message
-        if heartbeat_at is not None:
-            task.heartbeat_at = heartbeat_at
-        self.session.commit()
-        self.session.refresh(task)
+        if commit:
+            self.session.commit()
+            self.session.refresh(task)
+        else:
+            self.session.flush()
         return task
+
+    def get_script_scene(self, scene_id: int) -> ScriptScene | None:
+        return self.session.get(ScriptScene, scene_id)
+
+    def get_comic_page(self, page_id: int) -> ComicPage | None:
+        return self.session.get(ComicPage, page_id)
+
+    def get_image_spec(self, spec_id: int) -> ImageSpec | None:
+        return self.session.get(ImageSpec, spec_id)
+
+    def set_script_scene_reference_subject(
+        self,
+        scene: ScriptScene,
+        reference_subject_id: int | None,
+        *,
+        commit: bool = True,
+    ) -> ScriptScene:
+        scene.reference_subject_id = reference_subject_id
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+        return scene
+
+    def save_generation_task_snapshot(
+        self,
+        task: GenerationTask,
+        input_snapshot: dict[str, Any],
+        *,
+        commit: bool = True,
+    ) -> GenerationTask:
+        task.input_snapshot = deepcopy(input_snapshot)
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+        return task
+
+    def commit(self) -> None:
+        self.session.commit()
+
+    def rollback(self) -> None:
+        self.session.rollback()
+
+    def expire_all(self) -> None:
+        self.session.expire_all()

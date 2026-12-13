@@ -33,18 +33,21 @@ async function waitFor(url) {
   throw Error(`Server did not start: ${url}: ${lastError}`)
 }
 async function request(route, data, method = 'POST') {
-  const response = await fetch(`${api}${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
+  const options = { method, headers: { 'Content-Type': 'application/json' } }
+  if (method !== 'GET' && method !== 'HEAD') options.body = JSON.stringify(data)
+  const response = await fetch(`${api}${route}`, options)
   assert.ok(response.ok, `${method} ${route}: ${response.status}`)
   return response.json()
 }
 async function createTask(category, ownerId, count = 4, scope = null, roles, outfitId = 601) {
   roles ||= category === 'character' ? ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'] : [category === 'scene' ? 'scene_master' : 'prop_reference']
-  return request('/api/reference-images/projects/1/tasks', {
+  const submission = await request('/api/references/projects/1/generation-tasks', {
     entity_type: category, entity_id: category === 'character' ? ownerId : scope,
     reference_subject_id: category === 'character' ? null : ownerId, outfit_variant_id: category === 'character' ? outfitId : null,
     tool_preset_id: 1, roles, candidate_count: count,
     prompts: Object.fromEntries(roles.map(role => [role, { positive: 'Offline fixture', negative: '' }])),
   })
+  return submission.task ?? submission
 }
 const dialog = () => page.locator('.reference-quick-dialog:visible')
 const cards = () => dialog().locator('.quick-image')
@@ -75,7 +78,7 @@ async function capture(name) {
   assert.ok(bounds.dialog.top >= 0 && bounds.dialog.bottom <= size.height + 1, `${name}: dialog stays in viewport`)
   assert.ok(bounds.footer.bottom <= size.height && bounds.bodyHeight > 0, `${name}: footer remains visible`)
   assert.ok(bounds.scrollWidth <= bounds.width + 1 && bounds.documentScrollWidth <= bounds.documentWidth + 1, `${name}: no horizontal overflow`)
-  assert.equal(/\b(?:referenceLibrary|visualBible)\.[a-zA-Z]+/.test(await dialog().innerText()), false, `${name}: translated UI`)
+  assert.equal(/\b(?:referenceLibrary|visualSettings)\.[a-zA-Z]+/.test(await dialog().innerText()), false, `${name}: translated UI`)
   for (const button of await dialog().locator('.quick-approve').all()) {
     const position = await button.evaluate(el => {
       const button = el.getBoundingClientRect(), media = el.closest('.quick-image-media').getBoundingClientRect()
@@ -93,13 +96,13 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   start(process.env.COMAIC_TEST_PYTHON || 'python', [path.join(root, 'frontend/tests/mock_workspace_api.py'), '--port', '18124'], 'backend')
   start(process.execPath, [path.join(root, 'frontend/node_modules/vite/bin/vite.js'), 'preview', '--config', path.join(__dirname, 'vite.config.mjs')], 'frontend')
   await Promise.all([waitFor(`${api}/api/projects`), waitFor(base)])
-  const secondOutfit = await request('/api/visual-bible/projects/1/outfits', {
+  const secondOutfit = await request('/api/visual-settings/projects/1/outfits', {
     outline_character_id: 11, key: 'rain-outfit', name: '雨天外套', garment_components: ['绿色雨衣'],
     layer_order: [], colors: ['绿色'], materials: [], patterns: [], accessories: ['雨伞'], trigger_tokens: [], negative_constraints: '',
   })
   const scenes = []
   for (let i = 0; i < 40; i++) {
-    scenes.push(await request('/api/reference-images/projects/1/subjects', { entity_type: 'scene', name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, description: '离线测试场景', negative_constraints: '' }))
+    scenes.push(await request('/api/references/projects/1/subjects', { entity_type: 'scene', name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, description: '离线测试场景', negative_constraints: '' }))
   }
   const old = await createTask('scene', 51, 1), latest = await createTask('scene', 51)
   const version = await createTask('scene', 51, 2, 501)
@@ -107,7 +110,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   for (const scene of scenes.slice(1)) {
     if (scene === scenes[2]) longHistory = await createTask('scene', scene.id, 1)
     const task = await createTask('scene', scene.id, scene === scenes[1] ? 1 : 4)
-    if (scene === scenes[1]) await request(`/api/reference-images/images/${task.candidates[0].roles.scene_master.images[0].id}/approve`)
+    if (scene === scenes[1]) await request(`/api/references/images/${task.candidates[0].roles.scene_master.images[0].id}/approve`)
   }
   const characterTask = await createTask('character', 11, 4)
   await createTask('prop', 52, 2)
@@ -115,12 +118,12 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   const upload = new FormData()
   for (const [key, value] of Object.entries({ entity_type: 'scene', reference_subject_id: '51', role: 'scene_master', approve: 'false' })) upload.set(key, value)
   upload.set('file', new Blob([png], { type: 'image/png' }), 'quick-picker-fixture.png')
-  const uploadResponse = await fetch(`${api}/api/visual-bible/projects/1/assets/upload`, { method: 'POST', body: upload })
+  const uploadResponse = await fetch(`${api}/api/visual-settings/projects/1/assets/upload`, { method: 'POST', body: upload })
   assert.ok(uploadResponse.ok); const draft = await uploadResponse.json()
   // 多张上传草稿让桌面也产生图片滚动，验证头部选择器与底部操作不随图片移动。
   upload.set('reference_subject_id', String(scenes[2].id))
   for (let i = 0; i < 8; i++) {
-    const response = await fetch(`${api}/api/visual-bible/projects/1/assets/upload`, { method: 'POST', body: upload })
+    const response = await fetch(`${api}/api/visual-settings/projects/1/assets/upload`, { method: 'POST', body: upload })
     assert.ok(response.ok)
   }
 
@@ -133,7 +136,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   page.on('pageerror', error => errors.push(String(error)))
   await page.addInitScript(() => localStorage.setItem('comaic-locale', 'zh'))
   await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort())
-  await page.goto(`${base}/visual-bible?project_id=1&script_task_id=101&tab=references&reference_category=scene&reference_subject_id=51`)
+  await page.goto(`${base}/visual-settings?project_id=1&script_task_id=101&tab=references&reference_category=scene&reference_subject_id=51`)
   await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
 
   await check('默认最新候选和上传草稿，无默认选中，支持历史记录及场景版本隔离', async () => {
@@ -144,7 +147,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     assert.ok((await dialog().locator('.quick-field').filter({ hasText: '生成记录' }).innerText()).includes(`#${latest.id}`))
     await choose('生成记录', `#${old.id} · 模拟生图工具 · 已完成`)
     assert.equal(await cards().count(), 2)
-    await choose('适用场景', '雾港维修店 · 画面设定 v1 · 待确认草稿')
+    await choose('适用场景', '雾港维修店 · 画面设定 v1 · 待确认')
     assert.equal(await cards().count(), 2)
     assert.ok((await dialog().locator('.quick-field').filter({ hasText: '生成记录' }).innerText()).includes(`#${version.id}`))
     await choose('适用场景', '此场景条目通用'); assert.equal(await cards().count(), 5)
@@ -154,13 +157,13 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     await page.locator('.el-image-viewer__wrapper:visible').waitFor()
     await page.screenshot({ path: path.join(artifacts, 'large-preview.png') })
     await page.locator('.el-image-viewer__close').click(); assert.equal(await dialog().locator('.quick-image.is-selected').count(), 0)
-    await cards().first().focus(); await page.keyboard.press('Enter'); assert.equal(await confirm().isEnabled(), true)
+    await cards().first().locator('.quick-image-trigger').focus(); await page.keyboard.press('Enter'); assert.equal(await confirm().isEnabled(), true)
     const imageId = latest.candidates[0].roles.scene_master.images[0].id
-    await page.route(`**/api/reference-images/images/${imageId}/approve`, route => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ detail: { code: 'reference.input.file_changed', message: 'Offline failure' } }) }))
+    await page.route(`**/api/references/images/${imageId}/approve`, route => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ detail: { code: 'reference.input.file_changed', message: 'Offline failure' } }) }))
     await confirm().click(); await ready()
     assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), '51')
     assert.equal(await dialog().locator('.quick-image.is-selected').count(), 1)
-    await page.unroute(`**/api/reference-images/images/${imageId}/approve`)
+    await page.unroute(`**/api/references/images/${imageId}/approve`)
     await confirm().click(); await page.waitForURL(url => url.searchParams.get('reference_subject_id') === String(scenes[0].id)); await ready()
     assert.equal(await cards().count(), 0); assert.equal(await dialog().locator('.quick-approve').count(), 0)
     await dialog().getByRole('button', { name: '下一个', exact: true }).click(); await ready()
@@ -197,16 +200,16 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     const secondFaceId = characterTask.candidates[1].roles.identity_face.images[0].id
     const faceCard = id => dialog().locator(`[data-image-key="image-${id}"]`)
     await confirm(faceCard(secondFaceId)).click(); await ready()
-    assert.equal(await faceCard(firstFaceId).getByText('待确认草稿', { exact: true }).count(), 1)
+    assert.equal(await faceCard(firstFaceId).getByText('待确认', { exact: true }).count(), 1)
     assert.equal(await confirm(faceCard(firstFaceId)).isEnabled(), true)
     assert.equal(await faceCard(secondFaceId).getByText('已确认', { exact: true }).count(), 1)
-    const assetsBefore = await (await fetch(`${api}/api/visual-bible/projects/1/assets`)).json()
+    const assetsBefore = await (await fetch(`${api}/api/visual-settings/projects/1/assets`)).json()
     await confirm(faceCard(firstFaceId)).click(); await ready()
-    const assetsAfter = await (await fetch(`${api}/api/visual-bible/projects/1/assets`)).json()
+    const assetsAfter = await (await fetch(`${api}/api/visual-settings/projects/1/assets`)).json()
     assert.equal(assetsBefore.length, assetsAfter.length, 'Reselecting a candidate reuses its saved original')
     assert.equal(assetsAfter.filter(asset => asset.entity_type === 'character' && asset.role === 'identity_face' && asset.status === 'approved').length, 1)
     assert.equal(await confirm(faceCard(secondFaceId)).isEnabled(), true)
-    await dialog().getByText('物品', { exact: true }).click(); await ready()
+    await dialog().getByText('道具', { exact: true }).click(); await ready()
     await confirm(cards().first()).click(); await ready()
     assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), '52')
     await dialog().getByText('已到本类别最后一个对象', { exact: true }).waitFor()
@@ -218,7 +221,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   })
   await check('同人物多造型批量生成，脸部一组、身体分组，并逐造型快速确认', async () => {
     await dialog().getByRole('button', { name: '关闭', exact: true }).click()
-    await page.getByRole('button', { name: '批量生成', exact: true }).click()
+    await page.getByRole('button', { name: '批量生成参考图', exact: true }).click()
     const batch = page.locator('.reference-batch-dialog:visible')
     await batch.locator('.batch-category').first().locator('.el-select__wrapper').click()
     await page.locator('.el-select-dropdown:visible').getByText('林夏', { exact: true }).click()
@@ -234,7 +237,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     await batch.getByRole('button', { name: '提交整批生成', exact: true }).click()
     await batch.getByText('图片生成进度：6 / 6 已完成', { exact: true }).waitFor()
     await page.screenshot({ path: path.join(artifacts, 'multi-outfit-batch.png') })
-    const history = (await (await fetch(`${api}/api/reference-images/projects/1/tasks`)).json()).items.slice(0, 3)
+    const history = (await (await fetch(`${api}/api/references/projects/1/generation-tasks`)).json()).items.slice(0, 3)
     assert.equal(history.filter(task => task.selected_roles.includes('identity_face')).length, 1)
     assert.deepEqual(history.filter(task => task.selected_roles.includes('identity_full_body')).map(task => task.outfit_variant_id).sort((a, b) => a - b), [601, secondOutfit.id])
     await batch.getByRole('button', { name: '关闭', exact: true }).click()
@@ -251,7 +254,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     const secondBodyId = secondBody.candidates[0].roles.identity_full_body.images[0].id
     assert.equal(await dialog().locator(`[data-image-key="image-${bodyId}"]`).count(), 0)
     await confirm(dialog().locator(`[data-image-key="image-${secondBodyId}"]`)).click(); await ready()
-    const assets = await (await fetch(`${api}/api/visual-bible/projects/1/assets`)).json()
+    const assets = await (await fetch(`${api}/api/visual-settings/projects/1/assets`)).json()
     assert.deepEqual(assets.filter(asset => asset.role === 'identity_full_body' && asset.status === 'approved').map(asset => asset.outfit_variant_id).sort((a, b) => a - b), [601, secondOutfit.id])
     await capture('multi-outfit-desktop')
     await page.setViewportSize({ width: 390, height: 600 }); await capture('multi-outfit-mobile')
@@ -273,12 +276,12 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     // 后续刷新保留英文设置，覆盖完整的新弹窗文案。
     await page.addInitScript(() => localStorage.setItem('comaic-locale', 'en'))
     await page.reload(); await page.getByRole('button', { name: 'Quick image selection', exact: true }).click(); await ready()
-    await choose('Reference subject', `${scenes[2].name} · 0 confirmed`, '超长')
+    await choose('Reference subject', `${scenes[2].name} · 0 approved`, '超长')
     await dialog().locator('.el-dialog__body').evaluate(el => { el.scrollTop = 0 })
     await page.setViewportSize({ width: 390, height: 844 }); await capture('english-mobile')
     await page.setViewportSize({ width: 360, height: 640 }); await capture('english-mobile-narrow')
     await dialog().getByText('Characters', { exact: true }).click(); await ready()
-    await choose('Outfit applicability', `雨天外套 · v${secondOutfit.version} · 雨伞 · 1 confirmed`, '雨天')
+    await choose('Outfit applicability', `雨天外套 · v${secondOutfit.version} · 雨伞 · 1 approved`, '雨天')
     await capture('english-multi-outfit-mobile')
   })
   assert.deepEqual(errors, [])

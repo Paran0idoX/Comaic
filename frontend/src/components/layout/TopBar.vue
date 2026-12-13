@@ -1,114 +1,123 @@
 <script setup lang="ts">
-import InfoTip from '@/components/workspace/InfoTip.vue'
-import { Bell, Check, Clock, Close, Delete, EditPen, Plus, Refresh, Setting, Warning } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox, type SelectInstance } from 'element-plus'
+import { Bell, Clock, Expand, FolderOpened, Warning } from '@element-plus/icons-vue'
+import { ElMessage, type SelectInstance } from 'element-plus'
 import { storeToRefs } from 'pinia'
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
+import type { Project } from '@/api/projects'
+import JobActivityDrawer from '@/components/jobs/JobActivityDrawer.vue'
+import { summarizeActivityPill } from '@/components/jobs/jobUi'
+import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
+import { buildProjectSwitchQuery } from '@/components/layout/shellNavigation'
 import { setLocale, type SupportedLocale } from '@/i18n'
-import { useActivityCenterStore, type ActivityStatus } from '@/stores/activityCenter'
-import type { WorkspaceActivity } from '@/stores/activityCenter'
+import { useActivityCenterStore } from '@/stores/activityCenter'
+import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
-import { createProject, updateProject, deleteProject, type Project } from '@/api/projects'
-import { activityLocator, activityRoute, hasExactActivityLocation, positiveId } from '@/utils/workspaceActivity'
+import { positiveId } from '@/utils/workspaceActivity'
 
-defineProps<{
-  title: string
+withDefaults(
+  defineProps<{
+    title: string
+    showMenuButton?: boolean
+  }>(),
+  {
+    showMenuButton: false,
+  },
+)
+
+const emit = defineEmits<{
+  'open-menu': []
 }>()
 
 const { locale, t } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const activityCenter = useActivityCenterStore()
-const activityDrawerVisible = ref(false)
+const jobsStore = useJobsStore()
 const projectContext = useProjectContextStore()
 const { projects, selectedProjectId, loadingProjects } = storeToRefs(projectContext)
-const projectDialogVisible = ref(false)
-const projectSelect = ref<SelectInstance>()
-const editingProjectId = ref<number | null>(null)
-const projectTitle = ref('')
-const savingProject = ref(false)
-let activityTimer: ReturnType<typeof setInterval> | undefined
 
-// 切项目时清除旧批次定位；任务流保留自己的上下文，浏览上下文可以独立切换。
+const activityDrawerVisible = ref(false)
+const projectManagerVisible = ref(false)
+const projectSelect = ref<SelectInstance>()
+
+let lastFocusRefreshAt = 0
+const FOCUS_REFRESH_THROTTLE_MS = 2000
+
 const switchProject = async (projectId: number | null) => {
-  await router.replace({ query: {
-    ...(route.query.tab ? { tab: route.query.tab } : {}),
-    ...(projectId ? { project_id: String(projectId) } : {}),
-  } })
+  const rememberedTaskId = projectContext.getLastScriptTaskId(projectId)
+  const query = buildProjectSwitchQuery(
+    route.path,
+    route.query as Record<string, unknown>,
+    projectId,
+    rememberedTaskId,
+  )
+  await router.replace({ query })
   selectedProjectId.value = projectId
 }
 
 const refreshProjects = async (force = false) => {
-  try { await projectContext.refreshProjects({ force }) }
-  catch { ElMessage.error(t('projects.loadError')) }
-}
-
-const openProjectDialog = (project?: Project) => {
-  projectSelect.value?.blur()
-  editingProjectId.value = project?.id ?? null
-  projectTitle.value = project?.title ?? ''
-  projectDialogVisible.value = true
-}
-
-const saveProject = async () => {
-  const title = projectTitle.value.trim()
-  if (!title || savingProject.value) return
-  savingProject.value = true
   try {
-    const editing = editingProjectId.value
-    const project = editing ? await updateProject(editing, { title }) : await createProject({ title })
-    await refreshProjects(true)
-    projectDialogVisible.value = false
-    if (!editing) {
-      await router.push({ path: '/outline', query: { project_id: String(project.id) } })
-      selectedProjectId.value = project.id
-    }
-    ElMessage.success(t(editing ? 'projects.updateSuccess' : 'projects.createSuccess'))
-  } catch { ElMessage.error(t('projects.saveError')) }
-  finally { savingProject.value = false }
-}
-
-const confirmDeleteProject = async (project: Project) => {
-  try {
-    await ElMessageBox.confirm(t('projects.deleteConfirm', { title: project.title }), t('projects.deleteDialogTitle'), {
-      confirmButtonText: t('projects.delete'), cancelButtonText: t('projects.cancel'), type: 'warning',
-    })
-    await deleteProject(project.id)
-    await refreshProjects(true)
-    await switchProject(selectedProjectId.value)
-    ElMessage.success(t('projects.deleteSuccess'))
-  } catch (error) {
-    if (error !== 'cancel' && error !== 'close') ElMessage.error(t('projects.deleteError'))
+    await projectContext.refreshProjects({ force })
+  } catch {
+    ElMessage.error(t('projects.loadError'))
   }
 }
 
-watch(() => route.query.project_id, (value) => {
-  const id = positiveId(value)
-  if (id) selectedProjectId.value = id
-}, { immediate: true })
+const openProjectManager = () => {
+  projectSelect.value?.blur()
+  projectManagerVisible.value = true
+}
+
+const handleProjectCreated = async (project: Project) => {
+  await router.push({ path: '/outline', query: { project_id: String(project.id) } })
+  selectedProjectId.value = project.id
+}
+
+const handleProjectDeleted = async (deletedProjectId: number) => {
+  const routeProjectId = positiveId(route.query.project_id)
+  if (
+    routeProjectId === deletedProjectId ||
+    selectedProjectId.value === null ||
+    (routeProjectId !== null && routeProjectId !== selectedProjectId.value)
+  ) {
+    await switchProject(selectedProjectId.value)
+  }
+}
+
+watch(
+  () => route.query.project_id,
+  (value) => {
+    const id = positiveId(value)
+    if (id) selectedProjectId.value = id
+  },
+  { immediate: true },
+)
+
+watch(selectedProjectId, (projectId) => {
+  if (projectId !== null) {
+    void jobsStore.fetchActiveJobs({ projectId }).catch(() => undefined)
+  }
+})
 
 const refreshOnFocus = () => {
+  const now = Date.now()
+  if (now - lastFocusRefreshAt < FOCUS_REFRESH_THROTTLE_MS) return
+  lastFocusRefreshAt = now
   void refreshProjects()
   void activityCenter.refreshActivities()
 }
+
 onMounted(() => {
   void refreshProjects()
   void activityCenter.refreshActivities()
   window.addEventListener('focus', refreshOnFocus)
 })
+
 onBeforeUnmount(() => {
   window.removeEventListener('focus', refreshOnFocus)
-  if (activityTimer) clearInterval(activityTimer)
-})
-watch(activityDrawerVisible, (open) => {
-  if (activityTimer) clearInterval(activityTimer)
-  if (open) {
-    void activityCenter.refreshActivities()
-    activityTimer = setInterval(() => void activityCenter.refreshActivities(), 5000)
-  }
 })
 
 const currentLocale = computed({
@@ -116,175 +125,170 @@ const currentLocale = computed({
   set: (value: SupportedLocale) => setLocale(value),
 })
 
-const activeActivityCount = computed(
-  () =>
-    activityCenter.activities.filter((item) =>
-      ['pending', 'running', 'suspended', 'failed'].includes(item.status),
-    ).length,
-)
+// 系统设置为全局配置，顶栏隐藏当前项目选择器并显示全局作用域胶囊，避免误解为仅作用于单个项目。
+const isSettingsRoute = computed(() => route.path === '/settings')
 
-const activityIcon = (status: ActivityStatus) => {
-  if (status === 'succeeded') return Check
-  if (status === 'failed') return Close
-  if (status === 'suspended') return Warning
-  return Clock
-}
+const pillSummary = computed(() => summarizeActivityPill(activityCenter.activities))
 
-const activityTagType = (status: ActivityStatus) => {
-  if (status === 'succeeded') return 'success'
-  if (status === 'failed') return 'danger'
-  if (status === 'suspended') return 'warning'
-  if (status === 'running') return 'primary'
-  return 'info'
-}
-
-const openActivity = async (activity: WorkspaceActivity) => {
-  if (!activityLocator(activity).projectId) {
-    ElMessage.info(t('activityCenter.unknownLocation'))
-    return
+const jobPillLabel = computed(() => {
+  const summary = pillSummary.value
+  if (summary.mode === 'running') {
+    return summary.queued > 0
+      ? t('shell.tasksActive', { count: summary.active })
+      : t('shell.tasksRunning', { count: summary.running })
   }
-  activityDrawerVisible.value = false
-  if (!hasExactActivityLocation(activity)) ElMessage.info(t('activityCenter.legacyLocation'))
-  await router.push(activityRoute(activity))
-}
-const projectName = (projectId: number | null) =>
-  projects.value.find((project) => project.id === projectId)?.title ?? t('activityCenter.projectUnknown')
-const formatUpdatedAt = (value: string) => {
-  const date = new Date(value.endsWith('Z') || /[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`)
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString(locale.value === 'zh' ? 'zh-CN' : 'en-US')
-}
+  if (summary.mode === 'queued') {
+    return t('shell.tasksQueued', { count: summary.queued })
+  }
+  if (summary.mode === 'attention') {
+    return t('shell.tasksAttention', { count: summary.attention })
+  }
+  return t('shell.tasksIdle')
+})
+
+const jobPillCompactCount = computed<number | null>(() => {
+  const summary = pillSummary.value
+  if (summary.mode === 'running') {
+    return summary.queued > 0 ? summary.active : summary.running
+  }
+  if (summary.mode === 'queued') {
+    return summary.queued
+  }
+  if (summary.mode === 'attention') {
+    return summary.attention
+  }
+  return null
+})
 </script>
 
 <template>
   <header class="top-bar">
-    <div class="top-bar__context">
-      <h2>{{ title }}</h2>
+    <div class="top-bar__left">
+      <button
+        v-if="showMenuButton"
+        type="button"
+        class="top-bar__menu-btn"
+        :aria-label="t('shell.openMenu')"
+        @click="emit('open-menu')"
+      >
+        <el-icon aria-hidden="true"><Expand /></el-icon>
+      </button>
+
+      <Transition name="topbar-title" mode="out-in">
+        <h1 :key="title" class="top-bar__title">{{ title }}</h1>
+      </Transition>
+
+      <span
+        v-if="isSettingsRoute"
+        class="top-bar__global-scope"
+        data-testid="topbar-global-scope"
+      >
+        {{ t('shell.globalSettingsScope') }}
+      </span>
+
       <el-select
+        v-else
         ref="projectSelect"
         :model-value="selectedProjectId"
         :loading="loadingProjects"
         filterable
+        size="default"
         class="top-bar__project"
         :aria-label="t('ux.currentProject')"
         :placeholder="t('outline.projectPlaceholder')"
         @change="switchProject"
         @visible-change="(open: boolean) => open && refreshProjects()"
       >
-        <el-option v-for="project in projects" :key="project.id" :label="project.title" :value="project.id">
-          <div class="project-option">
-            <span>{{ project.title }}</span>
-            <span class="project-option__actions">
-              <el-button link :icon="EditPen" :aria-label="t('projects.edit')"
-                @mousedown.stop.prevent @click.stop="openProjectDialog(project)" />
-              <el-button link type="danger" :icon="Delete" :aria-label="t('projects.delete')"
-                @mousedown.stop.prevent @click.stop="confirmDeleteProject(project)" />
-            </span>
-          </div>
-        </el-option>
+        <el-option
+          v-for="project in projects"
+          :key="project.id"
+          :label="project.title"
+          :value="project.id"
+        />
         <template #footer>
-          <el-button text :icon="Plus" @click="openProjectDialog()">{{ t('projects.create') }}</el-button>
+          <el-button
+            text
+            class="top-bar__manage-trigger"
+            :icon="FolderOpened"
+            @click="openProjectManager"
+          >
+            {{ t('shell.manageProjects') }}
+          </el-button>
         </template>
         <template #empty>
-          <el-button text :icon="Plus" @click="openProjectDialog()">{{ t('projects.create') }}</el-button>
+          <div class="top-bar__empty-select">
+            {{ projects.length === 0 ? t('projects.emptyDescription') : t('projects.noMatches') }}
+          </div>
         </template>
       </el-select>
     </div>
 
-    <div class="top-bar__actions">
-      <el-select v-model="currentLocale" class="top-bar__locale" size="small" aria-label="Language">
-        <el-option :label="t('language.zh')" value="zh" />
-        <el-option :label="t('language.en')" value="en" />
-      </el-select>
-      <el-tag effect="plain" type="success">{{ t('app.env') }}</el-tag>
-      <el-badge :value="activeActivityCount" :hidden="activeActivityCount === 0" :max="9">
-        <el-button
-          :icon="Bell"
-          circle
-          :aria-label="t('activityCenter.title')"
-          @click="activityDrawerVisible = true"
+    <div class="top-bar__right">
+      <button
+        type="button"
+        class="job-pill"
+        :class="`job-pill--${pillSummary.mode}`"
+        :aria-label="`${t('activityCenter.title')} · ${jobPillLabel}`"
+        @click="activityDrawerVisible = true"
+      >
+        <span
+          v-if="pillSummary.mode === 'running'"
+          class="job-pill__dot"
+          aria-hidden="true"
         />
-      </el-badge>
-      <el-button
-        :icon="Setting"
-        circle
-        :aria-label="t('app.settings')"
-        @click="router.push('/settings')"
-      />
-    </div>
-
-    <el-drawer
-      v-model="activityDrawerVisible"
-      :title="t('activityCenter.title')"
-      size="min(420px, 92vw)"
-      append-to-body
-    >
-      <template #header>
-        <div class="activity-drawer__header">
-          <div>
-            <div class="title-with-info"><strong>{{ t('activityCenter.title') }}</strong><InfoTip :content="t('activityCenter.description')" :label="t('activityCenter.title')" /></div>
-          </div>
-          <el-button link :icon="Refresh" :loading="activityCenter.refreshing" @click="activityCenter.refreshActivities">
-            {{ t('activityCenter.refresh') }}
-          </el-button>
-          <el-button
-            v-if="activityCenter.activities.some((item) => item.status === 'succeeded')"
-            link
-            type="danger"
-            :icon="Delete"
-            @click="activityCenter.clearFinished"
-          >
-            {{ t('activityCenter.clearFinished') }}
-          </el-button>
-        </div>
-      </template>
-      <el-empty
-        v-if="activityCenter.activities.length === 0"
-        :description="t('activityCenter.empty')"
-      />
-      <div v-else class="activity-list">
-        <button
-          v-for="activity in activityCenter.activities"
-          :key="activity.id"
-          class="activity-item"
-          type="button"
-          @click="openActivity(activity)"
+        <el-icon v-else-if="pillSummary.mode === 'queued'" class="job-pill__icon" aria-hidden="true">
+          <Clock />
+        </el-icon>
+        <el-icon v-else-if="pillSummary.mode === 'attention'" class="job-pill__icon" aria-hidden="true">
+          <Warning />
+        </el-icon>
+        <el-icon v-else class="job-pill__icon" aria-hidden="true">
+          <Bell />
+        </el-icon>
+        <span class="job-pill__text tabular">{{ jobPillLabel }}</span>
+        <span
+          v-if="jobPillCompactCount !== null"
+          class="job-pill__compact-count tabular"
+          aria-hidden="true"
         >
-          <el-icon :class="`activity-item__icon activity-item__icon--${activity.status}`">
-            <component :is="activityIcon(activity.status)" />
-          </el-icon>
-          <div class="activity-item__content">
-            <div class="activity-item__title">
-              <strong>{{ t(`activityCenter.kinds.${activity.kind}`) }}</strong>
-              <el-tag :type="activityTagType(activity.status)" size="small" effect="light">
-                {{ t(`activityCenter.status.${activity.status}`) }}
-              </el-tag>
-            </div>
-            <span>{{ activity.label }}</span>
-            <span>{{ projectName(activity.projectId) }}</span>
-            <small>{{ t('activityCenter.updatedAt') }} {{ formatUpdatedAt(activity.updatedAt) }}</small>
-            <small v-if="activity.refreshFailed" class="activity-item__refresh-error">{{ t('activityCenter.refreshFailed') }}</small>
-            <el-progress
-              v-if="activity.progress !== null"
-              :percentage="activity.progress"
-              :show-text="false"
-              :stroke-width="5"
-            />
-          </div>
+          {{ jobPillCompactCount }}
+        </span>
+      </button>
+
+      <div
+        class="locale-switch"
+        role="group"
+        :aria-label="t('shell.languageSwitch')"
+      >
+        <button
+          type="button"
+          class="locale-switch__btn"
+          :class="{ 'is-active': currentLocale === 'zh' }"
+          :aria-pressed="currentLocale === 'zh'"
+          @click="currentLocale = 'zh'"
+        >
+          中
+        </button>
+        <button
+          type="button"
+          class="locale-switch__btn"
+          :class="{ 'is-active': currentLocale === 'en' }"
+          :aria-pressed="currentLocale === 'en'"
+          @click="currentLocale = 'en'"
+        >
+          EN
         </button>
       </div>
-    </el-drawer>
-    <!-- 顶栏的 backdrop-filter 会限制 fixed 遮罩；挂到 body 才能覆盖整个页面。 -->
-    <el-dialog v-model="projectDialogVisible" append-to-body :title="t(editingProjectId ? 'projects.editDialogTitle' : 'projects.dialogTitle')" width="420px">
-      <el-form label-position="top" @submit.prevent="saveProject">
-        <el-form-item :label="t('projects.projectName')" required>
-          <el-input v-model="projectTitle" maxlength="255" show-word-limit :placeholder="t('projects.projectNamePlaceholder')" @keyup.enter="saveProject" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="projectDialogVisible = false">{{ t('projects.cancel') }}</el-button>
-        <el-button type="primary" :loading="savingProject" :disabled="!projectTitle.trim()" @click="saveProject">{{ t('projects.save') }}</el-button>
-      </template>
-    </el-dialog>
+    </div>
+
+    <JobActivityDrawer v-model="activityDrawerVisible" />
+
+    <ProjectManagerDialog
+      v-model="projectManagerVisible"
+      @created="handleProjectCreated"
+      @deleted="handleProjectDeleted"
+      @select="switchProject"
+    />
   </header>
 </template>
 
@@ -293,171 +297,304 @@ const formatUpdatedAt = (value: string) => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 100%;
-  gap: 18px;
-  padding: 0 28px;
+  gap: 16px;
+  height: var(--topbar-height);
+  padding: 0 24px;
+  background: var(--c-surface);
 }
 
-.top-bar h2 {
-  margin: 0;
-  font-size: 18px;
-  color: #101828;
-}
-
-.top-bar__context { display: flex; align-items: center; gap: 16px; min-width: 0; }
-.top-bar__project { width: 220px; }
-.project-option { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.project-option > span:first-child { overflow: hidden; text-overflow: ellipsis; }
-.project-option__actions { display: flex; flex: 0 0 auto; }
-.activity-item__content small { color: var(--text-soft); font-size: 11px; }
-.activity-item__content .activity-item__refresh-error { color: var(--el-color-warning-dark-2); }
-
-.top-bar__actions {
+.top-bar__left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
+  min-width: 0;
 }
 
-.activity-drawer__header,
-.activity-item,
-.activity-item__title {
-  display: flex;
+.top-bar__menu-btn {
+  display: inline-flex;
   align-items: center;
-}
-
-.activity-drawer__header {
-  flex-wrap: wrap;
-  justify-content: space-between;
-  width: 100%;
-  gap: 12px;
-}
-
-.activity-drawer__header > div {
-  display: grid;
-  gap: 4px;
-}
-
-.activity-drawer__header span {
-  color: var(--text-soft);
-  font-size: 12px;
-  font-weight: 400;
-}
-
-.activity-list {
-  display: grid;
-  gap: 10px;
-}
-
-.activity-item {
-  width: 100%;
-  gap: 12px;
-  padding: 12px;
-  border: 1px solid var(--panel-border);
-  border-radius: 8px;
-  background: #fff;
-  color: inherit;
-  text-align: left;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-size: 16px;
   cursor: pointer;
 }
 
-.activity-item:hover,
-.activity-item:focus-visible {
-  border-color: rgba(23, 109, 255, 0.45);
-  background: #f8fbff;
+.top-bar__menu-btn:hover {
+  border-color: var(--c-border-strong);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
 }
 
-.activity-item:focus-visible {
-  outline: 3px solid rgba(23, 109, 255, 0.16);
+/* TopBar 承载全页唯一 <h1>：18px / 600。 */
+.top-bar__title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.activity-item__icon {
-  width: 32px;
+/* 顶栏标题切换与主视口节奏同步：轻淡微移，不抢占操作注意力。 */
+.topbar-title-leave-active {
+  transition: opacity 60ms ease-in;
+}
+
+.topbar-title-enter-active {
+  transition:
+    opacity 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.topbar-title-enter-from {
+  opacity: 0;
+  transform: translateY(2px);
+}
+
+.topbar-title-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topbar-title-enter-from {
+    transform: none;
+  }
+}
+
+.top-bar__project {
+  width: 220px;
+  flex-shrink: 0;
+}
+
+.top-bar__global-scope {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.top-bar__manage-trigger {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.top-bar__empty-select {
+  padding: 10px 12px;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.top-bar__right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 10px;
+}
+
+/* 后台任务聚合胶囊（不使用红色 el-badge）。 */
+.job-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.job-pill:hover {
+  border-color: var(--c-border-strong);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
+}
+
+.job-pill--running {
+  border-color: var(--c-job-running-border);
+  background: var(--c-job-running-bg);
+  color: var(--c-job-running-fg);
+  font-weight: 600;
+}
+
+.job-pill--running:hover {
+  border-color: var(--c-accent);
+  background: #e1ecff;
+  color: var(--c-job-running-fg);
+}
+
+.job-pill--queued {
+  border-color: var(--c-job-queued-border);
+  background: var(--c-job-queued-bg);
+  color: var(--c-job-queued-fg);
+  font-weight: 600;
+}
+
+.job-pill--attention {
+  border-color: var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  font-weight: 600;
+}
+
+.job-pill__dot {
+  width: 8px;
+  height: 8px;
   flex: 0 0 auto;
   border-radius: 50%;
-  background: rgba(23, 109, 255, 0.1);
-  color: var(--brand);
+  background: var(--c-accent);
+  animation: topbar-dot-pulse 1.6s ease-in-out infinite;
 }
 
-.activity-item__icon--succeeded {
-  background: rgba(25, 169, 116, 0.12);
-  color: var(--success);
+@keyframes topbar-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(23, 109, 255, 0.36);
+  }
+  50% {
+    opacity: 0.72;
+    box-shadow: 0 0 0 4px rgba(23, 109, 255, 0);
+  }
 }
 
-.activity-item__icon--failed {
-  background: rgba(245, 108, 108, 0.12);
-  color: var(--el-color-danger);
+@media (prefers-reduced-motion: reduce) {
+  .job-pill__dot {
+    animation: none;
+    box-shadow: none;
+    opacity: 1;
+  }
 }
 
-.activity-item__icon--suspended {
-  background: rgba(230, 162, 60, 0.12);
-  color: var(--el-color-warning);
+.job-pill__icon {
+  font-size: 16px;
+  color: currentColor;
 }
 
-.activity-item__content {
-  display: grid;
-  min-width: 0;
-  flex: 1;
-  gap: 6px;
+.job-pill__compact-count {
+  display: none;
 }
 
-.activity-item__title {
-  justify-content: space-between;
-  gap: 8px;
+.locale-switch {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 2px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
 }
 
-.activity-item__content > span {
-  overflow: hidden;
-  color: var(--text-soft);
+.locale-switch__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-ink-muted);
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
-.top-bar__locale {
-  width: 112px;
+.locale-switch__btn:hover {
+  color: var(--c-ink-primary);
 }
 
-.top-bar :deep(.el-button.is-circle) {
-  border-color: rgba(85, 120, 255, 0.18);
-  background: rgba(255, 255, 255, 0.72);
-  color: #475467;
+.locale-switch__btn.is-active {
+  background: var(--c-surface);
+  color: var(--c-ink-primary);
+  box-shadow: var(--shadow-sheet);
 }
 
-.top-bar :deep(.el-button.is-circle:hover) {
-  border-color: rgba(23, 109, 255, 0.38);
-  color: var(--brand);
-  box-shadow: 0 8px 20px rgba(23, 109, 255, 0.12);
-}
-
-.top-bar :deep(.el-tag) {
-  border-color: rgba(25, 169, 116, 0.3);
-  background: rgba(25, 169, 116, 0.08);
-}
-
-@media (max-width: 640px) {
+@media (max-width: 1023.98px) {
   .top-bar {
-    gap: 8px;
-    padding: 0 12px;
+    padding: 0 16px;
   }
 
-  .top-bar h2 {
-    font-size: 14px;
-    line-height: 1.15;
+  .top-bar__project {
+    width: 184px;
   }
-  .top-bar__context { flex-direction: column; align-items: flex-start; gap: 3px; flex: 1; }
-  .top-bar__project { width: min(180px, 42vw); }
+}
 
-  .top-bar__actions {
+@media (max-width: 767.98px) {
+  .top-bar {
+    gap: 6px;
+    padding: 0 10px;
+  }
+
+  .top-bar__left {
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .top-bar__title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 15px;
+  }
+
+  .top-bar__project {
+    width: auto;
+    flex: 0 1 124px;
+    min-width: 84px;
+    max-width: 132px;
+  }
+
+  .top-bar__global-scope {
+    display: none;
+  }
+
+  .top-bar__right {
     gap: 6px;
   }
 
-  .top-bar__locale {
-    width: 80px;
+  .job-pill {
+    gap: 5px;
+    padding: 0 9px;
   }
 
-  .top-bar__actions > .el-tag {
+  .job-pill__text {
     display: none;
+  }
+
+  .job-pill__compact-count {
+    display: inline;
   }
 }
 </style>

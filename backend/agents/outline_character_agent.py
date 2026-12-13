@@ -7,7 +7,11 @@ from pydantic import BaseModel, Field
 
 from backend.agents.agent_factory import create_structured_agent
 from backend.agents.structured_output import ainvoke_structured_with_retries
-from backend.models.enums import OutlineEntityKind
+from backend.models.enums import OutlineEntityKind, ResolvedOutputLanguage
+from backend.utils.output_language import (
+    append_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 
 
@@ -51,14 +55,21 @@ class OutlineCharacterAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "outline_character_prompt.md",
         max_structured_retries: int = 3,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         """初始化角色基准 Agent，使用 response_format 约束输出。"""
 
-        self.llm = llm or self._default_llm()
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
+        self.output_language = coerce_resolved_output_language(output_language)
         self.max_structured_retries = max_structured_retries
-        self.prompt = PromptLoader.load_system(prompt_name)
+        self.prompt = append_output_language_protocol(
+            PromptLoader.load_system(prompt_name),
+            language=self.output_language,
+            scope="outline_character",
+        )
         self._agent = create_structured_agent(
             model=self.llm,
             system_prompt=self.prompt,
@@ -148,9 +159,11 @@ class OutlineCharacterAgent:
         )
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建大纲阶段 ChatModel。"""
+    def _build_llm(llm_config: Any | None) -> Any:
+        """按调用方注入的配置快照创建角色提取 ChatModel。"""
 
-        from backend.llm_clients.factory import get_tool_chat_model
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_tool_chat_model()
+        if llm_config is None:
+            raise ValueError("OutlineCharacterAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

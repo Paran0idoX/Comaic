@@ -1,0 +1,226 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--c-canvas);
+  color: var(--c-ink-primary);
+  scroll-padding-top: calc(var(--topbar-height) + 16px);
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  background: var(--c-canvas);
+  color: var(--c-ink-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button,
+a,
+summary,
+[role='button'],
+.el-button {
+  touch-action: manipulation;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+::selection {
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* 纸面卡片（.panel 为过渡期别名，确保未改造工作台即时去除彩雾与大蓝影） */
+.sheet,
+.panel {
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sheet);
+}
+
+/* 单行工作台上下文栏 */
+.workspace-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  min-height: 52px;
+  padding: 8px 16px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sheet);
+}
+
+/* 等宽页码签（如 P01） */
+.folio-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--c-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 中性灰计数胶囊（取代普通计数场景的红色 el-badge） */
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.prose-measure {
+  max-width: 68ch;
+  line-height: 1.6;
+}
+
+/* 键盘无障碍跳至主内容链接 */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 2000;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  background: var(--c-accent);
+  color: var(--c-ink-inverse);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-overlay);
+  transition: top 120ms ease;
+}
+
+.skip-link:focus {
+  top: 12px;
+  outline: 2px solid var(--c-ink-primary);
+  outline-offset: 2px;
+}
+
+/* 过渡期共享辅助类（保障既有工作台在 Phase 3 逐页改造前保持清晰排版） */
+.page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 20px;
+  margin-bottom: 16px;
+}
+
+.title-with-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.title-with-info > h2,
+.title-with-info > h3 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.field-with-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.workspace-tabs {
+  min-width: 0;
+}
+
+.workspace-tabs > .el-tabs__header {
+  position: sticky;
+  z-index: 8;
+  top: var(--topbar-height);
+  margin: 0;
+  padding: 0 18px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--c-surface);
+}
+
+.workspace-tabs > .el-tabs__content {
+  padding-top: 16px;
+}
+
+.workspace-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.workspace-toolbar .el-button + .el-button {
+  margin-left: 0;
+}
+
+.workspace-toolbar__spacer {
+  flex: 1;
+}
+
+.technical-detail {
+  color: var(--c-ink-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1023.98px) {
+  .page-header {
+    flex-direction: column;
+  }
+}

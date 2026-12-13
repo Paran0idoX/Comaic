@@ -1,6 +1,5 @@
 import asyncio
 import base64
-from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -12,13 +11,20 @@ import requests
 
 from backend.i18n.errors import AppError
 from backend.models.comic import ImageGenerationToolPreset
-from backend.models.enums import GenerationMode, ImageGenerationProvider
+from backend.models.enums import ImageGenerationProvider
+from backend.services.reference_inputs import (
+    frozen_preset,
+    prepare_renderer_spec,
+    read_verified_object_bytes,
+    validate_renderer_spec,
+)
 from backend.services.workflow_compiler import (
     WorkflowCompiler,
     parse_bindings,
     parse_capabilities,
 )
-from backend.services.reference_inputs import prepare_renderer_spec, frozen_preset, validate_renderer_spec
+from backend.storage.base import ObjectStore
+from backend.storage.factory import get_object_store
 from backend.tools.comfyui_client import ComfyUIClient
 from backend.utils.json_utils import canonical_hash
 
@@ -46,7 +52,6 @@ class RendererBackend(Protocol):
         *,
         spec: dict[str, Any],
         seed: int,
-        mode: GenerationMode,
     ) -> RendererSubmission: ...
 
     async def wait(
@@ -58,11 +63,27 @@ class RendererBackend(Protocol):
     ) -> list[RenderedArtifact]: ...
 
 
-class ComfyUIBackend:
-    """ComfyUI Renderer：上传本地条件资产、编译 binding、排队并下载结果。"""
+def _filename_for_object(item: dict[str, Any], digest: str) -> str:
+    object_key = str(item.get("object_key") or "")
+    suffix = Path(object_key).suffix if object_key else ""
+    if not suffix:
+        mime = str(item.get("mime_type") or "").lower()
+        suffix = {"image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime, ".png")
+    return f"{digest}{suffix}"
 
-    def __init__(self, preset: ImageGenerationToolPreset, default_client: ComfyUIClient):
+
+class ComfyUIBackend:
+    """ComfyUI Renderer：从 ObjectStore 单次读取并校验条件资产、编译 binding、排队并下载结果。"""
+
+    def __init__(
+        self,
+        preset: ImageGenerationToolPreset,
+        default_client: ComfyUIClient,
+        *,
+        store: ObjectStore | None = None,
+    ):
         self.preset = preset
+        self.store = store or get_object_store()
         self.client = (
             ComfyUIClient(preset.comfy_base_url)
             if preset.comfy_base_url and preset.comfy_base_url != getattr(default_client, "base_url", None)
@@ -75,16 +96,19 @@ class ComfyUIBackend:
         *,
         spec: dict[str, Any],
         seed: int,
-        mode: GenerationMode,
     ) -> RendererSubmission:
-        if not self.preset.workflow_json:
+        if not isinstance(self.preset.workflow, dict):
             raise ValueError("Workflow JSON is required for ComfyUI image generation.")
-        applied_spec = prepare_renderer_spec(spec, self.preset, mode)
+        applied_spec = prepare_renderer_spec(spec, self.preset, store=self.store)
         preset = frozen_preset(self.preset, applied_spec)
-        self.client = ComfyUIClient(preset.comfy_base_url) if preset.comfy_base_url and preset.comfy_base_url != self.preset.comfy_base_url else self.client
-        bindings = parse_bindings(preset.bindings_json)
-        workflow = json.loads(preset.workflow_json)
-        validate_renderer_spec(applied_spec, preset, mode, seed)
+        self.client = (
+            ComfyUIClient(preset.comfy_base_url)
+            if preset.comfy_base_url and preset.comfy_base_url != self.preset.comfy_base_url
+            else self.client
+        )
+        bindings = parse_bindings(preset.bindings)
+        workflow = preset.workflow if isinstance(preset.workflow, dict) else {}
+        validate_renderer_spec(applied_spec, preset, seed, store=self.store)
         if applied_spec.get("reference_inputs"):
             # 先用临时名字完成纯本地编译校验，严格失败不会先上传产生副作用。
             await self._resolve_assets(applied_spec["reference_inputs"]["items"], {})
@@ -103,9 +127,8 @@ class ComfyUIBackend:
             workflow=workflow,
             spec=applied_spec,
             seed=seed,
-            capabilities=parse_capabilities(preset.capabilities_json),
+            capabilities=parse_capabilities(preset.capabilities),
             bindings=bindings,
-            mode=mode,
         )
         external_id = await asyncio.to_thread(
             self.client.queue_prompt,
@@ -119,12 +142,9 @@ class ComfyUIBackend:
             applied_spec=compiled.applied_spec,
             workflow=compiled.workflow,
             workflow_hash=canonical_hash(compiled.workflow),
-            # 容量裁减与预览缺图也进入运行摘要，避免界面把少传的参考图显示为完整应用。
+            # 容量裁减与缺图提示也进入运行摘要，避免界面把少传的参考图显示为完整应用。
             degradations=compiled.degradations + (applied_spec.get("reference_inputs") or {}).get("degradations", []),
-            seed_applied=any(
-                item.source == "render.seed"
-                for item in bindings.bindings
-            ),
+            seed_applied=any(item.source == "render.seed" for item in bindings.bindings),
         )
 
     async def wait(
@@ -180,7 +200,7 @@ class ComfyUIBackend:
         return result
 
     async def _resolve_assets(self, value: Any, uploaded: dict[str, str]) -> None:
-        """把 ImageSpec 中本地文件替换成 ComfyUI input 名称，原始 spec 保持不变。"""
+        """从 ObjectStore 单次读取并校验对象字节，上传至 ComfyUI 后写入 renderer_name。"""
 
         if isinstance(value, list):
             for item in value:
@@ -188,25 +208,27 @@ class ComfyUIBackend:
             return
         if not isinstance(value, dict):
             return
-        if value.get("storage_kind") == "local_file" and value.get("local_path"):
-            path = Path(str(value["local_path"]))
-            if not path.is_file():
-                raise ValueError(f"Visual asset file not found: {path}")
-            digest = str(value.get("sha256") or canonical_hash({"path": str(path)}))
+        if value.get("storage_kind") == "local_file" and value.get("object_key"):
+            content = await asyncio.to_thread(
+                read_verified_object_bytes,
+                value,
+                require_local=True,
+                store=self.store,
+            )
+            assert content is not None
+            digest = str(value.get("sha256") or canonical_hash({"key": str(value["object_key"])}))
             remote_name = uploaded.get(digest)
             if remote_name is None:
                 remote_name = await asyncio.to_thread(
                     self.client.upload_image,
-                    content=path.read_bytes(),
-                    filename=f"{digest}{path.suffix or '.png'}",
+                    content=content,
+                    filename=_filename_for_object(value, digest),
                     subfolder=f"comaic/{digest[:2]}",
                     overwrite=False,
                 )
                 uploaded[digest] = remote_name
             value["renderer_name"] = remote_name
-        elif value.get("storage_kind") == "renderer_locator" and value.get(
-            "renderer_locator"
-        ):
+        elif value.get("storage_kind") == "renderer_locator" and value.get("renderer_locator"):
             value["renderer_name"] = value["renderer_locator"]
         for child in value.values():
             await self._resolve_assets(child, uploaded)
@@ -215,17 +237,17 @@ class ComfyUIBackend:
 class OpenAIImagesBackend:
     """兼容文字生图、multipart 原图数组与 JSON data URL 数组的有限传输方式。"""
 
-    def __init__(self, preset: ImageGenerationToolPreset):
+    def __init__(self, preset: ImageGenerationToolPreset, *, store: ObjectStore | None = None):
         self.preset = preset
+        self.store = store or get_object_store()
 
     async def submit(
         self,
         *,
         spec: dict[str, Any],
         seed: int,
-        mode: GenerationMode,
     ) -> RendererSubmission:
-        applied_spec = prepare_renderer_spec(spec, self.preset, mode)
+        applied_spec = prepare_renderer_spec(spec, self.preset, store=self.store)
         preset = frozen_preset(self.preset, applied_spec)
         required = set(applied_spec.get("required_capabilities", []))
         available = {"txt2img"}
@@ -255,11 +277,6 @@ class OpenAIImagesBackend:
                     "code": "workflow.condition_unbound",
                     "message": "Image API does not expose a negative prompt field.",
                 }
-            )
-        if mode == GenerationMode.FINAL and any(item["code"] != "reference.capacity_exceeded" for item in degradations):
-            raise ValueError(
-                "Final prompt-only backend cannot satisfy ImageSpec: "
-                + ", ".join(item["message"] for item in degradations)
             )
         payload = await asyncio.to_thread(self._request, spec=applied_spec, seed=seed)
         external_id = str(payload.get("id") or f"image-api-{uuid4().hex}")
@@ -308,12 +325,19 @@ class OpenAIImagesBackend:
             body["size"] = preset.size
         if preset.response_format:
             body["response_format"] = preset.response_format
-        config = parse_capabilities(preset.capabilities_json).reference_images
-        if preset.extra_body_json:
-            extra = json.loads(preset.extra_body_json)
+        config = parse_capabilities(preset.capabilities).reference_images
+        if preset.extra_body is not None:
+            extra = preset.extra_body
             if not isinstance(extra, dict):
                 raise ValueError("Extra body JSON must be an object.")
-            protected = {"model", "prompt", "n", config.image_field_name, preset.seed_field_name, preset.negative_prompt_field_name}
+            protected = {
+                "model",
+                "prompt",
+                "n",
+                config.image_field_name,
+                preset.seed_field_name,
+                preset.negative_prompt_field_name,
+            }
             if protected.intersection(extra):
                 raise ValueError("Extra API body cannot override frozen prompt, images, model or seed")
             body.update(extra)
@@ -332,15 +356,34 @@ class OpenAIImagesBackend:
         endpoint = (config.edit_endpoint_path if images else preset.endpoint_path or "/images/generations").lstrip("/")
         url = f"{preset.api_base_url.rstrip('/')}/{endpoint}"
         if images and config.transport == "multipart":
-            files = [(config.image_field_name, (Path(item["local_path"]).name, Path(item["local_path"]).read_bytes(), item.get("mime_type") or "image/png")) for item in images]
+            files = []
+            for item in images:
+                content = read_verified_object_bytes(item, require_local=True, store=self.store)
+                assert content is not None
+                digest = str(item.get("sha256") or "ref")
+                files.append(
+                    (
+                        config.image_field_name,
+                        (_filename_for_object(item, digest), content, item.get("mime_type") or "image/png"),
+                    )
+                )
             headers.pop("Content-Type")
-            data = {key: json.dumps(value) if isinstance(value, (dict, list, bool)) else str(value) for key, value in body.items()}
+            data = {
+                key: json.dumps(value) if isinstance(value, (dict, list, bool)) else str(value)
+                for key, value in body.items()
+            }
             response = requests.post(url, data=data, files=files, headers=headers, timeout=180)
         else:
             if images:
                 if config.transport != "json_data_url":
                     raise ValueError("Image API has no configured reference image transport")
-                body[config.image_field_name] = [f"data:{item.get('mime_type') or 'image/png'};base64,{base64.b64encode(Path(item['local_path']).read_bytes()).decode('ascii')}" for item in images]
+                encoded_images = []
+                for item in images:
+                    content = read_verified_object_bytes(item, require_local=True, store=self.store)
+                    assert content is not None
+                    mime = item.get("mime_type") or "image/png"
+                    encoded_images.append(f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}")
+                body[config.image_field_name] = encoded_images
             response = requests.post(url, json=body, headers=headers, timeout=180)
         response.raise_for_status()
         payload = response.json()
@@ -361,13 +404,217 @@ class OpenAIImagesBackend:
         raise ValueError("Image generation API item contains neither b64_json nor url.")
 
 
+_GEMINI_ASPECT_RATIOS: tuple[tuple[str, float], ...] = (
+    ("1:1", 1.0),
+    ("2:3", 2 / 3),
+    ("3:2", 3 / 2),
+    ("3:4", 3 / 4),
+    ("4:3", 4 / 3),
+    ("4:5", 4 / 5),
+    ("5:4", 5 / 4),
+    ("9:16", 9 / 16),
+    ("16:9", 16 / 9),
+    ("21:9", 21 / 9),
+)
+
+
+def _gemini_aspect_ratio(size: str | None) -> str | None:
+    """将 WIDTHxHEIGHT 映射到 Gemini imageConfig.aspectRatio 最接近的标准比例。"""
+
+    if not size or "x" not in size.lower():
+        return None
+    parts = size.lower().split("x", 1)
+    try:
+        width = int(parts[0].strip())
+        height = int(parts[1].strip())
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    ratio = width / height
+    return min(_GEMINI_ASPECT_RATIOS, key=lambda item: abs(item[1] - ratio))[0]
+
+
+def _deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """递归合并字典，避免 extra_body 覆盖 generationConfig 里已设置的基础项。"""
+
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_dict(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+class GeminiGenerateContentBackend:
+    """Google Gemini 原生 generateContent 多模态生图后端，支持 inlineData 参考图输入与输出。"""
+
+    def __init__(self, preset: ImageGenerationToolPreset, *, store: ObjectStore | None = None):
+        self.preset = preset
+        self.store = store or get_object_store()
+
+    async def submit(
+        self,
+        *,
+        spec: dict[str, Any],
+        seed: int,
+    ) -> RendererSubmission:
+        applied_spec = prepare_renderer_spec(spec, self.preset, store=self.store)
+        preset = frozen_preset(self.preset, applied_spec)
+        required = set(applied_spec.get("required_capabilities", []))
+        available = {"txt2img"}
+        if (applied_spec.get("reference_inputs") or {}).get("items"):
+            available.add("reference_image")
+            if any(item.get("purpose") == "canvas" for item in applied_spec["reference_inputs"]["items"]):
+                available.add("img2img")
+        missing = sorted(required - available)
+        degradations = [
+            {
+                "code": "workflow.capability_missing",
+                "message": f"Gemini generateContent backend cannot apply {item}.",
+            }
+            for item in missing
+        ]
+        degradations.extend((applied_spec.get("reference_inputs") or {}).get("degradations", []))
+        if not preset.seed_field_name:
+            degradations.append(
+                {
+                    "code": "workflow.seed_not_applied",
+                    "message": "Gemini API does not expose a seed field in this tool config.",
+                }
+            )
+        if (applied_spec.get("prompt") or {}).get("negative") and not preset.negative_prompt_field_name:
+            degradations.append(
+                {
+                    "code": "workflow.condition_unbound",
+                    "message": "Gemini generateContent API does not expose a negative prompt field.",
+                }
+            )
+        payload = await asyncio.to_thread(self._request, spec=applied_spec, seed=seed)
+        external_id = str(payload.get("responseId") or payload.get("id") or f"gemini-api-{uuid4().hex}")
+        return RendererSubmission(
+            external_id=external_id,
+            applied_spec=applied_spec,
+            workflow=None,
+            workflow_hash=None,
+            degradations=degradations,
+            seed_applied=bool(preset.seed_field_name),
+            context={"response": payload},
+        )
+
+    async def wait(
+        self,
+        submission: RendererSubmission,
+        *,
+        poll_interval_seconds: float,
+        timeout_seconds: float,
+    ) -> list[RenderedArtifact]:
+        del poll_interval_seconds, timeout_seconds
+        response = submission.context.get("response", {})
+        candidates = response.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError("Gemini API returned no candidates.")
+        result: list[RenderedArtifact] = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict) or part.get("thought") is True:
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if not isinstance(inline, dict):
+                    continue
+                raw_data = inline.get("data")
+                if not isinstance(raw_data, str) or not raw_data.strip():
+                    continue
+                mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png").lower()
+                suffix = {"image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime, ".png")
+                result.append(
+                    RenderedArtifact(
+                        content=base64.b64decode(raw_data),
+                        filename=f"{submission.external_id}_{len(result) + 1}{suffix}",
+                    )
+                )
+        if not result:
+            raise ValueError("Gemini API returned no images.")
+        return result
+
+    def _request(self, *, spec: dict[str, Any], seed: int) -> dict[str, Any]:
+        preset = frozen_preset(self.preset, spec)
+        if not preset.api_base_url or not preset.model:
+            raise ValueError("Gemini API base URL and model are required.")
+        parts: list[dict[str, Any]] = []
+        images = (spec.get("reference_inputs") or {}).get("items", [])
+        for item in images:
+            content = read_verified_object_bytes(item, require_local=True, store=self.store)
+            assert content is not None
+            mime = item.get("mime_type") or "image/png"
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": base64.b64encode(content).decode("ascii"),
+                    }
+                }
+            )
+        parts.append({"text": spec["prompt"]["positive"]})
+        generation_config: dict[str, Any] = {
+            "responseModalities": ["TEXT", "IMAGE"],
+        }
+        render = spec.get("render") or {}
+        size_value = (
+            f"{render['width']}x{render['height']}"
+            if render.get("width") and render.get("height")
+            else preset.size
+        )
+        aspect_ratio = _gemini_aspect_ratio(size_value)
+        if aspect_ratio:
+            generation_config["imageConfig"] = {"aspectRatio": aspect_ratio}
+        if preset.seed_field_name:
+            generation_config[preset.seed_field_name] = seed
+        negative = spec.get("prompt", {}).get("negative")
+        if negative and preset.negative_prompt_field_name:
+            generation_config[preset.negative_prompt_field_name] = negative
+        body: dict[str, Any] = {
+            "contents": [{"parts": parts}],
+            "generationConfig": generation_config,
+        }
+        if preset.extra_body is not None:
+            extra = preset.extra_body
+            if not isinstance(extra, dict):
+                raise ValueError("Extra body JSON must be an object.")
+            if "contents" in extra:
+                raise ValueError("Extra API body cannot override frozen contents")
+            body = _deep_merge_dict(body, extra)
+        headers = {"Content-Type": "application/json"}
+        if preset.api_key:
+            headers["x-goog-api-key"] = preset.api_key
+        raw_endpoint = preset.endpoint_path or "/models/{model}:generateContent"
+        endpoint = raw_endpoint.replace("{model}", preset.model).lstrip("/")
+        url = f"{preset.api_base_url.rstrip('/')}/{endpoint}"
+        response = requests.post(url, json=body, headers=headers, timeout=180)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Gemini API response must be a JSON object.")
+        return payload
+
+
 def backend_for_preset(
     preset: ImageGenerationToolPreset,
     *,
     default_comfy_client: ComfyUIClient,
+    store: ObjectStore | None = None,
 ) -> RendererBackend:
     if preset.provider == ImageGenerationProvider.COMFYUI:
-        return ComfyUIBackend(preset, default_comfy_client)
+        return ComfyUIBackend(preset, default_comfy_client, store=store)
     if preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
-        return OpenAIImagesBackend(preset)
+        return OpenAIImagesBackend(preset, store=store)
+    if preset.provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT:
+        return GeminiGenerateContentBackend(preset, store=store)
     raise ValueError(f"Unsupported image generation provider: {preset.provider.value}")

@@ -6,6 +6,9 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader } = require('./helpers/ts-runtime.cjs')
+const srcLoader = createSrcLoader({})
+const visualProfileUi = srcLoader.load('components/referenceLibrary/visualProfileUi.ts')
 const file = path.resolve(__dirname, '../src/components/referenceLibrary/VisualProfileEditor.vue')
 const compiled = ts.transpileModule(compileScript(parse(fs.readFileSync(file, 'utf8')).descriptor, { id: 'visual-profile-test' }).content,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
@@ -18,8 +21,9 @@ const harness = () => {
       selection_reason: 'First candidate', options: [{ natural: 'Black hair.', tags: ['black hair'] }, { natural: 'Cool brown hair.', tags: ['cool brown hair'] }] }] } }] })
   const api = { updateVisualProfile: async profile => { updates.push(JSON.parse(JSON.stringify(profile))); return { ...profile, revision: profile.revision + 1 } } }
   const stubs = { vue, '@/components/workspace/InfoTip.vue': {},
-    'vue-i18n': { useI18n: () => ({ t: key => key }) },
-    'element-plus': { ElMessage: { error: error => errors.push(error) } }, '@/api/errors': { apiErrorMessage: error => error.message }, '@/api/referenceImages': api }
+    './visualProfileUi': visualProfileUi,
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: key => key }) },
+    'element-plus': { ElMessage: { error: error => errors.push(error) } }, '@/api/errors': { apiErrorMessage: error => error.message }, '@/api/references': api }
   const runtime = new Module(file, module); runtime.require = id => Object.hasOwn(stubs, id) ? stubs[id] : require(id); runtime._compile(compiled, file)
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...event) => events.push(event), expose() {} }))

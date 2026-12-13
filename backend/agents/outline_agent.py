@@ -1,15 +1,20 @@
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 import logging
-from pathlib import Path
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
 from langchain_core.tools import StructuredTool
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from backend.agents.outline_update_agent import OutlineUpdateAgent
+from backend.db.checkpointer import open_checkpointer
+from backend.llm_clients.factory import LLMConfigInput, create_chat_model
+from backend.models.enums import ResolvedOutputLanguage
+from backend.utils.output_language import (
+    append_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 
 
@@ -25,21 +30,30 @@ class OutlineAgent:
         self,
         *,
         llm: Any | None = None,
-        memory_path: str | Path = "data/outline_agent_memory.sqlite3",
+        llm_config: LLMConfigInput | None = None,
+        checkpointer: Any | None = None,
+        checkpointer_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
+        checkpoint_database_url: str | None = None,
         conversation_prompt_name: str = "outline_conversation_prompt.md",
         finalize_prompt_name: str = "outline_finalize_prompt.md",
         snapshot_prompt_name: str = "outline_snapshot_prompt.md",
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
-        """初始化 Agent 配置；真正的记忆连接在 async with 中打开。"""
+        """初始化 Agent 配置；checkpointer 由外部或工厂注入，不硬编码本地路径。"""
 
-        self.llm = llm or self._default_llm()
-        self.memory_path = Path(memory_path)
-        logger.info("Initializing OutlineAgent memory_path=%s", self.memory_path)
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
+        self.output_language = coerce_resolved_output_language(output_language)
+        self._current_output_language = self.output_language
+        self._injected_checkpointer = checkpointer
+        self._checkpointer_factory = checkpointer_factory or (
+            lambda: open_checkpointer(checkpoint_database_url)
+        )
+        logger.info("Initializing OutlineAgent")
         self.conversation_prompt = PromptLoader.load_system(conversation_prompt_name)
         self.finalize_prompt = PromptLoader.load(finalize_prompt_name)
         self.snapshot_prompt = PromptLoader.load_system(snapshot_prompt_name)
-        self._memory_context: AsyncIterator[AsyncSqliteSaver] | None = None
-        self._checkpointer: AsyncSqliteSaver | None = None
+        self._memory_context: AbstractAsyncContextManager[Any] | None = None
+        self._checkpointer: Any | None = None
         self._agent = None
         self._tools = []
         self._current_outline = ""
@@ -47,13 +61,13 @@ class OutlineAgent:
         self._last_updated_outline: str | None = None
 
     async def __aenter__(self) -> "OutlineAgent":
-        """打开 SQLite checkpoint，并基于 create_agent 构建可对话 Agent。"""
+        """打开注入或工厂创建的 checkpointer，并基于 create_agent 构建可对话 Agent。"""
 
-        logger.info("Opening OutlineAgent checkpoint memory_path=%s", self.memory_path)
-        self.memory_path.parent.mkdir(parents=True, exist_ok=True)
-        self._memory_context = AsyncSqliteSaver.from_conn_string(str(self.memory_path))
-        self._checkpointer = await self._memory_context.__aenter__()
-        await self._checkpointer.setup()
+        if self._injected_checkpointer is not None:
+            self._checkpointer = self._injected_checkpointer
+        else:
+            self._memory_context = self._checkpointer_factory()
+            self._checkpointer = await self._memory_context.__aenter__()
         self._tools = [
             StructuredTool.from_function(
                 coroutine=self._update_outline_tool,
@@ -69,11 +83,12 @@ class OutlineAgent:
         return self
 
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
-        """退出上下文时关闭 SQLite checkpoint 连接。"""
+        """退出上下文时关闭由工厂打开的 checkpointer 连接。"""
 
         if self._memory_context is not None:
             await self._memory_context.__aexit__(exc_type, exc_value, traceback)
-        logger.info("OutlineAgent checkpoint closed memory_path=%s", self.memory_path)
+            self._memory_context = None
+        logger.info("OutlineAgent checkpoint closed")
 
     async def chat(
         self,
@@ -81,20 +96,30 @@ class OutlineAgent:
         thread_id: str,
         user_message: str,
         current_outline: str = "",
+        output_language: ResolvedOutputLanguage | str | None = None,
     ) -> AsyncIterator[str]:
         """继续大纲讨论，并以 token/chunk 的形式流式返回回复。"""
 
         self._current_outline = current_outline
         self._current_user_prompt = user_message
+        self._current_output_language = (
+            coerce_resolved_output_language(output_language)
+            if output_language is not None
+            else self.output_language
+        )
         self._last_updated_outline = None
         logger.info(
-            "OutlineAgent chat started thread_id=%s user_message_chars=%s current_outline_chars=%s",
+            "OutlineAgent chat started thread_id=%s user_message_chars=%s current_outline_chars=%s output_language=%s",
             thread_id,
             len(user_message),
             len(current_outline),
+            self._current_output_language.value,
         )
-        # 当前大纲作为本轮临时 system context 注入，不写入 checkpoint 的普通对话历史。
-        self._agent = self._create_agent(current_outline=current_outline)
+        # 当前大纲与输出语言作为本轮临时 system context 注入，不写入 checkpoint 的普通对话历史。
+        self._agent = self._create_agent(
+            current_outline=current_outline,
+            output_language=self._current_output_language,
+        )
 
         chunk_count = 0
         async for chunk in self._stream(thread_id=thread_id, user_message=user_message):
@@ -115,10 +140,16 @@ class OutlineAgent:
         logger.info("OutlineAgent consumed updated outline present=%s", updated_outline is not None)
         return updated_outline
 
-    def _create_agent(self, *, current_outline: str = ""):
-        """创建主 Agent；当前大纲只作为临时 system prompt 上下文传入。"""
+    def _create_agent(
+        self,
+        *,
+        current_outline: str = "",
+        output_language: ResolvedOutputLanguage | None = None,
+    ):
+        """创建主 Agent；当前大纲与输出语言只作为临时 system prompt 上下文传入。"""
 
         self._ensure_checkpointer_ready()
+        resolved_language = output_language or self._current_output_language
         system_prompt = self.conversation_prompt
         if current_outline:
             system_prompt = (
@@ -131,6 +162,11 @@ class OutlineAgent:
                 f"{system_prompt}\n\n"
                 "当前大纲：暂无。请结合本轮用户输入判断是否需要调用 update_outline 创建第一版阶段性大纲。"
             )
+        system_prompt = append_output_language_protocol(
+            system_prompt,
+            language=resolved_language,
+            scope="outline_conversation",
+        )
         return create_agent(
             model=self.llm,
             tools=self._tools,
@@ -159,7 +195,11 @@ class OutlineAgent:
         snapshot_agent = create_agent(
             model=self.llm,
             tools=[],
-            system_prompt=self.snapshot_prompt,
+            system_prompt=append_output_language_protocol(
+                self.snapshot_prompt,
+                language=self._current_output_language,
+                scope="outline_update",
+            ),
             name="outline_snapshot_agent",
         )
         result = await snapshot_agent.ainvoke(
@@ -193,14 +233,14 @@ class OutlineAgent:
         cls,
         *,
         thread_id: str,
-        memory_path: str | Path = "data/outline_agent_memory.sqlite3",
+        checkpoint_database_url: str | None = None,
+        checkpointer_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
     ) -> list[dict[str, str]]:
-        """不创建 LLM Agent，直接读取 checkpoint，避免恢复页面时强制要求 API Key。"""
+        """不创建 LLM Agent，直接通过 checkpointer 工厂读取对话记忆，避免要求 API Key。"""
 
-        checkpoint_path = Path(memory_path)
-        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        factory = checkpointer_factory or (lambda: open_checkpointer(checkpoint_database_url))
         logger.info("Loading OutlineAgent checkpoint messages thread_id=%s", thread_id)
-        async with AsyncSqliteSaver.from_conn_string(str(checkpoint_path)) as checkpointer:
+        async with factory() as checkpointer:
             checkpoint = await checkpointer.aget(
                 {"configurable": {"thread_id": thread_id}},
             )
@@ -251,7 +291,10 @@ class OutlineAgent:
         if self._current_user_prompt:
             messages.append(HumanMessage(content=self._current_user_prompt))
         conversation_context = self._format_messages(messages)
-        update_agent = OutlineUpdateAgent(llm=self.llm)
+        update_agent = OutlineUpdateAgent(
+            llm=self.llm,
+            output_language=self._current_output_language,
+        )
         updated_outline = await update_agent.update_outline(
             current_outline=self._current_outline,
             user_prompt=self._current_user_prompt,
@@ -260,6 +303,11 @@ class OutlineAgent:
         )
         self._last_updated_outline = updated_outline
         logger.info("OutlineAgent update_outline tool completed outline_chars=%s", len(updated_outline))
+        if self._current_output_language == ResolvedOutputLanguage.ENGLISH:
+            return (
+                "Outline updated. Briefly and naturally tell the user in English that you have "
+                "updated the outline based on this turn without repeating the full outline."
+            )
         return "大纲已更新。请用简短自然的话告诉用户你已经根据本轮信息整理了大纲，不要复述完整大纲。"
 
     async def clear_thread(self, *, thread_id: str) -> None:
@@ -412,12 +460,12 @@ class OutlineAgent:
         return content
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建大纲阶段 ChatModel。"""
+    def _build_llm(llm_config: LLMConfigInput | None) -> Any:
+        """按调用方注入的配置快照构造大纲阶段 ChatModel。"""
 
-        from backend.llm_clients.factory import get_thinking_chat_model
-
-        return get_thinking_chat_model()
+        if llm_config is None:
+            raise ValueError("OutlineAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)
 
 
 @asynccontextmanager

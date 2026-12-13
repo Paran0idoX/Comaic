@@ -1,17 +1,18 @@
 import asyncio
-from contextlib import aclosing
-from datetime import timedelta
+from copy import deepcopy
 import hashlib
-from io import BytesIO
 import json
-import os
-from pathlib import Path
 import random
-from typing import Any, AsyncIterator
+import time
+from typing import Any
 
-from PIL import Image
+from sqlalchemy.exc import IntegrityError, OperationalError
 
+from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
+from backend.jobs.context import JobCancelledError
+from backend.jobs.models import BackgroundJob
+from backend.jobs.repository import JobRepository
 from backend.models.comic import (
     ComicImage,
     ComicPage,
@@ -22,18 +23,19 @@ from backend.models.comic import (
     ScriptGenerationTask,
 )
 from backend.models.enums import (
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
+    JobKind,
+    JobLane,
+    JobTargetType,
     PageScriptReviewStatus,
     ScriptGenerationTaskStatus,
     SeedStrategy,
     WorkflowCapability,
 )
-from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -41,19 +43,52 @@ from backend.services.image_spec_service import ImageSpecService
 from backend.services.renderer_backends import ComfyUIBackend, RendererSubmission, backend_for_preset
 from backend.services.reference_inputs import prepare_renderer_spec, validate_renderer_spec, frozen_preset
 from backend.services.reference_render_size import supports_reference_size
-from backend.services.task_runtime import (
-    RuntimeTaskType, ZOMBIE_TIMEOUT_SECONDS, running_task_registry,
-)
 from backend.services.workflow_compiler import (
     WorkflowBindings,
     WorkflowCapabilities,
     WorkflowCompiler,
 )
+from backend.storage import (
+    ObjectStorageError,
+    ObjectStore,
+    get_object_store,
+    object_url,
+)
+from backend.storage.ingest import ImageIngestService
 from backend.tools.comfyui_client import ComfyUIClient
-from backend.utils.json_utils import canonical_json
 
 
 CandidateSeedPair = tuple[int, int]
+
+RECOVERY_GUARD_ERROR_CODES = frozenset(
+    {
+        "image_generation.batch_busy",
+        "image_generation.batch_recovery_unavailable",
+        "image_generation.batch_recovery_unsupported",
+    }
+)
+
+_PRESET_FIELDS = (
+    "id",
+    "name",
+    "description",
+    "provider",
+    "prompt_type",
+    "is_default",
+    "capabilities",
+    "bindings",
+    "comfy_base_url",
+    "workflow",
+    "api_base_url",
+    "endpoint_path",
+    "api_key",
+    "model",
+    "size",
+    "response_format",
+    "seed_field_name",
+    "negative_prompt_field_name",
+    "extra_body",
+)
 
 
 class ImageGenerationService:
@@ -64,22 +99,17 @@ class ImageGenerationService:
         repository: ComicRepository,
         *,
         comfy_client: ComfyUIClient | None = None,
-        output_dir: str | Path = "outputs",
+        store: ObjectStore | None = None,
     ):
         self.repository = repository
         self.comfy_client = comfy_client or ComfyUIClient(
-            os.getenv("COMFYUI_BASE_URL", "http://127.0.0.1:8188")
+            get_settings().comfyui_base_url
         )
-        self.output_dir = Path(output_dir)
+        self.store = store or get_object_store()
 
     # Tool presets -----------------------------------------------------
     def list_tool_presets(self) -> list[ImageGenerationToolPreset]:
         return self.repository.list_image_generation_tool_presets()
-
-    def list_workflow_presets(self) -> list[ImageGenerationToolPreset]:
-        """兼容旧路由名称；返回 ComfyUI provider 的工具。"""
-
-        return self.repository.list_comfy_workflow_presets()
 
     def create_tool_preset(
         self,
@@ -93,12 +123,6 @@ class ImageGenerationService:
         bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
         workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = "text",
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = "/images/generations",
         api_key: str | None = None,
@@ -115,12 +139,6 @@ class ImageGenerationService:
             bindings=bindings,
             comfy_base_url=comfy_base_url,
             workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -153,12 +171,6 @@ class ImageGenerationService:
         bindings: dict[str, Any] | None = None,
         comfy_base_url: str | None = None,
         workflow_json: str | None = None,
-        positive_node_id: str | None = None,
-        positive_input_name: str | None = "text",
-        negative_node_id: str | None = None,
-        negative_input_name: str | None = None,
-        seed_node_id: str | None = None,
-        seed_input_name: str | None = None,
         api_base_url: str | None = None,
         endpoint_path: str | None = "/images/generations",
         api_key: str | None = None,
@@ -175,12 +187,6 @@ class ImageGenerationService:
             bindings=bindings,
             comfy_base_url=comfy_base_url,
             workflow_json=workflow_json,
-            positive_node_id=positive_node_id,
-            positive_input_name=positive_input_name,
-            negative_node_id=negative_node_id,
-            negative_input_name=negative_input_name,
-            seed_node_id=seed_node_id,
-            seed_input_name=seed_input_name,
             api_base_url=api_base_url,
             endpoint_path=endpoint_path,
             api_key=api_key,
@@ -204,29 +210,6 @@ class ImageGenerationService:
     def delete_tool_preset(self, preset_id: int) -> None:
         self.repository.delete_image_generation_tool_preset(preset_id)
 
-    def create_workflow_preset(self, **kwargs) -> ImageGenerationToolPreset:
-        kwargs.pop("provider", None)
-        return self.create_tool_preset(
-            provider=ImageGenerationProvider.COMFYUI,
-            **kwargs,
-        )
-
-    def update_workflow_preset(
-        self,
-        *,
-        preset_id: int,
-        **kwargs,
-    ) -> ImageGenerationToolPreset:
-        kwargs.pop("provider", None)
-        return self.update_tool_preset(
-            preset_id=preset_id,
-            provider=ImageGenerationProvider.COMFYUI,
-            **kwargs,
-        )
-
-    def delete_workflow_preset(self, preset_id: int) -> None:
-        self.repository.delete_comfy_workflow_preset(preset_id)
-
     # Public generation API -------------------------------------------
     def list_script_task_pages(self, task_id: int) -> list[ComicPage]:
         task = self.repository.get_script_task(task_id)
@@ -234,10 +217,17 @@ class ImageGenerationService:
             raise ValueError(f"ScriptGenerationTask not found: {task_id}")
         return self.repository.list_script_task_pages(task_id)
 
-    def suspend_generation_task(self, task_id: int) -> GenerationTask:
-        return self.repository.suspend_generation_task(task_id)
+    def get_generation_batch(self, batch_task_id: int) -> GenerationTask:
+        batch = self.repository.get_generation_batch(batch_task_id)
+        if batch is None:
+            raise AppError(
+                code="image_generation.batch_not_found",
+                status_code=404,
+                debug_message=f"Generation batch not found: {batch_task_id}",
+            )
+        return batch
 
-    async def stream_generate_for_script_task(
+    def submit_generate_for_script_task(
         self,
         *,
         task_id: int,
@@ -245,45 +235,66 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
         page_ids: list[int] | None = None,
         width: int | None = None,
         height: int | None = None,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        generation_mode = GenerationMode.PREVIEW
+    ) -> tuple[GenerationTask, BackgroundJob]:
+        """单事务完成预校验、冻结批次快照、建批次任务并入队 render 通道后台 Job。"""
+
         script_task = self._get_script_task(task_id)
         pages = self._requested_pages(task_id, page_ids)
         preset = self._get_tool_preset(tool_preset_id)
-        async with aclosing(self._stream_generate_pages(
+        return self._submit_new_batch(
             script_task=script_task,
             pages=pages,
             preset=preset,
             candidates_per_page=candidates_per_page,
             poll_interval_seconds=poll_interval_seconds,
             wait_timeout_seconds=wait_timeout_seconds,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
-            existing_batch_task=None,
-            render_size={"width": width, "height": height} if width is not None and height is not None else None,
-        )) as stream:
-            async for event, payload in stream:
-                yield event, payload
+            render_size=(
+                {"width": width, "height": height}
+                if width is not None and height is not None
+                else None
+            ),
+        )
 
-    def _requested_pages(self, task_id: int, page_ids: list[int] | None) -> list[ComicPage]:
-        """仅允许本任务的页面，并保持脚本顺序，避免勾选顺序影响冻结输入。"""
+    def submit_generate_for_page(
+        self,
+        *,
+        page_id: int,
+        tool_preset_id: int,
+        poll_interval_seconds: float = 2.0,
+        wait_timeout_seconds: float = 600.0,
+        candidates_per_page: int = 1,
+        seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> tuple[GenerationTask, BackgroundJob]:
+        """单页追加生成候选：单事务冻结快照并入队 render 通道后台 Job。"""
 
-        pages = self.repository.list_script_task_pages(task_id)
-        if page_ids is not None:
-            requested = set(page_ids)
-            if not requested or not requested.issubset({page.id for page in pages}):
-                raise AppError("image_generation.page_scope_invalid", status_code=422)
-            pages = [page for page in pages if page.id in requested]
-        if not pages:
-            raise AppError("image_generation.page_scope_invalid", status_code=422)
-        return sorted(pages, key=lambda page: (page.page_no, page.id))
+        page = self._get_page(page_id)
+        if page.section is None:
+            raise ValueError(f"ComicPage has no script task: {page_id}")
+        script_task = self._get_script_task(page.section.task_id)
+        preset = self._get_tool_preset(tool_preset_id)
+        return self._submit_new_batch(
+            script_task=script_task,
+            pages=[page],
+            preset=preset,
+            candidates_per_page=candidates_per_page,
+            poll_interval_seconds=poll_interval_seconds,
+            wait_timeout_seconds=wait_timeout_seconds,
+            seed_strategy=seed_strategy,
+            render_size=(
+                {"width": width, "height": height}
+                if width is not None and height is not None
+                else None
+            ),
+        )
 
-    async def stream_continue_for_script_task(
+    def submit_continue_for_script_task(
         self,
         *,
         task_id: int,
@@ -291,29 +302,29 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """兼容旧入口：只继续该脚本任务最近的新式批次，不再跨历史运行拼接。"""
+    ) -> tuple[GenerationTask, BackgroundJob]:
+        """继续该脚本任务最近批次，不再跨历史运行拼接。"""
 
         batches = self.repository.list_generation_batches(task_id)
         if not batches:
-            raise ValueError(
-                "No trackable generation batch exists for this script task; start a new batch."
+            raise AppError(
+                code="image_generation.no_batch_to_continue",
+                status_code=409,
+                debug_message=(
+                    "No trackable generation batch exists for this script task; start a new batch."
+                ),
             )
-        async with aclosing(self.stream_continue_for_batch(
+        return self.submit_continue_for_batch(
             batch_task_id=batches[0].id,
             tool_preset_id=tool_preset_id,
             poll_interval_seconds=poll_interval_seconds,
             wait_timeout_seconds=wait_timeout_seconds,
             candidates_per_page=candidates_per_page,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
-        )) as stream:
-            async for event, payload in stream:
-                yield event, payload
+        )
 
-    async def stream_continue_for_batch(
+    def submit_continue_for_batch(
         self,
         *,
         batch_task_id: int,
@@ -321,10 +332,9 @@ class ImageGenerationService:
         poll_interval_seconds: float = 2.0,
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """在原批次内补齐缺失页面/候选，保持候选轨道身份稳定。"""
+    ) -> tuple[GenerationTask, BackgroundJob]:
+        """单事务校验配置与冻结快照并为原批次新建 render 通道续跑 Job；已有活跃 Job 返回 409。"""
 
         batch_task = self.repository.get_generation_batch(batch_task_id)
         if batch_task is None or batch_task.script_task_id is None:
@@ -333,8 +343,12 @@ class ImageGenerationService:
                 status_code=404,
                 debug_message=f"Generation batch not found: {batch_task_id}",
             )
-        # 续跑始终沿用历史批次模式，不能由已移除的客户端偏好改变冻结输入。
-        generation_mode = batch_task.generation_mode or GenerationMode.PREVIEW
+        if batch_task.status == GenerationTaskStatus.SUCCEEDED:
+            raise AppError(
+                code="image_generation.no_batch_to_continue",
+                status_code=409,
+                debug_message=f"Generation batch {batch_task_id} has already succeeded.",
+            )
         if batch_task.tool_preset_id != tool_preset_id:
             mismatch = "tool_preset_id"
         elif batch_task.seed_strategy != seed_strategy:
@@ -352,149 +366,257 @@ class ImageGenerationService:
                     f"Generation batch {mismatch} cannot change during continuation."
                 ),
             )
-        self._ensure_batch_idle(batch_task)
-        if not running_task_registry.try_register(RuntimeTaskType.GENERATION_TASK, batch_task.id):
-            raise AppError("image_generation.batch_busy", status_code=409)
-        try:
-            script_task = self._get_script_task(batch_task.script_task_id)
-            async with aclosing(self._stream_generate_pages(
+
+        job_repo = JobRepository(self.repository.session)
+        if (
+            job_repo.get_active_job(JobTargetType.GENERATION_TASK.value, batch_task.id)
+            is not None
+        ):
+            raise AppError(
+                code="job.already_active",
+                status_code=409,
+                debug_message=f"Active job already exists for generation_task:{batch_task.id}",
+            )
+
+        script_task = self._get_script_task(batch_task.script_task_id)
+        preset = self._get_tool_preset(tool_preset_id)
+        frozen_batch = (
+            deepcopy(batch_task.input_snapshot)
+            if batch_task.input_snapshot
+            else None
+        )
+        new_snapshot: dict[str, Any] | None = None
+        if frozen_batch and frozen_batch.get("pages"):
+            effective_preset = frozen_preset(
+                preset,
+                next(iter(frozen_batch["pages"].values()))["spec"],
+            )
+            self._ensure_generation_tool_ready(effective_preset)
+            pages = self._ordered_frozen_pages(frozen_batch)
+            for page in pages:
+                saved_page = frozen_batch["pages"][str(page.id)]
+                spec = self.repository.get_image_spec(saved_page["image_spec_id"])
+                if spec is None:
+                    raise ValueError(
+                        f"ImageSpec not found for page {page.page_no}, prompt type "
+                        f"{effective_preset.prompt_type.value}."
+                    )
+                prepared = prepare_renderer_spec(
+                    deepcopy(saved_page["spec"]),
+                    effective_preset,
+                    store=self.store,
+                )
+                validate_renderer_spec(prepared, effective_preset, store=self.store)
+        else:
+            # 历史无快照批次在续跑提交前冻结当前页与 seed 快照。
+            pages = self.repository.list_script_task_pages(script_task.id)
+            new_snapshot, _batch_size = self._validate_and_build_snapshot(
                 script_task=script_task,
-                pages=self.repository.list_script_task_pages(script_task.id),
-                preset=self._get_tool_preset(tool_preset_id),
+                pages=pages,
+                preset=preset,
                 candidates_per_page=candidates_per_page,
-                poll_interval_seconds=poll_interval_seconds,
-                wait_timeout_seconds=wait_timeout_seconds,
-                generation_mode=generation_mode,
                 seed_strategy=seed_strategy,
-                existing_batch_task=batch_task,
-            )) as stream:
-                async for event, payload in stream:
-                    yield event, payload
-        finally:
-            # 领取后即使预检查失败、取消或 SSE 提前关闭，也必须由领取者释放。
-            running_task_registry.unregister(RuntimeTaskType.GENERATION_TASK, batch_task.id)
+                continue_existing=True,
+                batch_task_id=batch_task.id,
+                render_size=None,
+            )
 
-    def _ensure_batch_idle(self, batch_task: GenerationTask) -> None:
-        """暂停仅停止后续页；仍在执行的页面及新鲜心跳必须阻挡继续请求。"""
+        project_id = batch_task.project_id
+        previous_status = batch_task.status.value
+        # 释放校验阶段只读快照后，先以 INSERT background_job 抢占 active_key，
+        # 避免 SQLite WAL 读转写冲突并确保并发 continue 严格返回 409。
+        self.repository.rollback()
 
-        self.repository.session.expire_all()
-        active_ids = running_task_registry.snapshot_ids()[1]
-        stale_before = utc_now() - timedelta(seconds=ZOMBIE_TIMEOUT_SECONDS)
-        for task in [batch_task, *batch_task.child_tasks]:
-            if task.id in active_ids or (
-                task.status == GenerationTaskStatus.RUNNING
-                and task.heartbeat_at is not None
-                and task.heartbeat_at >= stale_before
-            ):
-                raise AppError("image_generation.batch_busy", status_code=409)
-        # 心跳超时只说明本地执行者失联；外部请求是否结束还须查询 Provider。
-
-    async def _prepare_batch_recoveries(
-        self, batch_task_id: int, preset: ImageGenerationToolPreset,
-    ) -> dict[tuple[int, int], tuple[GenerationRun, ComfyUIBackend, RendererSubmission]]:
-        """先确认全部遗留请求状态，再允许提交；成功历史复用原 run 与外部 ID。"""
-
-        repository = GenerationRepository(self.repository.session)
-        runs = repository.list_batch_runs(batch_task_id)
-        succeeded = {(run.page_id, run.candidate_index) for run in runs if run.status == GenerationRunStatus.SUCCEEDED}
-        recoveries = {}
-        failed = []
-        for run in runs:
-            if run.status == GenerationRunStatus.SUCCEEDED:
-                continue
-            if run.status == GenerationRunStatus.FAILED and (
-                not run.external_request_id or run.error_code == "image_generation.comfyui_execution_failed"
-            ):
-                continue
-            if run.provider != ImageGenerationProvider.COMFYUI:
-                raise AppError("image_generation.batch_recovery_unsupported", status_code=409)
-            applied = json.loads(run.applied_spec_json)
-            config = applied.get("renderer_config") or {}
-            if not run.external_request_id or not config.get("comfy_base_url"):
-                raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-            frozen = frozen_preset(preset, applied)
-            renderer = ComfyUIBackend(frozen, self.comfy_client)
+        for attempt in range(5):
             try:
-                queue = await asyncio.to_thread(renderer.client.get_queue)
-                queued_ids = ComfyUIClient.queued_prompt_ids(queue)
-                if run.external_request_id in queued_ids:
-                    raise AppError("image_generation.batch_busy", status_code=409)
-                history = await asyncio.to_thread(renderer.client.get_history, run.external_request_id)
-                entry = history.get(run.external_request_id) if isinstance(history, dict) else None
-                execution_error = ComfyUIClient.extract_execution_error(history, run.external_request_id)
+                job = job_repo.create_job(
+                    kind=JobKind.IMAGE_GENERATION,
+                    lane=JobLane.RENDER,
+                    project_id=project_id,
+                    target_type=JobTargetType.GENERATION_TASK.value,
+                    target_id=batch_task_id,
+                    params={
+                        "task_id": batch_task_id,
+                        "poll_interval_seconds": float(poll_interval_seconds),
+                        "wait_timeout_seconds": float(wait_timeout_seconds),
+                        "continue_existing": True,
+                        "previous_status": previous_status,
+                    },
+                    commit=False,
+                )
+                current_batch = self.repository.get_generation_batch(batch_task_id)
+                if current_batch is None:
+                    self.repository.rollback()
+                    raise AppError(
+                        code="image_generation.batch_not_found",
+                        status_code=404,
+                        debug_message=f"Generation batch not found: {batch_task_id}",
+                    )
+                if current_batch.status == GenerationTaskStatus.SUCCEEDED:
+                    self.repository.rollback()
+                    raise AppError(
+                        code="image_generation.no_batch_to_continue",
+                        status_code=409,
+                        debug_message=f"Generation batch {batch_task_id} has already succeeded.",
+                    )
+                if current_batch.status.value != previous_status:
+                    # 抢占 active_key 后以锁内最新状态为准，防止并发前序任务刚落终态导致 previous_status 过时。
+                    job.params = {**(job.params or {}), "previous_status": current_batch.status.value}
+                if new_snapshot is not None and not current_batch.input_snapshot:
+                    self.repository.save_generation_task_snapshot(
+                        current_batch,
+                        new_snapshot,
+                        commit=False,
+                    )
+                self.repository.update_generation_task(
+                    task_id=batch_task_id,
+                    status=GenerationTaskStatus.PENDING,
+                    clear_error_code=True,
+                    clear_error_message=True,
+                    commit=False,
+                )
+                job_id = job.id
+                self.repository.commit()
+                refreshed_batch = self.repository.get_generation_batch(batch_task_id)
+                refreshed_job = job_repo.get_job(job_id)
+                assert refreshed_batch is not None and refreshed_job is not None
+                return refreshed_batch, refreshed_job
             except AppError:
+                self.repository.rollback()
                 raise
-            except Exception as exc:
-                raise AppError("image_generation.batch_recovery_unavailable", status_code=409) from exc
-            if execution_error:
-                failed.append((run, execution_error))
-                continue
-            status = entry.get("status") if isinstance(entry, dict) else None
-            if (
-                not isinstance(status, dict) or status.get("completed") is not True
-                or status.get("status_str") != "success"
-                or not ComfyUIClient.extract_output_images(history, run.external_request_id)
-            ):
-                raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-            key = (run.page_id, run.candidate_index)
-            if key in succeeded:
-                continue
-            submission = RendererSubmission(
-                external_id=run.external_request_id, applied_spec=applied,
-                workflow=json.loads(run.workflow_json) if run.workflow_json else None,
-                workflow_hash=run.workflow_hash, degradations=json.loads(run.degradation_json or "[]"),
-                seed_applied=bool(run.seed_applied),
-            )
-            previous = recoveries.get(key)
-            # 候选可能有多个历史尝试：成功历史优先于失败记录，已部分落图的 run 优先。
-            if previous is None or (bool(run.images), run.id) > (bool(previous[0].images), previous[0].id):
-                recoveries[key] = (run, renderer, submission)
-        for run, error in failed:
-            repository.update_run(
-                run_id=run.id, status=GenerationRunStatus.FAILED,
-                error_code="image_generation.comfyui_execution_failed", error_message=error,
-            )
-        return recoveries
+            except IntegrityError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+            except OperationalError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                self.repository.rollback()
+                raise
+        raise RuntimeError(f"Failed to submit continue job for generation batch {batch_task_id}")
 
-    async def stream_generate_for_page(
+    def _requested_pages(self, task_id: int, page_ids: list[int] | None) -> list[ComicPage]:
+        """仅允许本任务的页面，并保持脚本顺序，避免勾选顺序影响冻结输入。"""
+
+        pages = self.repository.list_script_task_pages(task_id)
+        if page_ids is not None:
+            requested = set(page_ids)
+            if not requested or not requested.issubset({page.id for page in pages}):
+                raise AppError("image_generation.page_scope_invalid", status_code=422)
+            pages = [page for page in pages if page.id in requested]
+        if not pages:
+            raise AppError("image_generation.page_scope_invalid", status_code=422)
+        return sorted(pages, key=lambda page: (page.page_no, page.id))
+
+    def _ordered_frozen_pages(self, frozen_batch: dict[str, Any]) -> list[ComicPage]:
+        """按冻结的 page_order 恢复页面顺序，旧快照按页码排序，避免字典键按字符串排序错序。"""
+
+        raw_pages = [
+            self.repository.get_comic_page(int(page_id))
+            for page_id in frozen_batch["pages"]
+        ]
+        if any(page is None for page in raw_pages):
+            raise AppError("image_generation.page_not_found", status_code=404)
+        pages = [page for page in raw_pages if page is not None]
+        page_order = frozen_batch.get("page_order")
+        if page_order:
+            order_indexes = {int(page_id): index for index, page_id in enumerate(page_order)}
+            pages.sort(
+                key=lambda page: (
+                    order_indexes.get(page.id, len(order_indexes)),
+                    page.page_no,
+                    page.id,
+                )
+            )
+        else:
+            pages.sort(key=lambda page: (page.page_no, page.id))
+        return pages
+
+    def _validate_and_build_snapshot(
         self,
         *,
-        page_id: int,
-        tool_preset_id: int,
-        poll_interval_seconds: float = 2.0,
-        wait_timeout_seconds: float = 600.0,
-        candidates_per_page: int = 1,
-        generation_mode: GenerationMode = GenerationMode.PREVIEW,
-        seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
-        width: int | None = None,
-        height: int | None = None,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        generation_mode = GenerationMode.PREVIEW
-        page = self._get_page(page_id)
-        if page.section is None:
-            raise ValueError(f"ComicPage has no script task: {page_id}")
-        script_task = self._get_script_task(page.section.task_id)
-        preset = self._get_tool_preset(tool_preset_id)
-        async with aclosing(self._stream_generate_pages(
-            script_task=script_task,
-            pages=[page],
-            preset=preset,
+        script_task: ScriptGenerationTask,
+        pages: list[ComicPage],
+        preset: ImageGenerationToolPreset,
+        candidates_per_page: int,
+        seed_strategy: SeedStrategy,
+        continue_existing: bool,
+        batch_task_id: int | None,
+        render_size: dict[str, int] | None,
+    ) -> tuple[dict[str, Any], int]:
+        """在首个外部请求与建任务前完成全部校验并冻结输入快照（绝不包含 API Key）。"""
+
+        self._ensure_pages_reviewed(pages)
+        self._ensure_generation_tool_ready(preset)
+        generation_repository = GenerationRepository(self.repository.session)
+        spec_service = ImageSpecService(ImageSpecRepository(self.repository.session))
+        current_context_hashes = spec_service.current_page_context_hashes(
+            script_task.id,
+            page_ids=[page.id for page in pages],
+        )
+        page_specs: dict[int, ImageSpec] = {}
+        for page in pages:
+            spec = generation_repository.latest_spec_for_page(
+                page_id=page.id,
+                prompt_type=preset.prompt_type,
+            )
+            if spec is None:
+                raise ValueError(
+                    f"ImageSpec not found for page {page.page_no}, prompt type "
+                    f"{preset.prompt_type.value}."
+                )
+            if spec.context_hash != current_context_hashes[page.id]:
+                raise ValueError(f"ImageSpec is stale for page: {page.page_no}")
+            if spec.source_hash != spec_service.current_image_spec_source_hash(spec):
+                raise ValueError(f"ImageSpec is stale for page: {page.page_no}")
+            page_specs[page.id] = spec
+
+        page_seed_pairs = self._structured_seed_pairs(
+            pages=pages,
+            generation_repository=generation_repository,
+            prompt_type=preset.prompt_type,
+            image_spec_ids_by_page={page_id: spec.id for page_id, spec in page_specs.items()},
             candidates_per_page=candidates_per_page,
-            poll_interval_seconds=poll_interval_seconds,
-            wait_timeout_seconds=wait_timeout_seconds,
-            generation_mode=generation_mode,
             seed_strategy=seed_strategy,
-            existing_batch_task=None,
-            render_size={"width": width, "height": height} if width is not None and height is not None else None,
-        )) as stream:
-            async for event, payload in stream:
-                yield event, payload
+            continue_existing=continue_existing,
+            batch_task_id=batch_task_id,
+        )
+        prepared_pages: dict[int, dict[str, Any]] = {}
+        for page in pages:
+            spec_payload = deepcopy(page_specs[page.id].spec)
+            if render_size:
+                # 新批次的漫画尺寸独立于参考原图；续跑只能使用原冻结尺寸。
+                if not supports_reference_size(preset):
+                    raise AppError("reference.size_unsupported", status_code=422)
+                spec_payload["render"] = {**(spec_payload.get("render") or {}), **render_size}
+            prepared = prepare_renderer_spec(spec_payload, preset, store=self.store)
+            if render_size and preset.provider in {
+                ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+                ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+            }:
+                prepared["renderer_config"]["size"] = f"{render_size['width']}x{render_size['height']}"
+            validate_renderer_spec(prepared, preset, store=self.store)
+            prepared_pages[page.id] = prepared
 
-    def select_image(self, *, page_id: int, image_id: int) -> ComicPage:
-        return self.repository.select_image(page_id=page_id, image_id=image_id)
+        batch_size = sum(len(page_seed_pairs[page.id]) for page in pages)
+        input_snapshot = {
+            "schema_version": 1,
+            "page_order": [page.id for page in pages],
+            "pages": {
+                str(page.id): {
+                    "image_spec_id": page_specs[page.id].id,
+                    "spec": prepared_pages[page.id],
+                    "seeds": page_seed_pairs[page.id],
+                }
+                for page in pages
+            },
+        }
+        return input_snapshot, batch_size
 
-    # Structured generation ------------------------------------------
-    async def _stream_generate_pages(
+    def _submit_new_batch(
         self,
         *,
         script_task: ScriptGenerationTask,
@@ -503,386 +625,604 @@ class ImageGenerationService:
         candidates_per_page: int,
         poll_interval_seconds: float,
         wait_timeout_seconds: float,
-        generation_mode: GenerationMode,
         seed_strategy: SeedStrategy,
-        existing_batch_task: GenerationTask | None,
-        render_size: dict[str, int] | None = None,
-    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """按工具 Prompt 类型读取最新规格，并为每个候选保存完整运行记录。"""
-
-        frozen_batch = json.loads(existing_batch_task.input_snapshot_json) if existing_batch_task and existing_batch_task.input_snapshot_json else None
-        if frozen_batch and frozen_batch.get("pages"):
-            preset = frozen_preset(preset, next(iter(frozen_batch["pages"].values()))["spec"])
-            pages = [self.repository.session.get(ComicPage, int(page_id)) for page_id in frozen_batch["pages"]]
-            if any(page is None for page in pages):
-                raise AppError("image_generation.page_not_found", status_code=404)
-            # 规范 JSON 会按字符串键排序，不能把 "10" 排在 "2" 前的顺序用作续跑页序。
-            # 新批次冻结初始顺序；旧快照只回退到页码排序，不读取新的页面集合。
-            page_order = frozen_batch.get("page_order")
-            if page_order:
-                order_indexes = {int(page_id): index for index, page_id in enumerate(page_order)}
-                pages.sort(key=lambda page: (order_indexes.get(page.id, len(order_indexes)), page.page_no, page.id))
-            else:
-                pages.sort(key=lambda page: (page.page_no, page.id))
-        else:
-            self._ensure_pages_reviewed(pages)
-        self._ensure_generation_tool_ready(preset)
-        generation_repository = GenerationRepository(self.repository.session)
-        spec_service = ImageSpecService(ImageSpecRepository(self.repository.session))
-        current_context_hashes = {} if frozen_batch else spec_service.current_page_context_hashes(
-            script_task.id, page_ids=[page.id for page in pages],
-        )
-        page_specs: dict[int, ImageSpec] = {}
-        for page in pages:
-            saved_page = (frozen_batch or {}).get("pages", {}).get(str(page.id))
-            spec = self.repository.session.get(ImageSpec, saved_page["image_spec_id"]) if saved_page else generation_repository.latest_spec_for_page(
-                page_id=page.id,
-                prompt_type=preset.prompt_type,
-                generation_mode=generation_mode,
-            )
-            if spec is None:
-                raise ValueError(
-                    f"ImageSpec not found for page {page.page_no}, prompt type "
-                    f"{preset.prompt_type.value}, mode {generation_mode.value}."
-                )
-            if not saved_page and not spec_service.page_context_is_current(spec.snapshot, current_context_hashes[page.id]):
-                raise ValueError(f"ImageSpec is stale for page: {page.page_no}")
-            if not saved_page and spec.source_hash != spec_service.current_image_spec_source_hash(spec):
-                raise ValueError(f"ImageSpec is stale for page: {page.page_no}")
-            page_specs[page.id] = spec
-
-        continue_existing = existing_batch_task is not None
-        page_seed_pairs = self._structured_seed_pairs(
+        render_size: dict[str, int] | None,
+    ) -> tuple[GenerationTask, BackgroundJob]:
+        input_snapshot, batch_size = self._validate_and_build_snapshot(
+            script_task=script_task,
             pages=pages,
-            generation_repository=generation_repository,
-            prompt_type=preset.prompt_type,
-            generation_mode=generation_mode,
-            image_spec_ids_by_page={page_id: spec.id for page_id, spec in page_specs.items()},
+            preset=preset,
             candidates_per_page=candidates_per_page,
             seed_strategy=seed_strategy,
-            continue_existing=continue_existing,
-            batch_task_id=(existing_batch_task.id if existing_batch_task else None),
+            continue_existing=False,
+            batch_task_id=None,
+            render_size=render_size,
         )
-        if frozen_batch:
-            successful = {(run.page_id, run.candidate_index) for run in generation_repository.list_batch_runs(existing_batch_task.id) if run.status == GenerationRunStatus.SUCCEEDED}
-            page_seed_pairs = {int(page_id): [(int(index), int(seed)) for index, seed in saved["seeds"] if (int(page_id), int(index)) not in successful] for page_id, saved in frozen_batch["pages"].items()}
-        prepared_pages: dict[int, dict[str, Any]] = {}
-        for page in pages:
-            saved_page = (frozen_batch or {}).get("pages", {}).get(str(page.id))
-            spec = saved_page["spec"] if saved_page else json.loads(page_specs[page.id].spec_json)
-            if not saved_page and render_size:
-                # 新批次的漫画尺寸独立于参考原图；续跑只能使用原冻结尺寸。
-                if not supports_reference_size(preset):
-                    raise AppError("reference.size_unsupported", status_code=422)
-                spec["render"] = {**(spec.get("render") or {}), **render_size}
-            prepared = prepare_renderer_spec(spec, preset, generation_mode)
-            if not saved_page and render_size and preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
-                prepared["renderer_config"]["size"] = f"{render_size['width']}x{render_size['height']}"
-            validate_renderer_spec(prepared, preset, generation_mode)
-            prepared_pages[page.id] = prepared
-        recoveries = (
-            await self._prepare_batch_recoveries(existing_batch_task.id, preset)
-            if existing_batch_task is not None else {}
-        )
-        pages_to_generate = [page for page in pages if page_seed_pairs.get(page.id)]
-        batch_size = sum(len(page_seed_pairs[page.id]) for page in pages_to_generate)
-        batch_task = existing_batch_task or self.repository.create_generation_task(
-            project_id=script_task.project_id,
-            page_id=pages[0].id if len(pages) == 1 else None,
-            batch_size=batch_size,
-            script_task_id=script_task.id,
-            tool_preset_id=preset.id,
-            task_kind=GenerationTaskKind.BATCH,
-            generation_mode=generation_mode,
-            seed_strategy=seed_strategy,
-            candidate_count=candidates_per_page,
-        )
-        if not frozen_batch:
-            batch_task.input_snapshot_json = canonical_json({"schema_version": 1, "page_order": [page.id for page in pages], "pages": {str(page.id): {"image_spec_id": page_specs[page.id].id, "spec": prepared_pages[page.id], "seeds": page_seed_pairs[page.id]} for page in pages}})
-            self.repository.session.commit()
-        batch_task = self.repository.update_generation_task(
-            task_id=batch_task.id,
-            status=GenerationTaskStatus.RUNNING,
-        )
-        if existing_batch_task is None:
-            running_task_registry.register(RuntimeTaskType.GENERATION_TASK, batch_task.id)
-        succeeded = 0
-        failed = 0
-        completed = 0
-        try:
-            renderer = backend_for_preset(
-                preset,
-                default_comfy_client=self.comfy_client,
-            )
-            yield "start", {
-                "task_id": batch_task.id,
-                "script_task_id": script_task.id,
-                "total": len(pages_to_generate),
-                "batch_size": batch_size,
-                "generation_mode": generation_mode.value,
-                "seed_strategy": seed_strategy.value,
-                "provider": preset.provider.value,
-                "prompt_type": preset.prompt_type.value,
-                "status": batch_task.status.value,
-            }
-            if not pages_to_generate:
-                batch_task = self.repository.update_generation_task(
-                    task_id=batch_task.id,
-                    status=GenerationTaskStatus.SUCCEEDED,
-                )
-                yield "done", {
-                    "task_id": batch_task.id,
-                    "status": batch_task.status.value,
-                    "total": 0,
-                    "succeeded": 0,
-                    "failed": 0,
-                }
-                return
+        project_id = script_task.project_id
+        script_task_id = script_task.id
+        single_page_id = pages[0].id if len(pages) == 1 else None
+        tool_preset_id = preset.id
 
-            for page in pages_to_generate:
-                if self._is_suspended(batch_task.id):
-                    yield "suspended", {
-                        "task_id": batch_task.id,
-                        "status": GenerationTaskStatus.SUSPENDED.value,
-                    }
-                    return
-                spec = page_specs[page.id]
-                page_task = self.repository.create_generation_task(
-                    project_id=script_task.project_id,
-                    page_id=page.id,
-                    batch_size=len(page_seed_pairs[page.id]),
-                    script_task_id=script_task.id,
-                    tool_preset_id=preset.id,
-                    parent_task_id=batch_task.id,
-                    task_kind=GenerationTaskKind.PAGE,
-                    generation_mode=generation_mode,
+        job_repo = JobRepository(self.repository.session)
+        self.repository.rollback()
+
+        for attempt in range(5):
+            try:
+                batch_task = self.repository.create_generation_task(
+                    project_id=project_id,
+                    page_id=single_page_id,
+                    batch_size=batch_size,
+                    status=GenerationTaskStatus.PENDING,
+                    script_task_id=script_task_id,
+                    tool_preset_id=tool_preset_id,
+                    task_kind=GenerationTaskKind.BATCH,
                     seed_strategy=seed_strategy,
                     candidate_count=candidates_per_page,
+                    input_snapshot=input_snapshot,
+                    commit=False,
                 )
-                page_task = self.repository.update_generation_task(
-                    task_id=page_task.id,
-                    status=GenerationTaskStatus.RUNNING,
+                job = job_repo.create_job(
+                    kind=JobKind.IMAGE_GENERATION,
+                    lane=JobLane.RENDER,
+                    project_id=project_id,
+                    target_type=JobTargetType.GENERATION_TASK.value,
+                    target_id=batch_task.id,
+                    params={
+                        "task_id": batch_task.id,
+                        "poll_interval_seconds": float(poll_interval_seconds),
+                        "wait_timeout_seconds": float(wait_timeout_seconds),
+                        "continue_existing": False,
+                    },
+                    commit=False,
                 )
-                running_task_registry.register(
-                    RuntimeTaskType.GENERATION_TASK,
-                    page_task.id,
-                )
-                page_failed = False
-                try:
-                    yield "page_task", {
-                        "task_id": batch_task.id,
-                        "page_task_id": page_task.id,
-                        "page_id": page.id,
-                        "page_no": page.page_no,
-                        "image_spec_id": spec.id,
-                        "candidate_count": len(page_seed_pairs[page.id]),
-                        "status": page_task.status.value,
-                    }
-                    for candidate_index, seed in page_seed_pairs[page.id]:
-                        spec_payload = prepared_pages[page.id]
-                        spec_degradations = list(spec_payload.get("warnings") or [])
-                        recovery = recoveries.get((page.id, candidate_index))
-                        run = recovery[0] if recovery else generation_repository.create_run(
-                            generation_task_id=page_task.id,
-                            batch_task_id=batch_task.id,
-                            page_id=page.id,
-                            image_spec_id=spec.id,
-                            tool_preset_id=preset.id,
-                            provider=preset.provider,
-                            prompt_type=preset.prompt_type,
-                            candidate_index=candidate_index,
-                            seed=seed,
-                            seed_strategy=seed_strategy,
-                            generation_mode=generation_mode,
-                            bindings_json=preset.bindings_json,
-                            resolved_assets_json=canonical_json(
-                                self._resolved_assets(spec_payload)
-                            ),
-                            degradation_json=canonical_json(spec_degradations),
-                            applied_spec_json=canonical_json(spec_payload),
-                        )
-                        try:
-                            if recovery:
-                                _, candidate_renderer, submission = recovery
-                                seed = int(run.seed)
-                            else:
-                                candidate_renderer = renderer
-                                submission = await candidate_renderer.submit(
-                                    spec=spec_payload, seed=seed, mode=generation_mode,
-                                )
-                            degradations = submission.degradations if recovery else spec_degradations + submission.degradations
-                            generation_repository.update_run(
-                                run_id=run.id,
-                                status=GenerationRunStatus.QUEUED,
-                                external_request_id=submission.external_id,
-                                seed_applied=submission.seed_applied,
-                                workflow_json=(
-                                    canonical_json(submission.workflow)
-                                    if submission.workflow is not None
-                                    else None
-                                ),
-                                workflow_hash=submission.workflow_hash,
-                                degradation_json=canonical_json(degradations),
-                                applied_spec_json=canonical_json(submission.applied_spec),
-                                resolved_assets_json=canonical_json(self._resolved_assets(submission.applied_spec)),
-                            )
-                            self.repository.update_generation_task(
-                                task_id=page_task.id,
-                                comfy_prompt_id=submission.external_id,
-                            )
-                            yield "queued", {
-                                "task_id": batch_task.id,
-                                "page_task_id": page_task.id,
-                                "generation_run_id": run.id,
-                                "page_id": page.id,
-                                "page_no": page.page_no,
-                                "external_request_id": submission.external_id,
-                                "candidate_index": candidate_index,
-                                "seed": seed,
-                                "seed_applied": submission.seed_applied,
-                                "degradations": degradations,
-                            }
-                            generation_repository.update_run(
-                                run_id=run.id,
-                                status=GenerationRunStatus.RUNNING,
-                            )
-                            artifacts = await candidate_renderer.wait(
-                                submission,
-                                poll_interval_seconds=poll_interval_seconds,
-                                timeout_seconds=wait_timeout_seconds,
-                            )
-                            if not artifacts:
-                                raise ValueError(
-                                    f"Renderer generated no images for page: {page.page_no}"
-                                )
-                            for index, artifact in enumerate(artifacts, start=1):
-                                existing_image = next((image for image in run.images if image.artifact_index == index), None)
-                                if existing_image is not None:
-                                    # SSE 可能在 image 已提交而 run 尚未成功时断开，重入不重复建图。
-                                    if existing_image.sha256 != hashlib.sha256(artifact.content).hexdigest():
-                                        raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-                                    if not existing_image.local_path or not Path(existing_image.local_path).is_file():
-                                        raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-                                    if hashlib.sha256(Path(existing_image.local_path).read_bytes()).hexdigest() != existing_image.sha256:
-                                        raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
-                                    yield "image", self._image_payload(existing_image, page)
-                                    continue
-                                local_path = self._save_image_file(
-                                    project_id=page.project_id,
-                                    page_no=page.page_no,
-                                    request_id=submission.external_id,
-                                    index=index,
-                                    filename=artifact.filename,
-                                    content=artifact.content,
-                                )
-                                sha256, width, height = self._image_metadata(artifact.content)
-                                image = generation_repository.add_image(
-                                    run_id=run.id,
-                                    page_id=page.id,
-                                    local_path=str(local_path),
-                                    seed=seed,
-                                    workflow_name=preset.name,
-                                    prompt=submission.applied_spec["prompt"]["positive"],
-                                    negative_prompt=submission.applied_spec["prompt"].get("negative", ""),
-                                    sha256=sha256,
-                                    width=width,
-                                    height=height,
-                                    artifact_index=index,
-                                )
-                                yield "image", self._image_payload(image, page)
-                            generation_repository.update_run(
-                                run_id=run.id,
-                                status=GenerationRunStatus.SUCCEEDED,
-                            )
-                        except Exception as exc:
-                            generation_repository.update_run(
-                                run_id=run.id,
-                                status=GenerationRunStatus.FAILED,
-                                error_code=app_error_from_exception(exc).code,
-                                error_message=str(exc),
-                            )
-                            raise
-                    self.repository.update_generation_task(
-                        task_id=page_task.id,
-                        status=GenerationTaskStatus.SUCCEEDED,
-                    )
-                    self.repository.mark_page_image_ready(page.id)
-                    succeeded += 1
-                    yield "page_done", {
-                        "task_id": batch_task.id,
-                        "page_task_id": page_task.id,
-                        "page_id": page.id,
-                        "page_no": page.page_no,
-                        "status": GenerationTaskStatus.SUCCEEDED.value,
-                    }
-                except Exception as exc:  # noqa: BLE001 - 单页失败后继续其余页面
-                    page_failed = True
-                    self.repository.update_generation_task(
-                        task_id=page_task.id,
-                        status=GenerationTaskStatus.FAILED,
-                        error_message=str(exc),
-                    )
-                    failed += 1
-                    yield "error", {
-                        "task_id": batch_task.id,
-                        "page_task_id": page_task.id,
-                        "page_id": page.id,
-                        "page_no": page.page_no,
-                        "code": app_error_from_exception(exc).code,
-                    }
-                finally:
-                    running_task_registry.unregister(
-                        RuntimeTaskType.GENERATION_TASK,
-                        page_task.id,
-                    )
-                completed += 1
-                yield "progress", {
-                    "task_id": batch_task.id,
-                    "completed": completed,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                    "total": len(pages_to_generate),
-                }
-                if page_failed and len(pages_to_generate) == 1:
-                    self.repository.update_generation_task(
-                        task_id=batch_task.id,
-                        status=GenerationTaskStatus.FAILED,
-                    )
+                batch_id = batch_task.id
+                job_id = job.id
+                self.repository.commit()
+                created_batch = self.repository.get_generation_batch(batch_id)
+                created_job = job_repo.get_job(job_id)
+                assert created_batch is not None and created_job is not None
+                return created_batch, created_job
+            except AppError:
+                self.repository.rollback()
+                raise
+            except OperationalError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                self.repository.rollback()
+                raise
+        raise RuntimeError(f"Failed to submit image_generation job for script task {script_task_id}")
 
-            final_status = (
-                GenerationTaskStatus.FAILED
-                # 部分失败也必须保留继续入口；成功候选已落库，续跑会跳过它们。
-                if failed > 0
-                else GenerationTaskStatus.SUCCEEDED
+    def select_image(self, *, page_id: int, image_id: int) -> ComicPage:
+        return self.repository.select_image(page_id=page_id, image_id=image_id)
+
+    # Background Job execution helpers --------------------------------
+    @staticmethod
+    def _detach_preset(preset: ImageGenerationToolPreset) -> ImageGenerationToolPreset:
+        """构造脱离 SQLAlchemy 会话的工具快照，避免把 ORM 实例带出短会话。"""
+
+        values = {key: deepcopy(getattr(preset, key, None)) for key in _PRESET_FIELDS}
+        values["provider"] = ImageGenerationProvider(values["provider"])
+        values["prompt_type"] = ImagePromptType(values["prompt_type"])
+        return ImageGenerationToolPreset(**values)
+
+    def load_execution_plan(
+        self,
+        batch_task_id: int,
+        *,
+        continue_existing: bool = False,
+    ) -> dict[str, Any]:
+        """在短会话中读取冻结批次快照、工具配置与待恢复历史 run，返回纯不可变执行计划。"""
+
+        del continue_existing
+        batch_task = self.get_generation_batch(batch_task_id)
+        if batch_task.status == GenerationTaskStatus.SUCCEEDED:
+            return {"skip_status": GenerationTaskStatus.SUCCEEDED, "batch_task_id": batch_task.id}
+
+        frozen_batch = deepcopy(batch_task.input_snapshot or {})
+        if not frozen_batch.get("pages"):
+            raise AppError(
+                code="image_generation.batch_recovery_unavailable",
+                status_code=409,
+                debug_message=f"Generation batch {batch_task_id} has no frozen input_snapshot.",
             )
-            batch_task = self.repository.update_generation_task(
-                task_id=batch_task.id,
-                status=final_status,
-            )
-            yield "done", {
-                "task_id": batch_task.id,
-                "status": batch_task.status.value,
-                "total": len(pages_to_generate),
-                "succeeded": succeeded,
-                "failed": failed,
-            }
-        except (GeneratorExit, asyncio.CancelledError):
-            # 不中断已提交的 Provider 请求；仅停止本 generator 后续提交。
-            self.repository.suspend_generation_task(batch_task.id)
-            raise
-        except Exception as exc:
-            self.repository.update_generation_task(
-                task_id=batch_task.id,
-                status=GenerationTaskStatus.FAILED,
-                error_message=str(exc),
-            )
-            raise
-        finally:
-            if existing_batch_task is None:
-                running_task_registry.unregister(
-                    RuntimeTaskType.GENERATION_TASK,
-                    batch_task.id,
+        if batch_task.tool_preset_id is None:
+            raise ValueError("ImageGenerationToolPreset is required for generation batch.")
+        preset = self._get_tool_preset(batch_task.tool_preset_id)
+        effective_preset = frozen_preset(
+            preset,
+            next(iter(frozen_batch["pages"].values()))["spec"],
+        )
+        self._ensure_generation_tool_ready(effective_preset)
+        detached_preset = self._detach_preset(effective_preset)
+
+        pages = self._ordered_frozen_pages(frozen_batch)
+        generation_repository = GenerationRepository(self.repository.session)
+        existing_runs = generation_repository.list_batch_runs(batch_task_id)
+        succeeded_keys = {
+            (run.page_id, run.candidate_index)
+            for run in existing_runs
+            if run.status == GenerationRunStatus.SUCCEEDED
+        }
+
+        page_plans: list[dict[str, Any]] = []
+        total_candidates_in_snapshot = 0
+        for page in pages:
+            saved_page = frozen_batch["pages"][str(page.id)]
+            spec_id = int(saved_page["image_spec_id"])
+            if self.repository.get_image_spec(spec_id) is None:
+                raise ValueError(
+                    f"ImageSpec not found for page {page.page_no}, prompt type "
+                    f"{detached_preset.prompt_type.value}."
                 )
+            prepared = prepare_renderer_spec(
+                deepcopy(saved_page["spec"]),
+                detached_preset,
+                store=self.store,
+            )
+            validate_renderer_spec(prepared, detached_preset, store=self.store)
+            all_seeds = [(int(index), int(seed)) for index, seed in saved_page["seeds"]]
+            total_candidates_in_snapshot += len(all_seeds)
+            remaining_seeds = [
+                (index, seed)
+                for index, seed in all_seeds
+                if (page.id, index) not in succeeded_keys
+            ]
+            if remaining_seeds:
+                page_plans.append(
+                    {
+                        "page_id": page.id,
+                        "page_no": page.page_no,
+                        "image_spec_id": spec_id,
+                        "spec": prepared,
+                        "seeds": remaining_seeds,
+                    }
+                )
+
+        unresolved_runs: list[dict[str, Any]] = []
+        for run in existing_runs:
+            if run.status == GenerationRunStatus.SUCCEEDED:
+                continue
+            if run.status == GenerationRunStatus.FAILED and (
+                not run.external_request_id
+                or run.error_code == "image_generation.comfyui_execution_failed"
+            ):
+                continue
+            unresolved_runs.append(
+                {
+                    "id": run.id,
+                    "page_id": run.page_id,
+                    "candidate_index": run.candidate_index,
+                    "seed": int(run.seed) if run.seed is not None else 0,
+                    "provider": run.provider,
+                    "status": run.status,
+                    "external_request_id": run.external_request_id,
+                    "error_code": run.error_code,
+                    "applied_spec": deepcopy(run.applied_spec or {}),
+                    "workflow": deepcopy(run.workflow) if run.workflow is not None else None,
+                    "workflow_hash": run.workflow_hash,
+                    "degradations": list(run.degradations or []),
+                    "seed_applied": bool(run.seed_applied),
+                    "has_images": bool(run.images),
+                }
+            )
+
+        return {
+            "skip_status": None,
+            "batch_task_id": batch_task.id,
+            "project_id": batch_task.project_id,
+            "script_task_id": batch_task.script_task_id,
+            "batch_size": batch_task.batch_size,
+            "seed_strategy": batch_task.seed_strategy or SeedStrategy.PER_PAGE,
+            "candidate_count": batch_task.candidate_count,
+            "detached_preset": detached_preset,
+            "comfy_client": self.comfy_client,
+            "pages": page_plans,
+            "already_completed_candidates": len(succeeded_keys),
+            "total_candidates": total_candidates_in_snapshot,
+            "succeeded_keys": succeeded_keys,
+            "unresolved_runs": unresolved_runs,
+        }
+
+    @staticmethod
+    async def inspect_batch_recoveries_async(
+        *,
+        unresolved_runs: list[dict[str, Any]],
+        succeeded_keys: set[tuple[int, int]],
+        detached_preset: ImageGenerationToolPreset,
+        default_comfy_client: ComfyUIClient,
+        store: ObjectStore,
+        cancel_token: asyncio.Event | None = None,
+    ) -> tuple[
+        dict[tuple[int, int], tuple[dict[str, Any], ComfyUIBackend, RendererSubmission]],
+        list[int],
+    ]:
+        """在无数据库会话状态下确认全部遗留外部请求状态；成功历史复用原 run 与外部 ID。"""
+
+        recoveries: dict[tuple[int, int], tuple[dict[str, Any], ComfyUIBackend, RendererSubmission]] = {}
+        confirmed_failed_run_ids: list[int] = []
+
+        for run in unresolved_runs:
+            if cancel_token is not None and cancel_token.is_set():
+                raise JobCancelledError("Image generation recovery inspection was cancelled")
+            if run["provider"] != ImageGenerationProvider.COMFYUI:
+                raise AppError("image_generation.batch_recovery_unsupported", status_code=409)
+            applied = deepcopy(run["applied_spec"] or {})
+            config = applied.get("renderer_config") or {}
+            external_request_id = run["external_request_id"]
+            if not external_request_id or not config.get("comfy_base_url"):
+                raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
+            frozen = frozen_preset(detached_preset, applied)
+            renderer = ComfyUIBackend(frozen, default_comfy_client, store=store)
+            try:
+                queue = await asyncio.to_thread(renderer.client.get_queue)
+                queued_ids = ComfyUIClient.queued_prompt_ids(queue)
+                if external_request_id in queued_ids:
+                    raise AppError("image_generation.batch_busy", status_code=409)
+                history = await asyncio.to_thread(renderer.client.get_history, external_request_id)
+                entry = history.get(external_request_id) if isinstance(history, dict) else None
+                execution_error = ComfyUIClient.extract_execution_error(history, external_request_id)
+            except AppError:
+                raise
+            except Exception as exc:
+                raise AppError("image_generation.batch_recovery_unavailable", status_code=409) from exc
+            if execution_error:
+                confirmed_failed_run_ids.append(int(run["id"]))
+                continue
+            status_obj = entry.get("status") if isinstance(entry, dict) else None
+            if (
+                not isinstance(status_obj, dict)
+                or status_obj.get("completed") is not True
+                or status_obj.get("status_str") != "success"
+                or not ComfyUIClient.extract_output_images(history, external_request_id)
+            ):
+                raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
+            key = (int(run["page_id"]), int(run["candidate_index"]))
+            if key in succeeded_keys:
+                continue
+            submission = RendererSubmission(
+                external_id=external_request_id,
+                applied_spec=applied,
+                workflow=deepcopy(run["workflow"]) if run["workflow"] is not None else None,
+                workflow_hash=run["workflow_hash"],
+                degradations=list(run["degradations"] or []),
+                seed_applied=bool(run["seed_applied"]),
+            )
+            previous = recoveries.get(key)
+            # 候选可能有多个历史尝试：成功历史优先于失败记录，已部分落图的 run 优先。
+            if previous is None or (bool(run["has_images"]), int(run["id"])) > (
+                bool(previous[0]["has_images"]),
+                int(previous[0]["id"]),
+            ):
+                recoveries[key] = (run, renderer, submission)
+
+        return recoveries, confirmed_failed_run_ids
+
+    def mark_confirmed_failed_runs(
+        self,
+        run_ids: list[int],
+        *,
+        commit: bool = False,
+    ) -> None:
+        """把经 Provider 历史确认失败的遗留 run 标记为 FAILED（仅落错误码）。"""
+
+        generation_repository = GenerationRepository(self.repository.session)
+        for run_id in run_ids:
+            generation_repository.update_run(
+                run_id=run_id,
+                status=GenerationRunStatus.FAILED,
+                error_code="image_generation.comfyui_execution_failed",
+                clear_error_message=True,
+                commit=False,
+            )
+        if commit:
+            self.repository.commit()
+
+    def create_page_task(
+        self,
+        *,
+        project_id: int,
+        script_task_id: int | None,
+        batch_task_id: int,
+        page_id: int,
+        tool_preset_id: int,
+        seed_strategy: SeedStrategy,
+        candidate_count: int,
+        batch_size: int,
+        commit: bool = False,
+    ) -> int:
+        page_task = self.repository.create_generation_task(
+            project_id=project_id,
+            page_id=page_id,
+            batch_size=batch_size,
+            status=GenerationTaskStatus.RUNNING,
+            script_task_id=script_task_id,
+            tool_preset_id=tool_preset_id,
+            parent_task_id=batch_task_id,
+            task_kind=GenerationTaskKind.PAGE,
+            seed_strategy=seed_strategy,
+            candidate_count=candidate_count,
+            commit=commit,
+        )
+        return page_task.id
+
+    def create_candidate_run(
+        self,
+        *,
+        page_task_id: int,
+        batch_task_id: int,
+        page_id: int,
+        image_spec_id: int,
+        detached_preset: ImageGenerationToolPreset,
+        candidate_index: int,
+        seed: int,
+        seed_strategy: SeedStrategy,
+        spec_payload: dict[str, Any],
+        commit: bool = False,
+    ) -> int:
+        generation_repository = GenerationRepository(self.repository.session)
+        spec_degradations = list(spec_payload.get("warnings") or [])
+        run = generation_repository.create_run(
+            generation_task_id=page_task_id,
+            batch_task_id=batch_task_id,
+            page_id=page_id,
+            image_spec_id=image_spec_id,
+            tool_preset_id=detached_preset.id,
+            provider=detached_preset.provider,
+            prompt_type=detached_preset.prompt_type,
+            candidate_index=candidate_index,
+            seed=seed,
+            seed_strategy=seed_strategy,
+            bindings=detached_preset.bindings or {"schema_version": 1, "bindings": []},
+            resolved_assets=self._resolved_assets(spec_payload),
+            degradations=spec_degradations,
+            applied_spec=spec_payload,
+            commit=commit,
+        )
+        return run.id
+
+    def record_candidate_submitted(
+        self,
+        *,
+        page_task_id: int,
+        run_id: int,
+        submission: RendererSubmission,
+        degradations: list[Any],
+        commit: bool = False,
+    ) -> None:
+        generation_repository = GenerationRepository(self.repository.session)
+        generation_repository.update_run(
+            run_id=run_id,
+            status=GenerationRunStatus.QUEUED,
+            external_request_id=submission.external_id,
+            seed_applied=submission.seed_applied,
+            workflow=submission.workflow,
+            workflow_hash=submission.workflow_hash,
+            degradations=degradations,
+            applied_spec=submission.applied_spec,
+            resolved_assets=self._resolved_assets(submission.applied_spec),
+            commit=False,
+        )
+        self.repository.update_generation_task(
+            task_id=page_task_id,
+            comfy_prompt_id=submission.external_id,
+            commit=False,
+        )
+        generation_repository.update_run(
+            run_id=run_id,
+            status=GenerationRunStatus.RUNNING,
+            commit=False,
+        )
+        if commit:
+            self.repository.commit()
+
+    def complete_candidate_artifacts(
+        self,
+        *,
+        run_id: int,
+        page_id: int,
+        page_no: int,
+        seed: int,
+        workflow_name: str,
+        submission: RendererSubmission,
+        artifacts: list[Any],
+        commit: bool = False,
+    ) -> list[dict[str, Any]]:
+        """校验并写入生成产物到对象存储，去重已落库产物，并把 run 推进到 SUCCEEDED。"""
+
+        if not artifacts:
+            raise ValueError(f"Renderer generated no images for page: {page_no}")
+        generation_repository = GenerationRepository(self.repository.session)
+        run = generation_repository.get_run(run_id)
+        if run is None:
+            raise ValueError(f"GenerationRun not found: {run_id}")
+        page = self.repository.get_comic_page(page_id)
+        if page is None:
+            raise ValueError(f"ComicPage not found: {page_id}")
+
+        ingest_service = ImageIngestService(self.repository.session, self.store)
+        payloads: list[dict[str, Any]] = []
+        for index, artifact in enumerate(artifacts, start=1):
+            existing_image = next(
+                (image for image in run.images if image.artifact_index == index),
+                None,
+            )
+            if existing_image is not None:
+                # 任务可能在 image 已提交而 run 尚未成功时中断，重入不重复建图。
+                if existing_image.sha256 != hashlib.sha256(artifact.content).hexdigest():
+                    raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
+                if existing_image.stored_object is None:
+                    raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
+                try:
+                    stored_bytes = self.store.read_bytes(existing_image.stored_object.key)
+                except ObjectStorageError as exc:
+                    raise AppError(
+                        "image_generation.batch_recovery_unavailable",
+                        status_code=409,
+                    ) from exc
+                if hashlib.sha256(stored_bytes).hexdigest() != existing_image.sha256:
+                    raise AppError("image_generation.batch_recovery_unavailable", status_code=409)
+                payloads.append(self._image_payload(existing_image, page))
+                continue
+
+            ingested = ingest_service.ingest(artifact.content)
+            image = generation_repository.add_image(
+                run_id=run.id,
+                page_id=page.id,
+                object_id=ingested.stored_object.id,
+                seed=seed,
+                workflow_name=workflow_name,
+                prompt=submission.applied_spec["prompt"]["positive"],
+                negative_prompt=submission.applied_spec["prompt"].get("negative", ""),
+                sha256=ingested.sha256,
+                width=ingested.width,
+                height=ingested.height,
+                artifact_index=index,
+                commit=False,
+            )
+            payloads.append(self._image_payload(image, page))
+
+        generation_repository.update_run(
+            run_id=run.id,
+            status=GenerationRunStatus.SUCCEEDED,
+            commit=False,
+        )
+        if commit:
+            self.repository.commit()
+        return payloads
+
+    def fail_candidate_run(
+        self,
+        run_id: int,
+        exc: Exception,
+        *,
+        commit: bool = False,
+    ) -> str:
+        """记录单次候选失败错误码（不落库原文/本地化文案）并返回稳定错误码。"""
+
+        error = app_error_from_exception(exc)
+        GenerationRepository(self.repository.session).update_run(
+            run_id=run_id,
+            status=GenerationRunStatus.FAILED,
+            error_code=error.code,
+            clear_error_message=True,
+            commit=commit,
+        )
+        return error.code
+
+    def complete_page_task(
+        self,
+        *,
+        page_task_id: int,
+        page_id: int,
+        commit: bool = False,
+    ) -> None:
+        self.repository.update_generation_task(
+            task_id=page_task_id,
+            status=GenerationTaskStatus.SUCCEEDED,
+            commit=False,
+        )
+        self.repository.mark_page_image_ready(page_id, commit=False)
+        if commit:
+            self.repository.commit()
+
+    def fail_page_task(
+        self,
+        *,
+        page_task_id: int,
+        error_code: str,
+        commit: bool = False,
+    ) -> None:
+        self.repository.update_generation_task(
+            task_id=page_task_id,
+            status=GenerationTaskStatus.FAILED,
+            error_code=error_code,
+            clear_error_message=True,
+            commit=commit,
+        )
+
+    def suspend_page_task(
+        self,
+        *,
+        page_task_id: int,
+        commit: bool = False,
+    ) -> None:
+        self.repository.update_generation_task(
+            task_id=page_task_id,
+            status=GenerationTaskStatus.SUSPENDED,
+            clear_error_code=True,
+            clear_error_message=True,
+            commit=commit,
+        )
+
+    def sync_task_status_from_job(
+        self,
+        batch_task_id: int,
+        *,
+        status: GenerationTaskStatus,
+        error_code: str | None = None,
+        previous_status: str | None = None,
+        commit: bool = False,
+    ) -> GenerationTask | None:
+        """由 JobHandler 生命周期钩子同步批次与遗留子任务状态，仅落库错误码。"""
+
+        batch = self.repository.get_generation_task(batch_task_id)
+        if batch is None:
+            return None
+        resolved_status = status
+        if status == GenerationTaskStatus.FAILED and error_code in RECOVERY_GUARD_ERROR_CODES:
+            # 恢复保护拒绝本次续跑时，保留批次原有的可续跑状态，不误判为新失败。
+            resolved_status = (
+                GenerationTaskStatus.FAILED
+                if previous_status == GenerationTaskStatus.FAILED.value
+                else GenerationTaskStatus.SUSPENDED
+            )
+        self.repository.update_generation_task(
+            task_id=batch_task_id,
+            status=resolved_status,
+            error_code=error_code if resolved_status != GenerationTaskStatus.SUCCEEDED else None,
+            clear_error_code=(
+                resolved_status in {GenerationTaskStatus.RUNNING, GenerationTaskStatus.SUCCEEDED}
+                or error_code is None
+            ),
+            clear_error_message=True,
+            commit=False,
+        )
+        if resolved_status in {GenerationTaskStatus.SUSPENDED, GenerationTaskStatus.FAILED}:
+            child_status = (
+                GenerationTaskStatus.SUSPENDED
+                if resolved_status == GenerationTaskStatus.SUSPENDED
+                else GenerationTaskStatus.FAILED
+            )
+            for child in self.repository.list_running_child_generation_tasks(batch_task_id):
+                self.repository.update_generation_task(
+                    task_id=child.id,
+                    status=child_status,
+                    error_code=error_code,
+                    clear_error_code=error_code is None,
+                    clear_error_message=True,
+                    commit=False,
+                )
+        if commit:
+            self.repository.commit()
+        return batch
+
+    def reconcile_interrupted_batch(
+        self,
+        batch_task_id: int,
+        *,
+        commit: bool = False,
+    ) -> GenerationTask | None:
+        """租约超时对账：把批次和运行中页子任务转为 SUSPENDED，保留未完成 run 供续跑恢复。"""
+
+        return self.sync_task_status_from_job(
+            batch_task_id,
+            status=GenerationTaskStatus.SUSPENDED,
+            error_code="image_generation.runtime_interrupted",
+            commit=commit,
+        )
 
     # Seed and provenance ---------------------------------------------
     def _structured_seed_pairs(
@@ -891,7 +1231,6 @@ class ImageGenerationService:
         pages: list[ComicPage],
         generation_repository: GenerationRepository,
         prompt_type: ImagePromptType,
-        generation_mode: GenerationMode,
         image_spec_ids_by_page: dict[int, int],
         candidates_per_page: int,
         seed_strategy: SeedStrategy,
@@ -905,7 +1244,6 @@ class ImageGenerationService:
             query = {
                 "page_id": page.id,
                 "prompt_type": prompt_type,
-                "generation_mode": generation_mode,
                 "image_spec_id": image_spec_ids_by_page[page.id],
             }
             if batch_task_id is not None:
@@ -973,12 +1311,6 @@ class ImageGenerationService:
         bindings: dict[str, Any] | None,
         comfy_base_url: str | None,
         workflow_json: str | None,
-        positive_node_id: str | None,
-        positive_input_name: str | None,
-        negative_node_id: str | None,
-        negative_input_name: str | None,
-        seed_node_id: str | None,
-        seed_input_name: str | None,
         api_base_url: str | None,
         endpoint_path: str | None,
         api_key: str | None,
@@ -994,66 +1326,23 @@ class ImageGenerationService:
         )
         if WorkflowCapability.TXT2IMG not in capability_model.features:
             raise ValueError("Workflow capabilities must include txt2img.")
-        if WorkflowCapability.LORA in capability_model.features:
-            raise ValueError(
-                "LoRA is configured inside the ComfyUI workflow, not as a tool capability."
-            )
         binding_payload = bindings or {"schema_version": 1, "bindings": []}
 
         if provider == ImageGenerationProvider.COMFYUI:
             workflow = self._normalize_workflow_json(
                 self._required_text(workflow_json, "Workflow JSON")
             )
-            if not binding_payload.get("bindings"):
-                positive_node = self._required_text(
-                    positive_node_id,
-                    "Positive node id",
-                )
-                positive_input = self._required_text(
-                    positive_input_name,
-                    "Positive input name",
-                )
-                legacy_bindings: list[dict[str, str]] = [
-                    {
-                        "source": "prompt.positive",
-                        "node_id": positive_node,
-                        "input_name": positive_input,
-                    }
-                ]
-                for source, node_id, input_name in (
-                    ("prompt.negative", negative_node_id, negative_input_name),
-                    ("render.seed", seed_node_id, seed_input_name),
-                ):
-                    if self._optional_text(node_id) and self._optional_text(input_name):
-                        legacy_bindings.append(
-                            {
-                                "source": source,
-                                "node_id": self._optional_text(node_id) or "",
-                                "input_name": self._optional_text(input_name) or "",
-                            }
-                        )
-                binding_payload = {"schema_version": 1, "bindings": legacy_bindings}
             binding_model = WorkflowBindings.model_validate(binding_payload)
             WorkflowCompiler().validate_configuration(
                 workflow=workflow,
                 capabilities=capability_model,
                 bindings=binding_model,
             )
-            by_source = {item.source: item for item in binding_model.bindings}
-            positive = by_source["prompt.positive"]
-            negative = by_source.get("prompt.negative")
-            seed = by_source.get("render.seed")
             return {
-                "capabilities_json": canonical_json(capability_model.model_dump(mode="json")),
-                "bindings_json": canonical_json(binding_model.model_dump(mode="json")),
+                "capabilities": capability_model.model_dump(mode="json"),
+                "bindings": binding_model.model_dump(mode="json"),
                 "comfy_base_url": self._optional_text(comfy_base_url),
-                "workflow_json": json.dumps(workflow, ensure_ascii=False),
-                "positive_node_id": positive.node_id,
-                "positive_input_name": positive.input_name,
-                "negative_node_id": negative.node_id if negative else None,
-                "negative_input_name": negative.input_name if negative else None,
-                "seed_node_id": seed.node_id if seed else None,
-                "seed_input_name": seed.input_name if seed else None,
+                "workflow": workflow,
                 "api_base_url": None,
                 "endpoint_path": None,
                 "api_key": None,
@@ -1062,7 +1351,7 @@ class ImageGenerationService:
                 "response_format": None,
                 "seed_field_name": None,
                 "negative_prompt_field_name": None,
-                "extra_body_json": None,
+                "extra_body": None,
             }
 
         if provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
@@ -1070,25 +1359,14 @@ class ImageGenerationService:
             reserved_fields = {"model", "prompt", "n", "size", "response_format", capability_model.reference_images.image_field_name}
             if len(custom_fields) != len(set(custom_fields)) or set(custom_fields).intersection(reserved_fields):
                 raise AppError("reference.input.configuration_invalid")
-            extra_json = None
+            extra_body = None
             if self._optional_text(extra_body_json):
-                extra_json = json.dumps(
-                    self._normalize_extra_body_json(extra_body_json or ""),
-                    ensure_ascii=False,
-                )
+                extra_body = self._normalize_extra_body_json(extra_body_json or "")
             return {
-                "capabilities_json": canonical_json(capability_model.model_dump(mode="json")),
-                "bindings_json": canonical_json(
-                    WorkflowBindings.model_validate(binding_payload).model_dump(mode="json")
-                ),
+                "capabilities": capability_model.model_dump(mode="json"),
+                "bindings": WorkflowBindings.model_validate(binding_payload).model_dump(mode="json"),
                 "comfy_base_url": None,
-                "workflow_json": None,
-                "positive_node_id": None,
-                "positive_input_name": None,
-                "negative_node_id": None,
-                "negative_input_name": None,
-                "seed_node_id": None,
-                "seed_input_name": None,
+                "workflow": None,
                 "api_base_url": self._required_text(api_base_url, "Image API base URL"),
                 "endpoint_path": self._optional_text(endpoint_path) or "/images/generations",
                 "api_key": self._optional_text(api_key),
@@ -1100,17 +1378,44 @@ class ImageGenerationService:
                 "negative_prompt_field_name": self._optional_text(
                     negative_prompt_field_name
                 ),
-                "extra_body_json": extra_json,
+                "extra_body": extra_body,
+            }
+        if provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT:
+            extra_body = None
+            if self._optional_text(extra_body_json):
+                extra_body = self._normalize_extra_body_json(extra_body_json or "")
+                if "contents" in extra_body:
+                    raise AppError("reference.input.configuration_invalid")
+            return {
+                "capabilities": capability_model.model_dump(mode="json"),
+                "bindings": WorkflowBindings.model_validate(binding_payload).model_dump(mode="json"),
+                "comfy_base_url": None,
+                "workflow": None,
+                "api_base_url": self._required_text(api_base_url, "Image API base URL"),
+                "endpoint_path": self._optional_text(endpoint_path) or "/models/{model}:generateContent",
+                "api_key": self._optional_text(api_key),
+                # 具体模型只属于 provider 工具，不进入项目、ImageSpec 或视觉资产。
+                "model": self._required_text(model, "Image API model"),
+                "size": self._optional_text(size) or "1024x1024",
+                "response_format": self._optional_text(response_format) or "b64_json",
+                "seed_field_name": self._optional_text(seed_field_name),
+                "negative_prompt_field_name": self._optional_text(
+                    negative_prompt_field_name
+                ),
+                "extra_body": extra_body,
             }
         raise ValueError(f"Unsupported image generation provider: {provider.value}")
 
     def _ensure_generation_tool_ready(self, preset: ImageGenerationToolPreset) -> None:
         if preset.provider == ImageGenerationProvider.COMFYUI:
-            if not preset.workflow_json:
+            if not isinstance(preset.workflow, dict) or not preset.workflow:
                 raise ValueError("Workflow JSON is required for ComfyUI image generation.")
-            # seed 可不绑定；preview 会记录降级，final 则由 WorkflowCompiler 拒绝。
+            # seed 可不绑定；未绑定时编译器会记录降级。
             return
-        if preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
+        if preset.provider in {
+            ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+            ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+        }:
             self._required_text(preset.api_base_url, "Image API base URL")
             self._required_text(preset.model, "Image API model")
             return
@@ -1158,7 +1463,7 @@ class ImageGenerationService:
         )
 
     def _get_page(self, page_id: int) -> ComicPage:
-        page = self.repository.session.get(ComicPage, page_id)
+        page = self.repository.get_comic_page(page_id)
         if page is None:
             raise ValueError(f"ComicPage not found: {page_id}")
         return page
@@ -1184,50 +1489,15 @@ class ImageGenerationService:
         return payload
 
     @staticmethod
-    def _image_metadata(content: bytes) -> tuple[str, int | None, int | None]:
-        digest = hashlib.sha256(content).hexdigest()
-        try:
-            with Image.open(BytesIO(content)) as image:
-                width, height = image.size
-        except Exception:  # noqa: BLE001 - 文件仍可保存，尺寸只是可选溯源
-            return digest, None, None
-        return digest, width, height
-
-    def _save_image_file(
-        self,
-        *,
-        project_id: int,
-        page_no: int,
-        request_id: str,
-        index: int,
-        filename: str,
-        content: bytes,
-    ) -> Path:
-        suffix = Path(filename).suffix or ".png"
-        directory = self.output_dir / f"project_{project_id}" / f"page_{page_no}"
-        directory.mkdir(parents=True, exist_ok=True)
-        safe_id = "".join(
-            char if char.isalnum() or char in "-_." else "_" for char in request_id
-        )
-        local_path = directory / f"{safe_id}_{index}{suffix}"
-        local_path.write_bytes(content)
-        return local_path
-
-    def _is_suspended(self, task_id: int) -> bool:
-        return (
-            self.repository.get_generation_task_status(task_id)
-            == GenerationTaskStatus.SUSPENDED
-        )
-
-    @staticmethod
     def _image_payload(image: ComicImage, page: ComicPage) -> dict[str, Any]:
         return {
             "id": image.id,
             "page_id": image.page_id,
             "generation_run_id": image.generation_run_id,
+            "artifact_index": image.artifact_index,
             "page_no": page.page_no,
-            "image_url": f"/api/image-generation/images/{image.id}/file",
-            "local_path": image.local_path,
+            "object_id": image.object_id,
+            "object_url": object_url(image.object_id) or "",
             "seed": image.seed,
             "workflow_name": image.workflow_name,
             "prompt": image.prompt,

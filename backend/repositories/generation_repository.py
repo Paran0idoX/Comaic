@@ -1,3 +1,6 @@
+from copy import deepcopy
+from typing import Any
+
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -6,10 +9,8 @@ from backend.models.comic import (
     GenerationRun,
     ImageGenerationToolPreset,
     ImageSpec,
-    VisualStateSnapshot,
 )
 from backend.models.enums import (
-    GenerationMode,
     GenerationRunStatus,
     ImageGenerationProvider,
     ImagePromptType,
@@ -32,21 +33,14 @@ class GenerationRepository:
         *,
         page_id: int,
         prompt_type: ImagePromptType,
-        generation_mode: GenerationMode,
     ) -> ImageSpec | None:
         statement = select(ImageSpec).where(
             ImageSpec.page_id == page_id,
-            ImageSpec.generation_mode == generation_mode,
+            ImageSpec.prompt_type == prompt_type,
         )
-        statement = statement.where(ImageSpec.prompt_type == prompt_type)
         return self.session.scalar(
             statement
-            .options(
-                selectinload(ImageSpec.snapshot).selectinload(
-                    VisualStateSnapshot.compilation
-                ),
-                selectinload(ImageSpec.shot_plan),
-            )
+            .options(selectinload(ImageSpec.shot_plan))
             .order_by(ImageSpec.id.desc())
             .limit(1)
         )
@@ -64,11 +58,11 @@ class GenerationRepository:
         candidate_index: int,
         seed: int,
         seed_strategy: SeedStrategy,
-        generation_mode: GenerationMode,
-        bindings_json: str,
-        resolved_assets_json: str,
-        degradation_json: str,
-        applied_spec_json: str,
+        bindings: dict[str, Any],
+        resolved_assets: list[Any],
+        degradations: list[Any],
+        applied_spec: dict[str, Any],
+        commit: bool = True,
     ) -> GenerationRun:
         run = GenerationRun(
             generation_task_id=generation_task_id,
@@ -81,16 +75,18 @@ class GenerationRepository:
             candidate_index=candidate_index,
             seed=seed,
             seed_strategy=seed_strategy,
-            generation_mode=generation_mode,
             status=GenerationRunStatus.PENDING,
-            bindings_json=bindings_json,
-            resolved_assets_json=resolved_assets_json,
-            degradation_json=degradation_json,
-            applied_spec_json=applied_spec_json,
+            bindings=deepcopy(bindings),
+            resolved_assets=deepcopy(resolved_assets),
+            degradations=deepcopy(degradations),
+            applied_spec=deepcopy(applied_spec),
         )
         self.session.add(run)
-        self.session.commit()
-        self.session.refresh(run)
+        if commit:
+            self.session.commit()
+            self.session.refresh(run)
+        else:
+            self.session.flush()
         return run
 
     def update_run(
@@ -100,13 +96,15 @@ class GenerationRepository:
         status: GenerationRunStatus | None = None,
         external_request_id: str | None = None,
         seed_applied: bool | None = None,
-        workflow_json: str | None = None,
+        workflow: dict[str, Any] | None = None,
         workflow_hash: str | None = None,
-        degradation_json: str | None = None,
-        applied_spec_json: str | None = None,
-        resolved_assets_json: str | None = None,
+        degradations: list[Any] | None = None,
+        applied_spec: dict[str, Any] | None = None,
+        resolved_assets: list[Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
+        clear_error_message: bool = False,
+        commit: bool = True,
     ) -> GenerationRun:
         run = self.session.get(GenerationRun, run_id)
         if run is None:
@@ -121,20 +119,25 @@ class GenerationRepository:
             "status": status,
             "external_request_id": external_request_id,
             "seed_applied": seed_applied,
-            "workflow_json": workflow_json,
+            "workflow": deepcopy(workflow) if workflow is not None else None,
             "workflow_hash": workflow_hash,
-            "degradation_json": degradation_json,
-            "applied_spec_json": applied_spec_json,
-            "resolved_assets_json": resolved_assets_json,
+            "degradations": deepcopy(degradations) if degradations is not None else None,
+            "applied_spec": deepcopy(applied_spec) if applied_spec is not None else None,
+            "resolved_assets": deepcopy(resolved_assets) if resolved_assets is not None else None,
             "error_code": error_code,
             "error_message": error_message,
         }.items():
             if value is not None:
                 setattr(run, field_name, value)
+        if clear_error_message:
+            run.error_message = None
         if status in {GenerationRunStatus.SUCCEEDED, GenerationRunStatus.FAILED}:
             run.finished_at = utc_now()
-        self.session.commit()
-        self.session.refresh(run)
+        if commit:
+            self.session.commit()
+            self.session.refresh(run)
+        else:
+            self.session.flush()
         return run
 
     def add_image(
@@ -142,7 +145,7 @@ class GenerationRepository:
         *,
         run_id: int,
         page_id: int,
-        local_path: str,
+        object_id: int,
         seed: int,
         workflow_name: str,
         prompt: str,
@@ -151,12 +154,13 @@ class GenerationRepository:
         width: int | None,
         height: int | None,
         artifact_index: int = 1,
+        commit: bool = True,
     ) -> ComicImage:
         image = ComicImage(
             generation_run_id=run_id,
             artifact_index=artifact_index,
             page_id=page_id,
-            local_path=local_path,
+            object_id=object_id,
             seed=seed,
             workflow_name=workflow_name,
             prompt=prompt,
@@ -166,8 +170,11 @@ class GenerationRepository:
             height=height,
         )
         self.session.add(image)
-        self.session.commit()
-        self.session.refresh(image)
+        if commit:
+            self.session.commit()
+            self.session.refresh(image)
+        else:
+            self.session.flush()
         return image
 
     def get_run(self, run_id: int) -> GenerationRun | None:
@@ -175,7 +182,7 @@ class GenerationRepository:
             select(GenerationRun)
             .where(GenerationRun.id == run_id)
             .options(
-                selectinload(GenerationRun.images),
+                selectinload(GenerationRun.images).selectinload(ComicImage.stored_object),
                 selectinload(GenerationRun.image_spec),
                 selectinload(GenerationRun.tool_preset),
             )
@@ -186,14 +193,12 @@ class GenerationRepository:
         *,
         page_id: int,
         prompt_type: ImagePromptType,
-        generation_mode: GenerationMode,
         image_spec_id: int,
         batch_task_id: int | None = None,
     ) -> list[GenerationRun]:
         statement = select(GenerationRun).where(
             GenerationRun.page_id == page_id,
             GenerationRun.prompt_type == prompt_type,
-            GenerationRun.generation_mode == generation_mode,
             GenerationRun.image_spec_id == image_spec_id,
             GenerationRun.status == GenerationRunStatus.SUCCEEDED,
         )
@@ -205,6 +210,27 @@ class GenerationRepository:
             )
         )
 
+    def latest_run_for_page(
+        self,
+        *,
+        page_id: int,
+        image_spec_id: int | None = None,
+        prompt_type: ImagePromptType | None = None,
+    ) -> GenerationRun | None:
+        """读取页面最近一次出图运行，优先匹配已成功记录以展示实际传入参考图。"""
+
+        statement = select(GenerationRun).where(GenerationRun.page_id == page_id)
+        if image_spec_id is not None:
+            statement = statement.where(GenerationRun.image_spec_id == image_spec_id)
+        elif prompt_type is not None:
+            statement = statement.where(GenerationRun.prompt_type == prompt_type)
+        return self.session.scalar(
+            statement.order_by(
+                case((GenerationRun.status == GenerationRunStatus.SUCCEEDED, 0), else_=1),
+                GenerationRun.id.desc(),
+            ).limit(1)
+        )
+
     def list_batch_runs(self, batch_task_id: int) -> list[GenerationRun]:
         """读取一个明确批次中的全部候选运行，不混入其它生成历史。"""
 
@@ -212,7 +238,7 @@ class GenerationRepository:
             self.session.scalars(
                 select(GenerationRun)
                 .where(GenerationRun.batch_task_id == batch_task_id)
-                .options(selectinload(GenerationRun.images))
+                .options(selectinload(GenerationRun.images).selectinload(ComicImage.stored_object))
                 .order_by(
                     GenerationRun.candidate_index,
                     GenerationRun.page_id,

@@ -2,28 +2,49 @@
 
 import asyncio
 from collections import Counter
-from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
-from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from backend.agents.script_supervisor_agent import (
-    JEV_REVIEW_CONCURRENCY, LLM_REVIEW_CONCURRENCY, ScriptSupervisorAgent,
+    JEV_REVIEW_CONCURRENCY,
+    LLM_REVIEW_CONCURRENCY,
+    ScriptSupervisorAgent,
 )
 from backend.decision_clients.models import JevConfigInput
 from backend.i18n.errors import AppError
-from backend.models.comic import ScriptSection
-from backend.models.enums import PageScriptReviewStatus, ScriptGenerationMode, ScriptGenerationTaskStatus, ScriptSectionStatus
+from backend.models.comic import (
+    ComicPage,
+    ComicProject,
+    ConversationSession,
+    OutlineVersion,
+    ScriptCharacter,
+    ScriptGenerationTask,
+    ScriptScene,
+    ScriptSection,
+)
+from backend.models.enums import (
+    JobStatus,
+    OutlineVersionStatus,
+    PageScriptReviewStatus,
+    ScriptGenerationMode,
+    ScriptGenerationTaskStatus,
+    ScriptSectionStatus,
+)
 from backend.repositories.comic_repository import ComicRepository
-from backend.services.script_service import ScriptService, SectionGenerationError
-from backend.services.task_runtime import running_task_registry
-from backend.services.visual_bible_service import VisualBibleDraftSummary
+from backend.services.script_service import (
+    ScriptConcurrency,
+    ScriptService,
+    SectionGenerationWork,
+    SectionSnapshot,
+)
+from backend.tests.job_test_helpers import run_script_generation_job, run_script_review_job
 from backend.tests.script_review_mock import assessment_page
 from backend.tests.test_jev_supervisor import Decision, ENABLED, pages_context
-from backend.tests.test_script_review_service import ReviewRepository, _page, _service
-from backend.tests.test_page_visual_context import context_service
+from backend.tests.test_page_visual_context import context_service  # noqa: F401 - pytest fixture
 from backend.utils.script_review_rule_loader import default_script_review_rules
 
 
@@ -78,6 +99,183 @@ async def finish_or_cancel(task):
     await asyncio.gather(task, return_exceptions=True)
 
 
+def _seed_locked_task(
+    session,
+    *,
+    sizes: list[int],
+    limit: int,
+    status: ScriptGenerationTaskStatus = ScriptGenerationTaskStatus.SUSPENDED,
+    seed_pages: bool = False,
+):
+    """在真实 SQLite 会话中构造已锁定分段计划的脚本任务，用于真实 Handler 并发回归。"""
+
+    repository = ComicRepository(session)
+    repository.update_app_settings(script_section_max_concurrency=limit)
+
+    project = ComicProject(title="并发测试项目")
+    session.add(project)
+    session.flush()
+    outline_session = ConversationSession(
+        project_id=project.id,
+        thread_id=f"concurrency-thread-{project.id}-{uuid4().hex[:8]}",
+    )
+    session.add(outline_session)
+    session.flush()
+    outline = OutlineVersion(
+        session_id=outline_session.id,
+        project_id=project.id,
+        version_no=1,
+        content="合成大纲",
+        status=OutlineVersionStatus.ACTIVE,
+        confirmed_at=datetime.now(timezone.utc),
+    )
+    session.add(outline)
+    session.flush()
+
+    total_pages = sum(sizes)
+    context = pages_context(total_pages)
+    scene_def = deepcopy(context["section_scenes"][0])
+    char_def = deepcopy(context["section_characters"][0])
+
+    section_plan = []
+    start = 1
+    for number, size in enumerate(sizes, start=1):
+        end = start + size - 1
+        section_plan.append(
+            {
+                "section_no": number,
+                "page_start": start,
+                "page_end": end,
+                "title": "合成分段",
+                "description": "合成剧情",
+                "scenes": [deepcopy(scene_def)],
+                "characters": [deepcopy(char_def)],
+                "page_plan": [
+                    {
+                        "page_no": pno,
+                        "scene_key": scene_def["scene_key"],
+                        "beat": f"第 {pno} 页核心剧情",
+                    }
+                    for pno in range(start, end + 1)
+                ],
+            }
+        )
+        start = end + 1
+
+    task = ScriptGenerationTask(
+        project_id=project.id,
+        outline_version_id=outline.id,
+        mode=ScriptGenerationMode.BATCH,
+        status=status,
+        total_pages=total_pages,
+        section_plan=section_plan,
+    )
+    session.add(task)
+    session.flush()
+
+    scene = ScriptScene(
+        task_id=task.id,
+        scene_key=scene_def["scene_key"],
+        name=scene_def["name"],
+        environment_details=scene_def["environment_details"],
+    )
+    session.add(scene)
+    session.flush()
+
+    sections: list[ScriptSection] = []
+    pages: list[ComicPage] = []
+    for item in section_plan:
+        sec = ScriptSection(
+            task_id=task.id,
+            section_no=item["section_no"],
+            page_start=item["page_start"],
+            page_end=item["page_end"],
+            title=item["title"],
+            description=item["description"],
+            status=(
+                ScriptSectionStatus.COMPLETED
+                if status == ScriptGenerationTaskStatus.SUCCEEDED
+                else ScriptSectionStatus.GENERATING
+            ),
+        )
+        session.add(sec)
+        session.flush()
+        sections.append(sec)
+
+        char = ScriptCharacter(
+            section_id=sec.id,
+            character_key=char_def["character_key"],
+            name=char_def["name"],
+            section_role=char_def.get("section_role", "出场角色"),
+        )
+        session.add(char)
+        session.flush()
+
+        if seed_pages:
+            sample = context["pages"][0]
+            for pno in range(sec.page_start, sec.page_end + 1):
+                page = ComicPage(
+                    project_id=project.id,
+                    section_id=sec.id,
+                    scene_id=scene.id,
+                    page_no=pno,
+                    summary=sample["summary"],
+                    characters=sample["characters"],
+                    clothing=sample["clothing"],
+                    scene=sample["scene"],
+                    composition=sample["composition"],
+                    character_action=sample["character_action"],
+                    dialogue=sample["dialogue"],
+                    scene_conditions=deepcopy(sample["scene_conditions"]),
+                    script_review_status=PageScriptReviewStatus.UNREVIEWED,
+                )
+                page.visual_characters = [char]
+                session.add(page)
+                session.flush()
+                pages.append(page)
+
+    session.commit()
+    return repository, ScriptService(repository), task, sections, pages, context
+
+
+def _patch_generation_agents(monkeypatch, context, *, generate=None, review=None):
+    class Writer:
+        async def generate_page(self, **kwargs):
+            if generate is not None:
+                await generate(**kwargs)
+            page = deepcopy(context["pages"][0])
+            page["section_no"] = kwargs["current_section"]["section_no"]
+            page["page_no"] = kwargs["target_page_no"]
+            page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
+            return [page]
+
+    def supervisor(**kwargs):
+        kwargs = dict(kwargs)
+        kwargs["jev_config"] = JevConfigInput()
+        agent = ScriptSupervisorAgent(llm=object(), **kwargs)
+
+        async def llm(*, pages, readonly_pages, **review_context):
+            assert len(pages) == 1 and not readonly_pages
+            page = pages[0]
+            passed = await review(page=page, **review_context) if review is not None else True
+            return {
+                "reviews": [
+                    {
+                        "page_no": page["page_no"],
+                        "passed": passed,
+                        "summary": "合成审查",
+                        "revision_suggestions": [] if passed else ["修订本页"],
+                    }
+                ]
+            }
+
+        agent._review_with_llm = llm
+        return agent
+
+    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: Writer())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", supervisor)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind,limit", [("jev", JEV_REVIEW_CONCURRENCY), ("llm", LLM_REVIEW_CONCURRENCY)])
 async def test_request_limits_are_shared_across_supervisors(kind, limit):
@@ -91,10 +289,13 @@ async def test_request_limits_are_shared_across_supervisors(kind, limit):
             return await super().evaluate(state, questions)
 
     agents = [
-        ScriptSupervisorAgent(llm=object(), rules_snapshot=default_script_review_rules(),
-                              jev_config=ENABLED if kind == "jev" else JevConfigInput(),
-                              decision_client=SlowDecision(),
-                              **({"decision_slots": slots} if kind == "jev" else {"llm_slots": slots}))
+        ScriptSupervisorAgent(
+            llm=object(),
+            rules_snapshot=default_script_review_rules(),
+            jev_config=ENABLED if kind == "jev" else JevConfigInput(),
+            decision_client=SlowDecision(),
+            **({"decision_slots": slots} if kind == "jev" else {"llm_slots": slots}),
+        )
         for _ in range(2)
     ]
     count = 8 if kind == "jev" else 90
@@ -142,11 +343,16 @@ async def test_page_fallback_does_not_wait_for_other_jev_pages_and_llm_initializ
 
     model.ainvoke = invoke
     created = []
-    monkeypatch.setattr("backend.agents.script_supervisor_agent.create_structured_agent",
-                        lambda **kwargs: created.append(kwargs) or model)
-    agent = ScriptSupervisorAgent(llm=object(), jev_config=ENABLED,
-                                  rules_snapshot=default_script_review_rules(),
-                                  decision_client=MixedDecision(probabilities={1: 0.1, 2: 0.1}))
+    monkeypatch.setattr(
+        "backend.agents.script_supervisor_agent.create_structured_agent",
+        lambda **kwargs: created.append(kwargs) or model,
+    )
+    agent = ScriptSupervisorAgent(
+        llm=object(),
+        jev_config=ENABLED,
+        rules_snapshot=default_script_review_rules(),
+        decision_client=MixedDecision(probabilities={1: 0.1, 2: 0.1}),
+    )
     task = asyncio.create_task(agent.review_section_pages(**pages_context(2)))
     try:
         await asyncio.wait_for(waiting.wait(), 5)
@@ -173,9 +379,13 @@ async def test_cancellation_closes_running_and_queued_requests(kind):
             await probe.call()
             return await super().evaluate(state, questions)
 
-    agent = ScriptSupervisorAgent(llm=object(), jev_config=ENABLED if kind == "jev" else JevConfigInput(),
-                                  decision_client=SlowDecision(), rules_snapshot=default_script_review_rules(),
-                                  **({"decision_slots": slots} if kind == "jev" else {"llm_slots": slots}))
+    agent = ScriptSupervisorAgent(
+        llm=object(),
+        jev_config=ENABLED if kind == "jev" else JevConfigInput(),
+        decision_client=SlowDecision(),
+        rules_snapshot=default_script_review_rules(),
+        **({"decision_slots": slots} if kind == "jev" else {"llm_slots": slots}),
+    )
     agent._agent = PageModel(probe if kind == "llm" else None)
     task = asyncio.create_task(agent.review_section_pages(**pages_context(5)))
     await asyncio.wait_for(probe.ready.wait(), 5)
@@ -187,8 +397,11 @@ async def test_cancellation_closes_running_and_queued_requests(kind):
 
 def test_review_fingerprint_ignores_runtime_fields_and_tracks_all_review_inputs():
     context = pages_context(2)
-    agent = ScriptSupervisorAgent(llm=object(), jev_config=JevConfigInput(),
-                                  rules_snapshot=default_script_review_rules())
+    agent = ScriptSupervisorAgent(
+        llm=object(),
+        jev_config=JevConfigInput(),
+        rules_snapshot=default_script_review_rules(),
+    )
     page = context.pop("pages")[0]
     baseline = agent.review_input_fingerprint(page=page, **context)
     context["current_section"].update(status="failed", locked_at="ignored")
@@ -216,159 +429,14 @@ def test_review_fingerprint_ignores_runtime_fields_and_tracks_all_review_inputs(
         agent.prompt = original_prompt
 
 
-class GenerationRepository:
-    """模拟数据库状态，实际调度、队列和页面状态转换均使用生产 Service。"""
-
-    def __init__(self, sizes, limit):
-        self.settings = SimpleNamespace(script_section_max_concurrency=limit)
-        self.task = SimpleNamespace(id=1, project_id=1, outline_version_id=2, total_pages=sum(sizes),
-                                    status=ScriptGenerationTaskStatus.RUNNING)
-        self.sections = []
-        start = 1
-        for number, size in enumerate(sizes, 1):
-            self.sections.append(ScriptSection(
-                id=number, task_id=1, section_no=number, page_start=start, page_end=start + size - 1,
-                title="合成分段", description="合成剧情", status=ScriptSectionStatus.GENERATING,
-            ))
-            start += size
-        self.pages = {}
-
-    def get_app_settings(self):
-        return self.settings
-
-    def get_script_task_status(self, _task_id):
-        return self.task.status
-
-    def list_script_sections(self, _task_id):
-        return self.sections
-
-    def list_script_task_pages(self, _task_id):
-        return sorted(self.pages.values(), key=lambda page: page.page_no)
-
-    def list_script_section_passed_page_nos(self, section_id):
-        return {page.page_no for page in self.pages.values()
-                if page.section_id == section_id and page.script_review_status == PageScriptReviewStatus.PASSED}
-
-    def list_script_section_unpassed_page_nos(self, section_id):
-        section = self.sections[section_id - 1]
-        passed = self.list_script_section_passed_page_nos(section_id)
-        return [number for number in range(section.page_start, section.page_end + 1) if number not in passed]
-
-    def is_script_section_completed(self, section_id):
-        return not self.list_script_section_unpassed_page_nos(section_id)
-
-    def update_script_section_status(self, *, section_id, status, error_message=None):
-        section = self.sections[section_id - 1]
-        section.status, section.error_message = status, error_message
-        return section
-
-    def reset_script_section_for_generation(self, section_id):
-        return self.update_script_section_status(section_id=section_id, status=ScriptSectionStatus.GENERATING)
-
-    def get_script_section_page(self, *, section_id, page_no):
-        return self.pages.get((section_id, page_no))
-
-    def get_script_section_by_no(self, *, task_id, section_no):
-        return self.sections[section_no - 1]
-
-    def update_page_script_review_status(self, *, page_id, status, error_message=None):
-        page = next(page for page in self.pages.values() if page.id == page_id)
-        page.script_review_status, page.script_review_error = status, error_message
-        return page
-
-    def mark_section_pages_review_failed(self, *, section_id, page_nos, error_message, **kwargs):
-        pages = []
-        for number in page_nos:
-            key = (section_id, number)
-            if key not in self.pages:
-                self.pages[key] = SimpleNamespace(id=number, page_no=number, section_id=section_id, summary="")
-            page = self.pages[key]
-            page.script_review_status, page.script_review_error = PageScriptReviewStatus.FAILED, error_message
-            pages.append(page)
-        return pages
-
-
-def generation_service(monkeypatch, sizes, limit, *, generate=None, review=None):
-    repository = GenerationRepository(sizes, limit)
-    service = ScriptService(repository)
-    context = pages_context(sum(sizes))
-    visual = {"scenes": context["section_scenes"], "characters": context["section_characters"],
-              "page_plan": context["current_section"]["page_plan"]}
-    service._section_visual_context = lambda **kwargs: visual
-    service._build_previous_sections_context = lambda **kwargs: {}
-    service._visual_settings_for_section = lambda **kwargs: {}
-    service._section_to_payload = lambda section: {
-        "id": section.id, "section_no": section.section_no, "page_start": section.page_start,
-        "page_end": section.page_end, "title": section.title, "description": section.description,
-        "status": section.status.value,
-    }
-    service._page_to_payload = lambda page: {
-        "id": page.id, "page_no": page.page_no, "section_id": page.section_id,
-        "script_review_status": page.script_review_status.value,
-    }
-
-    def save(*, section, pages, script_review_status, **kwargs):
-        saved = []
-        for payload in pages:
-            key = (section.id, payload["page_no"])
-            page = repository.pages.setdefault(key, SimpleNamespace(
-                id=payload["page_no"], section_id=section.id, page_no=payload["page_no"]))
-            page.summary = payload["summary"]
-            page.script_review_status = script_review_status
-            saved.append(page)
-        return saved
-
-    service._save_section_pages = save
-
-    async def generate_payload(**kwargs):
-        if generate is not None:
-            await generate(**kwargs)
-        page = deepcopy(context["pages"][0])
-        page["page_no"] = kwargs["page_no"]
-        page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
-        return False, page, []
-
-    service._generate_page_payload = generate_payload
-    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: object())
-
-    def supervisor(**kwargs):
-        agent = ScriptSupervisorAgent(llm=object(), jev_config=JevConfigInput(), **kwargs)
-
-        async def llm(*, pages, readonly_pages, **review_context):
-            assert len(pages) == 1 and not readonly_pages
-            page = pages[0]
-            passed = await review(page=page, **review_context) if review is not None else True
-            return {"reviews": [{
-                "page_no": page["page_no"], "passed": passed, "summary": "合成审查",
-                "revision_suggestions": [] if passed else ["修订本页"],
-            }]}
-
-        agent._review_with_llm = llm
-        return agent
-
-    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", supervisor)
-    return service, repository, visual, context
-
-
-async def consume(service, repository, events=None):
-    events = events if events is not None else []
-    async for event in service._stream_concurrent_sections(
-        task=repository.task, outline_version=SimpleNamespace(id=2, content="合成大纲"),
-        persisted_sections=repository.sections, outline_characters=[],
-        user_requirement="", rules_snapshot=default_script_review_rules(),
-    ):
-        events.append(event)
-    return events
-
-
 @pytest.mark.asyncio
-async def test_generation_slot_is_released_while_section_review_is_blocked(monkeypatch):
+async def test_generation_slot_is_released_while_section_review_is_blocked(db_session, monkeypatch):
     entered = asyncio.Event()
     next_draft = asyncio.Event()
     release = asyncio.Event()
 
     async def generate(**kwargs):
-        if kwargs["section"].section_no == 2:
+        if kwargs["current_section"]["section_no"] == 2:
             next_draft.set()
 
     async def review(**kwargs):
@@ -376,23 +444,31 @@ async def test_generation_slot_is_released_while_section_review_is_blocked(monke
         await release.wait()
         return True
 
-    service, repository, _visual, _context = generation_service(monkeypatch, [1, 1], 1,
-                                                               generate=generate, review=review)
-    task = asyncio.create_task(consume(service, repository))
+    repository, service, task_obj, _sections, _pages, context = _seed_locked_task(
+        db_session, sizes=[1, 1], limit=1
+    )
+    _patch_generation_agents(monkeypatch, context, generate=generate, review=review)
+    _task, job = service.submit_continue_script_task(task_id=task_obj.id)
+
+    run_task = asyncio.create_task(run_script_generation_job(db_session, job.id))
     try:
         await asyncio.wait_for(entered.wait(), 5)
         await asyncio.wait_for(next_draft.wait(), 5)
-        assert not task.done()
+        assert not run_task.done()
         release.set()
-        await asyncio.wait_for(task, 5)
-        assert all(section.status == ScriptSectionStatus.COMPLETED for section in repository.sections)
+        final_job, _events = await asyncio.wait_for(run_task, 5)
+        assert final_job.status == JobStatus.SUCCEEDED
+        assert all(
+            sec.status == ScriptSectionStatus.COMPLETED
+            for sec in repository.list_script_sections(task_obj.id)
+        )
     finally:
         release.set()
-        await finish_or_cancel(task)
+        await finish_or_cancel(run_task)
 
 
 @pytest.mark.asyncio
-async def test_generation_and_review_limits_are_independent_and_frozen(monkeypatch):
+async def test_generation_and_review_limits_are_independent_and_frozen(db_session, monkeypatch):
     generation, supervision = Probe(2), Probe(2)
 
     async def generate(**kwargs):
@@ -402,94 +478,235 @@ async def test_generation_and_review_limits_are_independent_and_frozen(monkeypat
         await supervision.call()
         return True
 
-    service, repository, _visual, _context = generation_service(monkeypatch, [1] * 4, 2,
-                                                               generate=generate, review=review)
-    task = asyncio.create_task(consume(service, repository))
+    repository, service, task_obj, _sections, _pages, context = _seed_locked_task(
+        db_session, sizes=[1] * 4, limit=2
+    )
+    _patch_generation_agents(monkeypatch, context, generate=generate, review=review)
+    _task, job = service.submit_continue_script_task(task_id=task_obj.id)
+
+    run_task = asyncio.create_task(run_script_generation_job(db_session, job.id))
     try:
         await asyncio.wait_for(generation.ready.wait(), 5)
-        repository.settings.script_section_max_concurrency = 1
+        # 运行期间修改全局并发配置不应影响本次已冻结快照。
+        repository.update_app_settings(script_section_max_concurrency=1)
         generation.release.set()
         await asyncio.wait_for(supervision.ready.wait(), 5)
         assert generation.peak == supervision.peak == 2
         supervision.release.set()
-        await asyncio.wait_for(task, 5)
+        final_job, _events = await asyncio.wait_for(run_task, 5)
+        assert final_job.status == JobStatus.SUCCEEDED
         assert generation.active == supervision.active == 0
     finally:
         generation.release.set()
         supervision.release.set()
-        await finish_or_cancel(task)
+        await finish_or_cancel(run_task)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change_context", [False, True])
-async def test_revisions_reuse_unchanged_passed_pages_and_recheck_changed_inputs(monkeypatch, change_context):
+async def test_revisions_reuse_unchanged_passed_pages_and_recheck_changed_inputs(change_context):
     reviewed = Counter()
     written = []
     recent = []
+    context = pages_context(3)
+    visual = {
+        "scenes": deepcopy(context["section_scenes"]),
+        "characters": deepcopy(context["section_characters"]),
+        "page_plan": deepcopy(context["current_section"]["page_plan"]),
+    }
 
-    async def review(*, page, **kwargs):
+    class Writer:
+        async def generate_page(self, **kwargs):
+            written.append(kwargs["target_page_no"])
+            recent.append(
+                (
+                    kwargs["target_page_no"],
+                    kwargs["is_revision"],
+                    [page["page_no"] for page in kwargs["current_pages"]],
+                )
+            )
+            if change_context and kwargs["is_revision"]:
+                visual["scenes"][0]["environment_details"] += "；合成新布局"
+            page = deepcopy(context["pages"][0])
+            page["section_no"] = 1
+            page["page_no"] = kwargs["target_page_no"]
+            page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
+            return [page]
+
+    supervisor = ScriptSupervisorAgent(
+        llm=object(),
+        jev_config=JevConfigInput(),
+        rules_snapshot=default_script_review_rules(),
+    )
+
+    async def llm(*, pages, readonly_pages, **review_context):
+        assert len(pages) == 1 and not readonly_pages
+        page = pages[0]
         reviewed[page["page_no"]] += 1
-        return page["page_no"] != 2 or reviewed[2] > 1
+        passed = page["page_no"] != 2 or reviewed[2] > 1
+        return {
+            "reviews": [
+                {
+                    "page_no": page["page_no"],
+                    "passed": passed,
+                    "summary": "合成审查",
+                    "revision_suggestions": [] if passed else ["修订本页"],
+                }
+            ]
+        }
 
-    async def generate(**kwargs):
-        written.append(kwargs["page_no"])
-        recent.append((kwargs["page_no"], kwargs["is_revision"],
-                       [page["page_no"] for page in kwargs["current_pages"]]))
-        if change_context and kwargs["is_revision"]:
-            kwargs["visual_context"]["scenes"][0]["environment_details"] += "；合成新布局"
+    supervisor._review_with_llm = llm
 
-    service, repository, _visual, _context = generation_service(monkeypatch, [3], 1,
-                                                               generate=generate, review=review)
-    events = await asyncio.wait_for(consume(service, repository), 5)
+    work = SectionGenerationWork(
+        section=SectionSnapshot(
+            id=1,
+            task_id=1,
+            section_no=1,
+            page_start=1,
+            page_end=3,
+            title="合成分段",
+            description="合成剧情",
+            status="generating",
+        ),
+        writer_visual_context=visual,
+        review_visual_context=visual,
+        previous_context={},
+        target_page_nos=(1, 2, 3),
+        writable_page_nos=(1, 2, 3),
+        manual_page_nos=(),
+        existing_pages_by_no={},
+    )
+    queue: asyncio.Queue[dict] = asyncio.Queue()
+    await asyncio.wait_for(
+        ScriptService.run_section_generation_work(
+            worker_no=1,
+            work=work,
+            event_queue=queue,
+            cancel_token=asyncio.Event(),
+            outline="合成大纲",
+            total_pages=3,
+            outline_characters=[],
+            user_requirement="",
+            writer_agent=Writer(),
+            supervisor_agent=supervisor,
+            slots=ScriptConcurrency.create(1),
+        ),
+        5,
+    )
+    messages = []
+    while not queue.empty():
+        messages.append(queue.get_nowait())
+
     assert written == [1, 2, 3, 2]
     assert recent[-1] == (2, True, [1, 2])
     assert reviewed == Counter({1: 2, 2: 2, 3: 2} if change_context else {1: 1, 2: 2, 3: 1})
-    assert all(page.script_review_status == PageScriptReviewStatus.PASSED for page in repository.pages.values())
-    completed = [payload for name, payload in events if name == "section_pages" and payload["reviews"]][-1]
+    completed = [msg for msg in messages if msg.get("type") == "section_review_passed"][-1]
     assert [review["page_no"] for review in completed["reviews"]] == [1, 2, 3]
 
 
 @pytest.mark.asyncio
-async def test_restored_input_reuses_earlier_pass_by_fingerprint(monkeypatch):
+async def test_restored_input_reuses_earlier_pass_by_fingerprint():
     calls = Counter()
+    revisions = Counter()
+    context = pages_context(2)
+    visual = {
+        "scenes": deepcopy(context["section_scenes"]),
+        "characters": deepcopy(context["section_characters"]),
+        "page_plan": deepcopy(context["current_section"]["page_plan"]),
+    }
+    original_layout = visual["scenes"][0]["environment_details"]
 
-    async def review(*, page, section_scenes, **kwargs):
+    class Writer:
+        async def generate_page(self, **kwargs):
+            page = deepcopy(context["pages"][0])
+            page["section_no"] = 1
+            page["page_no"] = kwargs["target_page_no"]
+            if kwargs["target_page_no"] == 1:
+                # 第一页只因共享设定改变被退回，修订时保持本页原脚本。
+                page["summary"] = "合成初稿"
+            else:
+                page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
+                if kwargs["is_revision"]:
+                    revisions[2] += 1
+                    visual["scenes"][0]["environment_details"] = (
+                        "合成改变布局" if revisions[2] == 1 else original_layout
+                    )
+            return [page]
+
+    supervisor = ScriptSupervisorAgent(
+        llm=object(),
+        jev_config=JevConfigInput(),
+        rules_snapshot=default_script_review_rules(),
+    )
+
+    async def llm(*, pages, readonly_pages, section_scenes, **kwargs):
+        page = pages[0]
         number = page["page_no"]
         calls[number] += 1
         if section_scenes[0]["environment_details"] == "合成改变布局":
-            return False
-        return number == 1 or calls[number] >= 3
+            passed = False
+        else:
+            passed = number == 1 or calls[number] >= 3
+        return {
+            "reviews": [
+                {
+                    "page_no": number,
+                    "passed": passed,
+                    "summary": "合成审查",
+                    "revision_suggestions": [] if passed else ["修订本页"],
+                }
+            ]
+        }
 
-    service, repository, visual, _context = generation_service(monkeypatch, [2], 1, review=review)
-    original_generate = service._generate_page_payload
-    original_layout = visual["scenes"][0]["environment_details"]
-    revisions = Counter()
+    supervisor._review_with_llm = llm
 
-    async def generate(**kwargs):
-        result = await original_generate(**kwargs)
-        # 第一页只因共享设定改变被退回，修订时保持本页原脚本。
-        if kwargs["page_no"] == 1:
-            result[1]["summary"] = "合成初稿"
-        elif kwargs["is_revision"]:
-            revisions[2] += 1
-            visual["scenes"][0]["environment_details"] = (
-                "合成改变布局" if revisions[2] == 1 else original_layout
-            )
-        return result
-
-    service._generate_page_payload = generate
-    await consume(service, repository)
+    work = SectionGenerationWork(
+        section=SectionSnapshot(
+            id=1,
+            task_id=1,
+            section_no=1,
+            page_start=1,
+            page_end=2,
+            title="合成分段",
+            description="合成剧情",
+            status="generating",
+        ),
+        writer_visual_context=visual,
+        review_visual_context=visual,
+        previous_context={},
+        target_page_nos=(1, 2),
+        writable_page_nos=(1, 2),
+        manual_page_nos=(),
+        existing_pages_by_no={},
+    )
+    queue: asyncio.Queue[dict] = asyncio.Queue()
+    await asyncio.wait_for(
+        ScriptService.run_section_generation_work(
+            worker_no=1,
+            work=work,
+            event_queue=queue,
+            cancel_token=asyncio.Event(),
+            outline="合成大纲",
+            total_pages=2,
+            outline_characters=[],
+            user_requirement="",
+            writer_agent=Writer(),
+            supervisor_agent=supervisor,
+            slots=ScriptConcurrency.create(1),
+        ),
+        5,
+    )
     assert calls == {1: 2, 2: 3}
-    assert all(page.script_review_status == PageScriptReviewStatus.PASSED for page in repository.pages.values())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["failure", "suspend", "disconnect"])
-async def test_partial_pass_is_saved_before_exit_and_remaining_requests_are_closed(monkeypatch, exit_kind):
+@pytest.mark.parametrize("exit_kind", ["failure", "suspend"])
+async def test_partial_pass_is_saved_before_exit_and_remaining_requests_are_closed(
+    db_session, monkeypatch, exit_kind
+):
     entered = asyncio.Event()
     stop = asyncio.Event()
     cancelled = asyncio.Event()
-    passed = asyncio.Event()
 
     async def review(*, page, **kwargs):
         if page["page_no"] == 1:
@@ -501,53 +718,64 @@ async def test_partial_pass_is_saved_before_exit_and_remaining_requests_are_clos
         finally:
             cancelled.set()
 
-    service, repository, _visual, _context = generation_service(monkeypatch, [2], 1, review=review)
-    events = []
+    repository, service, task_obj, _sections, _pages, context = _seed_locked_task(
+        db_session, sizes=[2], limit=1
+    )
+    _patch_generation_agents(monkeypatch, context, review=review)
+    _task, job = service.submit_continue_script_task(task_id=task_obj.id)
+    cancel_token = asyncio.Event()
 
-    async def run():
-        async for name, payload in service._stream_concurrent_sections(
-            task=repository.task, outline_version=SimpleNamespace(id=2, content="合成大纲"),
-            persisted_sections=repository.sections, outline_characters=[],
-            user_requirement="", rules_snapshot=default_script_review_rules(),
-        ):
-            events.append((name, payload))
-            if name == "page" and payload["page_no"] == 1 and payload["page"]["script_review_status"] == "passed":
-                passed.set()
-
-    task = asyncio.create_task(run())
+    run_task = asyncio.create_task(
+        run_script_generation_job(db_session, job.id, cancel_token=cancel_token)
+    )
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        await asyncio.wait_for(passed.wait(), 5)
+        # 等待第 1 页的 PASSED 状态真正落库再触发失败或暂停。
+        for _ in range(50):
+            db_session.expire_all()
+            current_pages = {p.page_no: p for p in repository.list_script_task_pages(task_obj.id)}
+            if 1 in current_pages and current_pages[1].script_review_status == PageScriptReviewStatus.PASSED:
+                break
+            await asyncio.sleep(0.02)
+        assert current_pages[1].script_review_status == PageScriptReviewStatus.PASSED
+
         if exit_kind == "failure":
             stop.set()
-            with pytest.raises(AppError):
-                await asyncio.wait_for(task, 5)
-            assert repository.pages[(1, 2)].script_review_status == PageScriptReviewStatus.UNREVIEWED
-        elif exit_kind == "suspend":
-            repository.task.status = ScriptGenerationTaskStatus.SUSPENDED
-            await asyncio.wait_for(task, 5)
-            assert any(name == "suspended" for name, _payload in events)
+            final_job, _events = await asyncio.wait_for(run_task, 5)
+            assert final_job.status == JobStatus.FAILED
+            assert final_job.error_code == "script.review.response_invalid"
         else:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        assert repository.pages[(1, 1)].script_review_status == PageScriptReviewStatus.PASSED
+            cancel_token.set()
+            final_job, _events = await asyncio.wait_for(run_task, 5)
+            assert final_job.status == JobStatus.SUSPENDED
+
+        db_session.expire_all()
+        final_pages = {p.page_no: p for p in repository.list_script_task_pages(task_obj.id)}
+        assert final_pages[1].script_review_status == PageScriptReviewStatus.PASSED
+        assert final_pages[2].script_review_status == PageScriptReviewStatus.UNREVIEWED
         assert cancelled.is_set()
-        assert all(page.script_review_status != PageScriptReviewStatus.REVIEWING for page in repository.pages.values())
+        assert all(
+            page.script_review_status != PageScriptReviewStatus.REVIEWING
+            for page in final_pages.values()
+        )
     finally:
-        await finish_or_cancel(task)
+        stop.set()
+        cancel_token.set()
+        await finish_or_cancel(run_task)
 
 
 @pytest.mark.asyncio
-async def test_existing_script_review_runs_sections_concurrently_without_changing_task_status(monkeypatch):
-    sections = [SimpleNamespace(id=number, section_no=number, task_id=3) for number in range(1, 4)]
-    pages = [_page(number, number, section, PageScriptReviewStatus.UNREVIEWED)
-             for number, section in enumerate(sections, 1)]
-    repository = ReviewRepository(pages)
-    repository.get_app_settings = lambda: SimpleNamespace(script_section_max_concurrency=2)
-    service = _service(repository)
+async def test_existing_script_review_runs_sections_concurrently_without_changing_task_status(
+    db_session, monkeypatch
+):
+    repository, service, task_obj, _sections, _pages, _context = _seed_locked_task(
+        db_session,
+        sizes=[1, 1, 1],
+        limit=2,
+        status=ScriptGenerationTaskStatus.SUCCEEDED,
+        seed_pages=True,
+    )
     probe = Probe(2)
-    saved = asyncio.Event()
     shared_slots = []
 
     class Supervisor:
@@ -563,36 +791,42 @@ async def test_existing_script_review_runs_sections_concurrently_without_changin
 
     monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", supervisor)
 
-    async def run():
-        async for name, payload in service.stream_review_script_pages(task_id=3):
-            if name == "page" and payload["page"]["script_review_status"] == "passed":
-                saved.set()
-
-    task = asyncio.create_task(run())
+    _task, job = service.submit_review_script_pages(task_id=task_obj.id)
+    run_task = asyncio.create_task(run_script_review_job(db_session, job.id))
     try:
         await asyncio.wait_for(probe.ready.wait(), 5)
         assert probe.peak == 2
         probe.release.set()
-        await asyncio.wait_for(saved.wait(), 5)
-        await asyncio.wait_for(task, 5)
-        assert all(page.script_review_status == PageScriptReviewStatus.PASSED for page in pages)
-        assert repository.task.status == ScriptGenerationTaskStatus.SUCCEEDED
-        assert all(decision is shared_slots[0][0] and llm is shared_slots[0][1] for decision, llm in shared_slots)
+        final_job, _events = await asyncio.wait_for(run_task, 5)
+        assert final_job.status == JobStatus.SUCCEEDED
+        db_session.expire_all()
+        refreshed_pages = repository.list_script_task_pages(task_obj.id)
+        refreshed_task = repository.get_script_task(task_obj.id)
+        assert all(page.script_review_status == PageScriptReviewStatus.PASSED for page in refreshed_pages)
+        assert refreshed_task is not None and refreshed_task.status == ScriptGenerationTaskStatus.SUCCEEDED
+        assert all(
+            decision is shared_slots[0][0] and llm is shared_slots[0][1]
+            for decision, llm in shared_slots
+        )
         assert [slot._value for slot in shared_slots[0]] == [50, 150]
     finally:
         probe.release.set()
-        await finish_or_cancel(task)
+        await finish_or_cancel(run_task)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["failure", "disconnect"])
-async def test_existing_review_keeps_completed_pages_and_closes_remaining_work(monkeypatch, exit_kind):
-    sections = [SimpleNamespace(id=number, section_no=number, task_id=3) for number in (1, 2)]
-    pages = [_page(number, number, section, PageScriptReviewStatus.UNREVIEWED)
-             for number, section in enumerate(sections, 1)]
-    repository = ReviewRepository(pages)
-    service = _service(repository)
-    passed, entered, cancelled, release = (asyncio.Event() for _ in range(4))
+@pytest.mark.parametrize("exit_kind", ["failure", "suspend"])
+async def test_existing_review_keeps_completed_pages_and_closes_remaining_work(
+    db_session, monkeypatch, exit_kind
+):
+    repository, service, task_obj, _sections, _pages, _context = _seed_locked_task(
+        db_session,
+        sizes=[1, 1],
+        limit=2,
+        status=ScriptGenerationTaskStatus.SUCCEEDED,
+        seed_pages=True,
+    )
+    entered, cancelled, release = (asyncio.Event() for _ in range(3))
 
     class Supervisor:
         async def review_section_pages(self, *, pages, on_page_review, **kwargs):
@@ -609,29 +843,47 @@ async def test_existing_review_keeps_completed_pages_and_closes_remaining_work(m
             return {"reviews": [review]}
 
     monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor())
-    stream = service.stream_review_script_pages(task_id=3)
+    _task, job = service.submit_review_script_pages(task_id=task_obj.id)
+    cancel_token = asyncio.Event()
+    run_task = asyncio.create_task(
+        run_script_review_job(db_session, job.id, cancel_token=cancel_token)
+    )
     try:
-        async for name, payload in stream:
-            if name == "page" and payload["page"]["script_review_status"] == "passed":
-                passed.set()
-                break
         await asyncio.wait_for(entered.wait(), 5)
+        for _ in range(50):
+            db_session.expire_all()
+            by_no = {p.page_no: p for p in repository.list_script_task_pages(task_obj.id)}
+            if by_no[1].script_review_status == PageScriptReviewStatus.PASSED:
+                break
+            await asyncio.sleep(0.02)
+        assert by_no[1].script_review_status == PageScriptReviewStatus.PASSED
+
         if exit_kind == "failure":
             release.set()
-            with pytest.raises(AppError):
-                async for _event in stream:
-                    pass
+            final_job, _events = await asyncio.wait_for(run_task, 5)
+            assert final_job.status == JobStatus.FAILED
         else:
-            await stream.aclose()
-        assert passed.is_set() and cancelled.is_set()
-        assert [page.script_review_status for page in pages] == [PageScriptReviewStatus.PASSED, PageScriptReviewStatus.UNREVIEWED]
-        assert repository.task.status == ScriptGenerationTaskStatus.SUCCEEDED
+            cancel_token.set()
+            final_job, _events = await asyncio.wait_for(run_task, 5)
+            assert final_job.status == JobStatus.SUSPENDED
+
+        assert cancelled.is_set()
+        db_session.expire_all()
+        final_pages = repository.list_script_task_pages(task_obj.id)
+        refreshed_task = repository.get_script_task(task_obj.id)
+        assert [page.script_review_status for page in final_pages] == [
+            PageScriptReviewStatus.PASSED,
+            PageScriptReviewStatus.UNREVIEWED,
+        ]
+        assert refreshed_task is not None and refreshed_task.status == ScriptGenerationTaskStatus.SUCCEEDED
     finally:
-        await stream.aclose()
+        release.set()
+        cancel_token.set()
+        await finish_or_cancel(run_task)
 
 
 @pytest.mark.asyncio
-async def test_supervision_stops_after_three_rounds_and_keeps_passed_pages(monkeypatch):
+async def test_supervision_stops_after_three_rounds_and_keeps_passed_pages(db_session, monkeypatch):
     calls, written = Counter(), []
 
     async def review(*, page, **kwargs):
@@ -639,67 +891,116 @@ async def test_supervision_stops_after_three_rounds_and_keeps_passed_pages(monke
         return page["page_no"] == 1
 
     async def generate(**kwargs):
-        written.append(kwargs["page_no"])
+        written.append(kwargs["target_page_no"])
 
-    service, repository, _visual, _context = generation_service(monkeypatch, [2], 1, review=review, generate=generate)
-    with pytest.raises(SectionGenerationError):
-        await consume(service, repository)
+    repository, service, task_obj, _sections, _pages, context = _seed_locked_task(
+        db_session, sizes=[2], limit=1
+    )
+    _patch_generation_agents(monkeypatch, context, review=review, generate=generate)
+    _task, job = service.submit_continue_script_task(task_id=task_obj.id)
+    final_job, _events = await run_script_generation_job(db_session, job.id)
+
+    db_session.expire_all()
+    sections = repository.list_script_sections(task_obj.id)
+    pages_by_no = {p.page_no: p for p in repository.list_script_task_pages(task_obj.id)}
+    assert final_job.status == JobStatus.FAILED
     assert calls == {1: 1, 2: 3} and written == [1, 2, 2, 2]
-    assert repository.sections[0].status == ScriptSectionStatus.FAILED
-    assert repository.pages[(1, 1)].script_review_status == PageScriptReviewStatus.PASSED
-    assert repository.pages[(1, 2)].script_review_status == PageScriptReviewStatus.FAILED
+    assert sections[0].status == ScriptSectionStatus.FAILED
+    assert pages_by_no[1].script_review_status == PageScriptReviewStatus.PASSED
+    assert pages_by_no[2].script_review_status == PageScriptReviewStatus.FAILED
 
 
 @pytest.mark.asyncio
-async def test_generation_queue_saves_full_range_and_bindings_in_real_repository(context_service, monkeypatch):
+async def test_generation_queue_saves_full_range_and_bindings_in_real_repository(
+    context_service, monkeypatch
+):
     image_service, task, pages = context_service
-    repository = ComicRepository(image_service.repository.session)
+    session = image_service.repository.session
+    repository = ComicRepository(session)
     service = ScriptService(repository)
-    repository.update_script_task(task_id=task.id, status=ScriptGenerationTaskStatus.RUNNING)
+    sections = repository.list_script_sections(task.id)
+    section = sections[0]
+    task.section_plan = [
+        {
+            "section_no": section.section_no,
+            "page_start": section.page_start,
+            "page_end": section.page_end,
+            "title": section.title,
+            "description": section.description,
+            "scenes": [
+                {"scene_key": scene.scene_key, "name": scene.name, "environment_details": scene.environment_details}
+                for scene in repository.list_script_scenes(task.id)
+            ],
+            "characters": [],
+            "page_plan": [
+                {"page_no": p.page_no, "scene_key": p.script_scene.scene_key, "beat": f"page {p.page_no}"}
+                for p in pages
+            ],
+        }
+    ]
+    repository.update_script_task(task_id=task.id, status=ScriptGenerationTaskStatus.SUSPENDED)
     originals = {page.page_no: service._page_to_writer_payload(page) for page in pages}
-    bindings = {page.page_no: (page.scene_id, [character.id for character in page.visual_characters]) for page in pages}
+    bindings = {
+        page.page_no: (page.scene_id, [character.id for character in page.visual_characters])
+        for page in pages
+    }
     for page in pages:
-        repository.update_page_script_review_status(page_id=page.id, status=PageScriptReviewStatus.UNREVIEWED)
+        repository.update_page_script_review_status(
+            page_id=page.id, status=PageScriptReviewStatus.UNREVIEWED
+        )
 
     class Writer:
         async def generate_page(self, *, target_page_no, **kwargs):
             return [deepcopy(originals[target_page_no])]
 
     def supervisor(**kwargs):
-        agent = ScriptSupervisorAgent(llm=object(), jev_config=JevConfigInput(), **kwargs)
+        kwargs = dict(kwargs)
+        kwargs["jev_config"] = JevConfigInput()
+        agent = ScriptSupervisorAgent(llm=object(), **kwargs)
         agent._agent = PageModel()
         return agent
 
     monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **kwargs: Writer())
     monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", supervisor)
-    events = [event async for event in service._stream_concurrent_sections(
-        task=task, outline_version=task.outline_version, persisted_sections=repository.list_script_sections(task.id),
-        outline_characters=service._outline_characters_context(task.outline_version_id), user_requirement="",
-        rules_snapshot=default_script_review_rules(), max_concurrency=2,
-    )]
+
+    _task, job = service.submit_continue_script_task(task_id=task.id)
+    final_job, events = await run_script_generation_job(session, job.id)
+    assert final_job.status == JobStatus.SUCCEEDED
     saved = repository.list_script_task_pages(task.id)
     assert [page.page_no for page in saved] == [1, 2]
     assert all(page.script_review_status == PageScriptReviewStatus.PASSED for page in saved)
-    assert all((page.scene_id, [character.id for character in page.visual_characters]) == bindings[page.page_no] for page in saved)
+    assert all(
+        (page.scene_id, [character.id for character in page.visual_characters]) == bindings[page.page_no]
+        for page in saved
+    )
     assert repository.is_script_section_completed(saved[0].section_id)
-    complete = [payload for name, payload in events if name == "section_pages" and payload["reviews"]][-1]
+    complete = [
+        event.data
+        for event in events
+        if event.type == "progress"
+        and event.data.get("kind") == "section_pages"
+        and event.data.get("reviews")
+    ][-1]
     assert [page["page_no"] for page in complete["pages"]] == [1, 2]
     assert [review["page_no"] for review in complete["reviews"]] == [1, 2]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["batch", "continue", "review"])
-async def test_http_disconnect_waits_for_children_before_closing_session(monkeypatch, mode):
-    """通过真实 SSE 响应触发 AnyIO 取消，验证三条 HTTP 入口都同步关闭业务流。"""
-    from backend.api import scripts as api
-    from fastapi import Request
+async def test_job_cancel_token_stops_children_and_cleans_up_in_flight_pages(
+    db_session, monkeypatch, mode
+):
+    """触发 cancel_token 时三条后台链路均立即取消子协程，保留已通过页并清理 reviewing 状态。"""
 
-    entered, cancelled, saved = (asyncio.Event() for _ in range(3))
+    entered, cancelled = asyncio.Event(), asyncio.Event()
     if mode == "review":
-        section = SimpleNamespace(id=1, section_no=1, task_id=3)
-        pages = [_page(number, number, section, PageScriptReviewStatus.UNREVIEWED) for number in (1, 2)]
-        repository = ReviewRepository(pages)
-        service = _service(repository)
+        repository, service, task_obj, _sections, _pages, _context = _seed_locked_task(
+            db_session,
+            sizes=[2],
+            limit=1,
+            status=ScriptGenerationTaskStatus.SUCCEEDED,
+            seed_pages=True,
+        )
 
         class Supervisor:
             async def review_section_pages(self, *, on_page_review, **kwargs):
@@ -711,7 +1012,37 @@ async def test_http_disconnect_waits_for_children_before_closing_session(monkeyp
                     cancelled.set()
 
         monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor())
+        _task, job = service.submit_review_script_pages(task_id=task_obj.id)
+        cancel_token = asyncio.Event()
+        runner = asyncio.create_task(
+            run_script_review_job(db_session, job.id, cancel_token=cancel_token)
+        )
     else:
+        repository, service, seeded_task, _sections, _pages, context = _seed_locked_task(
+            db_session, sizes=[2], limit=1
+        )
+        scene_def = deepcopy(context["section_scenes"][0])
+        char_def = deepcopy(context["section_characters"][0])
+        char_def.setdefault("section_role", "出场角色")
+
+        class Planner:
+            async def generate_section_plan(self, **kwargs):
+                return [
+                    {
+                        "section_no": 1,
+                        "page_start": 1,
+                        "page_end": 2,
+                        "title": "合成分段",
+                        "description": "合成剧情",
+                        "scenes": [deepcopy(scene_def)],
+                        "characters": [deepcopy(char_def)],
+                        "page_plan": [
+                            {"page_no": 1, "scene_key": scene_def["scene_key"], "beat": "page 1"},
+                            {"page_no": 2, "scene_key": scene_def["scene_key"], "beat": "page 2"},
+                        ],
+                    }
+                ]
+
         async def review(*, page, **kwargs):
             if page["page_no"] == 1:
                 return True
@@ -721,62 +1052,44 @@ async def test_http_disconnect_waits_for_children_before_closing_session(monkeyp
             finally:
                 cancelled.set()
 
-        service, repository, _visual, _context = generation_service(monkeypatch, [2], 1, review=review)
-        repository.task.mode = ScriptGenerationMode.BATCH
-        repository.task.user_requirement = ""
-        outline = SimpleNamespace(id=2, content="合成大纲")
-        service._resolve_outline_version = lambda **kwargs: outline
-        service.get_script_task = lambda _task_id: repository.task
-        service._outline_characters_context = lambda _outline_id: []
-        service._ensure_task_visual_bible_drafts = lambda _task_id: VisualBibleDraftSummary()
-        repository.create_script_task = lambda **kwargs: repository.task
-        repository.get_outline_version = lambda _outline_id: outline
+        monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **kwargs: Planner())
+        _patch_generation_agents(monkeypatch, context, review=review)
+        if mode == "batch":
+            task_obj, job = service.submit_batch_script_task(
+                project_id=seeded_task.project_id,
+                total_pages=2,
+                outline_version_id=seeded_task.outline_version_id,
+            )
+        else:
+            task_obj, job = service.submit_continue_script_task(task_id=seeded_task.id)
+        cancel_token = asyncio.Event()
+        runner = asyncio.create_task(
+            run_script_generation_job(db_session, job.id, cancel_token=cancel_token)
+        )
 
-        def update_task(**kwargs):
-            repository.task.status = kwargs["status"]
-            return repository.task
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        for _ in range(50):
+            db_session.expire_all()
+            pages_by_no = {p.page_no: p for p in repository.list_script_task_pages(task_obj.id)}
+            if 1 in pages_by_no and pages_by_no[1].script_review_status == PageScriptReviewStatus.PASSED:
+                break
+            await asyncio.sleep(0.02)
+        cancel_token.set()
+        final_job, _events = await asyncio.wait_for(runner, 5)
+    finally:
+        cancel_token.set()
+        await finish_or_cancel(runner)
 
-        repository.update_script_task = update_task
-        if mode == "continue":
-            repository.task.status = ScriptGenerationTaskStatus.SUSPENDED
-
-    closed = []
-
-    @contextmanager
-    def session():
-        try:
-            yield object()
-        finally:
-            assert cancelled.is_set()
-            assert all(page.script_review_status != PageScriptReviewStatus.REVIEWING
-                       for page in repository.list_script_task_pages(repository.task.id))
-            closed.append(True)
-
-    monkeypatch.setattr(api, "SessionLocal", session)
-    monkeypatch.setattr(api, "ComicRepository", lambda _session: repository)
-    monkeypatch.setattr(api, "ScriptService", lambda _repository: service)
-    scope = {"type": "http", "method": "POST", "path": "/", "headers": [], "asgi": {"version": "3.0"}}
-    request = Request(scope)
-    if mode == "batch":
-        response = api.stream_batch_script_generation(api.GenerateBatchScriptRequest(project_id=1, total_pages=2), request)
-    elif mode == "continue":
-        response = api.stream_continue_batch_script_generation(1, api.ContinueBatchScriptRequest(), request)
-    else:
-        response = api.stream_review_script_pages(3, api.ReviewScriptPagesRequest(), request)
-
-    async def send(message):
-        if b'"script_review_status": "passed"' in message.get("body", b""):
-            saved.set()
-
-    async def receive():
-        await entered.wait()
-        await saved.wait()
-        return {"type": "http.disconnect"}
-
-    await asyncio.wait_for(response(scope, receive, send), 5)
-    assert closed == [True] and cancelled.is_set()
-    assert repository.list_script_task_pages(repository.task.id)[0].script_review_status == PageScriptReviewStatus.PASSED
+    db_session.expire_all()
+    refreshed_pages = {p.page_no: p for p in repository.list_script_task_pages(task_obj.id)}
+    refreshed_task = repository.get_script_task(task_obj.id)
+    assert cancelled.is_set()
+    assert final_job.status == JobStatus.SUSPENDED
+    assert refreshed_pages[1].script_review_status == PageScriptReviewStatus.PASSED
+    assert refreshed_pages[2].script_review_status == PageScriptReviewStatus.UNREVIEWED
+    assert refreshed_task is not None
     if mode == "review":
-        assert repository.task.status == ScriptGenerationTaskStatus.SUCCEEDED
+        assert refreshed_task.status == ScriptGenerationTaskStatus.SUCCEEDED
     else:
-        assert repository.task.id not in running_task_registry.snapshot_ids()[0]
+        assert refreshed_task.status == ScriptGenerationTaskStatus.SUSPENDED

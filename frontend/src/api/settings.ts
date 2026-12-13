@@ -1,4 +1,4 @@
-import { apiHeaders, parseApiErrorResponse } from './errors'
+import { request } from './http'
 
 export type LLMProvider =
   | 'openai_compatible'
@@ -66,9 +66,16 @@ export type TestLLMConfigPayload = {
   clear_api_key?: boolean
 }
 
+export type AIOutputLanguage = 'follow_ui' | 'zh' | 'en'
+export type ResolvedOutputLanguage = 'zh' | 'en'
+export type AIOutputLanguageOverride = AIOutputLanguage | null
+
 export type AppSettings = {
   script_section_max_concurrency: number
+  ai_output_language: AIOutputLanguage
 }
+
+export type UpdateAppSettingsPayload = Partial<AppSettings>
 
 export type SystemPrompt = {
   key: string
@@ -79,54 +86,40 @@ export type SystemPrompt = {
 }
 
 export const listSystemPrompts = (): Promise<SystemPrompt[]> =>
-  requestJson<SystemPrompt[]>('/api/settings/system-prompts')
+  request<SystemPrompt[]>('/api/settings/system-prompts')
 
 export const updateSystemPrompt = (key: string, content: string | null): Promise<SystemPrompt> =>
-  requestJson<SystemPrompt>(`/api/settings/system-prompts/${encodeURIComponent(key)}`, {
+  request<SystemPrompt>(`/api/settings/system-prompts/${encodeURIComponent(key)}`, {
     method: 'PUT', body: JSON.stringify({ content }),
   })
 
 export const listModelSystemPrompts = (configId: number): Promise<SystemPrompt[]> =>
-  requestJson<SystemPrompt[]>(`/api/settings/llm/configs/${configId}/system-prompts`)
+  request<SystemPrompt[]>(`/api/settings/llm/configs/${configId}/system-prompts`)
 
 export const updateModelSystemPrompt = (
   configId: number, model: string, content: string | null,
 ): Promise<SystemPrompt> =>
-  requestJson<SystemPrompt>(`/api/settings/llm/configs/${configId}/system-prompts`, {
+  request<SystemPrompt>(`/api/settings/llm/configs/${configId}/system-prompts`, {
     method: 'PUT', body: JSON.stringify({ model, content }),
   })
 
-const requestJson = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-  if (!response.ok) {
-    throw await parseApiErrorResponse(response)
-  }
-  if (response.status === 204) {
-    return undefined as T
-  }
-  return (await response.json()) as T
-}
-
 export const listLLMConfigs = (): Promise<LLMConfigListResponse> =>
-  requestJson<LLMConfigListResponse>('/api/settings/llm')
+  request<LLMConfigListResponse>('/api/settings/llm')
 
 export const getAppSettings = (): Promise<AppSettings> =>
-  requestJson<AppSettings>('/api/settings/app')
+  request<AppSettings>('/api/settings/app')
 
-export const updateAppSettings = (payload: AppSettings): Promise<AppSettings> =>
-  requestJson<AppSettings>('/api/settings/app', {
+export const updateAppSettings = (payload: UpdateAppSettingsPayload): Promise<AppSettings> =>
+  request<AppSettings>('/api/settings/app', {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
 export const listLLMProviders = (): Promise<LLMProviderOption[]> =>
-  requestJson<LLMProviderOption[]>('/api/settings/llm/providers')
+  request<LLMProviderOption[]>('/api/settings/llm/providers')
 
 export const createLLMConfig = (payload: CreateLLMConfigPayload): Promise<LLMConfig> =>
-  requestJson<LLMConfig>('/api/settings/llm/configs', {
+  request<LLMConfig>('/api/settings/llm/configs', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -135,23 +128,23 @@ export const updateLLMConfig = (
   configId: number,
   payload: UpdateLLMConfigPayload,
 ): Promise<LLMConfig> =>
-  requestJson<LLMConfig>(`/api/settings/llm/configs/${configId}`, {
+  request<LLMConfig>(`/api/settings/llm/configs/${configId}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
 export const deleteLLMConfig = (configId: number): Promise<void> =>
-  requestJson<void>(`/api/settings/llm/configs/${configId}`, {
+  request<void>(`/api/settings/llm/configs/${configId}`, {
     method: 'DELETE',
   })
 
 export const activateLLMConfig = (configId: number): Promise<LLMConfig> =>
-  requestJson<LLMConfig>(`/api/settings/llm/configs/${configId}/activate`, {
+  request<LLMConfig>(`/api/settings/llm/configs/${configId}/activate`, {
     method: 'POST',
   })
 
 export const testLLMConfig = (payload: TestLLMConfigPayload): Promise<{ ok: boolean }> =>
-  requestJson<{ ok: boolean }>('/api/settings/llm/test', {
+  request<{ ok: boolean }>('/api/settings/llm/test', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -168,15 +161,15 @@ export type JevConfig = {
 
 export type JevConfigPayload = Partial<Omit<JevConfig, 'api_key_set' | 'updated_at'>> & { clear_api_key?: boolean }
 
-export const getJevConfig = (): Promise<JevConfig> => requestJson('/api/settings/jev')
+export const getJevConfig = (): Promise<JevConfig> => request('/api/settings/jev')
 
 export const updateJevConfig = (payload: JevConfigPayload): Promise<JevConfig> =>
-  requestJson('/api/settings/jev', { method: 'PUT', body: JSON.stringify(payload) })
+  request('/api/settings/jev', { method: 'PUT', body: JSON.stringify(payload) })
 
 export const testJevConfig = (
   payload: Partial<Pick<JevConfigPayload, 'base_url' | 'model' | 'api_key' | 'clear_api_key'>> = {},
 ): Promise<{ ok: boolean; model: string }> =>
-  requestJson('/api/settings/jev/test', { method: 'POST', body: JSON.stringify(payload) })
+  request('/api/settings/jev/test', { method: 'POST', body: JSON.stringify(payload) })
 
 export type ScriptReviewContextSource = 'outline' | 'section_plan' | 'page_plan' | 'bound_scene'
   | 'bound_character_baselines' | 'bound_characters' | 'page_conditions'
@@ -212,11 +205,22 @@ export type ScriptReviewTrial = {
     revision_suggestions: string[]; violated_rule_ids: string[]; review_source: 'jev' | 'llm' | 'structural' }
   structural: ScriptTrialStage; jev: ScriptTrialStage; llm: ScriptTrialStage
 }
-export const getScriptReviewRules = (): Promise<ScriptReviewRules> => requestJson('/api/settings/script-review-rules')
+export const getScriptReviewRules = (): Promise<ScriptReviewRules> => request('/api/settings/script-review-rules')
 export const updateScriptReviewRules = (rules: ScriptReviewRule[]): Promise<ScriptReviewRules> =>
-  requestJson('/api/settings/script-review-rules', { method: 'PUT', body: JSON.stringify({ rules }) })
+  request('/api/settings/script-review-rules', { method: 'PUT', body: JSON.stringify({ rules }) })
 export const testScriptReviewRules = (
-  pageId: number, rules: ScriptReviewRule[], signal: AbortSignal,
-): Promise<ScriptReviewTrial> => requestJson('/api/settings/script-review-rules/test', {
-  method: 'POST', body: JSON.stringify({ page_id: pageId, rules }), signal,
-})
+  pageId: number,
+  rules: ScriptReviewRule[],
+  signal: AbortSignal,
+  outputLanguage?: AIOutputLanguage | null,
+): Promise<ScriptReviewTrial> => {
+  const payload: Record<string, unknown> = { page_id: pageId, rules }
+  if (outputLanguage) {
+    payload.output_language = outputLanguage
+  }
+  return request('/api/settings/script-review-rules/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    signal,
+  })
+}

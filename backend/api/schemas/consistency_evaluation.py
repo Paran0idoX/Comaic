@@ -5,6 +5,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from backend.api.schemas.jobs import JobResponse
+
 
 class ConsistencyThresholdsResponse(BaseModel):
     cids_cross_min: float = Field(ge=0, le=1)
@@ -64,7 +66,6 @@ class ConsistencyTaskResponse(BaseModel):
     progress: dict[str, Any]
     error_code: str | None
     error_message: str | None
-    heartbeat_at: datetime | None
     finished_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -75,14 +76,8 @@ class ConsistencyTaskListResponse(BaseModel):
     items: list[ConsistencyTaskResponse]
 
 
-class ConsistencyGateResponse(BaseModel):
-    """历史接口兼容：passed 仅代表逐页人工选图完成，不要求评测。"""
+class ConsistencyTaskJobResponse(BaseModel):
+    """一致性评测启动接口的统一 202 响应：返回后台 Job 与业务评测任务。"""
 
-    passed: bool
-    evaluation_required: bool = False
-    script_task_id: int
-    batch_task_id: int | None
-    evaluation_task_id: int | None
-    track_id: int | None
-    candidate_index: int | None
-    source_hash: str | None
+    job: JobResponse | None
+    task: ConsistencyTaskResponse

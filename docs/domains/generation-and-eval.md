@@ -1,0 +1,65 @@
+# 业务域规范：漫画出图 Provider 与旁路一致性评测
+
+本文档覆盖生图工具配置、ComfyUI/外部 API 传输约束、冻结批次续跑及 ViStoryBench 旁路评测约定。
+
+## 1. 生图工具与 Provider 抽象
+
+核心文件：`backend/services/image_generation_service.py`、`backend/jobs/handlers/image_generation.py`、`renderer_backends.py`、`workflow_compiler.py`、`reference_inputs.py`、`backend/tools/comfyui_client.py`。
+
+- **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui`、`openai_images_compatible` 与 `gemini_generate_content`，**不得用具体图片模型定义项目级能力**。
+- **统一配置入口**：生图工具（`image_generation_tool_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具。
+- **Prompt 类型对齐**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），出图时只读取页面下同类型且未过期的最新 `ImageSpec`。
+- **ComfyUI 约束**：
+  - 通过受限 binding 注入 `prompt.positive`（必填）、可选 `prompt.negative`、`render.seed` 与参考图条件；**禁止猜测节点，禁止任意表达式求值**。
+  - 底模、LoRA、采样器、调度器保留在 workflow JSON 内，不进入 ImageSpec、项目配置或运行 manifest。
+  - ComfyUI 调用只允许出现在 Tool/Service 层，Agent 不得直接调用 ComfyUI。
+- **OpenAI Images 兼容 Provider 约束**：
+  - 允许在工具配置内保存具体 `model`，但该值不得反向影响 ImageSpec 编译或项目数据模型。
+  - 仅按配置的 multipart 原图数组或 JSON data URL 数组及编辑接口传输，**不按模型名称写条件分支**。
+- **Gemini 原生 Provider（`gemini_generate_content`）约束**：
+  - 默认请求 `{api_base_url}/models/{model}:generateContent`（`endpoint_path` 支持 `{model}` 占位符），通过 `x-goog-api-key` 鉴权。
+  - 参考图直接以 `contents[0].parts[].inlineData`（base64）传输，解析响应时忽略 `thought: true` 中间图，从 `candidates[].content.parts[].inlineData`（或 `inline_data`）提取结果图片。
+  - 尺寸（`render.width`/`height` 或 `preset.size`）映射为最接近的标准 `generationConfig.imageConfig.aspectRatio`；`extra_body` 以递归合并方式传入（如 `generationConfig.imageConfig.imageSize`），禁止覆盖冻结的 `contents`。
+
+## 2. 参考图传输能力与冻结快照（`input_snapshot`）
+
+- **能力声明（`capabilities.reference_images`）**：
+  - 声明最大参考图容量、Prompt 编号格式（如 `image N` / `Picture N` / `[N]`）、传输方式与画布需求。
+  - ComfyUI 使用有序 `reference_slots`，每槽独立 loader，并显式声明空槽时需断开的消费输入。
+- **传输清单冻结（`reference_inputs`）**：
+  - 由按页 `reference_plan` 结合工具容量、对象可读性与绑定校验生成；容量不足时先保各可见对象主图再保辅助图，省略项记录提示。
+  - Prompt 中编号与实际传输清单顺序严格一致，不得递归上传所有身份资产，也不得把已省略图片描述为已传入。
+  - 独立参考图任务中人工显式选择的输入必须完整放入并全部传入。
+- **零提前上传与批次冻结**：
+  - 任何对象缺失/SHA256 变化、缺少/过期 ImageSpec、无效 workflow binding 或传输配置，必须在**任何图片上传和生成请求提交前拦截**；提交上传时使用 `read_verified_object_bytes()` 单次读取并核对 SHA256，避免 TOCTOU。
+  - 新批次通过 `input_snapshot`（`JSONType`）冻结本次请求范围的页 ID、ImageSpec、实际参考顺序、编号 Prompt、工具参数与 seed。
+  - 暂停续跑直接读取冻结快照，不受后续参考库、工具参数或编译器改动影响；续跑仍校验对象可读且 SHA256 未变。API Key 只从当前本地工具读取，**严禁写入快照**。
+  - 历史无快照批次按旧入口兼容，但真实传图顺序须标记为未知，不能伪装成已冻结批次。
+
+## 3. 后台执行、出图提交、候选保留与暂停约定
+
+- **后台 Job 编排（`render` 通道）**：
+  - `POST /api/image-generation/script-tasks/{id}/generate`、`/script-tasks/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
+  - 所有外部请求提交与等待在无数据库会话状态下执行，全部落库动作经 `ctx.db_if_lease_active` + `run_token` 租约检查在短会话内提交；数据库仅落稳定错误码（`generation_task.error_code` / `generation_run.error_code`），不落原文或本地化报错。
+  - 租约过期对账将批次及运行中页子任务置为 `suspended`（`image_generation.runtime_interrupted`）并保留遗留 `generation_run`；下次续跑先向 Provider 探测队列与历史记录，若原请求仍在执行或无法确认状态则返回对应保护错误码（`batch_busy` / `batch_recovery_unavailable` / `batch_recovery_unsupported`）并保持原批次可续跑状态，绝不重复提交。
+- **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一经 `ImageIngestService` 写入 `ObjectStore` 并以 `object_id` 追加保存到 `comic_image`，**绝不自动删除旧候选图**。
+- **默认生成范围**：工作台默认仅生成尚无任何候选图的页面，也支持勾选指定页面追加重画（没有选定最终图不等于缺图）。
+- **暂停语义**：统一通过 `POST /api/jobs/{id}/suspend` 暂停：`queued` 批次立即转为 `suspended`；`running` 批次仅阻止后续页面或候选提交，**不调用 ComfyUI interrupt**，不中断已提交的当前请求，当前页完成后正常保存并转入 `suspended`。
+
+## 4. 旁路一致性评测（ViStoryBench）
+
+核心文件：`backend/services/consistency_evaluation_service.py`、`backend/jobs/handlers/consistency_evaluation.py`、`backend/evaluation/`。
+
+- **非阻塞旁路定位**：保留 ViStoryBench 六项指标（`CIDS cross`、`CIDS self`、`CSD cross`、`CSD self`、`OCCM`、`Copy-paste`）、参考值配置、不可变评测快照与历史结果，仅由用户按需触发，**不作为出图、人工选图或完成漫画的硬性门槛**。
+- **后台执行与子进程隔离**：
+  - 评测通过 `backend/jobs` 的 `eval` 通道串行执行，`POST /api/consistency-evaluations/batches/{id}` 单事务校验并创建 `background_job` 返回 `202 { job, task }`（活跃期重复提交返回 `409 job.already_active`，已成功同快照幂等返回）；进程重启后未开始的 `queued` 评测自动继续，已开始但失租的 `running` 评测经对账转为 `suspended`（`consistency.runtime_interrupted`）并可重新提交恢复。
+  - 评测子进程通过 `asyncio.create_subprocess_exec` 运行，调用 `POST /api/jobs/{id}/suspend` 可立即终止运行中的评测子进程并清理临时工作目录。
+  - `probe_runtime()` 通过独立子进程 [`backend/evaluation/probe_worker.py`](../../backend/evaluation/probe_worker.py) 探测 PyTorch/CUDA 与 ONNX Runtime GPU 可用性并缓存结果，**Web 进程不再 `import torch`**。
+- **运行范围与输入**：
+  - 任意已完成且包含完整候选套组的批次均可评测。
+  - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图。
+  - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
+  - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
+- **选图上下文与采用规则**：
+  - `GET /api/image-generation/script-tasks/{task_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `script_summary`、`script_character_action`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供暗室选图对照。
+  - 参考值仅作达标标记；环境或评测失败不影响逐页选图；用户可人工采用任意完整套组，低分不阻止采用（前端在调用 `adoptTrack` 覆盖多页终稿前执行二次确认；整套采用仍校验输入未过期，逐页选图不查评测）。

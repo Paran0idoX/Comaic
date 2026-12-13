@@ -24,8 +24,8 @@ os.environ["DATABASE_URL"] = "sqlite:///" + database.as_posix()
 import uvicorn
 from sqlalchemy import select
 from backend.main import app
-from backend.models.database import init_db, SessionLocal
-from backend.models.comic import ComicProject, Session, OutlineVersion, OutlineCharacter, ScriptGenerationTask
+from backend.db.session import init_db, session_scope
+from backend.models.comic import ComicProject, ConversationSession, OutlineVersion, OutlineCharacter, ScriptGenerationTask
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.decision_clients.jev import JevClient
@@ -45,6 +45,9 @@ REQUESTS = []
 
 
 class Planner:
+    def __init__(self, **_kwargs):
+        pass
+
     async def generate_section_plan(self, **kwargs):
         context = review_context()
         numbers = [kwargs["target_page_no"]] if kwargs.get("target_page_no") else list(range(1, kwargs["total_pages"] + 1))
@@ -67,7 +70,7 @@ class Planner:
 
 
 class Writer:
-    def __init__(self, *, rules_snapshot):
+    def __init__(self, *, rules_snapshot, **_kwargs):
         self.rules_snapshot = rules_snapshot
         RULE_INSTANCES.append({"role": "writer", "snapshot": id(rules_snapshot), "enabled": [r.id for r in rules_snapshot.enabled]})
 
@@ -151,12 +154,12 @@ script_module.ScriptPlanningAgent = Planner
 script_module.PageScriptWriterAgent = Writer
 script_module.ScriptSupervisorAgent = supervisor
 init_db()
-with SessionLocal() as db:
+with session_scope() as db:
     context = review_context()
     project = ComicProject(title="Jev 合成验收")
     db.add(project)
     db.flush()
-    conversation = Session(project_id=project.id, thread_id="jev-e2e-synthetic")
+    conversation = ConversationSession(project_id=project.id, thread_id="jev-e2e-synthetic")
     db.add(conversation)
     db.flush()
     outline = OutlineVersion(project_id=project.id, session_id=conversation.id, version_no=1,
@@ -170,7 +173,7 @@ with SessionLocal() as db:
 
 @app.get("/__e2e/state")
 def state():
-    with SessionLocal() as db:
+    with session_scope() as db:
         repository = ComicRepository(db)
         return {"project_id": PROJECT_ID, "outline_id": OUTLINE_ID, "counts": COUNTS,
                 "llm_pages": LLM_PAGES, "control": CONTROL,

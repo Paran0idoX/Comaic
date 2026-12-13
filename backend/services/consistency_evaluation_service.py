@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import asyncio
+from copy import deepcopy
 import hashlib
-import json
 import math
-import os
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Callable
 
+from sqlalchemy.exc import IntegrityError, OperationalError
+
 from backend.evaluation import REFERENCE_BASELINE_MODE
+from backend.config import get_settings
 from backend.evaluation.runtime import (
     METRIC_VERSION,
     RuntimeReadiness,
@@ -19,6 +23,9 @@ from backend.evaluation.runtime import (
     probe_runtime,
 )
 from backend.i18n.errors import AppError
+from backend.jobs.context import JobCancelledError
+from backend.jobs.models import BackgroundJob
+from backend.jobs.repository import JobRepository
 from backend.models.comic import (
     ComicImage,
     ConsistencyEvaluationConfig,
@@ -26,6 +33,7 @@ from backend.models.comic import (
     ConsistencyEvaluationTrack,
     GenerationRun,
     OutlineCharacter,
+    StoredObject,
 )
 from backend.models.enums import (
     ConsistencyEvaluationStatus,
@@ -33,6 +41,9 @@ from backend.models.enums import (
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
+    JobKind,
+    JobLane,
+    JobTargetType,
 )
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.consistency_evaluation_repository import (
@@ -40,7 +51,8 @@ from backend.repositories.consistency_evaluation_repository import (
     FACE_VISIBLE_IDENTITY_ASSET_ROLES,
 )
 from backend.repositories.generation_repository import GenerationRepository
-from backend.services.task_runtime import RuntimeTaskType, running_task_registry
+from backend.storage.base import ObjectStorageError, ObjectStore
+from backend.storage.factory import get_object_store
 from backend.tools.comfyui_client import ComfyUIClient
 from backend.utils.json_utils import canonical_hash
 
@@ -62,7 +74,8 @@ class ConsistencyEvaluationService:
         self,
         repository: ConsistencyEvaluationRepository,
         *,
-        output_dir: str | Path = "outputs",
+        work_dir: str | Path | None = None,
+        store: ObjectStore | None = None,
         comfy_client: ComfyUIClient | None = None,
         runtime_probe: Callable[[], RuntimeReadiness] = probe_runtime,
         process_runner: ViStoryBenchProcessRunner | None = None,
@@ -71,10 +84,11 @@ class ConsistencyEvaluationService:
         self.session = repository.session
         self.comic_repository = ComicRepository(self.session)
         self.generation_repository = GenerationRepository(self.session)
-        self.output_dir = Path(output_dir)
+        self.work_dir = Path(work_dir) if work_dir is not None else get_settings().resolved_work_dir
+        self.store = store or get_object_store()
         self._comfy_client_override = comfy_client
         self.comfy_client = comfy_client or ComfyUIClient(
-            os.getenv("COMFYUI_BASE_URL", "http://127.0.0.1:8188")
+            get_settings().comfyui_base_url
         )
         self.runtime_probe = runtime_probe
         self.process_runner = process_runner or ViStoryBenchProcessRunner()
@@ -149,15 +163,22 @@ class ConsistencyEvaluationService:
         manifest = readiness["manifest"]
         source_hash = readiness["source_hash"]
         assert manifest is not None and source_hash is not None
+        self.repository.rollback()
         existing = self.repository.find_same_evaluation(
             batch_task_id=batch_task_id,
             source_hash=source_hash,
             metric_version=METRIC_VERSION,
         )
         if existing is not None:
-            if existing.status == ConsistencyEvaluationStatus.FAILED:
-                return self.repository.reset_failed_task(existing.id)
+            if existing.status in {
+                ConsistencyEvaluationStatus.FAILED,
+                ConsistencyEvaluationStatus.SUSPENDED,
+            }:
+                task_id = existing.id
+                self.repository.rollback()
+                return self.repository.reset_failed_task(task_id)
             return existing
+        self.repository.rollback()
         return self.repository.create_task(
             batch_task_id=batch_task_id,
             script_task_id=int(manifest["script_task_id"]),
@@ -165,6 +186,129 @@ class ConsistencyEvaluationService:
             thresholds=manifest["thresholds"],
             manifest=manifest,
             metric_version=METRIC_VERSION,
+        )
+
+    def submit_task(
+        self,
+        batch_task_id: int,
+    ) -> tuple[ConsistencyEvaluationTask, BackgroundJob | None, bool]:
+        """单事务校验、创建/重置评测任务并提交后台 Job；已有活跃任务返回 409，已成功快照幂等返回。"""
+
+        readiness = self.batch_readiness(batch_task_id)
+        if not readiness["ready"]:
+            first = readiness["errors"][0]
+            raise AppError(
+                code=first["code"],
+                status_code=409,
+                debug_message=first["message"],
+            )
+        manifest = readiness["manifest"]
+        source_hash = readiness["source_hash"]
+        assert manifest is not None and source_hash is not None
+        project_id = int(manifest["project_id"])
+        script_task_id = int(manifest["script_task_id"])
+        thresholds = manifest["thresholds"]
+        job_repo = JobRepository(self.session)
+
+        # 结束 batch_readiness 留下的只读快照，避免 SQLite WAL 读转写升级触发 SQLITE_BUSY_SNAPSHOT。
+        self.repository.rollback()
+
+        for attempt in range(5):
+            try:
+                existing = self.repository.find_same_evaluation(
+                    batch_task_id=batch_task_id,
+                    source_hash=source_hash,
+                    metric_version=METRIC_VERSION,
+                )
+                if existing is None:
+                    # 释放 find_same_evaluation 留下的只读快照，确保以干净写事务尝试插入任务。
+                    self.repository.rollback()
+                    task, created = self.repository.create_task_or_existing(
+                        batch_task_id=batch_task_id,
+                        script_task_id=script_task_id,
+                        source_hash=source_hash,
+                        thresholds=thresholds,
+                        manifest=manifest,
+                        metric_version=METRIC_VERSION,
+                        commit=False,
+                    )
+                    if created:
+                        task_id = task.id
+                        job = job_repo.create_job(
+                            kind=JobKind.CONSISTENCY_EVALUATION,
+                            lane=JobLane.EVAL,
+                            project_id=project_id,
+                            target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                            target_id=task_id,
+                            params={"task_id": task_id},
+                            commit=False,
+                        )
+                        job_id = job.id
+                        self.repository.commit()
+                        return self.get_task(task_id), job_repo.get_job(job_id), True
+                    existing = task
+
+                # 统一已有任务路径（包含首次查到与并发唯一冲突回收）：
+                # 先释放外层只读/冲突事务，再按最新状态幂等返回或以写优先事务抢占 active_key。
+                task_id = existing.id
+                if existing.status == ConsistencyEvaluationStatus.SUCCEEDED:
+                    self.repository.rollback()
+                    settled = self.get_task(task_id)
+                    latest_job = job_repo.get_latest_job_for_target(
+                        JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                        task_id,
+                    )
+                    return settled, latest_job, False
+                # 先释放只读快照/冲突事务，再以 INSERT background_job 开写事务抢占 active_key，
+                # 防止并发提交触发 SQLITE_BUSY_SNAPSHOT 并确保冲突严格返回 409。
+                self.repository.rollback()
+                job = job_repo.create_job(
+                    kind=JobKind.CONSISTENCY_EVALUATION,
+                    lane=JobLane.EVAL,
+                    project_id=project_id,
+                    target_type=JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                    target_id=task_id,
+                    params={"task_id": task_id},
+                    commit=False,
+                )
+                latest = self.repository.get_task(task_id)
+                if latest is None:
+                    self.repository.rollback()
+                    continue
+                if latest.status == ConsistencyEvaluationStatus.SUCCEEDED:
+                    self.repository.rollback()
+                    settled = self.get_task(task_id)
+                    latest_job = job_repo.get_latest_job_for_target(
+                        JobTargetType.CONSISTENCY_EVALUATION_TASK.value,
+                        task_id,
+                    )
+                    return settled, latest_job, False
+                if latest.status in {
+                    ConsistencyEvaluationStatus.FAILED,
+                    ConsistencyEvaluationStatus.SUSPENDED,
+                }:
+                    self.repository.reset_failed_task(task_id, commit=False)
+                job_id = job.id
+                self.repository.commit()
+                return self.get_task(task_id), job_repo.get_job(job_id), True
+            except AppError:
+                self.repository.rollback()
+                raise
+            except IntegrityError:
+                # 并发插入命中唯一键且外层事务处于旧快照时，整事务回滚后在新快照上重试收敛到 409/幂等。
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+            except OperationalError:
+                self.repository.rollback()
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+            except Exception:
+                self.repository.rollback()
+                raise
+        raise RuntimeError(
+            f"Failed to submit consistency evaluation for batch {batch_task_id}"
         )
 
     def get_task(self, task_id: int) -> ConsistencyEvaluationTask:
@@ -177,15 +321,155 @@ class ConsistencyEvaluationService:
             )
         return task
 
+    def load_execution_snapshot(self, task_id: int) -> dict[str, Any]:
+        """在短会话内提取评测执行所需的不可变快照，禁止跨协程传递 ORM 对象。"""
+
+        task = self.get_task(task_id)
+        manifest = deepcopy(task.manifest or {})
+        comfy_client = self._comfy_client_for_batch(task.batch_task_id)
+        return {
+            "task_id": task.id,
+            "batch_task_id": task.batch_task_id,
+            "already_succeeded": task.status == ConsistencyEvaluationStatus.SUCCEEDED,
+            "metric_version": task.metric_version,
+            "thresholds": dict(task.thresholds or {}),
+            "manifest": manifest,
+            "object_keys": self._manifest_object_keys(manifest),
+            "track_count": len(task.tracks),
+            "comfy_base_url": getattr(comfy_client, "base_url", None),
+        }
+
+    def apply_worker_result(
+        self,
+        task_id: int,
+        *,
+        manifest: dict[str, Any],
+        thresholds: dict[str, float],
+        result: dict[str, Any],
+        comfy_result: dict[str, Any],
+        commit: bool = True,
+    ) -> dict[str, Any]:
+        """校验子进程指标版本、单事务判定全部轨道并持久化完成进度快照。"""
+
+        task = self.get_task(task_id)
+        if result.get("metric_version") != task.metric_version:
+            raise RuntimeError(
+                "ViStoryBench worker metric version does not match task snapshot"
+            )
+        result_by_candidate = {
+            int(item["candidate_index"]): item for item in result["tracks"]
+        }
+        total = len(task.tracks)
+        for track in task.tracks:
+            raw = result_by_candidate.get(track.candidate_index)
+            if raw is None:
+                self.repository.update_track(
+                    track_id=track.id,
+                    status=ConsistencyTrackStatus.ERROR,
+                    error_code="consistency.worker_result_missing",
+                    error_message=None,
+                    commit=False,
+                )
+            else:
+                track_status, checks = self._gate_track(raw, thresholds)
+                details = dict(raw.get("details") or {})
+                # 基准溯源以数据库中的不可变任务快照为准，不信任 worker 回传路径。
+                details["reference_baseline"] = manifest.get("reference_baseline", {})
+                details["applicability"] = raw.get("applicability") or {}
+                details["checks"] = checks
+                self.repository.update_track(
+                    track_id=track.id,
+                    status=track_status,
+                    metrics=raw.get("metrics") or {},
+                    details=details,
+                    commit=False,
+                )
+        final_progress = {
+            "phase": "complete",
+            "completed": total,
+            "total": total,
+            "comfyui": comfy_result,
+        }
+        self.repository.update_task(
+            task_id=task.id,
+            progress=final_progress,
+            commit=commit,
+        )
+        return final_progress
+
+    def sync_task_status_from_job(
+        self,
+        task_id: int,
+        *,
+        status: ConsistencyEvaluationStatus,
+        progress: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        commit: bool = True,
+    ) -> None:
+        """由 JobHandler 生命周期钩子同步业务任务状态，只持久化错误码。"""
+
+        task = self.repository.get_task(task_id)
+        if task is None:
+            return
+        self.repository.update_task(
+            task_id=task.id,
+            status=status,
+            progress=progress,
+            error_code=error_code,
+            error_message=None,
+            clear_error=(error_code is None),
+            commit=commit,
+        )
+
+    @staticmethod
+    async def wait_and_release_comfyui_async(
+        *,
+        comfy_client: ComfyUIClient,
+        cancel_token: asyncio.Event | None = None,
+        on_waiting: Callable[[], Any] | None = None,
+    ) -> dict[str, Any]:
+        """异步等待 ComfyUI 队列空闲再释放显存，期间响应 cancel_token，绝不中断正在进行的出图。"""
+
+        timeout_seconds = get_settings().consistency_comfyui_wait_timeout
+        started = time.monotonic()
+        reachable = False
+        while True:
+            if cancel_token is not None and cancel_token.is_set():
+                raise JobCancelledError("Consistency evaluation cancelled while waiting for ComfyUI")
+            try:
+                queue = await asyncio.to_thread(comfy_client.get_queue)
+                reachable = True
+            except Exception as exc:  # noqa: BLE001 - 未运行 ComfyUI 时可依赖 CUDA readiness 继续
+                return {"reachable": False, "released": False, "detail": str(exc)[:500]}
+            if comfy_client.queue_is_idle(queue):
+                break
+            if time.monotonic() - started >= timeout_seconds:
+                raise AppError(
+                    code="consistency.comfyui_busy_timeout",
+                    status_code=409,
+                    debug_message="Timed out waiting for the ComfyUI queue to become idle.",
+                )
+            if on_waiting is not None:
+                maybe_awaitable = on_waiting()
+                if asyncio.iscoroutine(maybe_awaitable):
+                    await maybe_awaitable
+            if cancel_token is not None:
+                try:
+                    await asyncio.wait_for(cancel_token.wait(), timeout=2.0)
+                    raise JobCancelledError("Consistency evaluation cancelled while waiting for ComfyUI")
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(2.0)
+        await asyncio.to_thread(comfy_client.free_memory, unload_models=True)
+        return {"reachable": reachable, "released": True}
+
     def run_task(self, task_id: int) -> ConsistencyEvaluationTask:
-        """在后台串行 worker 中执行；所有终态都会注销心跳。"""
+        """单会话同步执行入口（供离线单测复用）；生产流程由 ConsistencyEvaluationHandler 编排。"""
 
         task = self.get_task(task_id)
         if task.status == ConsistencyEvaluationStatus.SUCCEEDED:
             return task
-        running_task_registry.register(
-            RuntimeTaskType.CONSISTENCY_EVALUATION_TASK, task.id
-        )
         try:
             self.repository.update_task(
                 task_id=task.id,
@@ -206,65 +490,31 @@ class ConsistencyEvaluationService:
                 },
             )
             task = self.get_task(task.id)
-            manifest = json.loads(task.manifest_json)
+            manifest = deepcopy(task.manifest or {})
             attempt = int(time.time() * 1000)
             work_dir = (
-                self.output_dir
+                self.work_dir
                 / "consistency_evaluations"
                 / f"task-{task.id}"
                 / f"attempt-{attempt}"
             )
-            result = self.process_runner.run(manifest=manifest, work_dir=work_dir)
-            if result.get("metric_version") != task.metric_version:
-                raise RuntimeError(
-                    "ViStoryBench worker metric version does not match task snapshot"
-                )
-            result_by_candidate = {
-                int(item["candidate_index"]): item for item in result["tracks"]
-            }
-            thresholds = json.loads(task.thresholds_json)
-            for index, track in enumerate(task.tracks, start=1):
-                raw = result_by_candidate.get(track.candidate_index)
-                if raw is None:
-                    self.repository.update_track(
-                        track_id=track.id,
-                        status=ConsistencyTrackStatus.ERROR,
-                        error_code="consistency.worker_result_missing",
-                        error_message="Worker result is missing this candidate track.",
-                    )
-                else:
-                    status, checks = self._gate_track(raw, thresholds)
-                    details = dict(raw.get("details") or {})
-                    # 基准溯源以数据库中的不可变任务快照为准，不信任 worker 回传路径。
-                    details["reference_baseline"] = manifest.get(
-                        "reference_baseline", {}
-                    )
-                    details["applicability"] = raw.get("applicability") or {}
-                    details["checks"] = checks
-                    self.repository.update_track(
-                        track_id=track.id,
-                        status=status,
-                        metrics=raw.get("metrics") or {},
-                        details=details,
-                    )
-                self.repository.update_task(
-                    task_id=task.id,
-                    progress={
-                        "phase": "vistorybench",
-                        "completed": index,
-                        "total": len(task.tracks),
-                        "comfyui": comfy_result,
-                    },
-                )
+            keys = self._manifest_object_keys(manifest)
+            with self.store.materialize(keys) as materialized:
+                runtime_manifest = self._bind_materialized_paths(manifest, materialized)
+                result = self.process_runner.run(manifest=runtime_manifest, work_dir=work_dir)
+            final_progress = self.apply_worker_result(
+                task.id,
+                manifest=manifest,
+                thresholds=dict(task.thresholds or {}),
+                result=result,
+                comfy_result=comfy_result,
+            )
+            # 评测成功后清理中间数据集目录；失败时保留目录便于排障。
+            shutil.rmtree(work_dir, ignore_errors=True)
             return self.repository.update_task(
                 task_id=task.id,
                 status=ConsistencyEvaluationStatus.SUCCEEDED,
-                progress={
-                    "phase": "complete",
-                    "completed": len(task.tracks),
-                    "total": len(task.tracks),
-                    "comfyui": comfy_result,
-                },
+                progress=final_progress,
             )
         except Exception as exc:  # noqa: BLE001 - 必须持久化外部评估失败
             code = (
@@ -277,12 +527,7 @@ class ConsistencyEvaluationService:
                 status=ConsistencyEvaluationStatus.FAILED,
                 progress={"phase": "failed"},
                 error_code=code,
-                error_message=str(exc),
-            )
-        finally:
-            running_task_registry.unregister(
-                RuntimeTaskType.CONSISTENCY_EVALUATION_TASK,
-                task.id,
+                error_message=None,
             )
 
     def adopt_track(self, track_id: int) -> ConsistencyEvaluationTrack:
@@ -310,31 +555,6 @@ class ConsistencyEvaluationService:
                 debug_message=f"Consistency result is stale: {track_id}",
             )
         return self.repository.adopt_track(track_id)
-
-    def script_gate(self, script_task_id: int) -> dict[str, Any]:
-        """兼容历史准出查询；完成条件只看人工选图，不依赖评测分数。"""
-
-        script_task = self.comic_repository.get_script_task(script_task_id)
-        if script_task is None:
-            raise AppError(
-                code="consistency.script_task_not_found",
-                status_code=404,
-                debug_message=f"ScriptGenerationTask not found: {script_task_id}",
-            )
-        pages = self.comic_repository.list_script_task_pages(script_task_id)
-        return {
-            "passed": (
-                {page.page_no for page in pages} == set(range(1, script_task.total_pages + 1))
-                and bool(pages)
-                and all(page.selected_image_id is not None for page in pages)
-            ),
-            "script_task_id": script_task_id,
-            "batch_task_id": None,
-            "evaluation_task_id": None,
-            "track_id": None,
-            "candidate_index": None,
-            "source_hash": None,
-        }
 
     def _build_manifest(
         self,
@@ -404,24 +624,26 @@ class ConsistencyEvaluationService:
                 if image is None:
                     missing_pages.append(page.page_no)
                     continue
-                path = self._validate_local_image(
-                    image.local_path,
+                verified = self._validate_stored_image(
+                    image.stored_object,
                     expected_sha=image.sha256,
                     issue_prefix="generated",
                     identifier=image.id,
                     errors=errors,
                 )
-                if path is None:
+                if verified is None:
                     missing_pages.append(page.page_no)
                     continue
+                object_key, actual_sha = verified
                 images.append(
                     {
                         "page_id": page.id,
                         "page_no": page.page_no,
                         "image_id": image.id,
                         "generation_run_id": run.id,
-                        "path": str(path),
-                        "sha256": self._sha256_file(path),
+                        "object_id": image.object_id,
+                        "object_key": object_key,
+                        "sha256": actual_sha,
                     }
                 )
             if missing_pages:
@@ -479,19 +701,21 @@ class ConsistencyEvaluationService:
         for character_id, character in sorted(character_by_id.items()):
             references: list[dict[str, Any]] = []
             for asset in assets_by_character.get(character_id, []):
-                path = self._validate_local_image(
-                    asset.local_path,
+                verified = self._validate_stored_image(
+                    asset.stored_object,
                     expected_sha=asset.sha256,
                     issue_prefix="reference",
                     identifier=asset.id,
                     errors=errors,
                 )
-                if path is not None:
+                if verified is not None:
+                    object_key, actual_sha = verified
                     references.append(
                         {
                             "asset_id": asset.id,
-                            "path": str(path),
-                            "sha256": self._sha256_file(path),
+                            "object_id": asset.object_id,
+                            "object_key": object_key,
+                            "sha256": actual_sha,
                             "role": asset.role.value,
                             "version": asset.version,
                         }
@@ -557,6 +781,9 @@ class ConsistencyEvaluationService:
             }
             for page in pages
         ]
+        project_id = script_task.project_id
+        script_task_id = script_task.id
+        resolved_batch_id = batch.id
         config = self.repository.get_config()
         thresholds = {
             field: float(getattr(config, field)) for field in THRESHOLD_FIELDS
@@ -573,9 +800,9 @@ class ConsistencyEvaluationService:
         return {
             "schema_version": 2,
             "metric_version": METRIC_VERSION,
-            "project_id": script_task.project_id,
-            "script_task_id": script_task.id,
-            "batch_task_id": batch.id,
+            "project_id": project_id,
+            "script_task_id": script_task_id,
+            "batch_task_id": resolved_batch_id,
             "thresholds": thresholds,
             "pages": page_payloads,
             "characters": characters,
@@ -608,7 +835,7 @@ class ConsistencyEvaluationService:
         *,
         batch_task_id: int,
     ) -> dict[str, Any]:
-        timeout_seconds = float(os.getenv("CONSISTENCY_COMFYUI_WAIT_TIMEOUT", "1800"))
+        timeout_seconds = get_settings().consistency_comfyui_wait_timeout
         started = time.monotonic()
         reachable = False
         comfy_client = self._comfy_client_for_batch(batch_task_id)
@@ -701,39 +928,70 @@ class ConsistencyEvaluationService:
             None,
         )
 
-    def _validate_local_image(
+    @staticmethod
+    def _manifest_object_keys(manifest: dict[str, Any]) -> list[str]:
+        keys: list[str] = []
+        for track in manifest.get("tracks", []):
+            for item in track.get("images", []):
+                if item.get("object_key"):
+                    keys.append(str(item["object_key"]))
+        for character in manifest.get("characters", []):
+            for ref in character.get("references", []):
+                if ref.get("object_key"):
+                    keys.append(str(ref["object_key"]))
+        return list(dict.fromkeys(keys))
+
+    @staticmethod
+    def _bind_materialized_paths(
+        manifest: dict[str, Any],
+        materialized: dict[str, Path],
+    ) -> dict[str, Any]:
+        """仅在子进程执行期注入物化路径，数据库快照仍保持与本地路径无关。"""
+
+        runtime_manifest = deepcopy(manifest)
+        for track in runtime_manifest.get("tracks", []):
+            for item in track.get("images", []):
+                key = item.get("object_key")
+                if key:
+                    item["path"] = str(materialized[str(key)])
+        for character in runtime_manifest.get("characters", []):
+            for ref in character.get("references", []):
+                key = ref.get("object_key")
+                if key:
+                    ref["path"] = str(materialized[str(key)])
+        return runtime_manifest
+
+    def _validate_stored_image(
         self,
-        value: str | None,
+        stored_object: StoredObject | None,
         *,
         expected_sha: str | None,
         issue_prefix: str,
         identifier: int,
         errors: list[dict[str, Any]],
-    ) -> Path | None:
-        if not value:
+    ) -> tuple[str, str] | None:
+        if stored_object is None or not stored_object.key:
             errors.append(
                 self._issue(
                     f"consistency.{issue_prefix}_file_missing",
-                    "A required local image path is missing.",
+                    "A required stored image object is missing.",
                     id=identifier,
                 )
             )
             return None
-        path = Path(value)
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        path = path.resolve()
-        if not path.is_file():
+        try:
+            content = self.store.read_bytes(stored_object.key)
+        except (ObjectStorageError, OSError):
             errors.append(
                 self._issue(
                     f"consistency.{issue_prefix}_file_missing",
-                    "A required local image file does not exist.",
+                    "A required stored image object does not exist.",
                     id=identifier,
-                    path=str(path),
+                    object_id=stored_object.id,
                 )
             )
             return None
-        actual_sha = self._sha256_file(path)
+        actual_sha = hashlib.sha256(content).hexdigest()
         if expected_sha and actual_sha.lower() != expected_sha.lower():
             errors.append(
                 self._issue(
@@ -743,15 +1001,7 @@ class ConsistencyEvaluationService:
                 )
             )
             return None
-        return path
-
-    @staticmethod
-    def _sha256_file(path: Path) -> str:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return stored_object.key, actual_sha
 
     @staticmethod
     def _vistorybench_tag(visual_type: str) -> str:

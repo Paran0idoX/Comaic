@@ -10,7 +10,7 @@ const { t } = useI18n()
   <!-- 说明按需展示；键盘和触屏也能打开，不占用正文空间。 -->
   <el-tooltip :content="content" :trigger="['hover', 'focus', 'click']" placement="top" popper-class="info-tip-popper" :show-after="150">
     <button type="button" class="info-tip" :aria-label="t('ux.informationFor', { label })" @click.stop @keydown.stop>
-      <el-icon><InfoFilled /></el-icon>
+      <el-icon aria-hidden="true"><InfoFilled /></el-icon>
     </button>
   </el-tooltip>
 </template>
@@ -27,9 +27,9 @@ const { t } = useI18n()
   border: 0;
   border-radius: 50%;
   background: transparent;
-  color: var(--text-soft);
+  color: var(--c-ink-muted);
   vertical-align: middle;
   cursor: help;
 }
-.info-tip:hover, .info-tip:focus-visible { background: var(--el-color-primary-light-9); color: var(--brand); }
+.info-tip:hover, .info-tip:focus-visible { background: var(--el-color-primary-light-9); color: var(--c-accent-text); }
 </style>

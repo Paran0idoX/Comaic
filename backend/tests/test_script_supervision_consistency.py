@@ -158,11 +158,10 @@ async def test_provider_error_cannot_echo_request_into_logs(caplog):
     assert "SYNTHETIC_PRIVATE_STORY" not in caplog.text and "test credential" not in caplog.text
 
 
-def test_supervisor_config_and_injected_model_isolated_without_mutation(monkeypatch):
+def test_supervisor_config_and_injected_model_isolated_without_mutation():
     config = LLMConfigInput(provider=LLMProvider.DEEPSEEK, base_url="", model="test-model",
                            api_key="test-only", global_system_prompt="creative prompt")
-    monkeypatch.setattr("backend.llm_clients.factory.get_active_chat_config_snapshot", lambda **kw: config)
-    agent = ScriptSupervisorAgent(jev_config=JevConfigInput(), rules_snapshot=default_script_review_rules())
+    agent = ScriptSupervisorAgent(llm_config=config, jev_config=JevConfigInput(), rules_snapshot=default_script_review_rules())
     assert agent._llm_config.global_system_prompt == "" and config.global_system_prompt == "creative prompt"
     assert agent.llm is None and agent._agent is None
     class Model(BaseModel):
@@ -209,13 +208,12 @@ def test_writer_missing_context_is_not_rendered_as_explicit_none():
     assert "角色 key：无" in format_pages([{"page_no": 1, "character_keys": []}])
 
 
-def test_fact_context_keeps_full_selected_independent_bindings_and_legacy_conditions():
+def test_fact_context_keeps_full_selected_independent_bindings():
     context = review_context()
-    context["section_scenes"][0].update(scene_definition_version=1, weather="小雨", updated_at="excluded")
-    context["pages"][0].pop("scene_conditions")
+    context["section_scenes"][0].update(updated_at="excluded")
     context["section_characters"][0]["updated_at"] = "excluded"
     facts = build_review_facts(readonly_pages=[], **context)
-    assert facts["pages"]["1"]["scene_conditions"]["weather"] == "小雨"
+    assert facts["pages"]["1"]["scene_conditions"] == context["pages"][0]["scene_conditions"]
     assert facts["outline"] == context["outline"] and "updated_at" not in str(facts)
     assert "temporary_changes" not in facts["section_characters"][0]
 

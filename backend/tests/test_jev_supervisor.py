@@ -209,9 +209,8 @@ async def test_fallback_chat_config_and_prompt_are_frozen(monkeypatch):
     from backend.llm_clients.factory import LLMConfigInput
     from backend.models.enums import LLMProvider
     current = LLMConfigInput(provider=LLMProvider.DEEPSEEK, base_url="", model="old-model", api_key="test-only", global_system_prompt="old prompt")
-    monkeypatch.setattr("backend.llm_clients.factory.get_active_chat_config_snapshot", lambda **kw: current)
     monkeypatch.setattr("backend.agents.script_supervisor_agent.get_jev_config_snapshot", lambda: ENABLED)
-    agent = ScriptSupervisorAgent(decision_client=Decision(probabilities={1: 0.96}))
+    agent = ScriptSupervisorAgent(llm_config=current, decision_client=Decision(probabilities={1: 0.96}))
     frozen_prompt = agent.prompt
     current = replace(current, model="new-model", global_system_prompt="new prompt")
     monkeypatch.setattr("backend.agents.script_supervisor_agent.get_jev_config_snapshot", lambda: replace(ENABLED, pass_threshold=0.999))
@@ -236,8 +235,7 @@ async def test_all_jev_passes_do_not_need_a_chat_key_or_model(monkeypatch):
     from backend.llm_clients.factory import LLMConfigInput
     from backend.models.enums import LLMProvider
     snapshot = LLMConfigInput(provider=LLMProvider.DEEPSEEK, base_url="", model="chat", api_key=None)
-    monkeypatch.setattr("backend.llm_clients.factory.get_active_chat_config_snapshot", lambda **kwargs: snapshot)
     monkeypatch.setattr("backend.llm_clients.factory.create_chat_model", lambda config: pytest.fail("Chat model initialized"))
-    agent = ScriptSupervisorAgent(jev_config=ENABLED, decision_client=Decision())
+    agent = ScriptSupervisorAgent(llm_config=snapshot, jev_config=ENABLED, decision_client=Decision())
     result = await agent.review_section_pages(**pages_context(1))
     assert result["reviews"][0]["passed"] and agent.llm is None

@@ -1,22 +1,23 @@
 from dataclasses import dataclass
 from copy import deepcopy
+from functools import lru_cache
 import json
 import re
 from typing import Any
 
 from backend.models.enums import (
-    GenerationMode,
     ImagePromptType,
-    PromptLanguage,
     ReferencePurpose,
+    ResolvedOutputLanguage,
     SubjectReferenceView,
     VisualAssetRole,
     VisualEntityType,
     WorkflowCapability,
 )
 from backend.utils.json_utils import canonical_hash
+from backend.utils.output_language import coerce_resolved_output_language
 from backend.utils.prompt_loader import PromptLoader
-from backend.services.reference_selection_service import IDENTITY_ROLES, ReferenceSelectionService
+from backend.services.references.selection import IDENTITY_ROLES, ReferenceSelectionService
 
 
 IDENTITY_REFERENCE_ROLES = IDENTITY_ROLES
@@ -36,7 +37,6 @@ SCENE_ROLES = {
     VisualAssetRole.LINEART.value,
     VisualAssetRole.SEGMENTATION.value,
 }
-STYLE_ROLES = {VisualAssetRole.STYLE_REFERENCE.value}
 CONTROL_CAPABILITY_BY_ROLE = {
     VisualAssetRole.POSE.value: WorkflowCapability.POSE.value,
     VisualAssetRole.DEPTH.value: WorkflowCapability.DEPTH.value,
@@ -132,35 +132,43 @@ class CompiledImageSpec:
     spec_hash: str
 
 
+@lru_cache(maxsize=1)
+def _compiler_template_catalog() -> dict[str, dict[str, Any]]:
+    return json.loads(PromptLoader.load("image_spec_compiler_templates.json"))
+
+
 class BaseImageSpecCompiler:
-    """模型无关 ImageSpec 编译器；差异只来自 Prompt 表达类型。"""
+    """模型无关 ImageSpec 编译器；支持中英双语模板与三类 Prompt 表达。"""
 
     compiler_key = "base"
-    compiler_version = "17"
+    compiler_version = "18"
     prompt_type = ImagePromptType.NATURAL_LANGUAGE
+
+    @staticmethod
+    def _compiler_templates(language: ResolvedOutputLanguage) -> dict[str, Any]:
+        return _compiler_template_catalog()[language.value]
 
     def compile(
         self,
         *,
         snapshot: dict[str, Any],
         shot_plan: dict[str, Any],
-        style_profile: dict[str, Any] | None,
         negative_prompts: dict[str, str],
-        generation_mode: GenerationMode,
         source_hash: str,
         reference_plan: dict[str, Any] | None = None,
-        prompt_language: PromptLanguage = PromptLanguage.ORIGINAL,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
         prompt_components: dict[str, str] | None = None,
     ) -> CompiledImageSpec:
+        resolved_language = coerce_resolved_output_language(
+            output_language,
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
+        templates = self._compiler_templates(resolved_language)
         reference_plan = reference_plan or ReferenceSelectionService.select(
             snapshot=snapshot, shot_plan=shot_plan,
         )
         warnings = [dict(item) for item in reference_plan.get("warnings", [])]
-        if generation_mode == GenerationMode.FINAL and warnings:
-            codes = ", ".join(item["code"] for item in warnings)
-            raise ValueError(f"Final image spec is missing canonical conditions: {codes}")
-        # ShotPlanner 的降级告警不代表视觉圣经缺失，因此不会额外阻断 Final；
-        # 但会进入每种 ImageSpec，供页面审查和工作流选择时查看。
+        # ShotPlanner 的降级告警会进入每种 ImageSpec，供页面审查和工作流选择时查看。
         warnings.extend(
             dict(item)
             for item in shot_plan.get("warnings", [])
@@ -169,8 +177,6 @@ class BaseImageSpecCompiler:
 
         subjects = self._subjects(snapshot, shot_plan, reference_plan)
         scene = self._scene(snapshot, shot_plan, reference_plan)
-        # 历史风格版本仍保存用于审计，新准备链路不再施加独立风格条件。
-        style: dict[str, Any] = {}
         render_text = bool(shot_plan.get("render_text", False))
         prompt_subjects = subjects
         prompt_scene = self._scene_prompt_projection(scene)
@@ -180,40 +186,53 @@ class BaseImageSpecCompiler:
         prompt_subjects, prompt_scene = self._deduplicate_accessory_mentions(
             subjects=prompt_subjects,
             scene=prompt_scene,
+            output_language=resolved_language,
         )
         capabilities = self._required_capabilities(
             subjects=subjects,
             scene=scene,
-            style=style,
             shot_plan=shot_plan,
         )
         tag_text, natural_text = self._positive_components(
-            subjects=prompt_subjects, scene=prompt_scene, style=style, render_text=render_text,
+            subjects=prompt_subjects,
+            scene=prompt_scene,
+            render_text=render_text,
+            output_language=resolved_language,
         )
         negative_constraints = self._negative_constraints(snapshot)
-        negative_constraints.extend(prop.get("negative_constraints", "") for prop in scene.get("props", []) if prop.get("negative_constraints"))
+        negative_constraints.extend(
+            prop.get("negative_constraints", "")
+            for prop in scene.get("props", [])
+            if prop.get("negative_constraints")
+        )
         tag_negative = self._join_tags(
             [
-                LAYOUT_NEGATIVE_TAGS,
-                TEXT_NEGATIVE_TAGS if not render_text else "",
-                UNIQUE_OBJECT_TAGS,
-                self._accessory_prompt_templates()["pocket_watch_negative_tags"]
-                if any(re.search(r"\bpocket watch\b|怀表", str((subject.get("accessories") or {}).get("description", "")), re.IGNORECASE)
-                       for subject in subjects) else "",
+                templates["layout_negative_tags"],
+                templates["text_negative_tags"] if not render_text else "",
+                templates["unique_object_tags"],
+                self._accessory_prompt_templates(resolved_language)["pocket_watch_negative_tags"]
+                if any(
+                    re.search(
+                        r"\bpocket watch\b|怀表",
+                        str((subject.get("accessories") or {}).get("description", "")),
+                        re.IGNORECASE,
+                    )
+                    for subject in subjects
+                )
+                else "",
                 negative_prompts.get("tag", ""),
-                style.get("negative_tag", ""),
                 *negative_constraints,
             ]
         )
         natural_negative = self._join_sentences(
             [
-                LAYOUT_NEGATIVE_INSTRUCTION,
-                TEXT_NEGATIVE_INSTRUCTION if not render_text else "",
-                UNIQUE_OBJECT_INSTRUCTION,
+                templates["layout_negative_instruction"],
+                templates["text_negative_instruction"] if not render_text else "",
+                templates["unique_object_instruction"],
                 negative_prompts.get("natural_language", ""),
-                style.get("negative_natural_language", ""),
                 *negative_constraints,
-            ]
+            ],
+            output_language=resolved_language,
         )
 
         if prompt_components is not None:
@@ -243,12 +262,10 @@ class BaseImageSpecCompiler:
             "schema_version": 3,
             "source_hash": source_hash,
             "prompt_type": self.prompt_type.value,
-            "generation_mode": generation_mode.value,
-            "prompt_language": prompt_language.value,
+            "prompt_language": resolved_language.value,
             "prompt": prompt,
             "subjects": subjects,
             "scene": scene,
-            "style": style,
             "shot_plan": shot_plan,
             "reference_plan": reference_plan,
             "required_capabilities": capabilities,
@@ -268,51 +285,80 @@ class BaseImageSpecCompiler:
         )
 
     @classmethod
-    def reference_positive_components(cls, spec: dict[str, Any], identities: dict[str, str]) -> tuple[str, str]:
+    def reference_positive_components(
+        cls,
+        spec: dict[str, Any],
+        identities: dict[str, str],
+        *,
+        output_language: ResolvedOutputLanguage | str | None = None,
+    ) -> tuple[str, str]:
         """实际传图后追加身份引用，稳定外貌、当前造型和本页变化仍共用文字规格。"""
+        resolved_language = coerce_resolved_output_language(
+            output_language or spec.get("prompt_language"),
+            default=ResolvedOutputLanguage.ENGLISH,
+        )
         subjects = deepcopy(spec.get("subjects") or [])
         scene = cls._scene_prompt_projection(deepcopy(spec.get("scene") or {}))
         render_text = bool((spec.get("shot_plan") or {}).get("render_text", False))
         if not render_text:
             subjects = cls._sanitize_prompt_value(subjects, mask_numbers=False)
             scene = cls._sanitize_prompt_value(scene, mask_numbers=True)
-        subjects, scene = cls._deduplicate_accessory_mentions(subjects=subjects, scene=scene)
+        subjects, scene = cls._deduplicate_accessory_mentions(
+            subjects=subjects,
+            scene=scene,
+            output_language=resolved_language,
+        )
         for subject in subjects:
             instruction = identities.get(subject.get("character_key", ""))
             if instruction:
                 subject.setdefault("identity", {})["reference_instruction"] = instruction
-        return cls._positive_components(subjects=subjects, scene=scene, style=spec.get("style") or {}, render_text=render_text)
+        return cls._positive_components(
+            subjects=subjects,
+            scene=scene,
+            render_text=render_text,
+            output_language=resolved_language,
+        )
 
     @classmethod
-    def _positive_components(cls, *, subjects, scene, style, render_text) -> tuple[str, str]:
+    def _positive_components(
+        cls,
+        *,
+        subjects,
+        scene,
+        render_text,
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+    ) -> tuple[str, str]:
         """文字规格与传图投影共用构图、状态和三类表达，避免两条路径丢失本页动作。"""
+        templates = cls._compiler_templates(output_language)
         tag_text = cls._join_tags(
             [
-                SINGLE_FRAME_TAGS,
-                NO_TEXT_TAGS if not render_text else "",
+                templates["single_frame_tags"],
+                templates["no_text_tags"] if not render_text else "",
                 cls._tag_positive(
                     subjects=subjects,
                     scene=scene,
-                    style=style,
+                    output_language=output_language,
                 ),
             ]
         ).strip()
         natural_text = cls._join_sentences(
             [
-                SINGLE_FRAME_INSTRUCTION,
-                NO_TEXT_INSTRUCTION if not render_text else "",
+                templates["single_frame_instruction"],
+                templates["no_text_instruction"] if not render_text else "",
                 cls._composition_instruction(
                     subjects=subjects,
                     scene=scene,
+                    output_language=output_language,
                 ),
                 cls._natural_language_positive(
                     subjects=subjects,
                     scene=scene,
-                    style=style,
+                    output_language=output_language,
                 ),
-                FINAL_SINGLE_FRAME_INSTRUCTION,
-                FINAL_NO_TEXT_INSTRUCTION if not render_text else "",
-            ]
+                templates["final_single_frame_instruction"],
+                templates["final_no_text_instruction"] if not render_text else "",
+            ],
+            output_language=output_language,
         ).strip()
         return tag_text, natural_text
 
@@ -389,9 +435,16 @@ class BaseImageSpecCompiler:
         return sorted(set(names), key=len, reverse=True)
 
     @staticmethod
-    def _accessory_prompt_templates() -> dict[str, str]:
+    def _accessory_prompt_templates(
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+    ) -> dict[str, str]:
         """配饰规则的生成文案集中存放，代码只负责判断同一物体是否被托起。"""
-        return json.loads(PromptLoader.load("image_spec_accessory_prompts.json"))
+        filename = (
+            "image_spec_accessory_prompts_zh.json"
+            if output_language == ResolvedOutputLanguage.CHINESE
+            else "image_spec_accessory_prompts.json"
+        )
+        return json.loads(PromptLoader.load(filename))
 
     @classmethod
     def _replace_accessory_mentions(cls, value: Any, aliases: list[str]) -> Any:
@@ -437,10 +490,15 @@ class BaseImageSpecCompiler:
         return False
 
     @classmethod
-    def _manipulated_accessory_description(cls, description: str) -> str:
+    def _manipulated_accessory_description(
+        cls,
+        description: str,
+        *,
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+    ) -> str:
         """手持时只保留一个空间位置，避免“胸前一枚、手里一枚”。"""
 
-        templates = cls._accessory_prompt_templates()
+        templates = cls._accessory_prompt_templates(output_language)
         chest_position = bool(re.search(r"胸前|\b(?:on|at)\s+(?:the\s+)?chest\b", description, re.IGNORECASE))
         text = re.sub(
             r"(?:悬挂|垂挂|挂|佩戴)(?:在|于)?胸前(?:的)?(?:颈链上)?",
@@ -452,7 +510,16 @@ class BaseImageSpecCompiler:
             templates["lifted_chest_en"],
             text,
         )
-        return " ".join((text, templates["held_chain"], templates["empty_chest"] if chest_position else "")).strip()
+        joiner = "" if output_language == ResolvedOutputLanguage.CHINESE else " "
+        return joiner.join(
+            part
+            for part in (
+                text,
+                templates["held_chain"],
+                templates["empty_chest"] if chest_position else "",
+            )
+            if part
+        ).strip()
 
     @classmethod
     def _deduplicate_accessory_mentions(
@@ -460,6 +527,7 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """只合并当前确实托起的挂链饰物，其它配件及取物来源保持原文。"""
 
@@ -474,7 +542,10 @@ class BaseImageSpecCompiler:
             for index, piece in enumerate(pieces):
                 piece_aliases = cls._accessory_aliases(piece)
                 if piece_aliases and cls._shot_manipulates_accessory(item, piece_aliases):
-                    pieces[index] = cls._manipulated_accessory_description(piece)
+                    pieces[index] = cls._manipulated_accessory_description(
+                        piece,
+                        output_language=output_language,
+                    )
                     aliases.extend(piece_aliases)
             all_aliases.extend(aliases)
             if aliases:
@@ -500,22 +571,25 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
     ) -> str:
         """把 ShotPlan 的空间约束提前，避免身份描述压过镜头与朝向。"""
 
+        templates = cls._compiler_templates(output_language)
+        chinese = output_language == ResolvedOutputLanguage.CHINESE
         camera = scene.get("camera") or {}
         scene_shot = scene.get("shot") or {}
         camera_values = [
             camera.get("shot_type"),
             camera.get("angle"),
-            f"{camera.get('lens_mm')}mm lens" if camera.get("lens_mm") else None,
+            templates["lens_mm"].format(lens_mm=camera.get("lens_mm")) if camera.get("lens_mm") else None,
             camera.get("camera_height"),
             camera.get("depth_of_field"),
         ]
         subject_values: list[str] = []
         for subject in subjects:
             shot = subject.get("shot") or {}
-            details = ", ".join(
+            details = ("，" if chinese else ", ").join(
                 str(value)
                 for value in (
                     shot.get("orientation"),
@@ -525,24 +599,31 @@ class BaseImageSpecCompiler:
                 if value
             )
             if details:
+                colon = "：" if chinese else ": "
                 subject_values.append(
-                    f"{subject.get('name') or subject.get('character_key')}: {details}"
+                    f"{subject.get('name') or subject.get('character_key')}{colon}{details}"
                 )
         count = len(subjects)
+        person_count_text = (
+            templates["person_count_single"]
+            if count == 1
+            else templates["person_count_plural"].format(count=count)
+        )
+        camera_joined = ("，" if chinese else ", ").join(str(value) for value in camera_values if value)
         values = [
-            f"The scene contains exactly {count} visible person{'s' if count != 1 else ''}; "
-            "each planned subject appears once and there are no duplicates or bystanders",
-            "Camera: " + ", ".join(str(value) for value in camera_values if value),
-            f"Framing: {scene_shot.get('framing_notes')}"
+            person_count_text,
+            templates["camera_prefix"].format(value=camera_joined) if camera_joined else "",
+            templates["framing_prefix"].format(value=scene_shot.get("framing_notes"))
             if scene_shot.get("framing_notes")
             else "",
-            f"Focal point: {scene_shot.get('focal_point')}"
+            templates["focal_point_prefix"].format(value=scene_shot.get("focal_point"))
             if scene_shot.get("focal_point")
             else "",
             *subject_values,
         ]
-        details = ". ".join(value for value in values if value)
-        return f"Treat this camera and composition as mandatory: {details}" if details else ""
+        detail_sep = "。" if chinese else ". "
+        details = detail_sep.join(value for value in values if value)
+        return templates["mandatory_composition"].format(details=details) if details else ""
 
     @staticmethod
     def _is_back_facing(shot: dict[str, Any]) -> bool:
@@ -567,13 +648,9 @@ class BaseImageSpecCompiler:
 
     @staticmethod
     def _usable_assets(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """资产不再按模型筛选；历史 LoRA 由工作流内化，因此不进入 ImageSpec。"""
+        """资产不再按模型筛选，直接原样保留。"""
 
-        return [
-            asset
-            for asset in values
-            if asset.get("role") != VisualAssetRole.LORA.value
-        ]
+        return list(values)
 
     @classmethod
     def _subjects(
@@ -655,10 +732,17 @@ class BaseImageSpecCompiler:
         }
 
     @staticmethod
-    def _scene_prompt_templates() -> dict[str, str]:
+    def _scene_prompt_templates(
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+    ) -> dict[str, str]:
         """本页环境优先于通用参考图陈设的文案，供三种表达共用。"""
 
-        return json.loads(PromptLoader.load("image_spec_scene_prompts.json"))
+        filename = (
+            "image_spec_scene_prompts_zh.json"
+            if output_language == ResolvedOutputLanguage.CHINESE
+            else "image_spec_scene_prompts.json"
+        )
+        return json.loads(PromptLoader.load(filename))
 
     @classmethod
     def _scene(cls, snapshot: dict[str, Any], shot_plan: dict[str, Any], reference_plan: dict[str, Any]) -> dict[str, Any]:
@@ -690,18 +774,6 @@ class BaseImageSpecCompiler:
         scene["camera"] = shot_plan.get("camera") or {}
         return scene
 
-    @classmethod
-    def _style(cls, style_profile: dict[str, Any]) -> dict[str, Any]:
-        style = dict(style_profile)
-        assets = cls._usable_assets(list(style.get("assets", [])))
-        style["assets"] = assets
-        style["references"] = [
-            asset
-            for asset in assets
-            if asset.get("role") == VisualAssetRole.STYLE_REFERENCE.value
-        ]
-        return style
-
     @staticmethod
     def _negative_constraints(snapshot: dict[str, Any]) -> list[str]:
         values: list[str] = []
@@ -724,8 +796,14 @@ class BaseImageSpecCompiler:
             values.append(str(scene["reference_negative_constraints"]).strip())
         return list(dict.fromkeys(value for value in values if value))
 
-    @staticmethod
-    def _character_state_tokens(subject: dict[str, Any]) -> list[str]:
+    @classmethod
+    def _character_state_tokens(
+        cls,
+        subject: dict[str, Any],
+        *,
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+    ) -> list[str]:
+        templates = cls._compiler_templates(output_language)
         outfit = subject.get("outfit") or {}
         accessories = subject.get("accessories") or {}
         values: list[str] = []
@@ -740,7 +818,10 @@ class BaseImageSpecCompiler:
                 for key, value in sorted(mapping.items())
                 if value not in (None, "", False)
             )
-        values.extend(f"holding {prop}" for prop in subject.get("held_props", []))
+        values.extend(
+            templates["holding_token"].format(prop=prop)
+            for prop in subject.get("held_props", [])
+        )
         return values
 
     @staticmethod
@@ -775,9 +856,13 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
-        style: dict[str, Any],
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
     ) -> str:
-        parts: list[Any] = ["masterpiece", "high quality", f"{len(subjects)} characters"]
+        templates = cls._compiler_templates(output_language)
+        parts: list[Any] = [
+            *templates["quality_tags"],
+            templates["character_count_tag"].format(count=len(subjects)),
+        ]
         for subject in subjects:
             identity = subject.get("identity") or {}
             outfit = subject.get("outfit") or {}
@@ -789,7 +874,7 @@ class BaseImageSpecCompiler:
                     # 背面不投影包含五官的固定外貌；当前发型、造型和局部状态仍保留。
                     identity.get("appearance") if not cls._is_back_facing(shot) else "",
                     identity.get("reference_instruction"),
-                    "rear view, face out of frame" if cls._is_back_facing(shot) else "",
+                    templates["rear_view_tag"] if cls._is_back_facing(shot) else "",
                     subject.get("hairstyle"),
                     cls._outfit_prompt_description(outfit),
                     ", ".join(str(value) for value in outfit.get("trigger_tokens", [])),
@@ -802,7 +887,7 @@ class BaseImageSpecCompiler:
                     shot.get("visible_state"),
                 )
             )
-            parts.extend(cls._character_state_tokens(subject))
+            parts.extend(cls._character_state_tokens(subject, output_language=output_language))
         camera = scene.get("camera") or {}
         scene_shot = scene.get("shot") or {}
         parts.extend(
@@ -815,15 +900,20 @@ class BaseImageSpecCompiler:
                 scene.get("weather") if scene_shot.get("background_visible", True) else "",
                 scene_shot.get("framing_notes"),
                 scene_shot.get("focal_point"),
-                cls._scene_prompt_templates()["reference_scope_tags"]
-                if scene.get("_shot_environment_projection") and scene_shot.get("background_visible", True) else "",
-                style.get("positive_tag"),
-                style.get("lighting"),
+                cls._scene_prompt_templates(output_language)["reference_scope_tags"]
+                if scene.get("_shot_environment_projection") and scene_shot.get("background_visible", True)
+                else "",
             )
         )
         if scene_shot.get("background_visible", True):
             parts.extend(cls._scene_state_tokens(scene))
-        parts.extend(f"visible object {prop.get('name')}: {prop.get('description', '')}" for prop in scene.get("props", []))
+        parts.extend(
+            templates["visible_object_tag"].format(
+                name=prop.get("name"),
+                description=prop.get("description", ""),
+            )
+            for prop in scene.get("props", [])
+        )
         parts.extend(str(value) for value in (scene.get("scene_conditions") or {}).values() if value)
         return cls._join_tags(parts)
 
@@ -833,8 +923,11 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
-        style: dict[str, Any],
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
     ) -> str:
+        templates = cls._compiler_templates(output_language)
+        chinese = output_language == ResolvedOutputLanguage.CHINESE
+        join_space = "" if chinese else " "
         subject_sentences: list[str] = []
         for subject in subjects:
             identity = subject.get("identity") or {}
@@ -843,78 +936,114 @@ class BaseImageSpecCompiler:
             shot = subject.get("shot") or {}
             accessory_description = str(accessories.get("description", "")).strip()
             accessory_sentence = (
-                " " + cls._accessory_prompt_templates()["accessory_description"].format(description=accessory_description)
+                join_space
+                + cls._accessory_prompt_templates(output_language)["accessory_description"].format(
+                    description=accessory_description
+                )
                 if accessory_description
                 else ""
             )
+            subject_name = subject.get("name") or subject.get("character_key")
             if cls._is_back_facing(shot):
-                appearance_sentence = (
-                    (str(identity.get("reference_instruction") or "") + " ") +
-                    f"{subject.get('name') or subject.get('character_key')} appears once "
-                    "and is shown strictly from behind; keep their face "
-                    "entirely out of frame and do not add another view of them."
+                ref_prefix = (
+                    (str(identity.get("reference_instruction") or "") + join_space)
+                    if identity.get("reference_instruction")
+                    else ""
+                )
+                appearance_sentence = templates["back_appearance"].format(
+                    ref_prefix=ref_prefix,
+                    name=subject_name,
                 )
             else:
-                appearance_sentence = (
-                    f"{subject.get('name') or subject.get('character_key')} has "
-                    f"{identity.get('appearance', '')}. Keep this exact appearance consistent."
+                appearance_sentence = templates["front_appearance"].format(
+                    name=subject_name,
+                    appearance=identity.get("appearance", ""),
                 )
                 if identity.get("reference_instruction"):
-                    appearance_sentence += " " + str(identity["reference_instruction"])
-            sentence = (
-                f"{appearance_sentence} " +
-                (f"Their hairstyle is {subject.get('hairstyle')} and they wear "
-                 if subject.get("hairstyle") else "They wear ") +
-                f"{cls._outfit_prompt_description(outfit)}.{accessory_sentence} They are "
-                f"{shot.get('action', '')}, "
-                f"in a {shot.get('pose', '')} pose, oriented {shot.get('orientation', '')}, "
-                f"looking {shot.get('gaze', '')}, with {shot.get('expression', '')}."
+                    appearance_sentence += join_space + str(identity["reference_instruction"])
+            outfit_desc = cls._outfit_prompt_description(outfit)
+            outfit_sentence = (
+                templates["hairstyle_and_outfit"].format(
+                    hairstyle=subject.get("hairstyle"),
+                    outfit=outfit_desc,
+                )
+                if subject.get("hairstyle")
+                else templates["outfit_only"].format(outfit=outfit_desc)
             )
-            state_text = ", ".join(cls._character_state_tokens(subject))
+            action_sentence = templates["subject_action"].format(
+                action=shot.get("action", ""),
+                pose=shot.get("pose", ""),
+                orientation=shot.get("orientation", ""),
+                gaze=shot.get("gaze", ""),
+                expression=shot.get("expression", ""),
+            )
+            sentence = f"{appearance_sentence}{join_space}{outfit_sentence}{accessory_sentence}{join_space}{action_sentence}"
+            state_text = ("，" if chinese else ", ").join(
+                cls._character_state_tokens(subject, output_language=output_language)
+            )
             if state_text:
-                sentence = f"{sentence} Current persistent state: {state_text}."
+                sentence = f"{sentence}{join_space}{templates['persistent_state'].format(state=state_text)}"
             if shot.get("visible_state"):
-                sentence = f"{sentence} Visible state on this page: {shot['visible_state']}."
+                sentence = f"{sentence}{join_space}{templates['visible_state'].format(state=shot['visible_state'])}"
             subject_sentences.append(" ".join(sentence.split()))
         camera = scene.get("camera") or {}
-        camera_text = ", ".join(
+        camera_text = ("，" if chinese else ", ").join(
             str(value)
             for value in (
                 camera.get("shot_type"),
                 camera.get("angle"),
-                f"{camera.get('lens_mm')}mm lens" if camera.get("lens_mm") else None,
+                templates["lens_mm"].format(lens_mm=camera.get("lens_mm")) if camera.get("lens_mm") else None,
                 camera.get("camera_height"),
                 camera.get("depth_of_field"),
             )
             if value
         )
-        scene_text = (
-            f"The scene is {scene.get('name', '')}: {scene.get('environment_details', '')}. "
-            f"{scene.get('reference_description', '')}. "
-            f"Lighting is {scene.get('lighting', '')}; weather is {scene.get('weather', '')}."
+        scene_text = templates["legacy_scene"].format(
+            name=scene.get("name", ""),
+            details=scene.get("environment_details", ""),
+            ref_desc=scene.get("reference_description", ""),
+            lighting=scene.get("lighting", ""),
+            weather=scene.get("weather", ""),
         )
         if scene.get("_shot_environment_projection"):
-            scene_text = cls._scene_prompt_templates()["projected_environment"].format(
+            scene_text = cls._scene_prompt_templates(output_language)["projected_environment"].format(
                 framing_notes=(scene.get("shot") or {}).get("framing_notes", "")
             )
         if not (scene.get("shot") or {}).get("background_visible", True):
-            scene_text = "This shot has no visible background; do not add scenery merely to reproduce a scene reference."
-        scene_state = ", ".join(cls._scene_state_tokens(scene)) if (scene.get("shot") or {}).get("background_visible", True) else ""
+            scene_text = templates["no_background"]
+        scene_state = (
+            ("，" if chinese else ", ").join(cls._scene_state_tokens(scene))
+            if (scene.get("shot") or {}).get("background_visible", True)
+            else ""
+        )
         if scene_state:
-            scene_text = f"{scene_text} Current scene state: {scene_state}."
-        conditions = "; ".join(f"{key}: {value}" for key, value in (scene.get("scene_conditions") or {}).items() if value)
+            scene_text = f"{scene_text}{join_space}{templates['scene_state'].format(state=scene_state)}"
+        cond_sep = "；" if chinese else "; "
+        cond_colon = "：" if chinese else ": "
+        conditions = cond_sep.join(
+            f"{key}{cond_colon}{value}"
+            for key, value in (scene.get("scene_conditions") or {}).items()
+            if value
+        )
         if conditions:
-            scene_text += " " + cls._scene_prompt_templates()["page_conditions"].format(conditions=conditions)
+            scene_text += join_space + cls._scene_prompt_templates(output_language)["page_conditions"].format(
+                conditions=conditions
+            )
         return cls._join_sentences(
             [
-                "Create one coherent standalone cinematic splash illustration",
+                templates["opening_instruction"],
                 *subject_sentences,
                 scene_text,
-                *[f"The visible catalog object {prop.get('name')} is {prop.get('description', '')}" for prop in scene.get("props", [])],
-                f"Use this camera setup: {camera_text}" if camera_text else "",
-                style.get("positive_natural_language", ""),
-                style.get("lighting", ""),
-            ]
+                *[
+                    templates["visible_prop_sentence"].format(
+                        name=prop.get("name"),
+                        description=prop.get("description", ""),
+                    )
+                    for prop in scene.get("props", [])
+                ],
+                templates["camera_setup"].format(camera=camera_text) if camera_text else "",
+            ],
+            output_language=output_language,
         )
 
     @classmethod
@@ -922,9 +1051,7 @@ class BaseImageSpecCompiler:
         cls,
         *,
         snapshot: dict[str, Any],
-        style_profile: dict[str, Any] | None,
     ) -> list[dict[str, str]]:
-        # 保留私有兼容入口，但就绪只取本页所需参考，不要求风格或独立服装图片。
         return ReferenceSelectionService.select(snapshot=snapshot, shot_plan={})["warnings"]
 
     @staticmethod
@@ -932,7 +1059,6 @@ class BaseImageSpecCompiler:
         *,
         subjects: list[dict[str, Any]],
         scene: dict[str, Any],
-        style: dict[str, Any],
         shot_plan: dict[str, Any],
     ) -> list[str]:
         capabilities = {WorkflowCapability.TXT2IMG.value}
@@ -947,7 +1073,6 @@ class BaseImageSpecCompiler:
         references.extend(scene.get("references", []))
         for prop in scene.get("props", []):
             references.extend(prop.get("references", []))
-        references.extend(style.get("references", []))
         controls.update(scene.get("controls", {}))
         if references:
             capabilities.add(WorkflowCapability.REFERENCE_IMAGE.value)
@@ -967,9 +1092,17 @@ class BaseImageSpecCompiler:
         return ", ".join(dict.fromkeys(normalized))
 
     @staticmethod
-    def _join_sentences(values: list[Any]) -> str:
-        normalized = [str(value).strip(" .") for value in values if str(value or "").strip(" .")]
-        return ". ".join(dict.fromkeys(normalized)) + ("." if normalized else "")
+    def _join_sentences(
+        values: list[Any],
+        *,
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+    ) -> str:
+        normalized = [str(value).strip(" .。") for value in values if str(value or "").strip(" .。")]
+        if not normalized:
+            return ""
+        if output_language == ResolvedOutputLanguage.CHINESE:
+            return "。".join(dict.fromkeys(normalized)) + "。"
+        return ". ".join(dict.fromkeys(normalized)) + "."
 
 
 class TagImageSpecCompiler(BaseImageSpecCompiler):

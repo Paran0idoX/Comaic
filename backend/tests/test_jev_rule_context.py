@@ -60,7 +60,7 @@ async def test_legacy_json_and_omitted_put_fields_preserve_choices(rules_app):
     app, sessions = rules_app
     legacy = [rule.model_dump(mode='json', exclude={'jev_context_sources'}) for rule in default_script_review_rules().rules]
     with sessions() as db:
-        db.add(AppSettings(id=1, script_review_rules_json=json.dumps(legacy))); db.commit()
+        db.add(AppSettings(id=1, script_review_rules=legacy)); db.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         config = (await client.get('/api/settings/script-review-rules')).json()
         assert config['context_options'] == [source.value for source in Source]
@@ -128,10 +128,6 @@ def test_overlaps_deduplicated_actual_bindings_take_precedence_and_legacy_condit
     assert context['character_baselines'][0]['appearance'] == 'actual identity'
     assert 'page_plan' not in context and 'characters' not in context['section_plan']
     assert 'hidden-baseline' not in json.dumps(state)
-    ctx['pages'][0].pop('scene_conditions')
-    ctx['section_scenes'][0].update(scene_definition_version=1, time_of_day='午夜', weather='暴雨', lighting='月光')
-    legacy = state_for([Source.PAGE_CONDITIONS], ctx)
-    assert legacy['context']['scene_conditions']['weather'] == '暴雨'
     assert 'weather' not in state_for([Source.BOUND_SCENE], ctx)['context']['scenes'][0]
 
 

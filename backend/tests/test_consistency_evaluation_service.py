@@ -1,5 +1,4 @@
-import hashlib
-import json
+from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
@@ -10,6 +9,8 @@ from sqlalchemy.pool import StaticPool
 
 from backend.evaluation.runtime import METRIC_VERSION, RuntimeReadiness
 from backend.i18n.errors import AppError
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
 from backend.models.comic import (
     Base,
     ComicImage,
@@ -23,7 +24,7 @@ from backend.models.comic import (
     ScriptCharacter,
     ScriptGenerationTask,
     ScriptSection,
-    Session as ComicSession,
+    ConversationSession,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -32,7 +33,6 @@ from backend.models.enums import (
     ComicPageStatus,
     ConsistencyEvaluationStatus,
     ConsistencyTrackStatus,
-    GenerationMode,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
@@ -56,13 +56,10 @@ from backend.repositories.consistency_evaluation_repository import (
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
 
 
-def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _image(path: Path, color: tuple[int, int, int]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (32, 32), color).save(path)
+def _image_bytes(color: tuple[int, int, int]) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (32, 32), color).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 def _ready_runtime() -> RuntimeReadiness:
@@ -153,7 +150,7 @@ def evaluation_fixture(tmp_path: Path):
     Session = sessionmaker(bind=engine, future=True)
     with Session() as session:
         project = ComicProject(title="Consistency")
-        outline_session = ComicSession(
+        outline_session = ConversationSession(
             project=project,
             thread_id="consistency-test",
             purpose=SessionPurpose.OUTLINE,
@@ -219,7 +216,6 @@ def evaluation_fixture(tmp_path: Path):
             script_task_id=script_task.id,
             tool_preset_id=preset.id,
             task_kind=GenerationTaskKind.BATCH,
-            generation_mode=GenerationMode.FINAL,
             seed_strategy=SeedStrategy.SHARED_CANDIDATE,
             candidate_count=1,
             status=GenerationTaskStatus.SUCCEEDED,
@@ -227,7 +223,7 @@ def evaluation_fixture(tmp_path: Path):
         )
         session.add(batch)
         session.flush()
-        generated_paths = []
+        ingest = ImageIngestService(session, get_object_store())
         for page in pages:
             page_task = GenerationTask(
                 project_id=project.id,
@@ -236,7 +232,6 @@ def evaluation_fixture(tmp_path: Path):
                 tool_preset_id=preset.id,
                 parent_task_id=batch.id,
                 task_kind=GenerationTaskKind.PAGE,
-                generation_mode=GenerationMode.FINAL,
                 seed_strategy=SeedStrategy.SHARED_CANDIDATE,
                 candidate_count=1,
                 status=GenerationTaskStatus.SUCCEEDED,
@@ -254,25 +249,21 @@ def evaluation_fixture(tmp_path: Path):
                 candidate_index=1,
                 seed=123,
                 seed_strategy=SeedStrategy.SHARED_CANDIDATE,
-                generation_mode=GenerationMode.FINAL,
                 status=GenerationRunStatus.SUCCEEDED,
             )
             session.add(run)
             session.flush()
-            path = tmp_path / f"page-{page.page_no}.png"
-            _image(path, (page.page_no * 30, 50, 70))
-            generated_paths.append(path)
+            ingested = ingest.ingest(_image_bytes((page.page_no * 30, 50, 70)))
             session.add(
                 ComicImage(
                     page_id=page.id,
                     generation_run_id=run.id,
                     artifact_index=1,
-                    local_path=str(path),
-                    sha256=_sha(path),
+                    object_id=ingested.stored_object.id,
+                    sha256=ingested.sha256,
                 )
             )
-        reference_path = tmp_path / "hero-reference.png"
-        _image(reference_path, (100, 20, 20))
+        ref_ingested = ingest.ingest(_image_bytes((100, 20, 20)))
         reference = VisualAsset(
             project_id=project.id,
             entity_type=VisualEntityType.CHARACTER,
@@ -280,9 +271,9 @@ def evaluation_fixture(tmp_path: Path):
             entity_key=character.character_key,
             role=VisualAssetRole.IDENTITY_FULL_BODY,
             storage_kind=VisualAssetStorageKind.LOCAL_FILE,
-            local_path=str(reference_path),
+            object_id=ref_ingested.stored_object.id,
             mime_type="image/png",
-            sha256=_sha(reference_path),
+            sha256=ref_ingested.sha256,
             version=1,
             status=ApprovalStatus.APPROVED,
             source=VisualAssetSource.UPLOAD,
@@ -301,7 +292,7 @@ def evaluation_fixture(tmp_path: Path):
 def _service(fixture, *, runner=None, comfy=None):
     return ConsistencyEvaluationService(
         ConsistencyEvaluationRepository(fixture["session"]),
-        output_dir=fixture["tmp_path"] / "outputs",
+        work_dir=fixture["tmp_path"] / "work",
         runtime_probe=_ready_runtime,
         process_runner=runner or PassingRunner(),
         comfy_client=comfy or FakeComfyClient(),
@@ -364,8 +355,9 @@ def test_new_approved_generated_reference_changes_the_evaluation_baseline(
     service = _service(evaluation_fixture)
     before = service.batch_readiness(evaluation_fixture["batch_id"])
     reference = evaluation_fixture["reference"]
-    generated_reference_path = evaluation_fixture["tmp_path"] / "hero-face.png"
-    _image(generated_reference_path, (120, 40, 30))
+    ingested = ImageIngestService(
+        evaluation_fixture["session"], get_object_store()
+    ).ingest(_image_bytes((120, 40, 30)))
     generated_reference = VisualAsset(
         project_id=reference.project_id,
         entity_type=VisualEntityType.CHARACTER,
@@ -373,9 +365,9 @@ def test_new_approved_generated_reference_changes_the_evaluation_baseline(
         entity_key=reference.entity_key,
         role=VisualAssetRole.IDENTITY_FACE,
         storage_kind=VisualAssetStorageKind.LOCAL_FILE,
-        local_path=str(generated_reference_path),
+        object_id=ingested.stored_object.id,
         mime_type="image/png",
-        sha256=_sha(generated_reference_path),
+        sha256=ingested.sha256,
         version=1,
         status=ApprovalStatus.APPROVED,
         source=VisualAssetSource.GENERATED_IMAGE,
@@ -433,12 +425,11 @@ def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_sele
     track = task.tracks[0]
     assert track.status == ConsistencyTrackStatus.PASSED
     assert track.passed is True
-    assert json.loads(track.details_json)["reference_baseline"]["reference_count"] == 1
+    assert track.details["reference_baseline"]["reference_count"] == 1
 
     service.adopt_track(track.id)
-    gate = service.script_gate(evaluation_fixture["script_task_id"])
-    assert gate["passed"] is True
-    assert gate["track_id"] is None
+    session = evaluation_fixture["session"]
+    assert all(page.selected_image_id is not None for page in session.query(ComicPage).all())
 
     service.update_config(
         cids_cross_min=0.9,
@@ -448,7 +439,7 @@ def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_sele
         occm_min=70,
         copy_paste_max=0.3,
     )
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
+    assert all(page.selected_image_id is not None for page in session.query(ComicPage).all())
     with pytest.raises(AppError) as exc_info:
         service.adopt_track(track.id)
     assert exc_info.value.code == "consistency.result_stale"
@@ -457,10 +448,6 @@ def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_sele
 def test_optional_reference_batches_can_be_evaluated_and_low_scores_can_be_adopted(evaluation_fixture):
     session = evaluation_fixture["session"]
     batch = session.get(GenerationTask, evaluation_fixture["batch_id"])
-    batch.generation_mode = GenerationMode.PREVIEW
-    for run in session.query(GenerationRun).filter_by(batch_task_id=batch.id):
-        run.generation_mode = GenerationMode.PREVIEW
-    session.commit()
     service = _service(evaluation_fixture, runner=BelowBenchmarkRunner())
     assert service.batch_readiness(batch.id)["ready"]
     task = service.run_task(service.create_task(batch.id).id)
@@ -468,26 +455,9 @@ def test_optional_reference_batches_can_be_evaluated_and_low_scores_can_be_adopt
     track = task.tracks[0]
     assert track.status == ConsistencyTrackStatus.FAILED
     assert not track.passed
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is False
+    assert all(page.selected_image_id is None for page in session.query(ComicPage).all())
     service.adopt_track(track.id)
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
-
-
-def test_manual_selection_completes_without_evaluation_or_a_reference_baseline(evaluation_fixture):
-    session = evaluation_fixture["session"]
-    session.delete(evaluation_fixture["reference"])
-    pages = session.query(ComicPage).all()
-    for page in pages:
-        image = page.images[0]
-        page.selected_image_id = image.id
-        image.is_selected = True
-    session.commit()
-    service = _service(evaluation_fixture)
-    assert not service.batch_readiness(evaluation_fixture["batch_id"])["ready"]
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
-    pages[0].selected_image_id = None
-    session.commit()
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is False
+    assert all(page.selected_image_id is not None for page in session.query(ComicPage).all())
 
 
 def test_failed_evaluation_does_not_invalidate_existing_manual_selection(evaluation_fixture):
@@ -498,7 +468,7 @@ def test_failed_evaluation_does_not_invalidate_existing_manual_selection(evaluat
     service.process_runner = FailingRunner()
     failed = service.run_task(service.create_task(evaluation_fixture["batch_id"]).id)
     assert failed.status == ConsistencyEvaluationStatus.FAILED
-    assert service.script_gate(evaluation_fixture["script_task_id"])["passed"] is True
+    assert all(page.selected_image_id is not None for page in evaluation_fixture["session"].query(ComicPage).all())
 
 
 def test_gate_uses_and_and_skips_only_explicitly_inapplicable_metrics() -> None:

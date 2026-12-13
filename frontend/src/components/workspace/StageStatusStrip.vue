@@ -1,0 +1,477 @@
+<script setup lang="ts">
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  CircleCheck,
+  Clock,
+  InfoFilled,
+  Warning,
+} from '@element-plus/icons-vue'
+import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter, type RouteLocationRaw } from 'vue-router'
+
+import {
+  summarizeStageItems,
+  type StageStatusItem,
+  type StageStatusTone,
+} from '@/components/workspace/stageStatus'
+
+// 40px 单行阶段状态条：替代旧多卡 WorkflowReadiness；全部就绪自动收折，存在阻塞/待办/过期时自动展开。
+const props = withDefaults(
+  defineProps<{
+    title?: string
+    items: StageStatusItem[]
+    primaryActionLabel?: string
+    primaryActionTo?: RouteLocationRaw | null
+    primaryActionDisabled?: boolean
+  }>(),
+  {
+    title: undefined,
+    primaryActionLabel: undefined,
+    primaryActionTo: null,
+    primaryActionDisabled: false,
+  },
+)
+
+const emit = defineEmits<{
+  action: [item: StageStatusItem]
+  primaryAction: []
+}>()
+
+const router = useRouter()
+const { t } = useI18n()
+
+const summary = computed(() => summarizeStageItems(props.items))
+const expanded = ref(summary.value.hasAttention)
+
+// 存在待办/阻塞/过期时自动展开，全部就绪时自动收折；若从非阻塞升级为出现阻塞也重新展开，其余场景尊重用户手动收折。
+watch(
+  () => [summary.value.hasAttention, summary.value.blockedCount > 0] as const,
+  ([hasAttention, hasBlocked], [prevAttention, prevBlocked]) => {
+    if (hasAttention !== prevAttention) {
+      expanded.value = hasAttention
+      return
+    }
+    if (hasBlocked && !prevBlocked) {
+      expanded.value = true
+    }
+  },
+)
+
+const toneIcon = (tone: StageStatusTone) => {
+  if (tone === 'ready') return CircleCheck
+  if (tone === 'blocked' || tone === 'stale') return Warning
+  if (tone === 'pending') return Clock
+  return InfoFilled
+}
+
+type AttentionBadge = {
+  key: 'blocked' | 'stale' | 'pending'
+  tone: 'blocked' | 'stale' | 'pending'
+  text: string
+}
+
+const rawAttentionBuckets = computed<AttentionBadge[]>(() => {
+  const list: AttentionBadge[] = []
+  if (summary.value.blockedCount > 0) {
+    list.push({
+      key: 'blocked',
+      tone: 'blocked',
+      text: t('stageStatus.blockedSummary', { count: summary.value.blockedCount }),
+    })
+  }
+  if (summary.value.staleCount > 0) {
+    list.push({
+      key: 'stale',
+      tone: 'stale',
+      text: t('stageStatus.staleSummary', { count: summary.value.staleCount }),
+    })
+  }
+  if (summary.value.pendingCount > 0) {
+    list.push({
+      key: 'pending',
+      tone: 'pending',
+      text: t('stageStatus.pendingSummary', { count: summary.value.pendingCount }),
+    })
+  }
+  return list
+})
+
+const customTitle = computed(() => props.title?.trim() || '')
+
+const summaryHeadline = computed(() => {
+  if (customTitle.value) {
+    return customTitle.value
+  }
+  if (summary.value.allReady) {
+    return t('stageStatus.allReady')
+  }
+  if (rawAttentionBuckets.value.length === 1) {
+    return rawAttentionBuckets.value[0]!.text
+  }
+  if (rawAttentionBuckets.value.length > 1) {
+    return t('stageStatus.attentionSummary', { count: summary.value.attentionCount })
+  }
+  return t('stageStatus.overview')
+})
+
+// 无自定义标题且仅存在单类待处理项时，标题本身已给出该摘要，不再并排重复渲染同文案胶囊。
+const attentionBadges = computed<AttentionBadge[]>(() => {
+  if (customTitle.value) {
+    return rawAttentionBuckets.value
+  }
+  return rawAttentionBuckets.value.length > 1 ? rawAttentionBuckets.value : []
+})
+
+const showReadyNote = computed(() => summary.value.allReady && Boolean(customTitle.value))
+
+const itemDetailText = (item: StageStatusItem) =>
+  item.detail?.trim() || t(`stageStatus.statuses.${item.status}`)
+
+const toggleExpanded = () => {
+  if (props.items.length === 0) return
+  expanded.value = !expanded.value
+}
+
+const handleItemAction = async (item: StageStatusItem) => {
+  if (item.actionDisabled) return
+  item.onAction?.()
+  emit('action', item)
+  if (item.to) {
+    await router.push(item.to)
+  }
+}
+
+const handlePrimaryAction = async () => {
+  if (props.primaryActionDisabled) return
+  emit('primaryAction')
+  if (props.primaryActionTo) {
+    await router.push(props.primaryActionTo)
+  }
+}
+</script>
+
+<template>
+  <section
+    class="stage-strip sheet"
+    :class="`stage-strip--${summary.overallTone}`"
+  >
+    <div class="stage-strip__bar">
+      <button
+        type="button"
+        class="stage-strip__toggle"
+        :aria-expanded="expanded"
+        :disabled="items.length === 0"
+        @click="toggleExpanded"
+      >
+        <el-icon class="stage-strip__lead-icon" aria-hidden="true">
+          <component :is="toneIcon(summary.overallTone)" />
+        </el-icon>
+        <span class="stage-strip__headline" aria-live="polite">{{ summaryHeadline }}</span>
+        <span
+          v-for="badge in attentionBadges"
+          :key="badge.key"
+          class="stage-strip__pill tabular"
+          :class="`stage-strip__pill--${badge.tone}`"
+        >
+          {{ badge.text }}
+        </span>
+        <span v-if="showReadyNote" class="stage-strip__ready-note">
+          {{ t('stageStatus.statuses.ready') }}
+        </span>
+        <el-icon v-if="items.length > 0" class="stage-strip__chevron" aria-hidden="true">
+          <component :is="expanded ? ArrowUp : ArrowDown" />
+        </el-icon>
+        <span v-if="items.length > 0" class="stage-strip__toggle-hint">
+          {{ expanded ? t('stageStatus.collapse') : t('stageStatus.expand') }}
+        </span>
+      </button>
+
+      <div v-if="$slots.actions || primaryActionLabel" class="stage-strip__bar-actions">
+        <slot name="actions" />
+        <el-button
+          v-if="primaryActionLabel"
+          size="small"
+          plain
+          :disabled="primaryActionDisabled"
+          @click="handlePrimaryAction"
+        >
+          <span>{{ primaryActionLabel }}</span>
+          <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
+        </el-button>
+      </div>
+    </div>
+
+    <ul v-if="expanded && items.length > 0" class="stage-strip__list">
+      <li
+        v-for="item in items"
+        :key="item.key"
+        class="stage-strip__item"
+        :class="`stage-strip__item--${item.status}`"
+      >
+        <el-icon class="stage-strip__item-icon" aria-hidden="true">
+          <component :is="toneIcon(item.status)" />
+        </el-icon>
+        <div class="stage-strip__item-copy">
+          <strong class="stage-strip__item-label">{{ item.label }}</strong>
+          <span class="stage-strip__item-detail tabular">{{ itemDetailText(item) }}</span>
+        </div>
+        <el-button
+          v-if="item.actionLabel"
+          link
+          type="primary"
+          size="small"
+          :disabled="item.actionDisabled"
+          @click="handleItemAction(item)"
+        >
+          <span>{{ item.actionLabel }}</span>
+          <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
+        </el-button>
+      </li>
+    </ul>
+  </section>
+</template>
+
+<style scoped>
+.stage-strip {
+  overflow: hidden;
+  min-width: 0;
+}
+
+.stage-strip--blocked {
+  border-color: var(--c-job-failed-border);
+}
+
+.stage-strip--stale,
+.stage-strip--pending {
+  border-color: var(--c-job-suspended-border);
+}
+
+.stage-strip--ready {
+  border-color: var(--c-job-succeeded-border);
+}
+
+/* 固定 40px 单行紧凑状态条，保证不挤压工作台首屏视口。 */
+.stage-strip__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 40px;
+  padding: 4px 12px;
+  min-width: 0;
+}
+
+.stage-strip--blocked .stage-strip__bar {
+  background: var(--c-job-failed-bg);
+}
+
+.stage-strip--stale .stage-strip__bar,
+.stage-strip--pending .stage-strip__bar {
+  background: var(--c-job-suspended-bg);
+}
+
+.stage-strip--ready .stage-strip__bar {
+  background: var(--c-job-succeeded-bg);
+}
+
+.stage-strip--info .stage-strip__bar {
+  background: var(--c-surface-subtle);
+}
+
+.stage-strip__toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-ink-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.stage-strip__toggle:disabled {
+  cursor: default;
+}
+
+.stage-strip__lead-icon {
+  flex: 0 0 auto;
+  font-size: 14px;
+}
+
+.stage-strip--blocked .stage-strip__lead-icon {
+  color: var(--c-job-failed-fg);
+}
+
+.stage-strip--stale .stage-strip__lead-icon,
+.stage-strip--pending .stage-strip__lead-icon {
+  color: var(--c-job-suspended-fg);
+}
+
+.stage-strip--ready .stage-strip__lead-icon {
+  color: var(--c-job-succeeded-fg);
+}
+
+.stage-strip--info .stage-strip__lead-icon {
+  color: var(--c-accent-text);
+}
+
+.stage-strip__headline {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-strip__pill {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.stage-strip__pill--blocked {
+  color: var(--c-job-failed-fg);
+  background: var(--c-surface);
+  border: 1px solid var(--c-job-failed-border);
+}
+
+.stage-strip__pill--stale,
+.stage-strip__pill--pending {
+  color: var(--c-job-suspended-fg);
+  background: var(--c-surface);
+  border: 1px solid var(--c-job-suspended-border);
+}
+
+.stage-strip__ready-note {
+  flex: 0 0 auto;
+  color: var(--c-job-succeeded-fg);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.stage-strip__chevron {
+  flex: 0 0 auto;
+  margin-left: 2px;
+  font-size: 13px;
+  color: var(--c-ink-muted);
+}
+
+.stage-strip__toggle-hint {
+  flex: 0 0 auto;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.stage-strip__bar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.stage-strip__bar-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.stage-strip__action-icon {
+  margin-left: 3px;
+  font-size: 13px;
+}
+
+.stage-strip__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-border);
+}
+
+.stage-strip__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 14px;
+  background: var(--c-surface);
+}
+
+.stage-strip__item-icon {
+  flex: 0 0 auto;
+  font-size: 14px;
+  color: var(--c-ink-muted);
+}
+
+.stage-strip__item--ready .stage-strip__item-icon {
+  color: var(--c-job-succeeded-fg);
+}
+
+.stage-strip__item--blocked .stage-strip__item-icon {
+  color: var(--c-job-failed-fg);
+}
+
+.stage-strip__item--stale .stage-strip__item-icon,
+.stage-strip__item--pending .stage-strip__item-icon {
+  color: var(--c-job-suspended-fg);
+}
+
+.stage-strip__item--info .stage-strip__item-icon {
+  color: var(--c-accent-text);
+}
+
+.stage-strip__item-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.stage-strip__item-label {
+  color: var(--c-ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.stage-strip__item-detail {
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767.98px) {
+  .stage-strip__bar {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+  }
+
+  .stage-strip__toggle-hint {
+    display: none;
+  }
+
+  .stage-strip__bar-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+</style>

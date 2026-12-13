@@ -1,4 +1,8 @@
-import { ApiError, apiHeaders, normalizeBackendError, parseApiErrorResponse } from './errors'
+import type { ApiError } from './errors'
+import { request } from './http'
+import type { BackgroundJob } from './jobs'
+import type { AIOutputLanguage } from './settings'
+import { parseSseJsonData, ssePayloadToApiError, streamSse } from './sse'
 
 export type OutlineVersion = {
   version_id: number
@@ -41,138 +45,70 @@ export type OutlineMessage = {
   content: string
 }
 
-type StreamOutlineChatOptions = {
+export type StreamOutlineChatOptions = {
   threadId: string
   message: string
+  outputLanguage?: AIOutputLanguage | null
+  signal?: AbortSignal
   onToken: (text: string) => void
-  onOutline: (outline: OutlineVersion) => void
-  onDone: (threadId: string) => void
+  onOutline?: (outline: OutlineVersion) => void
+  onSnapshotJob?: (job: BackgroundJob) => void
+  onDone: (threadId: string, snapshotJob?: BackgroundJob | null) => void
   onError: (error: ApiError) => void
 }
 
-type SseEvent = {
-  event: string
-  data: string
-}
-
-const requestJson = async <T>(url: string, options: RequestInit): Promise<T> => {
-  const response = await fetch(url, {
-    ...options,
-    headers: apiHeaders(options.headers),
-  })
-
-  if (!response.ok) {
-    throw await parseApiErrorResponse(response)
-  }
-
-  return (await response.json()) as T
-}
-
 export const resolveOutlineSession = (projectId: number): Promise<OutlineSession> =>
-  requestJson<OutlineSession>('/api/outline/sessions/resolve', {
+  request<OutlineSession>('/api/outline/sessions/resolve', {
     method: 'POST',
     body: JSON.stringify({ project_id: projectId }),
   })
 
 export const confirmOutlineVersion = (versionId: number): Promise<OutlineVersion> =>
-  requestJson<OutlineVersion>(`/api/outline/versions/${versionId}/confirm`, {
+  request<OutlineVersion>(`/api/outline/versions/${versionId}/confirm`, {
     method: 'POST',
   })
 
-// 后端使用 POST SSE，浏览器原生 EventSource 不支持 POST，所以这里手动解析 ReadableStream。
+/** 交互式逐 token 大纲对话：复用统一 POST-SSE 客户端，并接收后台 outline_snapshot Job 句柄。 */
 export const streamOutlineChat = async ({
   threadId,
   message,
+  outputLanguage,
+  signal,
   onToken,
   onOutline,
+  onSnapshotJob,
   onDone,
   onError,
 }: StreamOutlineChatOptions): Promise<void> => {
-  const response = await fetch('/api/outline/chat/stream', {
+  const body: Record<string, unknown> = {
+    thread_id: threadId,
+    message,
+  }
+  if (outputLanguage) {
+    body.output_language = outputLanguage
+  }
+  await streamSse({
+    url: '/api/outline/chat/stream',
     method: 'POST',
-    headers: apiHeaders(),
-    body: JSON.stringify({
-      thread_id: threadId,
-      message,
-    }),
-  })
-
-  if (!response.ok || response.body === null) {
-    throw await parseApiErrorResponse(response)
-  }
-
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-
-  const handleEvent = (event: SseEvent) => {
-    const payload = event.data ? JSON.parse(event.data) : {}
-
-    if (event.event === 'token') {
-      onToken(String(payload.text ?? ''))
-    } else if (event.event === 'outline') {
-      onOutline(payload as OutlineVersion)
-    } else if (event.event === 'done') {
-      onDone(String(payload.thread_id ?? threadId))
-    } else if (event.event === 'error') {
-      const backendError = normalizeBackendError(payload)
-      onError(
-        new ApiError(backendError.message || 'Stream error', {
-          code: backendError.code,
-          payload,
-        }),
-      )
-    }
-  }
-
-  // SSE 以空行分隔事件块，读取流时可能会把半个事件切开，所以用 buffer 拼接。
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) {
-      break
-    }
-
-    buffer += decoder.decode(value, { stream: true })
-    const chunks = buffer.split(/\r?\n\r?\n/)
-    buffer = chunks.pop() ?? ''
-
-    for (const chunk of chunks) {
-      const event = parseSseChunk(chunk)
-      if (event !== null) {
-        handleEvent(event)
+    body,
+    signal,
+    onEvent: (frame) => {
+      const payload = parseSseJsonData<Record<string, unknown>>(frame)
+      if (frame.event === 'token') {
+        onToken(String(payload.text ?? ''))
+      } else if (frame.event === 'snapshot_job') {
+        const job = payload.job as BackgroundJob | undefined
+        if (job) {
+          onSnapshotJob?.(job)
+        }
+      } else if (frame.event === 'outline') {
+        onOutline?.(payload as unknown as OutlineVersion)
+      } else if (frame.event === 'done') {
+        const snapshotJob = (payload.snapshot_job as BackgroundJob | null | undefined) ?? null
+        onDone(String(payload.thread_id ?? threadId), snapshotJob)
+      } else if (frame.event === 'error') {
+        onError(ssePayloadToApiError(payload, 'Stream error'))
       }
-    }
-  }
-
-  const tail = parseSseChunk(buffer)
-  if (tail !== null) {
-    handleEvent(tail)
-  }
-}
-
-const parseSseChunk = (chunk: string): SseEvent | null => {
-  const lines = chunk
-    .split('\n')
-    .map((line) => line.trimEnd())
-    .filter((line) => line.length > 0)
-
-  if (lines.length === 0) {
-    return null
-  }
-
-  let event = 'message'
-  const dataLines: string[] = []
-
-  for (const line of lines) {
-    if (line.startsWith('event:')) {
-      event = line.slice('event:'.length).trim()
-    } else if (line.startsWith('data:')) {
-      dataLines.push(line.slice('data:'.length).trimStart())
-    }
-  }
-
-  return {
-    event,
-    data: dataLines.join('\n'),
-  }
+    },
+  })
 }

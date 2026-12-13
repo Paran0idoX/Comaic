@@ -1,7 +1,11 @@
 from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
+
+from backend.api.schemas.jobs import JobResponse
+from backend.models.enums import AIOutputLanguage
 from backend.models.scene_conditions import SceneConditions
+from backend.models.script_review_rules import ScriptReviewEvidence
 
 
 class GenerateSinglePageScriptRequest(BaseModel):
@@ -12,6 +16,7 @@ class GenerateSinglePageScriptRequest(BaseModel):
     total_pages: int = Field(gt=0)
     outline_version_id: int | None = Field(default=None, gt=0)
     user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class GenerateBatchScriptRequest(BaseModel):
@@ -21,18 +26,21 @@ class GenerateBatchScriptRequest(BaseModel):
     total_pages: int = Field(gt=0)
     outline_version_id: int | None = Field(default=None, gt=0)
     user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class ContinueBatchScriptRequest(BaseModel):
     """继续批量脚本生成请求体。"""
 
     user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class ReviewScriptPagesRequest(BaseModel):
     """复审已落库页面；不传页码时只审查当前未通过页面。"""
 
     page_nos: list[int] | None = None
+    output_language: AIOutputLanguage | None = None
 
 
 class PageVisualBindingsRequest(BaseModel):
@@ -84,6 +92,19 @@ class PageCharacterBinding(BaseModel):
     outfit_variant_id: int | None = None
 
 
+class ScriptPageReviewAnnotation(BaseModel):
+    """单页逐规则 blocked 监督批注（只读增量透出，来源于最近一次未通过审查结果）。"""
+
+    rule_id: str
+    rule_name: str
+    reason: str
+    source_path: str | None = None
+    target_field: str | None = None
+    quote: str | None = None
+    revision_suggestions: list[str] = Field(default_factory=list)
+    evidence: list[ScriptReviewEvidence] = Field(default_factory=list)
+
+
 class ScriptPageResponse(BaseModel):
     """页面脚本响应体。"""
 
@@ -109,8 +130,10 @@ class ScriptPageResponse(BaseModel):
     character_action: str | None
     dialogue: str | None
     status: str
+    script_source: str = "generated"
     script_review_status: str
     script_review_error: str | None = None
+    script_review_annotations: list[ScriptPageReviewAnnotation] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -132,22 +155,6 @@ class ScriptSectionResponse(BaseModel):
     pages: list[ScriptPageResponse] = Field(default_factory=list)
 
 
-class SinglePageScriptResponse(BaseModel):
-    """单页生成完成后的响应体。"""
-
-    task_id: int
-    page_id: int
-    page_no: int
-    summary: str
-    characters: str
-    clothing: str
-    scene: str
-    composition: str
-    character_action: str
-    dialogue: str
-    status: str
-
-
 class ScriptTaskResponse(BaseModel):
     """分页脚本生成任务响应体。"""
 
@@ -157,13 +164,20 @@ class ScriptTaskResponse(BaseModel):
     status: str
     mode: str
     total_pages: int
-    scene_definition_version: int = 1
     target_page_no: int | None
     user_requirement: str | None
     section_plan: str | None
+    error_code: str | None = None
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class ScriptTaskJobResponse(BaseModel):
+    """分页脚本生成/续跑/复审启动接口统一 202 响应：包含后台 Job 与脚本任务记录。"""
+
+    job: JobResponse
+    task: ScriptTaskResponse
 
 
 class ScriptPageListResponse(BaseModel):
@@ -183,7 +197,6 @@ class ScriptSceneResponse(BaseModel):
 
     id: int
     task_id: int
-    scene_definition_version: int = 1
     scene_key: str
     name: str
     location_type: str

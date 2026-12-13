@@ -8,9 +8,9 @@ from sqlalchemy import event, inspect, select
 from sqlalchemy.orm import Session
 
 from backend.api import image_generation as image_api
-from backend.models.comic import ComicImage, GenerationRun, GenerationTask, ImageSpec
+from backend.models.comic import ComicImage, GenerationRun, GenerationTask, ImageSpec, StoredObject
 from backend.models.enums import (
-    GenerationMode, GenerationRunStatus, GenerationTaskKind,
+    GenerationRunStatus, GenerationTaskKind,
     GenerationTaskStatus, ImageGenerationProvider, ImagePromptType,
 )
 from backend.models.time import utc_now
@@ -24,7 +24,7 @@ def _task(session, script_task, *, parent=None, status=GenerationTaskStatus.SUSP
         project_id=script_task.project_id, script_task_id=script_task.id,
         task_kind=GenerationTaskKind.PAGE if parent else GenerationTaskKind.BATCH,
         parent_task_id=parent.id if parent else None, status=status,
-        input_snapshot_json='{"large_frozen_prompt": "must not be read by summary"}',
+        input_snapshot={"large_frozen_prompt": "must not be read by summary"},
     )
     session.add(task)
     session.flush()
@@ -41,15 +41,23 @@ def _run(session, batch, child, page, preset, *, candidate=1, status=GenerationR
         image_spec_id=spec_id, tool_preset_id=preset.id,
         provider=ImageGenerationProvider.COMFYUI,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE, candidate_index=candidate,
-        generation_mode=GenerationMode.FINAL, status=status,
-        workflow_json='{"large_workflow": "not a summary field"}',
+        status=status,
+        workflow={"large_workflow": "not a summary field"},
     )
     session.add(run)
     session.flush()
     for index in range(images):
+        stored = StoredObject(
+            key=f"images/bp/image-{run.id}-{index}.png",
+            sha256=f"{run.id:032d}{index:032d}",
+            size=10,
+            content_type="image/png",
+        )
+        session.add(stored)
+        session.flush()
         session.add(ComicImage(
             generation_run_id=run.id, page_id=page.id, artifact_index=index + 1,
-            prompt="full prompt must not be loaded", local_path=f"image-{run.id}-{index}.png",
+            prompt="full prompt must not be loaded", object_id=stored.id,
         ))
     session.flush()
     return run
@@ -85,8 +93,6 @@ async def test_progress_deduplicates_recovered_candidate_and_counts_actual_image
     assert progress[empty.id] == {"completed_candidates": 0, "images_count": 0, "latest_image_id": None, "active_runs": 0}
     assert recovered.generation_task_id == old_child.id != wrapper.id
 
-    batch.heartbeat_at = utc_now()
-    old_child.heartbeat_at = utc_now() - timedelta(hours=2)
     wrapper.status = GenerationTaskStatus.FAILED
     session.commit()
     assert GenerationRepository(session).batch_progress(batch_ids)[batch.id] == expected
@@ -107,7 +113,6 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
     session.commit()
     task_id = task.id
     engine = session.get_bind()
-    monkeypatch.setattr(image_api, "SessionLocal", lambda: Session(engine))
     queries = []
 
     def record_query(_connection, _cursor, statement, _parameters, _context, _executemany):
@@ -115,14 +120,19 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
 
     event.listen(engine, "before_cursor_execute", record_query)
     try:
-        response = image_api.list_generation_batches(task_id, Request({"type": "http", "headers": []}))
+        with Session(engine) as query_session:
+            response = image_api.list_generation_batches(
+                task_id,
+                Request({"type": "http", "headers": []}),
+                db_session=query_session,
+            )
         assert len(response.items) == batch_count
         assert all(item.progress.completed_candidates == item.progress.images_count == 1 for item in response.items)
         assert all(item.progress.active_runs == 0 and item.progress.latest_image_id for item in response.items)
         assert len(queries) == 4  # existence + batch metadata + 两次集合聚合，不按批次逐个查。
         assert all(forbidden not in sql for sql in queries for forbidden in (
-            "input_snapshot_json", "applied_spec_json", "workflow_json", "positive_prompt",
-            "comic_image.prompt", "section_plan_json",
+            "input_snapshot", "applied_spec", "workflow", "positive_prompt",
+            "comic_image.prompt", "section_plan",
         ))
         assert "large_frozen_prompt" not in response.model_dump_json()
         queries.clear()
@@ -132,4 +142,4 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
         event.remove(engine, "before_cursor_execute", record_query)
     with Session(engine) as fresh_session:
         batches = ComicRepository(fresh_session).list_generation_batches(task_id)
-        assert all("input_snapshot_json" in inspect(batch).unloaded for batch in batches)
+        assert all("input_snapshot" in inspect(batch).unloaded for batch in batches)

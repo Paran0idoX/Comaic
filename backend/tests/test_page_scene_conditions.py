@@ -11,14 +11,14 @@ from sqlalchemy.orm import sessionmaker
 from backend.api.schemas.script import UpdatePageScriptRequest
 from backend.api.scripts import page_to_response
 from backend.i18n.errors import AppError
-from backend.models.comic import ComicImage, ComicProject, ScriptCharacter, ScriptGenerationTask, ScriptScene, ScriptSection
-from backend.models.enums import PageScriptReviewStatus, ScriptGenerationMode, ScriptSectionStatus, VisualEntityType
+from backend.models.comic import ComicImage, ComicProject, ScriptCharacter, ScriptGenerationTask, ScriptScene, ScriptSection, StoredObject
+from backend.models.enums import JobStatus, PageScriptReviewStatus, ScriptGenerationMode, ScriptSectionStatus, VisualEntityType
 from backend.models.scene_conditions import page_scene_conditions
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-from backend.services.reference_subject_service import ReferenceSubjectService
+from backend.services.references.catalog import ReferenceSubjectService
 from backend.services.script_service import ScriptService
-from backend.tests.test_page_visual_context import context_service, _context, _stream
+from backend.tests.test_page_visual_context import context_service, _context, _compile
 
 
 DAY = {"time_of_day": "day", "weather": "clear", "lighting": "diffuse daylight", "atmosphere": "quiet"}
@@ -30,8 +30,7 @@ def text_payload(page):
 
 
 def neutralize(service, task, pages):
-    """把夹具标记成新任务；旧列故意保留条件以检测新路径是否错误消费。"""
-    task.scene_definition_version = 2
+    """同步固定地点目录并为页面写入差异化的逐页环境条件。"""
     subjects = ReferenceSubjectService(ReferenceSubjectRepository(service.repository.session))
     subjects.sync_script_scenes(task.project_id)
     page_scene = pages[0].script_scene
@@ -41,7 +40,7 @@ def neutralize(service, task, pages):
             asset.entity_id = None
             asset.reference_subject_id = page_scene.reference_subject_id
     for page, conditions in zip(pages, (DAY, NIGHT)):
-        page.scene_conditions_json = json.dumps(conditions)
+        page.scene_conditions = conditions
     service.repository.session.commit()
     return page_scene.reference_subject
 
@@ -50,7 +49,6 @@ def neutralize(service, task, pages):
 async def test_same_fixed_location_shares_reference_but_has_different_conditions(context_service):
     service, task, pages = context_service
     subject = neutralize(service, task, pages)
-    assert subject.scene_definition_version == 2
     assert "warm desk lamp" not in subject.description
     assert "rain" not in subject.description
     contexts = service._build_page_contexts(_context(service, task))
@@ -60,15 +58,15 @@ async def test_same_fixed_location_shares_reference_but_has_different_conditions
     assert contexts[0]["scene"]["light_states"] == {}
     assert contexts[0]["scene"]["object_states"] == {}
     assert contexts[0]["scene"]["time"] == contexts[0]["scene"]["weather"] == contexts[0]["scene"]["lighting"] == ""
-    events = [event async for event in _stream(service, task)]
-    assert events[-1][0] == "done"
+    _comp, final_job, _events = await _compile(service, task)
+    assert final_job.status == JobStatus.SUCCEEDED
     refs = []
     for page, conditions in zip(pages, (DAY, NIGHT)):
         specs = [spec for spec in service.repository.list_latest_specs(task_id=task.id) if spec.page_id == page.id]
         assert len(specs) == 3
         for spec in specs:
             assert all(value in spec.positive_prompt for value in conditions.values())
-            refs.append([item["asset_id"] for item in json.loads(spec.spec_json)["reference_plan"]["items"]
+            refs.append([item["asset_id"] for item in spec.spec["reference_plan"]["items"]
                          if item["owner"]["category"] == "scene"])
     assert all(value == refs[0] and value for value in refs)
 
@@ -78,10 +76,10 @@ async def test_numeric_time_and_color_temperature_survive_all_prompt_forms(conte
     service, task, pages = context_service
     neutralize(service, task, pages)
     conditions = {**DAY, "time_of_day": "18:30", "lighting": "2700 K desk light"}
-    pages[0].scene_conditions_json = json.dumps(conditions)
+    pages[0].scene_conditions = conditions
     service.repository.session.commit()
-    events = [event async for event in _stream(service, task)]
-    assert events[-1][0] == "done"
+    _comp, final_job, _events = await _compile(service, task)
+    assert final_job.status == JobStatus.SUCCEEDED
     specs = [spec for spec in service.repository.list_latest_specs(task_id=task.id) if spec.page_id == pages[0].id]
     assert len(specs) == 3
     for spec in specs:
@@ -95,7 +93,17 @@ def test_manual_edit_updates_one_page_and_preserves_omitted_bindings(context_ser
     repository = ComicRepository(service.repository.session)
     writer = ScriptService(repository)
     original_character_ids = [item.id for item in pages[0].visual_characters]
-    candidates = [ComicImage(page=page, is_selected=True, local_path=f"candidate-{page.id}.png") for page in pages]
+    stored_objects = [
+        StoredObject(
+            key=f"images/cc/candidate-{page.id}.png",
+            sha256=f"{page.id:064d}",
+            size=10,
+            content_type="image/png",
+        )
+        for page in pages
+    ]
+    service.repository.session.add_all(stored_objects); service.repository.session.flush()
+    candidates = [ComicImage(page=page, is_selected=True, object_id=stored.id) for page, stored in zip(pages, stored_objects)]
     service.repository.session.add_all(candidates); service.repository.session.flush()
     for page, candidate in zip(pages, candidates):
         page.selected_image_id = candidate.id
@@ -215,8 +223,8 @@ async def test_reviewer_reads_actual_rebinding_and_sse_names(context_service, mo
     writer = ScriptService(ComicRepository(service.repository.session))
     original = pages[0].script_scene
     page_plan = [{"page_no": 1, "scene_key": original.scene_key, "beat": "repair"}] if with_page_plan else []
-    task.section_plan = json.dumps([{"section_no": 1, "scenes": [{"scene_key": original.scene_key}],
-                                    **({"page_plan": page_plan} if with_page_plan else {})}])
+    task.section_plan = [{"section_no": 1, "scenes": [{"scene_key": original.scene_key}],
+                          **({"page_plan": page_plan} if with_page_plan else {})}]
     room = ScriptScene(task=task, scene_key="library", name="Library", environment_details="fixed shelves")
     service.repository.session.add(room); service.repository.session.commit()
     saved = writer.upsert_manual_page_script(project_id=task.project_id, task_id=task.id, page_no=1,
@@ -233,11 +241,22 @@ async def test_reviewer_reads_actual_rebinding_and_sse_names(context_service, mo
             return {"passed": True, "reviews": [{"page_no": 1, "passed": True, "summary": "ok"}]}
 
     monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Reviewer())
-    events = [event async for event in writer.stream_review_script_pages(task_id=task.id, page_nos=[1])]
-    updated = [payload["page"] for name, payload in events if name == "page"][-1]
+    from backend.models.enums import JobStatus
+    from backend.tests.job_test_helpers import run_script_review_job
+
+    _task, job = writer.submit_review_script_pages(task_id=task.id, page_nos=[1])
+    final_job, events = await run_script_review_job(service.repository.session, job.id)
+    assert final_job.status == JobStatus.SUCCEEDED
+    updated = [
+        event.data["page"]
+        for event in events
+        if event.type == "progress" and event.data.get("kind") == "page"
+    ][-1]
     assert updated["scene_name"] == "Library" and updated["scene_conditions"] == NIGHT
     assert updated["character_bindings"][0]["name"] == "Alice"
-    assert saved.script_review_status == PageScriptReviewStatus.PASSED
+    assert updated["script_source"] == "manual"
+    refreshed = writer.repository.get_page(saved.id)
+    assert refreshed is not None and refreshed.script_review_status == PageScriptReviewStatus.PASSED
 
 
 def test_planning_reuses_explicit_catalog_key_and_rejects_changed_identity(context_service):
@@ -270,13 +289,13 @@ def test_planning_reuses_explicit_catalog_key_and_rejects_changed_identity(conte
 def test_http_queries_and_edits_share_names_and_preserve_omitted_fields(context_service, monkeypatch):
     import backend.api.scripts as api
     import backend.api.image_generation as generation_api
+    from backend.db.session import get_session_factory
 
     service, task, pages = context_service
     neutralize(service, task, pages)
     factory = sessionmaker(bind=service.repository.session.bind)
-    monkeypatch.setattr(api, "SessionLocal", factory)
-    monkeypatch.setattr(generation_api, "SessionLocal", factory)
     app = FastAPI(); app.include_router(api.project_pages_router); app.include_router(generation_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: factory
     with TestClient(app) as client:
         url = f"/api/projects/{task.project_id}/pages/1/script"
         result = client.put(url, json={"task_id": task.id, **text_payload(pages[0]), "scene_conditions": NIGHT})

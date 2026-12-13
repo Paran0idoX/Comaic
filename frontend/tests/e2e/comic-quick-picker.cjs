@@ -14,7 +14,7 @@ const pages = [16, 0, 2, 1].map((count, index) => ({
   page_id: 100 + index, page_no: index + 1, status: 'spec_ready', selected_image_id: null,
   latest_spec_id: index + 1, positive_prompt: '离线候选画面', prompt_type: 'natural_language', spec_warnings: [], completed_candidates: count,
   images: Array.from({ length: count }, (_, imageIndex) => ({ id: 1000 + index * 100 + imageIndex,
-    page_id: 100 + index, image_url: `/api/fixtures/${index}-${imageIndex}.svg`,
+    page_id: 100 + index, object_id: 1000 + index * 100 + imageIndex, object_url: `/api/fixtures/${index}-${imageIndex}.svg`,
     is_selected: false, generation_run_id: null, seed: imageIndex, ...stamp })),
 }))
 let context, page, failNext = false
@@ -40,7 +40,7 @@ async function capture(name) {
   assert.ok(bounds.top >= 0 && bounds.bottom <= page.viewportSize().height + 1)
   assert.ok(bounds.footer.bottom <= page.viewportSize().height && bounds.bodyHeight > 0)
   assert.ok(bounds.scrollWidth <= bounds.width + 1 && bounds.documentScrollWidth <= bounds.documentWidth + 1)
-  assert.equal(/\b(?:imageGeneration|visualBible)\.[a-zA-Z]+/.test(await dialog().innerText()), false)
+  assert.equal(/\b(?:imageGeneration|visualSettings)\.[a-zA-Z]+/.test(await dialog().innerText()), false)
   for (const button of await dialog().locator('.quick-confirm').all()) {
     assert.ok(await button.evaluate(el => {
       const r = el.getBoundingClientRect(), media = el.closest('.quick-image-media').getBoundingClientRect()
@@ -98,8 +98,8 @@ async function capture(name) {
     assert.ok(size.bodyScrollHeight > size.bodyHeight)
   })
   await check('键盘候选高亮和放大预览，不触发终稿保存', async () => {
-    await card(1000).focus(); await page.keyboard.press('Enter')
-    assert.equal(await card(1000).getAttribute('aria-pressed'), 'true')
+    await card(1000).locator('.quick-image-trigger').focus(); await page.keyboard.press('Enter')
+    assert.equal(await card(1000).locator('.quick-image-trigger').getAttribute('aria-pressed'), 'true')
     await card(1000).getByRole('button', { name: '放大预览 · 候选 1', exact: true }).click()
     await page.locator('.el-image-viewer__wrapper').waitFor()
     await page.locator('.el-image-viewer__close').click()
@@ -136,7 +136,7 @@ async function capture(name) {
     await card(1000).waitFor()
     await dialog().locator('.el-select__wrapper').click()
     await dialog().getByRole('combobox', { name: 'Comic page', exact: true }).fill('Page 4')
-    await page.locator('.el-select-dropdown:visible').getByText('Page 4 · Final · 1 candidates', { exact: true }).click()
+    await page.locator('.el-select-dropdown:visible').getByText('Page 4 · Final · 1 candidate', { exact: true }).click()
     await card(1300).waitFor()
     await dialog().getByRole('button', { name: 'Previous page', exact: true }).click()
     await card(1200).waitFor()

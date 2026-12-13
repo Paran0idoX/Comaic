@@ -71,6 +71,7 @@ class SystemPromptKey(str, Enum):
     SCRIPT_PLANNING = "script_planning"
     SCRIPT_WRITER = "script_writer"
     SCRIPT_SUPERVISOR = "script_supervisor"
+    REFERENCE_VISUAL_EXTRACTION = "reference_visual_extraction"
     SHOT_PLANNER = "shot_planner"
     SHOT_LANGUAGE = "shot_language"
 
@@ -112,6 +113,13 @@ class PageScriptReviewStatus(str, Enum):
     REVIEWING = "reviewing"
     PASSED = "passed"
     FAILED = "failed"
+
+
+class PageScriptSource(str, Enum):
+    """分页脚本来源：区分自动写作与人工编辑，防止继续生成覆盖人工修改。"""
+
+    GENERATED = "generated"
+    MANUAL = "manual"
 
 
 class ScriptSectionStatus(str, Enum):
@@ -210,12 +218,20 @@ class ImageGenerationProvider(str, Enum):
 
     COMFYUI = "comfyui"
     OPENAI_IMAGES_COMPATIBLE = "openai_images_compatible"
+    GEMINI_GENERATE_CONTENT = "gemini_generate_content"
 
 
-class PromptLanguage(str, Enum):
-    """最终漫画提示词的输出语言；原文模式兼容现有编译结果。"""
+class AIOutputLanguage(str, Enum):
+    """全局默认及各功能运行前可选的 AI 文本输出语言配置。"""
 
-    ORIGINAL = "original"
+    FOLLOW_UI = "follow_ui"
+    CHINESE = "zh"
+    ENGLISH = "en"
+
+
+class ResolvedOutputLanguage(str, Enum):
+    """请求入口解析并冻结后的确定性 AI 输出语言。"""
+
     CHINESE = "zh"
     ENGLISH = "en"
 
@@ -234,7 +250,6 @@ class WorkflowCapability(str, Enum):
     TXT2IMG = "txt2img"
     IMG2IMG = "img2img"
     REFERENCE_IMAGE = "reference_image"
-    LORA = "lora"
     POSE = "pose"
     DEPTH = "depth"
     CANNY = "canny"
@@ -249,7 +264,6 @@ class VisualEntityType(str, Enum):
     CHARACTER = "character"
     OUTFIT = "outfit"
     SCENE = "scene"
-    STYLE = "style"
     PROP = "prop"
     CONTROL = "control"
 
@@ -258,7 +272,6 @@ class VisualAssetRole(str, Enum):
     """视觉资产在生图条件中的固定用途。"""
 
     IDENTITY_FACE = "identity_face"
-    IDENTITY_HALF_BODY = "identity_half_body"  # 仅解码历史记录，新生成与选图已停用。
     IDENTITY_FULL_BODY = "identity_full_body"
     IDENTITY_SIDE = "identity_side"
     IDENTITY_BACK = "identity_back"
@@ -266,7 +279,6 @@ class VisualAssetRole(str, Enum):
     OUTFIT_BACK = "outfit_back"
     OUTFIT_DETAIL = "outfit_detail"
     SCENE_MASTER = "scene_master"
-    STYLE_REFERENCE = "style_reference"
     PROP_REFERENCE = "prop_reference"
     POSE = "pose"
     DEPTH = "depth"
@@ -274,7 +286,6 @@ class VisualAssetRole(str, Enum):
     LINEART = "lineart"
     SEGMENTATION = "segmentation"
     MASK = "mask"
-    LORA = "lora"
 
 
 class ReferenceSourceMode(str, Enum):
@@ -355,62 +366,13 @@ class ApprovalStatus(str, Enum):
 
 
 class CompilationStatus(str, Enum):
-    """连续性或视觉规格编译状态。"""
+    """视觉规格编译状态。"""
 
     PENDING = "pending"
     RUNNING = "running"
+    SUSPENDED = "suspended"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
-
-
-class ContinuityEventType(str, Enum):
-    """允许连续性状态机修改的受控事件类型。"""
-
-    SET_HAIRSTYLE = "set_hairstyle"
-    SET_OUTFIT = "set_outfit"
-    SET_ACCESSORY = "set_accessory"
-    SET_GARMENT_STATE = "set_garment_state"
-    SET_CLOTHING_CONDITION = "set_clothing_condition"
-    SET_CHARACTER_CONDITION = "set_character_condition"
-    PICK_UP_PROP = "pick_up_prop"
-    DROP_PROP = "drop_prop"
-    TRANSFER_PROP = "transfer_prop"
-    SET_LIGHT_STATE = "set_light_state"
-    SET_DOOR_STATE = "set_door_state"
-    SET_OBJECT_STATE = "set_object_state"
-    BREAK_OBJECT = "break_object"
-    SET_WEATHER = "set_weather"
-    ADVANCE_TIME = "advance_time"
-
-
-class ContinuityTargetType(str, Enum):
-    """连续性事件的目标类型。"""
-
-    CHARACTER = "character"
-    SCENE = "scene"
-    PROP = "prop"
-
-
-class ContinuityEventTiming(str, Enum):
-    """事件相对于当前页面状态快照的生效时机。"""
-
-    BEFORE_PAGE = "before_page"
-    AFTER_PAGE = "after_page"
-
-
-class ContinuityEventSource(str, Enum):
-    """连续性事件由谁产生。"""
-
-    LLM = "llm"
-    MANUAL = "manual"
-    SYSTEM = "system"
-
-
-class GenerationMode(str, Enum):
-    """图片规格和生成的一致性严格程度。"""
-
-    PREVIEW = "preview"
-    FINAL = "final"
 
 
 class SeedStrategy(str, Enum):
@@ -489,3 +451,52 @@ class ReferenceFactPolarity(str, Enum):
 
     REQUIRED = "required"
     FORBIDDEN = "forbidden"
+
+
+class JobKind(str, Enum):
+    """统一后台任务框架支持的业务任务类型。"""
+
+    SCRIPT_GENERATION = "script_generation"
+    SCRIPT_REVIEW = "script_review"
+    IMAGE_SPEC_COMPILE = "image_spec_compile"
+    IMAGE_GENERATION = "image_generation"
+    REFERENCE_GENERATION = "reference_generation"
+    REFERENCE_PROMPT_BATCH = "reference_prompt_batch"
+    CONSISTENCY_EVALUATION = "consistency_evaluation"
+    OUTLINE_SNAPSHOT = "outline_snapshot"
+
+
+class JobLane(str, Enum):
+    """后台任务隔离通道，同一类资源共享并发配额。"""
+
+    LLM = "llm"
+    RENDER = "render"
+    EVAL = "eval"
+
+
+class JobStatus(str, Enum):
+    """后台 Job 生命周期状态。"""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SUSPENDED = "suspended"
+
+
+class JobTargetType(str, Enum):
+    """后台 Job 绑定的业务目标表标识。"""
+
+    SCRIPT_GENERATION_TASK = "script_generation_task"
+    IMAGE_SPEC_COMPILATION = "image_spec_compilation"
+    GENERATION_TASK = "generation_task"
+    REFERENCE_GENERATION_TASK = "reference_generation_task"
+    COMIC_PROJECT = "comic_project"
+    CONSISTENCY_EVALUATION_TASK = "consistency_evaluation_task"
+    CONVERSATION_SESSION = "conversation_session"
+
+
+ACTIVE_JOB_STATUSES = frozenset({JobStatus.QUEUED, JobStatus.RUNNING})
+TERMINAL_JOB_STATUSES = frozenset(
+    {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.SUSPENDED}
+)

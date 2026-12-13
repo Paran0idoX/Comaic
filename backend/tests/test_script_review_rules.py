@@ -17,9 +17,11 @@ from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.i18n.errors import AppError
 from backend.tests.script_review_mock import assessment_page
 from backend.api import settings as settings_api
-from backend.models.comic import (AppSettings, JevConfig, LLMConfig, ComicProject, Session, OutlineVersion,
+from backend.models.comic import (AppSettings, JevConfig, LLMConfig, ComicProject, ConversationSession, OutlineVersion,
     OutlineCharacter, ScriptGenerationTask, ScriptSection, ScriptScene, ScriptCharacter, ComicPage)
-from backend.models.database import Base
+from backend.db.base import Base
+from backend.db.engine import reset_engine
+from backend.db.session import configure_database, get_session_factory
 from backend.models.enums import ScriptGenerationMode, ScriptGenerationTaskStatus, PageScriptReviewStatus
 from backend.models.script_review_rules import ScriptReviewRule, ScriptReviewRuleSnapshot
 from backend.models.time import utc_now
@@ -47,13 +49,13 @@ def rules_app(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
-    monkeypatch.setattr(settings_api, "SessionLocal", sessions)
-    monkeypatch.setattr("backend.models.database.SessionLocal", sessions)
-    monkeypatch.setattr("backend.llm_clients.factory.SessionLocal", sessions)
+    configure_database(engine=engine)
     from backend.main import validation_exception_handler
     app = FastAPI(); app.include_router(settings_api.router)
+    app.dependency_overrides[get_session_factory] = lambda: sessions
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     yield app, sessions
+    reset_engine()
     engine.dispose()
 
 
@@ -62,20 +64,20 @@ def seed_page(sessions):
     ctx = review_context()
     with sessions() as db:
         project = ComicProject(title="合成试审"); db.add(project); db.flush()
-        conversation = Session(project_id=project.id, thread_id="rule-trial"); db.add(conversation); db.flush()
+        conversation = ConversationSession(project_id=project.id, thread_id="rule-trial"); db.add(conversation); db.flush()
         outline = OutlineVersion(project_id=project.id, session_id=conversation.id, version_no=1,
                                  content=ctx["outline"], confirmed_at=utc_now()); db.add(outline); db.flush()
         baseline = OutlineCharacter(outline_version_id=outline.id, **ctx["outline_characters"][0]); db.add(baseline); db.flush()
         task = ScriptGenerationTask(project_id=project.id, outline_version_id=outline.id, total_pages=1,
-            mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.SUCCEEDED, scene_definition_version=2,
-            section_plan=json.dumps([ctx["current_section"]], ensure_ascii=False)); db.add(task); db.flush()
+            mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.SUCCEEDED,
+            section_plan=[ctx["current_section"]]); db.add(task); db.flush()
         section = ScriptSection(task_id=task.id, section_no=1, page_start=1, page_end=1); db.add(section); db.flush()
         scene = ScriptScene(task_id=task.id, **{k:v for k,v in ctx["section_scenes"][0].items() if k in ScriptScene.__table__.columns})
         char = ScriptCharacter(section_id=section.id, outline_character_id=baseline.id,
             **{k:v for k,v in ctx["section_characters"][0].items() if k in ScriptCharacter.__table__.columns})
         db.add_all([scene,char]); db.flush()
         page = ComicPage(project_id=project.id, section_id=section.id, scene_id=scene.id, page_no=1,
-            scene_conditions_json=json.dumps(ctx["pages"][0]["scene_conditions"]),
+            scene_conditions=ctx["pages"][0]["scene_conditions"],
             **{k:ctx["pages"][0][k] for k in ["summary","characters","clothing","scene","composition","character_action","dialogue"]})
         page.visual_characters = [char]; db.add(page); db.commit()
         return page.id
@@ -90,7 +92,7 @@ def db_snapshot(sessions):
 async def test_settings_default_save_all_off_and_model_isolation(rules_app):
     app, sessions = rules_app
     with sessions() as db:
-        db.add(AppSettings(id=1, system_prompts_json='{"script_writer":"CUSTOM"}'))
+        db.add(AppSettings(id=1, system_prompts={"script_writer": "CUSTOM"}))
         db.add(JevConfig(id=1, api_key="test-only", script_supervisor_enabled=False)); db.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         result = (await client.get('/api/settings/script-review-rules')).json()
@@ -104,7 +106,7 @@ async def test_settings_default_save_all_off_and_model_isolation(rules_app):
         assert reloaded == response.json() and not any(r['enabled'] for r in reloaded['rules'])
         assert reloaded['defaults'][0]['criterion'] != '调整判定边界'
     with sessions() as db:
-        assert db.get(AppSettings,1).system_prompts_json == '{"script_writer":"CUSTOM"}'
+        assert db.get(AppSettings,1).system_prompts == {"script_writer": "CUSTOM"}
         assert db.get(JevConfig,1).api_key == 'test-only' and not db.get(JevConfig,1).script_supervisor_enabled
         assert db.scalar(select(LLMConfig)) is None
     assert not get_script_review_rule_snapshot().enabled
@@ -253,6 +255,11 @@ async def test_trial_disconnect_cancels_pending_work(monkeypatch,rules_app):
         async def receive(self):
             await entered.wait()
             return {"type": "http.disconnect"}
-    response = await settings_api.test_script_review_rules(settings_api.TestScriptReviewRulesRequest(page_id=1),Request())
+    with sessions() as db:
+        response = await settings_api.test_script_review_rules(
+            settings_api.TestScriptReviewRulesRequest(page_id=1),
+            Request(),
+            session=db,
+        )
     assert response.status_code == 204
     assert cancelled.is_set()

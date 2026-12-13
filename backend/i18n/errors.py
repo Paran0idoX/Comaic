@@ -1,6 +1,6 @@
 import gettext
 import logging
-import os
+from backend.config import get_settings
 import re
 import traceback
 from dataclasses import dataclass, field
@@ -62,9 +62,11 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "script.scene_required": "请选择本页关联的场景。",
         "script.scene_binding_invalid": "请选择当前项目、脚本批次中的有效场景。",
         "script.character_binding_invalid": "请选择当前分段中的有效人物，不能重复选择。",
-        "script.edit_running": "脚本生成任务运行中，请在任务结束或暂停后编辑。",
-        "script.section_plan_invalid": "分段计划不合法。",
+        "script.edit_running": "脚本生成或复审任务进行中，请在任务结束或暂停后编辑。",
+        "script.manual_page_protected": "人工编辑的页面脚本不能被自动写作覆盖。",
+        "script.section_plan_invalid": "分段计划不合法或不完整。",
         "script.section_pages_invalid": "分段页面脚本不合法。",
+        "script.task_state_invalid": "当前脚本任务状态不允许执行此操作。",
         "script.task_not_succeeded": "脚本任务完成后才能继续操作。",
         "script.pages_not_found": "脚本任务下没有可用页面。",
         "script.pages_not_reviewed": "第 {pages} 页脚本尚未通过监督审查，请先完成复审。",
@@ -72,6 +74,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_spec.preset_not_found": "视觉规格 Prompt 配置不存在。",
         "image_spec.preset_kind_invalid": "视觉规格 Prompt 配置类型不正确。",
         "image_generation.workflow_not_found": "ComfyUI Workflow 配置不存在。",
+        "image_generation.tool_in_use": "该生图工具已被历史或运行中的生成任务引用，无法删除。",
+        "storage.object_not_found": "图片对象不存在。",
+        "storage.invalid_image": "图片格式不受支持或文件已损坏，仅支持 PNG、JPEG、WebP。",
+        "storage.image_too_large": "图片超过大小或分辨率上限（最大 25 MB，单边不超过 16384 px）。",
         "image_generation.page_not_found": "图片生成页面不存在。",
         "image_generation.comfyui_no_images": "ComfyUI 没有返回图片。",
         "image_generation.comfyui_execution_failed": "ComfyUI 执行失败，请检查对应 Prompt 的 history。",
@@ -89,34 +95,33 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_busy": "当前批次仍在处理页面，请等待当前页面完成后再继续。",
         "image_generation.batch_recovery_unavailable": "无法确认原生图请求的状态，已保留原请求。请检查生图服务与历史记录后再继续。",
         "image_generation.batch_recovery_unsupported": "当前生图服务不支持查询已提交请求，无法安全自动续跑。请先核对原请求的结果。",
-        "image_generation.batch_configuration_mismatch": "继续生成时不能修改原批次的工具、模式、Seed 策略或候选数。",
-        "visual_bible.config_not_found": "视觉配置不存在。",
-        "visual_bible.asset_not_found": "视觉资产不存在。",
-        "visual_bible.image_not_found": "候选图片文件不存在。",
-        "visual_bible.asset_invalid": "视觉资产文件或归属不合法。",
-        "character_reference.character_not_found": "角色基准设定不存在。",
-        "character_reference.task_not_found": "参考图生成任务不存在。",
-        "character_reference.tool_not_found": "生图工具不存在。",
-        "character_reference.style_not_approved": "所选风格不存在、未确认或不属于当前项目。",
-        "character_reference.txt2img_required": "所选工具不支持文生图能力。",
-        "character_reference.tool_invalid": "所选生图工具配置不完整。",
-        "character_reference.candidate_count_invalid": "每类候选参考图数量必须在 1 到 4 之间。",
-        "character_reference.prompts_invalid": "脸部和全身参考图提示词必须完整且有效。",
-        "character_reference.task_state_invalid": "当前任务状态不允许执行此操作。",
-        "character_reference.no_image": "生图工具没有返回参考图片。",
-        "character_reference.partial_failure": "部分参考图生成失败，可继续补全缺失图片。",
-        "character_reference.candidate_incomplete": "所选候选参考图尚未生成完整。",
-        "character_reference.already_approved": "该任务已经确认了另一组参考图。",
-        "character_reference.image_not_found": "候选参考图不存在。",
-        "character_reference.image_missing": "候选参考图文件不存在。",
-        "character_reference.invalid_image": "生图工具返回了无效的图片文件。",
-        "character_reference.runtime_interrupted": "服务重启导致参考图生成中断，可继续补全缺失图片。",
+        "image_generation.batch_configuration_mismatch": "继续生成时不能修改原批次的工具、Seed 策略或候选数。",
+        "image_generation.partial_failure": "部分页面生成失败，已保存成功图片，可继续补齐缺失页面。",
+        "image_generation.runtime_interrupted": "服务重启或租约超时导致图片生成中断，可继续补齐缺失页面。",
+        "image_generation.no_batch_to_continue": "当前脚本任务还没有可续跑的图片生成批次，请先发起新的生成。",
+        "image_spec.compilation_not_found": "视觉规格编译记录不存在。",
+        "visual_settings.config_not_found": "视觉配置不存在。",
+        "visual_settings.asset_not_found": "视觉资产不存在。",
+        "visual_settings.image_not_found": "候选图片文件不存在。",
+        "visual_settings.asset_invalid": "视觉资产文件或归属不合法。",
+        "reference_generation.character_not_found": "角色基准设定不存在。",
+        "reference_generation.task_not_found": "参考图生成任务不存在。",
+        "reference_generation.tool_not_found": "生图工具不存在。",
+        "reference_generation.txt2img_required": "所选工具不支持文生图能力。",
+        "reference_generation.tool_invalid": "所选生图工具配置不完整。",
+        "reference_generation.candidate_count_invalid": "每类候选参考图数量必须在 1 到 4 之间。",
+        "reference_generation.prompts_invalid": "参考图提示词必须完整且有效。",
+        "reference_generation.task_state_invalid": "当前任务状态不允许执行此操作。",
+        "reference_generation.no_image": "生图工具没有返回参考图片。",
+        "reference_generation.partial_failure": "部分参考图生成失败，可继续补全缺失图片。",
+        "reference_generation.candidate_incomplete": "所选候选参考图尚未生成完整。",
+        "reference_generation.already_approved": "该任务已经确认了另一组参考图。",
+        "reference_generation.image_not_found": "候选参考图不存在。",
+        "reference_generation.image_missing": "候选参考图文件不存在。",
+        "reference_generation.invalid_image": "生图工具返回了无效的图片文件。",
+        "reference_generation.runtime_interrupted": "服务重启导致参考图生成中断，可继续补全缺失图片。",
         "image_spec.not_found": "当前页面没有可用的提示词，请先到生图准备完成准备。",
         "image_spec.stale": "页面提示词已过期，请先到生图准备重新准备。",
-        "image_spec.final_conditions_missing": "Final 模式缺少获批视觉条件，无法提交生成。",
-        "image_spec.continuity_invalid": "连续性事件或视觉状态不合法。",
-        "image_spec.continuity_retired": "跨页连续性事件编辑已停用。请修改本页脚本或画面设定后重新准备提示词；历史记录仍可查看。",
-        "image_spec.continuity_timeout": "连续性提取超过 {seconds} 秒总时限，已停止本次编译，请重试。",
         "image_spec.shot_plan_invalid": "有 {count} 页镜头计划生成失败；成功页面已保存，可再次编译续跑。",
         "image_spec.compilation_failed": "视觉规格编译失败，已保存当前进度。",
         "image_spec.compilation_interrupted": "视觉规格编译已中断，已保存当前进度。",
@@ -133,7 +138,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.threshold_invalid": "一致性评测参考值不合法。",
         "consistency.batch_not_found": "图片生成批次不存在。",
         "consistency.batch_legacy": "旧版生成记录没有可靠候选关系，请另建图片批次后评测。",
-        "consistency.final_required": "只有 FINAL 图片生成批次可以进行准出评估。",
         "consistency.batch_not_complete": "图片生成批次尚未完成。",
         "consistency.script_pages_incomplete": "脚本任务页面不完整。",
         "consistency.no_complete_track": "当前批次没有覆盖全部页面的完整候选轨道。",
@@ -154,6 +158,11 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.worker_result_missing": "评测进程没有返回该候选轨道的结果。",
         "consistency.script_task_not_found": "脚本任务不存在。",
         "consistency.runtime_interrupted": "服务重启导致一致性评估中断，请重新提交。",
+        "job.not_found": "后台任务不存在。",
+        "job.already_active": "该目标已有正在排队或运行中的任务，请等待完成或暂停后再提交。",
+        "job.state_invalid": "当前后台任务状态不允许执行此操作。",
+        "job.interrupted": "服务重启或租约超时导致后台任务中断，请重新提交或继续。",
+        "job.handler_not_found": "未找到对应的后台任务处理器。",
     },
     "en": {
         "settings.prompt_empty": "Task system prompts cannot be empty.",
@@ -187,9 +196,11 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "script.scene_required": "Choose a scene linked to this page.",
         "script.scene_binding_invalid": "Choose a valid scene in this project and script batch.",
         "script.character_binding_invalid": "Choose distinct characters in this section.",
-        "script.edit_running": "Wait until script generation finishes or is suspended before editing.",
-        "script.section_plan_invalid": "The section plan is invalid.",
+        "script.edit_running": "Wait until the script generation or review job finishes or is suspended before editing.",
+        "script.manual_page_protected": "Manually edited page scripts cannot be overwritten by automatic writing.",
+        "script.section_plan_invalid": "The section plan is invalid or incomplete.",
         "script.section_pages_invalid": "The section page scripts are invalid.",
+        "script.task_state_invalid": "The script task is not in a state that allows this operation.",
         "script.task_not_succeeded": "The script task must be completed before this operation.",
         "script.pages_not_found": "No available pages were found under this script task.",
         "script.pages_not_reviewed": "Script pages {pages} have not passed supervisor review yet.",
@@ -197,6 +208,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_spec.preset_not_found": "Visual-spec prompt preset not found.",
         "image_spec.preset_kind_invalid": "The visual-spec prompt preset kind is invalid.",
         "image_generation.workflow_not_found": "ComfyUI workflow preset not found.",
+        "image_generation.tool_in_use": "This image-generation tool is referenced by existing generation tasks and cannot be deleted.",
+        "storage.object_not_found": "Stored object not found.",
+        "storage.invalid_image": "Unsupported or corrupted image file. Only PNG, JPEG, and WebP are supported.",
+        "storage.image_too_large": "Image exceeds the file size or resolution limit (max 25 MB, 16384 px per side).",
         "image_generation.page_not_found": "Image generation page not found.",
         "image_generation.comfyui_no_images": "ComfyUI returned no images.",
         "image_generation.comfyui_execution_failed": "ComfyUI execution failed. Inspect the corresponding prompt history.",
@@ -214,34 +229,33 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "image_generation.batch_busy": "This batch is still processing a page. Wait for the current page to finish before continuing.",
         "image_generation.batch_recovery_unavailable": "The original image request status could not be confirmed. It was preserved. Check the image service and its history before continuing.",
         "image_generation.batch_recovery_unsupported": "This image service cannot query submitted requests, so automatic continuation is unavailable. Check the original request result first.",
-        "image_generation.batch_configuration_mismatch": "The tool, mode, seed strategy, and candidate count cannot change while continuing a batch.",
-        "visual_bible.config_not_found": "Visual configuration not found.",
-        "visual_bible.asset_not_found": "Visual asset not found.",
-        "visual_bible.image_not_found": "Candidate image file not found.",
-        "visual_bible.asset_invalid": "The visual asset file or owner is invalid.",
-        "character_reference.character_not_found": "The character baseline was not found.",
-        "character_reference.task_not_found": "The reference image generation task was not found.",
-        "character_reference.tool_not_found": "The image-generation tool was not found.",
-        "character_reference.style_not_approved": "The selected style is missing, unapproved, or belongs to another project.",
-        "character_reference.txt2img_required": "The selected tool does not support text-to-image generation.",
-        "character_reference.tool_invalid": "The selected image-generation tool is incomplete.",
-        "character_reference.candidate_count_invalid": "The number of candidate reference images per role must be between 1 and 4.",
-        "character_reference.prompts_invalid": "Face and full-body prompts must both be valid.",
-        "character_reference.task_state_invalid": "The task is not in a state that allows this operation.",
-        "character_reference.no_image": "The image-generation tool returned no reference image.",
-        "character_reference.partial_failure": "Some reference images failed; continue to fill the missing images.",
-        "character_reference.candidate_incomplete": "The selected candidate reference images are not complete yet.",
-        "character_reference.already_approved": "Another reference image set from this task has already been confirmed.",
-        "character_reference.image_not_found": "The candidate reference image was not found.",
-        "character_reference.image_missing": "The candidate reference image file is missing.",
-        "character_reference.invalid_image": "The image-generation tool returned an invalid image file.",
-        "character_reference.runtime_interrupted": "Reference image generation was interrupted by a service restart and can be continued.",
+        "image_generation.batch_configuration_mismatch": "The tool, seed strategy, and candidate count cannot change while continuing a batch.",
+        "image_generation.partial_failure": "Some pages failed to generate. Successful images were saved; continue to generate the missing pages.",
+        "image_generation.runtime_interrupted": "Image generation was interrupted by a service restart or lease timeout and can be continued.",
+        "image_generation.no_batch_to_continue": "No trackable generation batch exists for this script task; start a new batch first.",
+        "image_spec.compilation_not_found": "ImageSpec compilation record not found.",
+        "visual_settings.config_not_found": "Visual configuration not found.",
+        "visual_settings.asset_not_found": "Visual asset not found.",
+        "visual_settings.image_not_found": "Candidate image file not found.",
+        "visual_settings.asset_invalid": "The visual asset file or owner is invalid.",
+        "reference_generation.character_not_found": "The character baseline was not found.",
+        "reference_generation.task_not_found": "The reference image generation task was not found.",
+        "reference_generation.tool_not_found": "The image-generation tool was not found.",
+        "reference_generation.txt2img_required": "The selected tool does not support text-to-image generation.",
+        "reference_generation.tool_invalid": "The selected image-generation tool is incomplete.",
+        "reference_generation.candidate_count_invalid": "The number of candidate reference images per role must be between 1 and 4.",
+        "reference_generation.prompts_invalid": "Reference prompts must all be valid.",
+        "reference_generation.task_state_invalid": "The task is not in a state that allows this operation.",
+        "reference_generation.no_image": "The image-generation tool returned no reference image.",
+        "reference_generation.partial_failure": "Some reference images failed; continue to fill the missing images.",
+        "reference_generation.candidate_incomplete": "The selected candidate reference images are not complete yet.",
+        "reference_generation.already_approved": "Another reference image set from this task has already been confirmed.",
+        "reference_generation.image_not_found": "The candidate reference image was not found.",
+        "reference_generation.image_missing": "The candidate reference image file is missing.",
+        "reference_generation.invalid_image": "The image-generation tool returned an invalid image file.",
+        "reference_generation.runtime_interrupted": "Reference image generation was interrupted by a service restart and can be continued.",
         "image_spec.not_found": "No prompts are available for this page. Complete Image Preparation first.",
         "image_spec.stale": "Page prompts are outdated. Prepare them again in Image Preparation.",
-        "image_spec.final_conditions_missing": "Final mode is missing approved visual conditions and cannot submit generation.",
-        "image_spec.continuity_invalid": "The continuity events or visual state are invalid.",
-        "image_spec.continuity_retired": "Cross-page continuity event editing is retired. Update the page script or visual settings and prepare prompts again. Historical records remain available.",
-        "image_spec.continuity_timeout": "Continuity extraction exceeded the {seconds}-second total limit. Compilation stopped; please retry.",
         "image_spec.shot_plan_invalid": "Shot planning failed for {count} pages. Successful pages were saved and can be resumed.",
         "image_spec.compilation_failed": "ImageSpec compilation failed; current progress was saved.",
         "image_spec.compilation_interrupted": "ImageSpec compilation was interrupted; current progress was saved.",
@@ -258,7 +272,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.threshold_invalid": "The consistency evaluation benchmarks are invalid.",
         "consistency.batch_not_found": "The image generation batch was not found.",
         "consistency.batch_legacy": "The legacy generation record has no reliable candidate identity. Generate a new batch for evaluation.",
-        "consistency.final_required": "Only FINAL image generation batches can be evaluated for release.",
         "consistency.batch_not_complete": "The image generation batch is not complete.",
         "consistency.script_pages_incomplete": "The script task page range is incomplete.",
         "consistency.no_complete_track": "No candidate track covers every page.",
@@ -266,9 +279,9 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.characters_missing": "The script task has no structured character bindings.",
         "consistency.reference_missing": "An on-stage character is missing an approved local identity reference.",
         "consistency.generated_file_missing": "A local candidate-track image is missing.",
-        "consistency.reference_file_missing": "A character reference image is missing.",
+        "consistency.reference_file_missing": "A reference image is missing.",
         "consistency.generated_hash_mismatch": "A generated candidate image has changed.",
-        "consistency.reference_hash_mismatch": "A character reference image has changed.",
+        "consistency.reference_hash_mismatch": "A reference image has changed.",
         "consistency.task_not_found": "The consistency evaluation task was not found.",
         "consistency.track_not_found": "The consistency candidate track was not found.",
         "consistency.track_not_ready": "This candidate set has not finished evaluation.",
@@ -279,6 +292,11 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.worker_result_missing": "The evaluator did not return a result for this candidate track.",
         "consistency.script_task_not_found": "The script task was not found.",
         "consistency.runtime_interrupted": "The consistency evaluation was interrupted by a service restart. Submit it again.",
+        "job.not_found": "Background job not found.",
+        "job.already_active": "An active job is already queued or running for this target. Wait for it to finish or suspend it first.",
+        "job.state_invalid": "The background job is not in a state that allows this operation.",
+        "job.interrupted": "The background job was interrupted due to a service restart or lease timeout. Retry or continue it.",
+        "job.handler_not_found": "No handler is registered for this background job kind.",
     },
 }
 
@@ -391,7 +409,7 @@ def error_payload(error: AppError, locale: str) -> dict[str, Any]:
         "code": error.code,
         "message": translate(message_key, locale, error.params),
     }
-    if os.getenv("COMAIC_DEBUG_ERRORS") == "1" and error.debug_message:
+    if get_settings().comaic_debug_errors and error.debug_message:
         payload["debug_message"] = _redact_sensitive_text(error.debug_message)
     return payload
 
@@ -514,6 +532,8 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "script.section_pages_invalid", 400
     if "script pages not found" in lowered:
         return "script.pages_not_found", 404
+    if "imagespeccompilation not found" in lowered:
+        return "image_spec.compilation_not_found", 404
     if "imagepromptpreset" in lowered and "kind must be" in lowered:
         return "image_spec.preset_kind_invalid", 400
     if "imagepromptpreset not found" in lowered:
@@ -524,37 +544,22 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "image_spec.stale", 409
     if "imagespec not found" in lowered:
         return "image_spec.not_found", 409
-    if "final image spec is missing canonical conditions" in lowered:
-        return "image_spec.final_conditions_missing", 400
     if "visual configuration not found" in lowered:
-        return "visual_bible.config_not_found", 404
+        return "visual_settings.config_not_found", 404
     if "visualasset not found" in lowered or "visualasset file not found" in lowered:
-        return "visual_bible.asset_not_found", 404
+        return "visual_settings.asset_not_found", 404
     if "comicimage file not found" in lowered:
-        return "visual_bible.image_not_found", 404
+        return "visual_settings.image_not_found", 404
     if (
         "visual asset" in lowered
-        or "lora assets" in lowered
         or "outfitvariant not found" in lowered
-        or "styleprofile not found" in lowered
     ):
-        return "visual_bible.asset_invalid", 400
-    if (
-        "continuity" in lowered
-        or "unknown scene_key" in lowered
-        or "immutable visual fields" in lowered
-        or "does not hold prop" in lowered
-    ):
-        return "image_spec.continuity_invalid", 400
-    if (
-        "final workflow cannot satisfy" in lowered
-        or "final prompt-only backend cannot satisfy" in lowered
-        or "workflow capabilit" in lowered
-    ):
+        return "visual_settings.asset_invalid", 400
+    if "workflow capabilit" in lowered:
         return "workflow.capability_missing", 400
     if "workflow binding" in lowered or "imagespec source is missing" in lowered:
         return "workflow.binding_invalid", 400
-    if "comfyworkflowpreset not found" in lowered or "imagegenerationtoolpreset not found" in lowered:
+    if "imagegenerationtoolpreset not found" in lowered:
         return "image_generation.workflow_not_found", 404
     if "comfyui generated no images" in lowered or "history contains no images" in lowered:
         return "image_generation.comfyui_no_images", 400

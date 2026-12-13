@@ -12,7 +12,9 @@ from pathlib import Path
 from backend.decision_clients.factory import get_jev_config_snapshot
 from backend.agents.script_supervisor_agent import JEV_REVIEW_CONCURRENCY
 from backend.decision_clients.jev import JevClient
-from backend.llm_clients.factory import get_active_chat_config_snapshot, create_chat_model
+from backend.db.session import session_scope
+from backend.llm_clients.factory import create_chat_model, get_active_chat_config_snapshot
+from backend.repositories.comic_repository import ComicRepository
 from backend.tests.jev_rule_cases import samples as regression_samples
 from backend.tests.script_review_acceptance_cases import samples as acceptance_samples
 from backend.tests.run_script_supervision_timing import UsageRecorder, TimingSupervisor
@@ -97,7 +99,8 @@ async def run(args):
     if args.variant != "optimized" and hasattr(TimingSupervisor, "_derive_review"):
         raise SystemExit("benchmark.baseline_snapshot_required")
     config = get_jev_config_snapshot()
-    llm_config = get_active_chat_config_snapshot(thinking_enabled=False, read_only=True)
+    with session_scope() as session:
+        llm_config = get_active_chat_config_snapshot(ComicRepository(session), thinking_enabled=False, read_only=True)
     if not config.api_key or not llm_config.api_key:
         raise SystemExit("benchmark.key_missing")
     if args.variant != "baseline":

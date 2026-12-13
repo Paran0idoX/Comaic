@@ -4,6 +4,11 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
+from backend.models.enums import ResolvedOutputLanguage
+from backend.utils.output_language import (
+    append_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 
 
@@ -17,12 +22,19 @@ class OutlineUpdateAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "outline_update_prompt.md",
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         """初始化子 Agent；不挂 checkpoint，避免污染主对话历史。"""
 
-        self.llm = llm or self._default_llm()
-        self.prompt = PromptLoader.load_system(prompt_name)
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
+        self.output_language = coerce_resolved_output_language(output_language)
+        self.prompt = append_output_language_protocol(
+            PromptLoader.load_system(prompt_name),
+            language=self.output_language,
+            scope="outline_update",
+        )
         logger.info("Initializing OutlineUpdateAgent prompt=%s", prompt_name)
         self._agent = create_agent(
             model=self.llm,
@@ -107,9 +119,11 @@ class OutlineUpdateAgent:
         return str(message.content)
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建大纲更新 ChatModel。"""
+    def _build_llm(llm_config: Any | None) -> Any:
+        """按调用方注入的配置快照创建大纲更新 ChatModel。"""
 
-        from backend.llm_clients.factory import get_thinking_chat_model
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_thinking_chat_model()
+        if llm_config is None:
+            raise ValueError("OutlineUpdateAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

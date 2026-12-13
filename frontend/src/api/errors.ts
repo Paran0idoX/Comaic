@@ -19,7 +19,14 @@ export class ApiError extends Error {
 }
 
 // 与 vue-i18n 的 localStorage key 保持一致，让后端也能按当前界面语言返回文案。
-export const currentApiLocale = () => localStorage.getItem('comaic-locale') || 'zh'
+export const currentApiLocale = (): string => {
+  try {
+    if (typeof localStorage === 'undefined') return 'zh'
+    return localStorage.getItem('comaic-locale') || 'zh'
+  } catch {
+    return 'zh'
+  }
+}
 
 export const apiHeaders = (headers: HeadersInit = {}): HeadersInit => ({
   'Content-Type': 'application/json',

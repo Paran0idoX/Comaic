@@ -1,0 +1,29 @@
+{
+  "header": "仅使用以下实际提供的输入图片生成指定的单张参考原图：",
+  "source": "{label}：{name}（归属 {category}:{key}），用途：{purpose}，来源视角：{role}。",
+  "categories": {
+    "character": "人物",
+    "scene": "场景",
+    "prop": "物品",
+    "canvas": "画布"
+  },
+  "purposes": {
+    "identity": "人物身份",
+    "appearance": "外观参考",
+    "scene": "场景参考",
+    "prop": "物品参考",
+    "canvas": "编辑画布"
+  },
+  "role_names": {
+    "identity_face": "脸部",
+    "identity_full_body": "全身",
+    "identity_side": "侧面",
+    "identity_back": "背面",
+    "scene_master": "场景主图",
+    "prop_reference": "物品参考"
+  },
+  "scope": "每张输入图只服务于其标明的归属对象与用途。不同对象保持清晰区分，各自沿用自身既有细节；按指定视角绘制目标对象，可见外观以选定的视觉描述为准。",
+  "identity": "针对{name}，使用{reference}作为既定身份参考，在指定视角下保持其年龄感与可辨识结构。",
+  "back_identity": "针对{name}，使用{reference}通过后脑轮廓与身形保持可辨识身份，并保持头部背对镜头。",
+  "canvas": "{canvas}是编辑画布。保留未要求修改的内容，仅按要求完成参考图变更；其它图片仅作为参考来源。"
+}

@@ -28,7 +28,7 @@ test('metric explanations match style, character-count and reference-reuse calcu
   assert.doesNotMatch(en.imageGeneration.consistency.metrics.occm, /[\u4e00-\u9fff]/)
 })
 test('all five creator-facing navigation names agree with route titles', () => {
-  for (const key of ['outline', 'scripts', 'visualBible', 'imageSpecs', 'imageGeneration']) {
+  for (const key of ['outline', 'scripts', 'visualSettings', 'imageSpecs', 'imageGeneration']) {
     assert.equal(zh.nav[key], zh.routeTitles[key])
     assert.equal(en.nav[key], en.routeTitles[key])
   }

@@ -1,7 +1,8 @@
 """规划地点覆盖、锁定快照和审查修订的离线回归，不调用真实模型。"""
 
-import json
 from copy import deepcopy
+from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -9,9 +10,10 @@ import pytest
 from backend.agents.page_script_writer_agent import PageScriptWriterAgent
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent
 from backend.agents.script_review_context import build_review_facts
-from backend.models.enums import ScriptGenerationMode, ScriptGenerationTaskStatus
+from backend.models.enums import JobStatus, ScriptGenerationMode, ScriptGenerationTaskStatus
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.script_service import ScriptService
+from backend.tests.job_test_helpers import run_script_generation_job
 from backend.tests.test_page_visual_context import context_service
 
 
@@ -77,12 +79,14 @@ def test_legacy_plan_without_page_plan_keeps_compatible_context():
 def test_locked_page_plan_reaches_writer_and_supervisor_after_reload(context_service):
     image_service, old_task, _pages = context_service
     session = image_service.repository.session
+    old_task.outline_version.confirmed_at = datetime.now(timezone.utc)
+    session.commit()
     repository = ComicRepository(session)
     service = ScriptService(repository)
     task = repository.create_script_task(
         project_id=old_task.project_id, outline_version_id=old_task.outline_version_id,
         mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.RUNNING,
-        total_pages=2, scene_definition_version=2,
+        total_pages=2,
     )
     normalized = service._normalize_section_plan(sections=[_section_plan()], total_pages=2)
     service._validate_neutral_scene_plan(normalized, project_id=task.project_id, require_page_plan=True)
@@ -91,7 +95,7 @@ def test_locked_page_plan_reaches_writer_and_supervisor_after_reload(context_ser
     session.expire_all()
     section = repository.list_script_sections(task.id)[0]
     locked = service._section_visual_context(task_id=task.id, section=section, outline_version_id=task.outline_version_id)
-    assert locked["page_plan"] == json.loads(task.section_plan)[0]["page_plan"] == normalized[0]["page_plan"]
+    assert locked["page_plan"] == task.section_plan[0]["page_plan"] == normalized[0]["page_plan"]
     current_section = service._section_agent_context(section, locked)
     writer_input = PageScriptWriterAgent._build_section_input(
         outline="Campus story", total_pages=2, current_section=current_section, target_page_no=1,
@@ -136,15 +140,13 @@ async def test_batch_retries_missing_location_before_lock_or_writer(context_serv
     """复现目录只有室内却规划校园的死循环，校验失败不能进入页面生成阶段。"""
 
     image_service, old_task, _pages = context_service
-    repository = ComicRepository(image_service.repository.session)
+    session = image_service.repository.session
+    old_task.outline_version.confirmed_at = datetime.now(timezone.utc)
+    session.commit()
+    repository = ComicRepository(session)
     service = ScriptService(repository)
-    task = repository.create_script_task(
-        project_id=old_task.project_id, outline_version_id=old_task.outline_version_id,
-        mode=ScriptGenerationMode.BATCH, status=ScriptGenerationTaskStatus.RUNNING,
-        total_pages=2, scene_definition_version=2,
-    )
     calls = []
-    workers_started = []
+    writer_calls = []
 
     class Planner:
         async def generate_section_plan(self, **kwargs):
@@ -154,28 +156,75 @@ async def test_batch_retries_missing_location_before_lock_or_writer(context_serv
                 plan["scenes"] = [scene for scene in plan["scenes"] if scene["scene_key"] != "campus"]
             return [plan]
 
-    async def start_workers(**kwargs):
-        workers_started.append(kwargs)
-        section = kwargs["persisted_sections"][0]
-        locked = service._section_visual_context(task_id=task.id, section=section, outline_version_id=task.outline_version_id)
-        assert {scene["scene_key"] for scene in locked["scenes"]} == {"campus", "classroom"}
-        assert locked["page_plan"][0]["scene_key"] == "campus"
-        yield "phase", {"code": "test.workers.started"}
+    class Writer:
+        async def generate_page(self, *, target_page_no, section_scenes, current_section, **kwargs):
+            writer_calls.append(target_page_no)
+            assert {scene["scene_key"] for scene in section_scenes} == {"campus", "classroom"}
+            assert current_section["page_plan"][0]["scene_key"] == "campus"
+            scene_key = "campus" if target_page_no == 1 else "classroom"
+            return [
+                {
+                    "section_no": 1,
+                    "page_no": target_page_no,
+                    "scene_key": scene_key,
+                    "scene_conditions": {
+                        "time_of_day": "day",
+                        "weather": "rain",
+                        "lighting": "soft",
+                        "atmosphere": "quiet",
+                    },
+                    "character_keys": [],
+                    "summary": f"Page {target_page_no} summary",
+                    "characters": "无",
+                    "clothing": "无",
+                    "scene": scene_key,
+                    "composition": "wide shot",
+                    "character_action": "none",
+                    "dialogue": "无",
+                }
+            ]
 
-    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda: Planner())
-    monkeypatch.setattr(service, "_stream_concurrent_sections", start_workers)
-    events = [event async for event in service._stream_batch_task(
-        task=task, outline_version=old_task.outline_version, user_requirement="", is_continue=False,
-    )]
+    class Supervisor:
+        @staticmethod
+        def review_input_fingerprint(**kwargs):
+            return f"fp-{kwargs['page']['page_no']}"
+
+        async def review_section_pages(self, *, pages, **kwargs):
+            return {
+                "passed": True,
+                "reviews": [
+                    {"page_no": page["page_no"], "passed": True, "summary": "ok"}
+                    for page in pages
+                ],
+            }
+
+    monkeypatch.setattr("backend.services.script_service.ScriptPlanningAgent", lambda **_kw: Planner())
+    monkeypatch.setattr("backend.services.script_service.PageScriptWriterAgent", lambda **_kw: Writer())
+    monkeypatch.setattr("backend.services.script_service.ScriptSupervisorAgent", lambda **_kw: Supervisor())
+
+    task, job = service.submit_batch_script_task(
+        project_id=old_task.project_id,
+        total_pages=2,
+        outline_version_id=old_task.outline_version_id,
+    )
+    final_job, events = await run_script_generation_job(session, job.id)
+    refreshed_task = repository.get_script_task(task.id)
+    assert refreshed_task is not None
     assert "campus" in calls[1]["feedback"]
     if always_invalid:
-        assert len(calls) == 3 and not workers_started
-        assert task.status == ScriptGenerationTaskStatus.FAILED
+        assert len(calls) == 3 and not writer_calls
+        assert final_job.status == JobStatus.FAILED
+        assert refreshed_task.status == ScriptGenerationTaskStatus.FAILED
         assert repository.list_script_sections(task.id) == []
-        assert task.section_plan is None
-        assert events[-1][0] == "error"
+        assert refreshed_task.section_plan is None
+        assert any(event.type == "error" for event in events)
     else:
-        assert len(calls) == 2 and len(workers_started) == 1
-        assert task.status == ScriptGenerationTaskStatus.SUCCEEDED
-        assert events[-1][0] == "done"
-        assert any(payload.get("code") == "script.planning.locked" for _name, payload in events)
+        assert len(calls) == 2 and sorted(writer_calls) == [1, 2]
+        assert final_job.status == JobStatus.SUCCEEDED
+        assert refreshed_task.status == ScriptGenerationTaskStatus.SUCCEEDED
+        assert any(
+            event.type == "progress"
+            and event.data.get("kind") == "phase"
+            and event.data.get("code") == "script.planning.locked"
+            for event in events
+        )

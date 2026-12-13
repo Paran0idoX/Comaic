@@ -33,11 +33,11 @@ const router = createRouter({
       },
     },
     {
-      path: '/visual-bible',
-      name: 'visualBible',
-      component: () => import('@/views/VisualBibleWorkspaceView.vue'),
+      path: '/visual-settings',
+      name: 'visualSettings',
+      component: () => import('@/views/VisualSettingsWorkspaceView.vue'),
       meta: {
-        titleKey: 'routeTitles.visualBible',
+        titleKey: 'routeTitles.visualSettings',
       },
     },
     {

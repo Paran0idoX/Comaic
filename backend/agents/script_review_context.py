@@ -8,7 +8,7 @@ from backend.models.enums import ScriptReviewContextSource as Source
 
 PAGE_FIELDS = ("page_no", "section_no", "scene_key", "character_keys", "summary", "characters",
                "clothing", "scene", "composition", "character_action", "dialogue")
-SCENE_FIELDS = ("id", "scene_key", "name", "scene_definition_version", "location_type",
+SCENE_FIELDS = ("id", "scene_key", "name", "location_type",
                 "environment_details", "color_palette", "negative_constraints")
 CHARACTER_FIELDS = ("id", "character_key", "outline_character_id", "name", "section_role", "current_hairstyle",
                     "current_clothing", "current_accessories", "current_state", "emotion", "temporary_changes",
@@ -65,9 +65,6 @@ def build_rule_state(*, sources, page, outline, current_section, section_scenes,
     plan = [_facts(item, PLAN_FIELDS) for item in ((current_section or {}).get("page_plan") or [])]
     page_plan = [item for item in plan if item.get("page_no") == page.get("page_no")]
     conditions = page.get("scene_conditions")
-    if conditions is None and scene and (scene.get("scene_definition_version") or 1) < 2:
-        # 历史页面未单独保存条件，仍以实际绑定的旧场景条件为事实。
-        conditions = {key: scene.get(key, "") for key in CONDITION_FIELDS}
     available = {
         Source.OUTLINE: bool(outline and outline.strip()),
         Source.SECTION_PLAN: _complete(current_section, {"section_no", "page_start", "page_end", "description"}),
@@ -115,14 +112,9 @@ def build_review_facts(*, pages, readonly_pages, outline, current_section,
                        section_scenes, section_characters, outline_characters):
     """备用 LLM 的完整业务事实，不受 Jev 勾选影响，也不暴露运行元数据。"""
     scenes = [_facts(item, (*SCENE_FIELDS, *CONDITION_FIELDS)) for item in section_scenes or []]
-    scene_by_key = {item.get("scene_key"): item for item in scenes}
 
     def page_facts(page):
-        value = _facts(page, (*PAGE_FIELDS, "scene_conditions"))
-        scene = scene_by_key.get(page.get("scene_key"))
-        if value.get("scene_conditions") is None and scene and (scene.get("scene_definition_version") or 1) < 2:
-            value["scene_conditions"] = {key: scene.get(key, "") for key in CONDITION_FIELDS}
-        return value
+        return _facts(page, (*PAGE_FIELDS, "scene_conditions"))
 
     characters = []
     for item in section_characters or []:

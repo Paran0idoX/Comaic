@@ -1,12 +1,8 @@
 """页面环境条件及关联摘要；固定地点与当前时刻的条件分别读取。"""
 
-import json
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
-
-
-SCENE_DEFINITION_VERSION = 2
 
 
 class SceneConditions(BaseModel):
@@ -20,17 +16,11 @@ class SceneConditions(BaseModel):
 
 
 def page_scene_conditions(page: Any) -> dict[str, str]:
-    """显式页面记录优先；只有未保存过条件的历史页读取原场景。"""
-    stored = getattr(page, "scene_conditions_json", None)
+    """每页场景条件仅从页面显式记录读取；未设置时返回空条件。"""
+    stored = getattr(page, "scene_conditions", None)
     if stored is not None:
-        return SceneConditions.model_validate(json.loads(stored)).model_dump()
-    scene = page.script_scene
-    if getattr(getattr(scene, "task", None), "scene_definition_version", 1) >= SCENE_DEFINITION_VERSION:
-        return SceneConditions().model_dump()
-    return SceneConditions(**{
-        name: getattr(scene, name, "") or ""
-        for name in ("time_of_day", "weather", "lighting")
-    }).model_dump()
+        return SceneConditions.model_validate(stored).model_dump()
+    return SceneConditions().model_dump()
 
 
 def page_binding_payload(page: Any) -> dict[str, Any]:

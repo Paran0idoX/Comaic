@@ -2,11 +2,11 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type { OutfitVariant, SceneVisualVersion, StyleProfile } from '@/api/visualBible'
+import type { OutfitVariant, SceneVisualVersion } from '@/api/visualSettings'
 
 const props = defineProps<{
-  kind: 'outfit' | 'scene' | 'style'
-  value: OutfitVariant | SceneVisualVersion | StyleProfile
+  kind: 'outfit' | 'scene'
+  value: OutfitVariant | SceneVisualVersion
 }>()
 const { t } = useI18n()
 
@@ -21,20 +21,11 @@ const fields = computed(() => {
       ['negativeConstraints', item.negative_constraints],
     ]
   }
-  if (props.kind === 'scene') {
-    const item = props.value as SceneVisualVersion
-    return [
-      ['landmarks', item.landmarks], ['spatialRelations', item.spatial_relations],
-      ['cameraPresets', item.camera_presets], ['objectStates', item.object_states],
-      ['colorPalette', item.color_palette], ['lightingState', item.lighting_state],
-    ]
-  }
-  const item = props.value as StyleProfile
+  const item = props.value as SceneVisualVersion
   return [
-    ['positiveTag', item.positive_tag], ['negativeTag', item.negative_tag],
-    ['positiveNaturalLanguage', item.positive_natural_language],
-    ['negativeNaturalLanguage', item.negative_natural_language],
-    ['colorPalette', item.color_palette], ['lighting', item.lighting],
+    ['landmarks', item.landmarks], ['spatialRelations', item.spatial_relations],
+    ['cameraPresets', item.camera_presets], ['objectStates', item.object_states],
+    ['colorPalette', item.color_palette], ['lightingState', item.lighting_state],
   ]
 })
 
@@ -50,15 +41,15 @@ const formatValue = (value: unknown): string => {
 <template>
   <dl class="setting-details">
     <div v-for="[field, content] in fields" :key="String(field)">
-      <dt>{{ t(`visualBible.details.${field}`) }}</dt>
-      <dd>{{ formatValue(content) || t('visualBible.details.empty') }}</dd>
+      <dt>{{ t(`visualSettings.details.${field}`) }}</dt>
+      <dd>{{ formatValue(content) || t('visualSettings.details.empty') }}</dd>
     </div>
   </dl>
 </template>
 
 <style scoped>
 .setting-details { display: grid; gap: 16px; margin: 20px 0; }
-.setting-details > div { border-bottom: 1px solid var(--panel-border); padding-bottom: 14px; }
-.setting-details dt { color: var(--text-soft); font-size: 13px; margin-bottom: 7px; }
+.setting-details > div { border-bottom: 1px solid var(--c-border); padding-bottom: 14px; }
+.setting-details dt { color: var(--c-ink-muted); font-size: 13px; margin-bottom: 7px; }
 .setting-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 </style>

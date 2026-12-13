@@ -2,10 +2,15 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, ConfigDict
 from backend.models.script_review_rules import ScriptReviewRule, ScriptReviewEvidence
-from backend.models.enums import ScriptReviewStageStatus, ScriptReviewSource, ScriptReviewDecision, ScriptReviewContextSource
+from backend.models.enums import (
+    AIOutputLanguage,
+    LLMProvider,
+    ScriptReviewContextSource,
+    ScriptReviewDecision,
+    ScriptReviewSource,
+    ScriptReviewStageStatus,
+)
 from backend.decision_clients.models import DecisionUsage
-
-from backend.models.enums import LLMProvider
 
 
 class SystemPromptResponse(BaseModel):
@@ -34,6 +39,7 @@ class TestScriptReviewRulesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     page_id: int = Field(gt=0)
     rules: list[ScriptReviewRule] | None = Field(default=None, max_length=64)
+    output_language: AIOutputLanguage | None = None
 
 
 class ScriptTrialCheck(BaseModel):
@@ -207,9 +213,11 @@ class AppSettingsResponse(BaseModel):
     """应用全局设置响应。"""
 
     script_section_max_concurrency: int = Field(ge=1, le=20)
+    ai_output_language: AIOutputLanguage = AIOutputLanguage.FOLLOW_UI
 
 
 class UpdateAppSettingsRequest(BaseModel):
-    """更新应用全局设置请求。"""
+    """更新应用全局设置请求；允许按设置页分区增量更新。"""
 
-    script_section_max_concurrency: int = Field(ge=1, le=20)
+    script_section_max_concurrency: int | None = Field(default=None, ge=1, le=20)
+    ai_output_language: AIOutputLanguage | None = None

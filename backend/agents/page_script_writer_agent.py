@@ -14,6 +14,11 @@ from backend.agents.script_prompt_formatters import (
     format_section_characters,
 )
 from backend.agents.structured_output import ainvoke_structured_with_retries
+from backend.models.enums import ResolvedOutputLanguage
+from backend.utils.output_language import (
+    build_output_language_protocol,
+    coerce_resolved_output_language,
+)
 from backend.utils.prompt_loader import PromptLoader
 from backend.utils.script_writer_prompt import load_writer_prompt
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
@@ -30,19 +35,23 @@ class PageScriptWriterAgent:
         self,
         *,
         llm: Any | None = None,
+        llm_config: Any | None = None,
         prompt_name: str = "script_writer_prompt.md",
         max_structured_retries: int = 3,
         rules_snapshot: ScriptReviewRuleSnapshot | None = None,
+        output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         """初始化页面脚本编写 Agent；输出由 response_format 约束为 pages。"""
 
-        self.llm = llm or self._default_llm()
+        self.llm = llm if llm is not None else self._build_llm(llm_config)
+        self.output_language = coerce_resolved_output_language(output_language)
         self.rules_snapshot = rules_snapshot if rules_snapshot is not None else get_script_review_rule_snapshot()
         self.max_structured_retries = max_structured_retries
         self.prompt = "\n\n".join([
             load_writer_prompt(prompt_name),
             PromptLoader.load("script_visual_context_protocol.md"),
             render_script_review_rules(self.rules_snapshot),
+            build_output_language_protocol(self.output_language, scope="script_writer"),
         ])
         logger.info("Initializing PageScriptWriterAgent prompt=%s", prompt_name)
         self._agent = create_structured_agent(
@@ -100,8 +109,9 @@ class PageScriptWriterAgent:
             response_model=PageScriptWriterResponse,
             operation=f"page_script_writer_section_{current_section.get('section_no')}",
             max_retries=self.max_structured_retries,
-            validator=lambda value: self._validate_response(value, require_conditions=any(
-                scene.get("scene_definition_version", 1) >= 2 for scene in section_scenes)),
+            validator=lambda value: self._validate_response(
+                value, require_conditions=bool(section_scenes)
+            ),
         )
         pages = [page.model_dump() for page in response.pages]
         logger.info(
@@ -198,9 +208,11 @@ class PageScriptWriterAgent:
         )
 
     @staticmethod
-    def _default_llm() -> Any:
-        """读取当前设置页保存的模型配置，创建脚本生成 ChatModel。"""
+    def _build_llm(llm_config: Any | None) -> Any:
+        """按调用方注入的配置快照创建脚本生成 ChatModel。"""
 
-        from backend.llm_clients.factory import get_tool_chat_model
+        from backend.llm_clients.factory import create_chat_model
 
-        return get_tool_chat_model()
+        if llm_config is None:
+            raise ValueError("PageScriptWriterAgent requires either llm or llm_config.")
+        return create_chat_model(llm_config)

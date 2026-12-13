@@ -1,5 +1,5 @@
-import type { ReferenceCategory, ReferenceRole } from '@/api/referenceImages'
-import type { OutfitVariant, VisualAsset } from '@/api/visualBible'
+import type { ReferenceCategory, ReferenceRole } from '@/api/references'
+import type { OutfitVariant, VisualAsset } from '@/api/visualSettings'
 
 /** 同名服装可能拥有不同配件；选择时展示差异，不按名称合并独立造型。 */
 export const outfitLabel = (outfit: OutfitVariant): string =>
@@ -13,7 +13,6 @@ export type ReferenceOwner = {
   key: string; category: ReferenceCategory; name: string; characterId: number | null
   subjectId: number | null; description: string; negativeConstraints: string
   sceneVersionId?: number | null
-  sceneDefinitionVersion?: number
 }
 
 /** 快速选图只传展示数据和明确的确认目标，弹窗不负责请求或改变素材归属。 */
@@ -44,7 +43,7 @@ export const sameReferenceSlot = (asset: VisualAsset, confirmed: VisualAsset): b
 
 /** 原图按业务归属筛选，避免同名对象或跨项目图片混入；旧资产仍保留原归属。 */
 export const ownerAssets = (assets: VisualAsset[], owner: ReferenceOwner, projectId: number): VisualAsset[] =>
-  assets.filter(asset => asset.role !== 'identity_half_body' && asset.project_id === projectId && asset.status !== 'archived' &&
+  assets.filter(asset => asset.project_id === projectId && asset.status !== 'archived' &&
     (owner.category === 'character'
       ? asset.entity_type === 'character' && asset.entity_id === owner.characterId
       : asset.entity_type === owner.category && asset.reference_subject_id === owner.subjectId &&
@@ -52,10 +51,10 @@ export const ownerAssets = (assets: VisualAsset[], owner: ReferenceOwner, projec
     .sort((a, b) => b.version - a.version || b.id - a.id)
 
 export const autoFaceAsset = (assets: VisualAsset[], owner: ReferenceOwner, projectId: number): VisualAsset | null =>
-  ownerAssets(assets, owner, projectId).find(asset => asset.role === 'identity_face' && asset.status === 'approved' && Boolean(asset.local_path)) ?? null
+  ownerAssets(assets, owner, projectId).find(asset => asset.role === 'identity_face' && asset.status === 'approved' && Boolean(asset.object_url)) ?? null
 
 export const assetImageUrl = (asset: VisualAsset): string | null =>
-  asset.local_path ? `/api/visual-bible/assets/${asset.id}/file` : null
+  asset.object_url ?? null
 
 export const validReferenceRoles = (category: ReferenceCategory, roles: ReferenceRole[]): ReferenceRole[] =>
   REFERENCE_ROLES[category].filter(role => roles.includes(role))
@@ -63,3 +62,35 @@ export const validReferenceRoles = (category: ReferenceCategory, roles: Referenc
 export const defaultReferenceSize = (role: string) => role === 'identity_face' ? { width: 768, height: 768 }
   : ['identity_full_body', 'identity_side', 'identity_back'].includes(role) ? { width: 512, height: 768 }
   : { width: 1024, height: 1024 }
+
+/** 判断确认或直接入库某参考图是否会替换同槽已确认参考图，用于触发下游生图准备过期提示。 */
+export const willReplaceApprovedReference = (
+  existingAssets: readonly VisualAsset[],
+  candidate: VisualAsset,
+): boolean =>
+  existingAssets.some(
+    (asset) =>
+      asset.id !== candidate.id &&
+      asset.status === 'approved' &&
+      sameReferenceSlot(asset, candidate),
+  )
+
+/** 预计算当前对象按视角分组的已确认参考图，避免槽位卡片渲染期反复 filter。 */
+export const buildApprovedSlotMap = (
+  assets: readonly VisualAsset[],
+  roles: readonly ReferenceRole[],
+  matchesScope: (role: string, outfitId: number | null | undefined) => boolean,
+): Map<ReferenceRole, VisualAsset[]> => {
+  const map = new Map<ReferenceRole, VisualAsset[]>()
+  for (const role of roles) {
+    map.set(role, [])
+  }
+  for (const asset of assets) {
+    if (asset.status !== 'approved') continue
+    const bucket = map.get(asset.role as ReferenceRole)
+    if (!bucket) continue
+    if (!matchesScope(asset.role, asset.outfit_variant_id)) continue
+    bucket.push(asset)
+  }
+  return map
+}

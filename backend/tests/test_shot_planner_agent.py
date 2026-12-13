@@ -137,7 +137,8 @@ async def test_catalog_protocol_and_retry_keep_ordinary_props_as_text(
         available_controls=[],
     )
 
-    assert factory_args["system_prompt"] == "custom saved preset without catalog guidance"
+    assert factory_args["system_prompt"].startswith("custom saved preset without catalog guidance")
+    assert "## 输出语言协议" in factory_args["system_prompt"]
     assert len(calls) == 2  # 未知 key 必须进入重试，不能在本地静默剔除。
     guard = calls[0][-1].content.split("本次请求的参考目录协议", 1)[1]
     assert "唯一合法的 visible_prop_keys 列表是：" in guard

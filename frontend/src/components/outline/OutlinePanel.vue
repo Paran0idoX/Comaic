@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import InfoTip from '@/components/workspace/InfoTip.vue'
 import { Check, Clock } from '@element-plus/icons-vue'
 import MarkdownIt from 'markdown-it'
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import { parseOutlineTab, type OutlinePanelTab } from '@/components/outline/outlineUi'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import { formatLocalDateTime } from '@/utils/datetime'
 
 export type OutlineCharacterItem = {
@@ -34,30 +35,47 @@ export type OutlineVersionItem = {
   characters: OutlineCharacterItem[]
 }
 
-const props = defineProps<{
-  outline: string
-  versions: OutlineVersionItem[]
-  loading: boolean
-  confirming: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    outline: string
+    versions: OutlineVersionItem[]
+    loading: boolean
+    confirming: boolean
+    activeTab?: OutlinePanelTab
+  }>(),
+  {
+    activeTab: 'outline',
+  },
+)
 
 const emit = defineEmits<{
   confirm: []
+  'update:activeTab': [tab: OutlinePanelTab]
 }>()
 
 const { locale, t } = useI18n()
-const activeTab = ref<'outline' | 'characters' | 'versions'>(
-  (localStorage.getItem('comaic-outline-panel-tab') as 'outline' | 'characters' | 'versions') ||
-    'outline',
-)
 
-watch(activeTab, (value) => localStorage.setItem('comaic-outline-panel-tab', value))
+const currentTab = computed<OutlinePanelTab>({
+  get: () => parseOutlineTab(props.activeTab),
+  set: (value) => emit('update:activeTab', parseOutlineTab(value)),
+})
 
 // 大纲由 LLM 生成，可能包含 Markdown；关闭 html 解析，避免把模型文本当成真实 HTML 执行。
+// 同步将 Markdown 标题整体降一级（h1→h2 … h5→h6），保证 TopBar 的页面主标题为文档唯一 h1。
 const markdown = new MarkdownIt({
   html: false,
   linkify: true,
   breaks: true,
+})
+markdown.core.ruler.push('demote_headings', (state) => {
+  for (const token of state.tokens) {
+    if (token.type === 'heading_open' || token.type === 'heading_close') {
+      const level = Number(token.tag.slice(1))
+      if (Number.isInteger(level) && level >= 1 && level < 6) {
+        token.tag = `h${level + 1}`
+      }
+    }
+  }
 })
 
 const renderedOutline = computed(() => markdown.render(props.outline))
@@ -71,10 +89,11 @@ const formatDate = (value: string) => {
 </script>
 
 <template>
-  <section v-loading="loading" class="outline-panel panel">
+  <section v-loading="loading" class="outline-panel sheet" :aria-busy="loading">
     <header class="outline-panel__header">
-      <div>
-        <div class="title-with-info"><h3>{{ t('outline.panel.title') }}</h3><InfoTip :content="t('outline.panel.description')" :label="t('outline.panel.title')" /></div>
+      <div class="outline-panel__heading title-with-info">
+        <h2>{{ t('outline.panel.title') }}</h2>
+        <InfoTip :content="t('outline.panel.description')" :label="t('outline.panel.title')" />
       </div>
       <el-button
         type="success"
@@ -88,17 +107,28 @@ const formatDate = (value: string) => {
     </header>
 
     <div class="outline-panel__content">
-      <el-tabs v-model="activeTab" class="outline-panel__tabs">
+      <el-tabs v-model="currentTab" class="outline-panel__tabs">
         <el-tab-pane :label="t('outline.panel.title')" name="outline">
-          <el-empty v-if="!outline" :description="t('outline.panel.empty')" />
-          <el-scrollbar v-else class="outline-panel__tab-scroll">
-            <article class="outline-panel__outline markdown-body" v-html="renderedOutline" />
-          </el-scrollbar>
+          <div class="outline-panel__tab-scroll">
+            <el-empty v-if="!outline" :description="t('outline.panel.empty')" />
+            <article
+              v-else
+              class="outline-panel__outline markdown-body prose-measure"
+              v-html="renderedOutline"
+            />
+          </div>
         </el-tab-pane>
 
         <el-tab-pane name="characters">
-          <template #label><span>{{ t('outline.characters.title') }} ({{ currentCharacters.length }})</span><InfoTip :content="t('outline.characters.description')" :label="t('outline.characters.title')" /></template>
-          <el-scrollbar class="outline-panel__tab-scroll">
+          <template #label>
+            <span class="outline-panel__tab-label">
+              <span>{{ t('outline.characters.title') }}</span>
+              <span v-if="currentCharacters.length > 0" class="count-pill tabular">
+                {{ currentCharacters.length }}
+              </span>
+            </span>
+          </template>
+          <div class="outline-panel__tab-scroll">
             <el-empty
               v-if="currentCharacters.length === 0"
               :description="t('outline.characters.empty')"
@@ -115,34 +145,55 @@ const formatDate = (value: string) => {
                 <p><span>{{ t('outline.characters.role') }}</span>{{ character.role || '-' }}</p>
                 <p><span>{{ t('outline.characters.background') }}</span>{{ character.background || '-' }}</p>
                 <p><span>{{ t('outline.characters.appearance') }}</span>{{ character.appearance || '-' }}</p>
-                <p><span>{{ t('outline.characters.defaults') }}</span>{{ [
-                  character.default_hairstyle,
-                  character.default_clothing,
-                  character.default_accessories,
-                  character.default_color_palette,
-                ].filter(Boolean).join(' / ') || '-' }}</p>
-                <p><span>{{ t('visualBible.details.negativeConstraints') }}</span>{{ character.negative_constraints || '-' }}</p>
+                <p>
+                  <span>{{ t('outline.characters.defaults') }}</span>
+                  {{
+                    [
+                      character.default_hairstyle,
+                      character.default_clothing,
+                      character.default_accessories,
+                      character.default_color_palette,
+                    ]
+                      .filter(Boolean)
+                      .join(' / ') || '-'
+                  }}
+                </p>
+                <p>
+                  <span>{{ t('visualSettings.details.negativeConstraints') }}</span>
+                  {{ character.negative_constraints || '-' }}
+                </p>
               </article>
             </div>
-          </el-scrollbar>
+          </div>
         </el-tab-pane>
 
-        <el-tab-pane :label="`${t('outline.panel.recentVersions')} (${versions.length})`" name="versions">
-          <el-scrollbar class="outline-panel__tab-scroll">
+        <el-tab-pane name="versions">
+          <template #label>
+            <span class="outline-panel__tab-label">
+              <span>{{ t('outline.panel.recentVersions') }}</span>
+              <span v-if="versions.length > 0" class="count-pill tabular">
+                {{ versions.length }}
+              </span>
+            </span>
+          </template>
+          <div class="outline-panel__tab-scroll">
             <el-empty
               v-if="versions.length === 0"
               :description="t('outline.panel.emptyVersions')"
             />
             <div v-else class="outline-panel__versions">
               <div v-for="item in versions" :key="item.version_id" class="outline-panel__version">
-                <span>v{{ item.version_no }}</span>
-                <el-tag :type="item.status === 'active' ? 'success' : 'info'" effect="plain">
+                <span class="outline-panel__version-no tabular">v{{ item.version_no }}</span>
+                <el-tag :type="item.status === 'active' ? 'success' : 'info'" effect="plain" size="small">
                   {{ t(`outline.versionStatus.${item.status}`) }}
                 </el-tag>
-                <small><el-icon><Clock /></el-icon>{{ formatDate(item.created_at) }}</small>
+                <small class="tabular">
+                  <el-icon class="outline-panel__version-icon" aria-hidden="true"><Clock /></el-icon>
+                  <span>{{ formatDate(item.created_at) }}</span>
+                </small>
               </div>
             </div>
-          </el-scrollbar>
+          </div>
         </el-tab-pane>
       </el-tabs>
     </div>
@@ -152,50 +203,53 @@ const formatDate = (value: string) => {
 <style scoped>
 .outline-panel {
   display: flex;
-  min-width: 0;
-  height: clamp(620px, calc(100vh - 272px), 1100px);
-  min-height: 620px;
   flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .outline-panel__header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 22px 24px;
-  border-bottom: 1px solid var(--panel-border);
+  gap: 12px;
+  flex-shrink: 0;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--c-border);
 }
 
-.outline-panel__header h3,
-.outline-panel__header p,
-.outline-panel__versions h4 {
+.outline-panel__heading {
+  min-width: 0;
+}
+
+.outline-panel__header h2 {
   margin: 0;
-}
-
-.outline-panel__header h3 {
-  font-size: 18px;
-}
-
-.outline-panel__header p {
-  margin-top: 6px;
-  color: var(--text-soft);
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
 }
 
 .outline-panel__content {
-  min-height: 0;
+  display: flex;
+  flex-direction: column;
   flex: 1;
-  padding: 24px;
+  min-height: 0;
+  padding: 12px 18px 16px;
 }
 
 .outline-panel__tabs {
   display: flex;
   height: 100%;
+  min-height: 0;
   flex-direction: column;
 }
 
 .outline-panel__tabs :deep(.el-tabs__header) {
   flex-shrink: 0;
+  margin-bottom: 12px;
 }
 
 /* 内容区必须传递剩余高度，才能让长大纲和角色列表在内部完整滚动。 */
@@ -213,52 +267,48 @@ const formatDate = (value: string) => {
   flex-direction: column;
 }
 
+.outline-panel__tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .outline-panel__tab-scroll {
-  height: 0;
-  min-height: 0;
   flex: 1;
-  padding-right: 8px;
-}
-
-.outline-panel__tab-intro {
-  flex-shrink: 0;
-}
-
-.outline-panel__tab-intro p {
-  margin: 0 0 12px;
-  color: var(--text-soft);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
 }
 
 .outline-panel__outline {
   margin: 0;
-  color: var(--text-regular);
+  color: var(--c-ink-primary);
+  font-size: 14px;
   overflow-wrap: anywhere;
 }
 
-.markdown-body {
-  line-height: 1.8;
-}
-
-.markdown-body :deep(h1),
 .markdown-body :deep(h2),
-.markdown-body :deep(h3) {
-  margin: 0 0 12px;
-  color: var(--text-strong);
+.markdown-body :deep(h3),
+.markdown-body :deep(h4) {
+  margin: 0 0 10px;
+  color: var(--c-ink-primary);
+  font-weight: 600;
   line-height: 1.35;
 }
 
-.markdown-body :deep(h1) {
-  font-size: 24px;
-}
-
 .markdown-body :deep(h2) {
-  margin-top: 20px;
-  font-size: 20px;
+  font-size: 17px;
 }
 
 .markdown-body :deep(h3) {
   margin-top: 16px;
-  font-size: 17px;
+  font-size: 15px;
+}
+
+.markdown-body :deep(h4) {
+  margin-top: 14px;
+  font-size: 14px;
 }
 
 .markdown-body :deep(p),
@@ -270,50 +320,37 @@ const formatDate = (value: string) => {
 
 .markdown-body :deep(ul),
 .markdown-body :deep(ol) {
-  padding-left: 22px;
+  padding-left: 20px;
 }
 
 .markdown-body :deep(li + li) {
-  margin-top: 6px;
+  margin-top: 5px;
 }
 
 .markdown-body :deep(strong) {
-  color: var(--text-strong);
+  color: var(--c-ink-primary);
 }
 
 .markdown-body :deep(code) {
   padding: 2px 5px;
-  border-radius: 5px;
-  background: #f1f5f9;
-  color: #0f172a;
-  font-size: 0.92em;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
 }
 
 .markdown-body :deep(blockquote) {
   padding: 10px 14px;
-  border-left: 3px solid #4f6bff;
-  border-radius: 0 8px 8px 0;
-  background: #f8fafc;
-  color: var(--text-soft);
+  border-left: 3px solid var(--c-accent);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
 }
 
 .outline-panel__versions {
   display: grid;
-  gap: 12px;
-}
-
-.outline-panel__characters {
-  display: grid;
-  gap: 12px;
-}
-
-.outline-panel__characters h4,
-.outline-panel__characters p {
-  margin: 0;
-}
-
-.outline-panel__characters > p {
-  color: var(--text-soft);
+  gap: 10px;
 }
 
 .outline-panel__character-grid {
@@ -330,9 +367,9 @@ const formatDate = (value: string) => {
   min-width: 0;
   gap: 8px;
   padding: 12px;
-  border: 1px solid var(--panel-border);
-  border-radius: 8px;
-  background: #f8fafc;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
 }
 
 .outline-panel__character header {
@@ -340,11 +377,13 @@ const formatDate = (value: string) => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  color: var(--c-ink-primary);
 }
 
 .outline-panel__character p {
   margin: 0;
-  color: var(--text-regular);
+  color: var(--c-ink-secondary);
+  font-size: 13px;
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -353,36 +392,52 @@ const formatDate = (value: string) => {
 .outline-panel__character p > span {
   display: block;
   margin-bottom: 2px;
-  color: var(--text-regular);
+  color: var(--c-ink-muted);
   font-size: 12px;
+  font-weight: 500;
 }
 
 .outline-panel__version {
   display: grid;
-  grid-template-columns: 42px 82px 1fr;
+  grid-template-columns: 44px auto minmax(0, 1fr);
   align-items: center;
   gap: 12px;
-  padding: 12px;
-  border: 1px solid var(--panel-border);
-  border-radius: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+}
+
+.outline-panel__version-no {
+  color: var(--c-ink-primary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .outline-panel__version small {
   display: flex;
   align-items: center;
   gap: 6px;
-  color: var(--text-soft);
+  min-width: 0;
+  color: var(--c-ink-muted);
+  font-size: 12px;
 }
 
-@media (max-width: 640px) {
+.outline-panel__version-icon {
+  flex-shrink: 0;
+  font-size: 14px;
+}
+
+@media (max-width: 767.98px) {
   .outline-panel__header {
-    align-items: stretch;
-    flex-direction: column;
-    padding: 18px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    padding: 12px 14px;
   }
 
   .outline-panel__content {
-    padding: 18px;
+    padding: 10px 14px 14px;
   }
 
   .outline-panel__character-grid {
@@ -390,7 +445,7 @@ const formatDate = (value: string) => {
   }
 
   .outline-panel__version {
-    grid-template-columns: 34px 72px minmax(0, 1fr);
+    grid-template-columns: 38px auto minmax(0, 1fr);
     gap: 8px;
   }
 }

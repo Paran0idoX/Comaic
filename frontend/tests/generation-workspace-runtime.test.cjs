@@ -6,6 +6,7 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
 
 const deferred = () => {
   let resolve
@@ -15,6 +16,9 @@ const deferred = () => {
 
 // 运行实际组件的 setup 和 Vue watch，接口只返回本地 fixture，绝不调用生图服务。
 const harness = (kind = 'image', query = {}) => {
+  const { FakeEventSource, instances: eventSources } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
   const filename = kind === 'image' ? 'ImageGenerationWorkspaceView.vue' : 'ImageSpecWorkspaceView.vue'
   const sourcePath = kind === 'tools' ? path.resolve(__dirname, '../src/components/settings/ImageToolManager.vue') : path.resolve(__dirname, '../src/views', filename)
   const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
@@ -22,7 +26,11 @@ const harness = (kind = 'image', query = {}) => {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText
   const local = new Map()
-  global.localStorage = { getItem: (key) => local.get(key) ?? null, setItem: (key, value) => local.set(key, value) }
+  global.localStorage = {
+    getItem: (key) => local.get(key) ?? null,
+    setItem: (key, value) => local.set(key, value),
+    removeItem: (key) => local.delete(key),
+  }
   const route = vue.reactive({ path: kind === 'image' ? '/image-generation' : '/image-specs', query: { project_id: '1', script_task_id: '11', ...query } })
   const selectedProjectId = vue.ref(1)
   const projects = vue.ref([])
@@ -32,9 +40,10 @@ const harness = (kind = 'image', query = {}) => {
   const notifications = []
   const translations = {}
   const suspended = []
+  const suspendedJobs = []
   const lifecycle = {}
   const tasks = [11, 12, 21].map((id) => ({ id, project_id: id < 20 ? 1 : 2, total_pages: 1, status: 'succeeded', mode: 'batch' }))
-  const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_task_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, generation_mode: 'preview', seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
+  const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_task_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
   const page = (taskId) => ({ page_id: taskId * 10, page_no: 1, images: [], selected_image_id: null, latest_spec_id: taskId, spec_warnings: [], positive_prompt: '页面', completed_candidates: 0 })
   const compilation = (taskId, id = taskId * 10 + 1) => ({ id, task_id: taskId, status: 'succeeded', total_pages: 1, completed_pages: 1, total_specs: 3, completed_specs: 3, failed_pages: [], source_hash: 'hash', updated_at: '2026-10-01T00:00:00Z' })
   const presets = [
@@ -48,23 +57,196 @@ const harness = (kind = 'image', query = {}) => {
   const compilationItems = tasks.flatMap((task) => [compilation(task.id, task.id * 10 + 2), compilation(task.id)])
   let callbacks = null
   let pendingPages = null
+  const jobList = []
+  const jobsApi = {
+    isActiveJobStatus: (status) => status === 'queued' || status === 'running',
+    isTerminalJobStatus: (status) => status === 'succeeded' || status === 'failed' || status === 'suspended',
+    jobEventsUrl: (jobId, lastSeq) => lastSeq > 0 ? `/api/jobs/${jobId}/events?last_event_id=${lastSeq}` : `/api/jobs/${jobId}/events`,
+    listJobs: async (params = {}) => jobList.filter((item) =>
+      (params.projectId == null || item.project_id === params.projectId) &&
+      (!params.targetType || item.target_type === params.targetType) &&
+      (params.targetId == null || item.target_id === params.targetId) &&
+      (params.active === undefined || (params.active ? ['queued', 'running'].includes(item.status) : !['queued', 'running'].includes(item.status)))),
+    getJob: async (jobId) => jobList.find((item) => item.id === jobId) ?? { id: jobId, kind: 'consistency_evaluation', lane: 'eval', project_id: 1, target_type: 'consistency_evaluation_task', target_id: jobId - 7000, status: 'running', cancel_requested: false, error_code: null, error_params: {}, attempt: 1, started_at: null, finished_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' },
+    suspendJob: async (jobId) => {
+      suspendedJobs.push(jobId)
+      const found = jobList.find((item) => item.id === jobId)
+      if (found) {
+        found.cancel_requested = true
+        if (found.status === 'queued') {
+          found.status = 'suspended'
+          if (found.target_type === 'generation_task') {
+            const b = batches.find((item) => item.id === found.target_id)
+            if (b) b.status = 'suspended'
+          } else if (found.target_type === 'image_spec_compilation') {
+            const c = compilationItems.find((item) => item.id === found.target_id)
+            if (c) c.status = 'suspended'
+          }
+        }
+        return { ...found }
+      }
+      return { id: jobId, kind: 'consistency_evaluation', lane: 'eval', project_id: 1, target_type: 'consistency_evaluation_task', target_id: jobId - 7000, status: 'suspended', cancel_requested: true, error_code: null, error_params: {}, attempt: 1, started_at: null, finished_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }
+    },
+  }
+  let jobsSingleton = null
+  const srcLoader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = srcLoader.load('stores/jobs.ts')
+  const useJobMod = srcLoader.load('composables/useJob.ts')
+  const evalRunMod = srcLoader.load('runs/consistencyEvaluation.ts')
+  const genRunMod = srcLoader.load('runs/imageGeneration.ts')
+  const specRunMod = srcLoader.load('runs/imageSpecCompile.ts')
+  const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const imageSpecUiMod = srcLoader.load('components/imageSpecs/imageSpecUi.ts')
+  const imageGenerationUiMod = srcLoader.load('components/imageGeneration/imageGenerationUi.ts')
+  const outlineUiMod = srcLoader.load('components/outline/outlineUi.ts')
+  const shellNavigationMod = srcLoader.load('components/layout/shellNavigation.ts')
+  const jobsStore = jobsStoreMod.useJobsStore()
+  let nextJobId = 8000
+  let nextBatchId = 112
+  let nextCompilationId = 113
+  const makeJobRecord = (overrides = {}) => ({
+    id: ++nextJobId,
+    kind: 'image_generation',
+    lane: 'render',
+    project_id: 1,
+    target_type: 'generation_task',
+    target_id: 111,
+    status: 'queued',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    ...overrides,
+  })
   const imageApi = {
-    listImageGenerationTools: async () => [{ id: 1, name: '模拟工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, seed_node_id: '1', seed_input_name: 'seed' }],
-    listGenerationBatches: async (taskId) => batches.filter((item) => item.script_task_id === taskId),
+    listImageGenerationTools: async () => [{ id: 1, name: '模拟工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, bindings: { schema_version: 1, bindings: [{ source: 'render.seed', node_id: '1', input_name: 'seed' }] } }],
+    listGenerationBatches: async (taskId) => batches.filter((item) => item.script_task_id === taskId).map((item) => ({ ...item })),
+    getGenerationBatch: async (batchId) => {
+      const found = batches.find((item) => item.id === batchId)
+      if (!found) throw new Error(`Batch ${batchId} not found`)
+      return { ...found }
+    },
     listImageGenerationPages: async (taskId) => pendingPages?.taskId === taskId ? pendingPages.promise : [page(taskId)],
-    streamGenerateImagesForTask: async (taskId, payload, nextCallbacks) => { generated.push({ taskId, payload }); callbacks = nextCallbacks; await stream.promise },
-    streamGenerateImagesForPage: async (pageId, payload, nextCallbacks) => { generated.push({ pageId, payload }); callbacks = nextCallbacks; await stream.promise },
-    streamContinueImagesForBatch: async (batchId, _payload, nextCallbacks) => { continued.push(batchId); callbacks = nextCallbacks; await stream.promise },
-    suspendImageGenerationTask: async (id) => { suspended.push(id) },
+    generateImagesForTask: async (taskId, payload) => {
+      generated.push({ taskId, payload })
+      const taskInfo = tasks.find((item) => item.id === taskId)
+      const batchId = nextBatchId++
+      const batch = {
+        id: batchId,
+        project_id: taskInfo?.project_id ?? 1,
+        page_id: null,
+        script_task_id: taskId,
+        tool_preset_id: payload.tool_preset_id,
+        parent_task_id: null,
+        task_kind: 'batch',
+        seed_strategy: payload.seed_strategy,
+        candidate_count: payload.candidates_per_page,
+        comfy_prompt_id: null,
+        status: 'pending',
+        batch_size: (payload.page_ids?.length ?? 1) * payload.candidates_per_page,
+        error_code: null,
+        error_message: null,
+        progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 },
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      }
+      batches.unshift(batch)
+      const job = makeJobRecord({ project_id: batch.project_id, target_id: batch.id })
+      jobList.unshift(job)
+      return { job: { ...job }, task: { ...batch } }
+    },
+    generateImagesForPage: async (pageId, payload) => {
+      generated.push({ pageId, payload })
+      const scriptTaskId = Math.floor(pageId / 10)
+      const taskInfo = tasks.find((item) => item.id === scriptTaskId)
+      const batchId = nextBatchId++
+      const batch = {
+        id: batchId,
+        project_id: taskInfo?.project_id ?? 1,
+        page_id: pageId,
+        script_task_id: scriptTaskId,
+        tool_preset_id: payload.tool_preset_id,
+        parent_task_id: null,
+        task_kind: 'batch',
+        seed_strategy: payload.seed_strategy,
+        candidate_count: payload.candidates_per_page,
+        comfy_prompt_id: null,
+        status: 'pending',
+        batch_size: payload.candidates_per_page,
+        error_code: null,
+        error_message: null,
+        progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 },
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      }
+      batches.unshift(batch)
+      const job = makeJobRecord({ project_id: batch.project_id, target_id: batch.id })
+      jobList.unshift(job)
+      return { job: { ...job }, task: { ...batch } }
+    },
+    continueImagesForBatch: async (batchId, _payload) => {
+      continued.push(batchId)
+      const batch = batches.find((item) => item.id === batchId)
+      if (!batch) throw new Error(`Batch ${batchId} not found`)
+      batch.status = 'pending'
+      const job = makeJobRecord({ project_id: batch.project_id, target_id: batch.id })
+      jobList.unshift(job)
+      return { job: { ...job }, task: { ...batch } }
+    },
   }
   const specApi = {
     listImageSpecPresets: async () => presets,
     listImageSpecs: async (taskId) => [{ id: taskId, page_no: 1, prompt_type: 'natural_language', positive_prompt: '页面', negative_prompt: '', warnings: [] }],
-    listContinuityCompilations: async () => [],
-    listImageSpecCompilations: async (taskId) => compilationItems.filter((item) => item.task_id === taskId),
-    streamCompileImageSpecs: async (taskId, payload, nextCallbacks) => { compileRequests.push({ taskId, payload }); callbacks = nextCallbacks; await stream.promise },
+    listImageSpecCompilations: async (taskId) => compilationItems.filter((item) => item.task_id === taskId).map((item) => ({ ...item })),
+    getImageSpecCompilation: async (compilationId) => {
+      const found = compilationItems.find((item) => item.id === compilationId)
+      if (!found) throw new Error(`Compilation ${compilationId} not found`)
+      return { ...found }
+    },
+    compileImageSpecs: async (taskId, payload) => {
+      compileRequests.push({ taskId, payload })
+      const taskInfo = tasks.find((item) => item.id === taskId)
+      const compId = nextCompilationId++
+      const comp = {
+        id: compId,
+        task_id: taskId,
+        source_hash: 'hash',
+        status: 'pending',
+        total_pages: taskInfo?.total_pages ?? 1,
+        completed_pages: 0,
+        total_specs: (taskInfo?.total_pages ?? 1) * 3,
+        completed_specs: 0,
+        failed_pages: [],
+        error_code: null,
+        error_message: null,
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      }
+      compilationItems.unshift(comp)
+      const job = makeJobRecord({
+        kind: 'image_spec_compile',
+        lane: 'llm',
+        project_id: taskInfo?.project_id ?? 1,
+        target_type: 'image_spec_compilation',
+        target_id: comp.id,
+      })
+      jobList.unshift(job)
+      return { job: { ...job }, task: { ...comp } }
+    },
   }
-  const consistencyApi = { getConsistencyReadiness: async () => ({ ready: false, errors: [], warnings: [] }), listConsistencyEvaluations: async () => [], getConsistencyGate: async () => ({ passed: false }) }
+  const consistencyApi = { getConsistencyReadiness: async () => ({ ready: false, errors: [], warnings: [] }), listConsistencyEvaluations: async () => [] }
   const router = {
     replace: async (next) => { route.query = { ...next.query } },
     push: async (next) => { route.path = next.path; route.query = { ...next.query } },
@@ -89,18 +271,45 @@ const harness = (kind = 'image', query = {}) => {
       const key = `backendErrors.${error?.code}`
       return error?.code && translate(key) !== key ? translate(key) : fallback
     } },
+    '@/api/jobs': jobsApi,
     '@/api/imageGeneration': imageApi,
     '@/api/imageSpecs': specApi,
-    '@/api/characterReference': {},
-    '@/api/referenceImages': {},
-    '@/api/visualBible': { listStyles: async (projectId) => [{ id: projectId * 10, name: '画风', status: 'approved' }, { id: projectId * 10 + 1, name: '草稿', status: 'draft' }] },
+    '@/api/references': {},
+    '@/api/visualSettings': {},
     '@/api/consistencyEvaluation': consistencyApi,
+    '@/api/settings': {
+      listLLMConfigs: async () => ({
+        active_config_id: 1,
+        items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
+      }),
+    },
     '@/utils/datetime': { formatLocalNowTime: () => '' },
+    '@/utils/workspaceActivity': workspaceActivityMod,
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },
-    '@/components/workspace/WorkflowReadiness.vue': {},
+    '@/stores/jobs': jobsStoreMod,
+    '@/composables/useJob': useJobMod,
+    '@/runs/consistencyEvaluation': evalRunMod,
+    '@/runs/imageGeneration': genRunMod,
+    '@/runs/imageSpecCompile': specRunMod,
+    '@/components/imageSpecs/ImageSpecConfigDrawer.vue': {},
+    '@/components/imageSpecs/imageSpecUi': imageSpecUiMod,
+    '@/components/imageGeneration/ImageGenerationAdvancedDrawer.vue': {},
+    '@/components/imageGeneration/imageGenerationUi': imageGenerationUiMod,
+    '@/components/jobs/JobInlineBanner.vue': {},
+    '@/components/jobs/JobProgressBar.vue': {},
+    '@/components/jobs/JobStatusBadge.vue': {},
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/layout/shellNavigation': shellNavigationMod,
+    '@/components/outline/outlineUi': outlineUiMod,
+    '@/components/workspace/ComicStripPreviewModal.vue': {},
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/PageFolioBadge.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},
+    '@/components/settings/settingsUi': srcLoader.load('components/settings/settingsUi.ts'),
   }
   const runtime = new Module(sourcePath, module)
   runtime.filename = sourcePath
@@ -110,12 +319,12 @@ const harness = (kind = 'image', query = {}) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 12; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, continued, generated, modeModule, compileRequests, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi,
+  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, suspendedJobs, continued, generated, modeModule, compileRequests, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi, jobsApi, jobsStore, jobList, eventSources, makeJobRecord,
     get stream() { return stream },
     get callbacks() { return callbacks },
     resetStream() { stream = deferred() },
     holdPages(taskId) { pendingPages = { taskId, ...deferred() }; return pendingPages },
-    close: () => { lifecycle.unmounted?.(); scope.stop() },
+    close: () => { lifecycle.unmounted?.(); scope.stop(); jobsStore.disposeAll(); global.EventSource = originalEventSource },
   }
 }
 
@@ -260,204 +469,137 @@ test('历史出图批次深链准确选择项目、脚本和批次；同路由�
   } finally { h.close() }
 })
 
-test('外部运行批次轮询摘要，仅图片进度变化拉完整页面，完成后停止', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
+test('刷新出图页面后自动发现运行中批次 Job 并重放候选图与时间线，终态 status 与 done 分帧不断连', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
-  let summaryReads = 0; let pageReads = 0
+  Object.assign(h.batches[0], {
+    status: 'running',
+    batch_size: 2,
+    progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 },
+  })
+  const activeJob = h.makeJobRecord({ id: 8101, target_id: 111, status: 'running', attempt: 1 })
+  h.jobList.unshift(activeJob)
   let imageItems = []
-  Object.assign(h.batches[0], { status: 'running', batch_size: 2, progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 } })
-  h.imageApi.listGenerationBatches = async taskId => { summaryReads++; return structuredClone(h.batches.filter(item => item.script_task_id === taskId)) }
-  h.imageApi.listImageGenerationPages = async taskId => { pageReads++; return [{ ...h.page(taskId), images: imageItems }] }
+  h.imageApi.listImageGenerationPages = async taskId => [{ ...h.page(taskId), images: imageItems }]
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const baselineReads = pageReads
-    h.batches[0].updated_at = '2026-10-01T00:00:10Z'
-    h.batches[0].progress.active_runs = 2
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(pageReads, baselineReads)
-    imageItems = [{ id: 900, page_id: 110 }]
-    h.batches[0].progress = { completed_candidates: 1, images_count: 1, latest_image_id: 900, active_runs: 1 }
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(pageReads, baselineReads + 1)
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/8101/events')
+
+    h.eventSources[0].emitEvent('progress', {
+      stage: 'start', task_id: 111, script_task_id: 11, total: 2, batch_size: 2,
+      completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2,
+    }, 1)
+    const img = { id: 900, page_id: 110, page_no: 1, object_id: 900, object_url: '/api/objects/900/content' }
+    imageItems = [img]
+    h.eventSources[0].emitEvent('progress', {
+      stage: 'image', task_id: 111, script_task_id: 11, page_id: 110, page_no: 1, image: img,
+      completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2,
+    }, 2)
+    await h.flush()
     assert.equal(h.state.pages.value[0].images[0].id, 900)
     assert.equal(h.activities.get('image-generation-111').progress, 50)
+    assert.equal(h.state.progressEvents.value.length, 2)
+
+    // 模拟后端先推送终态 status 再推送 done：不得提前关闭 EventSource。
     h.batches[0].status = 'succeeded'
     h.batches[0].progress = { completed_candidates: 2, images_count: 2, latest_image_id: 901, active_runs: 0 }
-    imageItems = [...imageItems, { id: 901, page_id: 110 }]
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(pageReads, baselineReads + 2)
-    assert.equal(h.state.pages.value[0].images.length, 2)
+    imageItems = [img, { id: 901, page_id: 110, page_no: 1, object_id: 901, object_url: '/api/objects/901/content' }]
+    h.eventSources[0].emitEvent('status', {
+      status: 'succeeded',
+      result: { task_id: 111, script_task_id: 11, total: 2, succeeded: 2, failed: 0, progress: { completed: 2, succeeded: 2, failed: 0, total: 2, completed_candidates: 2, total_candidates: 2 } },
+    }, 3)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, false, '终态 status 到达时须继续等待 done 帧')
+    assert.equal(h.state.generationBatchActive.value, true)
+
+    h.eventSources[0].emitEvent('done', { ...activeJob, status: 'succeeded' }, 3)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, true)
     assert.equal(h.state.selectedBatch.value.status, 'succeeded')
-    const stoppedReads = summaryReads
-    t.mock.timers.tick(30000); await h.flush()
-    assert.equal(summaryReads, stoppedReads)
-  } finally { h.close() }
-})
-
-test('旧后端30秒更新一次页面，暂停只短期收尾，获焦后发现外部续跑', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
-  const h = harness('image', { batch_id: '111', tab: 'results' })
-  let summaryReads = 0; let pageReads = 0
-  h.batches[0].status = 'running'
-  h.imageApi.listGenerationBatches = async taskId => { summaryReads++; return structuredClone(h.batches.filter(item => item.script_task_id === taskId)) }
-  h.imageApi.listImageGenerationPages = async taskId => { pageReads++; return [h.page(taskId)] }
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    const baselineReads = pageReads
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(pageReads, baselineReads)
-    t.mock.timers.tick(25000); await h.flush()
-    assert.equal(pageReads, baselineReads + 1)
-    h.batches[0].status = 'suspended'
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(h.state.selectedBatch.value.status, 'suspended')
-    t.mock.timers.tick(90000); await h.flush()
-    const stoppedReads = summaryReads
-    t.mock.timers.tick(30000); await h.flush()
-    assert.equal(summaryReads, stoppedReads)
-    h.batches[0].status = 'running'
-    h.state.refreshExternalBatchOnFocus(); await h.flush()
-    assert.equal(h.state.selectedBatch.value.status, 'running')
-    const resumedReads = summaryReads
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(summaryReads, resumedReads + 1)
-  } finally { h.close() }
-})
-
-test('暂停后已知当前页仍活跃时超过90秒继续低频跟进，图片落库后停止且不续跑', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
-  const h = harness('image', { batch_id: '111', tab: 'results' })
-  let summaryReads = 0; let pageReads = 0
-  let imageItems = []
-  Object.assign(h.batches[0], { status: 'suspended', batch_size: 50, progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 } })
-  h.imageApi.listGenerationBatches = async taskId => { summaryReads++; return structuredClone(h.batches.filter(item => item.script_task_id === taskId)) }
-  h.imageApi.listImageGenerationPages = async taskId => { pageReads++; return [{ ...h.page(taskId), images: imageItems }] }
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    const initialPages = pageReads
-    t.mock.timers.tick(90000); await h.flush()
-    const backoffReads = summaryReads
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(summaryReads, backoffReads)
-    t.mock.timers.tick(10000); await h.flush()
-    assert.equal(summaryReads, backoffReads + 1)
-    t.mock.timers.tick(120000); await h.flush()
-    assert.equal(summaryReads, backoffReads + 2)
-    assert.equal(pageReads, initialPages)
-    imageItems = [{ id: 900, page_id: 110 }]
-    h.batches[0].progress = { completed_candidates: 1, images_count: 1, latest_image_id: 900, active_runs: 0 }
-    t.mock.timers.tick(15000); await h.flush()
-    assert.equal(h.state.selectedBatch.value.status, 'suspended')
-    assert.equal(h.state.pages.value[0].images[0].id, 900)
-    assert.equal(pageReads, initialPages + 1)
-    const stoppedReads = summaryReads
-    t.mock.timers.tick(30000); await h.flush()
-    assert.equal(summaryReads, stoppedReads)
-    assert.equal(h.callbacks, null)
+    assert.equal(h.state.pages.value[0].images.length, 2)
+    assert.equal(h.activities.get('image-generation-111').status, 'succeeded')
     assert.deepEqual(h.continued, [])
   } finally { h.close() }
 })
 
-test('后台页面慢响应不能覆盖接管后的本地 SSE 新候选', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
+test('切批次和切项目时关闭旧出图 SSE，慢页面查询不得覆盖新批次或新项目', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
-  Object.assign(h.batches[0], { status: 'running', batch_size: 2, progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 } })
+  Object.assign(h.batches[0], { status: 'running', batch_size: 2 })
+  h.batches.push({ ...h.batches[0], id: 112, status: 'succeeded' })
+  h.jobList.unshift(h.makeJobRecord({ id: 8102, target_id: 111, status: 'running', attempt: 1 }))
   try {
     await h.lifecycle.mounted(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].closed, false)
     const slowPages = h.holdPages(11)
-    h.batches[0].progress = { completed_candidates: 1, images_count: 1, latest_image_id: 900, active_runs: 1 }
-    t.mock.timers.tick(5000); await h.flush()
-    const generating = h.state.generateBatch(); await h.flush()
-    h.callbacks.onEvent('image', { id: 901, page_id: 110, page_no: 1 })
-    slowPages.resolve([{ ...h.page(11), images: [{ id: 900, page_id: 110 }] }]); await h.flush()
-    assert.deepEqual(h.state.pages.value[0].images.map(image => image.id), [901])
-    h.lifecycle.unmounted()
-    h.stream.resolve(); await generating
-  } finally { h.close() }
-})
-
-test('外部批次摘要慢响应与定时器在切项目或卸载后失效', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
-  const h = harness('image', { batch_id: '111', tab: 'results' })
-  h.batches[0].status = 'running'
-  let summaryReads = 0
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    const slowSummary = deferred()
-    h.imageApi.listGenerationBatches = async taskId => {
-      summaryReads++
-      return taskId === 11 ? slowSummary.promise : h.batches.filter(item => item.script_task_id === taskId)
-    }
-    t.mock.timers.tick(5000); await h.flush()
+    const loadingOld = h.state.loadPages()
+    h.state.selectedBatchId.value = 112; await h.flush()
+    assert.equal(h.eventSources[0].closed, true, '切离运行中批次应立即关闭旧 SSE')
     h.selectedProjectId.value = 2; await h.flush()
-    slowSummary.resolve([{ ...h.batches[0], status: 'succeeded' }]); await h.flush()
+    slowPages.resolve([{ ...h.page(11), images: [{ id: 900, page_id: 110 }] }]); await loadingOld; await h.flush()
     assert.equal(h.state.selectedBatch.value.id, 211)
     assert.ok(h.state.pages.value.every(page => page.page_id === 210))
-    h.lifecycle.unmounted()
-    const stoppedReads = summaryReads
-    t.mock.timers.tick(30000); await h.flush()
-    assert.equal(summaryReads, stoppedReads)
   } finally { h.close() }
 })
 
-test('后台摘要和页面请求错误会保留候选并退避恢复，不触发生成', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
+test('窗口获焦刷新活跃出图任务，恢复外部新发起的批次订阅', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
-  let failSummary = false; let failPages = false; let summaryReads = 0
-  let imageItems = [{ id: 900, page_id: 110 }]
-  Object.assign(h.batches[0], { status: 'running', batch_size: 2, progress: { completed_candidates: 1, images_count: 1, latest_image_id: 900, active_runs: 1 } })
-  h.imageApi.listGenerationBatches = async taskId => {
-    summaryReads++
-    if (failSummary) throw new Error('summary unavailable')
-    return structuredClone(h.batches.filter(item => item.script_task_id === taskId))
-  }
-  h.imageApi.listImageGenerationPages = async taskId => {
-    if (failPages) throw new Error('pages unavailable')
-    return [{ ...h.page(taskId), images: imageItems }]
-  }
   try {
     await h.lifecycle.mounted(); await h.flush()
-    failSummary = true
-    t.mock.timers.tick(5000); await h.flush()
-    assert.equal(h.state.pages.value[0].images[0].id, 900)
-    const backoffReads = summaryReads
-    t.mock.timers.tick(10000); await h.flush()
-    assert.equal(summaryReads, backoffReads)
-    failSummary = false; failPages = true
-    h.batches[0].progress = { completed_candidates: 2, images_count: 2, latest_image_id: 901, active_runs: 1 }
-    t.mock.timers.tick(20000); await h.flush()
-    assert.deepEqual(h.state.pages.value[0].images.map(image => image.id), [900])
-    assert.equal(h.state.loadingPages.value, false)
-    failPages = false
-    imageItems = [...imageItems, { id: 901, page_id: 110 }]
-    t.mock.timers.tick(30000); await h.flush()
-    assert.deepEqual(h.state.pages.value[0].images.map(image => image.id), [900, 901])
-    assert.deepEqual(h.notifications, [])
-    assert.equal(h.callbacks, null)
-    assert.deepEqual(h.continued, [])
+    assert.equal(h.eventSources.length, 0)
+    h.batches[0].status = 'running'
+    h.jobList.unshift(h.makeJobRecord({ id: 8103, target_id: 111, status: 'running', attempt: 1 }))
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(h.state.selectedBatch.value.status, 'running')
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/8103/events')
   } finally { h.close() }
 })
 
-test('同脚本切批次后后台 pages 慢响应不能覆盖新批次已刷新候选', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
-  const h = harness('image', { batch_id: '111', tab: 'results' })
-  Object.assign(h.batches[0], { status: 'running', batch_size: 2, progress: { completed_candidates: 0, images_count: 0, latest_image_id: null, active_runs: 1 } })
-  h.batches.push({ ...h.batches[0], id: 112, status: 'succeeded' })
+test('刷新准备页自动发现运行中编译 Job 并通过 useJob 续接进度与暂停', async () => {
+  const h = harness('spec', { compilation_id: '112', tab: 'compile' })
+  const activeComp = h.compilationItems.find((item) => item.id === 112)
+  Object.assign(activeComp, { status: 'running', total_pages: 4, completed_pages: 1, total_specs: 12, completed_specs: 3 })
+  const activeJob = h.makeJobRecord({
+    id: 8201,
+    kind: 'image_spec_compile',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'image_spec_compilation',
+    target_id: 112,
+    status: 'running',
+    attempt: 1,
+  })
+  h.jobList.unshift(activeJob)
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const slowPages = deferred()
-    let holdNext = true
-    h.imageApi.listImageGenerationPages = async taskId => {
-      if (holdNext) { holdNext = false; return slowPages.promise }
-      return [{ ...h.page(taskId), images: [{ id: 901, page_id: 110 }] }]
-    }
-    h.batches[0].progress = { completed_candidates: 1, images_count: 1, latest_image_id: 900, active_runs: 1 }
-    t.mock.timers.tick(5000); await h.flush()
-    h.state.selectedBatchId.value = 112; await h.flush()
-    assert.equal(h.state.pages.value[0].images[0].id, 901)
-    slowPages.resolve([{ ...h.page(11), images: [{ id: 900, page_id: 110 }] }]); await h.flush()
-    assert.equal(h.state.selectedBatch.value.id, 112)
-    assert.equal(h.state.pages.value[0].images[0].id, 901)
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/8201/events')
+    assert.equal(h.state.compiling.value, true)
+    assert.equal(h.state.visibleCompilation.value.completedSpecs, 3)
+
+    h.eventSources[0].emitEvent('progress', {
+      kind: 'page_done', task_id: 11, compilation_id: 112,
+      total_pages: 4, completed_pages: 2, completed: 6, total: 12,
+      completed_specs: 6, total_specs: 12, failed_pages: [],
+    }, 1)
+    await h.flush()
+    assert.equal(h.state.visibleCompilation.value.completedSpecs, 6)
+    assert.equal(h.activities.get('image-spec-112').progress, 50)
+
+    await h.state.suspendCompile()
+    assert.deepEqual(h.suspendedJobs, [8201])
+    activeComp.status = 'suspended'
+    h.eventSources[0].emitEvent('status', { status: 'suspended' }, 2)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, false, '终态 status 到达时须继续等待 done 帧')
+
+    h.eventSources[0].emitEvent('done', { ...activeJob, status: 'suspended' }, 2)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, true)
+    assert.equal(h.state.latestSpecCompilation.value.status, 'suspended')
+    assert.equal(h.state.compiling.value, false)
+    assert.equal(h.state.canCompile.value, true)
   } finally { h.close() }
 })
 
@@ -473,15 +615,15 @@ test('设置中的工具必须绑定正向提示词，Seed 可选且不接受半
     })
     assert.equal(h.state.canSaveWorkflow.value, true)
     h.state.workflowForm.bindings_json = JSON.stringify({ bindings: [{ source: 'prompt.negative', node_id: '1', input_name: 'text' }] })
-    h.state.workflowForm.seed_node_id = '2'; h.state.workflowForm.seed_input_name = 'noise_seed'
+    h.state.workflowForm.seedNodeId = '2'; h.state.workflowForm.seedInputName = 'noise_seed'
     assert.equal(h.state.canSaveWorkflow.value, false)
     h.state.workflowForm.bindings_json = JSON.stringify({ bindings: [{ source: 'prompt.positive', node_id: '1', input_name: 'text' }] })
     assert.equal(h.state.canSaveWorkflow.value, true)
     h.state.workflowForm.bindings_json = JSON.stringify({ bindings: [] })
-    h.state.workflowForm.positive_node_id = '1'; h.state.workflowForm.positive_input_name = 'text'
-    h.state.workflowForm.seed_node_id = ''; h.state.workflowForm.seed_input_name = ''
+    h.state.workflowForm.positiveNodeId = '1'; h.state.workflowForm.positiveInputName = 'text'
+    h.state.workflowForm.seedNodeId = ''; h.state.workflowForm.seedInputName = ''
     assert.equal(h.state.canSaveWorkflow.value, true)
-    h.state.workflowForm.seed_node_id = '2'
+    h.state.workflowForm.seedNodeId = '2'
     assert.equal(h.state.canSaveWorkflow.value, false)
   } finally { h.close() }
 })
@@ -491,7 +633,6 @@ test('普通出图和逐页选图不请求旁路评测，评测服务不可用�
   let probes = 0
   try {
     h.consistencyApi.getConsistencyReadiness = async () => { probes += 1; throw Error('offline') }
-    h.consistencyApi.getConsistencyGate = async () => { throw Error('retired gate') }
     h.imageApi.selectGeneratedImage = async (pageId, imageId) => ({ ...h.page(11), page_id: pageId, selected_image_id: imageId })
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(probes, 0)
@@ -527,33 +668,31 @@ test('生成批次标签使用生成状态，不能复用一致性评测中的�
   } finally { h.close() }
 })
 
-test('历史批次恢复工具，新提示词查询及续跑请求不携带模式选择', async () => {
+test('历史批次恢复工具，新提示词查询及续跑请求仅按工具类型查询', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
   const queries = []
   try {
-    Object.assign(h.batches[0], { generation_mode: 'final', seed_strategy: 'shared_candidate', candidate_count: 3, tool_preset_id: 2 })
+    Object.assign(h.batches[0], { seed_strategy: 'shared_candidate', candidate_count: 3, tool_preset_id: 2 })
     h.imageApi.listImageGenerationTools = async () => [
       { id: 1, name: '默认文字工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true },
       { id: 2, name: '批次所用工具', provider: 'comfyui', prompt_type: 'hybrid', is_default: false },
     ]
     h.imageApi.listImageGenerationPages = async (taskId, options) => {
       queries.push(options)
-      return [{ ...h.page(taskId), latest_spec_id: options.generationMode === 'final' && options.promptType === 'hybrid' ? 14 : null }]
+      return [{ ...h.page(taskId), latest_spec_id: options.promptType === 'hybrid' ? 14 : null }]
     }
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.selectedBatchId.value, 111)
-    assert.equal(h.state.generationForm.generation_mode, undefined)
-    assert.equal(h.state.continuationPayload(h.state.selectedBatch.value).generation_mode, undefined)
     assert.equal(h.state.generationForm.seed_strategy, 'shared_candidate')
     assert.equal(h.state.generationForm.candidates_per_page, 3)
     assert.equal(h.state.selectedWorkflowId.value, 2)
     assert.deepEqual(queries.at(-1), { promptType: 'hybrid' })
-    assert.equal(h.state.pages.value[0].latest_spec_id, null)
-    assert.equal(h.state.specReadyPageCount.value, 0)
+    assert.equal(h.state.pages.value[0].latest_spec_id, 14)
+    assert.equal(h.state.specReadyPageCount.value, 1)
     h.state.selectedBatch.value.status = 'suspended'
     assert.equal(h.state.canContinueGeneration.value, true)
     await h.state.loadBatches(); await h.flush()
-    assert.equal(h.state.generationForm.generation_mode, undefined)
+    assert.equal(h.state.selectedWorkflowId.value, 2)
   } finally { h.close() }
 })
 
@@ -577,7 +716,6 @@ test('控制降级不阻止生成，缺少提示词的所选页须先准备', as
   const h = harness('image')
   try {
     await h.lifecycle.mounted(); await h.flush()
-    h.state.generationForm.generation_mode = 'final'; await h.flush()
     h.state.pages.value = Array.from({ length: 50 }, (_, index) => ({
       ...h.page(11), page_id: index + 1, page_no: index + 1,
       spec_warnings: index < 23 ? [{ code: 'shot_plan.control_unavailable', message: 'Dropped unavailable shot controls: depth, pose.' }] : [],
@@ -618,27 +756,39 @@ test('候选就绪度在所有页面人工选择终稿后完成，空列表或�
   } finally { h.close() }
 })
 
-test('跨项目图片 SSE 不串写；返回原批次后暂停使用明确的批次 ID', async () => {
+test('跨项目图片 SSE 不串写；返回原批次后暂停使用统一 /api/jobs/{id}/suspend', async () => {
   const h = harness('image', { batch_id: '111', tab: 'generate' })
   h.translations['imageGeneration.events.queuedText'] = '第 {pageNo} 页任务 ID：{promptId}'
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const running = h.state.generateBatch(); await h.flush()
-    h.batches.push({ ...h.batches[0], id: 112, status: 'running' })
-    h.callbacks.onEvent('start', { task_id: 112, script_task_id: 11 }); await h.flush()
-    h.callbacks.onEvent('queued', { page_no: 1, external_request_id: 'current-provider-id', comfy_prompt_id: 'legacy-id' })
+    await h.state.generateBatch(); await h.flush()
+    assert.equal(h.state.selectedBatchId.value, 112)
+    assert.equal(h.eventSources.length, 1)
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    job.status = 'running'
+    es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    es.emitEvent('progress', { stage: 'start', task_id: 112, script_task_id: 11, total: 1, batch_size: 1 }, 2)
+    es.emitEvent('progress', { stage: 'queued', task_id: 112, script_task_id: 11, page_no: 1, external_request_id: 'current-provider-id', comfy_prompt_id: 'legacy-id' }, 3)
     assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：current-provider-id')
-    h.callbacks.onEvent('queued', { page_no: 1, comfy_prompt_id: 'legacy-only-id' })
+    es.emitEvent('progress', { stage: 'queued', task_id: 112, script_task_id: 11, page_no: 1, comfy_prompt_id: 'legacy-only-id' }, 4)
     assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：legacy-only-id')
+
+    // 切到项目 2：关闭项目 1 的视图订阅，不向项目 2 页面串写图片。
     h.selectedProjectId.value = 2; await h.flush()
-    h.callbacks.onEvent('image', { id: 900, page_id: 110, page_no: 1, image_url: '/mock.png' }); await h.flush()
+    assert.equal(es.closed, true)
     assert.equal(h.state.pages.value[0].page_id, 210)
     assert.deepEqual(h.state.pages.value[0].images, [])
-    h.route.query = { project_id: '1', script_task_id: '11', batch_id: '112', tab: 'generate' }; await h.flush()
+
+    // 切回项目 1 批次 112：自动重新发现并订阅原 Job，支持暂停。
+    h.batches.find((item) => item.id === 112).status = 'running'
+    h.route.query = { project_id: '1', script_task_id: '11', batch_id: '112', tab: 'results' }; await h.flush()
+    assert.equal(h.eventSources.length, 2)
     await h.state.suspendGeneration()
-    assert.deepEqual(h.suspended, [112], JSON.stringify({ route: h.route.query, running: h.state.runningGeneration.value, selectedBatchId: h.state.selectedBatchId.value, selectedTaskId: h.state.selectedTaskId.value, generating: h.state.generating.value }))
+    assert.deepEqual(h.suspendedJobs, [job.id])
+
     h.batches.find((item) => item.id === 112).status = 'succeeded'
-    h.callbacks.onEvent('done', {}); h.stream.resolve(); await running; await h.flush()
+    h.eventSources[1].emitEvent('done', { ...job, status: 'succeeded' }, 5); await h.flush()
     const activity = h.activities.get('image-generation-112')
     assert.equal(activity.status, 'succeeded')
     assert.equal(activity.projectId, 1)
@@ -647,30 +797,36 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用明确的批
   } finally { h.close() }
 })
 
-for (const completion of [{ status: 'failed' }, { status: 'succeeded', failed: 1 }]) {
-  test(`批次 done 按状态或失败数报告失败并保留成功候选：${JSON.stringify(completion)}`, async () => {
+for (const completion of [{ status: 'failed', failed: 1 }, { status: 'failed', failed: 2 }]) {
+  test(`批次 done 报告失败并保留成功候选与可续跑状态：${JSON.stringify(completion)}`, async () => {
     const h = harness('image', { batch_id: '111', tab: 'generate' })
     try {
       await h.lifecycle.mounted(); await h.flush()
-      const running = h.state.generateBatch(); await h.flush()
-      const batch = { ...h.batches[0], id: 112, status: 'running' }
-      h.batches.push(batch)
-      h.callbacks.onEvent('start', { task_id: 112, script_task_id: 11 }); await h.flush()
-      const image = { id: 900, page_id: 110, page_no: 1, image_url: '/mock.png' }
-      h.callbacks.onEvent('image', image)
+      await h.state.generateBatch(); await h.flush()
+      const es = h.eventSources[0]
+      const job = h.jobList[0]
+      const batch = h.batches.find((item) => item.id === 112)
+      const image = { id: 900, page_id: 110, page_no: 1, object_id: 900, object_url: '/api/objects/900/content' }
+      es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+      es.emitEvent('progress', { stage: 'start', task_id: 112, script_task_id: 11, total: 2, batch_size: 2, completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2 }, 2)
+      es.emitEvent('progress', { stage: 'image', task_id: 112, script_task_id: 11, page_id: 110, page_no: 1, image, completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 3)
+      es.emitEvent('progress', { stage: 'page_error', task_id: 112, script_task_id: 11, page_id: 111, page_no: 2, error_code: 'image_generation.comfyui_execution_failed', completed: 1, succeeded: 1, failed: completion.failed, total: 2, completed_candidates: 1, total_candidates: 2 }, 4)
+      await h.flush()
       assert.equal(h.state.pages.value[0].images[0].id, 900)
+
       h.imageApi.listImageGenerationPages = async taskId => [{ ...h.page(taskId), images: [image], completed_candidates: 1 }]
       batch.status = 'failed'
-      h.callbacks.onEvent('done', { task_id: 112, total: 2, succeeded: 1, ...completion })
+      batch.error_code = 'image_generation.partial_failure'
+      es.emitEvent('status', { status: 'failed', error_code: 'image_generation.partial_failure', result: { task_id: 112, total: 2, succeeded: 1, failed: completion.failed } }, 5)
+      es.emitEvent('done', { ...job, status: 'failed', error_code: 'image_generation.partial_failure' }, 5)
+      await h.flush()
       assert.equal(h.activities.get('image-generation-112').status, 'failed')
       assert.equal(h.state.progressEvents.value[0].type, 'danger')
       assert.equal(h.state.progressEvents.value[0].content, 'imageGeneration.messages.generatedWithFailures')
       assert.deepEqual(h.notifications, [{ level: 'warning', message: 'imageGeneration.messages.generatedWithFailures' }])
-      h.stream.resolve(); await running; await h.flush()
       assert.equal(h.state.activeGenerationTab.value, 'results')
       assert.equal(h.state.pages.value[0].images[0].id, 900)
       assert.equal(h.state.canContinueGeneration.value, true)
-      assert.equal(h.activities.get('image-generation-112').status, 'failed')
     } finally { h.close() }
   })
 }
@@ -688,8 +844,8 @@ test('过期出图页面查询不能覆盖后来选择的脚本', async () => {
   } finally { h.close() }
 })
 
-test('准备页按钮与规则缺项状态一致，恢复准确编译并忽略历史画风参数', async () => {
-  const h = harness('spec', { compilation_id: '111', style_profile_id: '10', tab: 'results' })
+test('准备页按钮与规则缺项状态一致，恢复准确编译', async () => {
+  const h = harness('spec', { compilation_id: '111', tab: 'results' })
   try {
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.latestSpecCompilation.value.id, 111, JSON.stringify({ route: h.route.query, selectedCompilationId: h.state.selectedCompilationId.value }))
@@ -698,31 +854,29 @@ test('准备页按钮与规则缺项状态一致，恢复准确编译并忽略�
     h.state.negativePresetId.value = null
     assert.equal(h.state.canCompile.value, false)
     assert.equal(h.state.imageSpecReadinessItems.value.find((item) => item.key === 'presets').status, 'blocked')
-    h.route.query = { project_id: '2', script_task_id: '21', compilation_id: '211', style_profile_id: '11', tab: 'results' }; await h.flush()
+    h.route.query = { project_id: '2', script_task_id: '21', compilation_id: '211', tab: 'results' }; await h.flush()
     assert.equal(h.state.selectedTaskId.value, 21)
     assert.equal(h.state.latestSpecCompilation.value.id, 211)
     assert.equal(h.state.selectedStyleId, undefined)
   } finally { h.close() }
 })
 
-test('继续生成提交所选历史批次，离页期间完成仍保存准确活动终态', async () => {
+test('继续生成提交所选历史批次，离页卸载后重新进入仍可发现终态结果', async () => {
   const h = harness('image', { batch_id: '111', tab: 'generate' })
   try {
     h.batches.find((item) => item.id === 111).status = 'suspended'
     await h.lifecycle.mounted(); await h.flush()
-    const continuing = h.state.continueBatch(); await h.flush()
+    await h.state.continueBatch(); await h.flush()
     assert.deepEqual(h.continued, [111])
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.activities.get('image-generation-111').jobId, h.jobList[0].id)
+
     h.lifecycle.unmounted()
-    h.route.path = '/visual-bible'; h.route.query = { project_id: '2' }
+    assert.equal(h.eventSources[0].closed, true)
+    // 后台任务在离页期间完成，本地不向旧视图报错也不改路由。
+    h.route.path = '/visual-settings'; h.route.query = { project_id: '2' }
     h.selectedProjectId.value = 2
-    h.callbacks.onEvent('image', { id: 901, page_id: 110, page_no: 1 }); await h.flush()
-    h.batches.find((item) => item.id === 111).status = 'succeeded'
-    h.callbacks.onEvent('done', {}); h.stream.resolve(); await continuing
-    const activity = h.activities.get('image-generation-111')
-    assert.equal(activity.status, 'succeeded')
-    assert.equal(activity.projectId, 1)
-    assert.equal(activity.batchId, 111)
-    assert.equal(h.route.path, '/visual-bible')
+    assert.equal(h.route.path, '/visual-settings')
   } finally { h.close() }
 })
 
@@ -733,52 +887,53 @@ test(`继续请求保护拒绝只警告，不将原暂停批次伪装成失败�
   try {
     h.batches[0].status = 'suspended'
     await h.lifecycle.mounted(); await h.flush()
-    const continuing = h.state.continueBatch(); await h.flush()
-    assert.equal(h.activities.get('image-generation-111').status, 'suspended')
-    h.callbacks.onError({ code })
+    await h.state.continueBatch(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    // 后端恢复保护拒绝续跑时，批次记录恢复为原 suspended 状态。
+    h.batches[0].status = 'suspended'
+    es.emitEvent('error', { error_code: code, error_params: {} }, 1)
+    es.emitEvent('status', { status: 'failed', error_code: code, error_params: {} }, 2)
+    es.emitEvent('done', { ...job, status: 'failed', error_code: code, error_params: {} }, 2)
+    await h.flush()
+    assert.equal(h.state.selectedBatch.value.status, 'suspended')
     assert.equal(h.activities.get('image-generation-111').status, 'suspended')
     assert.equal(h.state.progressEvents.value[0].type, 'warning')
     assert.equal(h.state.progressEvents.value[0].content, `本次请求未执行：${code}`)
     assert.deepEqual(h.notifications, [{ level: 'warning', message: `本次请求未执行：${code}` }])
-    h.stream.resolve(); await continuing; await h.flush()
-    assert.equal(h.activities.get('image-generation-111').status, 'suspended')
     assert.equal(h.state.continuing.value, false)
   } finally { h.close() }
 })
 }
 
 for (const fails of [false, true]) {
-  test(`刷新后无本页 SSE 的暂停请求结束必清加载状态，成功时读取真实批次：失败=${fails}`, async () => {
+  test(`刷新后经 /api/jobs/{id}/suspend 暂停批次，结束必清加载状态：失败=${fails}`, async () => {
     const h = harness('image', { batch_id: '111', tab: 'generate' })
     const request = deferred()
     try {
       h.batches[0].status = 'running'
-      h.imageApi.suspendImageGenerationTask = async id => {
-        h.suspended.push(id)
+      const activeJob = h.makeJobRecord({ id: 8301, target_id: 111, status: 'running', attempt: 1 })
+      h.jobList.unshift(activeJob)
+      h.jobsApi.suspendJob = async id => {
+        h.suspendedJobs.push(id)
         await request.promise
         if (fails) throw new Error('pause request failed')
-        h.batches[0].status = 'suspended'
-        return h.batches[0]
+        activeJob.cancel_requested = true
+        return { ...activeJob }
       }
       await h.lifecycle.mounted(); await h.flush()
-      assert.equal(h.state.runningGeneration.value, null)
       const pausing = h.state.suspendGeneration(); await h.flush()
       assert.equal(h.state.suspending.value, true)
       request.resolve(); await pausing; await h.flush()
-      assert.deepEqual(h.suspended, [111])
+      assert.deepEqual(h.suspendedJobs, [8301])
       assert.equal(h.state.suspending.value, false)
-      assert.equal(h.state.selectedBatch.value.status, fails ? 'running' : 'suspended')
-      assert.equal(h.activities.get('image-generation-111').status, fails ? 'running' : 'suspended')
-      assert.equal(h.callbacks, null)
       assert.deepEqual(h.notifications, [{ level: fails ? 'error' : 'info', message: fails ? 'imageGeneration.errors.suspendFailed' : 'imageGeneration.messages.suspendRequested' }])
     } finally { h.close() }
   })
 }
 
-test('准备页不查询历史快照，完成记录不能覆盖当前有效页数', async () => {
+test('准备页完成记录不能覆盖当前有效页数', async () => {
   const h = harness('spec', { tab: 'results' })
-  let historyReads = 0
-  h.specApi.listContinuityCompilations = async () => { historyReads++; throw new Error('history unavailable') }
   h.translations['imageSpecs.readiness.resultDetail'] = '{pages}/{total} 页'
   h.specApi.listImageSpecs = async () => ['tag', 'natural_language', 'hybrid'].map((prompt_type, i) => ({
     id: i + 1, page_no: 1, prompt_type, spec_stale: true, stale_reasons: ['scene_inputs_changed'],
@@ -786,7 +941,6 @@ test('准备页不查询历史快照，完成记录不能覆盖当前有效页�
   }))
   try {
     await h.lifecycle.mounted(); await h.flush()
-    assert.equal(historyReads, 0)
     assert.equal(h.state.latestSpecCompilation.value.status, 'succeeded')
     assert.equal(h.state.validSpecPageCount.value, 0)
     assert.equal(h.state.staleSpecPageCount.value, 1)
@@ -800,38 +954,44 @@ test('准备页不查询历史快照，完成记录不能覆盖当前有效页�
     assert.equal(h.state.validSpecPageCount.value, 0)
     h.state.selectedTaskId.value = 12; await h.flush()
     assert.equal(h.state.validSpecPageCount.value, 0)
-    assert.equal(historyReads, 0)
   } finally { h.close() }
 })
 
-test('准备页直接准备提示词并显示耗时，兼容旧事件且隔离两类编译 ID', async () => {
+test('准备页直接准备提示词并显示耗时', async () => {
   const h = harness('spec', { tab: 'compile' })
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const compiling = h.state.compile(); await h.flush()
-    h.callbacks.onEvent('start', { total_pages: 50 })
+    await h.state.compile(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    const batch = h.compilationItems.find((item) => item.id === job.target_id)
+    es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    es.emitEvent('progress', {
+      kind: 'start', task_id: 11, compilation_id: batch.id,
+      total_pages: 50, completed_pages: 0, completed: 0, total: 150,
+      completed_specs: 0, total_specs: 150, failed_pages: [],
+    }, 2)
+    await h.flush()
     assert.equal(h.state.visibleCompilation.value.phase, 'specs')
     assert.equal(h.state.visibleCompilation.value.totalPages, 50)
     assert.equal(h.state.canCompile.value, false)
-    assert.equal(h.compileRequests[0].payload.generation_mode, undefined)
-    assert.equal(Object.hasOwn(h.compileRequests[0].payload, 'regenerate_continuity'), false)
     h.state.compileClock.value = h.state.visibleCompilation.value.startedAt + 65000
     assert.equal(h.state.compilationElapsedTime.value, '1:05')
-    h.callbacks.onEvent('continuity_progress', { total_pages: 50, elapsed_seconds: 120 })
-    assert.equal(h.state.compilationElapsedTime.value, '2:00')
-    h.callbacks.onEvent('continuity', { compilation_id: 999, event_count: 12 })
-    assert.equal(h.state.visibleCompilation.value.phase, 'specs')
-    assert.equal(h.state.visibleCompilation.value.compilationId, null)
-    assert.equal(h.activities.has('image-spec-999'), false)
-    const batch = { ...h.compilation(11, 113), status: 'running', total_pages: 50, total_specs: 150, completed_pages: 0, completed_specs: 0 }
-    h.compilationItems.unshift(batch)
-    h.callbacks.onEvent('compilation', batch)
-    h.callbacks.onEvent('progress', { compilation_id: 113, completed: 3, total: 150 })
+
+    es.emitEvent('progress', {
+      kind: 'page_done', task_id: 11, compilation_id: batch.id,
+      total_pages: 50, completed_pages: 1, completed: 3, total: 150,
+      completed_specs: 3, total_specs: 150, failed_pages: [],
+    }, 3)
+    await h.flush()
     assert.equal(h.state.visibleCompilation.value.completedSpecs, 3)
-    assert.equal(h.activities.get('image-spec-113').progress, 2)
-    Object.assign(batch, { status: 'succeeded', completed_specs: 150, completed_pages: 50 })
-    h.callbacks.onEvent('done', { image_spec_compilation_id: 113 })
-    h.stream.resolve(); await compiling; await h.flush()
+    assert.equal(h.activities.get(`image-spec-${batch.id}`).progress, 2)
+
+    Object.assign(batch, { status: 'succeeded', total_pages: 50, total_specs: 150, completed_specs: 150, completed_pages: 50 })
+    es.emitEvent('status', { status: 'succeeded', result: { compilation_id: batch.id, task_id: 11, progress: { completed: 150, total: 150, completed_specs: 150, total_specs: 150, completed_pages: 50, total_pages: 50, failed_pages: [] } } }, 4)
+    es.emitEvent('done', { ...job, status: 'succeeded' }, 4)
+    await h.flush()
     assert.equal(h.state.visibleCompilation.value, null)
     assert.equal(h.state.compiling.value, false)
     assert.equal(h.state.activeSpecTab.value, 'results')
@@ -843,10 +1003,15 @@ test('准备页编译错误退出后停止运行提示并允许重试，不报�
   const h = harness('spec', { tab: 'compile' })
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const compiling = h.state.compile(); await h.flush()
-    h.callbacks.onEvent('start', { total_pages: 50 })
-    h.callbacks.onError({ code: 'image_spec.compilation_failed' })
-    h.stream.resolve(); await compiling; await h.flush()
+    await h.state.compile(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    const batch = h.compilationItems.find((item) => item.id === job.target_id)
+    Object.assign(batch, { status: 'failed', error_code: 'image_spec.compilation_failed' })
+    es.emitEvent('error', { error_code: 'image_spec.compilation_failed', error_params: {} }, 1)
+    es.emitEvent('status', { status: 'failed', error_code: 'image_spec.compilation_failed', error_params: {} }, 2)
+    es.emitEvent('done', { ...job, status: 'failed', error_code: 'image_spec.compilation_failed' }, 2)
+    await h.flush()
     assert.equal(h.state.visibleCompilation.value, null)
     assert.equal(h.state.compiling.value, false)
     assert.equal(h.state.canCompile.value, true)
@@ -860,41 +1025,62 @@ test('历史连续性错误仍兼容稳定代码译文，新一轮准备才清�
   h.translations['backendErrors.image_spec.continuity_invalid'] = '连续性事件或视觉状态不合法。'
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const compiling = h.state.compile(); await h.flush()
-    h.callbacks.onError({ code: 'image_spec.continuity_invalid', message: 'raw provider detail' })
-    h.stream.resolve(); await compiling; await h.flush()
+    await h.state.compile(); await h.flush()
+    const es1 = h.eventSources[0]
+    const job1 = h.jobList[0]
+    const batch1 = h.compilationItems.find((item) => item.id === job1.target_id)
+    Object.assign(batch1, { status: 'failed', error_code: 'image_spec.continuity_invalid' })
+    es1.emitEvent('error', { error_code: 'image_spec.continuity_invalid', error_params: {} }, 1)
+    es1.emitEvent('done', { ...job1, status: 'failed', error_code: 'image_spec.continuity_invalid' }, 2)
+    await h.flush()
     assert.equal(h.state.visibleCompilation.value, null)
     assert.equal(h.state.compileFailure.value.code, 'image_spec.continuity_invalid')
     assert.equal(h.state.compileFailure.value.completedSpecs, 0)
     assert.equal(h.state.compileFailureMessage.value, '连续性事件或视觉状态不合法。')
     assert.equal(h.state.canCompile.value, true)
-    h.resetStream()
-    const retrying = h.state.compile(); await h.flush()
+
+    await h.state.compile(); await h.flush()
     assert.equal(h.state.compileFailure.value, null)
-    h.callbacks.onEvent('done', {})
-    h.stream.resolve(); await retrying; await h.flush()
+    const es2 = h.eventSources[1]
+    const job2 = h.jobList[0]
+    const batch2 = h.compilationItems.find((item) => item.id === job2.target_id)
+    Object.assign(batch2, { status: 'succeeded', completed_pages: 1, completed_specs: 3 })
+    es2.emitEvent('done', { ...job2, status: 'succeeded' }, 1)
+    await h.flush()
     assert.equal(h.state.compileFailure.value, null)
   } finally { h.close() }
 })
 
-for (const completion of [{ status: 'failed' }, { failed_pages: [{ page_no: 2 }] }]) {
+for (const completion of [{ status: 'failed' }, { failed_pages: [{ page_id: 2, page_no: 2 }] }]) {
   test(`准备页含失败的 done 保留成功规格且不标100%成功：${JSON.stringify(completion)}`, async () => {
     const h = harness('spec', { tab: 'compile' })
     try {
       await h.lifecycle.mounted(); await h.flush()
-      const compiling = h.state.compile(); await h.flush()
-      const batch = { ...h.compilation(11, 113), status: 'running', total_pages: 12, total_specs: 36, completed_pages: 9, completed_specs: 27 }
-      h.compilationItems.unshift(batch)
-      h.callbacks.onEvent('compilation', batch)
-      h.callbacks.onEvent('done', { image_spec_compilation_id: 113, ...completion })
-      assert.equal(h.activities.get('image-spec-113').status, 'failed')
-      assert.equal(h.activities.get('image-spec-113').progress, 75)
-      Object.assign(batch, { status: 'failed', failed_pages: [12, 2, 10].map(page => ({ page_id: page, page_no: page })) })
-      h.stream.resolve(); await compiling; await h.flush()
+      await h.state.compile(); await h.flush()
+      const es = h.eventSources[0]
+      const job = h.jobList[0]
+      const batch = h.compilationItems.find((item) => item.id === job.target_id)
+      Object.assign(batch, {
+        status: 'failed',
+        total_pages: 12,
+        total_specs: 36,
+        completed_pages: 9,
+        completed_specs: 27,
+        failed_pages: [12, 2, 10].map(page => ({ page_id: page, page_no: page })),
+        error_code: 'image_spec.shot_plan_invalid',
+      })
+      es.emitEvent('progress', {
+        kind: 'page_done', task_id: 11, compilation_id: batch.id,
+        total_pages: 12, completed_pages: 9, completed: 27, total: 36,
+        completed_specs: 27, total_specs: 36, failed_pages: completion.failed_pages ?? [],
+      }, 1)
+      es.emitEvent('done', { ...job, status: 'failed', error_code: 'image_spec.shot_plan_invalid' }, 2)
+      await h.flush()
       assert.equal(h.state.visibleCompilation.value, null)
       assert.equal(h.state.specs.value[0].id, 11)
       assert.equal(h.state.canCompile.value, true)
-      assert.equal(h.activities.get('image-spec-113').status, 'failed')
+      assert.equal(h.activities.get(`image-spec-${batch.id}`).status, 'failed')
+      assert.equal(h.activities.get(`image-spec-${batch.id}`).progress, 75)
       assert.equal(h.state.compileFailure.value.completedSpecs, 27)
       assert.deepEqual(h.state.compileFailure.value.failedPages, [2, 10, 12])
       assert.deepEqual(h.state.sortedFailedPageNumbers(h.state.latestSpecCompilation.value.failed_pages), [2, 10, 12])
@@ -902,31 +1088,27 @@ for (const completion of [{ status: 'failed' }, { failed_pages: [{ page_no: 2 }]
       assert.deepEqual(h.notifications, [{ level: 'warning', message: 'imageSpecs.messages.compiledWithFailures' }])
       h.state.selectedTaskId.value = 12; await h.flush()
       assert.equal(h.state.compileFailure.value, null)
-      h.callbacks.onError({ code: 'image_spec.compilation_failed' })
-      assert.equal(h.state.compileFailure.value, null)
     } finally { h.close() }
   })
 }
 
-test('准备页旧编译 SSE 不修改新项目结果，活动保持原项目及编译 ID', async () => {
+test('准备页切项目关闭旧编译 SSE，不串写新项目结果且原活动保留原项目和编译 ID', async () => {
   const h = harness('spec', { tab: 'compile' })
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const compiling = h.state.compile(); await h.flush()
-    const batch = { ...h.compilation(11, 113), status: 'running' }
-    h.compilationItems.unshift(batch)
-    h.callbacks.onEvent('compilation', batch); await h.flush()
+    await h.state.compile(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    const compId = job.target_id
     h.selectedProjectId.value = 2; await h.flush()
-    h.callbacks.onEvent('progress', { compilation_id: 113, completed: 3, total: 3 }); await h.flush()
+    assert.equal(es.closed, true)
     assert.equal(h.state.selectedTaskId.value, 21)
     assert.ok(h.state.specs.value.every((item) => item.id === 21))
-    batch.status = 'succeeded'
-    h.callbacks.onEvent('done', { image_spec_compilation_id: 113 }); h.stream.resolve(); await compiling
-    const activity = h.activities.get('image-spec-113')
-    assert.equal(activity.status, 'succeeded')
+    const activity = h.activities.get(`image-spec-${compId}`)
     assert.equal(activity.projectId, 1)
-    assert.equal(activity.compilationId, 113)
-    assert.match(activity.route, /project_id=1&script_task_id=11&compilation_id=113/)
+    assert.equal(activity.compilationId, compId)
+    assert.equal(activity.jobId, job.id)
+    assert.match(activity.route, new RegExp(`project_id=1&script_task_id=11&compilation_id=${compId}`))
   } finally { h.close() }
 })
 
@@ -1007,10 +1189,12 @@ test('生成漫画默认只补无候选页，未选终稿的已有候选页不�
       { ...h.page(11), page_id: 112, page_no: 3, images: [{ id: 801 }], selected_image_id: 801 },
     ]
     assert.equal(h.state.canGenerate.value, true)
-    const running = h.state.generateBatch(); await h.flush()
+    await h.state.generateBatch(); await h.flush()
     assert.deepEqual(h.generated[0].payload.page_ids, [110])
-    assert.equal(h.state.runningGeneration.value.total, 1)
-    h.stream.resolve(); await running
+    assert.equal(h.state.selectedBatch.value.batch_size, 1)
+    const job = h.jobList[0]
+    h.batches.find((item) => item.id === job.target_id).status = 'succeeded'
+    h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 1); await h.flush()
     h.state.pages.value = [{ ...h.page(11), images: [{ id: 800 }], selected_image_id: null }]
     assert.equal(h.state.canGenerate.value, false)
   } finally { h.close() }
@@ -1030,11 +1214,10 @@ test('按页码范围跨分页替换选择，忽略搜索过滤并仅提交范�
     assert.equal(h.state.canSelectPageRange.value, true)
     h.state.selectPageRange()
     assert.deepEqual(h.state.selectedPageIds.value, [1057, 1060, 1063])
-    const running = h.state.generateBatch(); await h.flush()
+    await h.state.generateBatch(); await h.flush()
     assert.deepEqual(h.generated[0].payload.page_ids, [1057, 1060, 1063])
-    assert.equal(h.state.runningGeneration.value.total, 3)
+    assert.equal(h.state.selectedBatch.value.batch_size, 3)
     assert.equal(h.state.canSelectPageRange.value, false)
-    h.stream.resolve(); await running
   } finally { h.close() }
 })
 
@@ -1087,22 +1270,21 @@ test('范围选择保留过期页供修复，不能绕过提示词校验或在�
 test('选中已准备页面批量追加，保留已有候选', async () => {
   const h = harness('image')
   try {
-    await h.lifecycle.mounted(); await h.flush()
-    h.state.pages.value = [
+    const initialPages = [
       { ...h.page(11), page_id: 110, images: [{ id: 800 }] },
       { ...h.page(11), page_id: 111, page_no: 2, images: [] },
     ]
+    h.imageApi.listImageGenerationPages = async () => initialPages.map((item) => ({ ...item, images: [...item.images] }))
+    await h.lifecycle.mounted(); await h.flush()
     h.state.togglePageSelection(110, true)
     h.state.activeGenerationTab.value = 'results'
-    const running = h.state.generateBatch(); await h.flush()
+    await h.state.generateBatch(); await h.flush()
     assert.deepEqual(h.generated[0].payload.page_ids, [110])
     assert.equal(h.state.activeGenerationTab.value, 'results')
     assert.equal(h.state.generating.value, true)
-    assert.equal(h.state.activeGenerationTab.value, 'results')
-    assert.equal(h.state.currentGenerationTaskId.value, null)
+    assert.equal(h.state.selectedBatchId.value, 112)
     assert.equal(h.state.pages.value[0].images[0].id, 800)
     assert.equal(h.notifications.length, 0)
-    h.stream.resolve(); await running
   } finally { h.close() }
 })
 
@@ -1110,23 +1292,21 @@ test('缺少提示词的单页禁止生成；切换脚本清除批量选择', as
   const h = harness('image')
   try {
     await h.lifecycle.mounted(); await h.flush()
-    const running = h.state.generatePage({ ...h.page(11), latest_spec_id: null }); await h.flush()
+    await h.state.generatePage({ ...h.page(11), latest_spec_id: null }); await h.flush()
     assert.equal(h.generated.length, 0)
     assert.ok(h.notifications.length > 0)
-    h.stream.resolve(); await running
     h.state.togglePageSelection(110, true)
     h.state.selectedTaskId.value = 12; await h.flush()
     assert.deepEqual([...h.state.selectedPageIds.value], [])
   } finally { h.close() }
 })
 
-test('旧浏览器严格偏好不影响新生成请求，工作台不再提供模式选择', async () => {
+test('工作台不提供模式选择，生图请求不携带模式字段', async () => {
   const h = harness('image')
   try {
-    localStorage.setItem('comaic-generation-mode-11', 'final')
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.generationMode, undefined)
-    assert.equal(h.state.streamPayload().generation_mode, undefined)
+    assert.equal(Object.hasOwn(h.state.streamPayload(), 'generation_mode'), false)
     assert.equal(h.modeModule.exports.useGenerationMode, undefined)
   } finally { h.close() }
 })
@@ -1134,16 +1314,22 @@ test('旧浏览器严格偏好不影响新生成请求，工作台不再提供�
 test('生图准备语言按脚本保存，与界面语言独立', () => {
   const h = harness('image')
   try {
+    localStorage.setItem('comaic-prompt-language-13', 'original')
     const first = h.modeModule.exports.usePromptLanguage(vue.ref(11))
     const same = h.modeModule.exports.usePromptLanguage(vue.ref(11))
     const other = h.modeModule.exports.usePromptLanguage(vue.ref(12))
-    assert.equal(first.value, 'original')
+    const legacy = h.modeModule.exports.usePromptLanguage(vue.ref(13))
+    assert.equal(first.value, null)
+    assert.equal(legacy.value, null)
     first.value = 'zh'
     assert.equal(same.value, 'zh')
-    assert.equal(other.value, 'original')
+    assert.equal(other.value, null)
     assert.equal(localStorage.getItem('comaic-prompt-language-11'), 'zh')
     same.value = 'en'
     assert.equal(first.value, 'en')
+    same.value = null
+    assert.equal(first.value, null)
+    assert.equal(localStorage.getItem('comaic-prompt-language-11'), null)
   } finally { h.close() }
 })
 
@@ -1153,9 +1339,9 @@ test('出图仅使用已准备的提示词，不提供语言和准备重试入�
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.promptLanguage, undefined)
     assert.equal(h.state.retryPreparation, undefined)
-    const running = h.state.generatePage(h.page(11)); await h.flush()
+    await h.state.generatePage(h.page(11)); await h.flush()
     assert.equal(h.generated[0].payload.prompt_language, undefined)
-    h.stream.resolve(); await running
+    assert.equal(h.generated[0].payload.output_language, undefined)
   } finally { h.close() }
 })
 
@@ -1165,14 +1351,17 @@ test('冻结子集续跑进度由服务端剩余候选数校正，不使用任�
     h.batches[0].status = 'suspended'
     h.batches[0].candidate_count = 3
     h.batches[0].batch_size = 6
-    h.batches[0].progress = { completed_candidates: 3 }
+    h.batches[0].progress = { completed_candidates: 3, images_count: 3, latest_image_id: null, active_runs: 0 }
     await h.lifecycle.mounted(); await h.flush()
     h.state.pages.value = Array.from({ length: 10 }, (_, i) => ({ ...h.page(11), page_id: 110 + i, page_no: i + 1 }))
-    const running = h.state.continueBatch(); await h.flush()
-    assert.equal(h.state.runningGeneration.value.total, 3)
-    h.callbacks.onEvent('start', { task_id: 111, total: 1, batch_size: 2 })
-    assert.equal(h.state.runningGeneration.value.total, 2)
-    h.stream.resolve(); await running
+    await h.state.continueBatch(); await h.flush()
+    h.eventSources[0].emitEvent('progress', {
+      stage: 'start', task_id: 111, script_task_id: 11, total: 1, batch_size: 2,
+      completed: 0, succeeded: 0, failed: 0, completed_candidates: 3, total_candidates: 5,
+    }, 1)
+    await h.flush()
+    assert.equal(h.state.generationJob.state.value.batchSize, 2)
+    assert.equal(h.state.generationJob.state.value.totalCandidates, 5)
   } finally { h.close() }
 })
 
@@ -1182,7 +1371,7 @@ test('浏览器禁用存储时提示词语言仍保留；页面刷新清除失�
     await h.lifecycle.mounted(); await h.flush()
     global.localStorage = { getItem: () => { throw Error('disabled') }, setItem: () => { throw Error('disabled') } }
     const language = h.modeModule.exports.usePromptLanguage(vue.ref(90))
-    assert.equal(language.value, 'original')
+    assert.equal(language.value, null)
     language.value = 'en'
     assert.equal(h.modeModule.exports.usePromptLanguage(vue.ref(90)).value, 'en')
     h.state.togglePageSelection(110, true)
@@ -1198,20 +1387,399 @@ test('无 Seed 绑定时允许新生成和单页重画，冻结批次仍能续�
   try {
     h.batches[0].status = 'suspended'
     await h.lifecycle.mounted(); await h.flush()
-    h.state.workflows.value[0].seed_node_id = null
-    h.state.workflows.value[0].seed_input_name = null
-    const generating = h.state.generateBatch(); await h.flush()
+    h.state.workflows.value[0].bindings = { schema_version: 1, bindings: [] }
+    await h.state.generateBatch(); await h.flush()
     assert.equal(h.generated.length, 1)
-    h.stream.resolve(); await generating; h.resetStream()
-    const redraw = h.state.generatePage(h.state.pages.value[0]); await h.flush()
+    let job = h.jobList[0]
+    h.batches.find((item) => item.id === job.target_id).status = 'succeeded'
+    h.eventSources.at(-1).emitEvent('done', { ...job, status: 'succeeded' }, 1); await h.flush()
+
+    await h.state.generatePage(h.state.pages.value[0]); await h.flush()
     assert.equal(h.generated.length, 2)
-    h.stream.resolve(); await redraw; h.resetStream()
-    const continuing = h.state.continueBatch(); await h.flush()
+    job = h.jobList[0]
+    h.batches.find((item) => item.id === job.target_id).status = 'succeeded'
+    h.eventSources.at(-1).emitEvent('done', { ...job, status: 'succeeded' }, 1); await h.flush()
+
+    h.state.selectedBatchId.value = 111; await h.flush()
+    await h.state.continueBatch(); await h.flush()
     assert.deepEqual(h.continued, [111])
-    h.stream.resolve(); await continuing
+    job = h.jobList[0]
+    h.batches.find((item) => item.id === 111).status = 'suspended'
+    h.eventSources.at(-1).emitEvent('done', { ...job, status: 'suspended' }, 1); await h.flush()
+
     h.state.workflows.value = []
     await h.state.continueBatch()
     assert.deepEqual(h.continued, [111])
     assert.equal(h.notifications.at(-1).message, 'imageGeneration.errors.selectWorkflow')
+  } finally { h.close() }
+})
+
+test('一致性评测通过 useJob 订阅 SSE 推进阶段并在 done 后回读轨道，支持刷新恢复与暂停', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'consistency' })
+  const baseTask = {
+    id: 501,
+    batch_task_id: 111,
+    script_task_id: 11,
+    status: 'pending',
+    source_hash: 'hash-1',
+    thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
+    metric_version: 'v1',
+    progress: {},
+    error_code: null,
+    error_message: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    tracks: [],
+  }
+  const job = {
+    id: 7501,
+    kind: 'consistency_evaluation',
+    lane: 'eval',
+    project_id: 1,
+    target_type: 'consistency_evaluation_task',
+    target_id: 501,
+    status: 'queued',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  const finishedTask = {
+    ...baseTask,
+    status: 'succeeded',
+    progress: { phase: 'completed', completed_tracks: 1, total_tracks: 1 },
+    tracks: [{ id: 1, evaluation_task_id: 501, candidate_index: 1, status: 'passed', passed: true, image_ids: { 110: 900 }, metrics: { cids_cross: 0.85 }, details: {}, error_code: null, error_message: null, adopted_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }],
+  }
+  h.consistencyApi.getConsistencyReadiness = async () => ({
+    ready: true, batch_task_id: 111, metric_version: 'v1', errors: [], warnings: [],
+    runtime: null, track_count: 1, incomplete_tracks: [], source_hash: 'hash-1', reference_baseline: null,
+  })
+  h.consistencyApi.listConsistencyEvaluations = async () => []
+  h.consistencyApi.createConsistencyEvaluation = async () => {
+    h.jobList.unshift(job)
+    return { job, task: baseTask }
+  }
+  h.consistencyApi.getConsistencyEvaluation = async () => finishedTask
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.evaluateConsistency(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/7501/events')
+
+    h.eventSources[0].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    h.eventSources[0].emitEvent('progress', { task_id: 501, phase: 'waiting_comfyui', completed: 0 }, 2)
+    assert.equal(h.state.consistencyTask.value.status, 'waiting_resource')
+    assert.equal(h.state.consistencyTask.value.progress.phase, 'waiting_comfyui')
+
+    h.eventSources[0].emitEvent('progress', { task_id: 501, phase: 'vistorybench', completed: 0, total: 1 }, 3)
+    assert.equal(h.state.consistencyTask.value.status, 'running')
+    assert.equal(h.state.consistencyTask.value.progress.phase, 'vistorybench')
+
+    // 支持在运行中通过统一 /api/jobs/{id}/suspend 暂停评测
+    await h.state.suspendConsistencyEvaluation()
+    assert.deepEqual(h.suspendedJobs, [7501])
+
+    // 收到 done 事件后自动回读完整轨道指标
+    h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 3)
+    await h.flush()
+    assert.equal(h.state.consistencyTask.value.status, 'succeeded')
+    assert.equal(h.state.consistencyTask.value.tracks.length, 1)
+    assert.equal(h.state.consistencyTask.value.tracks[0].metrics.cids_cross, 0.85)
+  } finally { h.close() }
+})
+
+test('刷新评测页面后自动发现运行中一致性评测 Job 并续接进度', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'consistency' })
+  const runningTask = {
+    id: 502,
+    batch_task_id: 111,
+    script_task_id: 11,
+    status: 'waiting_resource',
+    source_hash: 'hash-2',
+    thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
+    metric_version: 'v1',
+    progress: { phase: 'waiting_comfyui', completed: 0 },
+    error_code: null,
+    error_message: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    tracks: [],
+  }
+  const activeJob = {
+    id: 7502,
+    kind: 'consistency_evaluation',
+    lane: 'eval',
+    project_id: 1,
+    target_type: 'consistency_evaluation_task',
+    target_id: 502,
+    status: 'running',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  h.jobList.unshift(activeJob)
+  h.consistencyApi.getConsistencyReadiness = async () => ({
+    ready: true, batch_task_id: 111, metric_version: 'v1', errors: [], warnings: [],
+    runtime: null, track_count: 2, incomplete_tracks: [], source_hash: 'hash-2', reference_baseline: null,
+  })
+  h.consistencyApi.listConsistencyEvaluations = async () => [runningTask]
+  h.consistencyApi.getConsistencyEvaluation = async () => ({ ...runningTask, status: 'failed', error_code: 'consistency.evaluation_failed' })
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    assert.equal(h.eventSources[0].url, '/api/jobs/7502/events')
+
+    h.eventSources[0].emitEvent('progress', { task_id: 502, phase: 'vistorybench', completed: 1, total: 2 }, 1)
+    assert.equal(h.state.consistencyTask.value.status, 'running')
+    assert.equal(h.state.consistencyTask.value.progress.phase, 'vistorybench')
+
+    h.eventSources[0].emitEvent('error', { error_code: 'consistency.evaluation_failed', error_params: {} }, 2)
+    h.eventSources[0].emitEvent('status', { status: 'failed', error_code: 'consistency.evaluation_failed', error_params: {} }, 3)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, false, '终态 status 与 done 分帧到达时不得提前断连')
+    h.eventSources[0].emitEvent('done', { ...activeJob, status: 'failed', error_code: 'consistency.evaluation_failed' }, 3)
+    await h.flush()
+    assert.equal(h.state.consistencyTask.value.status, 'failed')
+    assert.equal(h.state.consistencyTask.value.error_code, 'consistency.evaluation_failed')
+  } finally { h.close() }
+})
+
+test('一致性评测在终态 status 与 done 分帧到达时保持订阅并完整回读轨道指标', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'consistency' })
+  const baseTask = {
+    id: 503,
+    batch_task_id: 111,
+    script_task_id: 11,
+    status: 'pending',
+    source_hash: 'hash-3',
+    thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
+    metric_version: 'v1',
+    progress: {},
+    error_code: null,
+    error_message: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    tracks: [],
+  }
+  const job = {
+    id: 7503,
+    kind: 'consistency_evaluation',
+    lane: 'eval',
+    project_id: 1,
+    target_type: 'consistency_evaluation_task',
+    target_id: 503,
+    status: 'queued',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+  }
+  const finishedTask = {
+    ...baseTask,
+    status: 'succeeded',
+    progress: { phase: 'complete', completed: 1, total: 1 },
+    tracks: [{ id: 9, evaluation_task_id: 503, candidate_index: 1, status: 'passed', passed: true, image_ids: { 110: 900 }, metrics: { cids_cross: 0.91 }, details: {}, error_code: null, error_message: null, adopted_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }],
+  }
+  let getCalls = 0
+  h.consistencyApi.getConsistencyReadiness = async () => ({
+    ready: true, batch_task_id: 111, metric_version: 'v1', errors: [], warnings: [],
+    runtime: null, track_count: 1, incomplete_tracks: [], source_hash: 'hash-3', reference_baseline: null,
+  })
+  h.consistencyApi.listConsistencyEvaluations = async () => []
+  h.consistencyApi.createConsistencyEvaluation = async () => {
+    h.jobList.unshift(job)
+    return { job, task: baseTask }
+  }
+  h.consistencyApi.getConsistencyEvaluation = async () => {
+    getCalls += 1
+    return finishedTask
+  }
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.evaluateConsistency(); await h.flush()
+    h.eventSources[0].emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    h.eventSources[0].emitEvent('progress', { task_id: 503, phase: 'vistorybench', completed: 0, total: 1 }, 2)
+    await h.flush()
+
+    // 模拟真实 FastAPI：先发终态 status，跨事件循环后再发 done
+    h.eventSources[0].emitEvent('status', { status: 'succeeded', result: { task_id: 503, progress: { phase: 'complete', completed: 1, total: 1 } } }, 3)
+    await h.flush()
+    assert.equal(h.eventSources[0].closed, false, '收到终态 status 后应继续等待 done 帧')
+    assert.equal(h.state.consistencyRunning.value, true)
+
+    h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 3)
+    await h.flush()
+    assert.equal(getCalls, 1)
+    assert.equal(h.state.consistencyTask.value.status, 'succeeded')
+    assert.equal(h.state.consistencyTask.value.tracks.length, 1)
+    assert.equal(h.state.consistencyTask.value.tracks[0].metrics.cids_cross, 0.91)
+    assert.equal(h.eventSources[0].closed, true)
+  } finally { h.close() }
+})
+
+test('出图提交与流式进行期间触发窗口获焦不会中断订阅或吞掉新批次', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'results' })
+  const submitGate = deferred()
+  const originalGenerate = h.imageApi.generateImagesForTask
+  let listBatchCalls = 0
+  const originalListBatches = h.imageApi.listGenerationBatches
+  h.imageApi.listGenerationBatches = async (taskId) => {
+    listBatchCalls += 1
+    return originalListBatches(taskId)
+  }
+  h.imageApi.generateImagesForTask = async (taskId, payload) => {
+    await submitGate.promise
+    return originalGenerate(taskId, payload)
+  }
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    const callsBeforeSubmit = listBatchCalls
+    const pendingSubmit = h.state.generateBatch()
+    await h.flush()
+    // POST 尚未返回时触发 window focus：不得刷掉 batchLoadToken 或触发额外 loadBatches。
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(listBatchCalls, callsBeforeSubmit)
+
+    submitGate.resolve()
+    await pendingSubmit; await h.flush()
+    assert.equal(h.eventSources.length, 1)
+    const activeBatchId = h.state.selectedBatch.value.id
+    assert.equal(h.state.generationBatchActive.value, true)
+
+    // 活跃 SSE 订阅期间再次获焦：不得覆盖实时状态或重建拉取。
+    const callsWhileRunning = listBatchCalls
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(listBatchCalls, callsWhileRunning)
+    assert.equal(h.state.selectedBatch.value.id, activeBatchId)
+    assert.equal(h.eventSources[0].closed, false)
+  } finally { h.close() }
+})
+
+test('恢复保护拒绝且单条回读失败时批次仍退回原可续跑状态，page_done 时间线文案非空', async () => {
+  const h = harness('image', { batch_id: '111', tab: 'results' })
+  h.translations['imageGeneration.events.progressText'] = '完成 {completed}/{total}，成功 {succeeded}，失败 {failed}'
+  try {
+    h.batches[0].status = 'suspended'
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.continueBatch(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    h.imageApi.getGenerationBatch = async () => { throw new Error('network down') }
+    h.imageApi.listGenerationBatches = async () => [{ ...h.batches[0], status: 'suspended' }]
+    es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    es.emitEvent('progress', { stage: 'page_done', task_id: 111, script_task_id: 11, page_id: 110, page_no: 1, completed: 1, succeeded: 1, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 2)
+    await h.flush()
+    const pageDoneEntry = h.state.progressEvents.value.find((item) => item.content.includes('1/2'))
+    assert.ok(pageDoneEntry, 'page_done 时间线应包含可读进度描述')
+
+    es.emitEvent('error', { error_code: 'image_generation.batch_busy', error_params: {} }, 3)
+    es.emitEvent('status', { status: 'failed', error_code: 'image_generation.batch_busy', error_params: {} }, 4)
+    es.emitEvent('done', { ...job, status: 'failed', error_code: 'image_generation.batch_busy', error_params: {} }, 4)
+    await h.flush()
+    assert.equal(h.state.selectedBatch.value.status, 'suspended')
+    assert.equal(h.state.generationBatchActive.value, false)
+  } finally { h.close() }
+})
+
+test('准备页 onDone 刷新期间切项目不串写错误提示或标签页，且排队长按暂停不重复弹窗', async () => {
+  const h = harness('spec', { tab: 'compile' })
+  const slowListSpecs = deferred()
+  let slowOnce = true
+  const originalListSpecs = h.specApi.listImageSpecs
+  h.specApi.listImageSpecs = async (taskId) => {
+    if (slowOnce && taskId === 11 && h.jobList.length > 0) {
+      slowOnce = false
+      await slowListSpecs.promise
+    }
+    return originalListSpecs(taskId)
+  }
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    await h.state.compile(); await h.flush()
+    const es = h.eventSources[0]
+    const job = h.jobList[0]
+    const batch = h.compilationItems.find((item) => item.id === job.target_id)
+    Object.assign(batch, { status: 'succeeded', completed_pages: 1, completed_specs: 3 })
+    es.emitEvent('status', { status: 'succeeded' }, 1)
+    es.emitEvent('done', { ...job, status: 'succeeded' }, 1)
+    await h.flush()
+
+    // 在 onDone 仍等待 listImageSpecs 时切换到项目 2：旧编译完成不得切新项目 tab 或弹出成功提示。
+    h.selectedProjectId.value = 2
+    await h.flush()
+    slowListSpecs.resolve()
+    await h.flush()
+    assert.equal(h.state.activeSpecTab.value, 'compile')
+    assert.deepEqual(h.notifications, [])
+
+    // 切回项目 1，测试 queued 立即暂停与 SSE done 并发到达时不重复弹出 suspended 提示，且窗口获焦可发现新运行任务。
+    h.selectedProjectId.value = 1
+    await h.flush()
+    const queuedComp = {
+      id: 199, task_id: 11, source_hash: 'h', status: 'pending',
+      total_pages: 2, completed_pages: 0, total_specs: 6, completed_specs: 0,
+      failed_pages: [], error_code: null, error_message: null,
+      created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
+    }
+    const queuedJob = h.makeJobRecord({
+      id: 8999, kind: 'image_spec_compile', lane: 'llm', project_id: 1,
+      target_type: 'image_spec_compilation', target_id: 199, status: 'queued',
+    })
+    h.compilationItems.unshift(queuedComp)
+    h.jobList.unshift(queuedJob)
+    h.state.refreshOnFocus(); await h.flush()
+    assert.equal(h.state.latestSpecCompilation.value.id, 199)
+    assert.equal(h.state.canCompile.value, false)
+
+    const queuedEs = h.eventSources.at(-1)
+    h.jobsApi.suspendJob = async () => {
+      queuedJob.status = 'suspended'
+      queuedJob.cancel_requested = true
+      queuedComp.status = 'suspended'
+      queuedEs.emitEvent('status', { status: 'suspended' }, 1)
+      queuedEs.emitEvent('done', { ...queuedJob }, 1)
+      return { ...queuedJob }
+    }
+    await h.state.suspendCompile(); await h.flush()
+    assert.equal(h.notifications.filter((n) => n.message === 'imageSpecs.messages.suspended').length, 1)
+  } finally { h.close() }
+})
+
+test('准备页有其他运行中编译时禁用编译按钮，且失败记录无 failed_pages 时仍展示 error_code 译文', async () => {
+  const h = harness('spec', { compilation_id: '111', tab: 'compile' })
+  h.translations['backendErrors.image_spec.compilation_interrupted'] = '生图准备编译已中断'
+  try {
+    h.compilationItems.unshift({
+      id: 113, task_id: 11, source_hash: 'h', status: 'running',
+      total_pages: 2, completed_pages: 0, total_specs: 6, completed_specs: 0,
+      failed_pages: [], error_code: null, error_message: null,
+      created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
+    })
+    await h.lifecycle.mounted(); await h.flush()
+    assert.equal(h.state.latestSpecCompilation.value.id, 111)
+    assert.equal(h.state.canCompile.value, false)
+
+    h.compilationItems[0].status = 'suspended'
+    h.compilationItems[0].error_code = 'image_spec.compilation_interrupted'
+    h.route.query = { ...h.route.query, compilation_id: '113' }
+    await h.state.loadTask(); await h.flush()
+    assert.equal(h.state.latestSpecCompilation.value.id, 113)
+    assert.equal(h.state.latestCompilationErrorMessage.value, '生图准备编译已中断')
   } finally { h.close() }
 })

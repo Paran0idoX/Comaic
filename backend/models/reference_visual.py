@@ -3,7 +3,13 @@
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from backend.models.enums import ReferenceProfileKind, ReferenceFactKind, ReferenceFactPolarity, ReferenceProfileView
+from backend.models.enums import (
+    ReferenceFactKind,
+    ReferenceFactPolarity,
+    ReferenceProfileKind,
+    ReferenceProfileView,
+    ResolvedOutputLanguage,
+)
 
 PROFILE_FORMAT_VERSION = 1
 
@@ -88,6 +94,7 @@ class ReferenceProfileResponse(ReferenceProfileRef):
     project_id: int
     kind: ReferenceProfileKind
     owner_id: int
+    output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH
     format_version: int
     data: ReferenceVisualData
 

@@ -6,8 +6,9 @@ const test = require('node:test')
 const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
+const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
 
-const sourcePath = path.resolve(__dirname, '../src/views/VisualBibleWorkspaceView.vue')
+const sourcePath = path.resolve(__dirname, '../src/views/VisualSettingsWorkspaceView.vue')
 const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
 const compiled = ts.transpileModule(compileScript(descriptor, { id: 'visual-settings-runtime-test' }).content, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -27,12 +28,14 @@ const fixtureOutfit = (projectId = 1) => ({
 
 // 执行真实 setup/watch；所有接口均使用内存 fixture，不请求模型、图片服务或真实数据库。
 const harness = (query = { project_id: '1', script_task_id: '11' }) => {
-  const route = vue.reactive({ path: '/visual-bible', query })
+  const { FakeEventSource, instances: eventSources } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
+  const route = vue.reactive({ path: '/visual-settings', query })
   const selectedProjectId = vue.ref(1)
   const lifecycle = {}
   const activities = new Map()
-  const callbacks = new Map()
-  const saved = { outfits: [], styles: [], scenes: [], assets: [], bindings: [], removals: [], statuses: [] }
+  const saved = { outfits: [], scenes: [], assets: [], bindings: [], removals: [], statuses: [] }
   const confirmations = []
   let confirmation = async () => {}
   const warnings = []
@@ -48,18 +51,61 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     status, updated_at: '2026-10-01T00:00:00Z', candidates: [],
   })
   const referenceLists = new Map([100, 120, 200].map((id) => [id, [referenceTask(id, id + 3, 'succeeded'), referenceTask(id, id + 2, 'failed'), referenceTask(id, id + 1, 'running')]]))
+  const makeJob = (task) => ({
+    id: 5000 + task.id,
+    kind: 'reference_generation',
+    lane: 'render',
+    project_id: task.project_id,
+    target_type: 'reference_generation_task',
+    target_id: task.id,
+    status: task.status === 'pending' ? 'queued' : task.status,
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: task.status === 'running' ? 1 : 0,
+    started_at: null,
+    finished_at: null,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: task.updated_at,
+  })
+  const jobList = [...referenceLists.values()].flat().filter((item) => item.status === 'running').map(makeJob)
+  const jobsApi = {
+    isActiveJobStatus: (status) => status === 'queued' || status === 'running',
+    isTerminalJobStatus: (status) => status === 'succeeded' || status === 'failed' || status === 'suspended',
+    jobEventsUrl: (jobId, lastSeq) => lastSeq > 0 ? `/api/jobs/${jobId}/events?last_event_id=${lastSeq}` : `/api/jobs/${jobId}/events`,
+    listJobs: async (params = {}) => jobList.filter((item) =>
+      (params.projectId == null || item.project_id === params.projectId) &&
+      (!params.targetType || item.target_type === params.targetType) &&
+      (params.targetId == null || item.target_id === params.targetId) &&
+      (params.active === undefined || (params.active ? ['queued', 'running'].includes(item.status) : !['queued', 'running'].includes(item.status)))),
+    getJob: async (jobId) => jobList.find((item) => item.id === jobId) ?? makeJob(referenceTask(100, jobId - 5000, 'running')),
+    suspendJob: async (jobId) => ({ ...jobList.find((item) => item.id === jobId), id: jobId, status: 'suspended', cancel_requested: true }),
+  }
+  let jobsSingleton = null
+  const srcLoader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = srcLoader.load('stores/jobs.ts')
+  const useJobMod = srcLoader.load('composables/useJob.ts')
+  const refRunMod = srcLoader.load('runs/referenceGeneration.ts')
+  const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const visualSettingsUiMod = srcLoader.load('components/visualSettings/visualSettingsUi.ts')
+  const jobsStore = jobsStoreMod.useJobsStore()
   const outfits = [fixtureOutfit(1), fixtureOutfit(2)]
   let pendingCharacters = null
-  const scene = { id: 1100, project_id: 1, script_scene_id: 110, version: 1, landmarks: ['灯塔'], spatial_relations: { path: ['港口', '灯塔'] }, camera_presets: [{ lens: 35 }], object_states: { door: 'open' }, color_palette: ['灰'], lighting_state: { time: 'dawn' }, status: 'approved' }
+  const scene = { id: 1100, project_id: 1, script_scene_id: 110, version: 1, landmarks: ['灯塔'], spatial_relations: { path: ['港口', '灯塔'] }, camera_presets: [{ lens: 35 }], object_states: {}, color_palette: ['灰'], lighting_state: {}, status: 'approved' }
   const sceneVersions = [scene]
-  const style = { id: 50, project_id: 1, key: 'comic', version: 1, name: '水彩', positive_tag: 'watercolor', negative_tag: 'photo', positive_natural_language: '柔和水彩', negative_natural_language: '避免写实', color_palette: ['蓝', '灰'], lighting: '柔和', status: 'approved' }
   const visualApi = {
     listOutfits: async (projectId) => outfits.filter((item) => item.project_id === projectId),
-    listStyles: async (projectId) => projectId === 1 ? [style] : [],
     listSceneVersions: async (projectId) => sceneVersions.filter((item) => item.project_id === projectId),
     listVisualAssets: async () => [],
     createOutfit: async (projectId, payload) => { saved.outfits.push({ projectId, payload }); const result = { ...payload, id: 15, project_id: projectId, version: 2, status: payload.apply_to ? 'approved' : 'draft' }; if (payload.apply_to) appliedOutfits.set(payload.apply_to.script_character_id, result.id); outfits.push(result); return result },
-    createStyle: async (projectId, payload) => { saved.styles.push({ projectId, payload }); return { ...payload, id: 51, project_id: projectId, version: 2, status: 'draft' } },
     createSceneVersion: async (projectId, payload) => { saved.scenes.push({ projectId, payload }); if (payload.apply_to) appliedScenes.set(payload.script_scene_id, 1101); return { ...payload, id: 1101, project_id: projectId, version: 2, status: payload.apply_to ? 'approved' : 'draft' } },
     uploadVisualAsset: async (projectId, form) => { saved.assets.push({ projectId, form }); return { id: 80, project_id: projectId } },
     setConfigurationStatus: async (kind, id, status) => { saved.statuses.push({ kind, id, status }); if (kind === 'outfit') outfits.find((item) => item.id === id).status = status; if (kind === 'scene') sceneVersions.find((item) => item.id === id).status = status; return { id, status } },
@@ -77,29 +123,37 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     pinia: { storeToRefs: (store) => store },
     'vue-router': { useRoute: () => route, useRouter: () => router },
     '@/components/workspace/InfoTip.vue': {},
-    'vue-i18n': { useI18n: () => ({ t: (key) => key }) },
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
     'element-plus': { ElMessage: { error() {}, warning(message) { warnings.push(message) }, success() {}, info() {} }, ElMessageBox: { confirm: async (...args) => { confirmations.push(args); await confirmation() } } },
     '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_error, _t, fallback) => fallback },
+    '@/api/errors': srcLoader.load('api/errors.ts'),
+    '@/api/jobs': jobsApi,
     '@/api/scripts': {
       listProjectScriptTasks: async (projectId) => tasks.filter((item) => item.project_id === projectId),
       listScriptTaskCharacters: async (taskId) => pendingCharacters?.taskId === taskId ? pendingCharacters.promise : [character(taskId)],
       listScriptTaskScenes: async (taskId) => [{ id: taskId * 10, task_id: taskId, name: `场景 ${taskId}`, selected_visual_version_id: appliedScenes.get(taskId * 10) ?? (taskId === 11 ? scene.id : null) }],
     },
-    '@/api/characterReference': {
-      listProjectCharacterReferenceCharacters: async (projectId) => (projectId === 1 ? [100, 120] : [200]).map(outlineCharacter),
-      listCharacterReferenceCharacters: async (versionId) => [outlineCharacter(characterIds[versionId / 10])],
-      listCharacterReferenceTasks: async (id) => referenceLists.get(id) || [],
-      watchCharacterReferenceTask: (id, nextCallbacks) => { callbacks.set(id, nextCallbacks); return () => {} },
+    '@/api/references': {
+      listProjectReferenceCharacters: async (projectId) => (projectId === 1 ? [100, 120] : [200]).map(outlineCharacter),
+      listOutlineReferenceCharacters: async (versionId) => [outlineCharacter(characterIds[versionId / 10])],
+      listReferenceTasks: async (_projectId, filters) => referenceLists.get(filters?.entityId) || [],
+      getReferenceTask: async (taskId) => [...referenceLists.values()].flat().find((item) => item.id === taskId) ?? referenceTask(100, taskId, 'succeeded'),
     },
     '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
-    '@/api/visualBible': visualApi,
+    '@/api/visualSettings': visualApi,
     '@/stores/projectContext': { useProjectContextStore: () => ({ selectedProjectId }) },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },
-    '@/components/workspace/WorkflowReadiness.vue': {},
+    '@/stores/jobs': jobsStoreMod,
+    '@/composables/useJob': useJobMod,
+    '@/runs/referenceGeneration': refRunMod,
     '@/components/workspace/VisualSettingDetails.vue': {},
     '@/components/referenceLibrary/ReferenceLibrary.vue': {},
-    '@/utils/workspaceActivity': { positiveId: (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null },
+    '@/utils/workspaceActivity': workspaceActivityMod,
   }
   const runtime = new Module(sourcePath, module)
   runtime.filename = sourcePath
@@ -109,10 +163,10 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 10; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, tasks, activities, callbacks, saved, warnings, lifecycle, referenceTask, scene, sceneVersions, style, flush, visualApi, confirmations,
+  return { state, route, selectedProjectId, tasks, activities, eventSources, jobsStore, saved, warnings, lifecycle, referenceTask, outfits, scene, sceneVersions, flush, visualApi, confirmations,
     setConfirmation(fn) { confirmation = fn },
     holdCharacters(taskId) { pendingCharacters = { taskId, ...deferred() }; return pendingCharacters },
-    close() { lifecycle.unmounted?.(); scope.stop() },
+    close() { lifecycle.unmounted?.(); scope.stop(); jobsStore.disposeAll(); global.EventSource = originalEventSource },
   }
 }
 
@@ -121,12 +175,12 @@ test('空工作区不误报就绪，可进入当前项目脚本或脚本前准�
   try {
     h.tasks.splice(0)
     await h.lifecycle.mounted(); await h.flush()
-    h.state.outfits.value = []; h.state.styles.value = []; h.state.sceneVersions.value = []
+    h.state.outfits.value = []; h.state.sceneVersions.value = []
     h.state.outlineCharacters.value = []; h.state.projectOutlineCharacters.value = []
     assert.ok(h.state.readinessItems.value.every((item) => item.status === 'notStarted'))
     assert.ok(h.state.readinessItems.value.every((item) => Number(item.to.query.project_id) === 1))
     assert.equal(h.state.readinessItems.value.find(item => item.key === 'assignments').to.path, '/scripts')
-    assert.equal(h.state.readinessItems.value.find(item => item.key === 'references').to.path, '/visual-bible')
+    assert.equal(h.state.readinessItems.value.find(item => item.key === 'references').to.path, '/visual-settings')
   } finally { h.close() }
 })
 
@@ -185,6 +239,21 @@ test('批量确认只提交当前任务的场景草稿，历史任务与已确�
   } finally { h.close() }
 })
 
+test('造型与场景卡片内批量确认只提交当前任务已绑定的服装草稿，不误确认未绑定的历史草稿', async () => {
+  const h = harness()
+  try {
+    h.outfits[0].status = 'draft'
+    const unboundDraft = { ...fixtureOutfit(1), id: 99, key: 'old-draft', name: '旧任务草稿', status: 'draft' }
+    h.outfits.push(unboundDraft)
+    await h.lifecycle.mounted(); await h.flush()
+    assert.deepEqual(h.state.boundDraftOutfits.value.map(item => item.id), [10])
+    await h.state.approveAllDrafts('outfit', 'bound'); await h.flush()
+    assert.deepEqual(h.saved.statuses, [{ kind: 'outfit', id: 10, status: 'approved' }])
+    assert.equal(unboundDraft.status, 'draft')
+    assert.deepEqual(h.state.boundDraftOutfits.value, [])
+  } finally { h.close() }
+})
+
 test('场景批量确认期间切换任务后不再提交旧任务草稿', async () => {
   const h = harness()
   try {
@@ -205,61 +274,19 @@ test('场景批量确认期间切换任务后不再提交旧任务草稿', async
   } finally { h.close() }
 })
 
-test('人物直接上传预填归属与部位，切项目后提交仍归属于打开表单时的项目', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    h.state.assetForm.entity_type = 'style'
-    h.state.openAssetUploader({ id: 100 }, 'identity_full_body')
-    await h.flush()
-    assert.equal(h.state.assetForm.entity_type, 'character')
-    assert.equal(h.state.assetForm.entity_id, 100)
-    assert.equal(h.state.assetForm.role, 'identity_full_body')
-    assert.equal(h.state.assetForm.approve, false)
-    h.state.selectedFile.value = new File(['fixture'], 'reference.png', { type: 'image/png' })
-    h.route.query = { project_id: '2', script_task_id: '21' }
-    await h.flush()
-    await h.state.saveAsset()
-    assert.equal(h.saved.assets[0].projectId, 1)
-    assert.equal(h.saved.assets[0].form.get('entity_id'), '100')
-    assert.equal(h.saved.assets[0].form.get('role'), 'identity_full_body')
-    assert.equal(h.saved.assets[0].form.get('approve'), 'false')
-  } finally { h.close() }
-})
-
-test('精准人物历史深链选中目标任务，含终态的全部任务同步任务中心', async () => {
-  const h = harness({ project_id: '1', script_task_id: '11', character_id: '100', reference_task_id: '102', tab: 'references' })
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    assert.equal(h.state.expandedReferenceCharacter.value, 100)
-    assert.equal(h.state.displayedReferenceTask(100).id, 102)
-    assert.equal(h.activities.get('character-reference-103').status, 'succeeded')
-    assert.equal(h.activities.get('character-reference-102').status, 'failed')
-    h.route.query = { project_id: '1', script_task_id: '12', character_id: '120', reference_task_id: '122', tab: 'references' }
-    await h.flush()
-    assert.equal(h.state.selectedTaskId.value, 12)
-    assert.equal(h.state.expandedReferenceCharacter.value, 120)
-    assert.equal(h.state.displayedReferenceTask(120).id, 122)
-    const target = h.activities.get('character-reference-122')
-    assert.equal(target.characterId, 120)
-    assert.equal(target.referenceTaskId, 122)
-    assert.match(target.route, /project_id=1&script_task_id=12&character_id=120&reference_task_id=122/)
-  } finally { h.close() }
-})
-
-test('通用参考图深链交给素材库，旧人物套组不会报失效或改选任务', async () => {
+test('通用参考图深链交给素材库，不误报失效或改选任务', async () => {
   const h = harness({ project_id: '1', script_task_id: '11', character_id: '100', reference_task_id: '1801', reference_task_kind: 'referenceImage', tab: 'references' })
   try {
     await h.lifecycle.mounted(); await h.flush()
-    assert.deepEqual(h.warnings, []); assert.equal(h.state.expandedReferenceCharacter.value, null)
-    assert.equal(h.callbacks.size, 0); assert.equal(h.activities.size, 0)
+    assert.deepEqual(h.warnings, [])
+    assert.equal(h.eventSources.length, 0); assert.equal(h.activities.size, 0)
     h.route.query = { ...h.route.query, reference_task_id: '1802' }; await h.flush()
     await h.state.loadProjectData(); await h.flush()
     assert.deepEqual(h.warnings, []); assert.equal(h.route.query.reference_task_id, '1802')
   } finally { h.close() }
 })
 
-test('旧任务读取和后台回调不得串入新任务或新项目', async () => {
+test('旧任务读取和跨项目活动回写不得串入新任务或新项目', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
@@ -270,13 +297,14 @@ test('旧任务读取和后台回调不得串入新任务或新项目', async ()
     held.resolve([{ id: 999, outline_character_id: 100 }])
     await oldRead; await h.flush()
     assert.equal(h.state.characters.value[0].outline_character_id, 120)
-    const oldCallback = h.callbacks.get(101)
     h.route.query = { project_id: '2', script_task_id: '21' }
     await h.flush()
-    oldCallback.onTask(h.referenceTask(100, 101, 'succeeded'), true)
-    assert.equal(h.activities.get('character-reference-101').projectId, 1)
-    assert.equal(h.activities.get('character-reference-101').status, 'succeeded')
-    assert.equal(h.state.referenceTasks.value[100], undefined)
+    h.state.syncReferenceImageActivity(
+      { ...h.referenceTask(100, 101, 'succeeded'), entity_type: 'character', entity_id: 100, reference_subject_id: null, subject_name: '角色 100' },
+      11,
+    )
+    assert.equal(h.activities.get('reference-image-101').projectId, 1)
+    assert.equal(h.activities.get('reference-image-101').status, 'succeeded')
     assert.equal(h.state.characters.value[0].outline_character_id, 200)
   } finally { h.close() }
 })
@@ -302,16 +330,15 @@ test('复制服装保留完整结构与原选择，新版本确认后还须显�
   } finally { h.close() }
 })
 
-test('复制场景与画风时保留光照、色彩及全部空间和提示词字段', async () => {
+test('复制场景时保留色彩及全部空间字段，始终清空临时状态', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
     h.state.openSceneEditor(h.scene)
     await h.state.saveScene(); await h.flush()
-    for (const field of ['landmarks', 'spatial_relations', 'camera_presets', 'object_states', 'color_palette', 'lighting_state']) assert.deepEqual(h.saved.scenes[0].payload[field], h.scene[field])
-    h.state.openStyleEditor(h.style)
-    await h.state.saveStyle(); await h.flush()
-    for (const field of ['key', 'name', 'positive_tag', 'negative_tag', 'positive_natural_language', 'negative_natural_language', 'color_palette', 'lighting']) assert.deepEqual(h.saved.styles[0].payload[field], h.style[field])
+    for (const field of ['landmarks', 'spatial_relations', 'camera_presets', 'color_palette']) assert.deepEqual(h.saved.scenes[0].payload[field], h.scene[field])
+    assert.deepEqual(h.saved.scenes[0].payload.lighting_state, {})
+    assert.deepEqual(h.saved.scenes[0].payload.object_states, {})
     assert.equal(h.saved.bindings.length, 0)
   } finally { h.close() }
 })
@@ -332,7 +359,7 @@ test('分段角色编辑一次保存并应用，只提交当前角色和原绑�
     assert.equal(h.state.characters.value[0].outfit_variant_id, 15)
     assert.equal(original.status, 'approved')
     assert.equal(h.saved.bindings.length, 0)
-    assert.equal(h.state.activeBibleTab.value, 'assignments')
+    assert.equal(h.state.activeBibleTab.value, 'bindings')
   } finally { h.close() }
 })
 
@@ -353,12 +380,11 @@ test('分段场景编辑沿用明确入口并应用，素材库复制保持草�
   } finally { h.close() }
 })
 
-test('复制其它批次的新固定场景仍隐藏临时状态，并只保存空间字段', async () => {
+test('复制其它批次的场景仍隐藏临时状态，并只保存空间字段', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
-    h.state.openSceneEditor({ ...h.scene, script_scene_id: 999, scene_definition_version: 2 })
-    assert.equal(h.state.fixedSceneEditor.value, true)
+    h.state.openSceneEditor({ ...h.scene, script_scene_id: 999 })
     h.state.sceneForm.lighting_state = '历史光照无需解析'
     h.state.sceneForm.object_states = '临时状态无需解析'
     await h.state.saveScene(false)

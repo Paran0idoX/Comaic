@@ -1,22 +1,41 @@
 import { computed, reactive, type Ref } from 'vue'
 
-export type PromptLanguage = 'original' | 'zh' | 'en'
-const languages = reactive<Record<number, PromptLanguage>>({})
+import type { AIOutputLanguageOverride } from '@/api/settings'
 
-/** 生图准备按脚本任务记住输出语言，与界面语言无关。 */
-export const usePromptLanguage = (taskId: Ref<number | null>) => computed<PromptLanguage>({
-  get: () => {
-    if (taskId.value === null) return 'original'
-    const cached = languages[taskId.value]
-    if (cached) return cached
-    try {
-      const stored = localStorage.getItem(`comaic-prompt-language-${taskId.value}`)
-      return stored === 'zh' || stored === 'en' ? stored : 'original'
-    } catch { return 'original' }
-  },
-  set: (language) => {
-    if (taskId.value === null) return
-    languages[taskId.value] = language
-    try { localStorage.setItem(`comaic-prompt-language-${taskId.value}`, language) } catch { /* 保留会话选择。 */ }
-  },
-})
+export type PromptLanguage = AIOutputLanguageOverride
+const languages = reactive<Record<number, AIOutputLanguageOverride>>({})
+
+const parseStoredLanguage = (value: string | null): AIOutputLanguageOverride => {
+  if (value === 'follow_ui' || value === 'zh' || value === 'en') {
+    return value
+  }
+  return null
+}
+
+/** 生图准备按脚本任务记住运行前 AI 输出语言覆盖；null 表示跟随全局默认。 */
+export const usePromptLanguage = (taskId: Ref<number | null>) =>
+  computed<AIOutputLanguageOverride>({
+    get: () => {
+      if (taskId.value === null) return null
+      if (taskId.value in languages) return languages[taskId.value] ?? null
+      try {
+        return parseStoredLanguage(localStorage.getItem(`comaic-prompt-language-${taskId.value}`))
+      } catch {
+        return null
+      }
+    },
+    set: (language) => {
+      if (taskId.value === null) return
+      languages[taskId.value] = language
+      try {
+        const key = `comaic-prompt-language-${taskId.value}`
+        if (language === null) {
+          localStorage.removeItem(key)
+        } else {
+          localStorage.setItem(key, language)
+        }
+      } catch {
+        /* 保留会话选择。 */
+      }
+    },
+  })

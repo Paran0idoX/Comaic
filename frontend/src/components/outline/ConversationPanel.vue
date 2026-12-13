@@ -1,56 +1,181 @@
 <script setup lang="ts">
-import InfoTip from '@/components/workspace/InfoTip.vue'
-import { Promotion } from '@element-plus/icons-vue'
+import { ArrowDown, Promotion, VideoPause } from '@element-plus/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+
+import type { AIOutputLanguageOverride } from '@/api/settings'
+import {
+  FOLLOW_BOTTOM_THRESHOLD_PX,
+  isScrolledAwayFromBottom,
+} from '@/components/outline/outlineUi'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 
 export type ConversationMessage = {
   id: number
   role: 'user' | 'agent'
   content: string
   streaming?: boolean
+  cancelled?: boolean
 }
 
-const props = defineProps<{
-  messages: ConversationMessage[]
-  threadId: string
-  loading: boolean
-  streaming: boolean
-  disabled: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    messages: ConversationMessage[]
+    threadId: string
+    loading: boolean
+    streaming: boolean
+    disabled: boolean
+    outputLanguage?: AIOutputLanguageOverride
+  }>(),
+  {
+    outputLanguage: null,
+  },
+)
 
 const emit = defineEmits<{
   send: [message: string]
+  cancel: []
+  'update:outputLanguage': [value: AIOutputLanguageOverride]
 }>()
 
 const { t } = useI18n()
+const localOutputLanguage = computed<AIOutputLanguageOverride>({
+  get: () => props.outputLanguage ?? null,
+  set: (value) => emit('update:outputLanguage', value),
+})
 const draft = ref('')
-const bottomAnchorRef = ref<HTMLElement | null>(null)
-const panelHeight = ref(760)
-const isResizing = ref(false)
-const resizeStartY = ref(0)
-const resizeStartHeight = ref(0)
+const scrollContainerRef = ref<HTMLElement | null>(null)
+const autoFollow = ref(true)
+const showScrollToBottom = ref(false)
+// 点击「回到底部」执行平滑滚动期间保护跟底状态，避免中间帧触发 scroll 把按钮闪回并关闭跟底。
+let isJumpingToBottom = false
+let lastObservedScrollTop = 0
+let jumpEndTimer: ReturnType<typeof setTimeout> | null = null
 
-const minPanelHeight = 620
-const maxPanelHeight = 1100
+const clearJumpTimer = () => {
+  if (jumpEndTimer !== null) {
+    clearTimeout(jumpEndTimer)
+    jumpEndTimer = null
+  }
+}
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 const canSend = computed(() => draft.value.trim().length > 0 && !props.disabled && !props.streaming)
-const panelStyle = computed(() => ({
-  height: `${panelHeight.value}px`,
-}))
 
 const messageScrollKey = computed(() =>
   props.messages
-    .map((message) => `${message.id}:${message.content.length}:${message.streaming ? '1' : '0'}`)
+    .map(
+      (message) =>
+        `${message.id}:${message.content.length}:${message.streaming ? '1' : '0'}:${message.cancelled ? '1' : '0'}`,
+    )
     .join('|'),
 )
 
-const scrollToBottom = async () => {
+const finishJumpToBottom = () => {
+  isJumpingToBottom = false
+  clearJumpTimer()
+  updateScrollState()
+}
+
+const updateScrollState = () => {
+  const el = scrollContainerRef.value
+  if (!el) return
+  const away = isScrolledAwayFromBottom(
+    {
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+    },
+    FOLLOW_BOTTOM_THRESHOLD_PX,
+  )
+  lastObservedScrollTop = el.scrollTop
+  autoFollow.value = !away
+  showScrollToBottom.value = away
+}
+
+const scrollToBottom = async (behavior: ScrollBehavior = 'auto') => {
   // 历史消息加载和 token 流式更新都会触发 DOM 变化，等渲染完成后再滚动。
   await nextTick()
-  bottomAnchorRef.value?.scrollIntoView({
-    block: 'end',
-  })
+  const el = scrollContainerRef.value
+  if (!el) return
+  const resolvedBehavior: ScrollBehavior =
+    behavior === 'smooth' && prefersReducedMotion() ? 'auto' : behavior
+  if (typeof el.scrollTo === 'function') {
+    el.scrollTo({ top: el.scrollHeight, behavior: resolvedBehavior })
+  } else {
+    el.scrollTop = el.scrollHeight
+  }
+  if (resolvedBehavior === 'auto') {
+    lastObservedScrollTop = el.scrollTop
+  }
+}
+
+const jumpToBottom = async () => {
+  const el = scrollContainerRef.value
+  autoFollow.value = true
+  showScrollToBottom.value = false
+  const useSmooth = !prefersReducedMotion()
+  if (useSmooth && el) {
+    isJumpingToBottom = true
+    lastObservedScrollTop = el.scrollTop
+    clearJumpTimer()
+    jumpEndTimer = setTimeout(() => {
+      finishJumpToBottom()
+    }, 650)
+  } else {
+    isJumpingToBottom = false
+    clearJumpTimer()
+  }
+  await scrollToBottom(useSmooth ? 'smooth' : 'auto')
+  if (el && !isScrolledAwayFromBottom({
+    scrollHeight: el.scrollHeight,
+    scrollTop: el.scrollTop,
+    clientHeight: el.clientHeight,
+  }, FOLLOW_BOTTOM_THRESHOLD_PX)) {
+    isJumpingToBottom = false
+    clearJumpTimer()
+  }
+}
+
+const handleScroll = () => {
+  const el = scrollContainerRef.value
+  if (!el) return
+  if (isJumpingToBottom) {
+    const away = isScrolledAwayFromBottom(
+      {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+      },
+      FOLLOW_BOTTOM_THRESHOLD_PX,
+    )
+    // 用户在平滑回底途中主动向上滚动，立刻交还控制权；否则保持跟底直至到达底部。
+    if (el.scrollTop < lastObservedScrollTop - 2) {
+      isJumpingToBottom = false
+      clearJumpTimer()
+      updateScrollState()
+      return
+    }
+    lastObservedScrollTop = el.scrollTop
+    if (!away) {
+      isJumpingToBottom = false
+      clearJumpTimer()
+      autoFollow.value = true
+      showScrollToBottom.value = false
+    }
+    return
+  }
+  updateScrollState()
+}
+
+const handleScrollEnd = () => {
+  if (isJumpingToBottom) {
+    finishJumpToBottom()
+  }
 }
 
 const sendMessage = () => {
@@ -59,163 +184,207 @@ const sendMessage = () => {
     return
   }
   draft.value = ''
+  isJumpingToBottom = false
+  clearJumpTimer()
+  autoFollow.value = true
+  showScrollToBottom.value = false
   emit('send', message)
 }
 
-const clampHeight = (height: number) => {
-  const viewportMaxHeight = Math.max(minPanelHeight, window.innerHeight - 120)
-  return Math.min(Math.max(height, minPanelHeight), Math.min(maxPanelHeight, viewportMaxHeight))
-}
-
-const stopResize = () => {
-  isResizing.value = false
-  document.body.classList.remove('is-resizing-conversation')
-  window.removeEventListener('mousemove', resizePanel)
-  window.removeEventListener('mouseup', stopResize)
-}
-
-const resizePanel = (event: MouseEvent) => {
-  if (!isResizing.value) {
-    return
-  }
-  const deltaY = event.clientY - resizeStartY.value
-  panelHeight.value = clampHeight(resizeStartHeight.value + deltaY)
-}
-
-const startResize = (event: MouseEvent) => {
-  isResizing.value = true
-  resizeStartY.value = event.clientY
-  resizeStartHeight.value = panelHeight.value
-  document.body.classList.add('is-resizing-conversation')
-  window.addEventListener('mousemove', resizePanel)
-  window.addEventListener('mouseup', stopResize)
+const cancelStreaming = () => {
+  if (!props.streaming) return
+  emit('cancel')
 }
 
 watch(messageScrollKey, () => {
-  void scrollToBottom()
+  if (autoFollow.value) {
+    if (isJumpingToBottom) {
+      isJumpingToBottom = false
+      clearJumpTimer()
+    }
+    void scrollToBottom('auto')
+  }
 })
 
+watch(
+  () => props.threadId,
+  () => {
+    isJumpingToBottom = false
+    clearJumpTimer()
+    autoFollow.value = true
+    showScrollToBottom.value = false
+    void scrollToBottom('auto')
+  },
+)
+
 onMounted(() => {
-  panelHeight.value = clampHeight(window.innerHeight - 272)
-  void scrollToBottom()
+  void scrollToBottom('auto')
 })
 
 onBeforeUnmount(() => {
-  stopResize()
+  isJumpingToBottom = false
+  clearJumpTimer()
 })
 </script>
 
 <template>
   <section
     v-loading="loading"
-    class="conversation-panel panel"
-    :style="panelStyle"
+    class="conversation-panel sheet"
     :aria-busy="loading"
   >
     <header class="conversation-panel__header">
-      <div>
-        <div class="title-with-info"><h3>{{ t('outline.conversation.title') }}</h3><InfoTip :content="t('outline.conversation.description')" :label="t('outline.conversation.title')" /></div>
+      <div class="conversation-panel__heading">
+        <h2>{{ t('outline.conversation.title') }}</h2>
       </div>
-      <el-tag v-if="loading" type="info" effect="plain" aria-live="polite">
+      <el-tag v-if="loading" type="info" effect="plain" size="small" aria-live="polite">
         {{ t('outline.conversation.loadingSession') }}
       </el-tag>
     </header>
 
-    <el-scrollbar class="conversation-panel__body" always>
-      <div class="conversation-panel__messages">
-        <el-empty
-          v-if="messages.length === 0"
-          :description="
-            loading ? t('outline.conversation.loadingDescription') : t('outline.conversation.empty')
-          "
-        />
-        <div
-          v-for="message in messages"
-          v-else
-          :key="message.id"
-          class="conversation-panel__message"
-          :class="`conversation-panel__message--${message.role}`"
-        >
-          <div class="conversation-panel__bubble">
-            <p>{{ message.content || t('outline.conversation.streaming') }}</p>
-            <el-icon v-if="message.streaming" class="conversation-panel__loading">
-              <Promotion />
-            </el-icon>
+    <div class="conversation-panel__body-wrap">
+      <div
+        ref="scrollContainerRef"
+        class="conversation-panel__body"
+        @scroll.passive="handleScroll"
+        @scrollend="handleScrollEnd"
+      >
+        <div class="conversation-panel__messages">
+          <el-empty
+            v-if="!loading && messages.length === 0"
+            :description="t('outline.conversation.empty')"
+          />
+          <div
+            v-for="message in messages"
+            v-else-if="messages.length > 0"
+            :key="message.id"
+            class="conversation-panel__message"
+            :class="`conversation-panel__message--${message.role}`"
+          >
+            <div class="conversation-panel__bubble">
+              <p>
+                {{
+                  message.content ||
+                  (message.cancelled
+                    ? t('outline.conversation.cancelled')
+                    : message.streaming
+                      ? t('outline.conversation.streaming')
+                      : t('outline.errors.stream'))
+                }}
+              </p>
+              <span v-if="message.cancelled && message.content" class="conversation-panel__cancelled-note">
+                {{ t('outline.conversation.cancelled') }}
+              </span>
+              <el-icon v-if="message.streaming" class="conversation-panel__loading" aria-hidden="true">
+                <Promotion />
+              </el-icon>
+            </div>
           </div>
         </div>
-        <div ref="bottomAnchorRef" class="conversation-panel__bottom-anchor" />
       </div>
-    </el-scrollbar>
+
+      <button
+        v-if="showScrollToBottom"
+        type="button"
+        class="conversation-panel__jump-bottom"
+        :aria-label="t('outline.conversation.scrollToBottom')"
+        @click="jumpToBottom"
+      >
+        <el-icon class="conversation-panel__jump-icon" aria-hidden="true"><ArrowDown /></el-icon>
+        <span>{{ t('outline.conversation.scrollToBottom') }}</span>
+      </button>
+    </div>
 
     <footer class="conversation-panel__composer">
       <el-input
         v-model="draft"
         type="textarea"
-        :rows="4"
+        :rows="3"
         resize="none"
         :disabled="disabled || streaming"
         :placeholder="t('outline.conversation.placeholder')"
+        :aria-label="t('outline.conversation.placeholder')"
         @keydown.enter.exact.prevent="sendMessage"
       />
       <div class="conversation-panel__composer-actions">
-        <el-text v-if="streaming" type="info" role="status">{{ t('outline.conversation.streamingHint') }}</el-text>
-        <InfoTip v-else :content="t('outline.conversation.readyHint')" :label="t('outline.conversation.send')" />
-        <el-button
-          class="ai-gradient-button"
-          type="primary"
-          :icon="Promotion"
-          :loading="streaming"
-          :disabled="!canSend"
-          @click="sendMessage"
+        <span
+          class="conversation-panel__hint"
+          :role="streaming ? 'status' : undefined"
+          :aria-live="streaming ? 'polite' : undefined"
         >
-          {{ t('outline.conversation.send') }}
-        </el-button>
+          {{ streaming ? t('outline.conversation.streamingHint') : t('outline.conversation.readyHint') }}
+        </span>
+        <div class="conversation-panel__buttons">
+          <OutputLanguageSelect
+            v-model="localOutputLanguage"
+            variant="compact"
+            :disabled="disabled || streaming"
+            test-id="outline-output-language"
+          />
+          <el-button
+            v-if="streaming"
+            plain
+            :icon="VideoPause"
+            @click="cancelStreaming"
+          >
+            {{ t('outline.conversation.stop') }}
+          </el-button>
+          <el-button
+            class="ai-gradient-button"
+            type="primary"
+            :icon="Promotion"
+            :loading="streaming"
+            :disabled="!canSend"
+            @click="sendMessage"
+          >
+            {{ t('outline.conversation.send') }}
+          </el-button>
+        </div>
       </div>
     </footer>
-    <div
-      class="conversation-panel__resize-handle"
-      role="separator"
-      aria-orientation="horizontal"
-      @mousedown.prevent="startResize"
-    />
   </section>
 </template>
 
 <style scoped>
 .conversation-panel {
-  position: relative;
   display: flex;
-  min-width: 0;
-  min-height: 620px;
   flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .conversation-panel__header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 22px 24px;
-  border-bottom: 1px solid var(--panel-border);
+  gap: 12px;
+  flex-shrink: 0;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--c-border);
 }
 
-.conversation-panel__header h3,
-.conversation-panel__header p,
-.conversation-panel__bubble p {
-  margin: 0;
-}
-
-.conversation-panel__header h3 {
-  font-size: 18px;
-}
-
-.conversation-panel__header p {
-  margin-top: 6px;
-  color: var(--text-soft);
-}
-
-.conversation-panel__header > div {
+.conversation-panel__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
+}
+
+.conversation-panel__header h2 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.conversation-panel__subtitle {
+  margin: 0;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .conversation-panel__header :deep(.el-tag) {
@@ -229,23 +398,33 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.conversation-panel__body-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+
 .conversation-panel__body {
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .conversation-panel__messages {
   min-height: 100%;
-  padding: 24px;
+  padding: 18px;
 }
 
 .conversation-panel__message {
   display: flex;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
 
-.conversation-panel__bottom-anchor {
-  height: 1px;
+.conversation-panel__message:last-child {
+  margin-bottom: 0;
 }
 
 .conversation-panel__message--user {
@@ -253,85 +432,118 @@ onBeforeUnmount(() => {
 }
 
 .conversation-panel__bubble {
-  max-width: min(620px, 82%);
-  padding: 14px 16px;
-  border-radius: 8px;
-  background: #f1f5ff;
-  color: var(--text-regular);
-  line-height: 1.7;
+  max-width: min(62ch, 86%);
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  line-height: 1.6;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 
+.conversation-panel__bubble p {
+  margin: 0;
+}
+
 .conversation-panel__message--user .conversation-panel__bubble {
-  background: #4f6bff;
-  color: #fff;
+  border-color: var(--c-accent);
+  background: var(--c-accent);
+  color: var(--c-ink-inverse);
+}
+
+.conversation-panel__cancelled-note {
+  display: block;
+  margin-top: 6px;
+  color: var(--c-ink-muted);
+  font-size: 12px;
 }
 
 .conversation-panel__loading {
-  margin-top: 10px;
-  color: var(--brand);
+  margin-top: 8px;
+  color: var(--c-accent-text);
+  font-size: 14px;
+}
+
+.conversation-panel__jump-bottom {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--c-border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface);
+  color: var(--c-ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  box-shadow: var(--shadow-sheet);
+  cursor: pointer;
+}
+
+.conversation-panel__jump-bottom:hover {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+}
+
+.conversation-panel__jump-icon {
+  font-size: 14px;
 }
 
 .conversation-panel__composer {
-  padding: 18px 24px 22px;
-  border-top: 1px solid var(--panel-border);
+  flex-shrink: 0;
+  padding: 14px 18px 16px;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-surface);
 }
 
 .conversation-panel__composer-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-top: 12px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-top: 10px;
 }
 
-.conversation-panel__resize-handle {
-  position: absolute;
-  right: 0;
-  bottom: -8px;
-  left: 0;
-  height: 16px;
-  cursor: ns-resize;
+.conversation-panel__hint {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
-.conversation-panel__resize-handle::after {
-  position: absolute;
-  top: 6px;
-  left: 50%;
-  width: 58px;
-  height: 4px;
-  border-radius: 999px;
-  background: #c8d0dd;
-  content: '';
-  transform: translateX(-50%);
+.conversation-panel__buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 
-:global(body.is-resizing-conversation) {
-  cursor: ns-resize;
-  user-select: none;
+.conversation-panel__buttons :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767.98px) {
   .conversation-panel__header {
-    align-items: stretch;
-    flex-direction: column;
-    padding: 18px;
-  }
-
-  .conversation-panel__header :deep(.el-tag) {
-    max-width: 100%;
-    align-self: flex-start;
+    padding: 12px 14px;
   }
 
   .conversation-panel__messages,
   .conversation-panel__composer {
-    padding-right: 18px;
-    padding-left: 18px;
+    padding-right: 14px;
+    padding-left: 14px;
   }
 
-  .conversation-panel__composer-actions {
-    align-items: flex-start;
+  .conversation-panel__bubble {
+    max-width: 92%;
   }
 }
 </style>

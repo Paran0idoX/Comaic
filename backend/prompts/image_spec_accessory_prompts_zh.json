@@ -1,0 +1,8 @@
+{
+  "accessory_description": "其固定配饰为{description}。整幅画面中每件具名配饰严格只呈现唯一实体，按本镜头描述保留其实际位置与连接关系，不得复制第二件。",
+  "held_chain": "本镜头中当前手持的配饰只出现在手部位置，且仍连接在原本挂链末端。",
+  "empty_chest": "其原本胸前垂挂位置保持完全空出，不得在胸前再画第二件。",
+  "lifted_chest_zh": "当前由一只手托起且挂链仍连接",
+  "lifted_chest_en": "currently lifted by one hand while its chain remains attached",
+  "pocket_watch_negative_tags": "(第二枚怀表:1.7), (多枚怀表:1.7)"
+}

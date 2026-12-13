@@ -6,16 +6,17 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from backend.api.image_generation import router as image_generation_router
-from backend.api.character_reference import router as character_reference_router
-from backend.api.reference_images import router as reference_images_router
 from backend.api.consistency_evaluation import router as consistency_evaluation_router
+from backend.api.image_generation import router as image_generation_router
 from backend.api.image_specs import router as image_specs_router
+from backend.api.jobs import router as jobs_router
+from backend.api.objects import router as objects_router
 from backend.api.outline import router as outline_router
 from backend.api.projects import router as projects_router
+from backend.api.references import router as references_router
 from backend.api.scripts import project_pages_router, router as scripts_router
 from backend.api.settings import router as settings_router
-from backend.api.visual_bible import router as visual_bible_router
+from backend.api.visual_settings import router as visual_settings_router
 from backend.i18n.errors import (
     AppError,
     app_error_from_exception,
@@ -23,13 +24,9 @@ from backend.i18n.errors import (
     log_api_exception,
 )
 from backend.i18n.locale import request_locale
-from backend.models.database import init_db
-from backend.services.task_runtime import start_task_runtime_threads
-from backend.services.consistency_evaluation_runtime import (
-    consistency_evaluation_runtime,
-)
-from backend.services.character_reference_runtime import character_reference_runtime
-from backend.services.reference_prompt_runtime import reference_prompt_runtime
+from backend.config import apply_tracing_env
+from backend.db.session import init_db
+from backend.jobs.runner import get_job_runtime
 
 
 logging.basicConfig(
@@ -41,21 +38,18 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """应用启动时初始化数据库，并启动长任务心跳与僵尸扫描线程。"""
+    """应用启动时初始化数据库，并启停统一后台 Job 框架。"""
 
+    apply_tracing_env()
     logger.info("Initializing database")
     init_db()
     logger.info("Database ready")
-    task_runtime = start_task_runtime_threads()
-    consistency_evaluation_runtime.start()
-    character_reference_runtime.start()
+    job_runtime = get_job_runtime()
+    job_runtime.start()
     try:
         yield
     finally:
-        reference_prompt_runtime.stop()
-        character_reference_runtime.stop()
-        consistency_evaluation_runtime.stop()
-        task_runtime.stop()
+        job_runtime.stop()
 
 
 app = FastAPI(title="comaic backend", lifespan=lifespan)
@@ -86,11 +80,12 @@ app.include_router(scripts_router)
 app.include_router(project_pages_router)
 app.include_router(image_specs_router)
 app.include_router(image_generation_router)
-app.include_router(character_reference_router)
-app.include_router(reference_images_router)
+app.include_router(references_router)
 app.include_router(consistency_evaluation_router)
 app.include_router(settings_router)
-app.include_router(visual_bible_router)
+app.include_router(visual_settings_router)
+app.include_router(objects_router)
+app.include_router(jobs_router)
 
 
 @app.exception_handler(RequestValidationError)

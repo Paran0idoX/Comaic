@@ -9,14 +9,14 @@ from pydantic import ValidationError
 from backend.agents.reference_visual_agent import ReferenceVisualAgent
 from backend.models.enums import ImagePromptType, VisualAssetRole
 from backend.models.reference_visual import FixedSceneVisualExtraction, ReferenceVisualExtraction
-from backend.services.reference_visual_profile_service import validate_data, validate_extraction
-from backend.services.reference_visual_prompt_compiler import ReferenceVisualPromptCompiler
+from backend.services.references.profiles import validate_data, validate_extraction
+from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.tests.reference_visual_fakes import fact, profile
 
 
 @pytest.fixture
 def scene_source():
-    return {"kind": "scene_subject", "owner_id": 1, "scene_definition_version": 2,
+    return {"kind": "scene_subject", "owner_id": 1,
             "fields": {"description": "木制桌面有固定刻痕；天花板为日光灯管支架。",
                        "negative_constraints": "禁止固化时段、天气、光照和氛围；禁止包含任何角色；不得增加现代显示屏。"},
             "bindings": {}}
@@ -42,7 +42,7 @@ def test_fixed_details_and_real_exclusions_compile_without_page_conditions(scene
     """灯具与旧刻痕保留，定义范围说明不进入任何正负 Prompt。"""
     result = FixedSceneVisualExtraction.model_validate(scene_output())
     validate_extraction(result, [scene_source])
-    pair = ReferenceVisualPromptCompiler().compile(
+    pair = ReferencePromptCompiler().compile(
         profiles=[profile("scene_subject", result.profiles[0].data.model_dump(mode="json")["facts"], human=False)],
         roles=[VisualAssetRole.SCENE_MASTER], prompt_type=prompt_type)["scene_master"]
     assert "Carved marks" in pair["positive"]
@@ -116,13 +116,9 @@ def test_fixed_scene_agent_uses_restricted_schema_and_corrects_failed_output(sce
     validate_extraction(result, [scene_source])
 
 
-@pytest.mark.parametrize("version", [None, 1])
-def test_scene_definition_version_does_not_relax_extraction_schema(scene_source, monkeypatch, version):
+def test_fixed_scene_extraction_always_uses_restricted_schema(scene_source, monkeypatch):
     import backend.agents.reference_visual_agent as module
     source = deepcopy(scene_source)
-    source.pop("scene_definition_version")
-    if version is not None:
-        source["scene_definition_version"] = version
     output = scene_output()
     schemas = []
 
