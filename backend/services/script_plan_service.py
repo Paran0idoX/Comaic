@@ -52,10 +52,7 @@ SECTION_CHARACTER_FIELDS = (
     "current_hairstyle",
     "current_clothing",
     "current_accessories",
-    "current_state",
-    "emotion",
     "temporary_changes",
-    "negative_constraints",
 )
 
 
@@ -234,7 +231,6 @@ class ScriptPlanService:
                     )
                     if part
                 ),
-                "negative_constraints": scene.negative_constraints,
             }
             for scene in visual_repo.list_scenes(project_id=script.project_id)
         ]
@@ -342,7 +338,6 @@ class ScriptPlanService:
                     landmarks=self._split_text_items(raw_scene["environment_details"]),
                     spatial_relations={},
                     camera_presets=[],
-                    negative_constraints=raw_scene["negative_constraints"],
                     source=EntitySource.AI,
                     status=ApprovalStatus.DRAFT,
                     commit=False,
@@ -372,10 +367,7 @@ class ScriptPlanService:
                         "current_hairstyle": char["current_hairstyle"],
                         "current_clothing": char["current_clothing"],
                         "current_accessories": char["current_accessories"],
-                        "current_state": char["current_state"],
-                        "emotion": char["emotion"],
                         "temporary_changes": char["temporary_changes"],
-                        "negative_constraints": char["negative_constraints"],
                     }
                 )
             page_plans = [
@@ -525,10 +517,7 @@ class ScriptPlanService:
                         item.current_hairstyle,
                         item.current_clothing,
                         item.current_accessories,
-                        item.current_state,
-                        item.emotion,
                         item.temporary_changes,
-                        item.negative_constraints,
                     )
                     for item in sec.characters
                 ),
@@ -631,10 +620,7 @@ class ScriptPlanService:
                         item.current_hairstyle,
                         item.current_clothing,
                         item.current_accessories,
-                        item.current_state,
-                        item.emotion,
                         item.temporary_changes,
-                        item.negative_constraints,
                     )
                     for item in section_char_map.values()
                 ),
@@ -688,7 +674,7 @@ class ScriptPlanService:
                         page.visual_characters = [
                             char_map[cid] for cid in old_char_ids if cid in char_map
                         ]
-                    if plan_modified and bool((page.summary or "").strip()):
+                    if plan_modified and bool((page.visual_description or "").strip()):
                         page.plan_version = int(page.plan_version or 1) + 1
 
         self.repository.session.flush()
@@ -891,7 +877,6 @@ class ScriptPlanService:
             "role": character.role,
             "background": character.background,
             "appearance": character.appearance,
-            "negative_constraints": character.negative_constraints,
             "default_hairstyle": character.default_hairstyle,
             "default_clothing": character.default_clothing,
             "default_accessories": character.default_accessories,
@@ -907,7 +892,6 @@ class ScriptPlanService:
             "location_type": str(raw_scene.get("location_type", "")).strip(),
             "environment_details": str(raw_scene.get("environment_details", "")).strip(),
             "color_palette": str(raw_scene.get("color_palette", "")).strip(),
-            "negative_constraints": str(raw_scene.get("negative_constraints", "")).strip(),
         }
         for field_name in ("scene_key", "name", "environment_details"):
             if not payload[field_name]:
@@ -923,10 +907,7 @@ class ScriptPlanService:
             "current_hairstyle": str(raw_character.get("current_hairstyle", "")).strip(),
             "current_clothing": str(raw_character.get("current_clothing", "")).strip(),
             "current_accessories": str(raw_character.get("current_accessories", "")).strip(),
-            "current_state": str(raw_character.get("current_state", "")).strip(),
-            "emotion": str(raw_character.get("emotion", "")).strip(),
             "temporary_changes": str(raw_character.get("temporary_changes", "")).strip() or "无",
-            "negative_constraints": str(raw_character.get("negative_constraints", "")).strip(),
         }
         for field_name in ("character_key", "name", "section_role"):
             if not payload[field_name]:
@@ -1049,7 +1030,6 @@ class ScriptPlanService:
             "location_type",
             "environment_details",
             "color_palette",
-            "negative_constraints",
         )
         for section in sections:
             section_keys: set[str] = set()

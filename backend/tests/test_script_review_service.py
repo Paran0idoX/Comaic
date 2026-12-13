@@ -147,12 +147,9 @@ def _seed_review_task(
             plan_version=1,
             script_plan_version=1,
             status=ComicPageStatus.SCRIPT_READY,
-            summary=f"page {page_no} summary",
-            characters=chars_text,
-            clothing="日常装",
-            scene="房间",
+            visual_description=f"page {page_no} visual: {chars_text} 穿日常装站在房间中",
             composition="中景",
-            character_action="站立",
+            temporary_state="",
             dialogue="无",
             scene_conditions={
                 "time_of_day": "day",
@@ -256,8 +253,8 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(
     assert refreshed[42].script_review_status == PageScriptReviewStatus.FAILED
     assert "keep the watch attached" in (refreshed[42].script_review_error or "")
     assert refreshed[43].script_review_status == PageScriptReviewStatus.PASSED
-    assert refreshed[41].summary == "page 41 summary"
-    assert refreshed[42].summary == "page 42 summary"
+    assert refreshed[41].visual_description == "page 41 visual: 主角 穿日常装站在房间中"
+    assert refreshed[42].visual_description == "page 42 visual: 主角 穿日常装站在房间中"
 
     final_status = [e for e in events if e.type == "status"][-1]
     assert final_status.data["result"]["script_id"] == script.id

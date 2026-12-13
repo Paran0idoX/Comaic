@@ -21,73 +21,45 @@ class NormalizedBox(BaseModel):
         return self
 
 
-class CameraPlan(BaseModel):
-    shot_type: str
-    angle: str
-    azimuth: float | None = None
-    elevation: float | None = None
-    lens_mm: float | None = Field(default=None, gt=0)
-    camera_height: str = ""
-    depth_of_field: str = ""
-
-
 class SubjectShotPlan(BaseModel):
+    """单个出场角色在当前镜头中的参考选图元数据。"""
+
     character_key: str
-    action: str = Field(description="本页选定瞬间正在发生的可见动作，可有动势；不能串联先后动作或动作前后的状态。")
-    pose: str = Field(description="与 action 同一瞬间的身体姿态、接触点和持物关系。")
-    expression: str = Field(description="与 action 同一瞬间的表情，不描述先后变化。")
-    visible_state: str = Field(
-        default="",
-        description="仅此页脚本明确、在当前镜头可见的人物或衣物临时状态，如湿污、破损、受伤或卷袖；不复述固定外貌和基础造型，不从前页推演。没有变化时为空。",
-    )
-    gaze: str = Field(default="", description="选定瞬间的视线方向或目标，不描述视线转移过程。")
-    orientation: str = ""
-    region: NormalizedBox
-    depth_order: int = Field(ge=0)
-    control_requirements: list[str] = Field(default_factory=list)
     reference_view: SubjectReferenceView = SubjectReferenceView.UNKNOWN
     reference_framing: SubjectReferenceFraming = SubjectReferenceFraming.UNKNOWN
+    depth_order: int = Field(ge=0)
     visible_prop_keys: list[str] = Field(
         default_factory=list,
-        description="该人物处实际可见且属于输入 prop_catalog 的物品 key；每个 key 在全部 subject/scene 中最多出现一次。目录外物品只用 action/pose 描述。",
+        description="该人物处实际可见且属于输入 prop_catalog 的物品 key；每个 key 在全部 subject/scene 中最多出现一次。目录外物品只写在 positive_prompt 中。",
     )
+    region: NormalizedBox | None = None
 
 
 class SceneShotPlan(BaseModel):
-    framing_notes: str = Field(
-        description="本页当前瞬间完整的可见环境描述：固定场景提供空间布局、地标与材质，本页 scene_conditions 提供时段、天气、光照与氛围，脚本提供普通剧情物的当前位置与容器遮挡；不列出隐藏目录物，不照搬参考图的环境条件。这是最终 Prompt 的场景描述来源。",
-    )
-    focal_point: str
-    negative_space: str = ""
-    control_requirements: list[str] = Field(default_factory=list)
+    """当前镜头的场景背景可见性与目录物品归属。"""
+
+    background_visible: bool = True
     visible_prop_keys: list[str] = Field(
         default_factory=list,
-        description="场景中实际可见且属于输入 prop_catalog 的物品 key；每个 key 在全部 subject/scene 中最多出现一次。目录外物品只用 framing_notes 描述。",
+        description="场景中实际可见且属于输入 prop_catalog 的物品 key；每个 key 在全部 subject/scene 中最多出现一次。目录外物品只写在 positive_prompt 中。",
     )
-    background_visible: bool = True
-
-
-class PromptLanguageResponse(BaseModel):
-    """一次转换四个组件，三种 Prompt 共用同一译文。"""
-
-    tag_text: str = Field(min_length=1)
-    natural_language_text: str = Field(min_length=1)
-    negative_tag_text: str = Field(min_length=1)
-    negative_natural_language_text: str = Field(min_length=1)
 
 
 class ShotPlanResponse(BaseModel):
-    """ShotPlanner 的模型无关结构化输出。"""
+    """ShotPlanner 单次调用的结构化输出：参考选图元数据与目标格式正向 Prompt。"""
 
-    camera: CameraPlan
     subjects: list[SubjectShotPlan] = Field(default_factory=list)
     scene: SceneShotPlan
-    render_text: bool = False
+    positive_prompt: str = Field(
+        min_length=1,
+        description="按目标 prompt_type 和输出语言直接生成的完整生图正向提示词，不包含负向词、对白文字、气泡或分镜框。",
+    )
+    control_requirements: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def reject_model_drawn_text(self):
-        if self.render_text:
-            raise ValueError("P0 shot plans must set render_text=false")
+    def validate_response(self):
+        if not self.positive_prompt.strip():
+            raise ValueError("shot plan positive_prompt cannot be empty")
         keys = [subject.character_key for subject in self.subjects]
         if len(keys) != len(set(keys)):
             raise ValueError("shot plan contains duplicate character_key")

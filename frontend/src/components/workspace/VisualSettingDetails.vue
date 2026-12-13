@@ -21,7 +21,6 @@ const fields = computed(() => {
       ['patterns', item.patterns],
       ['accessories', item.accessories],
       ['triggerTokens', item.trigger_tokens],
-      ['negativeConstraints', item.negative_constraints],
     ]
   }
   const item = props.value as ProjectScene
@@ -32,7 +31,6 @@ const fields = computed(() => {
     ['landmarks', item.landmarks],
     ['spatialRelations', item.spatial_relations],
     ['cameraPresets', item.camera_presets],
-    ['negativeConstraints', item.negative_constraints],
   ]
 })
 

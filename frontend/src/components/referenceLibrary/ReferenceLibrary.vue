@@ -17,6 +17,11 @@ import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import { apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
+import {
+  listImageSpecPresets,
+  renderNegativePresetForPromptType,
+  type ImageSpecPreset,
+} from '@/api/imageSpecs'
 import type { BackgroundJob } from '@/api/jobs'
 import type { AIOutputLanguageOverride } from '@/api/settings'
 import {
@@ -27,7 +32,6 @@ import {
   listReferenceCategories,
   listReferenceTasks,
   previewReferencePrompts,
-  visualProfileRefs,
   type ReferenceCategory,
   type ReferenceCategoryDefinition,
   type ReferenceImage,
@@ -35,7 +39,6 @@ import {
   type ReferenceRole,
   type ReferenceSize,
   type ReferenceTask,
-  type VisualProfile,
 } from '@/api/references'
 import {
   createProjectProp,
@@ -81,7 +84,6 @@ import {
 } from './referenceLibrary'
 import ReferenceBatchGenerator from './ReferenceBatchGenerator.vue'
 import ReferenceQuickPicker from './ReferenceQuickPicker.vue'
-import VisualProfileEditor from './VisualProfileEditor.vue'
 
 const props = defineProps<{
   projectId: number | null
@@ -145,6 +147,7 @@ const batchContext = ref<{
   assets: VisualAsset[]
   outfits: OutfitVariant[]
   currentCharacters: Array<{ character_id: number; outfit_variant_id: number | null }>
+  negativePresets: ImageSpecPreset[]
   taskUpdates: ReferenceTask[]
 } | null>(null)
 const subjectDialog = ref(false)
@@ -162,11 +165,9 @@ const fileInputKey = ref(0)
 const uploadFileInputId = 'reference-upload-file-input'
 const selectedFiles = ref<File[]>([])
 const promptBaseline = ref('')
-const visualProfiles = ref<VisualProfile[]>([])
 const previewReady = ref(false)
-const visualDirty = ref(false)
-const visualBusy = ref(false)
-const profileRebuilt = ref(false)
+const negativePresets = ref<ImageSpecPreset[]>([])
+const negativePromptEdited = ref(false)
 const editedSubjectId = ref<number | null>(null)
 const inputContextScriptId = ref<number | null>(null)
 let loadSequence = 0
@@ -180,7 +181,6 @@ const subjectForm = reactive({
   entity_type: 'scene' as 'scene' | 'prop',
   name: '',
   description: '',
-  negative_constraints: '',
 })
 const uploadForm = reactive({
   role: 'identity_face' as ReferenceRole,
@@ -198,7 +198,9 @@ const generateForm = reactive({
   sizes: {} as Partial<Record<ReferenceRole, ReferenceSize>>,
   source_mode: 'auto' as 'auto' | 'none' | 'manual',
   source_asset_ids: [] as number[],
-  prompts: {} as Partial<Record<ReferenceRole, { positive: string; negative: string }>>,
+  prompts: {} as Partial<Record<ReferenceRole, string>>,
+  negative_prompt_preset_id: null as number | null,
+  negative_prompt: '',
 })
 
 const owners = computed<ReferenceOwner[]>(() => {
@@ -211,7 +213,6 @@ const owners = computed<ReferenceOwner[]>(() => {
       sceneId: null,
       propId: null,
       description: '',
-      negativeConstraints: '',
     }))
   }
   if (category.value === 'scene') {
@@ -225,7 +226,6 @@ const owners = computed<ReferenceOwner[]>(() => {
         sceneId: scene.id,
         propId: null,
         description: scene.environment_details,
-        negativeConstraints: scene.negative_constraints,
       }))
   }
   return props.propsList
@@ -238,7 +238,6 @@ const owners = computed<ReferenceOwner[]>(() => {
       sceneId: null,
       propId: prop.id,
       description: prop.description,
-      negativeConstraints: prop.negative_constraints,
     }))
 })
 const selectedOwner = computed(
@@ -430,13 +429,11 @@ const withinCapacity = computed(
 const promptsReady = computed(
   () =>
     generateForm.roles.length > 0 &&
-    generateForm.roles.every((role) => Boolean(generateForm.prompts[role]?.positive.trim())),
+    generateForm.roles.every((role) => Boolean((generateForm.prompts[role] || '').trim())),
 )
 const canSubmit = computed(
   () =>
     previewReady.value &&
-    !visualDirty.value &&
-    !visualBusy.value &&
     editorOwner.value !== null &&
     generateForm.tool_preset_id !== null &&
     promptsReady.value &&
@@ -491,6 +488,46 @@ const recompileSpecsLocation = computed<RouteLocationRaw>(() => ({
     script_id: props.scriptId !== null ? String(props.scriptId) : undefined,
   },
 }))
+
+const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => ({
+  path: '/settings',
+  query: { tab: 'image-tools', return_to: route.fullPath },
+}))
+
+const loadNegativePresets = async () => {
+  try {
+    negativePresets.value = await listImageSpecPresets('negative_prompt')
+    if (generateDialog.value && !negativePromptEdited.value) {
+      if (
+        generateForm.negative_prompt_preset_id === null ||
+        !negativePresets.value.some((item) => item.id === generateForm.negative_prompt_preset_id)
+      ) {
+        const defaultNegative =
+          negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
+        generateForm.negative_prompt_preset_id = defaultNegative?.id ?? null
+      }
+      syncGenerateNegativePromptFromPreset(false)
+    }
+  } catch {
+    negativePresets.value = []
+  }
+}
+
+const syncGenerateNegativePromptFromPreset = (force = false) => {
+  if (!force && negativePromptEdited.value) return
+  const preset =
+    negativePresets.value.find((item) => item.id === generateForm.negative_prompt_preset_id) ??
+    null
+  generateForm.negative_prompt = renderNegativePresetForPromptType(
+    preset,
+    selectedTool.value?.prompt_type,
+  )
+}
+
+const handleNegativePresetChange = () => {
+  negativePromptEdited.value = false
+  syncGenerateNegativePromptFromPreset(true)
+}
 
 const approvedCountByOwnerKey = computed(() => {
   const counts = new Map<string, number>()
@@ -899,6 +936,7 @@ const refresh = async () => {
           ['pending', 'running'].includes(task.status) ||
           jobsStore.getActiveJobForTarget('reference_generation_task', task.id) !== null,
       )
+      .sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running'))
       .forEach((task) =>
         watchTask(
           task,
@@ -1039,7 +1077,6 @@ const openSubjectEditor = (edit = false) => {
       entity_type: 'scene',
       name: scene?.name ?? '',
       description: scene?.environment_details ?? '',
-      negative_constraints: scene?.negative_constraints ?? '',
     })
   } else {
     const prop = edit
@@ -1050,7 +1087,6 @@ const openSubjectEditor = (edit = false) => {
       entity_type: 'prop',
       name: prop?.name ?? '',
       description: prop?.description ?? '',
-      negative_constraints: prop?.negative_constraints ?? '',
     })
   }
   subjectDialog.value = true
@@ -1068,12 +1104,10 @@ const saveSubject = async () => {
           ? await createProjectScene(projectId, {
               name: subjectForm.name.trim(),
               environment_details: subjectForm.description,
-              negative_constraints: subjectForm.negative_constraints,
             })
           : await updateProjectScene(editedSubjectId.value, {
               name: subjectForm.name.trim(),
               environment_details: subjectForm.description,
-              negative_constraints: subjectForm.negative_constraints,
             })
       createdId = result.id
     } else {
@@ -1082,12 +1116,10 @@ const saveSubject = async () => {
           ? await createProjectProp(projectId, {
               name: subjectForm.name.trim(),
               description: subjectForm.description,
-              negative_constraints: subjectForm.negative_constraints,
             })
           : await updateProjectProp(editedSubjectId.value, {
               name: subjectForm.name.trim(),
               description: subjectForm.description,
-              negative_constraints: subjectForm.negative_constraints,
             })
       createdId = result.id
     }
@@ -1283,16 +1315,14 @@ const refreshPrompts = async (confirmReplacement = true, force = false) => {
   try {
     const result = await previewReferencePrompts(projectId, {
       ...payload,
-      refresh_visual_profiles: force,
+      refresh_prompts: force,
     })
     if (token !== promptSequence || !generateDialog.value || projectId !== editorProjectId.value) {
       return
     }
     generateForm.prompts = result.prompts
     promptBaseline.value = JSON.stringify(result.prompts)
-    visualProfiles.value = result.visual_profiles || []
-    previewReady.value = visualProfiles.value.length > 0
-    profileRebuilt.value = result.warnings?.includes('reference.profile_rebuilt') || false
+    previewReady.value = payload.roles.every((role) => Boolean((result.prompts[role] || '').trim()))
   } catch (error) {
     if (token === promptSequence) {
       ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.prompt')))
@@ -1300,27 +1330,6 @@ const refreshPrompts = async (confirmReplacement = true, force = false) => {
   } finally {
     if (token === promptSequence) promptLoading.value = false
   }
-}
-
-const reextractProfiles = async () => {
-  if (visualDirty.value || visualBusy.value || promptLoading.value) return
-  try {
-    await ElMessageBox.confirm(
-      t('referenceLibrary.visual.reextractConfirm'),
-      t('referenceLibrary.visual.reextract'),
-      { type: 'warning' },
-    )
-  } catch {
-    return
-  }
-  await refreshPrompts(true, true)
-}
-
-const profileUpdated = async (profiles: VisualProfile[]) => {
-  visualProfiles.value = profiles
-  visualDirty.value = false
-  previewReady.value = false
-  await refreshPrompts(false)
 }
 
 const openGenerator = (role: ReferenceRole) => {
@@ -1334,6 +1343,8 @@ const openGenerator = (role: ReferenceRole) => {
   editorSceneScopeOptions.value = [...sceneScopeOptions.value]
   generateForm.scene_scope = selectedSceneScope.value
   const sizedTools = props.tools.filter(supportsSize)
+  const defaultNegative =
+    negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
   Object.assign(generateForm, {
     tool_preset_id:
       sizedTools.find((tool) => tool.is_default)?.id ??
@@ -1348,15 +1359,16 @@ const openGenerator = (role: ReferenceRole) => {
     source_mode: 'auto',
     source_asset_ids: [],
     prompts: {},
+    negative_prompt_preset_id: defaultNegative?.id ?? null,
+    negative_prompt: '',
   })
   generateForm.canvas_asset_id = null
   const outfitId = defaultOutfitId(editorOwner.value)
   generateForm.outfit_variant_id = role === 'identity_face' ? null : outfitId
   promptBaseline.value = ''
-  visualProfiles.value = []
   previewReady.value = false
-  visualDirty.value = false
-  visualBusy.value = false
+  negativePromptEdited.value = false
+  syncGenerateNegativePromptFromPreset(true)
   generateDialog.value = true
   void refreshPrompts(false)
 }
@@ -1365,7 +1377,7 @@ const configurationChanged = () => {
   promptSequence += 1
   promptLoading.value = false
   previewReady.value = false
-  if (visualDirty.value || visualBusy.value) return
+  syncGenerateNegativePromptFromPreset(false)
   if (!promptBaseline.value || JSON.stringify(generateForm.prompts) === promptBaseline.value) {
     void refreshPrompts(false)
   }
@@ -1389,10 +1401,11 @@ const submitGeneration = async () => {
     const { job, task } = await createReferenceTask(projectId, {
       ...payload,
       candidate_count: generateForm.candidate_count,
-      visual_profile_refs: visualProfileRefs(visualProfiles.value),
       prompts: Object.fromEntries(
-        generateForm.roles.map((role) => [role, { ...generateForm.prompts[role]! }]),
+        generateForm.roles.map((role) => [role, generateForm.prompts[role] || '']),
       ),
+      negative_prompt: generateForm.negative_prompt,
+      negative_prompt_preset_id: generateForm.negative_prompt_preset_id,
     })
     jobsStore.upsertJob(job)
     receiveTask(task, inputContextScriptId.value)
@@ -1426,6 +1439,7 @@ const openBatchGenerator = () => {
       assets: props.assets,
       outfits: props.outfits,
       currentCharacters: props.currentCharacters || [],
+      negativePresets: negativePresets.value,
       taskUpdates: [],
     }),
   )
@@ -1736,6 +1750,7 @@ const handleWindowFocus = () => {
 }
 
 onMounted(() => {
+  void loadNegativePresets()
   if (typeof window !== 'undefined') window.addEventListener('focus', handleWindowFocus)
 })
 onBeforeUnmount(() => {
@@ -1908,13 +1923,10 @@ onBeforeUnmount(() => {
 
     <template v-else-if="selectedOwner">
       <p
-        v-if="category !== 'character' && (selectedOwner.description || selectedOwner.negativeConstraints)"
+        v-if="category !== 'character' && selectedOwner.description"
         class="owner-summary"
       >
-        <span v-if="selectedOwner.description">{{ selectedOwner.description }}</span>
-        <span v-if="selectedOwner.negativeConstraints">
-          {{ t('referenceLibrary.constraints') }}{{ colonSeparator }}{{ selectedOwner.negativeConstraints }}
-        </span>
+        <span>{{ selectedOwner.description }}</span>
       </p>
 
       <!-- 4 视角（或场景/道具）槽位卡片：直接内嵌已确认参考图缩略图 -->
@@ -2176,9 +2188,6 @@ onBeforeUnmount(() => {
             </span>
           </template>
           <el-input v-model="subjectForm.description" type="textarea" :rows="4" />
-        </el-form-item>
-        <el-form-item :label="t('referenceLibrary.constraints')">
-          <el-input v-model="subjectForm.negative_constraints" type="textarea" :rows="3" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -2542,23 +2551,14 @@ onBeforeUnmount(() => {
             <div class="prompt-heading__actions">
               <el-button
                 size="small"
-                :disabled="visualDirty || visualBusy || promptLoading || submitting || !visualProfiles.length"
-                @click="reextractProfiles"
-              >
-                {{ t('referenceLibrary.visual.reextract') }}
-              </el-button>
-              <el-button
-                size="small"
                 :icon="Refresh"
                 :loading="promptLoading"
                 :disabled="
-                  visualDirty ||
-                  visualBusy ||
                   submitting ||
                   generateForm.roles.length === 0 ||
                   generateForm.tool_preset_id === null
                 "
-                @click="refreshPrompts()"
+                @click="refreshPrompts(true, true)"
               >
                 {{ t('referenceLibrary.refreshPrompts') }}
               </el-button>
@@ -2570,23 +2570,7 @@ onBeforeUnmount(() => {
             class="gen-dialog-alert"
             type="warning"
             :closable="false"
-            :title="t('referenceLibrary.visual.notReady')"
-          />
-          <el-alert
-            v-if="profileRebuilt"
-            class="gen-dialog-alert"
-            type="info"
-            :closable="false"
-            :title="t('referenceLibrary.visual.rebuilt')"
-          />
-
-          <VisualProfileEditor
-            :profiles="visualProfiles"
-            :disabled="promptLoading || submitting"
-            :confirm-replacement="confirmPromptReplacement"
-            @updated="profileUpdated"
-            @dirty="visualDirty = $event"
-            @busy="visualBusy = $event"
+            :title="t('referenceLibrary.promptsNotReady')"
           />
 
           <div v-loading="promptLoading" class="gen-dialog-prompt-tabs">
@@ -2594,34 +2578,47 @@ onBeforeUnmount(() => {
               <el-tab-pane v-for="role in generateForm.roles" :key="role" :label="roleLabel(role)">
                 <el-form-item :label="t('imageSpecs.positivePrompt')">
                   <el-input
-                    :model-value="generateForm.prompts[role]?.positive || ''"
+                    :model-value="generateForm.prompts[role] || ''"
                     type="textarea"
-                    :rows="5"
-                    @update:model-value="
-                      generateForm.prompts[role] = {
-                        positive: $event,
-                        negative: generateForm.prompts[role]?.negative || '',
-                      }
-                    "
+                    :rows="6"
+                    @update:model-value="generateForm.prompts[role] = $event"
                   />
                 </el-form-item>
-                <el-collapse>
-                  <el-collapse-item :title="t('imageSpecs.negativePromptTitle')" :name="role">
-                    <el-input
-                      :model-value="generateForm.prompts[role]?.negative || ''"
-                      type="textarea"
-                      :rows="3"
-                      @update:model-value="
-                        generateForm.prompts[role] = {
-                          positive: generateForm.prompts[role]?.positive || '',
-                          negative: $event,
-                        }
-                      "
-                    />
-                  </el-collapse-item>
-                </el-collapse>
               </el-tab-pane>
             </el-tabs>
+          </div>
+
+          <div class="gen-dialog-negative">
+            <div class="gen-dialog-negative__header">
+              <span>{{ t('negativePresets.runNegativeLabel') }}</span>
+              <router-link :to="settingsNegativePresetsLocation" class="gen-dialog-negative__link">
+                {{ t('negativePresets.manageLink') }}
+              </router-link>
+            </div>
+            <el-select
+              v-if="negativePresets.length > 0"
+              v-model="generateForm.negative_prompt_preset_id"
+              size="small"
+              clearable
+              :value-on-clear="null"
+              :placeholder="t('negativePresets.selectPresetPlaceholder')"
+              @change="handleNegativePresetChange"
+            >
+              <el-option
+                v-for="preset in negativePresets"
+                :key="preset.id"
+                :value="preset.id"
+                :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+              />
+            </el-select>
+            <el-input
+              v-model="generateForm.negative_prompt"
+              type="textarea"
+              :rows="3"
+              :placeholder="t('negativePresets.runNegativePlaceholder')"
+              @input="negativePromptEdited = true"
+            />
+            <p class="help">{{ t('negativePresets.runNegativeHint') }}</p>
           </div>
         </div>
       </el-form>
@@ -3039,14 +3036,33 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
-.historical-materials {
-  margin-top: 20px;
+.gen-dialog-negative {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--c-border);
 }
 
-.historical-materials p {
-  margin: 0 0 12px;
-  color: var(--c-ink-muted);
+.gen-dialog-negative__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 13px;
+  font-weight: 600;
+  color: var(--c-ink-primary);
+}
+
+.gen-dialog-negative__link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-accent-text);
+}
+
+.gen-dialog-negative__link:hover {
+  text-decoration: underline;
 }
 
 .help {

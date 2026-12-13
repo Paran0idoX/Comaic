@@ -106,7 +106,6 @@ const outfitForm = reactive({
   patterns: '',
   accessories: '',
   trigger_tokens: '',
-  negative_constraints: '',
 })
 
 // 固定场景创建/编辑弹窗
@@ -120,7 +119,6 @@ const sceneForm = reactive({
   landmarks: '',
   spatial_relations: '{}',
   camera_presets: '[]',
-  negative_constraints: '',
 })
 
 // 固定物品创建/编辑弹窗
@@ -129,7 +127,6 @@ const editingPropId = ref<number | null>(null)
 const propForm = reactive({
   name: '',
   description: '',
-  negative_constraints: '',
 })
 
 // 详情查看抽屉
@@ -312,7 +309,6 @@ const openCreateOutfit = (
   outfitForm.patterns = copyFrom ? formatArrayText(copyFrom.patterns) : ''
   outfitForm.accessories = copyFrom ? formatArrayText(copyFrom.accessories) : ''
   outfitForm.trigger_tokens = copyFrom ? formatArrayText(copyFrom.trigger_tokens) : ''
-  outfitForm.negative_constraints = copyFrom?.negative_constraints ?? ''
   outfitDialogVisible.value = true
 }
 
@@ -347,7 +343,6 @@ const submitOutfit = async () => {
       patterns: splitCommaValues(outfitForm.patterns),
       accessories: splitCommaValues(outfitForm.accessories),
       trigger_tokens: splitCommaValues(outfitForm.trigger_tokens),
-      negative_constraints: outfitForm.negative_constraints.trim(),
       ...(outfitApplyTarget.value ? { apply_to: outfitApplyTarget.value } : {}),
     })
     outfitDialogVisible.value = false
@@ -434,7 +429,6 @@ const openSceneDialog = (scene?: ProjectScene) => {
   sceneForm.landmarks = scene ? formatArrayText(scene.landmarks) : ''
   sceneForm.spatial_relations = scene ? JSON.stringify(scene.spatial_relations ?? {}, null, 2) : '{}'
   sceneForm.camera_presets = scene ? JSON.stringify(scene.camera_presets ?? [], null, 2) : '[]'
-  sceneForm.negative_constraints = scene?.negative_constraints ?? ''
   sceneDialogVisible.value = true
 }
 
@@ -460,7 +454,6 @@ const submitScene = async () => {
       landmarks: splitCommaValues(sceneForm.landmarks),
       spatial_relations: spatialRelations,
       camera_presets: cameraPresets,
-      negative_constraints: sceneForm.negative_constraints.trim(),
     }
     if (editingSceneId.value === null) {
       await createProjectScene(projectId, payload)
@@ -510,7 +503,6 @@ const openPropDialog = (prop?: ProjectProp) => {
   editingPropId.value = prop?.id ?? null
   propForm.name = prop?.name ?? ''
   propForm.description = prop?.description ?? ''
-  propForm.negative_constraints = prop?.negative_constraints ?? ''
   propDialogVisible.value = true
 }
 
@@ -522,7 +514,6 @@ const submitProp = async () => {
     const payload = {
       name: propForm.name.trim(),
       description: propForm.description.trim(),
-      negative_constraints: propForm.negative_constraints.trim(),
     }
     if (editingPropId.value === null) {
       await createProjectProp(projectId, payload)
@@ -1078,9 +1069,6 @@ watch(
         <el-form-item :label="t('visualSettings.details.accessories')">
           <el-input v-model="outfitForm.accessories" />
         </el-form-item>
-        <el-form-item :label="t('visualSettings.details.negativeConstraints')">
-          <el-input v-model="outfitForm.negative_constraints" type="textarea" :rows="2" />
-        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="outfitDialogVisible = false">{{ t('projects.cancel') }}</el-button>
@@ -1118,9 +1106,6 @@ watch(
         <el-form-item :label="t('visualSettings.details.landmarks')">
           <el-input v-model="sceneForm.landmarks" />
         </el-form-item>
-        <el-form-item :label="t('visualSettings.details.negativeConstraints')">
-          <el-input v-model="sceneForm.negative_constraints" type="textarea" :rows="2" />
-        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="sceneDialogVisible = false">{{ t('projects.cancel') }}</el-button>
@@ -1148,9 +1133,6 @@ watch(
         </el-form-item>
         <el-form-item :label="t('visualSettings.props.description')">
           <el-input v-model="propForm.description" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item :label="t('visualSettings.details.negativeConstraints')">
-          <el-input v-model="propForm.negative_constraints" type="textarea" :rows="2" />
         </el-form-item>
       </el-form>
       <template #footer>

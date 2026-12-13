@@ -41,6 +41,7 @@ from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
+from backend.services.negative_prompt_resolver import resolve_unified_negative_prompt
 from backend.services.renderer_backends import ComfyUIBackend, RendererSubmission, backend_for_preset
 from backend.services.reference_inputs import prepare_renderer_spec, validate_renderer_spec, frozen_preset
 from backend.services.reference_render_size import supports_reference_size
@@ -244,6 +245,8 @@ class ImageGenerationService:
         page_ids: list[int] | None = None,
         width: int | None = None,
         height: int | None = None,
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
     ) -> tuple[GenerationTask, BackgroundJob]:
         """单事务完成预校验、冻结批次快照、建批次任务并入队 render 通道后台 Job。"""
 
@@ -263,6 +266,8 @@ class ImageGenerationService:
                 if width is not None and height is not None
                 else None
             ),
+            negative_prompt=negative_prompt,
+            negative_prompt_preset_id=negative_prompt_preset_id,
         )
 
     def submit_generate_for_page(
@@ -276,6 +281,8 @@ class ImageGenerationService:
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
         width: int | None = None,
         height: int | None = None,
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
     ) -> tuple[GenerationTask, BackgroundJob]:
         """单页追加生成候选：单事务冻结快照并入队 render 通道后台 Job。"""
 
@@ -295,6 +302,8 @@ class ImageGenerationService:
                 if width is not None and height is not None
                 else None
             ),
+            negative_prompt=negative_prompt,
+            negative_prompt_preset_id=negative_prompt_preset_id,
         )
 
     def submit_continue_for_script(
@@ -381,47 +390,39 @@ class ImageGenerationService:
                 debug_message=f"Active job already exists for generation_task:{batch_task.id}",
             )
 
-        script = self._get_script(batch_task.script_id)
+        self._get_script(batch_task.script_id)
         preset = self._get_tool_preset(tool_preset_id)
         frozen_batch = (
             deepcopy(batch_task.input_snapshot)
             if batch_task.input_snapshot
             else None
         )
-        new_snapshot: dict[str, Any] | None = None
-        if frozen_batch and frozen_batch.get("pages"):
-            effective_preset = frozen_preset(
-                preset,
-                next(iter(frozen_batch["pages"].values()))["spec"],
+        if not frozen_batch or not frozen_batch.get("pages"):
+            raise AppError(
+                code="image_generation.batch_recovery_unavailable",
+                status_code=409,
+                debug_message=f"Generation batch {batch_task_id} has no frozen input_snapshot.",
             )
-            self._ensure_generation_tool_ready(effective_preset)
-            pages = self._ordered_frozen_pages(frozen_batch)
-            for page in pages:
-                saved_page = frozen_batch["pages"][str(page.id)]
-                spec = self.repository.get_image_spec(saved_page["image_spec_id"])
-                if spec is None:
-                    raise ValueError(
-                        f"ImageSpec not found for page {page.page_no}, prompt type "
-                        f"{effective_preset.prompt_type.value}."
-                    )
-                prepared = prepare_renderer_spec(
-                    deepcopy(saved_page["spec"]),
-                    effective_preset,
-                    store=self.store,
+        effective_preset = frozen_preset(
+            preset,
+            next(iter(frozen_batch["pages"].values()))["spec"],
+        )
+        self._ensure_generation_tool_ready(effective_preset)
+        pages = self._ordered_frozen_pages(frozen_batch)
+        for page in pages:
+            saved_page = frozen_batch["pages"][str(page.id)]
+            spec = self.repository.get_image_spec(saved_page["image_spec_id"])
+            if spec is None:
+                raise ValueError(
+                    f"ImageSpec not found for page {page.page_no}, prompt type "
+                    f"{effective_preset.prompt_type.value}."
                 )
-                validate_renderer_spec(prepared, effective_preset, store=self.store)
-        else:
-            pages = self.repository.list_script_pages(script.id)
-            new_snapshot, _batch_size = self._validate_and_build_snapshot(
-                script=script,
-                pages=pages,
-                preset=preset,
-                candidates_per_page=candidates_per_page,
-                seed_strategy=seed_strategy,
-                continue_existing=True,
-                batch_task_id=batch_task.id,
-                render_size=None,
+            prepared = prepare_renderer_spec(
+                deepcopy(saved_page["spec"]),
+                effective_preset,
+                store=self.store,
             )
+            validate_renderer_spec(prepared, effective_preset, store=self.store)
 
         project_id = batch_task.project_id
         previous_status = batch_task.status.value
@@ -464,12 +465,6 @@ class ImageGenerationService:
                 if current_batch.status.value != previous_status:
                     # 抢占 active_key 后以锁内最新状态为准，防止并发前序任务刚落终态导致 previous_status 过时。
                     job.params = {**(job.params or {}), "previous_status": current_batch.status.value}
-                if new_snapshot is not None and not current_batch.input_snapshot:
-                    self.repository.save_generation_task_snapshot(
-                        current_batch,
-                        new_snapshot,
-                        commit=False,
-                    )
                 self.repository.update_generation_task(
                     task_id=batch_task_id,
                     status=GenerationTaskStatus.PENDING,
@@ -548,8 +543,10 @@ class ImageGenerationService:
         continue_existing: bool,
         batch_task_id: int | None,
         render_size: dict[str, int] | None,
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
     ) -> tuple[dict[str, Any], int]:
-        """在首个外部请求与建任务前完成全部校验并冻结输入快照（绝不包含 API Key）。"""
+        """在首个外部请求与建任务前完成全部校验并冻结输入快照（含统一负向词，绝不包含 API Key）。"""
 
         self._ensure_pages_reviewed(pages)
         self._ensure_generation_tool_ready(preset)
@@ -558,6 +555,12 @@ class ImageGenerationService:
         current_context_hashes = spec_service.current_page_context_hashes(
             script.id,
             page_ids=[page.id for page in pages],
+        )
+        _resolved_neg_preset_id, resolved_negative_prompt = resolve_unified_negative_prompt(
+            self.repository.session,
+            prompt_type=preset.prompt_type,
+            negative_prompt=negative_prompt,
+            negative_prompt_preset_id=negative_prompt_preset_id,
         )
         page_specs: dict[int, ImageSpec] = {}
         for page in pages:
@@ -592,6 +595,7 @@ class ImageGenerationService:
         prepared_pages: dict[int, dict[str, Any]] = {}
         for page in pages:
             spec_payload = deepcopy(page_specs[page.id].spec)
+            spec_payload.setdefault("prompt", {})["negative"] = resolved_negative_prompt
             if render_size:
                 if not supports_reference_size(preset):
                     raise AppError("reference.size_unsupported", status_code=422)
@@ -607,8 +611,9 @@ class ImageGenerationService:
 
         batch_size = sum(len(page_seed_pairs[page.id]) for page in pages)
         input_snapshot = {
-            "schema_version": 1,
+            "schema_version": 2,
             "page_order": [page.id for page in pages],
+            "negative_prompt": resolved_negative_prompt,
             "pages": {
                 str(page.id): {
                     "image_spec_id": page_specs[page.id].id,
@@ -631,6 +636,8 @@ class ImageGenerationService:
         wait_timeout_seconds: float,
         seed_strategy: SeedStrategy,
         render_size: dict[str, int] | None,
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
     ) -> tuple[GenerationTask, BackgroundJob]:
         input_snapshot, batch_size = self._validate_and_build_snapshot(
             script=script,
@@ -641,6 +648,8 @@ class ImageGenerationService:
             continue_existing=False,
             batch_task_id=None,
             render_size=render_size,
+            negative_prompt=negative_prompt,
+            negative_prompt_preset_id=negative_prompt_preset_id,
         )
         project_id = script.project_id
         script_id = script.id

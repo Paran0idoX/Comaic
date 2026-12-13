@@ -76,7 +76,8 @@ class ReferenceGenerationRepository:
         project_id: int,
         tool: ImageGenerationToolPreset,
         candidate_count: int,
-        prompts: dict[str, dict[str, str]],
+        prompts: dict[str, str],
+        negative_prompt: str = "",
         seeds: list[int],
         entity_type: VisualEntityType = VisualEntityType.CHARACTER,
         character_id: int | None = None,
@@ -115,11 +116,11 @@ class ReferenceGenerationRepository:
         self.session.flush()
         for candidate_index, seed in enumerate(seeds, start=1):
             for role in selected:
-                prompt = prompts[role.value]
+                positive_text = str(prompts[role.value])
                 spec = {
                     "prompt": {
-                        "positive": prompt["positive"],
-                        "negative": prompt["negative"],
+                        "positive": positive_text,
+                        "negative": negative_prompt,
                     },
                     "render": {},
                     "subjects": [],

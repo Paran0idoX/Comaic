@@ -199,8 +199,8 @@ test('imageGenerationUi 正确映射暗室选图上下文、整本连看排序�
     {
       page_id: 1001,
       page_no: 1,
-      script_summary: '林夏在雾港维修店检查旧机器',
-      script_character_action: '俯身贴近外壳倾听',
+      script_visual_description: '林夏在雾港维修店检查旧机器',
+      script_composition: '俯身贴近外壳倾听',
       script_dialogue: '这声音是谁留下的？',
       reference_images: [
         {
@@ -236,14 +236,14 @@ test('imageGenerationUi 正确映射暗室选图上下文、整本连看排序�
       page_no: 2,
       selected_image_id: null,
       images: [{ id: 21, object_url: '/api/objects/21/content' }],
-      script_summary: '第二页摘要',
+      script_visual_description: '第二页摘要',
     },
     {
       page_id: 201,
       page_no: 1,
       selected_image_id: 11,
       images: [{ id: 11, object_url: '/api/objects/11/content' }],
-      script_summary: '第一页摘要',
+      script_visual_description: '第一页摘要',
     },
   ])
   assert.deepEqual(
@@ -366,6 +366,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     },
     '@element-plus/icons-vue': {},
     '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
+    '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
     '@/api/jobs': jobsApi,
     '@/api/outline': {
       listProjectCharacters: async () => [{ id: 11, name: '林夏' }],
@@ -519,7 +520,6 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     assert.ok(clearedProjects.includes(1))
     assert.equal(state.selectedTaskId.value, 101)
     assert.equal(cachedTasks.get(1), 101)
-    assert.equal(state.activeSpecTab.value, 'results')
     assert.equal(state.configDrawerVisible.value, true)
     assert.equal(state.llmConfigMissing.value, false)
 
@@ -554,7 +554,6 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     assert.equal(state.editorVisible.value, true)
     await state.saveEditedSpec(2, {
       positive_prompt: '人工精修提示词',
-      negative_prompt: '模糊',
       reference_asset_ids: [501, 502],
     })
     assert.equal(updatedSpecs.length, 1)
@@ -598,14 +597,10 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     await flush()
     assert.equal(state.configDrawerVisible.value, true)
 
-    // 通过 ?tab=presets 打开后关闭抽屉，应重置 activeSpecTab='results' 避免后续 query 变化重复弹出
-    route.query = { project_id: '1', script_id: '101', tab: 'presets' }
-    await flush()
-    assert.equal(state.configDrawerVisible.value, true)
+    // 关闭配置抽屉后不会因后续 query 变化重复弹出
     state.handleConfigDrawerVisibleChange(false)
     await flush()
     assert.equal(state.configDrawerVisible.value, false)
-    assert.equal(state.activeSpecTab.value, 'results')
 
     // 省略 project_id 且携带失效 script_id 深链时，也必须识别失效并清理缓存
     cachedTasks.set(1, 101)
@@ -723,14 +718,30 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     },
     '@element-plus/icons-vue': {},
     '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [],
+      renderNegativePresetForPromptType: () => '',
+    },
     '@/api/jobs': jobsApi,
     '@/api/scripts': {
       listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
     },
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [
-        { id: 1, name: '测试工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true },
-        { id: 2, name: '混合工具', provider: 'comfyui', prompt_type: 'hybrid', is_default: false },
+        { id: 1, name: '测试工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, bindings: { bindings: [] } },
+        {
+          id: 2,
+          name: '混合工具',
+          provider: 'comfyui',
+          prompt_type: 'hybrid',
+          is_default: false,
+          bindings: {
+            bindings: [
+              { source: 'render.width', node_id: '8', input_name: 'width' },
+              { source: 'render.height', node_id: '8', input_name: 'height' },
+            ],
+          },
+        },
       ],
       listGenerationBatches: async () => [],
       selectGeneratedImage: async (pageId, imageId, options) => {
@@ -747,8 +758,8 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
           spec_warnings: [],
           completed_candidates: 1,
           images: [{ id: imageId, page_id: pageId, object_id: imageId, object_url: `/api/objects/${imageId}/content`, is_selected: true }],
-          script_summary: '第二页剧情摘要',
-          script_character_action: '举起齿轮观察',
+          script_visual_description: '第二页剧情摘要',
+          script_composition: '举起齿轮观察',
           script_dialogue: '这是父亲的缩写',
           reference_images: [],
         }
@@ -766,8 +777,8 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
           spec_warnings: [],
           completed_candidates: 1,
           images: [{ id: 902, page_id: 1002, object_id: 902, object_url: '/api/objects/902/content', is_selected: false }],
-          script_summary: '第二页剧情摘要',
-          script_character_action: '举起齿轮观察',
+          script_visual_description: '第二页剧情摘要',
+          script_composition: '举起齿轮观察',
           script_dialogue: '这是父亲的缩写',
           reference_images: [],
         },
@@ -783,8 +794,8 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
           spec_warnings: [],
           completed_candidates: 1,
           images: [{ id: 901, page_id: 1001, object_id: 901, object_url: '/api/objects/901/content', is_selected: true }],
-          script_summary: '第一页剧情摘要',
-          script_character_action: '俯身贴近外壳倾听',
+          script_visual_description: '第一页剧情摘要',
+          script_composition: '俯身贴近外壳倾听',
           script_dialogue: '这声音是谁留下的？',
           reference_images: [
             {
@@ -928,7 +939,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     })
     assert.equal(state.pages.value.find((p) => p.page_id === 1002).spec_stale, true)
 
-    // 6. 清空数字输入时不得出现 NaN
+    // 6. 清空数字输入时不得出现 NaN；支持自定义尺寸的工具带回退值，不支持的工具省略宽高避免 422
     state.generationForm.width = undefined
     state.generationForm.height = undefined
     state.generationForm.candidates_per_page = undefined
@@ -936,6 +947,10 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     assert.equal(state.streamPayload().width, 1024)
     assert.equal(state.streamPayload().height, 1536)
     assert.equal(state.streamPayload().candidates_per_page, 1)
+    state.selectedWorkflowId.value = 1
+    assert.equal('width' in state.streamPayload(), false)
+    assert.equal('height' in state.streamPayload(), false)
+    state.selectedWorkflowId.value = 2
 
     // 7. 省略 project_id 且携带失效 script_id 深链时，也必须识别失效并清理缓存
     cachedTasks.set(1, 101)
@@ -1004,14 +1019,12 @@ test('ImageSpecEditorDrawer 支持正负向提示词修改、按类别筛选并�
     assert.deepEqual(state.selectedAssetIds.value, [503, 502])
 
     state.positivePrompt.value = '  人工重写提示词  '
-    state.negativePrompt.value = '  水印  '
     state.submit()
     assert.deepEqual(emitted[0], [
       'save',
       71,
       {
         positive_prompt: '人工重写提示词',
-        negative_prompt: '水印',
         reference_asset_ids: [503, 502],
       },
     ])

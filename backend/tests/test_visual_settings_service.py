@@ -80,7 +80,6 @@ def _seed_script_context(session):
         character_key="lin",
         name="林",
         appearance="黑色短发，琥珀色眼睛",
-        negative_constraints="不要改变眼睛颜色",
         default_hairstyle="黑色短发",
         default_clothing="深蓝风衣",
         default_accessories="银色怀表",
@@ -93,7 +92,6 @@ def _seed_script_context(session):
         location_type="室内站台",
         environment_details="潮湿站台、旧木长椅和锈蚀站牌",
         color_palette="蓝灰、暗红",
-        negative_constraints="不要增加现代电子屏",
         status=ApprovalStatus.DRAFT,
     )
     script = ComicScript(
@@ -119,10 +117,7 @@ def _seed_script_context(session):
         current_hairstyle="黑色短发",
         current_clothing="深蓝风衣",
         current_accessories="银色怀表",
-        current_state="轻微疲惫",
-        emotion="警觉",
-        temporary_changes="衣角被雨水打湿",
-        negative_constraints="不要改变眼睛颜色",
+        temporary_changes="轻微疲惫，衣角被雨水打湿",
     )
     session.add_all([project, character, scene, script, section, section_character])
     session.commit()
@@ -242,7 +237,6 @@ def test_derive_script_outfit_drafts_creates_reuses_and_preserves() -> None:
     assert outfit.garment_components == ["深蓝风衣"]
     assert outfit.accessories == ["银色怀表"]
     assert outfit.colors == ["深蓝、银灰"]
-    assert outfit.negative_constraints == "不要改变眼睛颜色"
 
     retry = service.derive_script_outfit_drafts(
         project_id=project.id,
@@ -266,7 +260,6 @@ def test_derive_script_outfit_drafts_creates_reuses_and_preserves() -> None:
         section_role="追踪者",
         current_clothing="深蓝风衣，衣角被雨水打湿并沾有灰尘",
         current_accessories="银色怀表（此时握在手中）",
-        negative_constraints="不要显示追踪者正脸",
     )
     session.add_all([second_section, second_section_char])
     session.commit()
@@ -340,7 +333,6 @@ def test_project_scene_crud_approval_archive_and_in_use_protection() -> None:
         landmarks=["大型铜钟"],
         spatial_relations={"clock": "north wall"},
         camera_presets=["wide establishing"],
-        negative_constraints="不要现代电灯",
     )
     assert created.status == ApprovalStatus.DRAFT
     assert created.approved_at is None
@@ -422,7 +414,6 @@ def test_project_prop_crud_approval_archive_and_delete() -> None:
         prop_key="brass_key",
         name="黄铜钥匙",
         description="刻有车站徽记的旧黄铜钥匙",
-        negative_constraints="不要改成银色",
     )
     assert prop.status == ApprovalStatus.DRAFT
     assert prop.approved_at is None

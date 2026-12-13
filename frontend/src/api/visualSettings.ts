@@ -22,7 +22,6 @@ export type ProjectScene = {
   landmarks: unknown[]
   spatial_relations: Record<string, unknown>
   camera_presets: unknown[]
-  negative_constraints: string
   source: 'ai' | 'manual' | string
   status: ApprovalStatus
   approved_at: string | null
@@ -39,7 +38,6 @@ export type ProjectSceneCreatePayload = {
   landmarks?: unknown[]
   spatial_relations?: Record<string, unknown>
   camera_presets?: unknown[]
-  negative_constraints?: string
   status?: ApprovalStatus
 }
 
@@ -51,7 +49,6 @@ export type ProjectSceneUpdatePayload = {
   landmarks?: unknown[]
   spatial_relations?: Record<string, unknown>
   camera_presets?: unknown[]
-  negative_constraints?: string
 }
 
 export type ProjectProp = {
@@ -60,7 +57,6 @@ export type ProjectProp = {
   prop_key: string
   name: string
   description: string
-  negative_constraints: string
   status: ApprovalStatus
   approved_at: string | null
   created_at: string
@@ -71,14 +67,12 @@ export type ProjectPropCreatePayload = {
   prop_key?: string | null
   name: string
   description?: string
-  negative_constraints?: string
   status?: ApprovalStatus
 }
 
 export type ProjectPropUpdatePayload = {
   name?: string
   description?: string
-  negative_constraints?: string
 }
 
 export type OutfitVariant = {
@@ -95,7 +89,6 @@ export type OutfitVariant = {
   patterns: unknown[]
   accessories: unknown[]
   trigger_tokens: unknown[]
-  negative_constraints: string
   status: ApprovalStatus
   approved_at: string | null
   created_at: string

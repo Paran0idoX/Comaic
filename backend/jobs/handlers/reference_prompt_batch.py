@@ -27,7 +27,7 @@ from backend.services.references.generation_service import (
     REFERENCE_PROMPT_BATCH_CONCURRENCY,
     ReferenceGenerationService,
 )
-from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.services.references.profiles import ReferencePromptCacheService
 
 
 def _default_service_factory(session: Session) -> ReferenceGenerationService:
@@ -125,14 +125,8 @@ class ReferencePromptBatchHandler:
 
         ctx.raise_if_cancelled()
         plan = planned["plan"]
-        extraction = await _await_cancellable(
-            ReferenceVisualProfileService.extract_profiles(
-                plan["missing"],
-                plan["cached"],
-                llm_config=plan["llm_config"],
-                system_prompt=plan.get("system_prompt"),
-                output_language=plan.get("output_language"),
-            ),
+        generated_prompts = await _await_cancellable(
+            ReferencePromptCacheService.generate_prompts(plan),
             ctx.cancel_token,
             ctx.job_id,
         )
@@ -141,14 +135,13 @@ class ReferencePromptBatchHandler:
         finalize_kwargs = {
             key: value
             for key, value in payload_kwargs.items()
-            if key != "refresh_visual_profiles"
+            if key != "refresh_prompts"
         }
         return await ctx.db_if_lease_active(
             lambda session: self._service_factory(session).finalize_reference_prompt_preview(
                 project_id=project_id,
-                identities=planned["identities"],
                 plan=plan,
-                extraction=extraction,
+                generated_prompts=generated_prompts,
                 **finalize_kwargs,
             )
         )

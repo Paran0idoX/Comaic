@@ -117,8 +117,8 @@ class ImageGenerationPageResponse(BaseModel):
     spec_warnings: list[dict] = Field(default_factory=list)
     completed_candidates: int = 0
     images: list[ComicImageResponse]
-    script_summary: str | None = None
-    script_character_action: str | None = None
+    script_visual_description: str | None = None
+    script_composition: str | None = None
     script_dialogue: str | None = None
     reference_images: list[ImageGenerationReferenceItem] = Field(default_factory=list)
 
@@ -142,6 +142,8 @@ class GenerateImagesRequest(BaseModel):
     height: int = Field(default=1536, ge=256, le=2048, multiple_of=32, strict=True)
     seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE
     page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(default=None, min_length=1)
+    negative_prompt: str | None = None
+    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
 
 class GenerationBatchProgress(BaseModel):

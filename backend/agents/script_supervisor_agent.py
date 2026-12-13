@@ -399,7 +399,7 @@ class ScriptSupervisorAgent:
                     raise ValueError("script.review.nonblocked_revision_invalid")
 
     def _derive_review(self, review):
-        """只由明确阻断生成 Writer 意见；依据不足保留逐项诊断和兼容布尔字段。"""
+        """只由明确阻断生成 Writer 意见；依据不足保留逐项诊断。"""
         by_id = {check.rule_id: check for check in review.rule_results}
         checks = [by_id[rule.id] for rule in self.rules_snapshot.enabled]
         blocked = [check for check in checks if check.decision == ScriptReviewDecision.BLOCKED]

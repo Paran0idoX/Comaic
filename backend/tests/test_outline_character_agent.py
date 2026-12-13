@@ -11,7 +11,7 @@ from backend.agents.structured_output import StructuredOutputError
 def character_settings(name="阿岚", key="alan", appearance="成年人，黑色短发"):
     return {
         "character_key": key, "name": name, "role": "独立参与故事的角色",
-        "background": "", "appearance": appearance, "negative_constraints": "",
+        "background": "", "appearance": appearance,
         "default_hairstyle": "", "default_clothing": "", "default_accessories": "",
         "default_color_palette": "",
     }

@@ -297,12 +297,9 @@ async def test_planning_job_retries_missing_location_before_persisting_or_writin
                         "atmosphere": "quiet",
                     },
                     "character_keys": [],
-                    "summary": f"Page {target_page_no} summary",
-                    "characters": "无",
-                    "clothing": "无",
-                    "scene": scene_key,
+                    "visual_description": f"Page {target_page_no} visual description in {scene_key}",
                     "composition": "wide shot",
-                    "character_action": "none",
+                    "temporary_state": "",
                     "dialogue": "无",
                 }
             ]

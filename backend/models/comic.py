@@ -44,7 +44,6 @@ from backend.models.enums import (
     OutlineVersionStatus,
     PageScriptReviewStatus,
     PageScriptSource,
-    ReferenceProfileKind,
     ResolvedOutputLanguage,
     ScriptPlanStatus,
     ScriptSectionWritingStatus,
@@ -404,7 +403,6 @@ class ProjectCharacter(TimestampMixin, Base):
     role: Mapped[str] = mapped_column(Text, default="")
     background: Mapped[str] = mapped_column(Text, default="")
     appearance: Mapped[str] = mapped_column(Text, default="")
-    negative_constraints: Mapped[str] = mapped_column(Text, default="")
     default_hairstyle: Mapped[str] = mapped_column(Text, default="")
     default_clothing: Mapped[str] = mapped_column(Text, default="")
     default_accessories: Mapped[str] = mapped_column(Text, default="")
@@ -506,7 +504,6 @@ class OutfitVariant(TimestampMixin, Base):
     patterns: Mapped[list[Any]] = mapped_column(JSONType, default=list)
     accessories: Mapped[list[Any]] = mapped_column(JSONType, default=list)
     trigger_tokens: Mapped[list[Any]] = mapped_column(JSONType, default=list)
-    negative_constraints: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[ApprovalStatus] = enum_column(
         ApprovalStatus,
         default=ApprovalStatus.DRAFT,
@@ -544,7 +541,6 @@ class ProjectScene(TimestampMixin, Base):
     landmarks: Mapped[list[Any]] = mapped_column(JSONType, default=list)
     spatial_relations: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     camera_presets: Mapped[list[Any]] = mapped_column(JSONType, default=list)
-    negative_constraints: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[EntitySource] = enum_column(
         EntitySource,
         default=EntitySource.AI,
@@ -586,7 +582,6 @@ class ProjectProp(TimestampMixin, Base):
     prop_key: Mapped[str] = mapped_column(String(120), index=True)
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str] = mapped_column(Text, default="")
-    negative_constraints: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[ApprovalStatus] = enum_column(
         ApprovalStatus,
         default=ApprovalStatus.APPROVED,
@@ -690,12 +685,18 @@ class VisualAsset(TimestampMixin, Base):
     stored_object: Mapped["StoredObject"] = relationship()
 
 
-class ReferenceVisualProfile(Base):
-    """参考图专用摘要缓存；任务另存完整快照，修改摘要不改变历史生成。"""
+class ReferencePromptCache(TimestampMixin, Base):
+    """参考图正向提示词缓存：按主体/造型/格式/语言缓存各视角正向 Prompt，强外键级联清理。"""
 
-    __tablename__ = "reference_visual_profile"
+    __tablename__ = "reference_prompt_cache"
     __table_args__ = (
-        UniqueConstraint("project_id", "kind", "owner_id", name="uq_reference_profile_owner"),
+        UniqueConstraint("project_id", "cache_key", name="uq_reference_prompt_cache_key"),
+        CheckConstraint(
+            "(entity_type = 'character' AND character_id IS NOT NULL AND scene_id IS NULL AND prop_id IS NULL) "
+            "OR (entity_type = 'scene' AND scene_id IS NOT NULL AND character_id IS NULL AND prop_id IS NULL) "
+            "OR (entity_type = 'prop' AND prop_id IS NOT NULL AND character_id IS NULL AND scene_id IS NULL)",
+            name="owner_matches_entity_type",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -703,22 +704,35 @@ class ReferenceVisualProfile(Base):
         ForeignKey("comic_project.id", ondelete="CASCADE"),
         index=True,
     )
-    kind: Mapped[ReferenceProfileKind] = enum_column(ReferenceProfileKind)
-    owner_id: Mapped[int] = mapped_column(Integer)
-    source_hash: Mapped[str] = mapped_column(String(64))
+    cache_key: Mapped[str] = mapped_column(String(255), index=True)
+    entity_type: Mapped[VisualEntityType] = enum_column(VisualEntityType, index=True)
+    character_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("project_character.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    scene_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("project_scene.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    prop_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("project_prop.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    outfit_variant_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("outfit_variant.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    prompt_type: Mapped[ImagePromptType] = enum_column(ImagePromptType, index=True)
     output_language: Mapped[ResolvedOutputLanguage] = enum_column(
         ResolvedOutputLanguage,
-        default=ResolvedOutputLanguage.ENGLISH,
+        default=ResolvedOutputLanguage.CHINESE,
     )
-    format_version: Mapped[int] = mapped_column(Integer, default=1)
-    revision: Mapped[int] = mapped_column(Integer, default=1)
-    data: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
-    created_at: Mapped[datetime] = mapped_column(AwareUTCDateTime(), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(
-        AwareUTCDateTime(),
-        default=utc_now,
-        onupdate=utc_now,
-    )
+    source_hash: Mapped[str] = mapped_column(String(64))
+    prompts: Mapped[dict[str, str]] = mapped_column(JSONType, default=dict)
 
 
 class ReferenceGenerationTask(TimestampMixin, Base):
@@ -1021,10 +1035,7 @@ class ScriptSectionCharacter(TimestampMixin, Base):
     current_hairstyle: Mapped[str] = mapped_column(Text, default="")
     current_clothing: Mapped[str] = mapped_column(Text, default="")
     current_accessories: Mapped[str] = mapped_column(Text, default="")
-    current_state: Mapped[str] = mapped_column(Text, default="")
-    emotion: Mapped[str] = mapped_column(Text, default="")
     temporary_changes: Mapped[str] = mapped_column(Text, default="")
-    negative_constraints: Mapped[str] = mapped_column(Text, default="")
 
     section: Mapped["ScriptSection"] = relationship(back_populates="characters")
     character: Mapped["ProjectCharacter"] = relationship(
@@ -1080,12 +1091,9 @@ class ComicPage(TimestampMixin, Base):
     scene_conditions: Mapped[Optional[dict[str, Any]]] = mapped_column(
         JSONType, nullable=True
     )
-    summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    characters: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    clothing: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    scene: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    visual_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     composition: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    character_action: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    temporary_state: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     dialogue: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     status: Mapped[ComicPageStatus] = enum_column(
@@ -1156,6 +1164,11 @@ class ImageSpecCompilation(TimestampMixin, Base):
         ForeignKey("comic_script.id", ondelete="CASCADE"),
         index=True,
     )
+    prompt_type: Mapped[ImagePromptType] = enum_column(
+        ImagePromptType,
+        default=ImagePromptType.NATURAL_LANGUAGE,
+        index=True,
+    )
     source_hash: Mapped[str] = mapped_column(String(64), index=True)
     status: Mapped[CompilationStatus] = enum_column(
         CompilationStatus,
@@ -1181,6 +1194,11 @@ class PageShotPlan(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     page_id: Mapped[int] = mapped_column(
         ForeignKey("comic_page.id", ondelete="CASCADE"),
+        index=True,
+    )
+    prompt_type: Mapped[ImagePromptType] = enum_column(
+        ImagePromptType,
+        default=ImagePromptType.NATURAL_LANGUAGE,
         index=True,
     )
     context: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
@@ -1223,13 +1241,8 @@ class ImageSpec(Base):
         default=ImageSpecSource.COMPILED,
         index=True,
     )
-    negative_prompt_preset_id: Mapped[Optional[int]] = mapped_column(
-        ForeignKey("image_prompt_preset.id", ondelete="SET NULL"),
-        nullable=True,
-    )
     spec: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     positive_prompt: Mapped[str] = mapped_column(Text)
-    negative_prompt: Mapped[str] = mapped_column(Text, default="")
     required_capabilities: Mapped[list[str]] = mapped_column(JSONType, default=list)
     warnings: Mapped[list[Any]] = mapped_column(JSONType, default=list)
     source_hash: Mapped[str] = mapped_column(String(64), index=True)

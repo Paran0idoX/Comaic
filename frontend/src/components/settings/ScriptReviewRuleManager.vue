@@ -237,7 +237,7 @@ async function loadPages() {
   loadingTargets.value = true
   try {
     const values = await listScriptPages(taskId.value)
-    if (revision === targetRevision) pages.value = values.filter((page) => page.summary)
+    if (revision === targetRevision) pages.value = values.filter((page) => Boolean(page.visual_description))
   } catch (error) {
     if (revision === targetRevision) {
       ElMessage.error(apiErrorMessage(error, t, t('reviewRules.targetsFailed')))
@@ -743,9 +743,7 @@ defineExpose({
                   {{
                     row.llm.decision === 'uncertain'
                       ? t('reviewRules.insufficientEvidence')
-                      : row.llm.decision
-                        ? t(`reviewRules.choices.${row.llm.decision}`)
-                        : t(row.llm.passed ? 'reviewRules.passed' : 'reviewRules.failed')
+                      : t(`reviewRules.choices.${row.llm.decision}`)
                   }}{{ t('reviewRules.labelSeparator') }}{{ row.llm.reason }}
                 </span>
                 <span v-else>—</span>

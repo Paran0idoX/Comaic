@@ -112,8 +112,8 @@ def _seed_two_pages(tmp_path: Path):
         planned_scene_id=scene.id,
         scene_id=scene.id,
         page_no=1,
-        summary="第 1 页：林夏俯身检查发出声响的旧机器",
-        character_action="单手扶着外壳，侧耳贴近机箱倾听",
+        visual_description="第 1 页：林夏俯身检查发出声响的旧机器",
+        composition="中近景，侧耳贴近机箱倾听",
         dialogue="这声音是谁留下的？",
         status=ComicPageStatus.SPEC_READY,
     )
@@ -124,8 +124,8 @@ def _seed_two_pages(tmp_path: Path):
         planned_scene_id=scene.id,
         scene_id=scene.id,
         page_no=2,
-        summary="第 2 页：林夏举起黄铜齿轮对着圆窗端详",
-        character_action="双手捏住齿轮边缘借着晨光查看刻度",
+        visual_description="第 2 页：林夏举起黄铜齿轮对着圆窗端详",
+        composition="特写，双手捏住齿轮边缘借着晨光查看刻度",
         dialogue="刻度里刻着父亲的缩写。",
         status=ComicPageStatus.SPEC_READY,
     )
@@ -168,7 +168,6 @@ def _seed_two_pages(tmp_path: Path):
             }
         },
         positive_prompt="Lin Xia checks the brass machine.",
-        negative_prompt="",
         required_capabilities=["txt2img"],
         warnings=[],
         source_hash="src-1",
@@ -204,7 +203,6 @@ def _seed_two_pages(tmp_path: Path):
             }
         },
         positive_prompt="Lin Xia inspects the gear by the window.",
-        negative_prompt="",
         required_capabilities=["txt2img"],
         warnings=[],
         source_hash="src-2",
@@ -315,8 +313,8 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
         # 第 1 页：优先展示 GenerationRun.resolved_assets 中的实际传图，并透出 spec_source
         assert item1["spec_source"] == ImageSpecSource.COMPILED.value
         assert item2["spec_source"] == ImageSpecSource.COMPILED.value
-        assert item1["script_summary"] == "第 1 页：林夏俯身检查发出声响的旧机器"
-        assert item1["script_character_action"] == "单手扶着外壳，侧耳贴近机箱倾听"
+        assert item1["script_visual_description"] == "第 1 页：林夏俯身检查发出声响的旧机器"
+        assert item1["script_composition"] == "中近景，侧耳贴近机箱倾听"
         assert item1["script_dialogue"] == "这声音是谁留下的？"
         assert item1["reference_images"] == [
             {
@@ -336,8 +334,8 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
         ]
 
         # 第 2 页：尚无 GenerationRun，回退到 spec.spec["reference_plan"]，且跳过无 object_id/object_url 的条目
-        assert item2["script_summary"] == "第 2 页：林夏举起黄铜齿轮对着圆窗端详"
-        assert item2["script_character_action"] == "双手捏住齿轮边缘借着晨光查看刻度"
+        assert item2["script_visual_description"] == "第 2 页：林夏举起黄铜齿轮对着圆窗端详"
+        assert item2["script_composition"] == "特写，双手捏住齿轮边缘借着晨光查看刻度"
         assert item2["script_dialogue"] == "刻度里刻着父亲的缩写。"
         assert item2["reference_images"] == [
             {
@@ -371,8 +369,8 @@ def test_select_image_returns_consistent_readonly_script_and_reference_context(t
         assert selected_page1["selected_image_id"] == ctx["image1"].id
         assert selected_page1["spec_stale"] == listed_page1["spec_stale"]
         assert selected_page1["spec_stale"] is True
-        assert selected_page1["script_summary"] == listed_page1["script_summary"]
-        assert selected_page1["script_character_action"] == listed_page1["script_character_action"]
+        assert selected_page1["script_visual_description"] == listed_page1["script_visual_description"]
+        assert selected_page1["script_composition"] == listed_page1["script_composition"]
         assert selected_page1["script_dialogue"] == listed_page1["script_dialogue"]
         assert selected_page1["reference_images"] == listed_page1["reference_images"]
     finally:
@@ -418,7 +416,6 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
             prompt_type=ImagePromptType.TAG,
             spec={},
             positive_prompt="1girl, brass gear, harbor workshop",
-            negative_prompt="",
             required_capabilities=["txt2img"],
             warnings=[],
             source_hash="src-2-tag",
@@ -491,8 +488,8 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
         assert "file://" not in resp.text
         body = resp.json()
         assert body["prompt_type"] == ImagePromptType.TAG.value
-        assert body["script_summary"] == page2.summary
-        assert body["script_character_action"] == page2.character_action
+        assert body["script_visual_description"] == page2.visual_description
+        assert body["script_composition"] == page2.composition
         assert body["script_dialogue"] == page2.dialogue
         assert body["reference_images"] == [
             {
@@ -524,10 +521,12 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
             ctx["script"].id, page_ids=[page1.id]
         )[page1.id]
         shot1.context_hash = real_hash
+        shot1.prompt_type = ImagePromptType.HYBRID
         shot1.plan_hash = spec_service._shot_plan_source_hash(
             plan=shot1.plan or {},
             planner_preset=None,
             planner_model=shot1.planner_model,
+            prompt_type=ImagePromptType.HYBRID,
             output_language=ResolvedOutputLanguage.ENGLISH,
         )
         hybrid_spec = ImageSpec(
@@ -551,14 +550,12 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
                 },
             },
             positive_prompt="Hybrid prompt for page 1",
-            negative_prompt="",
             required_capabilities=["txt2img"],
             warnings=[],
             source_hash=spec_service._image_spec_source_hash(
                 context_hash=real_hash,
                 plan_hash=shot1.plan_hash,
                 prompt_type=ImagePromptType.HYBRID,
-                negative_preset=None,
                 output_language=ResolvedOutputLanguage.ENGLISH,
             ),
             spec_hash="spec-hybrid-1",

@@ -141,12 +141,9 @@ const editorForm = reactive<ScriptEditorFormState>({
   scene_id: null,
   section_character_ids: [],
   scene_conditions: emptyConditions(),
-  summary: '',
-  characters: '',
-  clothing: '',
-  scene: '',
+  visual_description: '',
   composition: '',
-  character_action: '',
+  temporary_state: '',
   dialogue: '',
 })
 
@@ -771,12 +768,9 @@ const openEditPage = (page: ScriptPage) => {
     lighting: page.scene_conditions?.lighting ?? '',
     atmosphere: page.scene_conditions?.atmosphere ?? '',
   }
-  editorForm.summary = page.summary ?? ''
-  editorForm.characters = page.characters ?? ''
-  editorForm.clothing = page.clothing ?? ''
-  editorForm.scene = page.scene ?? ''
+  editorForm.visual_description = page.visual_description ?? ''
   editorForm.composition = page.composition ?? ''
-  editorForm.character_action = page.character_action ?? ''
+  editorForm.temporary_state = page.temporary_state ?? ''
   editorForm.dialogue = normalizeDialogueForEditor(page.dialogue)
   editorDrawerVisible.value = true
 }
@@ -784,12 +778,8 @@ const openEditPage = (page: ScriptPage) => {
 const canSavePageEditor = computed(
   () =>
     editorForm.scene_id !== null &&
-    editorForm.summary.trim().length > 0 &&
-    editorForm.characters.trim().length > 0 &&
-    editorForm.clothing.trim().length > 0 &&
-    editorForm.scene.trim().length > 0 &&
-    editorForm.composition.trim().length > 0 &&
-    editorForm.character_action.trim().length > 0,
+    editorForm.visual_description.trim().length > 0 &&
+    editorForm.composition.trim().length > 0,
 )
 
 const handleSavePageScript = async () => {
@@ -802,12 +792,9 @@ const handleSavePageScript = async () => {
       scene_id: editorForm.scene_id!,
       section_character_ids: editorForm.section_character_ids,
       scene_conditions: { ...editorForm.scene_conditions },
-      summary: editorForm.summary.trim(),
-      characters: editorForm.characters.trim(),
-      clothing: editorForm.clothing.trim(),
-      scene: editorForm.scene.trim(),
+      visual_description: editorForm.visual_description.trim(),
       composition: editorForm.composition.trim(),
-      character_action: editorForm.character_action.trim(),
+      temporary_state: editorForm.temporary_state.trim(),
       dialogue: editorForm.dialogue.trim(),
     })
     editorDrawerVisible.value = false

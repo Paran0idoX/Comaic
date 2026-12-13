@@ -73,10 +73,10 @@ def make_image_spec_compile_active_key(script_id: int) -> str:
 
 
 class ImageSpecService:
-    """按页组合只读视觉设定、ShotPlan 和三类 Prompt，不推演跨页状态。"""
+    """按页按需组合只读视觉设定、ShotPlan 与目标 prompt_type 的正向 ImageSpec。"""
 
-    PROMPT_VERSION = "5"
-    PAGE_CONTEXT_VERSION = "page-context-v3"
+    PROMPT_VERSION = "6"
+    PAGE_CONTEXT_VERSION = "page-context-v4"
 
     def __init__(self, repository: ImageSpecRepository):
         self.repository = repository
@@ -168,29 +168,32 @@ class ImageSpecService:
             normalized_content = content.strip()
             if not normalized_content:
                 raise ValueError("ShotPlanner prompt content is required.")
-            tag_content = ""
-            natural_language_content = ""
+            tag_clean = ""
+            natural_clean = ""
         else:
-            normalized_content = content.strip() or tag_content.strip()
-            if not tag_content.strip() or not natural_language_content.strip():
+            tag_clean = tag_content.strip()
+            natural_clean = natural_language_content.strip()
+            normalized_content = content.strip() or tag_clean or natural_clean
+            if not tag_clean and not natural_clean:
                 raise ValueError(
-                    "Negative prompt preset requires tag and natural language content."
+                    "Negative prompt preset requires at least tag or natural language content."
                 )
         return {
             "name": normalized_name,
             "kind": kind,
             "content": normalized_content,
-            "tag_content": tag_content.strip(),
-            "natural_language_content": natural_language_content.strip(),
+            "tag_content": tag_clean,
+            "natural_language_content": natural_clean,
             "description": description.strip() if description else None,
             "is_default": is_default,
         }
+
     def submit_compile_task(
         self,
         *,
         script_id: int,
         shot_planner_preset_id: int | None,
-        negative_prompt_preset_id: int | None,
+        prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         concurrency: int = 8,
         resume_existing: bool = True,
         overwrite_manual: bool = False,
@@ -200,10 +203,10 @@ class ImageSpecService:
     ) -> tuple[ImageSpecCompilation, BackgroundJob]:
         """单事务完成校验、冻结页面与规则快照、创建编译记录及 llm 通道后台 Job。"""
 
+        resolved_prompt_type = ImagePromptType(prompt_type)
         context = self._prepare_context(
             script_id=script_id,
             shot_planner_preset_id=shot_planner_preset_id,
-            negative_prompt_preset_id=negative_prompt_preset_id,
             page_ids=page_ids,
         )
         resolved_language = resolve_app_output_language(
@@ -212,6 +215,7 @@ class ImageSpecService:
             ui_locale=ui_locale,
         )
         context["output_language"] = resolved_language
+        context["prompt_type"] = resolved_prompt_type
         pages: list[ComicPage] = context["pages"]
         project_id = int(context["script"].project_id)
         page_contexts = self._build_page_contexts(context)
@@ -228,7 +232,7 @@ class ImageSpecService:
             contexts_by_page=contexts_by_page,
         )
         total_pages = len(pages)
-        total_specs = total_pages * len(ImagePromptType)
+        total_specs = total_pages
         normalized_concurrency = max(1, min(int(concurrency), 20))
         reusable = self._reusable_specs_by_page(
             context=context,
@@ -237,37 +241,30 @@ class ImageSpecService:
             overwrite_manual=overwrite_manual,
         )
         completed_pages = len(reusable)
-        completed_specs = completed_pages * len(ImagePromptType)
+        completed_specs = completed_pages
         reused_page_nos = sorted(
             page.page_no for page in pages if page.id in reusable
         )
 
         planner_preset: ImagePromptPreset = context["planner_preset"]
-        negative_preset: ImagePromptPreset | None = context["negative_preset"]
         planner_preset_snapshot = {
             "id": planner_preset.id,
             "kind": planner_preset.kind.value,
         }
-        negative_preset_snapshot = (
-            {
-                "id": negative_preset.id,
-                "kind": negative_preset.kind.value,
-                "tag_content": negative_preset.tag_content,
-                "natural_language_content": negative_preset.natural_language_content,
-            }
-            if negative_preset is not None
-            else None
-        )
 
         pending_pages_snapshot: list[dict[str, Any]] = []
         for page in pages:
             if page.id in reusable:
                 continue
             page_context, page_context_hash = contexts_by_page[page.id]
-            existing_plan = self._reusable_shot_plan(
-                page=page,
-                context_hash=page_context_hash,
-                context=context,
+            existing_plan = (
+                self._reusable_shot_plan(
+                    page=page,
+                    context_hash=page_context_hash,
+                    context=context,
+                )
+                if resume_existing
+                else None
             )
             pending_pages_snapshot.append(
                 {
@@ -293,14 +290,10 @@ class ImageSpecService:
         base_params: dict[str, Any] = {
             "script_id": script_id,
             "project_id": project_id,
+            "prompt_type": resolved_prompt_type.value,
             "shot_planner_preset_id": planner_preset.id,
-            "negative_prompt_preset_id": (
-                negative_preset.id if negative_preset is not None else None
-            ),
             "planner_preset_snapshot": planner_preset_snapshot,
-            "negative_preset_snapshot": negative_preset_snapshot,
             "planner_system_prompt": context["planner_system_prompt"],
-            "language_system_prompt": context["language_system_prompt"],
             "global_system_prompt_hash": context["global_system_prompt_hash"],
             "llm_config_id": context["llm_config_id"],
             "llm_model": context["llm_model"],
@@ -332,6 +325,7 @@ class ImageSpecService:
                 self.repository.rollback()
                 compilation = self.repository.create_image_spec_compilation(
                     script_id=script_id,
+                    prompt_type=resolved_prompt_type,
                     source_hash=compilation_source_hash,
                     total_pages=total_pages,
                     total_specs=total_specs,
@@ -397,10 +391,9 @@ class ImageSpecService:
         page_snapshot: dict[str, Any],
         *,
         planner: ShotPlannerAgent | None,
-        output_language: ResolvedOutputLanguage,
-        negative_preset_snapshot: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, str]]:
-        """在纯不可变快照上规划单页镜头并统一最终四组件语言，绝不接触数据库 Session。"""
+        prompt_type: ImagePromptType,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """在纯不可变快照上按目标 prompt_type 规划单页镜头并生成正向 Prompt，绝不接触数据库 Session。"""
 
         reusable_plan = page_snapshot.get("reusable_shot_plan")
         page_context = page_snapshot["page_context"]
@@ -413,55 +406,22 @@ class ImageSpecService:
                 page=deepcopy(page_snapshot["page_payload"]),
                 snapshot=deepcopy(page_context),
                 available_controls=list(page_snapshot.get("available_controls") or []),
+                prompt_type=prompt_type,
             )
-
-        if planner is None:
-            raise RuntimeError("ShotPlannerAgent is required for prompt language conversion.")
-        # 按目标语言模板编译基础四组件后，再由同一模型做忠实语言统一，消除源设定或负向预设中的混合语言。
-        base = compiler_for_prompt_type(ImagePromptType.HYBRID).compile(
-            snapshot=page_context,
-            shot_plan=plan_data,
-            negative_prompts=ImageSpecService._negative_prompt_payload(
-                negative_preset_snapshot
-            ),
-            source_hash="",
-            output_language=output_language,
-        )
-        components = {
-            key: base.spec["prompt"][key]
-            for key in (
-                "tag_text",
-                "natural_language_text",
-                "negative_tag_text",
-                "negative_natural_language_text",
-            )
-        }
-        try:
-            translated = await planner.translate_prompt_components(
-                components,
-                output_language,
-            )
-        except Exception as exc:
-            raise AppError(
-                "image_spec.prompt_language_failed",
-                debug_message=str(exc),
-            ) from exc
-        return plan_data, reusable_plan, translated
+        return plan_data, reusable_plan
 
     def persist_page_result(
         self,
         compilation_id: int,
         page_snapshot: dict[str, Any],
         *,
+        prompt_type: ImagePromptType,
         plan_data: dict[str, Any],
         reusable_shot_plan: dict[str, Any] | None,
-        translated: dict[str, str] | None,
         planner_preset_snapshot: dict[str, Any] | None,
         planner_system_prompt: str,
-        language_system_prompt: str,
         global_system_prompt_hash: str,
         llm_model: str | None,
-        negative_preset_snapshot: dict[str, Any] | None,
         output_language: ResolvedOutputLanguage,
         completed_pages: int,
         completed_specs: int,
@@ -469,7 +429,7 @@ class ImageSpecService:
         overwrite_manual: bool = False,
         commit: bool = False,
     ) -> dict[str, Any]:
-        """在独立短会话中原子持久化单页 ShotPlan、三类 ImageSpec 及编译进度。"""
+        """在独立短会话中原子持久化单页 ShotPlan、目标 prompt_type 的 ImageSpec 及编译进度。"""
 
         page_id = int(page_snapshot["page_id"])
         page_context = page_snapshot["page_context"]
@@ -481,6 +441,7 @@ class ImageSpecService:
         else:
             shot_plan_hash = self._shot_plan_source_hash(
                 plan=plan_data,
+                prompt_type=prompt_type,
                 planner_preset=planner_preset_snapshot,
                 planner_model=llm_model,
                 planner_system_prompt=planner_system_prompt,
@@ -489,6 +450,7 @@ class ImageSpecService:
             )
             shot_plan = self.repository.add_shot_plan(
                 page_id=page_id,
+                prompt_type=prompt_type,
                 context=page_context,
                 context_hash=page_context_hash,
                 planner_preset_id=(
@@ -509,55 +471,46 @@ class ImageSpecService:
             snapshot=page_context,
             shot_plan=plan_data,
         )
-        negative_preset_id = (
-            int(negative_preset_snapshot["id"])
-            if negative_preset_snapshot is not None
-            else None
-        )
         compilation = self.repository.get_image_spec_compilation(compilation_id)
-        existing_latest_by_type: dict[ImagePromptType, ImageSpec] = {}
+        existing_latest: ImageSpec | None = None
         if not overwrite_manual and compilation is not None:
-            for item in self.repository.list_latest_specs(script_id=compilation.script_id):
+            for item in self.repository.list_latest_specs(
+                script_id=compilation.script_id,
+                prompt_type=prompt_type,
+            ):
                 if item.page_id == page_id:
-                    existing_latest_by_type[item.prompt_type] = item
+                    existing_latest = item
+                    break
 
         spec_ids: list[int] = []
-        for prompt_type in ImagePromptType:
-            existing_latest = existing_latest_by_type.get(prompt_type)
-            if (
-                not overwrite_manual
-                and existing_latest is not None
-                and existing_latest.source == ImageSpecSource.MANUAL
-            ):
-                spec_ids.append(existing_latest.id)
-                continue
+        if (
+            not overwrite_manual
+            and existing_latest is not None
+            and existing_latest.source == ImageSpecSource.MANUAL
+        ):
+            spec_ids.append(existing_latest.id)
+        else:
             combined_source_hash = self._image_spec_source_hash(
                 context_hash=page_context_hash,
                 plan_hash=shot_plan_hash,
                 prompt_type=prompt_type,
-                negative_preset=negative_preset_snapshot,
                 output_language=output_language,
-                language_system_prompt=language_system_prompt,
             )
             compiler = compiler_for_prompt_type(prompt_type)
             compiled = compiler.compile(
                 snapshot=page_context,
                 shot_plan=deepcopy(plan_data),
-                negative_prompts=self._negative_prompt_payload(negative_preset_snapshot),
                 source_hash=combined_source_hash,
                 reference_plan=reference_plan,
                 output_language=output_language,
-                prompt_components=translated,
             )
             spec = self.repository.add_image_spec(
                 page_id=page_id,
                 shot_plan_id=shot_plan_id,
                 context_hash=page_context_hash,
                 prompt_type=prompt_type,
-                negative_prompt_preset_id=negative_preset_id,
                 spec=compiled.spec,
                 positive_prompt=compiled.positive_prompt,
-                negative_prompt=compiled.negative_prompt,
                 required_capabilities=compiled.required_capabilities,
                 warnings=compiled.warnings,
                 source_hash=combined_source_hash,
@@ -642,17 +595,20 @@ class ImageSpecService:
         context_hash: str,
         context: dict[str, Any],
     ) -> PageShotPlan | None:
-        """复用输入与规划提示未变化时的模型无关镜头计划。"""
+        """复用输入、prompt_type 与规划提示未变化时的镜头计划。"""
 
+        prompt_type: ImagePromptType = context["prompt_type"]
         for shot_plan in self.repository.list_shot_plans(
             page_id=page.id,
             context_hash=context_hash,
+            prompt_type=prompt_type,
         ):
             if shot_plan.planner_preset_id != context["planner_preset"].id:
                 continue
             plan = deepcopy(shot_plan.plan)
             current_hash = self._shot_plan_source_hash(
                 plan=plan,
+                prompt_type=prompt_type,
                 planner_preset=context["planner_preset"],
                 planner_model=context["llm_model"],
                 planner_system_prompt=context["planner_system_prompt"],
@@ -671,53 +627,38 @@ class ImageSpecService:
         resume_existing: bool = True,
         overwrite_manual: bool = False,
     ) -> dict[int, list[ImageSpec]]:
-        """复用未过期页，以及未开启 overwrite_manual 时三类均已被人工锁定的页。"""
+        """复用目标 prompt_type 下未过期页，以及未开启 overwrite_manual 时已被人工锁定的页。"""
 
-        latest = self.repository.list_latest_specs(script_id=context["script"].id)
-        by_key = {
-            (item.page_id, item.prompt_type): item
-            for item in latest
-        }
-        reusable: dict[int, list[ImageSpec]] = {}
-        expected_negative_id = (
-            context["negative_preset"].id if context["negative_preset"] else None
+        prompt_type: ImagePromptType = context["prompt_type"]
+        latest = self.repository.list_latest_specs(
+            script_id=context["script"].id,
+            prompt_type=prompt_type,
         )
+        by_page = {item.page_id: item for item in latest}
+        reusable: dict[int, list[ImageSpec]] = {}
         expected_planner_id = context["planner_preset"].id
         for page in context["pages"]:
             _, page_context_hash = contexts_by_page[page.id]
-            specs = [
-                by_key.get((page.id, prompt_type))
-                for prompt_type in ImagePromptType
-            ]
-            if any(item is None for item in specs):
+            spec = by_page.get(page.id)
+            if spec is None:
                 continue
-            typed_specs = [item for item in specs if item is not None]
-            if not overwrite_manual and all(
-                item.source == ImageSpecSource.MANUAL for item in typed_specs
-            ):
-                reusable[page.id] = typed_specs
+            if not overwrite_manual and spec.source == ImageSpecSource.MANUAL:
+                reusable[page.id] = [spec]
                 continue
-            if overwrite_manual and any(
-                item.source == ImageSpecSource.MANUAL for item in typed_specs
-            ):
+            if overwrite_manual and spec.source == ImageSpecSource.MANUAL:
                 continue
             if not resume_existing:
                 continue
-            compiled_specs = [
-                item
-                for item in typed_specs
-                if overwrite_manual or item.source != ImageSpecSource.MANUAL
-            ]
-            if len({item.shot_plan_id for item in compiled_specs}) != 1:
-                continue
-            shot_plan = compiled_specs[0].shot_plan
+            shot_plan = spec.shot_plan
             if (
                 shot_plan.context_hash != page_context_hash
+                or shot_plan.prompt_type != prompt_type
                 or shot_plan.planner_preset_id != expected_planner_id
             ):
                 continue
             current_plan_hash = self._shot_plan_source_hash(
                 plan=shot_plan.plan,
+                prompt_type=prompt_type,
                 planner_preset=context["planner_preset"],
                 planner_model=context["llm_model"],
                 planner_system_prompt=context["planner_system_prompt"],
@@ -726,26 +667,16 @@ class ImageSpecService:
             )
             if shot_plan.plan_hash != current_plan_hash:
                 continue
-            valid = True
-            for spec in compiled_specs:
-                if (
-                    spec.context_hash != page_context_hash
-                    or spec.negative_prompt_preset_id != expected_negative_id
-                ):
-                    valid = False
-                    break
-                expected_source_hash = self._image_spec_source_hash(
-                    context_hash=page_context_hash,
-                    plan_hash=current_plan_hash,
-                    prompt_type=spec.prompt_type,
-                    negative_preset=context["negative_preset"],
-                    output_language=context["output_language"],
-                )
-                if spec.source_hash != expected_source_hash:
-                    valid = False
-                    break
-            if valid:
-                reusable[page.id] = typed_specs
+            if spec.context_hash != page_context_hash:
+                continue
+            expected_source_hash = self._image_spec_source_hash(
+                context_hash=page_context_hash,
+                plan_hash=current_plan_hash,
+                prompt_type=prompt_type,
+                output_language=context["output_language"],
+            )
+            if spec.source_hash == expected_source_hash:
+                reusable[page.id] = [spec]
         return reusable
 
     def _image_spec_compilation_source_hash(
@@ -755,12 +686,15 @@ class ImageSpecService:
         page_context_source_hash: str,
         contexts_by_page: dict[int, tuple[dict[str, Any], str]],
     ) -> str:
-        """批量任务 Hash 用于审计本次页面输入上下文、Prompt 与编译器组合。"""
+        """批量任务 Hash 用于审计本次页面输入上下文、Prompt 类型与编译器组合。"""
 
+        prompt_type: ImagePromptType = context["prompt_type"]
+        compiler = compiler_for_prompt_type(prompt_type)
         return canonical_hash(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "page_context_source_hash": page_context_source_hash,
+                "prompt_type": prompt_type.value,
                 "pages": [
                     {
                         "page_id": page_id,
@@ -773,21 +707,15 @@ class ImageSpecService:
                     "id": context["planner_preset"].id,
                     "content_hash": canonical_hash(context["planner_system_prompt"]),
                 },
-                "negative_prompt": self._negative_prompt_payload(
-                    context["negative_preset"]
-                ),
                 "agent": {
                     "version": ShotPlannerAgent.VERSION,
                     "llm_model": context["llm_model"],
                 },
-                "compilers": [
-                    {
-                        "prompt_type": prompt_type.value,
-                        "key": compiler_for_prompt_type(prompt_type).compiler_key,
-                        "version": compiler_for_prompt_type(prompt_type).compiler_version,
-                    }
-                    for prompt_type in ImagePromptType
-                ],
+                "compiler": {
+                    "prompt_type": prompt_type.value,
+                    "key": compiler.compiler_key,
+                    "version": compiler.compiler_version,
+                },
             }
         )
 
@@ -833,6 +761,7 @@ class ImageSpecService:
         return {
             "id": item.id,
             "script_id": item.script_id,
+            "prompt_type": item.prompt_type.value,
             "source_hash": item.source_hash,
             "status": item.status.value,
             "total_pages": item.total_pages,
@@ -880,7 +809,6 @@ class ImageSpecService:
         context = self._prepare_context(
             script_id=script_id,
             shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
             require_review=False,
         )
         current = {item["page_id"]: item for item in self._build_page_contexts(context)}
@@ -903,10 +831,9 @@ class ImageSpecService:
         *,
         spec_id: int,
         positive_prompt: str,
-        negative_prompt: str = "",
         reference_asset_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        """人工微调单页 ImageSpec 的正向/负向提示词与参考图选择，并追加保存为 manual 版本。"""
+        """人工微调单页 ImageSpec 的正向提示词与参考图选择，并追加保存为 manual 版本。"""
 
         spec = self.repository.get_image_spec(spec_id)
         if spec is None or spec.page is None:
@@ -916,44 +843,11 @@ class ImageSpecService:
                 debug_message=f"ImageSpec not found: {spec_id}",
             )
         normalized_positive = positive_prompt.strip()
-        normalized_negative = negative_prompt.strip()
         if not normalized_positive:
             raise AppError("image_spec.prompt_invalid", status_code=422)
 
         spec_data = deepcopy(spec.spec or {})
-        prompt_block = dict(spec_data.get("prompt") or {})
-        prompt_block["positive"] = normalized_positive
-        prompt_block["negative"] = normalized_negative
-        if spec.prompt_type == ImagePromptType.TAG:
-            prompt_block["tag_text"] = normalized_positive
-            prompt_block["negative_tag_text"] = normalized_negative
-            prompt_block["combined_text"] = "\n".join(
-                part
-                for part in (
-                    str(prompt_block.get("natural_language_text") or "").strip(),
-                    normalized_positive,
-                )
-                if part
-            )
-        elif spec.prompt_type == ImagePromptType.NATURAL_LANGUAGE:
-            prompt_block["natural_language_text"] = normalized_positive
-            prompt_block["negative_natural_language_text"] = normalized_negative
-            prompt_block["combined_text"] = "\n".join(
-                part
-                for part in (
-                    normalized_positive,
-                    str(prompt_block.get("tag_text") or "").strip(),
-                )
-                if part
-            )
-        else:
-            prompt_block["natural_language_text"] = normalized_positive
-            prompt_block["tag_text"] = ""
-            prompt_block["combined_text"] = normalized_positive
-            prompt_block["negative_natural_language_text"] = normalized_negative
-            prompt_block["negative_tag_text"] = ""
-            prompt_block["negative_combined_text"] = normalized_negative
-        spec_data["prompt"] = prompt_block
+        spec_data["prompt"] = {"positive": normalized_positive}
         spec_data["manual_edited"] = True
 
         required_capabilities = list(spec.required_capabilities or ["txt2img"])
@@ -1003,10 +897,8 @@ class ImageSpecService:
             shot_plan_id=spec.shot_plan_id,
             context_hash=resolved_context_hash,
             prompt_type=spec.prompt_type,
-            negative_prompt_preset_id=spec.negative_prompt_preset_id,
             spec=spec_data,
             positive_prompt=normalized_positive,
-            negative_prompt=normalized_negative,
             required_capabilities=required_capabilities,
             warnings=list(spec.warnings or []),
             source_hash=spec.source_hash,
@@ -1043,10 +935,8 @@ class ImageSpecService:
                 shot_plan_id=compiled.shot_plan_id,
                 context_hash=compiled.context_hash,
                 prompt_type=compiled.prompt_type,
-                negative_prompt_preset_id=compiled.negative_prompt_preset_id,
                 spec=deepcopy(compiled.spec or {}),
                 positive_prompt=compiled.positive_prompt,
-                negative_prompt=compiled.negative_prompt,
                 required_capabilities=list(compiled.required_capabilities or []),
                 warnings=deepcopy(compiled.warnings or []),
                 source_hash=compiled.source_hash,
@@ -1062,7 +952,6 @@ class ImageSpecService:
             context = self._prepare_context(
                 script_id=spec.page.script_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
                 page_ids=[spec.page_id],
                 require_review=False,
             )
@@ -1105,7 +994,6 @@ class ImageSpecService:
         context = self._prepare_context(
             script_id=script_id,
             shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
         )
         return canonical_hash(self._page_context_source_payload(context))
 
@@ -1117,7 +1005,6 @@ class ImageSpecService:
         context = self._prepare_context(
             script_id=script_id,
             shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
             page_ids=page_ids,
             require_review=False,
         )
@@ -1128,18 +1015,9 @@ class ImageSpecService:
 
     def current_image_spec_source_hash(self, spec: ImageSpec) -> str:
         """按当前 Prompt 类型、预设与输出语言重算来源，用于生成前判定 stale。"""
-        raw_language = str((spec.spec or {}).get("prompt_language") or "")
-        if raw_language not in {
-            ResolvedOutputLanguage.CHINESE.value,
-            ResolvedOutputLanguage.ENGLISH.value,
-        }:
-            # 历史冻结的 original 规格平滑标记为需重新准备，不在列表查询时抛异常。
-            return canonical_hash({"legacy_prompt_language": raw_language, "spec_id": spec.id})
-        resolved_language = ResolvedOutputLanguage(raw_language)
-        negative_preset = (
-            self.repository.get_prompt_preset(spec.negative_prompt_preset_id)
-            if spec.negative_prompt_preset_id is not None
-            else None
+        resolved_language = coerce_resolved_output_language(
+            (spec.spec or {}).get("prompt_language"),
+            default=ResolvedOutputLanguage.ENGLISH,
         )
         planner_preset = (
             self.repository.get_prompt_preset(spec.shot_plan.planner_preset_id)
@@ -1148,6 +1026,7 @@ class ImageSpecService:
         )
         current_plan_hash = self._shot_plan_source_hash(
             plan=spec.shot_plan.plan or {},
+            prompt_type=spec.prompt_type,
             planner_preset=planner_preset,
             planner_model=spec.shot_plan.planner_model,
             output_language=resolved_language,
@@ -1156,7 +1035,6 @@ class ImageSpecService:
             context_hash=spec.context_hash,
             plan_hash=current_plan_hash,
             prompt_type=spec.prompt_type,
-            negative_preset=negative_preset,
             output_language=resolved_language,
         )
 
@@ -1165,7 +1043,6 @@ class ImageSpecService:
         *,
         script_id: int,
         shot_planner_preset_id: int | None,
-        negative_prompt_preset_id: int | None,
         page_ids: list[int] | None = None,
         require_review: bool = True,
     ) -> dict[str, Any]:
@@ -1187,7 +1064,7 @@ class ImageSpecService:
         pages = [
             page
             for page in self.repository.list_script_pages(script_id)
-            if (page.summary or "").strip()
+            if (page.visual_description or "").strip()
         ]
         if page_ids is not None:
             requested = set(page_ids)
@@ -1226,16 +1103,6 @@ class ImageSpecService:
                 ImagePromptPresetKind.SHOT_PLANNER_SYSTEM_PROMPT
             )
         )
-        negative_preset = (
-            self.repository.get_prompt_preset(
-                negative_prompt_preset_id,
-                ImagePromptPresetKind.NEGATIVE_PROMPT,
-            )
-            if negative_prompt_preset_id is not None
-            else self.repository.get_default_prompt_preset(
-                ImagePromptPresetKind.NEGATIVE_PROMPT
-            )
-        )
         if planner_preset is None:
             raise ValueError("ShotPlanner prompt preset is required.")
         assets = self.repository.list_project_assets(script.project_id, approved_only=True)
@@ -1260,7 +1127,6 @@ class ImageSpecService:
                 "key": prop.prop_key,
                 "name": prop.name,
                 "description": prop.description,
-                "negative_constraints": prop.negative_constraints,
                 "assets": assets_by_owner.get((VisualEntityType.PROP.value, prop.id), []),
             }
             for prop in props
@@ -1272,9 +1138,7 @@ class ImageSpecService:
             "pages": pages,
             "planner_preset": planner_preset,
             "planner_system_prompt": self._planner_system_prompt(planner_preset),
-            "language_system_prompt": self._language_system_prompt(),
             "global_system_prompt_hash": self._global_system_prompt_hash(),
-            "negative_preset": negative_preset,
             "assets": assets,
             "asset_payloads": asset_payloads,
             "assets_by_owner": assets_by_owner,
@@ -1332,7 +1196,6 @@ class ImageSpecService:
                         "patterns": [],
                         "accessories": [],
                         "trigger_tokens": [],
-                        "negative_constraints": "",
                         "assets": [],
                         "garment_states": {},
                         "conditions": {},
@@ -1350,7 +1213,6 @@ class ImageSpecService:
                             "role": project_char.role,
                             "background": project_char.background,
                             "appearance": project_char.appearance,
-                            "negative_constraints": project_char.negative_constraints,
                         },
                         "hairstyle": (
                             section_char.current_hairstyle.strip()
@@ -1358,7 +1220,6 @@ class ImageSpecService:
                         ),
                         "outfit": outfit_state,
                         "accessories": {"description": accessories, "states": {}},
-                        "negative_constraints": section_char.negative_constraints,
                         "identity_assets": context["assets_by_owner"].get(
                             (VisualEntityType.CHARACTER.value, project_char.id), []
                         ),
@@ -1366,8 +1227,6 @@ class ImageSpecService:
                         "held_props": [],
                         "held_prop_assets": [],
                         "section_context": {
-                            "current_state": section_char.current_state,
-                            "emotion": section_char.emotion,
                             "temporary_changes": section_char.temporary_changes,
                         },
                     }
@@ -1417,7 +1276,6 @@ class ImageSpecService:
                 "weather": "",
                 "environment_details": scene.environment_details,
                 "color_palette": scene.color_palette,
-                "negative_constraints": scene.negative_constraints,
                 "landmarks": list(scene.landmarks or []) if approved else [],
                 "spatial_relations": deepcopy(scene.spatial_relations or {}) if approved else {},
                 "object_states": {},
@@ -1437,38 +1295,31 @@ class ImageSpecService:
         page_context_hash: str,
         shot_plan: PageShotPlan,
         prompt_type: ImagePromptType,
-        negative_preset: ImagePromptPreset | None,
         reference_plan: dict[str, Any] | None = None,
         output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
-        prompt_components: dict[str, str] | None = None,
     ) -> ImageSpec:
         plan_data = deepcopy(shot_plan.plan or {})
         combined_source_hash = self._image_spec_source_hash(
             context_hash=page_context_hash,
             plan_hash=shot_plan.plan_hash,
             prompt_type=prompt_type,
-            negative_preset=negative_preset,
             output_language=output_language,
         )
         compiler = compiler_for_prompt_type(prompt_type)
         compiled = compiler.compile(
             snapshot=page_context,
             shot_plan=plan_data,
-            negative_prompts=self._negative_prompt_payload(negative_preset),
             source_hash=combined_source_hash,
             reference_plan=reference_plan,
             output_language=output_language,
-            prompt_components=prompt_components,
         )
         return self.repository.add_image_spec(
             page_id=page.id,
             shot_plan_id=shot_plan.id,
             context_hash=page_context_hash,
             prompt_type=prompt_type,
-            negative_prompt_preset_id=negative_preset.id if negative_preset else None,
             spec=compiled.spec,
             positive_prompt=compiled.positive_prompt,
-            negative_prompt=compiled.negative_prompt,
             required_capabilities=compiled.required_capabilities,
             warnings=compiled.warnings,
             source_hash=combined_source_hash,
@@ -1484,49 +1335,21 @@ class ImageSpecService:
         context_hash: str,
         plan_hash: str,
         prompt_type: ImagePromptType,
-        negative_preset: ImagePromptPreset | dict[str, Any] | None,
         output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
-        language_system_prompt: str | None = None,
     ) -> str:
-        """来源锁定页面上下文、镜头、选图规则、输出语言和负向 Prompt。"""
+        """来源锁定页面上下文、镜头、选图规则与输出语言（不再绑定负向预设）。"""
 
         compiler = compiler_for_prompt_type(prompt_type)
         resolved_language = coerce_resolved_output_language(
             output_language,
             default=ResolvedOutputLanguage.ENGLISH,
         )
-        resolved_language_prompt = (
-            language_system_prompt
-            if language_system_prompt is not None
-            else self._language_system_prompt()
-        )
-        if isinstance(negative_preset, dict):
-            negative_preset_payload: dict[str, Any] | None = {
-                "id": negative_preset["id"],
-                "kind": negative_preset["kind"],
-                "tag_content_hash": canonical_hash(negative_preset.get("tag_content", "")),
-                "natural_language_content_hash": canonical_hash(
-                    negative_preset.get("natural_language_content", "")
-                ),
-            }
-        elif negative_preset is not None:
-            negative_preset_payload = {
-                "id": negative_preset.id,
-                "kind": negative_preset.kind.value,
-                "tag_content_hash": canonical_hash(negative_preset.tag_content),
-                "natural_language_content_hash": canonical_hash(
-                    negative_preset.natural_language_content
-                ),
-            }
-        else:
-            negative_preset_payload = None
         return canonical_hash(
             {
                 "context_hash": context_hash,
                 "plan_hash": plan_hash,
                 "prompt_type": prompt_type.value,
                 "prompt_language": resolved_language.value,
-                "language_prompt_hash": canonical_hash(resolved_language_prompt),
                 "reference_language_prompt_hash": canonical_hash(
                     PromptLoader.load(
                         "qwen21_reference_prompt_zh.json"
@@ -1539,7 +1362,6 @@ class ImageSpecService:
                     "version": compiler.compiler_version,
                 },
                 "reference_selector_version": ReferenceSelectionService.VERSION,
-                "negative_prompt_preset": negative_preset_payload,
             }
         )
 
@@ -1549,11 +1371,6 @@ class ImageSpecService:
             SystemPromptKey.SHOT_PLANNER, fallback=preset.content,
         )
         return content if content is not None else PromptLoader.load("shot_planner_prompt.md")
-
-    def _language_system_prompt(self) -> str:
-        """语言转换也消费同一设置来源，修改后旧规格可检测到规则过期。"""
-        content = ComicRepository(self.repository.session).get_system_prompt_content(SystemPromptKey.SHOT_LANGUAGE)
-        return content if content is not None else PromptLoader.load("image_spec_language_prompt.md")
 
     def _global_system_prompt_hash(self) -> str:
         """全局上下文参与生成来源；API Key 从不进入来源或快照。"""
@@ -1565,13 +1382,14 @@ class ImageSpecService:
         self,
         *,
         plan: dict[str, Any],
+        prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         planner_preset: ImagePromptPreset | dict[str, Any] | None,
         planner_model: str | None,
         planner_system_prompt: str | None = None,
         global_system_prompt_hash: str | None = None,
         output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
     ) -> str:
-        """镜头计划 Hash 同时锁定计划内容、输出语言和产生它的 Agent/Prompt/模型。"""
+        """镜头计划 Hash 同时锁定计划内容、目标 prompt_type、输出语言和产生它的 Agent/Prompt/模型。"""
 
         resolved_language = coerce_resolved_output_language(
             output_language,
@@ -1598,6 +1416,7 @@ class ImageSpecService:
         return canonical_hash(
             {
                 "plan": plan,
+                "prompt_type": prompt_type.value,
                 "output_language": resolved_language.value,
                 "planner_preset": planner_preset_payload,
                 "agent": {
@@ -1636,13 +1455,10 @@ class ImageSpecService:
                 for section_char in page.visual_characters
                 if section_char.character is not None
             ),
-            "summary": page.summary or "",
-            "characters": page.characters or "",
-            "clothing": page.clothing or "",
-            "scene": page.scene or "",
+            "visual_description": page.visual_description or "",
             "composition": page.composition or "",
-            "character_action": page.character_action or "",
-            # dialogue 仅作为 ShotPlanner 理解剧情的上下文，编译器不会写进 Prompt。
+            "temporary_state": page.temporary_state or "",
+            # dialogue 仅作为 ShotPlanner 理解剧情的上下文，不绘制成画面文字。
             "dialogue": page.dialogue or "无",
         }
 
@@ -1665,7 +1481,6 @@ class ImageSpecService:
             "patterns": list(item.patterns or []),
             "accessories": list(item.accessories or []),
             "trigger_tokens": list(item.trigger_tokens or []),
-            "negative_constraints": item.negative_constraints,
             "assets": assets,
         }
 
@@ -1701,7 +1516,6 @@ class ImageSpecService:
             "patterns": payload["patterns"],
             "accessories": payload["accessories"],
             "trigger_tokens": payload["trigger_tokens"],
-            "negative_constraints": item.negative_constraints,
             "assets": assets,
         }
 
@@ -1770,22 +1584,6 @@ class ImageSpecService:
         return payload
 
     @staticmethod
-    def _negative_prompt_payload(item: ImagePromptPreset | dict[str, Any] | None) -> dict[str, str]:
-        """负向预设按两种基础表达返回；混合型由编译器按固定顺序合并。"""
-
-        if item is None:
-            return {"tag": "", "natural_language": ""}
-        if isinstance(item, dict):
-            return {
-                "tag": str(item.get("tag_content", "")),
-                "natural_language": str(item.get("natural_language_content", "")),
-            }
-        return {
-            "tag": item.tag_content,
-            "natural_language": item.natural_language_content,
-        }
-
-    @staticmethod
     def _available_controls(snapshot: dict[str, Any]) -> list[str]:
         roles = {
             asset.get("role")
@@ -1822,7 +1620,6 @@ class ImageSpecService:
             "source": spec.source.value,
             "spec": deepcopy(spec.spec or {}),
             "positive_prompt": spec.positive_prompt,
-            "negative_prompt": spec.negative_prompt,
             "required_capabilities": list(spec.required_capabilities or []),
             "warnings": deepcopy(spec.warnings or []),
             "source_hash": spec.source_hash,

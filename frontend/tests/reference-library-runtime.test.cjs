@@ -251,19 +251,7 @@ const harness = (query = {}) => {
     previewReferencePrompts: async (projectId, payload) => {
       calls.previews.push({ projectId, payload })
       return {
-        visual_profiles: [
-          {
-            id: 1,
-            revision: 1,
-            source_hash: 'a'.repeat(64),
-            kind: 'character',
-            project_id: 1,
-            owner_id: 11,
-            format_version: 1,
-            data: { human: true, facts: [] },
-          },
-        ],
-        prompts: Object.fromEntries(payload.roles.map((role) => [role, { positive: `生成 ${role}`, negative: '不要拼图' }])),
+        prompts: Object.fromEntries(payload.roles.map((role) => [role, `生成 ${role}`])),
       }
     },
     createReferenceTask: async (projectId, payload) => {
@@ -371,6 +359,28 @@ const harness = (query = {}) => {
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async () => {} } },
     '@element-plus/icons-vue': {},
     '@/api/errors': srcLoader.load('api/errors.ts'),
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [
+        {
+          id: 9,
+          name: '全局默认负向',
+          kind: 'negative_prompt',
+          content: '',
+          tag_content: 'lowres, bad hands',
+          natural_language_content: 'Avoid blurry artifacts.',
+          description: null,
+          is_default: true,
+        },
+      ],
+      renderNegativePresetForPromptType: (preset, promptType) => {
+        if (!preset) return ''
+        const tag = (preset.tag_content ?? '').trim()
+        const nl = (preset.natural_language_content ?? '').trim()
+        if (promptType === 'tag') return tag
+        if (promptType === 'natural_language') return nl
+        return [nl, tag].filter(Boolean).join('\n')
+      },
+    },
     '@/api/jobs': jobsApi,
     '@/api/references': api,
     '@/api/visualSettings': visualApi,
@@ -462,47 +472,49 @@ test('固定场景上传与生成提交强外键 scene_id，不附带人物或�
   }
 })
 
-test('提炼失败保留手改描述及原摘要、禁止提交，重试成功后引用准确修订', async () => {
+test('提示词生成失败保留手改描述并禁止提交，重试成功后可携带自定义负向词提交', async () => {
   const h = harness()
   try {
     await h.flush()
     h.state.openGenerator('identity_face')
     await h.flush()
-    h.state.generateForm.prompts.identity_face.positive = '手改内容'
+    h.state.generateForm.prompts.identity_face = '手改内容'
     const original = h.api.previewReferencePrompts
     h.api.previewReferencePrompts = async () => { throw new Error('reference.profile_extraction_failed') }
     await h.state.refreshPrompts(false, true)
-    assert.equal(h.state.generateForm.prompts.identity_face.positive, '手改内容')
-    assert.equal(h.state.visualProfiles.value[0].revision, 1)
+    assert.equal(h.state.generateForm.prompts.identity_face, '手改内容')
     assert.equal(h.state.previewReady.value, false)
     assert.equal(h.state.canCreate.value, false)
     await h.state.submitGeneration()
     assert.equal(h.calls.created.length, 0)
     h.api.previewReferencePrompts = original
     await h.state.refreshPrompts(false)
+    h.state.generateForm.negative_prompt = '本次临时排除水印'
     await h.state.submitGeneration()
-    assert.deepEqual(h.calls.created[0].payload.visual_profile_refs, [{ id: 1, revision: 1, source_hash: 'a'.repeat(64) }])
+    assert.equal(h.calls.created[0].payload.prompts.identity_face, '生成 identity_face')
+    assert.equal(h.calls.created[0].payload.negative_prompt, '本次临时排除水印')
   } finally {
     h.close()
   }
 })
 
-test('未保存摘要禁止提交和自动重编译，保存修订后只重新准备描述', async () => {
+test('修改工具或预设按 prompt_type 自动填充负向词，清空仅影响本次提交', async () => {
   const h = harness()
   try {
+    h.props.tools[0].prompt_type = 'natural_language'
+    h.props.tools[1].prompt_type = 'tag'
+    await h.state.loadNegativePresets()
     await h.flush()
     h.state.openGenerator('identity_face')
     await h.flush()
-    h.state.visualDirty.value = true
-    const count = h.calls.previews.length
-    h.state.generateForm.roles = ['identity_face', 'identity_back']
+    assert.equal(h.state.generateForm.negative_prompt, 'Avoid blurry artifacts.')
+    h.state.generateForm.tool_preset_id = 2
     h.state.configurationChanged()
-    assert.equal(h.state.canCreate.value, false)
-    assert.equal(h.calls.previews.length, count)
-    await h.state.profileUpdated([{ ...h.state.visualProfiles.value[0], revision: 2 }])
-    assert.equal(h.calls.previews.length, count + 1)
-    assert.equal(h.calls.created.length, 0)
-    assert.equal(h.state.visualDirty.value, false)
+    await h.flush()
+    assert.equal(h.state.generateForm.negative_prompt, 'lowres, bad hands')
+    h.state.generateForm.negative_prompt = ''
+    await h.state.submitGeneration()
+    assert.equal(h.calls.created[0].payload.negative_prompt, '')
   } finally {
     h.close()
   }

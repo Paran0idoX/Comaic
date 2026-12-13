@@ -67,13 +67,11 @@ class SystemPromptKey(str, Enum):
     OUTLINE_CONVERSATION = "outline_conversation"
     OUTLINE_UPDATE = "outline_update"
     OUTLINE_CHARACTER = "outline_character"
-    OUTLINE_SNAPSHOT = "outline_snapshot"
     SCRIPT_PLANNING = "script_planning"
     SCRIPT_WRITER = "script_writer"
     SCRIPT_SUPERVISOR = "script_supervisor"
-    REFERENCE_VISUAL_EXTRACTION = "reference_visual_extraction"
+    REFERENCE_PROMPT = "reference_prompt"
     SHOT_PLANNER = "shot_planner"
-    SHOT_LANGUAGE = "shot_language"
 
 
 class ImageSpecStaleReason(str, Enum):
@@ -406,51 +404,6 @@ class LLMProvider(str, Enum):
     OLLAMA = "ollama"
     AWS_BEDROCK = "aws_bedrock"
     XAI = "xai"
-
-
-class ReferenceProfileKind(str, Enum):
-    """参考图视觉摘要的独立来源，服装版本不能重新定义人物身份。"""
-
-    CHARACTER = "character"
-    OUTFIT = "outfit"
-    SCENE = "scene"
-    PROP = "prop"
-
-
-class ReferenceProfileView(str, Enum):
-    """视觉摘要仅使用当前可生成用途。"""
-
-    IDENTITY_FACE = "identity_face"
-    IDENTITY_FULL_BODY = "identity_full_body"
-    IDENTITY_SIDE = "identity_side"
-    IDENTITY_BACK = "identity_back"
-    SCENE_MASTER = "scene_master"
-    PROP_REFERENCE = "prop_reference"
-
-
-class ReferenceFactKind(str, Enum):
-    """视觉事实的语义，用于服装覆盖及视角投影。"""
-
-    IDENTITY = "identity"
-    FACE = "face"
-    HEAD = "head"
-    BODY = "body"
-    CLOTHING = "clothing"
-    WEARABLE = "wearable"
-    COLOR = "color"
-    ENVIRONMENT = "environment"
-    LAYOUT = "layout"
-    MATERIAL = "material"
-    LIGHTING = "lighting"
-    OBJECT_STATE = "object_state"
-    SHAPE = "shape"
-
-
-class ReferenceFactPolarity(str, Enum):
-    """正向视觉事实和负向排除项必须分开。"""
-
-    REQUIRED = "required"
-    FORBIDDEN = "forbidden"
 
 
 class JobKind(str, Enum):

@@ -65,27 +65,34 @@ def _tiny_png(color: tuple[int, int, int] = (40, 70, 100)) -> bytes:
 class FakeShotPlannerAgent:
     VERSION = "test"
 
-    def __init__(self, **_kwargs):
-        pass
+    def __init__(self, *, prompt_type=ImagePromptType.NATURAL_LANGUAGE, output_language=None, **_kwargs):
+        self.prompt_type = ImagePromptType(prompt_type)
+        self.output_language = output_language
 
-    async def translate_prompt_components(self, components, _language):
-        return dict(components)
-
-    async def plan(self, *, snapshot, **_kwargs):
+    async def plan(self, *, snapshot, prompt_type=None, **_kwargs):
+        resolved_type = ImagePromptType(prompt_type or self.prompt_type)
+        char_bits = []
+        for character in snapshot.get("characters", []):
+            appearance = (character.get("identity") or {}).get("appearance", "")
+            outfit = ", ".join((character.get("outfit") or {}).get("garment_components", []))
+            char_bits.append(f"{character['name']} ({appearance}, {outfit})")
+        conditions = snapshot.get("scene_conditions") or {}
+        cond_text = ", ".join(str(v) for v in conditions.values() if str(v).strip())
+        if resolved_type == ImagePromptType.TAG:
+            prompt = f"medium shot, {', '.join(char_bits)}, checks the generator, {cond_text}"
+        elif resolved_type == ImagePromptType.HYBRID:
+            prompt = (
+                f"Medium shot of {', '.join(char_bits)} checking the generator ({cond_text}).\n"
+                f"medium shot, checks the generator, {cond_text}"
+            )
+        else:
+            prompt = f"Medium shot of {', '.join(char_bits)} checking the generator ({cond_text})."
         return {
-            "camera": {
-                "shot_type": "medium shot",
-                "angle": "eye level",
-                "lens_mm": 50,
-            },
             "subjects": [
                 {
                     "character_key": character["character_key"],
-                    "action": "checks the generator",
-                    "pose": "leaning forward",
-                    "expression": "focused",
-                    "gaze": "generator",
-                    "orientation": "three-quarter view",
+                    "reference_view": "three_quarter",
+                    "reference_framing": "half_body",
                     "region": {
                         "x": 0.1,
                         "y": 0.1,
@@ -93,17 +100,17 @@ class FakeShotPlannerAgent:
                         "height": 0.8,
                     },
                     "depth_order": 1,
-                    "control_requirements": [],
+                    "visible_prop_keys": [],
                 }
                 for character in snapshot["characters"]
             ],
             "scene": {
-                "framing_notes": "generator remains behind Alice",
-                "focal_point": "Alice and the generator",
-                "negative_space": "upper right",
-                "control_requirements": [],
+                "background_visible": True,
+                "visible_prop_keys": [],
             },
-            "render_text": False,
+            "positive_prompt": prompt,
+            "control_requirements": [],
+            "warnings": [],
         }
 
 
@@ -137,7 +144,6 @@ def _seed_project(session):
         name="Alice",
         role="mechanic",
         appearance="amber eyes and a small left-eyebrow scar",
-        negative_constraints="never change eye color",
         default_hairstyle="short black bob",
         default_clothing="work shirt",
     )
@@ -151,7 +157,6 @@ def _seed_project(session):
         landmarks=["arched east window"],
         spatial_relations={"generator": "below_window"},
         camera_presets=[],
-        negative_constraints="no extra windows",
         status=ApprovalStatus.APPROVED,
     )
     prop = ProjectProp(
@@ -159,7 +164,6 @@ def _seed_project(session):
         prop_key="brass_key",
         name="Brass key",
         description="small brass key",
-        negative_constraints="",
         status=ApprovalStatus.APPROVED,
     )
     script = ComicScript(
@@ -195,7 +199,6 @@ def _seed_project(session):
         patterns=[],
         accessories=["red tool belt"],
         trigger_tokens=["repair_coat_v1"],
-        negative_constraints="no red coat",
         status=ApprovalStatus.APPROVED,
     )
     session.add(outfit)
@@ -208,8 +211,7 @@ def _seed_project(session):
         current_hairstyle="short black bob",
         current_clothing="free text that must not override the outfit",
         current_accessories="red tool belt",
-        current_state="alert",
-        negative_constraints="keep the eyebrow scar",
+        temporary_changes="alert",
     )
     pages = [
         ComicPage(
@@ -220,12 +222,9 @@ def _seed_project(session):
             bound_scene=scene,
             plan_beat=f"Repair step {page_no}",
             page_no=page_no,
-            summary=f"Repair step {page_no}",
-            characters="Alice",
-            clothing="repair coat",
-            scene="workshop",
+            visual_description=f"Repair step {page_no}: Alice checks the generator in the workshop wearing a repair coat.",
             composition="medium shot",
-            character_action="checks the generator",
+            temporary_state="",
             dialogue="No text",
             scene_conditions={
                 "time_of_day": "night",
@@ -314,12 +313,9 @@ def test_manual_page_edit_preserves_scene_and_character_bindings() -> None:
 
     updated = ScriptWritingService(ComicRepository(session)).update_manual_page_script(
         page_id=original.id,
-        summary="Updated repair step",
-        characters=original.characters,
-        clothing=original.clothing,
-        scene=original.scene,
+        visual_description="Updated repair step",
         composition=original.composition,
-        character_action=original.character_action,
+        temporary_state=original.temporary_state,
         dialogue=original.dialogue,
     )
 
@@ -353,12 +349,9 @@ def test_manual_page_edit_clears_stale_selection_but_preserves_candidate() -> No
 
     updated = ScriptWritingService(ComicRepository(session)).update_manual_page_script(
         page_id=original.id,
-        summary="A revised repair step",
-        characters=original.characters,
-        clothing=original.clothing,
-        scene=original.scene,
+        visual_description="A revised repair step",
         composition=original.composition,
-        character_action=original.character_action,
+        temporary_state=original.temporary_state,
         dialogue=original.dialogue,
     )
 
@@ -373,12 +366,9 @@ def test_image_spec_compile_rejects_manually_edited_unreviewed_page() -> None:
     original = pages[0]
     ScriptWritingService(ComicRepository(session)).update_manual_page_script(
         page_id=original.id,
-        summary="A revised repair step",
-        characters=original.characters,
-        clothing=original.clothing,
-        scene=original.scene,
+        visual_description="A revised repair step",
         composition=original.composition,
-        character_action=original.character_action,
+        temporary_state=original.temporary_state,
         dialogue=original.dialogue,
     )
 
@@ -386,7 +376,6 @@ def test_image_spec_compile_rejects_manually_edited_unreviewed_page() -> None:
         ImageSpecService(ImageSpecRepository(session))._prepare_context(
             script_id=script.id,
             shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
         )
 
     assert exc_info.value.code == "script.pages_not_reviewed"
@@ -395,7 +384,7 @@ def test_image_spec_compile_rejects_manually_edited_unreviewed_page() -> None:
 
 
 @pytest.mark.asyncio
-async def test_full_compile_generates_three_prompt_specs_from_shared_visual_truth(
+async def test_compile_generates_single_prompt_type_specs_on_demand_without_negative_prompt(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
@@ -410,41 +399,27 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.TAG,
         concurrency=2,
     )
 
     assert final_job.status == JobStatus.SUCCEEDED
-    assert compilation.total_specs == 6
-    assert compilation.completed_specs == 6
+    assert compilation.prompt_type == ImagePromptType.TAG
+    assert compilation.total_specs == 2
+    assert compilation.completed_specs == 2
     specs = service.list_script_specs(script_id=script.id)
-    assert len(specs) == 6
+    assert len(specs) == 2
     assert all(item["source"] == ImageSpecSource.COMPILED.value for item in specs)
-    page_two_specs = [item for item in specs if item["page_no"] == 2]
-    tag_spec = next(item for item in page_two_specs if item["prompt_type"] == "tag")
-    natural_spec = next(
-        item for item in page_two_specs if item["prompt_type"] == "natural_language"
-    )
-    hybrid_spec = next(item for item in page_two_specs if item["prompt_type"] == "hybrid")
+    assert all(item["prompt_type"] == "tag" for item in specs)
+    assert all("negative_prompt" not in item for item in specs)
+    tag_spec = next(item for item in specs if item["page_no"] == 2)
 
     assert "free text that must not override" not in tag_spec["positive_prompt"]
     assert "navy repair coat" in tag_spec["positive_prompt"]
-    assert "holding brass_key" not in tag_spec["positive_prompt"]
     assert "warm desk lamp" in tag_spec["positive_prompt"]
-    assert "never change eye color" in tag_spec["negative_prompt"]
-    assert "no red coat" in tag_spec["negative_prompt"]
-    assert "no extra windows" in tag_spec["negative_prompt"]
+    assert "negative" not in tag_spec["spec"]["prompt"]
     assert "lora" not in tag_spec["required_capabilities"]
     assert tag_spec["spec"]["subjects"][0]["props"] == []
-    assert hybrid_spec["positive_prompt"] == (
-        f"{natural_spec['positive_prompt']}\n{tag_spec['positive_prompt']}"
-    )
-    assert len({item["shot_plan_id"] for item in page_two_specs}) == 1
-    assert (
-        tag_spec["spec"]["reference_plan"]
-        == natural_spec["spec"]["reference_plan"]
-        == hybrid_spec["spec"]["reference_plan"]
-    )
     assert "style" not in tag_spec["spec"]
     session.refresh(pages[0])
     assert pages[0].status == ComicPageStatus.SPEC_READY
@@ -453,16 +428,28 @@ async def test_full_compile_generates_three_prompt_specs_from_shared_visual_trut
         plan.page.page_no: plan.context
         for plan in [session.get(ImageSpec, item["id"]).shot_plan for item in specs]
     }
-    assert shot_plans[1]["page_script"]["summary"] == pages[0].summary
+    assert shot_plans[1]["page_script"]["visual_description"] == pages[0].visual_description
     assert shot_plans[1]["characters"][0]["identity"] == shot_plans[2]["characters"][0]["identity"]
     assert shot_plans[2]["characters"][0]["held_props"] == []
     assert not {"continuity", "continuity_progress"} & {
         ev.data.get("kind") for ev in events
     }
-    assert all(
-        "amber eyes and a small left-eyebrow scar" in item["positive_prompt"]
-        for item in specs
+
+    # 按需再编译 natural_language：独立生成 2 条规格，不覆盖已生成的 tag 规格
+    nl_comp, nl_job, _ = await compile_specs_via_job(
+        service,
+        script_id=script.id,
+        shot_planner_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        concurrency=2,
     )
+    assert nl_job.status == JobStatus.SUCCEEDED
+    assert nl_comp.prompt_type == ImagePromptType.NATURAL_LANGUAGE
+    all_specs = service.list_script_specs(script_id=script.id)
+    assert len(all_specs) == 4
+    page_two_specs = [item for item in all_specs if item["page_no"] == 2]
+    assert {item["prompt_type"] for item in page_two_specs} == {"tag", "natural_language"}
+    assert len({item["shot_plan_id"] for item in page_two_specs}) == 2
 
 
 @pytest.mark.asyncio
@@ -479,13 +466,13 @@ async def test_spec_list_reports_current_pages_and_stale_reasons(monkeypatch) ->
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
     assert final_job.status == JobStatus.SUCCEEDED
     original = service.list_script_specs(script_id=script.id)
-    assert len(original) == 6
+    assert len(original) == 2
     assert all(not item["spec_stale"] and not item["stale_reasons"] for item in original)
-    pages[0].summary += " revised"
+    pages[0].visual_description += " revised"
     session.commit()
     updated = service.list_script_specs(script_id=script.id)
     assert all(item["spec_stale"] for item in updated if item["page_id"] == pages[0].id)
@@ -626,12 +613,12 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         concurrency=2,
     )
     assert first_job.status == JobStatus.FAILED
     assert first_job.error_code == "image_spec.shot_plan_invalid"
-    assert len(service.list_script_specs(script_id=script.id)) == 3
+    assert len(service.list_script_specs(script_id=script.id)) == 1
     first_attempt = service.list_image_spec_compilations(script.id)[0]
     assert first_attempt["status"] == "failed"
     assert first_attempt["error_message"] is None
@@ -650,7 +637,7 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         concurrency=2,
     )
 
@@ -662,7 +649,7 @@ async def test_partial_shot_plans_are_persisted_and_next_compile_resumes(
         and ev.data.get("reused_page_nos") == [1]
         for ev in second_events
     )
-    assert len(service.list_script_specs(script_id=script.id)) == 6
+    assert len(service.list_script_specs(script_id=script.id)) == 2
     assert service.list_image_spec_compilations(script.id)[0]["status"] == "succeeded"
 
 
@@ -689,7 +676,7 @@ async def test_unchanged_inputs_reuse_prepared_prompts_without_replanning(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
     assert j1.status == JobStatus.SUCCEEDED
     assert sorted(CountingShotPlanner.calls) == [1, 2]
@@ -699,7 +686,7 @@ async def test_unchanged_inputs_reuse_prepared_prompts_without_replanning(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
 
     assert j2.status == JobStatus.SUCCEEDED
@@ -715,7 +702,7 @@ async def test_unchanged_inputs_reuse_prepared_prompts_without_replanning(
         for ev in second_events
         if ev.type == "progress" and ev.data.get("kind") == "resume"
     )
-    assert resume["completed_specs"] == 6
+    assert resume["completed_specs"] == 2
 
 
 @pytest.mark.parametrize("kind", ["outfit", "scene"])
@@ -761,7 +748,7 @@ async def test_manual_image_spec_edit_saves_manual_source_and_validates_referenc
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
     assert job.status == JobStatus.SUCCEEDED
 
@@ -782,13 +769,12 @@ async def test_manual_image_spec_edit_saves_manual_source_and_validates_referenc
     edited = service.update_image_spec(
         spec_id=nl_spec["id"],
         positive_prompt="Hand-crafted lighting and focus on Alice.",
-        negative_prompt="Avoid lens flare.",
         reference_asset_ids=[scene_asset.id, face_asset.id],
     )
     assert edited["id"] != nl_spec["id"]
     assert edited["source"] == ImageSpecSource.MANUAL.value
     assert edited["positive_prompt"] == "Hand-crafted lighting and focus on Alice."
-    assert edited["negative_prompt"] == "Avoid lens flare."
+    assert "negative_prompt" not in edited
     assert edited["spec"]["reference_plan"]["selector_version"] == "manual"
     assert [
         item["asset_id"] for item in edited["spec"]["reference_plan"]["items"]
@@ -799,7 +785,6 @@ async def test_manual_image_spec_edit_saves_manual_source_and_validates_referenc
     cleared = service.update_image_spec(
         spec_id=edited["id"],
         positive_prompt="Text only override.",
-        negative_prompt="",
         reference_asset_ids=[],
     )
     assert cleared["spec"]["reference_plan"]["items"] == []
@@ -845,56 +830,44 @@ async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
     assert job1.status == JobStatus.SUCCEEDED
 
-    # 第 1 页只手工修改 natural_language；第 2 页三类全部手工锁定
+    # 第 2 页手工锁定；第 1 页保持自动编译
     all_specs = service.list_script_specs(script_id=script.id)
-    p1_nl = next(
+    p2_nl = next(
         s
         for s in all_specs
-        if s["page_no"] == 1 and s["prompt_type"] == ImagePromptType.NATURAL_LANGUAGE.value
+        if s["page_no"] == 2 and s["prompt_type"] == ImagePromptType.NATURAL_LANGUAGE.value
     )
-    p1_manual = service.update_image_spec(
-        spec_id=p1_nl["id"],
-        positive_prompt="Manual page 1 NL",
-        negative_prompt="Manual neg 1",
+    p2_manual = service.update_image_spec(
+        spec_id=p2_nl["id"],
+        positive_prompt="Manual page 2 NL",
     )
-    p2_manual_ids: dict[str, int] = {}
-    for spec in [s for s in all_specs if s["page_no"] == 2]:
-        saved = service.update_image_spec(
-            spec_id=spec["id"],
-            positive_prompt=f"Manual page 2 {spec['prompt_type']}",
-        )
-        p2_manual_ids[spec["prompt_type"]] = saved["id"]
 
     # 两页脚本都变更，触发自动编译过期
-    pages[0].summary = "Updated page 1 summary"
-    pages[1].summary = "Updated page 2 summary"
+    pages[0].visual_description = "Updated page 1 visual description"
+    pages[1].visual_description = "Updated page 2 visual description"
     session.commit()
     planned_pages.clear()
 
-    # 默认 overwrite_manual=False：第 2 页整页跳过，第 1 页仅重编未手工编辑的 tag/hybrid
+    # 默认 overwrite_manual=False：第 2 页整页跳过，第 1 页重编
     _comp2, job2, _ = await compile_specs_via_job(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         overwrite_manual=False,
     )
     assert job2.status == JobStatus.SUCCEEDED
     assert planned_pages == [1]
 
     after_protected = service.list_script_specs(script_id=script.id)
-    by_key = {(s["page_no"], s["prompt_type"]): s for s in after_protected}
-    assert by_key[(1, "natural_language")]["id"] == p1_manual["id"]
-    assert by_key[(1, "natural_language")]["source"] == ImageSpecSource.MANUAL.value
-    assert by_key[(1, "tag")]["source"] == ImageSpecSource.COMPILED.value
-    assert by_key[(1, "hybrid")]["source"] == ImageSpecSource.COMPILED.value
-    for ptype, expected_id in p2_manual_ids.items():
-        assert by_key[(2, ptype)]["id"] == expected_id
-        assert by_key[(2, ptype)]["source"] == ImageSpecSource.MANUAL.value
+    by_page = {s["page_no"]: s for s in after_protected}
+    assert by_page[1]["source"] == ImageSpecSource.COMPILED.value
+    assert by_page[2]["id"] == p2_manual["id"]
+    assert by_page[2]["source"] == ImageSpecSource.MANUAL.value
 
     # 显式 overwrite_manual=True：强制覆盖全部手工规格为 compiled；
     # 第 1 页已在上一轮更新过 ShotPlan 因此直接复用镜头计划，第 2 页重新规划并覆盖。
@@ -903,7 +876,7 @@ async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         overwrite_manual=True,
     )
     assert job3.status == JobStatus.SUCCEEDED
@@ -928,7 +901,7 @@ async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         resume_existing=True,
         overwrite_manual=True,
     )
@@ -957,7 +930,7 @@ async def test_reset_image_spec_restores_latest_compiled_version_via_api(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
     assert job.status == JobStatus.SUCCEEDED
 
@@ -981,10 +954,7 @@ async def test_reset_image_spec_restores_latest_compiled_version_via_api(
 
         edited = client.put(
             f"/api/image-specs/{original['id']}",
-            json={
-                "positive_prompt": "Custom manual prompt",
-                "negative_prompt": "Custom negative",
-            },
+            json={"positive_prompt": "Custom manual prompt"},
         )
         assert edited.status_code == 200
         edited_body = edited.json()
@@ -996,7 +966,6 @@ async def test_reset_image_spec_restores_latest_compiled_version_via_api(
         restored_body = restored.json()
         assert restored_body["source"] == "compiled"
         assert restored_body["positive_prompt"] == original["positive_prompt"]
-        assert restored_body["negative_prompt"] == original["negative_prompt"]
         assert restored_body["id"] != edited_body["id"]
 
         # 对已恢复的 compiled 规格再次 reset 保持幂等

@@ -17,6 +17,7 @@ from backend.models.comic import (
 )
 from backend.models.enums import (
     ApprovalStatus,
+    ImagePromptType,
     JobStatus,
     PageScriptReviewStatus,
     ScriptSectionWritingStatus,
@@ -48,16 +49,15 @@ def _context(service, script):
     return service._prepare_context(
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
     )
 
 
 async def _compile(service, script, **kwargs):
+    kwargs.setdefault("prompt_type", ImagePromptType.NATURAL_LANGUAGE)
     return await compile_specs_via_job(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
         **kwargs,
     )
 
@@ -91,7 +91,6 @@ def test_each_page_reads_its_bound_section_and_does_not_inherit_state(context_se
         character=original.character,
         outfit_variant=alternate,
         current_hairstyle="long braid",
-        current_state="injured later in the section",
         temporary_changes="sleeves become wet after the storm",
     )
     session.add(second_character)
@@ -104,12 +103,9 @@ def test_each_page_reads_its_bound_section_and_does_not_inherit_state(context_se
         planned_scene=pages[0].bound_scene,
         bound_scene=pages[0].bound_scene,
         page_no=3,
-        summary="Back in repair clothes",
-        characters="Alice",
-        clothing="repair coat",
-        scene="workshop",
+        visual_description="Back in repair clothes, Alice stands in the workshop.",
         composition="medium shot",
-        character_action="standing",
+        temporary_state="",
         dialogue="无",
         script_review_status=pages[0].script_review_status,
         visual_characters=[original],
@@ -162,11 +158,10 @@ def test_unapproved_outfit_uses_section_then_character_defaults(context_service)
     "target,field,value",
     [
         ("baseline", "appearance", "green eyes and freckles"),
-        ("baseline", "negative_constraints", "keep freckles"),
-        ("character", "negative_constraints", "one wristwatch only"),
         ("character", "current_hairstyle", "long braid"),
-        ("page", "clothing", "the sleeves are wet"),
-        ("page", "character_action", "holding a closed box"),
+        ("character", "temporary_changes", "wrist bandaged"),
+        ("page", "visual_description", "holding a closed box"),
+        ("page", "temporary_state", "the sleeves are wet"),
         ("scene", "environment_details", "new concrete bunker walls"),
     ],
 )
@@ -238,12 +233,12 @@ def test_selected_setting_update_invalidates_context(context_service, owner_kind
 
 
 @pytest.mark.asyncio
-async def test_local_visible_state_reaches_three_prompts_without_reference_images(
+async def test_local_visible_state_reaches_compiled_prompt_without_reference_images(
     context_service, monkeypatch
 ):
     service, script, pages = context_service
-    pages[0].clothing = "Alice's sleeves are soaked"
-    pages[1].clothing = "Alice's sleeves are dry"
+    pages[0].temporary_state = "Alice's sleeves are soaked"
+    pages[1].temporary_state = "Alice's sleeves are dry"
     for asset in service.repository.session.scalars(select(VisualAsset)):
         asset.status = ApprovalStatus.DRAFT
     service.repository.session.commit()
@@ -251,12 +246,9 @@ async def test_local_visible_state_reaches_three_prompts_without_reference_image
     class LocalPlanner(FakeShotPlannerAgent):
         async def plan(self, *, page, **kwargs):
             plan = await super().plan(**kwargs)
-            plan["subjects"][0]["visible_state"] = (
-                "soaked sleeves" if "soaked" in page["clothing"] else "dry sleeves"
-            )
-            plan["subjects"][0]["visible_prop_keys"] = []
-            plan["scene"].update(
-                visible_prop_keys=[], framing_notes="workshop with an open north door"
+            state = "soaked sleeves" if "soaked" in page["temporary_state"] else "dry sleeves"
+            plan["positive_prompt"] = (
+                f"{plan['positive_prompt']} {state}, workshop with an open north door."
             )
             return plan
 
@@ -266,7 +258,7 @@ async def test_local_visible_state_reaches_three_prompts_without_reference_image
     _compilation, final_job, _events = await _compile(service, script)
     assert final_job.status == JobStatus.SUCCEEDED
     specs = service.list_script_specs(script_id=script.id)
-    assert len(specs) == 6
+    assert len(specs) == 2
     for spec in specs:
         assert spec["spec"]["reference_plan"]["items"] == []
         assert "amber eyes and a small left-eyebrow scar" in spec["positive_prompt"]
@@ -301,7 +293,7 @@ async def test_page_planning_cancel_cleans_up_pending_work(
     _compilation, job = service.submit_compile_task(
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
     cancel_token = asyncio.Event()
     runner_task = asyncio.create_task(
@@ -344,7 +336,7 @@ async def test_page_edit_recompiles_only_changed_page_and_keeps_other_spec_ids(
     }
     original_hashes = service.current_page_context_hashes(script.id)
     planned.clear()
-    pages[0].clothing = "wet sleeves on this page"
+    pages[0].temporary_state = "wet sleeves on this page"
     service.repository.session.commit()
     hashes = service.current_page_context_hashes(script.id)
     assert hashes[pages[0].id] != original_hashes[pages[0].id]

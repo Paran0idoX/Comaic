@@ -12,12 +12,9 @@ export type ScriptEditorFormState = {
   scene_id: number | null
   section_character_ids: number[]
   scene_conditions: SceneConditions
-  summary: string
-  characters: string
-  clothing: string
-  scene: string
+  visual_description: string
   composition: string
-  character_action: string
+  temporary_state: string
   dialogue: string
 }
 
@@ -29,12 +26,9 @@ export type ScriptEditorFieldKey =
   | 'scene_conditions.weather'
   | 'scene_conditions.lighting'
   | 'scene_conditions.atmosphere'
-  | 'summary'
-  | 'characters'
-  | 'clothing'
-  | 'scene'
+  | 'visual_description'
   | 'composition'
-  | 'character_action'
+  | 'temporary_state'
   | 'dialogue'
 
 const VALID_STATUS_FILTERS = new Set<ScriptPageStatusFilter>([
@@ -49,12 +43,9 @@ const DOWNSTREAM_PAGE_STATUSES = new Set(['spec_ready', 'image_ready', 'image_se
 const PAGE_POINTER_RE = /^\/pages\/\d+\/(.+)$/
 const CONDITION_SUBFIELDS = new Set(['time_of_day', 'weather', 'lighting', 'atmosphere'])
 const DIRECT_TEXT_FIELDS = new Set<ScriptEditorFieldKey>([
-  'summary',
-  'characters',
-  'clothing',
-  'scene',
+  'visual_description',
   'composition',
-  'character_action',
+  'temporary_state',
   'dialogue',
 ])
 
@@ -101,12 +92,9 @@ export const cloneScriptEditorForm = (form: ScriptEditorFormState): ScriptEditor
     lighting: form.scene_conditions.lighting,
     atmosphere: form.scene_conditions.atmosphere,
   },
-  summary: form.summary,
-  characters: form.characters,
-  clothing: form.clothing,
-  scene: form.scene,
+  visual_description: form.visual_description,
   composition: form.composition,
-  character_action: form.character_action,
+  temporary_state: form.temporary_state,
   dialogue: form.dialogue,
 })
 
@@ -130,12 +118,9 @@ export const isScriptFormDirty = (
     return true
   }
   return (
-    current.summary !== baseline.summary ||
-    current.characters !== baseline.characters ||
-    current.clothing !== baseline.clothing ||
-    current.scene !== baseline.scene ||
+    current.visual_description !== baseline.visual_description ||
     current.composition !== baseline.composition ||
-    current.character_action !== baseline.character_action ||
+    current.temporary_state !== baseline.temporary_state ||
     current.dialogue !== baseline.dialogue
   )
 }

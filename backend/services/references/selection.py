@@ -51,70 +51,23 @@ class ReferenceSelectionService:
     @staticmethod
     def normalize_view(subject: dict[str, Any]) -> SubjectReferenceView:
         explicit = subject.get("reference_view", SubjectReferenceView.UNKNOWN.value)
-        if explicit != SubjectReferenceView.UNKNOWN.value:
+        try:
             return SubjectReferenceView(explicit)
-        text = " ".join(
-            str(subject.get(key, "")) for key in ("orientation", "pose")
-        ).casefold()
-        for markers, value in (
-            (
-                (
-                    "back to camera",
-                    "back toward",
-                    "rear view",
-                    "back view",
-                    "face away",
-                    "背对",
-                    "背影",
-                    "后视",
-                    "后脑",
-                ),
-                SubjectReferenceView.BACK,
-            ),
-            (
-                ("side view", "profile view", "in profile", "侧面", "侧身", "侧视"),
-                SubjectReferenceView.SIDE,
-            ),
-            (
-                ("three-quarter", "three quarter", "3/4", "四分之三"),
-                SubjectReferenceView.THREE_QUARTER,
-            ),
-            (
-                ("front", "toward camera", "正面", "面对镜头"),
-                SubjectReferenceView.FRONT,
-            ),
-        ):
-            if any(marker in text for marker in markers):
-                return value
-        return SubjectReferenceView.UNKNOWN
+        except ValueError:
+            return SubjectReferenceView.UNKNOWN
 
     @staticmethod
     def normalize_framing(
-        subject: dict[str, Any], camera: dict[str, Any]
+        subject: dict[str, Any], camera: dict[str, Any] | None = None
     ) -> SubjectReferenceFraming:
+        del camera
         explicit = subject.get(
             "reference_framing", SubjectReferenceFraming.UNKNOWN.value
         )
-        if explicit != SubjectReferenceFraming.UNKNOWN.value:
+        try:
             return SubjectReferenceFraming(explicit)
-        text = str(camera.get("shot_type", "")).casefold()
-        for markers, value in (
-            (
-                ("close", "headshot", "portrait", "特写", "脸部", "大头"),
-                SubjectReferenceFraming.FACE,
-            ),
-            (
-                ("wide", "long", "full", "establish", "全身", "远景", "大全景"),
-                SubjectReferenceFraming.FULL_BODY,
-            ),
-            (
-                ("medium", "waist", "half", "半身", "中景"),
-                SubjectReferenceFraming.HALF_BODY,
-            ),
-        ):
-            if any(marker in text for marker in markers):
-                return value
-        return SubjectReferenceFraming.UNKNOWN
+        except ValueError:
+            return SubjectReferenceFraming.UNKNOWN
 
     @classmethod
     def select(
@@ -147,7 +100,7 @@ class ReferenceSelectionService:
             }
             subject = plans.get(character["character_key"], {})
             view = cls.normalize_view(subject)
-            framing = cls.normalize_framing(subject, shot_plan.get("camera") or {})
+            framing = cls.normalize_framing(subject)
             framing_role = {
                 SubjectReferenceFraming.FACE: VisualAssetRole.IDENTITY_FACE.value,
                 SubjectReferenceFraming.HALF_BODY: VisualAssetRole.IDENTITY_FULL_BODY.value,

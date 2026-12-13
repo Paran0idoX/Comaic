@@ -264,8 +264,8 @@ def page_to_response(
         spec_warnings=list(spec.warnings or []) if spec else [],
         completed_candidates=completed_candidates,
         images=[image_to_response(image) for image in images],
-        script_summary=page.summary,
-        script_character_action=page.character_action,
+        script_visual_description=page.visual_description,
+        script_composition=page.composition,
         script_dialogue=page.dialogue,
         reference_images=reference_images,
     )
@@ -400,7 +400,7 @@ def list_generation_pages(
     service = ImageGenerationService(repo)
     try:
         pages = service.list_script_pages(script_id)
-        written_ids = [page.id for page in pages if (page.summary or "").strip()]
+        written_ids = [page.id for page in pages if (page.visual_description or "").strip()]
         current_hashes = (
             ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
                 script_id,
@@ -487,17 +487,20 @@ def generate_for_script(
     """同步校验并冻结所选页面输入快照，单事务建批次并入队 render 通道后台 Job。"""
 
     service = ImageGenerationService(ComicRepository(db_session))
+    explicit_size = bool({"width", "height"} & request.model_fields_set)
     try:
         batch, job = service.submit_generate_for_script(
             script_id=script_id,
             page_ids=request.page_ids,
-            width=request.width,
-            height=request.height,
+            width=request.width if explicit_size else None,
+            height=request.height if explicit_size else None,
             tool_preset_id=request.tool_preset_id,
             poll_interval_seconds=request.poll_interval_seconds,
             wait_timeout_seconds=request.wait_timeout_seconds,
             candidates_per_page=request.candidates_per_page,
             seed_strategy=request.seed_strategy,
+            negative_prompt=request.negative_prompt,
+            negative_prompt_preset_id=request.negative_prompt_preset_id,
         )
         progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
         result = GenerationTaskJobResponse(
@@ -595,16 +598,19 @@ def generate_for_page(
     """单页追加生成图片候选：单事务冻结快照并入队 render 通道后台 Job。"""
 
     service = ImageGenerationService(ComicRepository(db_session))
+    explicit_size = bool({"width", "height"} & request.model_fields_set)
     try:
         batch, job = service.submit_generate_for_page(
             page_id=page_id,
-            width=request.width,
-            height=request.height,
+            width=request.width if explicit_size else None,
+            height=request.height if explicit_size else None,
             tool_preset_id=request.tool_preset_id,
             poll_interval_seconds=request.poll_interval_seconds,
             wait_timeout_seconds=request.wait_timeout_seconds,
             candidates_per_page=request.candidates_per_page,
             seed_strategy=request.seed_strategy,
+            negative_prompt=request.negative_prompt,
+            negative_prompt_preset_id=request.negative_prompt_preset_id,
         )
         progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
         result = GenerationTaskJobResponse(

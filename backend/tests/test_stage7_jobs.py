@@ -132,7 +132,6 @@ def _sample_ai_section_plan(
                 "location_type": "室内",
                 "environment_details": "固定木桌与书架",
                 "color_palette": "暖木色",
-                "negative_constraints": "",
                 "reference_subject_key": None,
             }
         ],
@@ -144,10 +143,7 @@ def _sample_ai_section_plan(
                 "current_hairstyle": "短发",
                 "current_clothing": "深蓝风衣、白色衬衫",
                 "current_accessories": "怀表",
-                "current_state": "警觉",
-                "emotion": "专注",
-                "temporary_changes": "无",
-                "negative_constraints": "不要改变发型",
+                "temporary_changes": "警觉专注",
             }
         ],
         "page_plan": [
@@ -162,7 +158,7 @@ def _sample_ai_section_plan(
 
 
 def _sample_writer_page(
-    *, section_no: int = 1, page_no: int = 1, summary: str | None = None
+    *, section_no: int = 1, page_no: int = 1, visual_description: str | None = None
 ) -> dict[str, Any]:
     return {
         "section_no": section_no,
@@ -175,12 +171,9 @@ def _sample_writer_page(
             "lighting": "daylight",
             "atmosphere": "calm",
         },
-        "summary": summary or f"AI 生成第 {page_no} 页摘要",
-        "characters": "Alice",
-        "clothing": "深蓝风衣",
-        "scene": "书房",
+        "visual_description": visual_description or f"AI 生成第 {page_no} 页画面：Alice 穿深蓝风衣在书房翻阅笔记本",
         "composition": "中景",
-        "character_action": "翻阅笔记本",
+        "temporary_state": "",
         "dialogue": f"第 {page_no} 页对白",
     }
 
@@ -229,8 +222,7 @@ def _seed_confirmed_two_page_script(
         section_role="主角",
         current_hairstyle="短发",
         current_clothing="深蓝风衣",
-        current_state="警觉",
-        emotion="专注",
+        temporary_changes="警觉专注",
     )
     session.add(sec_char)
     session.flush()
@@ -246,12 +238,9 @@ def _seed_confirmed_two_page_script(
             plan_beat=f"第 {pno} 页核心节拍",
             plan_version=1,
             scene_id=scene.id if seed_page_scripts else None,
-            summary=f"初始第 {pno} 页摘要" if seed_page_scripts else None,
-            characters="Alice" if seed_page_scripts else None,
-            clothing="深蓝风衣" if seed_page_scripts else None,
-            scene="书房" if seed_page_scripts else None,
+            visual_description=f"初始第 {pno} 页画面：Alice 穿深蓝风衣站在书房" if seed_page_scripts else None,
             composition="中景" if seed_page_scripts else None,
-            character_action="站立" if seed_page_scripts else None,
+            temporary_state="" if seed_page_scripts else None,
             dialogue="无" if seed_page_scripts else None,
             scene_conditions=(
                 {
@@ -442,10 +431,7 @@ async def test_two_step_script_lifecycle_plan_confirm_outfits_unlock_and_plan_ou
                             "current_hairstyle": "短发",
                             "current_clothing": "深蓝风衣、白色衬衫",
                             "current_accessories": "怀表",
-                            "current_state": "警觉",
-                            "emotion": "专注",
-                            "temporary_changes": "无",
-                            "negative_constraints": "不要改变发型",
+                            "temporary_changes": "警觉专注",
                         }
                     ],
                     "page_plans": [
@@ -468,7 +454,7 @@ async def test_two_step_script_lifecycle_plan_confirm_outfits_unlock_and_plan_ou
     pages_after = {
         p["page_no"]: p for p in client.get(f"/api/scripts/{script_id}/pages").json()["items"]
     }
-    assert pages_after[1]["summary"] == "AI 生成第 1 页摘要"
+    assert pages_after[1]["visual_description"] == "AI 生成第 1 页画面：Alice 穿深蓝风衣在书房翻阅笔记本"
     assert pages_after[1]["plan_version"] == 2
     assert pages_after[1]["script_plan_version"] == 1
     assert pages_after[1]["plan_outdated"] is True
@@ -539,12 +525,9 @@ def test_active_job_edit_lock_rejects_all_manual_mutations_with_409(
             "lighting": "dim",
             "atmosphere": "tense",
         },
-        "summary": "人工尝试修改摘要",
-        "characters": "Alice",
-        "clothing": "深蓝风衣",
-        "scene": "书房",
+        "visual_description": "人工尝试修改画面：Alice 穿深蓝风衣在书房回头",
         "composition": "特写",
-        "character_action": "回头",
+        "temporary_state": "",
         "dialogue": "有人来了。",
     }
     plan_body = {
@@ -741,12 +724,9 @@ async def test_manual_page_is_preserved_and_only_reviewed_on_writing_and_review_
             "lighting": "lamp",
             "atmosphere": "quiet",
         },
-        summary="用户亲手撰写的第 1 页剧情",
-        characters="Alice",
-        clothing="蓝色雨衣",
-        scene="书房",
+        visual_description="用户亲手撰写的第 1 页剧情：Alice 穿蓝色雨衣在书房合上日记本",
         composition="特写",
-        character_action="合上日记本",
+        temporary_state="",
         dialogue="绝不能覆盖这句台词。",
     )
     assert manual_page.script_source == PageScriptSource.MANUAL
@@ -764,14 +744,14 @@ async def test_manual_page_is_preserved_and_only_reviewed_on_writing_and_review_
                 _sample_writer_page(
                     section_no=1,
                     page_no=target_page_no,
-                    summary="第 2 页修订版" if is_revision else "第 2 页初稿",
+                    visual_description="第 2 页修订版" if is_revision else "第 2 页初稿",
                 )
             ]
 
     class Supervisor:
         @staticmethod
         def review_input_fingerprint(**kwargs):
-            return f"fp-{kwargs['page']['page_no']}-{kwargs['page']['summary']}-{manual_should_pass}"
+            return f"fp-{kwargs['page']['page_no']}-{kwargs['page']['visual_description']}-{manual_should_pass}"
 
         async def review_section_pages(self, *, pages, **_kw):
             nonlocal page2_reviews
@@ -819,7 +799,7 @@ async def test_manual_page_is_preserved_and_only_reviewed_on_writing_and_review_
     assert final_fail.error_code == "script.section_generation_failed"
     assert written_page_nos == [2, 2]
     assert 1 in reviewed_page_nos
-    assert pages_by_no[1].summary == "用户亲手撰写的第 1 页剧情"
+    assert pages_by_no[1].visual_description == "用户亲手撰写的第 1 页剧情：Alice 穿蓝色雨衣在书房合上日记本"
     assert pages_by_no[1].dialogue == "绝不能覆盖这句台词。"
     assert pages_by_no[1].script_source == PageScriptSource.MANUAL
     assert pages_by_no[1].script_review_status == PageScriptReviewStatus.FAILED
@@ -846,12 +826,12 @@ async def test_manual_page_is_preserved_and_only_reviewed_on_writing_and_review_
     assert written_page_nos == []
     p1 = repo.get_script_page(script_id=script.id, page_no=1)
     assert p1 is not None and p1.script_review_status == PageScriptReviewStatus.PASSED
-    assert p1.summary == "用户亲手撰写的第 1 页剧情"
+    assert p1.visual_description == "用户亲手撰写的第 1 页剧情：Alice 穿蓝色雨衣在书房合上日记本"
 
     # 4) 清空人工脚本后 script_source 回到 generated，允许重新生成
     cleared = service.clear_page_script(page_id=pages[0].id)
     assert cleared.script_source == PageScriptSource.GENERATED
-    assert cleared.summary is None
+    assert cleared.visual_description is None
 
 
 @pytest.mark.asyncio
@@ -934,7 +914,7 @@ async def test_atomic_plan_rollback_and_lease_fencing_for_planning_and_writing(
     assert final_job.status == JobStatus.SUSPENDED
     assert final_job.error_code == "job.interrupted"
     # 失租后旧 worker 未将任何页面正文写入数据库
-    assert all(p.summary is None for p in repo.list_script_pages(script2.id))
+    assert all(p.visual_description is None for p in repo.list_script_pages(script2.id))
 
 
 def test_reconcile_interrupted_resets_in_flight_states_for_writing_and_review(db_session):

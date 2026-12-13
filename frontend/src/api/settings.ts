@@ -189,7 +189,7 @@ export type ScriptTrialCheck = {
   rule_id: string; choice: 'pass' | 'blocked' | 'uncertain' | null
   decision?: 'pass' | 'blocked' | 'uncertain' | null
   evidence?: { source_path: string; quote: string }[]; revision_suggestions?: string[]
-  probabilities: Record<string, number> | null; passed: boolean | null; reason: string | null
+  probabilities: Record<string, number> | null; reason: string | null
   status: 'skipped' | 'completed' | 'failed' | null; reason_code: string | null
   context_sources: ScriptReviewContextSource[]; missing_context_sources: ScriptReviewContextSource[]
   model: string | null; usage: { input_tokens: number; output_tokens: number } | null

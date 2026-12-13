@@ -238,6 +238,7 @@ class ImageSpecRepository:
         self,
         *,
         page_id: int,
+        prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         context: dict[str, Any],
         context_hash: str,
         planner_preset_id: int | None,
@@ -249,6 +250,7 @@ class ImageSpecRepository:
     ) -> PageShotPlan:
         item = PageShotPlan(
             page_id=page_id,
+            prompt_type=prompt_type,
             context=deepcopy(context),
             context_hash=context_hash,
             planner_preset_id=planner_preset_id,
@@ -272,10 +274,8 @@ class ImageSpecRepository:
         shot_plan_id: int,
         context_hash: str,
         prompt_type: ImagePromptType,
-        negative_prompt_preset_id: int | None,
         spec: dict[str, Any],
         positive_prompt: str,
-        negative_prompt: str,
         required_capabilities: list[str],
         warnings: list[Any],
         source_hash: str,
@@ -291,10 +291,8 @@ class ImageSpecRepository:
             context_hash=context_hash,
             prompt_type=prompt_type,
             source=source,
-            negative_prompt_preset_id=negative_prompt_preset_id,
             spec=deepcopy(spec),
             positive_prompt=positive_prompt,
-            negative_prompt=negative_prompt,
             required_capabilities=deepcopy(required_capabilities),
             warnings=deepcopy(warnings),
             source_hash=source_hash,
@@ -400,6 +398,7 @@ class ImageSpecRepository:
         self,
         *,
         script_id: int,
+        prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         source_hash: str,
         total_pages: int,
         total_specs: int,
@@ -410,6 +409,7 @@ class ImageSpecRepository:
     ) -> ImageSpecCompilation:
         item = ImageSpecCompilation(
             script_id=script_id,
+            prompt_type=prompt_type,
             source_hash=source_hash,
             status=status,
             total_pages=total_pages,
@@ -427,17 +427,20 @@ class ImageSpecRepository:
         return item
 
     def list_shot_plans(
-        self, *, page_id: int, context_hash: str
+        self,
+        *,
+        page_id: int,
+        context_hash: str,
+        prompt_type: ImagePromptType | None = None,
     ) -> list[PageShotPlan]:
+        statement = select(PageShotPlan).where(
+            PageShotPlan.page_id == page_id,
+            PageShotPlan.context_hash == context_hash,
+        )
+        if prompt_type is not None:
+            statement = statement.where(PageShotPlan.prompt_type == prompt_type)
         return list(
-            self.session.scalars(
-                select(PageShotPlan)
-                .where(
-                    PageShotPlan.page_id == page_id,
-                    PageShotPlan.context_hash == context_hash,
-                )
-                .order_by(PageShotPlan.id.desc())
-            )
+            self.session.scalars(statement.order_by(PageShotPlan.id.desc()))
         )
 
     def update_image_spec_compilation_progress(

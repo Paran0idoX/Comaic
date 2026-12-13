@@ -1,86 +1,87 @@
-"""参考图流程的本地模型替身；只用于测试，禁止调用真实配置模型。"""
+"""参考图正向 Prompt 生成的本地模型替身；只用于测试，禁止调用真实配置模型。"""
 
-import json
-from backend.models.reference_visual import ReferenceVisualExtraction
+from __future__ import annotations
 
-VIEWS = ["identity_face", "identity_full_body", "identity_side", "identity_back"]
+from typing import Any
 
-
-def fact(field, excerpt, text, kind="identity", views=None, polarity="required", options=None):
-    return {"source_field": field, "source_excerpt": excerpt, "kind": kind, "attribute": kind, "polarity": polarity,
-        "views": views or VIEWS, "options": options or [{"natural": text, "tags": [text]}],
-        "selected": 0, "default_index": 0, "selection_reason": "First defined appearance."}
+from backend.models.enums import ImagePromptType, ResolvedOutputLanguage, VisualEntityType
 
 
-class FakeVisualAgent:
-    def __init__(self, calls=None, session=None):
+class FakeReferencePromptAgent:
+    """按实体类型直接生成各视角正向参考图 Prompt，并记录调用轨迹。"""
+
+    def __init__(
+        self,
+        calls: list[dict[str, Any]] | None = None,
+        session=None,
+        output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
+        **_kwargs,
+    ):
         self.calls = calls if calls is not None else []
         self.session = session
+        self.output_language = output_language
 
-    async def extract(self, sources, cached):
+    async def generate(
+        self,
+        *,
+        entity_type: VisualEntityType,
+        source_fields: dict[str, Any],
+        prompt_type: ImagePromptType,
+        output_language: ResolvedOutputLanguage | None = None,
+    ) -> dict[str, str]:
+        resolved_language = output_language or self.output_language
         if self.session is not None:
             assert not self.session.in_transaction(), "Model calls must release the DB transaction"
-        self.calls.append((sources, cached))
-        result = []
-        for source in sources:
-            fields, kind = source["fields"], source["kind"]
-            facts = []
-            if kind == "character":
-                for field, fact_kind, views in [("appearance", "face", VIEWS[:3]),
-                    ("default_hairstyle", "head", VIEWS), ("default_clothing", "clothing", VIEWS[1:]),
-                    ("default_accessories", "wearable", VIEWS[1:]), ("default_color_palette", "color", VIEWS[1:])]:
-                    text = fields[field]
-                    if text:
-                        facts.append(fact(field, text, text, fact_kind, views))
-                if not fields["default_hairstyle"] and fields["appearance"]:
-                    facts[0]["kind"] = "identity"
-                    facts[0]["views"] = VIEWS
-            elif kind == "outfit":
-                for field, fact_kind in [("garment_components", "clothing"), ("accessories", "wearable"), ("colors", "color")]:
-                    values = json.loads(fields[field] or "[]")
-                    if values:
-                        facts.append(fact(field, fields[field], ", ".join(str(value) for value in values), fact_kind, VIEWS[1:]))
+        self.calls.append(
+            {
+                "entity_type": entity_type,
+                "source_fields": source_fields,
+                "prompt_type": prompt_type,
+                "output_language": resolved_language,
+            }
+        )
+        name = str(source_fields.get("name") or "Subject").strip()
+        if entity_type == VisualEntityType.CHARACTER:
+            appearance = str(source_fields.get("appearance") or "").strip()
+            hairstyle = str(
+                source_fields.get("default_hairstyle") or source_fields.get("hairstyle") or ""
+            ).strip()
+            outfit_variant = source_fields.get("outfit_variant") or {}
+            if isinstance(outfit_variant, dict) and outfit_variant:
+                garments = ", ".join(str(x) for x in (outfit_variant.get("garment_components") or []) if x)
+                clothing = garments or str(outfit_variant.get("name") or "").strip()
+                accessories = ", ".join(str(x) for x in (outfit_variant.get("accessories") or []) if x)
+                color_palette = ", ".join(str(x) for x in (outfit_variant.get("colors") or []) if x)
             else:
-                views = ["prop_reference" if kind == "prop" else "scene_master"]
-                exclusions = {
-                    "no numerals replaced": "replacement numerals",
-                    "no modern screens": "modern screens",
-                    "no clock replaced": "altered clock design",
-                }
-                negative = fields.get("negative_constraints", "")
-                if negative in exclusions:
-                    facts.append(
-                        fact(
-                            "negative_constraints",
-                            negative,
-                            exclusions[negative],
-                            "shape" if kind == "prop" else "environment",
-                            views,
-                            "forbidden",
-                        )
-                    )
-                for field, value in fields.items():
-                    if value and field != "negative_constraints":
-                        item = fact(
-                            field,
-                            value,
-                            value,
-                            {
-                                "color_palette": "color",
-                                "camera_presets": "layout",
-                                "spatial_relations": "layout",
-                            }.get(
-                                field,
-                                "shape" if kind == "prop" else "environment",
-                            ),
-                            views,
-                        )
-                        item["attribute"] = field
-                        facts.append(item)
-            result.append({"kind": kind, "owner_id": source["owner_id"], "data": {"human": kind == "character", "facts": facts}})
-        return ReferenceVisualExtraction.model_validate({"profiles": result})
-
-
-def profile(kind, facts, *, human=True, owner_id=1):
-    return {"id": owner_id, "project_id": 1, "kind": kind, "owner_id": owner_id, "source_hash": "a" * 64,
-        "revision": 1, "format_version": 1, "data": {"human": human, "facts": facts}}
+                clothing = str(
+                    source_fields.get("default_clothing") or source_fields.get("clothing") or ""
+                ).strip()
+                accessories = str(
+                    source_fields.get("default_accessories") or source_fields.get("accessories") or ""
+                ).strip()
+                color_palette = str(
+                    source_fields.get("default_color_palette") or source_fields.get("color_palette") or ""
+                ).strip()
+            face_parts = [p for p in (f"Portrait of {name}", appearance, hairstyle) if p]
+            body_parts = [p for p in (f"Full body of {name}", appearance, hairstyle, clothing, accessories, color_palette) if p]
+            side_parts = [p for p in (f"Side profile of {name}", hairstyle, clothing, accessories) if p]
+            back_parts = [p for p in (f"Rear view of {name}", hairstyle, clothing, accessories) if p]
+            return {
+                "identity_face": ", ".join(face_parts),
+                "identity_full_body": ", ".join(body_parts),
+                "identity_side": ", ".join(side_parts),
+                "identity_back": ", ".join(back_parts),
+            }
+        if entity_type == VisualEntityType.SCENE:
+            parts = [
+                f"Empty architectural scene of {name}",
+                str(source_fields.get("environment_details") or "").strip(),
+                ", ".join(str(x) for x in (source_fields.get("landmarks") or []) if x),
+                str(source_fields.get("color_palette") or "").strip(),
+            ]
+            return {"scene_master": ", ".join(p for p in parts if p)}
+        parts = [
+            f"Isolated prop study of {name}",
+            str(source_fields.get("description") or "").strip(),
+        ]
+        return {"prop_reference": ", ".join(p for p in parts if p)}

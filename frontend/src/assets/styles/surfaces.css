@@ -56,9 +56,8 @@ a {
   }
 }
 
-/* 纸面卡片（.panel 为过渡期别名，确保未改造工作台即时去除彩雾与大蓝影） */
-.sheet,
-.panel {
+/* 纸面卡片 */
+.sheet {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);

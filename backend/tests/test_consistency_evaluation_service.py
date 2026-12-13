@@ -192,10 +192,8 @@ def evaluation_fixture(tmp_path: Path):
                 script=script,
                 section=section,
                 page_no=page_no,
-                summary=f"page {page_no}",
-                scene="room",
+                visual_description=f"page {page_no}: Hero standing in the room",
                 composition="medium shot",
-                character_action="standing",
                 status=ComicPageStatus.IMAGE_READY,
                 script_review_status=PageScriptReviewStatus.PASSED,
             )

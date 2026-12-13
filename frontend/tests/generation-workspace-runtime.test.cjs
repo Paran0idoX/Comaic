@@ -218,8 +218,16 @@ const harness = (kind = 'image', query = {}) => {
   const specEdits = []
   const specResets = []
   const specApi = {
-    listImageSpecPresets: async () => presets,
-    listImageSpecs: async (scriptId) => [{ id: scriptId, page_id: scriptId * 10, page_no: 1, prompt_type: 'natural_language', source: 'compiled', spec_stale: false, stale_reasons: [], positive_prompt: '页面', negative_prompt: '', warnings: [], spec: {} }],
+    listImageSpecPresets: async (kind) => (kind ? presets.filter((item) => item.kind === kind) : presets),
+    renderNegativePresetForPromptType: (preset, promptType) => {
+      if (!preset) return ''
+      const tag = (preset.tag_content ?? '').trim()
+      const nl = (preset.natural_language_content ?? '').trim()
+      if (promptType === 'tag') return tag
+      if (promptType === 'natural_language') return nl
+      return [nl, tag].filter(Boolean).join('\n')
+    },
+    listImageSpecs: async (scriptId) => [{ id: scriptId, page_id: scriptId * 10, page_no: 1, prompt_type: 'natural_language', source: 'compiled', spec_stale: false, stale_reasons: [], positive_prompt: '页面', warnings: [], spec: {} }],
     listImageSpecCompilations: async (scriptId) => compilationItems.filter((item) => item.script_id === scriptId).map((item) => ({ ...item })),
     getImageSpecCompilation: async (compilationId) => {
       const found = compilationItems.find((item) => item.id === compilationId)
@@ -896,7 +904,7 @@ test('准备页按钮与规则缺项状态一致，恢复准确编译', async ()
     assert.equal(h.state.latestSpecCompilation.value.id, 111, JSON.stringify({ route: h.route.query, selectedCompilationId: h.state.selectedCompilationId.value }))
     assert.equal(h.state.selectedStyleId, undefined)
     assert.equal(h.state.canCompile.value, true)
-    h.state.negativePresetId.value = null
+    h.state.shotPresetId.value = null
     assert.equal(h.state.canCompile.value, false)
     assert.equal(h.state.imageSpecReadinessItems.value.find((item) => item.key === 'presets').status, 'blocked')
     h.route.query = { project_id: '2', script_id: '21', compilation_id: '211', tab: 'results' }; await h.flush()
@@ -992,10 +1000,19 @@ test('准备页完成记录不能覆盖当前有效页数', async () => {
     assert.equal(h.state.imageSpecReadinessItems.value.at(-1).detail, '0/1 页')
     assert.equal(h.state.imageSpecReadinessItems.value.at(-1).status, 'blocked')
     assert.deepEqual(h.state.staleReasonsForPage(h.state.specs.value), ['scene_inputs_changed'])
-    h.state.specs.value.forEach(spec => { spec.spec_stale = false; spec.stale_reasons = [] })
+    // 单轨隔离：当前格式恢复有效后，其它格式的过期状态不能把当前页标成过期
+    h.state.specs.value.forEach(spec => {
+      if (spec.prompt_type === h.state.selectedPromptType.value) {
+        spec.spec_stale = false
+        spec.stale_reasons = []
+      }
+    })
     assert.equal(h.state.validSpecPageCount.value, 1)
+    assert.equal(h.state.staleSpecPageCount.value, 0)
+    assert.deepEqual(h.state.staleReasonsForPage(h.state.specs.value), [])
+    assert.equal(h.state.paginatedPageEntries.value[0].isStale, false)
     assert.equal(h.state.imageSpecReadinessItems.value.at(-1).status, 'ready')
-    h.state.specs.value.pop()
+    h.state.specs.value = h.state.specs.value.filter((spec) => spec.prompt_type !== h.state.selectedPromptType.value)
     assert.equal(h.state.validSpecPageCount.value, 0)
     h.state.selectedTaskId.value = 12; await h.flush()
     assert.equal(h.state.validSpecPageCount.value, 0)
@@ -1039,7 +1056,7 @@ test('准备页直接准备提示词并显示耗时', async () => {
     await h.flush()
     assert.equal(h.state.visibleCompilation.value, null)
     assert.equal(h.state.compiling.value, false)
-    assert.equal(h.state.activeSpecTab.value, 'results')
+    assert.equal(h.state.configDrawerVisible.value, false)
     assert.deepEqual(h.notifications, [{ level: 'success', message: 'imageSpecs.messages.compiled' }])
   } finally { h.close() }
 })
@@ -1060,7 +1077,6 @@ test('准备页编译错误退出后停止运行提示并允许重试，不报�
     assert.equal(h.state.visibleCompilation.value, null)
     assert.equal(h.state.compiling.value, false)
     assert.equal(h.state.canCompile.value, true)
-    assert.equal(h.state.activeSpecTab.value, 'compile')
     assert.deepEqual(h.notifications, [{ level: 'error', message: 'imageSpecs.errors.compile' }])
   } finally { h.close() }
 })
@@ -1770,7 +1786,6 @@ test('准备页 onDone 刷新期间切项目不串写错误提示或标签页，
     await h.flush()
     slowListSpecs.resolve()
     await h.flush()
-    assert.equal(h.state.activeSpecTab.value, 'compile')
     assert.deepEqual(h.notifications, [])
 
     // 切回项目 1，测试 queued 立即暂停与 SSE done 并发到达时不重复弹出 suspended 提示，且窗口获焦可发现新运行任务。
@@ -1840,7 +1855,6 @@ test('准备页支持手动编辑、重置单页规格，并将 overwrite_manual
 
     await h.state.saveEditedSpec(targetSpec.id, {
       positive_prompt: '人工精修提示词',
-      negative_prompt: '无文字水印',
       reference_asset_ids: [81],
     })
     assert.equal(h.specEdits.length, 1)

@@ -25,7 +25,7 @@ import uvicorn
 from sqlalchemy import select
 from backend.main import app
 from backend.db.session import init_db, session_scope
-from backend.models.comic import ComicProject, ComicScript, ConversationSession, OutlineVersion, ProjectCharacter
+from backend.models.comic import ComicPage, ComicProject, ComicScript, ConversationSession, OutlineVersion, ProjectCharacter
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.decision_clients.jev import JevClient
@@ -58,7 +58,7 @@ class Planner:
             scene["reference_subject_key"] = catalog[0]["key"]
         character = deepcopy(context["section_characters"][0])
         character.pop("outline_character")
-        character.update(section_role="找到钥匙", emotion="平静", temporary_changes="无")
+        character.update(section_role="找到钥匙", temporary_changes="无")
         plans = [{"section_no": 1, "page_start": min(numbers), "page_end": max(numbers),
                  "title": "找到钥匙", "description": "表现人物拿到铜钥匙的结果", "scenes": [scene],
                  "characters": [character], "page_plan": [
@@ -80,7 +80,7 @@ class Writer:
         page = deepcopy(review_context()["pages"][0])
         page.update(page_no=kwargs["target_page_no"], section_no=kwargs["current_section"]["section_no"])
         if page["page_no"] == 2 and not kwargs.get("is_revision") and not kwargs.get("feedback"):
-            page["character_action"] = "林澄先拿起钥匙，然后走出书房"
+            page["visual_description"] = "林澄先拿起钥匙，然后走出书房"
         return [page]
 
 
@@ -139,10 +139,10 @@ def supervisor(**kwargs):
             reviews = []
             for page in pages:
                 failed = [rule.id for rule in agent.rules_snapshot.enabled if
-                    (rule.id == "single_moment" and "先" in page["character_action"])
+                    (rule.id == "single_moment" and "先" in page["visual_description"])
                     or ("对白必须为无" in rule.criterion and page["dialogue"] != "无")]
                 field = "dialogue" if any("对白必须为无" in rule.criterion and rule.id in failed
-                                        for rule in agent.rules_snapshot.enabled) else "character_action"
+                                        for rule in agent.rules_snapshot.enabled) else "visual_description"
                 reviews.append(assessment_page(page, agent.rules_snapshot, blocked=failed,
                     uncertain=["consistent_state"] if CONTROL["uncertain"] else [], field=field))
             return {"structured_response": {"reviews": reviews}}
@@ -195,6 +195,12 @@ def state():
 @app.post("/__e2e/control")
 def control(body: dict):
     CONTROL.update({key: value for key, value in body.items() if key in CONTROL})
+    if "corrupt_page_id" in body and body["corrupt_page_id"]:
+        with session_scope() as db:
+            page = db.get(ComicPage, int(body["corrupt_page_id"]))
+            if page is not None:
+                page.composition = ""
+                db.commit()
     return {"ok": True}
 
 

@@ -8,7 +8,7 @@ import type { VisualAsset, VisualEntityType } from '@/api/visualSettings'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import type { ReferencePlanData } from '@/components/workspace/referencePlan'
 
-// 单页 ImageSpec 人工编辑抽屉：支持修改正/负向提示词并从已通过参考图中重排选择，保存后标记为 manual。
+// 单页 ImageSpec 人工编辑抽屉：支持修改正向提示词并从已通过参考图中重排选择，保存后标记为 manual。
 const props = defineProps<{
   visible: boolean
   spec: ImageSpec | null
@@ -24,7 +24,6 @@ const emit = defineEmits<{
     specId: number,
     payload: {
       positive_prompt: string
-      negative_prompt: string
       reference_asset_ids: number[]
     },
   ]
@@ -34,7 +33,6 @@ const emit = defineEmits<{
 const { t, te } = useI18n()
 
 const positivePrompt = ref('')
-const negativePrompt = ref('')
 const selectedAssetIds = ref<number[]>([])
 const assetFilter = ref<'all' | VisualEntityType>('all')
 const assetToAdd = ref<number | null>(null)
@@ -71,7 +69,6 @@ watch(
   ([visible]) => {
     if (!visible || !props.spec) return
     positivePrompt.value = props.spec.positive_prompt ?? ''
-    negativePrompt.value = props.spec.negative_prompt ?? ''
     selectedAssetIds.value = extractInitialAssetIds(props.spec)
     assetFilter.value = 'all'
     assetToAdd.value = null
@@ -138,7 +135,6 @@ const submit = () => {
   if (!props.spec || !canSave.value) return
   emit('save', props.spec.id, {
     positive_prompt: positivePrompt.value.trim(),
-    negative_prompt: negativePrompt.value.trim(),
     reference_asset_ids: [...selectedAssetIds.value],
   })
 }
@@ -175,15 +171,6 @@ const submit = () => {
             v-model="positivePrompt"
             type="textarea"
             :rows="8"
-            :disabled="saving || resetting"
-          />
-        </el-form-item>
-
-        <el-form-item :label="t('imageSpecs.negativePromptTitle')">
-          <el-input
-            v-model="negativePrompt"
-            type="textarea"
-            :rows="4"
             :disabled="saving || resetting"
           />
         </el-form-item>

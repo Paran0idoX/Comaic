@@ -84,10 +84,7 @@ export type SectionCharacterPlanInput = {
   current_hairstyle?: string
   current_clothing?: string
   current_accessories?: string
-  current_state?: string
-  emotion?: string
   temporary_changes?: string
-  negative_constraints?: string
 }
 
 export type PagePlanInput = {
@@ -138,12 +135,9 @@ export type UpdatePageScriptPayload = {
   scene_id?: number
   section_character_ids?: number[]
   scene_conditions?: SceneConditions
-  summary: string
-  characters: string
-  clothing: string
-  scene: string
+  visual_description: string
   composition: string
-  character_action: string
+  temporary_state: string
   dialogue: string
 }
 
@@ -166,12 +160,9 @@ export type ScriptPage = {
   character_keys: string[]
   character_bindings: PageCharacterBinding[]
   scene_conditions: SceneConditions
-  summary: string | null
-  characters: string | null
-  clothing: string | null
-  scene: string | null
+  visual_description: string | null
   composition: string | null
-  character_action: string | null
+  temporary_state: string | null
   dialogue: string | null
   status: string
   script_source: PageScriptSource | string
@@ -191,7 +182,6 @@ export type ScriptSectionSceneItem = {
   location_type: string
   environment_details: string
   color_palette: string
-  negative_constraints: string
   status: string
 }
 
@@ -208,10 +198,7 @@ export type ScriptSectionCharacter = {
   current_hairstyle: string
   current_clothing: string
   current_accessories: string
-  current_state: string
-  emotion: string
   temporary_changes: string
-  negative_constraints: string
   baseline_character: Record<string, unknown> | null
   created_at: string
   updated_at: string

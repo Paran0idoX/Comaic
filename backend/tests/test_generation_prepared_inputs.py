@@ -11,7 +11,7 @@ from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import GenerationRun, GenerationTask, ImageSpec, ImagePromptPreset
 from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, _setup_batch
 from backend.api.image_generation import page_to_response
-from backend.models.enums import ImageSpecSource, JobStatus
+from backend.models.enums import ImagePromptPresetKind, ImageSpecSource, JobStatus
 from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_spec_service import ImageSpecService
 from backend.tests.job_test_helpers import make_image_generation_handler, run_submitted_job
@@ -29,7 +29,7 @@ async def test_missing_or_stale_prompts_fail_before_upload_without_model_calls(t
     if missing:
         session.execute(delete(ImageSpec).where(ImageSpec.page_id == pages[1].id))
     else:
-        pages[1].summary += " Changed input."
+        pages[1].visual_description += " Changed input."
     session.commit()
     before = session.scalars(select(ImageSpec.id)).all()
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
@@ -64,8 +64,7 @@ async def test_prepared_subset_generates_without_modifying_any_prompt(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["script", "negative_preset"])
-async def test_page_response_marks_existing_outdated_prompts_without_preparing(tmp_path, monkeypatch, change):
+async def test_page_response_marks_existing_outdated_prompts_without_preparing(tmp_path, monkeypatch):
     session, script, pages, _, client, service = await _setup_batch(tmp_path, monkeypatch)
     spec_service = ImageSpecService(ImageSpecRepository(session))
     hashes = spec_service.current_page_context_hashes(script.id)
@@ -75,10 +74,7 @@ async def test_page_response_marks_existing_outdated_prompts_without_preparing(t
     assert not response.spec_stale
     spec = session.get(ImageSpec, response.latest_spec_id)
     before = deepcopy(spec.spec)
-    if change == "script":
-        pages[1].summary += " Changed script."
-    else:
-        session.get(ImagePromptPreset, spec.negative_prompt_preset_id).tag_content += ", extra exclusion"
+    pages[1].visual_description += " Changed script."
     session.commit()
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
     hashes = spec_service.current_page_context_hashes(script.id)
@@ -90,21 +86,16 @@ async def test_page_response_marks_existing_outdated_prompts_without_preparing(t
 
 
 @pytest.mark.asyncio
-async def test_manual_spec_exposes_manual_spec_source_and_generates_without_rule_staleness(tmp_path, monkeypatch):
+async def test_manual_spec_exposes_manual_spec_source_and_generates_cleanly(tmp_path, monkeypatch):
     session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     spec_service = ImageSpecService(ImageSpecRepository(session))
     hashes = spec_service.current_page_context_hashes(script.id)
     initial = page_to_response(pages[0], service.repository, current_context_hash=hashes[pages[0].id])
     assert initial.spec_source == ImageSpecSource.COMPILED
-    edited = spec_service.update_image_spec(
+    spec_service.update_image_spec(
         spec_id=initial.latest_spec_id,
         positive_prompt="Manual positive prompt for generation",
-        negative_prompt="Manual negative prompt",
     )
-    # 修改负向预设不影响人工编辑过的 ImageSpec 的有效状态
-    spec_row = session.get(ImageSpec, edited["id"])
-    session.get(ImagePromptPreset, spec_row.negative_prompt_preset_id).tag_content += ", new rule"
-    session.commit()
     hashes = spec_service.current_page_context_hashes(script.id)
     manual_resp = page_to_response(pages[0], service.repository, current_context_hash=hashes[pages[0].id])
     assert manual_resp.spec_source == ImageSpecSource.MANUAL
@@ -117,6 +108,59 @@ async def test_manual_spec_exposes_manual_spec_source_and_generates_without_rule
     final_job, _ = await run_submitted_job(session, job.id, make_image_generation_handler(client))
     assert final_job.status == JobStatus.SUCCEEDED
     assert "Manual positive prompt for generation" in client.queued[0]["1"]["inputs"]["text"]
+    session.close()
+
+
+@pytest.mark.asyncio
+async def test_comic_generation_unified_negative_prompt_override_and_clear_without_mutating_preset(
+    tmp_path, monkeypatch
+):
+    """漫画出图支持按工具 prompt_type 注入全局默认负向词、本次覆盖或清空，且不回写全局预设。"""
+    session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    neg_preset = ImagePromptPreset(
+        name="Global Default Negative",
+        kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
+        content="",
+        tag_content="lowres, watermark",
+        natural_language_content="Avoid blurry details, text overlays, and watermarks.",
+        is_default=True,
+    )
+    session.add(neg_preset)
+    session.commit()
+    original_nl = neg_preset.natural_language_content
+
+    # 1) 未传 negative_prompt：自动注入全局默认负向预设（匹配工具 natural_language）
+    b1, j1 = service.submit_generate_for_page(page_id=pages[0].id, tool_preset_id=preset.id)
+    fj1, _ = await run_submitted_job(session, j1.id, make_image_generation_handler(client))
+    assert fj1.status == JobStatus.SUCCEEDED
+    assert client.queued[-1]["6"]["inputs"]["text"] == original_nl
+    assert session.get(GenerationTask, b1.id).input_snapshot["negative_prompt"] == original_nl
+
+    # 2) 本次显式覆盖负向词：仅影响本次任务，不修改全局预设
+    b2, j2 = service.submit_generate_for_page(
+        page_id=pages[0].id,
+        tool_preset_id=preset.id,
+        negative_prompt="Custom per-run negative override",
+    )
+    fj2, _ = await run_submitted_job(session, j2.id, make_image_generation_handler(client))
+    assert fj2.status == JobStatus.SUCCEEDED
+    assert client.queued[-1]["6"]["inputs"]["text"] == "Custom per-run negative override"
+    assert session.get(GenerationTask, b2.id).input_snapshot["negative_prompt"] == "Custom per-run negative override"
+
+    # 3) 本次显式清空负向词（""）：本次传空串，不回退到全局预设
+    b3, j3 = service.submit_generate_for_script(
+        script_id=script.id,
+        page_ids=[pages[0].id],
+        tool_preset_id=preset.id,
+        negative_prompt="",
+    )
+    fj3, _ = await run_submitted_job(session, j3.id, make_image_generation_handler(client))
+    assert fj3.status == JobStatus.SUCCEEDED
+    assert client.queued[-1]["6"]["inputs"]["text"] == ""
+    assert session.get(GenerationTask, b3.id).input_snapshot["negative_prompt"] == ""
+
+    session.refresh(neg_preset)
+    assert neg_preset.natural_language_content == original_nl
     session.close()
 
 

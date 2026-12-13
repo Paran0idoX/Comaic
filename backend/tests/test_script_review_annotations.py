@@ -37,8 +37,10 @@ def _build_scripts_client(db_session_factory) -> TestClient:
 
 
 def test_parse_page_pointer_target_field_maps_all_supported_pointers() -> None:
-    assert parse_page_pointer_target_field("/pages/1/character_action") == "character_action"
-    assert parse_page_pointer_target_field("/pages/12/summary") == "summary"
+    assert parse_page_pointer_target_field("/pages/1/visual_description") == "visual_description"
+    assert parse_page_pointer_target_field("/pages/12/composition") == "composition"
+    assert parse_page_pointer_target_field("/pages/12/temporary_state") == "temporary_state"
+    assert parse_page_pointer_target_field("/pages/12/dialogue") == "dialogue"
     assert parse_page_pointer_target_field("/pages/2/scene_key") == "scene_key"
     assert parse_page_pointer_target_field("/pages/2/character_keys") == "character_keys"
     assert parse_page_pointer_target_field("/pages/2/character_keys/0") == "character_keys"
@@ -78,7 +80,7 @@ def test_extract_blocked_review_annotations_filters_non_blocked_and_picks_page_p
                 "reason": "银表位置矛盾",
                 "evidence": [
                     {"source_path": "/section_characters/0/current_accessories", "quote": "银表"},
-                    {"source_path": "/pages/2/clothing", "quote": "左腕戴着银表"},
+                    {"source_path": "/pages/2/temporary_state", "quote": "左腕戴着银表"},
                 ],
                 "revision_suggestions": ["删除左腕戴表描述，保持仅桌面出现"],
             },
@@ -93,8 +95,8 @@ def test_extract_blocked_review_annotations_filters_non_blocked_and_picks_page_p
     item = annotations[0]
     assert item.rule_id == "consistent_state"
     assert item.rule_name == "动作与状态一致"
-    assert item.source_path == "/pages/2/clothing"
-    assert item.target_field == "clothing"
+    assert item.source_path == "/pages/2/temporary_state"
+    assert item.target_field == "temporary_state"
     assert item.quote == "左腕戴着银表"
     assert item.revision_suggestions == ["删除左腕戴表描述，保持仅桌面出现"]
     assert len(item.evidence) == 2
@@ -157,7 +159,7 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
                         "decision": "blocked",
                         "reason": "同一页连续描写了起身、走过房间并推开门三个先后动作",
                         "evidence": [
-                            {"source_path": "/pages/1/character_action", "quote": "站立"}
+                            {"source_path": "/pages/1/visual_description", "quote": "站立"}
                         ],
                         "revision_suggestions": ["保留伸手推门的定格动作"],
                     },
@@ -213,7 +215,7 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
     assert [item["rule_id"] for item in live_annotations] == ["single_moment", custom_rule_id]
     assert [item["rule_name"] for item in live_annotations] == ["单一瞬间", "天气描述一致"]
     assert [item["target_field"] for item in live_annotations] == [
-        "character_action",
+        "visual_description",
         "scene_conditions.weather",
     ]
 
@@ -246,12 +248,9 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
                     "lighting": "daylight",
                     "atmosphere": "quiet",
                 },
-                "summary": "主角定格在推门的瞬间",
-                "characters": "主角",
-                "clothing": "日常装",
-                "scene": "房间",
+                "visual_description": "主角在房间里定格在推门的瞬间，右手搭在门把手上准备推门",
                 "composition": "中景",
-                "character_action": "右手搭在门把手上准备推门",
+                "temporary_state": "",
                 "dialogue": "",
             },
         )

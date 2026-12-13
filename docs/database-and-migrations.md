@@ -10,31 +10,31 @@
 - `comic_project`：项目标题与时间戳。**不保存**状态、总页数、prompt、大纲文本或 `thread_id`。
 - `conversation_session`：通用业务会话，通过 `purpose` 区分场景，以 `thread_id` 关联 LangGraph Checkpointer 记忆。
 - `outline_version`：大纲版本快照，支持 AI 对话生成或人工直接创建/编辑/恢复（含 `source: EntitySource`、`status: active/archived`、`confirmed_at`）。
-- `project_character`：项目级角色基准设定（`project_id`、`character_key` 唯一、名称、身份、背景、固定样貌、禁止改写项、默认造型、`visual_type`、`source`、`status: EntityLifecycleStatus`），与大纲版本解耦。
+- `project_character`：项目级角色基准设定（`project_id`、`character_key` 唯一、名称、身份、背景、固定样貌、默认造型、`visual_type`、`source`、`status: EntityLifecycleStatus`），与大纲版本解耦。
 - `character_extraction_proposal`：显式从大纲提取角色后产生的待审 Diff 草案（`status: pending/applied/discarded`、`items: JSONType`），人工审阅编辑后一次性应用或丢弃。
 
 ### 两步分页脚本与分段设定
 - `comic_script`：漫画剧本主实体（一个项目可建多份剧本，含 `outline_version_id`、`title`、`total_pages`、`user_requirement`、`plan_status: empty/draft/confirmed`、`plan_confirmed_at`）。
 - `script_section`：故事节奏分段（`script_id`、`section_no`、`page_start`..`page_end`、`title`、`description`、`writing_status`、`error_code`）。
 - `script_section_scene`：分段与项目固定场景 `project_scene` 的多对多关联表。
-- `script_character`：分段级角色细化设定（归属 `script_section`，通过 `character_id -> project_character.id` 回溯项目基准，关联可选 `outfit_variant_id`）。
-- `comic_page`：页面规划与结构化脚本（含规划层 `planned_scene_id`、`plan_beat`、`plan_version`，脚本层 `scene_id -> project_scene.id`、`scene_conditions`、`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`、`script_source: generated/manual`、`script_plan_version`、页面状态、逐页审查状态与 `selected_image_id`）。
+- `script_section_character`：分段级角色细化设定（归属 `script_section`，通过 `character_id -> project_character.id` 回溯项目基准，关联可选 `outfit_variant_id`，以 `temporary_changes` 记录分段临时变化与主要情绪）。
+- `comic_page`：页面规划与结构化脚本（含规划层 `planned_scene_id`、`plan_beat`、`plan_version`，脚本层 `scene_id -> project_scene.id`、`scene_conditions` 与 4 个核心正文列 `visual_description`、`composition`、`temporary_state`、`dialogue`，以及 `script_source: generated/manual`、`script_plan_version`、页面状态、逐页审查状态与 `selected_image_id`）。
 - `comic_page_character`：页面与 `script_character` 的多对多绑定表。
 
 ### 画面设定、对象存储与参考原图
 - `stored_object`：统一对象存储元数据表（`key` 唯一键、`sha256`、`size`、`content_type`、`created_at`）。`comic_image`、`visual_asset`、`reference_image` 均通过 `object_id -> stored_object.id`（`ondelete="RESTRICT"`）引用对象，不再保存 `local_path`。
-- `project_scene`：项目级固定场景统一实体（整合原脚本场景、场景视觉版本与场景目录：名称、`scene_key`、地点类型、固定环境细节、固有色彩、地标/空间关系/常用视角、禁止项、`source` 与 `status: ApprovalStatus`）。
-- `project_prop`：项目级固定物品实体（`prop_key`、名称、描述、禁止项与 `status: ApprovalStatus`）。
+- `project_scene`：项目级固定场景统一实体（整合原脚本场景、场景视觉版本与场景目录：名称、`scene_key`、地点类型、固定环境细节、固有色彩、地标/空间关系/常用视角、`source` 与 `status: ApprovalStatus`）。
+- `project_prop`：项目级固定物品实体（`prop_key`、名称、描述与 `status: ApprovalStatus`）。
 - `outfit_variant`：角色服装造型版本（归属 `character_id -> project_character.id`，`DRAFT` / `APPROVED` / `ARCHIVED`；结构化数组字段均为 `JSONType`）。
 - `visual_asset`：独立参考原图资产与元数据，采用强类型可空外键 `character_id` / `scene_id` / `prop_id` 搭配数据库 `CheckConstraint` 保证与 `entity_type`（`character` / `scene` / `prop`）严格对应（含 `outfit_variant_id`、`role`、`object_id`、SHA256、审批状态等）。
-- `reference_visual_profile`：参考图缓存的视觉摘要（`kind: character/outfit/scene/prop`、`owner_id`、`output_language` 与 `data: JSONType`）。
-- `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图生成任务（同样使用强类型 `character_id` / `scene_id` / `prop_id` + `CheckConstraint`）、逐次执行记录与候选原图。
+- `reference_prompt_cache`：参考图正向提示词缓存（强类型外键 `character_id` / `scene_id` / `prop_id` + `CheckConstraint` 与可选 `outfit_variant_id` 级联清理，按 `prompt_type`、`output_language` 与 `source_hash` 缓存 `prompts: JSONType` 各视角正向提示词）。
+- `reference_generation_task` / `reference_generation_run` / `reference_image`：参考图生成任务（同样使用强类型 `character_id` / `scene_id` / `prop_id` + `CheckConstraint`）、逐次执行记录（含本次实际注入的 `negative_prompt` 审计记录）与候选原图。
 
 ### 生图准备（ImageSpec）
-- `image_spec_compilation`：一次生图准备编译记录与来源 Hash（归属 `script_id`，`failed_pages` 为 `JSONType`，状态含 `pending` / `running` / `succeeded` / `failed` / `suspended`）。
-- `page_shot_plan`：每页共享的镜头规划（`plan`）、按页视觉上下文（`context` / `context_hash`）与参考选图计划。
-- `image_spec`：页面在某次编译或人工微调下的模型无关生图规格（`source: compiled/manual`、`spec`、`required_capabilities`、`warnings` 为 `JSONType`，含 `context_hash`），每页分别存 `tag`、`natural_language`、`hybrid` 三条。
-- `image_prompt_preset`：ShotPlanner 与 Negative Prompt 预设。
+- `image_spec_compilation`：一次生图准备编译记录与来源 Hash（归属 `script_id`，含目标 `prompt_type`，`failed_pages` 为 `JSONType`，状态含 `pending` / `running` / `succeeded` / `failed` / `suspended`）。
+- `page_shot_plan`：按 `(page_id, context_hash, prompt_type)` 缓存的镜头规划（`plan`，含选图元数据与该格式正向提示词）、按页视觉上下文（`context` / `context_hash`）与参考选图计划。
+- `image_spec`：页面在某次编译或人工微调下的模型无关正向生图规格（`source: compiled/manual`、`prompt_type`、`spec`、`required_capabilities`、`warnings` 为 `JSONType`，含 `context_hash`，不保存负向词；同页不同 `prompt_type` 按需编译、独立共存，同页同类型保留 1 条当前有效规格）。
+- `image_prompt_preset`：ShotPlanner 规则预设与全局统一 Negative Prompt 预设（生图提交时按工具 `prompt_type` 解析注入）。
 
 ### 漫画出图与旁路评测
 - `image_generation_tool_preset`：生图工具配置（`capabilities`、`bindings`、`workflow`、`extra_body` 均为 `JSONType`；被任务/运行记录引用时 `DELETE` 返回 `409 image_generation.tool_in_use`）。

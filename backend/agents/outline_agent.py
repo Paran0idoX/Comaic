@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, Huma
 from langchain_core.tools import StructuredTool
 
 from backend.agents.outline_update_agent import OutlineUpdateAgent
-from backend.db.checkpointer import open_checkpointer
+from backend.db.checkpointer import open_checkpointer, repair_dangling_tool_calls
 from backend.llm_clients.factory import LLMConfigInput, create_chat_model
 from backend.models.enums import ResolvedOutputLanguage
 from backend.utils.output_language import (
@@ -35,8 +35,6 @@ class OutlineAgent:
         checkpointer_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
         checkpoint_database_url: str | None = None,
         conversation_prompt_name: str = "outline_conversation_prompt.md",
-        finalize_prompt_name: str = "outline_finalize_prompt.md",
-        snapshot_prompt_name: str = "outline_snapshot_prompt.md",
         output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ):
         """初始化 Agent 配置；checkpointer 由外部或工厂注入，不硬编码本地路径。"""
@@ -50,8 +48,6 @@ class OutlineAgent:
         )
         logger.info("Initializing OutlineAgent")
         self.conversation_prompt = PromptLoader.load_system(conversation_prompt_name)
-        self.finalize_prompt = PromptLoader.load(finalize_prompt_name)
-        self.snapshot_prompt = PromptLoader.load_system(snapshot_prompt_name)
         self._memory_context: AbstractAsyncContextManager[Any] | None = None
         self._checkpointer: Any | None = None
         self._agent = None
@@ -192,45 +188,6 @@ class OutlineAgent:
             name="outline_agent",
         )
 
-    async def finalize(self, *, thread_id: str) -> str:
-        """在用户确认后，基于同一 thread_id 的上下文输出最终大纲文本。"""
-
-        return await self._invoke(
-            thread_id=thread_id,
-            user_message=self.finalize_prompt,
-        )
-
-    async def generate_outline_snapshot(self, *, thread_id: str) -> str:
-        """基于当前对话历史生成展示用大纲快照，不污染原会话记忆。"""
-
-        self._ensure_ready()
-        logger.info("OutlineAgent snapshot generation started thread_id=%s", thread_id)
-        messages = await self._get_thread_messages(thread_id=thread_id)
-        conversation = self._format_messages(messages)
-
-        # 快照生成使用独立 agent 且不挂 checkpointer，避免写回聊天历史。
-        snapshot_agent = create_agent(
-            model=self.llm,
-            tools=[],
-            system_prompt=append_output_language_protocol(
-                self.snapshot_prompt,
-                language=self._current_output_language,
-                scope="outline_update",
-            ),
-            name="outline_snapshot_agent",
-        )
-        result = await snapshot_agent.ainvoke(
-            {"messages": [HumanMessage(content=conversation)]},
-        )
-        outline = self._last_ai_message(result["messages"])
-        logger.info(
-            "OutlineAgent snapshot generation completed thread_id=%s message_count=%s outline_chars=%s",
-            thread_id,
-            len(messages),
-            len(outline),
-        )
-        return outline
-
     async def get_conversation_messages(self, *, thread_id: str) -> list[dict[str, str]]:
         """读取 checkpoint 中的历史对话，供前端重新进入页面时恢复聊天记录。"""
 
@@ -350,10 +307,17 @@ class OutlineAgent:
         logger.debug("OutlineAgent checkpoint state loaded thread_id=%s message_count=%s", thread_id, len(result))
         return result
 
+    async def _repair_dangling_tool_calls(self, *, thread_id: str) -> int:
+        """委托通用 checkpointer 自愈函数清理未闭合的 tool_calls。"""
+
+        self._ensure_ready()
+        return await repair_dangling_tool_calls(self._agent, thread_id=thread_id)
+
     async def _invoke(self, *, thread_id: str, user_message: str) -> str:
         """调用底层 create_agent，并用 thread_id 选择对应的会话记忆。"""
 
         self._ensure_ready()
+        await self._repair_dangling_tool_calls(thread_id=thread_id)
         logger.info("OutlineAgent invoke started thread_id=%s user_message_chars=%s", thread_id, len(user_message))
         result = await self._agent.ainvoke(  # type: ignore[union-attr]
             {"messages": [HumanMessage(content=user_message)]},
@@ -368,6 +332,7 @@ class OutlineAgent:
         """调用底层 create_agent 的事件流，只向外暴露模型生成文本。"""
 
         self._ensure_ready()
+        await self._repair_dangling_tool_calls(thread_id=thread_id)
         logger.debug("OutlineAgent stream opened thread_id=%s", thread_id)
         async for event in self._agent.astream_events(  # type: ignore[union-attr]
             {"messages": [HumanMessage(content=user_message)]},

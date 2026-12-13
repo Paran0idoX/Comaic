@@ -17,7 +17,7 @@
   - `OutlineCharacterAgent` 仍在结构化调用中区分角色、道具、场景与抽象设定（`OutlineEntityKind`），仅故事参与者进入提取草案。
 - **输出语言控制与冻结**：
   - `POST /api/outline/chat/stream` 与 `POST /api/outline/projects/{id}/characters/extract` 均接收可选 `output_language`，解析为 `zh` 或 `en` 后通过 [`backend/prompts/output_language_protocol.json`](../../backend/prompts/output_language_protocol.json) 注入输出语言协议（严禁翻译 `character_key` 与枚举值）。
-- **Prompt 文件**：`outline_conversation_prompt.md`、`outline_update_prompt.md`、`outline_finalize_prompt.md`、`outline_snapshot_prompt.md`、`outline_character_prompt.md`、`output_language_protocol.json`（不得硬编码在 Python 中）。
+- **Prompt 文件**：`outline_conversation_prompt.md`、`outline_update_prompt.md`、`outline_character_prompt.md`、`output_language_protocol.json`（不得硬编码在 Python 中）。
 
 ## 2. 两步分页脚本编排（Planning → Confirm → Writing / Supervisor）
 
@@ -34,17 +34,17 @@
 - **页面脚本撰写（`PageScriptWriterAgent`）**：
   - 只能引用当前 section 已绑定的 `scene_key` 和 `character_key`，不能新增或改写视觉设定；同时消费本页 `plan_beat` 与 `planned_scene_id`。
   - 每页是**同一空间、同一瞬间的完整画面**；允许动作与多人同时动作，不允许先后动作或混用动作前后状态。
-  - 逐页输出结构化字段（`summary`、`characters`、`clothing`、`scene`、`composition`、`character_action`、`dialogue`）与 `scene_conditions`（`{time_of_day, weather, lighting, atmosphere}`）；完成后置为 `ComicPageStatus.SCRIPT_READY`。
+  - 逐页输出 4 个核心正文结构化字段（`visual_description`、`composition`、`temporary_state`、`dialogue`，其中 `temporary_state` 允许空字符串）与 `scene_conditions`（`{time_of_day, weather, lighting, atmosphere}`）；完成后置为 `ComicPageStatus.SCRIPT_READY`。
 - **结构校验与逐页事件同步**：
   - 单页初稿结构校验通过后，经短会话落库并写入 `job_event`（`kind=page`）；逐页审查完成即时落库并写入 `kind=review` / `kind=page` 事件；退回时仅把 AI 负责页的修改意见反馈给 Writer 重试当前 section。
 
 ## 3. 角色一致性与固定场景约定
 
 - **两层角色一致性**：
-  - 项目级 `project_character`：保存固定样貌、身份、背景、视觉类型与禁止改写项；默认发型/服装/配件/色彩是脚本分段阶段的默认值。
-  - 分段级 `script_character`：归属 `script_section`，通过 `character_id -> project_character.id` 回溯项目基准，记录当前分段造型、状态、情绪与临时变化。
+  - 项目级 `project_character`：保存固定样貌、身份、背景与视觉类型；默认发型/服装/配件/色彩是脚本分段阶段的默认值。
+  - 分段级 `script_section_character`：归属 `script_section`，通过 `character_id -> project_character.id` 回溯项目基准，记录当前分段造型与分段临时变化/主要情绪（`temporary_changes`）。
 - **项目级固定场景与逐页条件分离**：
-  - `project_scene` 统一作为项目级固定地点实体（名称、地点类型、建筑、布局、材质、固定陈设、固有颜色、地标、空间关系、常用视角、禁止项），名称与 `scene_key` 不含时段/天气/光照/氛围，跨剧本、跨分段共享复用。
+  - `project_scene` 统一作为项目级固定地点实体（名称、地点类型、建筑、布局、材质、固定陈设、固有颜色、地标、空间关系、常用视角），名称与 `scene_key` 不含时段/天气/光照/氛围，跨剧本、跨分段共享复用。
   - Planning 接收项目中的 `project_scene` 列表；复用返回已有 `scene_key`，新地点由 Service 写入 `project_scene`；时段、天气、光照、氛围统一由每页 `scene_conditions` 记录。
 - **页面绑定与人工编辑保护**：
   - `comic_page.scene_id -> project_scene.id` 与 `comic_page_character` 负责页面到场景和角色的绑定；HTTP 与 `job_event` 共用 `backend/api/serializers/scripts.py` 输出一致字段。

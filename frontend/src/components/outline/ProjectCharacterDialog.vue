@@ -40,7 +40,6 @@ const form = reactive({
   default_clothing: '',
   default_accessories: '',
   default_color_palette: '',
-  negative_constraints: '',
   visual_type: 'stylized_human' as CharacterVisualType,
 })
 
@@ -55,7 +54,6 @@ const resetForm = () => {
   form.default_clothing = c?.default_clothing ?? ''
   form.default_accessories = c?.default_accessories ?? ''
   form.default_color_palette = c?.default_color_palette ?? ''
-  form.negative_constraints = c?.negative_constraints ?? ''
   form.visual_type = c?.visual_type ?? 'stylized_human'
 }
 
@@ -83,7 +81,6 @@ const submit = () => {
       default_clothing: form.default_clothing.trim(),
       default_accessories: form.default_accessories.trim(),
       default_color_palette: form.default_color_palette.trim(),
-      negative_constraints: form.negative_constraints.trim(),
       visual_type: form.visual_type,
     })
   } else {
@@ -97,7 +94,6 @@ const submit = () => {
       default_clothing: form.default_clothing.trim(),
       default_accessories: form.default_accessories.trim(),
       default_color_palette: form.default_color_palette.trim(),
-      negative_constraints: form.negative_constraints.trim(),
       visual_type: form.visual_type,
     })
   }
@@ -184,15 +180,6 @@ const submit = () => {
           <el-input v-model="form.default_color_palette" />
         </el-form-item>
       </div>
-
-      <el-form-item :label="t('visualSettings.details.negativeConstraints')">
-        <el-input
-          v-model="form.negative_constraints"
-          type="textarea"
-          :rows="2"
-          :placeholder="t('outline.characters.negativePlaceholder')"
-        />
-      </el-form-item>
     </el-form>
 
     <template #footer>

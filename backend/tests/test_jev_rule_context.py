@@ -113,7 +113,7 @@ def test_each_context_only_supplies_selected_category(source, expected):
     assert 'runtime-marker' not in serialized
     if source not in (Source.BOUND_CHARACTER_BASELINES, Source.OUTLINE_CHARACTERS):
         assert 'baseline-marker' not in serialized
-    assert state['page']['summary'] == ctx['pages'][0]['summary']
+    assert state['page']['visual_description'] == ctx['pages'][0]['visual_description']
 
 
 def test_overlaps_deduplicated_actual_bindings_take_precedence_and_legacy_conditions():

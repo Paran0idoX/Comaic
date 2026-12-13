@@ -23,7 +23,6 @@ export type ReferenceOwner = {
   sceneId: number | null
   propId: number | null
   description: string
-  negativeConstraints: string
 }
 
 /** 快速选图只传展示数据和明确的确认目标，弹窗不负责请求或改变素材归属。 */

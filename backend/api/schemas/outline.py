@@ -36,7 +36,6 @@ class ProjectCharacterResponse(BaseModel):
     role: str
     background: str
     appearance: str
-    negative_constraints: str
     default_hairstyle: str
     default_clothing: str
     default_accessories: str
@@ -54,7 +53,6 @@ class CreateProjectCharacterRequest(BaseModel):
     role: str = ""
     background: str = ""
     appearance: str = Field(min_length=1)
-    negative_constraints: str = ""
     default_hairstyle: str = ""
     default_clothing: str = ""
     default_accessories: str = ""
@@ -67,7 +65,6 @@ class UpdateProjectCharacterRequest(BaseModel):
     role: str | None = None
     background: str | None = None
     appearance: str | None = Field(default=None, min_length=1)
-    negative_constraints: str | None = None
     default_hairstyle: str | None = None
     default_clothing: str | None = None
     default_accessories: str | None = None
@@ -111,7 +108,6 @@ class ExtractedCharacterPayload(BaseModel):
     role: str = ""
     background: str = ""
     appearance: str = Field(min_length=1)
-    negative_constraints: str = ""
     default_hairstyle: str = ""
     default_clothing: str = ""
     default_accessories: str = ""
@@ -160,7 +156,6 @@ class CharacterMergeDecisionItem(BaseModel):
     role: str = ""
     background: str = ""
     appearance: str = Field(min_length=1)
-    negative_constraints: str = ""
     default_hairstyle: str = ""
     default_clothing: str = ""
     default_accessories: str = ""

@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from alembic import op
 import sqlalchemy as sa
 import backend.db.types
-import backend.db.types
 
 # revision identifiers, used by Alembic.
 revision: str = '0001_initial'
@@ -199,7 +198,6 @@ def upgrade() -> None:
     sa.Column('role', sa.Text(), nullable=False),
     sa.Column('background', sa.Text(), nullable=False),
     sa.Column('appearance', sa.Text(), nullable=False),
-    sa.Column('negative_constraints', sa.Text(), nullable=False),
     sa.Column('default_hairstyle', sa.Text(), nullable=False),
     sa.Column('default_clothing', sa.Text(), nullable=False),
     sa.Column('default_accessories', sa.Text(), nullable=False),
@@ -225,7 +223,6 @@ def upgrade() -> None:
     sa.Column('prop_key', sa.String(length=120), nullable=False),
     sa.Column('name', sa.String(length=255), nullable=False),
     sa.Column('description', sa.Text(), nullable=False),
-    sa.Column('negative_constraints', sa.Text(), nullable=False),
     sa.Column('status', sa.Enum('draft', 'approved', 'archived', 'deleted', name='approvalstatus', native_enum=False), nullable=False),
     sa.Column('approved_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -250,7 +247,6 @@ def upgrade() -> None:
     sa.Column('landmarks', backend.db.types.JSONType, nullable=False),
     sa.Column('spatial_relations', backend.db.types.JSONType, nullable=False),
     sa.Column('camera_presets', backend.db.types.JSONType, nullable=False),
-    sa.Column('negative_constraints', sa.Text(), nullable=False),
     sa.Column('source', sa.Enum('ai', 'manual', name='entitysource', native_enum=False), nullable=False),
     sa.Column('status', sa.Enum('draft', 'approved', 'archived', 'deleted', name='approvalstatus', native_enum=False), nullable=False),
     sa.Column('approved_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
@@ -264,25 +260,6 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_project_scene_project_id'), ['project_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_project_scene_scene_key'), ['scene_key'], unique=False)
         batch_op.create_index(batch_op.f('ix_project_scene_status'), ['status'], unique=False)
-
-    op.create_table('reference_visual_profile',
-    sa.Column('id', sa.Integer(), nullable=False),
-    sa.Column('project_id', sa.Integer(), nullable=False),
-    sa.Column('kind', sa.Enum('character', 'outfit', 'scene', 'prop', name='referenceprofilekind', native_enum=False), nullable=False),
-    sa.Column('owner_id', sa.Integer(), nullable=False),
-    sa.Column('source_hash', sa.String(length=64), nullable=False),
-    sa.Column('output_language', sa.Enum('zh', 'en', name='resolvedoutputlanguage', native_enum=False), nullable=False),
-    sa.Column('format_version', sa.Integer(), nullable=False),
-    sa.Column('revision', sa.Integer(), nullable=False),
-    sa.Column('data', backend.db.types.JSONType, nullable=False),
-    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['project_id'], ['comic_project.id'], name=op.f('fk_reference_visual_profile_project_id_comic_project'), ondelete='CASCADE'),
-    sa.PrimaryKeyConstraint('id', name=op.f('pk_reference_visual_profile')),
-    sa.UniqueConstraint('project_id', 'kind', 'owner_id', name='uq_reference_profile_owner')
-    )
-    with op.batch_alter_table('reference_visual_profile', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_reference_visual_profile_project_id'), ['project_id'], unique=False)
 
     op.create_table('job_event',
     sa.Column('job_id', sa.Integer(), nullable=False),
@@ -310,7 +287,6 @@ def upgrade() -> None:
     sa.Column('patterns', backend.db.types.JSONType, nullable=False),
     sa.Column('accessories', backend.db.types.JSONType, nullable=False),
     sa.Column('trigger_tokens', backend.db.types.JSONType, nullable=False),
-    sa.Column('negative_constraints', sa.Text(), nullable=False),
     sa.Column('status', sa.Enum('draft', 'approved', 'archived', 'deleted', name='approvalstatus', native_enum=False), nullable=False),
     sa.Column('approved_at', backend.db.types.AwareUTCDateTime(length=40), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -325,6 +301,40 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_outfit_variant_key'), ['key'], unique=False)
         batch_op.create_index(batch_op.f('ix_outfit_variant_project_id'), ['project_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_outfit_variant_status'), ['status'], unique=False)
+
+    op.create_table('reference_prompt_cache',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('project_id', sa.Integer(), nullable=False),
+    sa.Column('cache_key', sa.String(length=255), nullable=False),
+    sa.Column('entity_type', sa.Enum('character', 'scene', 'prop', name='visualentitytype', native_enum=False), nullable=False),
+    sa.Column('character_id', sa.Integer(), nullable=True),
+    sa.Column('scene_id', sa.Integer(), nullable=True),
+    sa.Column('prop_id', sa.Integer(), nullable=True),
+    sa.Column('outfit_variant_id', sa.Integer(), nullable=True),
+    sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
+    sa.Column('output_language', sa.Enum('zh', 'en', name='resolvedoutputlanguage', native_enum=False), nullable=False),
+    sa.Column('source_hash', sa.String(length=64), nullable=False),
+    sa.Column('prompts', backend.db.types.JSONType, nullable=False),
+    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.CheckConstraint("(entity_type = 'character' AND character_id IS NOT NULL AND scene_id IS NULL AND prop_id IS NULL) OR (entity_type = 'scene' AND scene_id IS NOT NULL AND character_id IS NULL AND prop_id IS NULL) OR (entity_type = 'prop' AND prop_id IS NOT NULL AND character_id IS NULL AND scene_id IS NULL)", name=op.f('ck_reference_prompt_cache_owner_matches_entity_type')),
+    sa.ForeignKeyConstraint(['character_id'], ['project_character.id'], name=op.f('fk_reference_prompt_cache_character_id_project_character'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['outfit_variant_id'], ['outfit_variant.id'], name=op.f('fk_reference_prompt_cache_outfit_variant_id_outfit_variant'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['project_id'], ['comic_project.id'], name=op.f('fk_reference_prompt_cache_project_id_comic_project'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['prop_id'], ['project_prop.id'], name=op.f('fk_reference_prompt_cache_prop_id_project_prop'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['scene_id'], ['project_scene.id'], name=op.f('fk_reference_prompt_cache_scene_id_project_scene'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_reference_prompt_cache')),
+    sa.UniqueConstraint('project_id', 'cache_key', name='uq_reference_prompt_cache_key')
+    )
+    with op.batch_alter_table('reference_prompt_cache', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_cache_key'), ['cache_key'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_character_id'), ['character_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_entity_type'), ['entity_type'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_outfit_variant_id'), ['outfit_variant_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_project_id'), ['project_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_prompt_type'), ['prompt_type'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_prop_id'), ['prop_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_reference_prompt_cache_scene_id'), ['scene_id'], unique=False)
 
     op.create_table('outline_version',
     sa.Column('id', sa.Integer(), nullable=False),
@@ -475,6 +485,7 @@ def upgrade() -> None:
     op.create_table('image_spec_compilation',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('script_id', sa.Integer(), nullable=False),
+    sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
     sa.Column('source_hash', sa.String(length=64), nullable=False),
     sa.Column('status', sa.Enum('pending', 'running', 'suspended', 'succeeded', 'failed', name='compilationstatus', native_enum=False), nullable=False),
     sa.Column('total_pages', sa.Integer(), nullable=False),
@@ -490,6 +501,7 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id', name=op.f('pk_image_spec_compilation'))
     )
     with op.batch_alter_table('image_spec_compilation', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_image_spec_compilation_prompt_type'), ['prompt_type'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_compilation_script_id'), ['script_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_compilation_source_hash'), ['source_hash'], unique=False)
         batch_op.create_index(batch_op.f('ix_image_spec_compilation_status'), ['status'], unique=False)
@@ -561,12 +573,9 @@ def upgrade() -> None:
     sa.Column('plan_version', sa.Integer(), nullable=False),
     sa.Column('scene_id', sa.Integer(), nullable=True),
     sa.Column('scene_conditions', backend.db.types.JSONType, nullable=True),
-    sa.Column('summary', sa.Text(), nullable=True),
-    sa.Column('characters', sa.Text(), nullable=True),
-    sa.Column('clothing', sa.Text(), nullable=True),
-    sa.Column('scene', sa.Text(), nullable=True),
+    sa.Column('visual_description', sa.Text(), nullable=True),
     sa.Column('composition', sa.Text(), nullable=True),
-    sa.Column('character_action', sa.Text(), nullable=True),
+    sa.Column('temporary_state', sa.Text(), nullable=True),
     sa.Column('dialogue', sa.Text(), nullable=True),
     sa.Column('status', sa.Enum('planned', 'script_ready', 'spec_ready', 'image_ready', 'image_selected', name='comicpagestatus', native_enum=False), nullable=False),
     sa.Column('script_source', sa.Enum('generated', 'manual', name='pagescriptsource', native_enum=False), nullable=False),
@@ -626,10 +635,7 @@ def upgrade() -> None:
     sa.Column('current_hairstyle', sa.Text(), nullable=False),
     sa.Column('current_clothing', sa.Text(), nullable=False),
     sa.Column('current_accessories', sa.Text(), nullable=False),
-    sa.Column('current_state', sa.Text(), nullable=False),
-    sa.Column('emotion', sa.Text(), nullable=False),
     sa.Column('temporary_changes', sa.Text(), nullable=False),
-    sa.Column('negative_constraints', sa.Text(), nullable=False),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.ForeignKeyConstraint(['character_id'], ['project_character.id'], name=op.f('fk_script_section_character_character_id_project_character'), ondelete='CASCADE'),
@@ -693,6 +699,7 @@ def upgrade() -> None:
     op.create_table('page_shot_plan',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('page_id', sa.Integer(), nullable=False),
+    sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
     sa.Column('context', backend.db.types.JSONType, nullable=False),
     sa.Column('context_hash', sa.String(length=64), nullable=False),
     sa.Column('planner_preset_id', sa.Integer(), nullable=True),
@@ -709,6 +716,7 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_page_shot_plan_context_hash'), ['context_hash'], unique=False)
         batch_op.create_index(batch_op.f('ix_page_shot_plan_page_id'), ['page_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_page_shot_plan_plan_hash'), ['plan_hash'], unique=False)
+        batch_op.create_index(batch_op.f('ix_page_shot_plan_prompt_type'), ['prompt_type'], unique=False)
 
     op.create_table('consistency_evaluation_task',
     sa.Column('id', sa.Integer(), nullable=False),
@@ -743,10 +751,8 @@ def upgrade() -> None:
     sa.Column('context_hash', sa.String(length=64), nullable=False),
     sa.Column('prompt_type', sa.Enum('tag', 'natural_language', 'hybrid', name='imageprompttype', native_enum=False), nullable=False),
     sa.Column('source', sa.Enum('compiled', 'manual', name='imagespecsource', native_enum=False), nullable=False),
-    sa.Column('negative_prompt_preset_id', sa.Integer(), nullable=True),
     sa.Column('spec', backend.db.types.JSONType, nullable=False),
     sa.Column('positive_prompt', sa.Text(), nullable=False),
-    sa.Column('negative_prompt', sa.Text(), nullable=False),
     sa.Column('required_capabilities', backend.db.types.JSONType, nullable=False),
     sa.Column('warnings', backend.db.types.JSONType, nullable=False),
     sa.Column('source_hash', sa.String(length=64), nullable=False),
@@ -755,7 +761,6 @@ def upgrade() -> None:
     sa.Column('compiler_version', sa.String(length=64), nullable=False),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
-    sa.ForeignKeyConstraint(['negative_prompt_preset_id'], ['image_prompt_preset.id'], name=op.f('fk_image_spec_negative_prompt_preset_id_image_prompt_preset'), ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['page_id'], ['comic_page.id'], name=op.f('fk_image_spec_page_id_comic_page'), ondelete='CASCADE'),
     sa.ForeignKeyConstraint(['shot_plan_id'], ['page_shot_plan.id'], name=op.f('fk_image_spec_shot_plan_id_page_shot_plan'), ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id', name=op.f('pk_image_spec'))
@@ -931,6 +936,7 @@ def downgrade() -> None:
 
     op.drop_table('consistency_evaluation_task')
     with op.batch_alter_table('page_shot_plan', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_page_shot_plan_prompt_type'))
         batch_op.drop_index(batch_op.f('ix_page_shot_plan_plan_hash'))
         batch_op.drop_index(batch_op.f('ix_page_shot_plan_page_id'))
         batch_op.drop_index(batch_op.f('ix_page_shot_plan_context_hash'))
@@ -987,6 +993,7 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_image_spec_compilation_status'))
         batch_op.drop_index(batch_op.f('ix_image_spec_compilation_source_hash'))
         batch_op.drop_index(batch_op.f('ix_image_spec_compilation_script_id'))
+        batch_op.drop_index(batch_op.f('ix_image_spec_compilation_prompt_type'))
 
     op.drop_table('image_spec_compilation')
     with op.batch_alter_table('visual_asset', schema=None) as batch_op:
@@ -1032,6 +1039,17 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_outline_version_project_id'))
 
     op.drop_table('outline_version')
+    with op.batch_alter_table('reference_prompt_cache', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_scene_id'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_prop_id'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_prompt_type'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_project_id'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_outfit_variant_id'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_entity_type'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_character_id'))
+        batch_op.drop_index(batch_op.f('ix_reference_prompt_cache_cache_key'))
+
+    op.drop_table('reference_prompt_cache')
     with op.batch_alter_table('outfit_variant', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_outfit_variant_status'))
         batch_op.drop_index(batch_op.f('ix_outfit_variant_project_id'))
@@ -1043,10 +1061,6 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_job_event_created_at'))
 
     op.drop_table('job_event')
-    with op.batch_alter_table('reference_visual_profile', schema=None) as batch_op:
-        batch_op.drop_index(batch_op.f('ix_reference_visual_profile_project_id'))
-
-    op.drop_table('reference_visual_profile')
     with op.batch_alter_table('project_scene', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_project_scene_status'))
         batch_op.drop_index(batch_op.f('ix_project_scene_scene_key'))

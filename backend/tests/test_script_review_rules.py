@@ -158,7 +158,7 @@ def seed_page(sessions):
             scene_conditions=ctx["pages"][0]["scene_conditions"],
             **{
                 k: ctx["pages"][0][k]
-                for k in ["summary", "characters", "clothing", "scene", "composition", "character_action", "dialogue"]
+                for k in ["visual_description", "composition", "temporary_state", "dialogue"]
             },
         )
         page.visual_characters = [char]
@@ -338,7 +338,7 @@ async def test_trial_jev_metadata_and_manual_scene_are_readonly(rules_app, monke
         db.add(scene)
         db.flush()
         page.scene_id = scene.id
-        page.scene = "灰石走廊"
+        page.visual_description = "林澄站在灰石走廊内，右手握着铜钥匙。"
         db.commit()
     decision = Decision()
     monkeypatch.setattr("backend.decision_clients.jev.JevClient.evaluate", lambda self, state, questions: decision.evaluate(state, questions))

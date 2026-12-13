@@ -63,7 +63,6 @@ CHARACTER_EDITABLE_FIELDS = (
     "role",
     "background",
     "appearance",
-    "negative_constraints",
     "default_hairstyle",
     "default_clothing",
     "default_accessories",
@@ -603,7 +602,6 @@ class ComicRepository:
         role: str = "",
         background: str = "",
         appearance: str = "",
-        negative_constraints: str = "",
         default_hairstyle: str = "",
         default_clothing: str = "",
         default_accessories: str = "",
@@ -619,7 +617,6 @@ class ComicRepository:
             role=role,
             background=background,
             appearance=appearance,
-            negative_constraints=negative_constraints,
             default_hairstyle=default_hairstyle,
             default_clothing=default_clothing,
             default_accessories=default_accessories,
@@ -1012,7 +1009,7 @@ class ComicRepository:
         return [
             page.page_no
             for page in pages
-            if not (page.summary or "").strip()
+            if not (page.visual_description or "").strip()
             or page.script_review_status != PageScriptReviewStatus.PASSED
         ]
 
@@ -1023,7 +1020,7 @@ class ComicRepository:
             )
         )
         return bool(pages) and all(
-            bool((page.summary or "").strip())
+            bool((page.visual_description or "").strip())
             and page.script_review_status == PageScriptReviewStatus.PASSED
             for page in pages
         )
@@ -1068,12 +1065,9 @@ class ComicRepository:
         self,
         *,
         page_id: int,
-        summary: str,
-        characters: str,
-        clothing: str,
-        scene: str,
+        visual_description: str,
         composition: str,
-        character_action: str,
+        temporary_state: str = "",
         dialogue: str,
         scene_id: int | None | object = KEEP_EXISTING_VALUE,
         section_character_ids: list[int] | None = None,
@@ -1093,12 +1087,9 @@ class ComicRepository:
         script_changed = any(
             current != next_value
             for current, next_value in (
-                (page.summary, summary),
-                (page.characters, characters),
-                (page.clothing, clothing),
-                (page.scene, scene),
+                (page.visual_description, visual_description),
                 (page.composition, composition),
-                (page.character_action, character_action),
+                (page.temporary_state, temporary_state),
                 (page.dialogue, dialogue),
             )
         )
@@ -1124,12 +1115,9 @@ class ComicRepository:
             script_changed = script_changed or page.scene_conditions != normalized_conditions
             page.scene_conditions = normalized_conditions
 
-        page.summary = summary
-        page.characters = characters
-        page.clothing = clothing
-        page.scene = scene
+        page.visual_description = visual_description
         page.composition = composition
-        page.character_action = character_action
+        page.temporary_state = temporary_state
         page.dialogue = dialogue
         if script_source is not None:
             page.script_source = script_source
@@ -1215,13 +1203,10 @@ class ComicRepository:
         page = self.get_page(page_id)
         if page is None:
             raise ValueError(f"ComicPage not found: {page_id}")
-        page.summary = None
-        page.characters = None
-        page.clothing = None
-        page.scene = None
+        page.visual_description = None
         page.scene_conditions = None
         page.composition = None
-        page.character_action = None
+        page.temporary_state = None
         page.dialogue = None
         page.scene_id = None
         page.visual_characters = []

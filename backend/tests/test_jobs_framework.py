@@ -971,8 +971,8 @@ def test_reference_generation_job_lifecycle_suspend_continue_and_duplicate_409(
                 "source_mode": "none",
                 "candidate_count": 1,
                 "prompts": {
-                    "identity_face": {"positive": "face portrait", "negative": ""},
-                    "identity_full_body": {"positive": "full body", "negative": ""},
+                    "identity_face": "face portrait",
+                    "identity_full_body": "full body",
                 },
             }
             created = client.post(
@@ -1114,10 +1114,8 @@ def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
             planned_scene=scene,
             bound_scene=scene,
             page_no=1,
-            summary="page 1",
-            scene="room",
+            visual_description="page 1: Hero standing in the room",
             composition="medium shot",
-            character_action="standing",
             status=ComicPageStatus.IMAGE_READY,
             script_review_status=PageScriptReviewStatus.PASSED,
         )
@@ -1170,7 +1168,6 @@ def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
             prompt_type=ImagePromptType.NATURAL_LANGUAGE,
             spec={},
             positive_prompt="hero standing in room",
-            negative_prompt="",
             required_capabilities=["txt2img"],
             warnings=[],
             source_hash="c" * 64,
@@ -1775,8 +1772,8 @@ def test_fenced_zombie_reference_worker_cannot_double_submit_or_mutate_after_con
                 source_mode=ReferenceSourceMode.NONE,
                 candidate_count=1,
                 prompts={
-                    "identity_face": {"positive": "face", "negative": ""},
-                    "identity_full_body": {"positive": "body", "negative": ""},
+                    "identity_face": "face",
+                    "identity_full_body": "body",
                 },
             )
             task_id, job1_id = task.id, first_job.id
@@ -2267,7 +2264,7 @@ def test_concurrent_reference_continue_returns_one_success_and_409_conflict(
                 roles=[VisualAssetRole.IDENTITY_FACE],
                 source_mode=ReferenceSourceMode.NONE,
                 candidate_count=1,
-                prompts={"identity_face": {"positive": "face", "negative": ""}},
+                prompts={"identity_face": "face"},
             )
             task_id = task.id
             job_repo = JobRepository(session)
@@ -2607,7 +2604,7 @@ def test_reference_continue_racing_with_completion_rolls_back_uncommitted_job(
                 roles=[VisualAssetRole.IDENTITY_FACE],
                 source_mode=ReferenceSourceMode.NONE,
                 candidate_count=1,
-                prompts={"identity_face": {"positive": "face", "negative": ""}},
+                prompts={"identity_face": "face"},
             )
             task_id, first_job_id = task.id, first_job.id
             job_repo = JobRepository(session)

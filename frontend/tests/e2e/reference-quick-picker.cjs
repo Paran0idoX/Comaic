@@ -101,11 +101,11 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   await Promise.all([waitFor(`${api}/api/projects`), waitFor(base)])
   const secondOutfit = await request('/api/visual-settings/projects/1/outfits', {
     character_id: 11, key: 'rain-outfit', name: '雨天外套', garment_components: ['绿色雨衣'],
-    layer_order: [], colors: ['绿色'], materials: [], patterns: [], accessories: ['雨伞'], trigger_tokens: [], negative_constraints: '',
+    layer_order: [], colors: ['绿色'], materials: [], patterns: [], accessories: ['雨伞'], trigger_tokens: [],
   })
   const scenes = []
   for (let i = 0; i < 40; i++) {
-    scenes.push(await request('/api/visual-settings/projects/1/scenes', { name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, environment_details: '离线测试场景', negative_constraints: '' }))
+    scenes.push(await request('/api/visual-settings/projects/1/scenes', { name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, environment_details: '离线测试场景' }))
   }
   const old = await createTask('scene', 51, 1), latest = await createTask('scene', 51)
   let longHistory

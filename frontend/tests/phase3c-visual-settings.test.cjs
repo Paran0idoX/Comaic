@@ -135,94 +135,25 @@ test('visualSettingsUi 解析单层 2 页签与历史别名、构建 O(1) 服装
   assert.equal(throttle.shouldTrigger(), true)
 })
 
-test('visualProfileUi 与 VisualProfileEditor 使用结构化脏态比对、唯一稳定 fact key 与强类型预计算视角', async () => {
+test('renderNegativePresetForPromptType 按工具提示词格式提取对应负向词', () => {
   const loader = createSrcLoader()
-  const profileUi = loader.load('components/referenceLibrary/visualProfileUi.ts')
+  const { renderNegativePresetForPromptType } = loader.load('api/imageSpecs.ts')
 
-  assert.deepEqual(profileUi.viewsForProfileKind('character'), [
-    'identity_face',
-    'identity_full_body',
-    'identity_side',
-    'identity_back',
-  ])
-  assert.deepEqual(profileUi.viewsForProfileKind('outfit'), [
-    'identity_face',
-    'identity_full_body',
-    'identity_side',
-    'identity_back',
-  ])
-  assert.deepEqual(profileUi.viewsForProfileKind('scene'), ['scene_master'])
-  assert.deepEqual(profileUi.viewsForProfileKind('prop'), ['prop_reference'])
-
-  const makeFact = (attribute, natural) => ({
-    kind: 'head',
-    attribute,
-    must_keep: true,
-    polarity: 'required',
-    source_field: 'appearance',
-    source_excerpt: attribute,
-    views: ['identity_face'],
-    selected: 0,
-    default_index: 0,
-    selection_reason: 'explicit',
-    options: [{ natural, tags: [attribute] }],
-  })
-  const initialProfiles = [
-    {
-      id: 9,
-      revision: 1,
-      source_hash: 'b'.repeat(64),
-      kind: 'character',
-      project_id: 1,
-      owner_id: 11,
-      format_version: 1,
-      data: {
-        human: true,
-        facts: [makeFact('hair_color', 'Black hair'), makeFact('eye_color', 'Amber eyes')],
-      },
-    },
-  ]
-
-  const comp = compileSfcSetup('components/referenceLibrary/VisualProfileEditor.vue', {
-    './visualProfileUi': profileUi,
-    'vue-i18n': { useI18n: () => ({ locale: vue.ref('en'), t: (k) => k }) },
-    'element-plus': { ElMessage: { error() {} } },
-    '@/api/errors': { apiErrorMessage: (e) => e.message },
-    '@/api/references': {
-      updateVisualProfile: async (profile) => ({ ...profile, revision: profile.revision + 1 }),
-    },
-  })
-
-  const props = vue.reactive({
-    disabled: false,
-    confirmReplacement: async () => true,
-    profiles: initialProfiles,
-  })
-  const scope = vue.effectScope()
-  const state = scope.run(() => comp.setup(props, { emit() {}, expose() {} }))
-  try {
-    assert.equal(state.dirty.value, false)
-    assert.equal(state.colonSeparator.value, ': ')
-    const [firstFact, secondFact] = state.drafts.value[0].data.facts
-    const key1 = state.factKeyOf(firstFact)
-    const key2 = state.factKeyOf(secondFact)
-    assert.notEqual(key1, key2)
-
-    secondFact.options[0].tags = ['amber eyes', 'bright']
-    await vue.nextTick()
-    assert.equal(state.dirty.value, true)
-    secondFact.options[0].tags = ['eye_color']
-    await vue.nextTick()
-    assert.equal(state.dirty.value, false)
-
-    state.removeFact(state.drafts.value[0], firstFact)
-    await vue.nextTick()
-    assert.equal(state.dirty.value, true)
-    assert.equal(state.drafts.value[0].data.facts.length, 1)
-    assert.equal(state.factKeyOf(state.drafts.value[0].data.facts[0]), key2)
-  } finally {
-    scope.stop()
+  const preset = {
+    tag_content: 'lowres, bad anatomy',
+    natural_language_content: 'Avoid blurry artifacts.',
   }
+  assert.equal(renderNegativePresetForPromptType(preset, 'tag'), 'lowres, bad anatomy')
+  assert.equal(renderNegativePresetForPromptType(preset, 'natural_language'), 'Avoid blurry artifacts.')
+  assert.equal(
+    renderNegativePresetForPromptType(preset, 'hybrid'),
+    'Avoid blurry artifacts.\nlowres, bad anatomy',
+  )
+  assert.equal(
+    renderNegativePresetForPromptType({ tag_content: 'lowres', natural_language_content: '' }, 'hybrid'),
+    'lowres',
+  )
+  assert.equal(renderNegativePresetForPromptType(null, 'natural_language'), '')
 })
 
 test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算、替换已确认参考图触发下游过期提示与回焦节流', async () => {
@@ -363,8 +294,11 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
     },
     '@element-plus/icons-vue': {},
     '@/api/errors': loader.load('api/errors.ts'),
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [],
+      renderNegativePresetForPromptType: () => '',
+    },
     '@/api/references': {
-      visualProfileRefs: (profiles) => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
       listReferenceCategories: async () => [
         {
           entity_type: 'character',
@@ -383,7 +317,7 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
         return [taskItem]
       },
       getReferenceTask: async () => taskItem,
-      previewReferencePrompts: async () => ({ visual_profiles: [], prompts: {} }),
+      previewReferencePrompts: async () => ({ prompts: {} }),
       createReferenceTask: async () => ({}),
       continueReferenceTask: async () => ({}),
       approveReferenceImage: async () => makeAsset(999, { role: 'identity_face', status: 'approved' }),
@@ -754,10 +688,8 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
     'views/VisualSettingsWorkspaceView.vue',
     'components/referenceLibrary/ReferenceLibrary.vue',
     'components/referenceLibrary/ReferenceBatchGenerator.vue',
-    'components/referenceLibrary/VisualProfileEditor.vue',
     'components/referenceLibrary/ReferenceQuickPicker.vue',
     'components/referenceLibrary/referenceLibrary.ts',
-    'components/referenceLibrary/visualProfileUi.ts',
     'components/visualSettings/visualSettingsUi.ts',
   ]
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
@@ -797,15 +729,6 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
     viewTpl.indexOf('name="settings"') < viewTpl.indexOf('name="references"'),
     '画面设定（settings）页签须位于参考素材库（references）左侧',
   )
-
-  // VisualProfileEditor 特定红线
-  const profileSrc = fs.readFileSync(
-    path.join(SRC_ROOT, 'components/referenceLibrary/VisualProfileEditor.vue'),
-    'utf8',
-  )
-  assert.equal(profileSrc.includes('JSON.stringify'), false)
-  assert.equal(profileSrc.includes('InfoTip'), false)
-  assert.equal(profileSrc.includes(':key="index"'), false)
 
   // ReferenceLibrary 特定红线：每个 el-image 均有 :alt，文件选择框有显式 id/label，960px 双栏拆分
   const libSrc = fs.readFileSync(
@@ -864,103 +787,6 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.equal(en.visualSettings.actionsColumn, 'Actions')
   assert.equal(zh.referenceLibrary.confirmOutfitNow, '立即确认')
   assert.equal(zh.referenceLibrary.goRecompile, '前往重编')
-})
-
-test('复审回归：VisualProfileEditor 多摘要部分保存不重提已成功条目，且 WeakMap 键兼容原始对象与响应式 Proxy', async () => {
-  const loader = createSrcLoader()
-  const profileUi = loader.load('components/referenceLibrary/visualProfileUi.ts')
-
-  const rawFact = {
-    kind: 'head',
-    attribute: 'hair',
-    must_keep: true,
-    polarity: 'required',
-    source_field: 'appearance',
-    source_excerpt: '黑发',
-    views: ['identity_face'],
-    selected: 0,
-    default_index: 0,
-    selection_reason: 'explicit',
-    options: [{ natural: 'Black hair', tags: ['black hair'] }],
-  }
-  const registry = profileUi.createFactKeyRegistry()
-  const reactiveFact = vue.reactive(rawFact)
-  assert.equal(registry.keyOf(rawFact), registry.keyOf(reactiveFact))
-
-  const makeProfile = (id, kind, text) => ({
-    id,
-    revision: 1,
-    source_hash: 'c'.repeat(64),
-    kind,
-    project_id: 1,
-    owner_id: id,
-    format_version: 1,
-    data: {
-      human: true,
-      facts: [
-        {
-          ...rawFact,
-          attribute: `${kind}_attr`,
-          options: [{ natural: text, tags: [kind] }],
-        },
-      ],
-    },
-  })
-
-  const submitted = []
-  let failSecond = true
-  const comp = compileSfcSetup('components/referenceLibrary/VisualProfileEditor.vue', {
-    './visualProfileUi': profileUi,
-    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
-    'element-plus': { ElMessage: { error() {} } },
-    '@/api/errors': { apiErrorMessage: (e) => e.message },
-    '@/api/references': {
-      updateVisualProfile: async (profile) => {
-        submitted.push({ id: profile.id, revision: profile.revision })
-        if (profile.id === 2 && failSecond) {
-          throw new Error('reference.profile_conflict')
-        }
-        return { ...profile, revision: profile.revision + 1 }
-      },
-    },
-  })
-
-  const props = vue.reactive({
-    disabled: false,
-    confirmReplacement: async () => true,
-    profiles: [makeProfile(1, 'character', 'Initial char'), makeProfile(2, 'outfit', 'Initial outfit')],
-  })
-  const scope = vue.effectScope()
-  const state = scope.run(() => comp.setup(props, { emit() {}, expose() {} }))
-  try {
-    state.drafts.value[0].data.facts[0].options[0].natural = 'Updated char'
-    state.drafts.value[1].data.facts[0].options[0].natural = 'Updated outfit'
-    await vue.nextTick()
-    assert.equal(state.dirty.value, true)
-
-    await state.save()
-    assert.deepEqual(submitted, [
-      { id: 1, revision: 1 },
-      { id: 2, revision: 1 },
-    ])
-    assert.equal(state.drafts.value[0].revision, 2)
-    assert.equal(state.dirty.value, true, '第 1 条未保存成功，仍保持脏态')
-
-    failSecond = false
-    await state.save()
-    assert.deepEqual(
-      submitted,
-      [
-        { id: 1, revision: 1 },
-        { id: 2, revision: 1 },
-        { id: 2, revision: 1 },
-      ],
-      '重试时不得重复提交已成功的第 0 条摘要',
-    )
-    assert.equal(state.dirty.value, false)
-  } finally {
-    scope.stop()
-  }
 })
 
 test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位缩略图兼容无本地预览资产', async () => {
@@ -1063,8 +889,11 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
     'element-plus': { ElMessage: { success() {}, error() {}, warning() {} }, ElMessageBox: { confirm: async () => {} } },
     '@element-plus/icons-vue': {},
     '@/api/errors': loader.load('api/errors.ts'),
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [],
+      renderNegativePresetForPromptType: () => '',
+    },
     '@/api/references': {
-      visualProfileRefs: (profiles) => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
       listReferenceCategories: async () => [
         {
           entity_type: 'character',
@@ -1078,8 +907,7 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
       listReferenceTasks: async () => [],
       getReferenceTask: async () => ({}),
       previewReferencePrompts: async (_pid, payload) => ({
-        visual_profiles: [{ id: 1, revision: 1, source_hash: 'a'.repeat(64), kind: 'character', project_id: 1, owner_id: 11, format_version: 1, data: { human: true, facts: [] } }],
-        prompts: Object.fromEntries(payload.roles.map((r) => [r, { positive: `prompt ${r}`, negative: '' }])),
+        prompts: Object.fromEntries(payload.roles.map((r) => [r, `prompt ${r}`])),
       }),
       createReferenceTask: async () => ({}),
       continueReferenceTask: async () => ({}),

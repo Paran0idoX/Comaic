@@ -33,7 +33,7 @@ def coerce_resolved_output_language(
     *,
     default: ResolvedOutputLanguage = ResolvedOutputLanguage.CHINESE,
 ) -> ResolvedOutputLanguage:
-    """将已冻结语言值规整为确定性的 zh / en；历史 'original' 按英文容错回退。"""
+    """将已冻结语言值规整为确定性的 zh / en。"""
 
     if value is None:
         return default
@@ -42,7 +42,7 @@ def coerce_resolved_output_language(
     raw = value.value if isinstance(value, AIOutputLanguage) else str(value).strip().lower()
     if raw == ResolvedOutputLanguage.CHINESE.value:
         return ResolvedOutputLanguage.CHINESE
-    if raw in {ResolvedOutputLanguage.ENGLISH.value, "original"}:
+    if raw == ResolvedOutputLanguage.ENGLISH.value:
         return ResolvedOutputLanguage.ENGLISH
     return default
 

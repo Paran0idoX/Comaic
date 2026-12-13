@@ -107,8 +107,8 @@ export type ImageGenerationPage = {
   spec_warnings: Array<{ code?: string; message?: string }>
   completed_candidates: number
   images: GeneratedImage[]
-  script_summary?: string | null
-  script_character_action?: string | null
+  script_visual_description?: string | null
+  script_composition?: string | null
   script_dialogue?: string | null
   reference_images?: ImageGenerationReferenceItem[]
 }
@@ -122,6 +122,8 @@ export type GenerateImagesPayload = {
   wait_timeout_seconds: number
   candidates_per_page: number
   seed_strategy: 'per_page' | 'shared_candidate'
+  negative_prompt?: string | null
+  negative_prompt_preset_id?: number | null
 }
 
 export type GenerationRun = {

@@ -58,6 +58,8 @@ type SubscriptionEntry = {
 
 const MAX_RECONNECT_DELAY_MS = 10_000
 const BASE_RECONNECT_DELAY_MS = 1000
+// HTTP/1.1 同源最多 6 条并发连接；限制 SSE 并发数为 3，避免队列长任务占满连接池导致页面 fetch 一直转圈。
+const MAX_CONCURRENT_STREAMS = 3
 
 const parseSeq = (raw: string | null | undefined): number => {
   if (!raw) return 0
@@ -119,6 +121,23 @@ export const useJobsStore = defineStore('jobs', () => {
     }
   }
 
+  const activeStreamIds = new Set<number>()
+  const pendingStreamQueue: number[] = []
+
+  const dequeuePendingStream = (jobId: number) => {
+    const index = pendingStreamQueue.indexOf(jobId)
+    if (index !== -1) pendingStreamQueue.splice(index, 1)
+  }
+
+  const enqueuePendingStream = (jobId: number) => {
+    if (activeStreamIds.has(jobId) || pendingStreamQueue.includes(jobId)) return
+    if (records.value[jobId]?.job.status === 'running') {
+      pendingStreamQueue.unshift(jobId)
+    } else {
+      pendingStreamQueue.push(jobId)
+    }
+  }
+
   const closeConnection = (jobId: number, entry: SubscriptionEntry, nextState: JobConnectionState = 'closed') => {
     entry.generation += 1
     clearReconnectHooks(entry)
@@ -126,9 +145,14 @@ export const useJobsStore = defineStore('jobs', () => {
       entry.source.close()
       entry.source = null
     }
+    const hadActiveSlot = activeStreamIds.delete(jobId)
+    dequeuePendingStream(jobId)
     const record = records.value[jobId]
     if (record) {
       record.connectionState = nextState
+    }
+    if (hadActiveSlot) {
+      pumpPendingStreams()
     }
   }
 
@@ -510,12 +534,34 @@ export const useJobsStore = defineStore('jobs', () => {
     }, delay)
   }
 
+  function pumpPendingStreams() {
+    while (activeStreamIds.size < MAX_CONCURRENT_STREAMS && pendingStreamQueue.length > 0) {
+      let pickIndex = pendingStreamQueue.findIndex(
+        (id) => records.value[id]?.job.status === 'running',
+      )
+      if (pickIndex === -1) pickIndex = 0
+      const [nextJobId] = pendingStreamQueue.splice(pickIndex, 1)
+      if (nextJobId === undefined) continue
+      const nextEntry = subscriptions.get(nextJobId)
+      if (!nextEntry || nextEntry.refCount <= 0 || nextEntry.doneReceived || nextEntry.source !== null) {
+        continue
+      }
+      openConnection(nextJobId, nextEntry)
+    }
+  }
+
   const openConnection = (jobId: number, entry: SubscriptionEntry) => {
     if (entry.refCount <= 0 || entry.doneReceived || entry.source !== null) return
     if (typeof EventSource === 'undefined') {
       notifyError(jobId, entry, new ApiError('EventSource is not available'))
       return
     }
+    if (!activeStreamIds.has(jobId) && activeStreamIds.size >= MAX_CONCURRENT_STREAMS) {
+      enqueuePendingStream(jobId)
+      return
+    }
+    dequeuePendingStream(jobId)
+    activeStreamIds.add(jobId)
     clearReconnectHooks(entry)
     const generation = ++entry.generation
     const record = records.value[jobId]
@@ -583,6 +629,8 @@ export const useJobsStore = defineStore('jobs', () => {
       if (source.readyState === EventSource.CLOSED) {
         source.close()
         entry.source = null
+        activeStreamIds.delete(jobId)
+        pumpPendingStreams()
         scheduleReconnect(jobId, entry)
       } else if (current) {
         // CONNECTING 状态下浏览器原生 EventSource 会自动携带 Last-Event-ID 发起重连。

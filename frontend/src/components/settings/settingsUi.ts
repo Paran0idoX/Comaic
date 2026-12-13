@@ -10,7 +10,7 @@ export const SETTINGS_TABS: readonly SettingsTabKey[] = [
   'evaluation',
 ]
 
-/** 解析系统设置页的 ?tab= 查询参数；兼容历史 general 链接映射至 evaluation，其余空值或未知值默认落到 api。 */
+/** 解析系统设置页的 ?tab= 查询参数；空值或未知值默认落到 api。 */
 export const parseSettingsTab = (raw: unknown): SettingsTabKey => {
   const candidate = Array.isArray(raw) ? raw[0] : raw
   if (
@@ -21,9 +21,6 @@ export const parseSettingsTab = (raw: unknown): SettingsTabKey => {
     candidate === 'evaluation'
   ) {
     return candidate
-  }
-  if (candidate === 'general') {
-    return 'evaluation'
   }
   return 'api'
 }

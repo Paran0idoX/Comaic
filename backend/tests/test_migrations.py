@@ -48,20 +48,28 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        profile_columns = {
+        cache_columns = {
             row[1]
-            for row in connection.execute("PRAGMA table_info(reference_visual_profile)").fetchall()
+            for row in connection.execute("PRAGMA table_info(reference_prompt_cache)").fetchall()
         }
-        # 验证 reference_visual_profile 作用域唯一约束与 jev_config 阈值检查约束生效。
+        # 验证 reference_prompt_cache 强外键、唯一约束与 jev_config 阈值检查约束生效。
         timestamp = "2026-10-03T00:00:00+00:00"
         connection.execute(
             "INSERT INTO comic_project (id, title, created_at, updated_at) VALUES (1, 'p1', ?, ?)",
             (timestamp, timestamp),
         )
+        connection.execute(
+            "INSERT INTO project_character "
+            "(id, project_id, character_key, name, role, background, appearance, "
+            "default_hairstyle, default_clothing, default_accessories, default_color_palette, "
+            "visual_type, source, status, created_at, updated_at) "
+            "VALUES (11, 1, 'hero', 'Hero', 'protagonist', '', '', '', '', '', '', 'stylized_human', 'ai', 'active', ?, ?)",
+            (timestamp, timestamp),
+        )
         statement = (
-            "INSERT INTO reference_visual_profile "
-            "(project_id, kind, owner_id, source_hash, output_language, format_version, revision, data, created_at, updated_at) "
-            "VALUES (?, 'character', 11, ?, 'en', 1, 1, '{}', ?, ?)"
+            "INSERT INTO reference_prompt_cache "
+            "(project_id, cache_key, entity_type, character_id, prompt_type, output_language, source_hash, prompts, created_at, updated_at) "
+            "VALUES (?, 'character:11:natural_language:en', 'character', 11, 'natural_language', 'en', ?, '{}', ?, ?)"
         )
         connection.execute(statement, (1, "a" * 64, timestamp, timestamp))
         with pytest.raises(sqlite3.IntegrityError):
@@ -121,7 +129,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "reference_generation_task",
         "reference_generation_run",
         "reference_image",
-        "reference_visual_profile",
+        "reference_prompt_cache",
         "image_spec_compilation",
         "consistency_evaluation_config",
     } <= tables
@@ -133,6 +141,7 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "scene_visual_version",
         "script_character",
         "reference_subject",
+        "reference_visual_profile",
         "character_reference_generation_task",
         "character_reference_generation_run",
         "character_reference_image",
@@ -141,7 +150,16 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "continuity_event",
         "visual_state_snapshot",
     }.isdisjoint(tables)
-    assert {"project_id", "kind", "owner_id", "source_hash", "output_language", "format_version", "revision", "data"} <= profile_columns
+    assert {
+        "project_id",
+        "cache_key",
+        "entity_type",
+        "character_id",
+        "prompt_type",
+        "output_language",
+        "source_hash",
+        "prompts",
+    } <= cache_columns
 
     _run_python(
         "from alembic import command; from alembic.config import Config; "

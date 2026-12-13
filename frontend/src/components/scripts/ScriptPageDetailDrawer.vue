@@ -54,7 +54,6 @@ const baselineFields = [
   'default_clothing',
   'default_accessories',
   'default_color_palette',
-  'negative_constraints',
 ] as const
 
 const sectionCharacterFields = [
@@ -62,17 +61,13 @@ const sectionCharacterFields = [
   'current_hairstyle',
   'current_clothing',
   'current_accessories',
-  'current_state',
-  'emotion',
   'temporary_changes',
-  'negative_constraints',
 ] as const
 
 const fixedSceneFields = [
   'location_type',
   'environment_details',
   'color_palette',
-  'negative_constraints',
 ] as const
 
 const conditionFields: Array<keyof SceneConditions> = [
@@ -134,7 +129,7 @@ const blockedAnnotations = computed(() =>
       </div>
     </template>
 
-    <div v-if="page?.summary" class="script-detail">
+    <div v-if="page?.visual_description" class="script-detail">
       <section v-if="blockedAnnotations.length > 0" class="script-detail__section">
         <h3 class="script-detail__heading">{{ t('scripts.annotations.sectionTitle') }}</h3>
         <ScriptReviewAnnotationBlock :annotations="blockedAnnotations" />
@@ -217,28 +212,16 @@ const blockedAnnotations = computed(() =>
       </section>
 
       <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.summary') }}</strong>
-        <p class="prose-measure">{{ page.summary }}</p>
-      </section>
-      <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.characters') }}</strong>
-        <p class="prose-measure">{{ page.characters }}</p>
-      </section>
-      <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.clothing') }}</strong>
-        <p class="prose-measure">{{ page.clothing }}</p>
-      </section>
-      <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.scene') }}</strong>
-        <p class="prose-measure">{{ page.scene }}</p>
+        <strong>{{ t('scripts.fields.visualDescription') }}</strong>
+        <p class="prose-measure">{{ page.visual_description }}</p>
       </section>
       <section class="script-detail__block">
         <strong>{{ t('scripts.fields.composition') }}</strong>
         <p class="prose-measure">{{ page.composition }}</p>
       </section>
       <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.characterAction') }}</strong>
-        <p class="prose-measure">{{ page.character_action }}</p>
+        <strong>{{ t('scripts.fields.temporaryState') }}</strong>
+        <p class="prose-measure">{{ detailFieldValue(page.temporary_state) }}</p>
       </section>
       <section class="script-detail__block">
         <strong>{{ t('scripts.fields.dialogue') }}</strong>

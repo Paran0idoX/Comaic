@@ -51,12 +51,9 @@ def text_payload(page):
     return {
         name: getattr(page, name)
         for name in (
-            "summary",
-            "characters",
-            "clothing",
-            "scene",
+            "visual_description",
             "composition",
-            "character_action",
+            "temporary_state",
             "dialogue",
         )
     }
@@ -99,7 +96,7 @@ async def test_same_fixed_location_shares_reference_but_has_different_conditions
             for spec in service.repository.list_latest_specs(script_id=script.id)
             if spec.page_id == page.id
         ]
-        assert len(specs) == 3
+        assert len(specs) == 1
         for spec in specs:
             assert all(value in spec.positive_prompt for value in conditions.values())
             refs.append(
@@ -128,7 +125,7 @@ async def test_numeric_time_and_color_temperature_survive_all_prompt_forms(
         for spec in service.repository.list_latest_specs(script_id=script.id)
         if spec.page_id == pages[0].id
     ]
-    assert len(specs) == 3
+    assert len(specs) == 1
     for spec in specs:
         assert "18:30" in spec.positive_prompt and "2700 K desk light" in spec.positive_prompt
 
@@ -242,7 +239,7 @@ def test_manual_binding_validation_and_empty_cast(context_service):
     saved = writer.update_manual_page_script(
         page_id=pages[0].id,
         section_character_ids=[],
-        **{**text_payload(pages[0]), "characters": "无人物"},
+        **{**text_payload(pages[0]), "visual_description": "空房间静物特写，无人物出场"},
     )
     assert saved.visual_characters == []
 
@@ -291,12 +288,9 @@ def test_api_forbids_explicit_null_but_accepts_empty_cast():
     payload = {
         name: "text"
         for name in (
-            "summary",
-            "characters",
-            "clothing",
-            "scene",
+            "visual_description",
             "composition",
-            "character_action",
+            "temporary_state",
             "dialogue",
         )
     }
@@ -390,7 +384,6 @@ def test_planning_reuses_explicit_scene_key_and_rejects_changed_identity(
         "location_type": "interior",
         "environment_details": existing_scene.environment_details,
         "color_palette": "navy",
-        "negative_constraints": "",
         "reference_subject_key": existing_scene.scene_key,
     }
     raw_sections = [

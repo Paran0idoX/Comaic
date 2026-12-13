@@ -43,6 +43,11 @@ import {
   type ImageGenerationPage,
   type ImageGenerationTool,
 } from '@/api/imageGeneration'
+import {
+  listImageSpecPresets,
+  renderNegativePresetForPromptType,
+  type ImageSpecPreset,
+} from '@/api/imageSpecs'
 import { isTerminalJobStatus, type BackgroundJob, type JobStatus } from '@/api/jobs'
 import {
   listProjectReferenceCharacters,
@@ -124,6 +129,11 @@ const { selectedProjectId, projects } = storeToRefs(projectContext)
 
 const tasks = ref<ComicScript[]>([])
 const workflows = ref<ImageGenerationTool[]>([])
+const negativePresets = ref<ImageSpecPreset[]>([])
+const selectedNegativePresetId = ref<number | null>(null)
+const negativePromptText = ref('')
+const negativePromptEdited = ref(false)
+const negativePanelExpanded = ref(false)
 const pages = ref<ImageGenerationPage[]>([])
 const batches = ref<GenerationTask[]>([])
 const selectedTaskId = ref<number | null>(null)
@@ -312,7 +322,7 @@ const filteredPages = computed(() => {
       (pageStatusFilter.value === 'selected' && page.selected_image_id !== null)
     if (!statusMatches) return false
     if (!query) return true
-    return [page.page_no, page.positive_prompt, page.script_summary ?? null]
+    return [page.page_no, page.positive_prompt, page.script_visual_description ?? null]
       .filter((value) => value !== null)
       .some((value) => String(value).toLowerCase().includes(query))
   })
@@ -1022,9 +1032,31 @@ const progressEvents = computed<GenerationTimelineEvent[]>(() => {
   })
 })
 
+const workflowSupportsCustomSize = (tool: ImageGenerationTool | null | undefined) => {
+  if (!tool) return false
+  if (
+    tool.provider === 'openai_images_compatible' ||
+    tool.provider === 'gemini_generate_content'
+  ) {
+    return true
+  }
+  const bindings = tool.bindings?.bindings ?? []
+  return ['render.width', 'render.height'].every((source) =>
+    bindings.some((binding) => binding.source === source),
+  )
+}
+
+const selectedWorkflowSupportsSize = computed(() =>
+  workflowSupportsCustomSize(selectedWorkflow.value),
+)
+
 const streamPayload = () => ({
-  width: normalizedDimension(generationForm.width, 1024),
-  height: normalizedDimension(generationForm.height, 1536),
+  ...(selectedWorkflowSupportsSize.value
+    ? {
+        width: normalizedDimension(generationForm.width, 1024),
+        height: normalizedDimension(generationForm.height, 1536),
+      }
+    : {}),
   tool_preset_id: selectedWorkflowId.value ?? 0,
   poll_interval_seconds:
     typeof generationForm.poll_interval_seconds === 'number' &&
@@ -1038,6 +1070,8 @@ const streamPayload = () => ({
       : 600,
   candidates_per_page: normalizedCandidatesPerPage.value,
   seed_strategy: generationForm.seed_strategy,
+  negative_prompt: negativePromptText.value,
+  negative_prompt_preset_id: selectedNegativePresetId.value,
 })
 
 const continuationPayload = (batch: GenerationTask) => ({
@@ -1052,6 +1086,43 @@ const loadProjects = async () => {
   await projectContext.refreshProjects()
 }
 
+const syncNegativePromptFromPreset = (force = false) => {
+  if (!force && negativePromptEdited.value) return
+  const preset =
+    negativePresets.value.find((item) => item.id === selectedNegativePresetId.value) ?? null
+  negativePromptText.value = renderNegativePresetForPromptType(
+    preset,
+    selectedWorkflow.value?.prompt_type,
+  )
+}
+
+const handleNegativePresetChange = () => {
+  negativePromptEdited.value = false
+  syncNegativePromptFromPreset(true)
+}
+
+const resetNegativePromptToPreset = () => {
+  negativePromptEdited.value = false
+  syncNegativePromptFromPreset(true)
+}
+
+const loadNegativePresets = async () => {
+  try {
+    negativePresets.value = await listImageSpecPresets('negative_prompt')
+    if (
+      selectedNegativePresetId.value === null ||
+      !negativePresets.value.some((item) => item.id === selectedNegativePresetId.value)
+    ) {
+      const defaultPreset =
+        negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
+      selectedNegativePresetId.value = defaultPreset?.id ?? null
+    }
+    syncNegativePromptFromPreset(false)
+  } catch {
+    negativePresets.value = []
+  }
+}
+
 const loadWorkflows = async () => {
   workflows.value = await listImageGenerationTools()
   const defaultWorkflow =
@@ -1062,6 +1133,7 @@ const loadWorkflows = async () => {
   ) {
     selectedWorkflowId.value = defaultWorkflow?.id ?? null
   }
+  syncNegativePromptFromPreset(false)
 }
 
 const loadTasks = async () => {
@@ -1366,7 +1438,7 @@ const loadBatches = async () => {
 const refreshAll = async () => {
   loading.value = true
   try {
-    await Promise.all([loadProjects(), loadWorkflows()])
+    await Promise.all([loadProjects(), loadWorkflows(), loadNegativePresets()])
     await loadTasks()
     await Promise.all([loadPages(), loadBatches()])
   } catch {
@@ -2068,6 +2140,7 @@ watch([selectedBatchId, () => selectedBatch.value?.id ?? null], () => {
 })
 
 watch(selectedWorkflowId, () => {
+  syncNegativePromptFromPreset(false)
   void loadPages()
 })
 
@@ -2295,7 +2368,7 @@ onBeforeUnmount(() => {
             :value-on-clear="1024"
             step-strictly
             :controls="false"
-            :disabled="generationRunning"
+            :disabled="generationRunning || !selectedWorkflowSupportsSize"
             :aria-label="t('imageGeneration.paramBar.widthLabel')"
           />
           <span class="generation-param-bar__times" aria-hidden="true">×</span>
@@ -2309,7 +2382,7 @@ onBeforeUnmount(() => {
             :value-on-clear="1536"
             step-strictly
             :controls="false"
-            :disabled="generationRunning"
+            :disabled="generationRunning || !selectedWorkflowSupportsSize"
             :aria-label="t('imageGeneration.paramBar.heightLabel')"
           />
         </div>
@@ -2341,10 +2414,77 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="generation-param-bar__right">
+          <el-button
+            size="small"
+            plain
+            :type="negativePromptEdited ? 'primary' : undefined"
+            @click="negativePanelExpanded = !negativePanelExpanded"
+          >
+            {{ t('negativePresets.runNegativeButton') }}
+          </el-button>
           <el-button size="small" :icon="Setting" @click="openAdvancedDrawer('params')">
             {{ t('imageGeneration.actions.advancedParams') }}
           </el-button>
         </div>
+      </section>
+
+      <section
+        v-if="
+          negativePanelExpanded &&
+          workflows.length > 0 &&
+          selectedTaskId !== null &&
+          !targetUnavailable
+        "
+        class="sheet generation-negative-bar"
+        :aria-label="t('negativePresets.runNegativeLabel')"
+      >
+        <div class="generation-negative-bar__header">
+          <div class="generation-negative-bar__title">
+            <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
+            <el-select
+              v-if="negativePresets.length > 0"
+              v-model="selectedNegativePresetId"
+              size="small"
+              clearable
+              :value-on-clear="null"
+              :disabled="generationRunning"
+              :placeholder="t('negativePresets.selectPresetPlaceholder')"
+              class="generation-negative-bar__preset"
+              @change="handleNegativePresetChange"
+            >
+              <el-option
+                v-for="preset in negativePresets"
+                :key="preset.id"
+                :value="preset.id"
+                :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+              />
+            </el-select>
+          </div>
+          <div class="generation-negative-bar__actions">
+            <el-button
+              v-if="negativePromptEdited && selectedNegativePresetId !== null"
+              link
+              size="small"
+              type="primary"
+              :disabled="generationRunning"
+              @click="resetNegativePromptToPreset"
+            >
+              {{ t('negativePresets.resetToPreset') }}
+            </el-button>
+            <router-link :to="settingsToolsLocation" class="generation-negative-bar__link">
+              {{ t('negativePresets.manageLink') }}
+            </router-link>
+          </div>
+        </div>
+        <el-input
+          v-model="negativePromptText"
+          type="textarea"
+          :rows="2"
+          :disabled="generationRunning"
+          :placeholder="t('negativePresets.runNegativePlaceholder')"
+          @input="negativePromptEdited = true"
+        />
+        <p class="generation-negative-bar__hint">{{ t('negativePresets.runNegativeHint') }}</p>
       </section>
 
       <JobInlineBanner
@@ -2830,8 +2970,8 @@ onBeforeUnmount(() => {
               </el-button>
             </header>
 
-            <p v-if="page.script_summary" class="page-result__summary">
-              {{ page.script_summary }}
+            <p v-if="page.script_visual_description" class="page-result__summary">
+              {{ page.script_visual_description }}
             </p>
 
             <details v-if="page.positive_prompt" class="page-prompt">
@@ -3055,6 +3195,14 @@ onBeforeUnmount(() => {
           <pre>{{
             (generationRun.applied_spec.prompt as Record<string, unknown> | undefined)?.positive
           }}</pre>
+          <template
+            v-if="(generationRun.applied_spec.prompt as Record<string, unknown> | undefined)?.negative"
+          >
+            <h3>{{ t('imageSpecs.negativePromptTitle') }}</h3>
+            <pre>{{
+              (generationRun.applied_spec.prompt as Record<string, unknown> | undefined)?.negative
+            }}</pre>
+          </template>
           <el-collapse>
             <el-collapse-item :title="`${t('ux.advancedSettings')} · JSON`" name="json">
               <h3>{{ t('imageGeneration.provenance.bindings') }}</h3>
@@ -3197,6 +3345,57 @@ onBeforeUnmount(() => {
 .context-select--batch {
   width: 260px;
   max-width: 100%;
+}
+
+.generation-negative-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+.generation-negative-bar__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.generation-negative-bar__title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--c-ink-primary);
+}
+
+.generation-negative-bar__preset {
+  width: 220px;
+  max-width: 100%;
+}
+
+.generation-negative-bar__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.generation-negative-bar__link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-accent-text);
+}
+
+.generation-negative-bar__link:hover {
+  text-decoration: underline;
+}
+
+.generation-negative-bar__hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--c-ink-muted);
 }
 
 /* 48px 单行紧凑参数条：将工具、候选数与宽高收拢于一行，保障 1440×900 首屏直接看到候选图画廊首行。 */

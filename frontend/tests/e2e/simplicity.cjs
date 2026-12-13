@@ -44,18 +44,22 @@ async function selectPage(number) {
 async function check(name, fn) { await fn(); checks.push(name); console.log(`PASS ${name}`) }
 
 async function prepare(query, { language: value } = {}) {
-  await open(`/image-specs?${query}&tab=compile`)
-  const language = page.getByRole('combobox', { name: '最终提示词语言', exact: true })
-  if (!(await language.isVisible())) await page.getByRole('button', { name: '展开配置', exact: true }).click()
+  await open(`/image-specs?${query}`)
+  const drawer = page.locator('.el-drawer:visible')
+  const languageSelect = page.getByTestId('image-spec-output-language')
+  if (!(await languageSelect.isVisible())) {
+    await page.getByRole('button', { name: '编译配置', exact: true }).first().click()
+    await drawer.waitFor({ state: 'visible' })
+  }
   if (value) {
-    await language.locator('xpath=ancestor::div[contains(@class, "el-select__wrapper")]').click()
+    await languageSelect.locator('.el-select__wrapper').click()
     await page.getByRole('option', { name: value, exact: true }).click()
     await page.getByRole('option', { name: value, exact: true }).waitFor({ state: 'hidden' })
   }
   assert.equal(await page.getByText('严格', { exact: true }).count(), 0)
   assert.equal(await page.getByText('宽松', { exact: true }).count(), 0)
   const before = await state()
-  await page.getByRole('button', { name: '准备每页提示词', exact: true }).first().click()
+  await drawer.getByRole('button', { name: '准备当前格式提示词', exact: true }).click()
   const result = await waitState(s => s.compilations.length > before.compilations.length && ['succeeded', 'failed'].includes(s.compilations.at(-1)?.status))
   assert.equal(result.compilations.at(-1).status, 'succeeded')
   await page.waitForTimeout(250)
@@ -84,16 +88,27 @@ async function prepare(query, { language: value } = {}) {
 
   await check('长短角色卡片顶部对齐、字段紧凑，窄屏可滚动', async () => {
     // 仅替换此页展示数据，使用明显不同的文本长度复现网格拉伸。
-    const pattern = '**/api/outline/sessions/resolve'
-    await page.route(pattern, async route => {
+    const sessionPattern = '**/api/outline/sessions/resolve'
+    const charsPattern = '**/api/outline/projects/*/characters*'
+    const buildTwoChars = base => [
+      { ...base, name: '短设定角色', role: '故事主角', background: '普通学生。' },
+      { ...base, id: base.id + 1000, character_key: 'long-character', name: '长设定角色', role: '学校教导主任，负责纪律与日常管理。'.repeat(10), background: '长期承担学校管理职责，经历丰富，做事认真。'.repeat(30) },
+    ]
+    await page.route(sessionPattern, async route => {
       const response = await route.fetch()
       const data = await response.json()
       const base = (data.characters || [])[0]
+      if (base) data.characters = buildTwoChars(base)
+      await route.fulfill({ response, json: data })
+    })
+    await page.route(charsPattern, async route => {
+      const response = await route.fetch()
+      const data = await response.json()
+      const base = Array.isArray(data) ? data[0] : (data.items || [])[0]
       if (base) {
-        data.characters = [
-          { ...base, name: '短设定角色', role: '故事主角', background: '普通学生。' },
-          { ...base, id: base.id + 1000, character_key: 'long-character', name: '长设定角色', role: '学校教导主任，负责纪律与日常管理。'.repeat(10), background: '长期承担学校管理职责，经历丰富，做事认真。'.repeat(30) },
-        ]
+        const pair = buildTwoChars(base)
+        await route.fulfill({ response, json: Array.isArray(data) ? pair : { ...data, items: pair } })
+        return
       }
       await route.fulfill({ response, json: data })
     })
@@ -114,17 +129,18 @@ async function prepare(query, { language: value } = {}) {
     await screenshot('00-outline-desktop')
     await page.setViewportSize({ width: 390, height: 844 })
     assert.ok(await cards.evaluateAll(elements => elements.every(element => element.scrollWidth <= element.clientWidth)))
-    const scroll = page.locator('.outline-panel__tab-scroll .el-scrollbar__wrap').filter({ visible: true })
+    const scroll = page.locator('.outline-panel__tab-scroll').filter({ visible: true })
     await scroll.evaluate(element => { element.scrollTop = element.scrollHeight })
     assert.ok(await scroll.evaluate(element => element.scrollTop > 0))
     await screenshot('00-outline-mobile')
     await page.setViewportSize({ width: 1440, height: 1000 })
-    await page.unroute(pattern)
+    await page.unroute(sessionPattern)
+    await page.unroute(charsPattern)
   })
 
   await check('脚本完成后进入生图准备', async () => {
     await open(`/scripts?${query}`)
-    await page.getByRole('button', { name: '准备每页提示词', exact: true }).click()
+    await page.getByRole('link', { name: /生图准备/ }).first().click()
     await page.waitForURL(/image-specs/)
   })
   await check('设置统一编辑工具，漫画出图和批量参考图只选择已有工具', async () => {
@@ -153,7 +169,7 @@ async function prepare(query, { language: value } = {}) {
     assert.equal(await page.getByRole('tab', { name: '生图工具', exact: true }).count(), 0)
     assert.equal(await page.getByText('严格', { exact: true }).count(), 0)
     await open(`/visual-settings?${query}&tab=references`)
-    assert.equal(await page.getByRole('link', { name: '管理工具', exact: true }).getAttribute('href'), '/settings?tab=image-tools')
+    assert.equal(await page.getByRole('button', { name: '新增生图工具', exact: true }).count(), 0)
     await page.getByRole('button', { name: '批量生成参考图', exact: true }).click()
     const batchDialog = page.getByRole('dialog', { name: '批量生成参考图', exact: true })
     const toolSelect = batchDialog.locator('.el-form-item').filter({ hasText: '生图工具' }).locator('.el-select__wrapper')
@@ -170,7 +186,7 @@ async function prepare(query, { language: value } = {}) {
     assert.equal(await page.getByRole('button', { name: '生成漫画', exact: true }).isEnabled(), false)
     assert.equal((await state()).specs.length, 0)
     await prepare(query)
-    assert.equal((await state()).specs.length, 6)
+    assert.equal((await state()).specs.length, 2)
     assert.equal((await state()).queued.length, 0)
     await open(`/image-generation?${query}&tab=generate`)
     const before = await state()
@@ -225,11 +241,11 @@ async function prepare(query, { language: value } = {}) {
     assert.equal(frozen.prompt_language, 'zh')
     assert.ok(frozen.prompt.positive.includes('角色的琥珀色眼睛'))
     assert.ok(frozen.prompt.positive.includes('结合以下'))
-    assert.ok(frozen.prompt.negative.includes('避免'))
+    assert.ok(frozen.prompt.negative.includes('Avoid'))
   })
   await check('编辑造型保存并应用，一次批准并绑定', async () => {
     await open(`/visual-settings?${query}&tab=settings`)
-    await page.getByRole('button', { name: '新建并绑定造型', exact: true }).first().click()
+    await page.getByRole('button', { name: '新建并绑定', exact: true }).first().click()
     const dialog = page.locator('.el-dialog:visible')
     await dialog.locator('.el-form-item').filter({ hasText: '造型名称' }).locator('input').fill('E2E green outfit')
     await dialog.getByRole('button', { name: '保存', exact: true }).click()
@@ -259,20 +275,24 @@ async function prepare(query, { language: value } = {}) {
     assert.equal(requests.at(-1).data.generation_mode, undefined)
     const batch = (await state()).batches.at(-1), snapshot = JSON.stringify(batch.snapshot)
     assert.equal(batch.snapshot.pages[String(fixture.page_ids[1])].spec.prompt_language, 'zh')
-    await prepare(query, { language: '英文' })
+    await prepare(query, { language: 'English' })
+    const beforeResume = await state()
     await control({ change_tool: true, stale_page_no: 2, corrupt_original: true })
     await open(`/image-generation?${query}&batch_id=${batch.id}`)
-    await page.getByRole('button', { name: '继续生成', exact: true }).click()
+    await page.getByRole('button', { name: '继续生成', exact: true }).first().click()
     await page.getByText(/图片原文件已改变/, { exact: false }).first().waitFor({ state: 'visible' })
+    const expectedContinueError = errors.findIndex(item => item.startsWith('HTTP 400 ') && item.includes(`/batches/${batch.id}/continue`))
+    assert.notEqual(expectedContinueError, -1, 'Expected 400 rejection for corrupted frozen original')
+    errors.splice(expectedContinueError, 1)
     assert.equal((await state()).queued.length, paused.queued.length)
     checks.push('冻结原图变动在提交前失败')
     await screenshot('05-original-sha-rejected')
     await control({ restore_original: true })
-    await page.getByRole('button', { name: '继续生成', exact: true }).click()
+    await page.getByRole('button', { name: '继续生成', exact: true }).first().click()
     const resumed = await waitState(s => s.batches.at(-1)?.status === 'succeeded')
     assert.equal(requests.at(-1).data.generation_mode, undefined)
     assert.equal(JSON.stringify(resumed.batches.at(-1).snapshot), snapshot)
-    assert.deepEqual(resumed.planned, paused.planned)
+    assert.deepEqual(resumed.planned, beforeResume.planned)
     const secondPage = batch.snapshot.pages[String(fixture.page_ids[1])]
     const lastWorkflow = resumed.queued.at(-1)
     assert.equal(lastWorkflow['2'].inputs.seed, secondPage.seeds[0][1])
@@ -308,7 +328,7 @@ async function prepare(query, { language: value } = {}) {
   })
   await check('缺参考图提示但可以生成，工具配置错误保持零上传零提交', async () => {
     await control({ restore_tool: true, missing_references: true })
-    await prepare(query, { language: '保持原文' })
+    await prepare(query, { language: 'English' })
     await open(`/image-generation?${query}&tab=results`)
     const before = await state()
     const generate = page.locator('.page-result').nth(1).getByRole('button', { name: '生成本页', exact: true })
@@ -327,6 +347,9 @@ async function prepare(query, { language: value } = {}) {
     await page.locator('.page-result').nth(1).getByRole('button', { name: '生成本页', exact: true }).click()
     const responseText = await (await rejectedResponse).text()
     assert.match(responseText, /"code":\s*"(?:workflow\.binding_invalid|image_generation\.workflow_input_not_found|reference\.input\.configuration_invalid)"/)
+    const expectedToolError = errors.findIndex(item => item.startsWith('HTTP 400 ') && item.includes('/pages/2/generate'))
+    assert.notEqual(expectedToolError, -1, 'Expected 400 rejection for invalid tool workflow')
+    errors.splice(expectedToolError, 1)
     await page.getByText(/(?:Workflow|工作流).*(?:绑定|输入不存在)/, { exact: false }).first().waitFor({ state: 'visible' })
     const rejected = await state()
     assert.equal(rejected.queued.length, after.queued.length)

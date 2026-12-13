@@ -3,7 +3,7 @@ import { Delete, EditPen, MagicStick, MoreFilled, Plus } from '@element-plus/ico
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type { ImageSpecPreset, ImageSpecPresetKind } from '@/api/imageSpecs'
+import type { ImagePromptType, ImageSpecPreset, ImageSpecPresetKind } from '@/api/imageSpecs'
 import {
   IMAGE_SPEC_PROMPT_TYPE_ORDER,
   type ImageSpecDrawerSection,
@@ -12,18 +12,16 @@ import InfoTip from '@/components/workspace/InfoTip.vue'
 import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import type { PromptLanguage } from '@/composables/usePromptLanguage'
 
-// 编译配置与提示词规则右侧抽屉：收敛全部准备参数与规则管理，默认让主画布直接展示逐页提示词结果。
+// 编译配置与提示词规则右侧抽屉：收敛全部准备参数与分镜规划系统提示词预设管理。
 const props = defineProps<{
   visible: boolean
   section: ImageSpecDrawerSection
+  promptType: ImagePromptType
   promptLanguage: PromptLanguage
   shotPresetId: number | null
-  negativePresetId: number | null
   concurrency: number
   overwriteManual: boolean
   shotPresets: ImageSpecPreset[]
-  negativePresets: ImageSpecPreset[]
-  presets: ImageSpecPreset[]
   totalPages: number
   expectedSpecCount: number
   compiling: boolean
@@ -33,9 +31,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:visible': [value: boolean]
   'update:section': [value: ImageSpecDrawerSection]
+  'update:promptType': [value: ImagePromptType]
   'update:promptLanguage': [value: PromptLanguage]
   'update:shotPresetId': [value: number | null]
-  'update:negativePresetId': [value: number | null]
   'update:concurrency': [value: number]
   'update:overwriteManual': [value: boolean]
   compile: []
@@ -65,6 +63,11 @@ const activeSection = computed<ImageSpecDrawerSection>({
   set: (value: ImageSpecDrawerSection) => emit('update:section', value),
 })
 
+const localPromptType = computed<ImagePromptType>({
+  get: () => props.promptType,
+  set: (value: ImagePromptType) => emit('update:promptType', value),
+})
+
 const localPromptLanguage = computed<PromptLanguage>({
   get: () => props.promptLanguage,
   set: (value: PromptLanguage) => emit('update:promptLanguage', value),
@@ -73,11 +76,6 @@ const localPromptLanguage = computed<PromptLanguage>({
 const localShotPresetId = computed<number | null>({
   get: () => props.shotPresetId,
   set: (value: number | null) => emit('update:shotPresetId', value),
-})
-
-const localNegativePresetId = computed<number | null>({
-  get: () => props.negativePresetId,
-  set: (value: number | null) => emit('update:negativePresetId', value),
 })
 
 const localConcurrency = computed<number>({
@@ -165,7 +163,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
           @click="activeSection = 'presets'"
         >
           <span>{{ t('imageSpecs.drawerTabs.presets') }}</span>
-          <span v-if="presets.length > 0" class="count-pill tabular">{{ presets.length }}</span>
+          <span v-if="shotPresets.length > 0" class="count-pill tabular">{{ shotPresets.length }}</span>
         </button>
       </div>
 
@@ -177,6 +175,23 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         class="spec-config-drawer__section"
       >
         <el-form label-position="top" class="spec-config-drawer__form">
+          <el-form-item :label="t('imageSpecs.promptTypeLabel')">
+            <template #label>
+              <span class="field-with-info">
+                {{ t('imageSpecs.promptTypeLabel') }}
+                <InfoTip :content="promptTypesInfoContent" :label="t('imageSpecs.promptTypeLabel')" />
+              </span>
+            </template>
+            <el-select v-model="localPromptType" :disabled="compiling">
+              <el-option
+                v-for="type in IMAGE_SPEC_PROMPT_TYPE_ORDER"
+                :key="type"
+                :label="t(`imageSpecs.promptTypes.${type}`)"
+                :value="type"
+              />
+            </el-select>
+          </el-form-item>
+
           <el-form-item :label="t('ux.promptLanguage')">
             <template #label>
               <span class="field-with-info">
@@ -197,17 +212,6 @@ const handleTabKeydown = (event: KeyboardEvent) => {
             <el-select v-model="localShotPresetId" :disabled="compiling">
               <el-option
                 v-for="item in shotPresets"
-                :key="item.id"
-                :label="item.name"
-                :value="item.id"
-              />
-            </el-select>
-          </el-form-item>
-
-          <el-form-item :label="t('imageSpecs.negativePrompt')">
-            <el-select v-model="localNegativePresetId" :disabled="compiling">
-              <el-option
-                v-for="item in negativePresets"
                 :key="item.id"
                 :label="item.name"
                 :value="item.id"
@@ -276,7 +280,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         </div>
 
         <div class="spec-config-drawer__preset-list">
-          <article v-for="preset in presets" :key="preset.id" class="spec-config-drawer__preset-card">
+          <article v-for="preset in shotPresets" :key="preset.id" class="spec-config-drawer__preset-card">
             <div class="spec-config-drawer__preset-tags">
               <el-tag size="small">{{ t(`imageSpecs.presets.kinds.${preset.kind}`) }}</el-tag>
               <el-tag v-if="preset.is_default" size="small" type="success">

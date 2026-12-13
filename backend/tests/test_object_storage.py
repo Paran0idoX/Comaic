@@ -45,7 +45,7 @@ from backend.models.comic import (
     ReferenceGenerationRun,
     ReferenceGenerationTask,
     ReferenceImage,
-    ReferenceVisualProfile,
+    ReferencePromptCache,
     ScriptSection,
     ScriptSectionCharacter,
     StoredObject,
@@ -59,7 +59,6 @@ from backend.models.enums import (
     ImageGenerationProvider,
     ImagePromptType,
     OutlineVersionStatus,
-    ReferenceProfileKind,
     ScriptPlanStatus,
     SeedStrategy,
     SessionPurpose,
@@ -709,11 +708,15 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     db_session.flush()
 
     outfit = OutfitVariant(project_id=project.id, character_id=char.id, key="o1", name="Outfit 1")
-    profile = ReferenceVisualProfile(
+    profile = ReferencePromptCache(
         project_id=project.id,
-        kind=ReferenceProfileKind.CHARACTER,
-        owner_id=char.id,
+        cache_key=f"character:{char.id}:natural_language:zh",
+        entity_type=VisualEntityType.CHARACTER,
+        character_id=char.id,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        output_language="zh",
         source_hash="a" * 64,
+        prompts={"identity_face": "Hero portrait"},
     )
     script = ComicScript(
         project=project,

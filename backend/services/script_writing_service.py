@@ -223,12 +223,9 @@ class ScriptWritingService:
         self,
         *,
         page_id: int,
-        summary: str,
-        characters: str,
-        clothing: str,
-        scene: str,
+        visual_description: str,
         composition: str,
-        character_action: str,
+        temporary_state: str = "",
         dialogue: str,
         scene_id: int | None | object = KEEP_EXISTING_VALUE,
         section_character_ids: list[int] | None = None,
@@ -242,12 +239,9 @@ class ScriptWritingService:
         self._require_no_active_script_job(page.script_id)
 
         normalized = self._normalize_manual_page_payload(
-            summary=summary,
-            characters=characters,
-            clothing=clothing,
-            scene=scene,
+            visual_description=visual_description,
             composition=composition,
-            character_action=character_action,
+            temporary_state=temporary_state,
             dialogue=dialogue,
         )
         resolved_scene_id: int | None | object = KEEP_EXISTING_VALUE
@@ -441,7 +435,8 @@ class ScriptWritingService:
         passed_page_ids = {
             page.id
             for page in all_pages
-            if page.summary and page.script_review_status == PageScriptReviewStatus.PASSED
+            if page.visual_description
+            and page.script_review_status == PageScriptReviewStatus.PASSED
         }
         return {
             "script_id": script.id,
@@ -478,7 +473,8 @@ class ScriptWritingService:
         passed_page_ids = {
             page.id
             for page in all_pages
-            if page.summary and page.script_review_status == PageScriptReviewStatus.PASSED
+            if page.visual_description
+            and page.script_review_status == PageScriptReviewStatus.PASSED
         }
         selected_section_set = set(section_ids) if section_ids is not None else None
         selected_page_set = set(page_nos) if page_nos is not None else None
@@ -500,7 +496,7 @@ class ScriptWritingService:
                     p.page_no
                     for p in candidate_pages
                     if overwrite_passed
-                    or not (p.summary or "").strip()
+                    or not (p.visual_description or "").strip()
                     or p.script_review_status != PageScriptReviewStatus.PASSED
                 ]
             else:
@@ -510,7 +506,7 @@ class ScriptWritingService:
                     target_page_nos = [
                         p.page_no
                         for p in section_pages
-                        if not (p.summary or "").strip()
+                        if not (p.visual_description or "").strip()
                         or p.script_review_status != PageScriptReviewStatus.PASSED
                     ]
 
@@ -562,7 +558,7 @@ class ScriptWritingService:
             manual_bound_scenes: dict[str, dict[str, Any]] = {}
 
             for page in section_pages:
-                has_content = bool((page.summary or "").strip())
+                has_content = bool((page.visual_description or "").strip())
                 if not has_content:
                     continue
                 if (
@@ -690,7 +686,7 @@ class ScriptWritingService:
         if page is None or page.section_id != section_id:
             raise AppError("script.page_not_found", status_code=404)
         if page.script_source == PageScriptSource.MANUAL and bool(
-            (page.summary or "").strip()
+            (page.visual_description or "").strip()
         ):
             raise AppError("script.manual_page_protected", status_code=409)
 
@@ -952,7 +948,7 @@ class ScriptWritingService:
         if page is None:
             raise AppError("script.trial.page_not_found", status_code=404)
         section = self.repository.get_script_section(page.section_id)
-        if section is None or not (page.summary or "").strip():
+        if section is None or not (page.visual_description or "").strip():
             raise AppError("script.trial.context_missing", status_code=422)
         script = self.get_script(page.script_id)
         if script.outline_version is None or not script.outline_version.content.strip():
@@ -1547,7 +1543,7 @@ class ScriptWritingService:
         all_pages = [
             page
             for page in self.repository.list_script_pages(script_id)
-            if (page.summary or "").strip()
+            if (page.visual_description or "").strip()
         ]
         if page_nos is None:
             target_pages = [
@@ -1609,17 +1605,14 @@ class ScriptWritingService:
         summaries: list[dict[str, Any]] = []
         for sec in sections:
             sec_pages = sorted(sec.pages, key=lambda item: item.page_no)
-            generated_nos = [p.page_no for p in sec_pages if p.summary]
+            generated_nos = [p.page_no for p in sec_pages if p.visual_description]
             excerpt_raw = " ".join(
                 " ".join(
                     val
                     for val in (
-                        p.summary,
-                        p.characters,
-                        p.clothing,
-                        p.scene,
+                        p.visual_description,
                         p.composition,
-                        p.character_action,
+                        p.temporary_state,
                         p.dialogue,
                     )
                     if val
@@ -1659,16 +1652,13 @@ class ScriptWritingService:
                     "pages": [
                         {
                             "page_no": p.page_no,
-                            "summary": p.summary or "",
-                            "characters": p.characters or "",
-                            "clothing": p.clothing or "",
-                            "scene": p.scene or "",
+                            "visual_description": p.visual_description or "",
                             "composition": p.composition or "",
-                            "character_action": p.character_action or "",
+                            "temporary_state": p.temporary_state or "",
                             "dialogue": p.dialogue or "",
                         }
                         for p in sec_pages
-                        if p.summary
+                        if p.visual_description
                     ],
                 }
             )
@@ -1704,7 +1694,6 @@ class ScriptWritingService:
             "location_type": scene.location_type,
             "environment_details": scene.environment_details,
             "color_palette": scene.color_palette,
-            "negative_constraints": scene.negative_constraints,
         }
 
     @classmethod
@@ -1722,10 +1711,7 @@ class ScriptWritingService:
             "current_hairstyle": item.current_hairstyle,
             "current_clothing": item.current_clothing,
             "current_accessories": item.current_accessories,
-            "current_state": item.current_state,
-            "emotion": item.emotion,
             "temporary_changes": item.temporary_changes,
-            "negative_constraints": item.negative_constraints,
             "outline_character": (
                 cls._project_character_to_payload(baseline)
                 if baseline is not None
@@ -1742,7 +1728,6 @@ class ScriptWritingService:
             "role": character.role,
             "background": character.background,
             "appearance": character.appearance,
-            "negative_constraints": character.negative_constraints,
             "default_hairstyle": character.default_hairstyle,
             "default_clothing": character.default_clothing,
             "default_accessories": character.default_accessories,
@@ -1767,12 +1752,9 @@ class ScriptWritingService:
                 )
                 if item.character is not None
             ],
-            "summary": page.summary or "",
-            "characters": page.characters or "",
-            "clothing": page.clothing or "",
-            "scene": page.scene or "",
+            "visual_description": page.visual_description or "",
             "composition": page.composition or "",
-            "character_action": page.character_action or "",
+            "temporary_state": page.temporary_state or "",
             "dialogue": page.dialogue or "无",
             "is_revision": False,
             "revision_note": "",
@@ -1952,12 +1934,8 @@ class ScriptWritingService:
             raise ValueError("section pages cannot be empty")
         required = (
             "scene_key",
-            "summary",
-            "characters",
-            "clothing",
-            "scene",
+            "visual_description",
             "composition",
-            "character_action",
             "dialogue",
         )
         normalized: list[dict[str, Any]] = []
@@ -1988,12 +1966,9 @@ class ScriptWritingService:
                     "character_keys": [
                         str(k).strip() for k in char_keys if str(k).strip()
                     ],
-                    "summary": str(raw_page["summary"]).strip(),
-                    "characters": str(raw_page["characters"]).strip(),
-                    "clothing": str(raw_page["clothing"]).strip(),
-                    "scene": str(raw_page["scene"]).strip(),
+                    "visual_description": str(raw_page["visual_description"]).strip(),
                     "composition": str(raw_page["composition"]).strip(),
-                    "character_action": str(raw_page["character_action"]).strip(),
+                    "temporary_state": str(raw_page.get("temporary_state", "") or "").strip(),
                     "dialogue": str(raw_page["dialogue"]).strip() or "无",
                     "is_revision": bool(raw_page.get("is_revision", False)),
                     "revision_note": str(raw_page.get("revision_note", "")).strip(),
@@ -2013,31 +1988,18 @@ class ScriptWritingService:
     @staticmethod
     def _normalize_manual_page_payload(
         *,
-        summary: str,
-        characters: str,
-        clothing: str,
-        scene: str,
+        visual_description: str,
         composition: str,
-        character_action: str,
+        temporary_state: str = "",
         dialogue: str,
     ) -> dict[str, str]:
         payload = {
-            "summary": summary.strip(),
-            "characters": characters.strip(),
-            "clothing": clothing.strip(),
-            "scene": scene.strip(),
+            "visual_description": visual_description.strip(),
             "composition": composition.strip(),
-            "character_action": character_action.strip(),
+            "temporary_state": (temporary_state or "").strip(),
             "dialogue": dialogue.strip() or "无",
         }
-        for field_name in (
-            "summary",
-            "characters",
-            "clothing",
-            "scene",
-            "composition",
-            "character_action",
-        ):
+        for field_name in ("visual_description", "composition"):
             if not payload[field_name]:
                 raise AppError(
                     "common.validation_error",
@@ -2049,12 +2011,9 @@ class ScriptWritingService:
     @staticmethod
     def _page_payload_for_save(page_payload: dict[str, Any]) -> dict[str, Any]:
         return {
-            "summary": str(page_payload.get("summary", "")).strip(),
-            "characters": str(page_payload.get("characters", "")).strip(),
-            "clothing": str(page_payload.get("clothing", "")).strip(),
-            "scene": str(page_payload.get("scene", "")).strip(),
+            "visual_description": str(page_payload.get("visual_description", "")).strip(),
             "composition": str(page_payload.get("composition", "")).strip(),
-            "character_action": str(page_payload.get("character_action", "")).strip(),
+            "temporary_state": str(page_payload.get("temporary_state", "") or "").strip(),
             "dialogue": str(page_payload.get("dialogue", "")).strip() or "无",
             "scene_conditions": page_payload.get("scene_conditions"),
         }

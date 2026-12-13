@@ -27,11 +27,6 @@ export type ReferenceCharacter = {
   visual_type: 'realistic_human' | 'stylized_human' | 'non_human'
 }
 
-export type ReferencePromptPair = {
-  positive: string
-  negative: string
-}
-
 export type ReferenceImage = {
   id: number
   artifact_index: number
@@ -75,35 +70,6 @@ export type ReferenceCandidateSet = {
   roles: Partial<Record<ReferenceRole, ReferenceRun>>
 }
 
-export type VisualFact = {
-  kind: string
-  attribute: string
-  must_keep?: boolean
-  default_is_explicit?: boolean
-  polarity: 'required' | 'forbidden'
-  source_field: string
-  source_excerpt: string
-  views: ReferenceRole[]
-  options: Array<{ natural: string; tags: string[] }>
-  selected: number
-  default_index: number
-  selection_reason: string
-}
-
-export type VisualProfileRef = { id: number; revision: number; source_hash: string }
-
-export type VisualProfile = VisualProfileRef & {
-  project_id: number
-  kind: 'character' | 'outfit' | 'scene' | 'prop'
-  owner_id: number
-  output_language?: ResolvedOutputLanguage
-  format_version: number
-  data: { human: boolean; facts: VisualFact[] }
-}
-
-export const visualProfileRefs = (profiles: VisualProfile[]): VisualProfileRef[] =>
-  profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash }))
-
 export type ReferenceRequest = {
   entity_type: ReferenceCategory
   character_id?: number | null
@@ -116,12 +82,11 @@ export type ReferenceRequest = {
   source_asset_ids?: number[]
   canvas_asset_id?: number | null
   sizes?: Partial<Record<ReferenceRole, ReferenceSize>>
-  refresh_visual_profiles?: boolean
+  refresh_prompts?: boolean
   output_language?: AIOutputLanguage | null
 }
 
 export type ReferencePromptPreview = {
-  visual_profiles?: VisualProfile[]
   entity_type: ReferenceCategory
   character_id?: number | null
   scene_id?: number | null
@@ -132,7 +97,7 @@ export type ReferencePromptPreview = {
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
   output_language?: ResolvedOutputLanguage
   selected_roles: ReferenceRole[]
-  prompts: Partial<Record<ReferenceRole, ReferencePromptPair>>
+  prompts: Partial<Record<ReferenceRole, string>>
   source_asset_ids?: number[]
   canvas_asset_id?: number | null
   warnings?: string[]
@@ -156,7 +121,8 @@ export type ReferenceTask = {
   source_asset_ids: number[]
   sizes?: Partial<Record<ReferenceRole, ReferenceSize>>
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
-  prompts: Partial<Record<ReferenceRole, ReferencePromptPair>>
+  prompts: Partial<Record<ReferenceRole, string>>
+  negative_prompt: string
   progress: { completed?: number; failed?: number; total?: number }
   approved_candidate_index?: number | null
   error_code: string | null
@@ -164,13 +130,13 @@ export type ReferenceTask = {
   created_at: string
   updated_at: string
   candidates: ReferenceCandidateSet[]
-  visual_profiles?: VisualProfile[]
 }
 
 export type ReferenceTaskRequest = ReferenceRequest & {
   candidate_count: number
   prompts: ReferencePromptPreview['prompts']
-  visual_profile_refs?: VisualProfileRef[]
+  negative_prompt?: string | null
+  negative_prompt_preset_id?: number | null
 }
 
 export type ReferencePromptBatchItem = {
@@ -229,12 +195,6 @@ export const submitReferencePromptBatch = (
   )
 }
 
-export const updateVisualProfile = (profile: VisualProfile) =>
-  request<VisualProfile>(`/api/references/visual-profiles/${profile.id}`, {
-    method: 'PUT',
-    body: JSON.stringify({ expected_revision: profile.revision, data: profile.data }),
-  })
-
 export const createReferenceTask = (
   projectId: number,
   payload: ReferenceTaskRequest,
@@ -248,10 +208,20 @@ export const createReferenceBatch = async (
   projectId: number,
   items: ReferenceTaskRequest[],
   outputLanguage?: AIOutputLanguage | null,
+  options?: {
+    negative_prompt?: string | null
+    negative_prompt_preset_id?: number | null
+  },
 ): Promise<ReferenceTaskSubmission[]> => {
   const payload: Record<string, unknown> = { items }
   if (outputLanguage) {
     payload.output_language = outputLanguage
+  }
+  if (options?.negative_prompt !== undefined) {
+    payload.negative_prompt = options.negative_prompt
+  }
+  if (options?.negative_prompt_preset_id !== undefined) {
+    payload.negative_prompt_preset_id = options.negative_prompt_preset_id
   }
   const result = await request<{ items: ReferenceTaskSubmission[] }>(
     `/api/references/projects/${projectId}/generation-tasks/batch`,

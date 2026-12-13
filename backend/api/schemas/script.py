@@ -72,10 +72,7 @@ class SectionCharacterPlanInput(BaseModel):
     current_hairstyle: str = ""
     current_clothing: str = ""
     current_accessories: str = ""
-    current_state: str = ""
-    emotion: str = ""
     temporary_changes: str = ""
-    negative_constraints: str = ""
 
 
 class PagePlanInput(BaseModel):
@@ -137,12 +134,9 @@ class UpdatePageScriptRequest(BaseModel):
     scene_id: int | None = Field(default=None, gt=0)
     section_character_ids: list[int] | None = None
     scene_conditions: SceneConditions | None = None
-    summary: str
-    characters: str
-    clothing: str
-    scene: str
+    visual_description: str
     composition: str
-    character_action: str
+    temporary_state: str = ""
     dialogue: str
 
     @model_validator(mode="after")
@@ -200,12 +194,9 @@ class ScriptPageResponse(BaseModel):
     character_keys: list[str] = Field(default_factory=list)
     character_bindings: list[PageCharacterBinding] = Field(default_factory=list)
     scene_conditions: SceneConditions = Field(default_factory=SceneConditions)
-    summary: str | None = None
-    characters: str | None = None
-    clothing: str | None = None
-    scene: str | None = None
+    visual_description: str | None = None
     composition: str | None = None
-    character_action: str | None = None
+    temporary_state: str | None = None
     dialogue: str | None = None
     status: str
     script_source: str = "generated"
@@ -227,7 +218,6 @@ class ScriptSectionSceneItem(BaseModel):
     location_type: str
     environment_details: str
     color_palette: str
-    negative_constraints: str
     status: str
 
 
@@ -244,10 +234,7 @@ class ScriptSectionCharacterResponse(BaseModel):
     current_hairstyle: str
     current_clothing: str
     current_accessories: str
-    current_state: str
-    emotion: str
     temporary_changes: str
-    negative_constraints: str
     baseline_character: dict | None = None
     created_at: datetime
     updated_at: datetime

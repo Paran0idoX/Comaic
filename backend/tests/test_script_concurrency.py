@@ -223,12 +223,9 @@ def _seed_confirmed_script(
                 planned_scene_id=project_scene.id,
                 plan_beat=f"第 {pno} 页核心剧情",
                 scene_id=project_scene.id if seed_pages else None,
-                summary=sample["summary"] if seed_pages else None,
-                characters=sample["characters"] if seed_pages else None,
-                clothing=sample["clothing"] if seed_pages else None,
-                scene=sample["scene"] if seed_pages else None,
+                visual_description=sample["visual_description"] if seed_pages else None,
                 composition=sample["composition"] if seed_pages else None,
-                character_action=sample["character_action"] if seed_pages else None,
+                temporary_state=sample["temporary_state"] if seed_pages else None,
                 dialogue=sample["dialogue"] if seed_pages else None,
                 scene_conditions=deepcopy(sample["scene_conditions"]) if seed_pages else None,
                 status=(
@@ -257,7 +254,7 @@ def _patch_writing_agents(monkeypatch, context, *, generate=None, review=None):
             page = deepcopy(context["pages"][0])
             page["section_no"] = kwargs["current_section"]["section_no"]
             page["page_no"] = kwargs["target_page_no"]
-            page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
+            page["visual_description"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
             return [page]
 
     def supervisor(**kwargs):
@@ -560,7 +557,7 @@ async def test_revisions_reuse_unchanged_passed_pages_and_recheck_changed_inputs
             page = deepcopy(context["pages"][0])
             page["section_no"] = 1
             page["page_no"] = kwargs["target_page_no"]
-            page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
+            page["visual_description"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
             return [page]
 
     supervisor = ScriptSupervisorAgent(
@@ -652,9 +649,9 @@ async def test_restored_input_reuses_earlier_pass_by_fingerprint():
             page["section_no"] = 1
             page["page_no"] = kwargs["target_page_no"]
             if kwargs["target_page_no"] == 1:
-                page["summary"] = "合成初稿"
+                page["visual_description"] = "合成初稿"
             else:
-                page["summary"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
+                page["visual_description"] = "合成修订" if kwargs["is_revision"] else "合成初稿"
                 if kwargs["is_revision"]:
                     revisions[2] += 1
                     visual["scenes"][0]["environment_details"] = (

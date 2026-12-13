@@ -26,7 +26,6 @@ CHARACTER = dict(
     role="修理师",
     background="海港旧城区",
     appearance="短发，明亮眼睛",
-    negative_constraints="保持人物年龄",
     default_hairstyle="黑色短发",
     default_clothing="蓝色工作服",
     default_accessories="工具包",
@@ -60,7 +59,6 @@ PROJECT_SCENE = dict(
     landmarks=["圆窗", "工作台"],
     spatial_relations={"圆窗": "在工作台左侧"},
     camera_presets=["平视中景"],
-    negative_constraints="不要现代霓虹",
     source="manual",
     status="approved",
     approved_at=NOW,
@@ -73,7 +71,6 @@ PROJECT_PROP = dict(
     prop_key="mechanical-key",
     name="机械钥匙",
     description="黄铜齿轮形钥匙",
-    negative_constraints="保持齿轮数量",
     status="approved",
     approved_at=NOW,
     **STAMP,
@@ -105,7 +102,6 @@ SCRIPT_SECTION_SCENE = dict(
     location_type="室内",
     environment_details="圆窗、旧机器与木制工作台",
     color_palette="暖橙、灰蓝",
-    negative_constraints="不要现代霓虹",
     status="approved",
 )
 SCRIPT_CHARACTER = dict(
@@ -121,10 +117,7 @@ SCRIPT_CHARACTER = dict(
     current_hairstyle="黑色短发",
     current_clothing="蓝色工作服",
     current_accessories="工具包",
-    current_state="健康",
-    emotion="好奇",
     temporary_changes="",
-    negative_constraints="人物年龄不变",
     baseline_character=CHARACTER,
     **STAMP,
 )
@@ -151,11 +144,11 @@ MOCK_PAGE2_ANNOTATIONS = [
         rule_id="single_moment",
         rule_name="单一瞬间",
         reason="人物动作同时包含放下扳手、转身和拉开抽屉三个先后动作，超出单一瞬间画面范围。",
-        source_path="/pages/2/character_action",
-        target_field="character_action",
+        source_path="/pages/2/visual_description",
+        target_field="visual_description",
         quote="放下扳手后转身拉开抽屉检查齿轮",
         revision_suggestions=["将动作收敛为手握扳手弯腰检查桌面上齿轮的单一瞬间"],
-        evidence=[dict(source_path="/pages/2/character_action", quote="放下扳手后转身拉开抽屉检查齿轮")],
+        evidence=[dict(source_path="/pages/2/visual_description", quote="放下扳手后转身拉开抽屉检查齿轮")],
     ),
     dict(
         rule_id="scene_conditions",
@@ -188,12 +181,9 @@ PAGES = [
         character_keys=["hero"],
         character_bindings=[dict(id=401, character_id=11, character_key="hero", name="林夏", outfit_variant_id=601)],
         scene_conditions=dict(time_of_day="清晨", weather="薄雾", lighting="暖灯", atmosphere="静谧"),
-        summary="第 1 页：林夏在雾港维修店发现旧机器发出微弱的节律声",
-        characters="林夏",
-        clothing="蓝色工作服",
-        scene="雾港维修店工作台前",
+        visual_description="林夏身穿蓝色工作服在雾港维修店工作台前，俯身贴近外壳倾听旧机器微弱的节律声。",
         composition="中景平视，暖灯从上方照亮机械外壳",
-        character_action="俯身贴近外壳倾听机械运转声",
+        temporary_state="",
         dialogue="这声音是谁留下的？",
         status="spec_ready",
         script_source="generated",
@@ -222,12 +212,9 @@ PAGES = [
         character_keys=["hero"],
         character_bindings=[dict(id=401, character_id=11, character_key="hero", name="林夏", outfit_variant_id=601)],
         scene_conditions=dict(time_of_day="清晨", weather="薄雾", lighting="暖灯", atmosphere="紧张"),
-        summary="第 2 页：林夏检查工作台上的黄铜齿轮，注意到窗外暴雨敲打圆窗",
-        characters="林夏",
-        clothing="蓝色工作服，工具包挂在腰侧",
-        scene="雾港维修店圆窗与木制工作台，窗外倾盆暴雨",
+        visual_description="林夏身穿蓝色工作服在雾港维修店圆窗与木制工作台前，放下扳手后转身拉开抽屉检查黄铜齿轮，窗外倾盆暴雨敲打圆窗。",
         composition="斜侧中近景，前景为黄铜齿轮与圆窗雨痕",
-        character_action="放下扳手后转身拉开抽屉检查齿轮",
+        temporary_state="",
         dialogue="齿轮刻度里刻着父亲的缩写。",
         status="spec_ready",
         script_source="manual",
@@ -253,14 +240,12 @@ OUTFITS = [
         patterns=["无图案"],
         accessories=["工具包"],
         trigger_tokens=["blue workwear"],
-        negative_constraints="不要改为裙装",
         status="draft",
         approved_at=None,
         **STAMP,
     )
 ]
 ASSETS = []
-VISUAL_PROFILES = {}
 SPEC_OVERRIDES = {}
 REFERENCE_TASKS = []
 CONSISTENCY_TASKS = []
@@ -373,63 +358,14 @@ SELECTED_IMAGE_BY_PAGE = {}
 GENERATED_PAGE_IDS = set()
 
 
-def visual_profiles(project_id, data):
-    category = data["entity_type"]
-    if category == "character":
-        identities = [("character", data.get("character_id"))]
-    elif category == "scene":
-        identities = [("scene", data.get("scene_id"))]
-    else:
-        identities = [("prop", data.get("prop_id"))]
-    if data.get("outfit_variant_id"):
-        identities.append(("outfit", data["outfit_variant_id"]))
-    profiles = []
-    for kind, owner_id in identities:
-        key = (project_id, kind, owner_id)
-        if key not in VISUAL_PROFILES or data.get("refresh_visual_profiles"):
-            previous = VISUAL_PROFILES.get(key)
-            roles = (
-                ["identity_face", "identity_full_body", "identity_side", "identity_back"]
-                if kind in ("character", "outfit")
-                else ["prop_reference" if kind == "prop" else "scene_master"]
-            )
-            texts = dict(
-                character="Black hair.",
-                outfit="Blue workwear.",
-                scene="Brick walls and a round window.",
-                prop="A closed bronze watch case.",
-            )
-            alternatives = [dict(natural=texts[kind], tags=[texts[kind].strip(".").lower()])]
-            if kind == "character":
-                alternatives.append(dict(natural="Cool brown hair.", tags=["cool brown hair"]))
-            facts = [
-                dict(
-                    kind="head" if kind == "character" else "clothing" if kind == "outfit" else "environment" if kind == "scene" else "shape",
-                    attribute="hair_color" if kind == "character" else kind,
-                    polarity="required",
-                    must_keep=True,
-                    source_field="default_hairstyle" if kind == "character" else "description",
-                    source_excerpt="黑或冷褐发" if kind == "character" else texts[kind],
-                    views=roles if kind != "outfit" else roles[1:],
-                    options=alternatives,
-                    selected=0,
-                    default_index=0,
-                    default_is_explicit=False,
-                    selection_reason="No explicit default; use the first candidate.",
-                )
-            ]
-            VISUAL_PROFILES[key] = dict(
-                id=previous["id"] if previous else 7000 + len(VISUAL_PROFILES),
-                project_id=project_id,
-                kind=kind,
-                owner_id=owner_id,
-                revision=previous["revision"] + 1 if previous else 1,
-                source_hash="a" * 64,
-                format_version=1,
-                data=dict(human=kind == "character", facts=facts),
-            )
-        profiles.append(VISUAL_PROFILES[key])
-    return profiles
+def _resolve_mock_negative_prompt(data):
+    if data.get("negative_prompt") is not None:
+        return str(data["negative_prompt"]).strip()
+    preset_id = data.get("negative_prompt_preset_id")
+    preset = next((p for p in PRESETS if p["id"] == preset_id and p["kind"] == "negative_prompt"), None)
+    if preset is None:
+        preset = next((p for p in PRESETS if p["kind"] == "negative_prompt" and p["is_default"]), None)
+    return (preset.get("natural_language_content") or preset.get("tag_content") or "") if preset else ""
 
 
 def planned_references():
@@ -504,8 +440,8 @@ def build_generation_page_payload(p, *, planned_items, ref_items):
         spec_warnings=[],
         completed_candidates=1 if has_images else 0,
         images=[mock_comic_image(p["id"], selected_image_id)] if has_images else [],
-        script_summary=p.get("summary"),
-        script_character_action=p.get("character_action"),
+        script_visual_description=p.get("visual_description"),
+        script_composition=p.get("composition"),
         script_dialogue=p.get("dialogue"),
         reference_images=ref_items,
     )
@@ -709,6 +645,7 @@ def _resolve_owner_name(data):
 def create_reference_mock_task(project_id, data, *, job_delay=0.0):
     name = _resolve_owner_name(data)
     sources = data.get("source_asset_ids", []) if data.get("source_mode") == "manual" else []
+    resolved_negative = _resolve_mock_negative_prompt(data)
     with JOB_LOCK:
         task_id = 1800 + len(REFERENCE_TASKS)
         candidates = []
@@ -718,6 +655,8 @@ def create_reference_mock_task(project_id, data, *, job_delay=0.0):
                 image_id = task_id * 100 + index * 10 + offset
                 image = dict(id=image_id, artifact_index=1, object_id=image_id, object_url=f"/api/objects/{image_id}/content", sha256="mock", width=1, height=1, promoted_asset_id=None)
                 run_status = "pending" if job_delay > 0 else "succeeded"
+                prompt_entry = data["prompts"][role]
+                positive_text = prompt_entry if isinstance(prompt_entry, str) else str(prompt_entry.get("positive", ""))
                 roles[role] = dict(
                     id=image_id,
                     candidate_index=index,
@@ -725,8 +664,8 @@ def create_reference_mock_task(project_id, data, *, job_delay=0.0):
                     seed=index,
                     provider="openai_images_compatible",
                     prompt_type="natural_language",
-                    positive_prompt=data["prompts"][role]["positive"],
-                    negative_prompt=data["prompts"][role]["negative"],
+                    positive_prompt=positive_text,
+                    negative_prompt=resolved_negative,
                     status=run_status,
                     review_status="draft",
                     seed_applied=False,
@@ -757,7 +696,8 @@ def create_reference_mock_task(project_id, data, *, job_delay=0.0):
             selected_roles=data["roles"],
             source_asset_ids=sources,
             prompt_type="natural_language",
-            prompts=data["prompts"],
+            prompts={k: (v if isinstance(v, str) else str(v.get("positive", ""))) for k, v in data["prompts"].items()},
+            negative_prompt=resolved_negative,
             progress=dict(completed=0 if job_delay > 0 else total, failed=0, total=total),
             error_code=None,
             candidates=candidates,
@@ -929,7 +869,6 @@ def _build_specs_for_script(script_id):
                 source="compiled",
                 spec={"reference_plan": planned_references()},
                 positive_prompt="林夏在维修店检查机器，水彩漫画",
-                negative_prompt="避免错误人物数量",
                 required_capabilities=["txt2img"],
                 warnings=[],
                 source_hash="mock",
@@ -963,21 +902,12 @@ class Handler(BaseHTTPRequestHandler):
         if data["entity_type"] == "prop" and getattr(self.server, "fail_prop_once", False):
             self.server.fail_prop_once = False
             raise ValueError("mock extraction failure")
-        profiles = visual_profiles(project_id, data)
         prompts = {
-            role: dict(
-                positive="One " + role.replace("_", " ") + " reference. " + " ".join(
-                    fact["options"][fact["selected"]]["natural"]
-                    for profile in profiles
-                    for fact in profile["data"]["facts"]
-                    if role in fact["views"]
-                ),
-                negative="Additional subjects, collage, captions",
-            )
+            role: f"One {role.replace('_', ' ')} reference for {data['entity_type']}."
             for role in data["roles"]
         }
         sources = data.get("source_asset_ids", []) if data.get("source_mode") == "manual" else []
-        return dict(prompt_type="natural_language", prompts=prompts, source_asset_ids=sources, visual_profiles=profiles)
+        return dict(prompt_type="natural_language", prompts=prompts, source_asset_ids=sources)
 
     def start_reference_prompt_batch_job(self, project_id, items):
         with JOB_LOCK:
@@ -1219,7 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings/jev":
             return self.send(dict(base_url="https://api.jev.example", model="jev-mock-v1", api_key=None, api_key_set=False, script_supervisor_enabled=False, pass_threshold=0.98, updated_at=NOW))
         if path == "/api/settings/system-prompts":
-            return self.send([dict(key=k, content=f"默认 {k}", default_content=f"默认 {k}", is_overridden=False, default_files=[f"{k}.md"]) for k in ("outline_conversation", "script_planning", "script_writer", "reference_visual_extraction")])
+            return self.send([dict(key=k, content=f"默认 {k}", default_content=f"默认 {k}", is_overridden=False, default_files=[f"{k}.md"]) for k in ("outline_conversation", "script_planning", "script_writer", "reference_prompt")])
         if re.fullmatch(r"/api/settings/llm/configs/\d+/system-prompts", path):
             return self.send([dict(key="mock-local-llm", content="", default_content="", is_overridden=False, default_files=[])])
         if path == "/api/settings/script-review-rules":
@@ -1323,11 +1253,11 @@ class Handler(BaseHTTPRequestHandler):
             job = create_mock_job(kind=kind, lane="llm", project_id=script["project_id"], target_type="comic_script", target_id=sid, status="succeeded")
             return self.send({"job": dict(job), "script": dict(script)}, 202)
         if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/scenes", path):
-            scene = dict(id=100 + len(PROJECT_SCENES), project_id=int(match[1]), scene_key=data.get("scene_key") or f"scene-{len(PROJECT_SCENES)}", name=data["name"], location_type=data.get("location_type", ""), environment_details=data.get("environment_details", ""), color_palette=data.get("color_palette", ""), landmarks=data.get("landmarks", []), spatial_relations=data.get("spatial_relations", {}), camera_presets=data.get("camera_presets", []), negative_constraints=data.get("negative_constraints", ""), source="manual", status=data.get("status", "approved"), approved_at=NOW, **STAMP)
+            scene = dict(id=100 + len(PROJECT_SCENES), project_id=int(match[1]), scene_key=data.get("scene_key") or f"scene-{len(PROJECT_SCENES)}", name=data["name"], location_type=data.get("location_type", ""), environment_details=data.get("environment_details", ""), color_palette=data.get("color_palette", ""), landmarks=data.get("landmarks", []), spatial_relations=data.get("spatial_relations", {}), camera_presets=data.get("camera_presets", []), source="manual", status=data.get("status", "approved"), approved_at=NOW, **STAMP)
             PROJECT_SCENES.append(scene)
             return self.send(scene)
         if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/props", path):
-            prop = dict(id=100 + len(PROJECT_PROPS), project_id=int(match[1]), prop_key=data.get("prop_key") or f"prop-{len(PROJECT_PROPS)}", name=data["name"], description=data.get("description", ""), negative_constraints=data.get("negative_constraints", ""), status=data.get("status", "approved"), approved_at=NOW, **STAMP)
+            prop = dict(id=100 + len(PROJECT_PROPS), project_id=int(match[1]), prop_key=data.get("prop_key") or f"prop-{len(PROJECT_PROPS)}", name=data["name"], description=data.get("description", ""), status=data.get("status", "approved"), approved_at=NOW, **STAMP)
             PROJECT_PROPS.append(prop)
             return self.send(prop)
         if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/outfits", path):
@@ -1344,7 +1274,16 @@ class Handler(BaseHTTPRequestHandler):
             set_reference_asset_status(asset, data["status"])
             return self.send(asset)
         if match := re.fullmatch(r"/api/references/projects/(\d+)/generation-tasks/batch", path):
-            pairs = [create_reference_mock_task(int(match[1]), item, job_delay=getattr(self.server, "job_delay", 0.0)) for item in data["items"]]
+            batch_neg = data.get("negative_prompt")
+            batch_neg_id = data.get("negative_prompt_preset_id")
+            pairs = []
+            for item in data["items"]:
+                merged = dict(item)
+                if merged.get("negative_prompt") is None and batch_neg is not None:
+                    merged["negative_prompt"] = batch_neg
+                if merged.get("negative_prompt_preset_id") is None and batch_neg_id is not None:
+                    merged["negative_prompt_preset_id"] = batch_neg_id
+                pairs.append(create_reference_mock_task(int(match[1]), merged, job_delay=getattr(self.server, "job_delay", 0.0)))
             return self.send({"items": [{"job": job, "task": task} for task, job in pairs]}, 202)
         if match := re.fullmatch(r"/api/references/projects/(\d+)/prompt-preview/batch", path):
             return self.start_reference_prompt_batch_job(int(match[1]), data["items"])
@@ -1432,12 +1371,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         path = urlparse(self.path).path
         data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
-        if match := re.fullmatch(r"/api/references/visual-profiles/(\d+)", path):
-            item = next((profile for profile in VISUAL_PROFILES.values() if profile["id"] == int(match[1])), None)
-            if item is None or item["revision"] != data["expected_revision"]:
-                return self.send({"detail": {"code": "reference.profile_conflict"}}, 409)
-            item.update(data=data["data"], revision=item["revision"] + 1)
-            return self.send(item)
         if match := re.fullmatch(r"/api/visual-settings/scenes/(\d+)", path):
             item = next(s for s in PROJECT_SCENES if s["id"] == int(match[1]))
             item.update(data)
@@ -1452,12 +1385,12 @@ class Handler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/api/scripts/pages/(\d+)", path):
             target = next((p for p in PAGES if p["id"] == int(match[1])), None)
             if target is not None:
-                target.update({k: v for k, v in data.items() if k in {"summary", "characters", "clothing", "scene", "composition", "character_action", "dialogue", "scene_id", "scene_conditions"}})
+                target.update({k: v for k, v in data.items() if k in {"visual_description", "composition", "temporary_state", "dialogue", "scene_id", "scene_conditions"}})
                 target.update(status="script_ready", script_source="manual", script_review_status="unreviewed", script_review_error=None, script_review_annotations=[])
                 return self.send(target)
         if match := re.fullmatch(r"/api/image-specs/(\d+)", path):
             spec_id = int(match[1])
-            SPEC_OVERRIDES[spec_id] = dict(source="manual", positive_prompt=data.get("positive_prompt", ""), negative_prompt=data.get("negative_prompt", ""))
+            SPEC_OVERRIDES[spec_id] = dict(source="manual", positive_prompt=data.get("positive_prompt", ""))
             found = next((s for s in _build_specs_for_script(101) if s["id"] == spec_id), None)
             return self.send(found) if found else self.send({"detail": {"code": "common.not_found"}}, 404)
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)
@@ -1468,7 +1401,7 @@ class Handler(BaseHTTPRequestHandler):
             target = next((p for p in PAGES if p["id"] == int(match[1])), None)
             if target is None:
                 return self.send({"detail": {"code": "script.page_not_found"}}, 404)
-            target.update(summary=None, characters=None, clothing=None, scene=None, composition=None, character_action=None, dialogue=None, scene_id=None, status="draft", script_source="generated", script_review_status="unreviewed", script_review_error=None, script_review_annotations=[])
+            target.update(visual_description=None, composition=None, temporary_state=None, dialogue=None, scene_id=None, status="draft", script_source="generated", script_review_status="unreviewed", script_review_error=None, script_review_annotations=[])
             return self.send(dict(target))
         if match := re.fullmatch(r"/api/visual-settings/(scenes|props|outfits)/(\d+)", path):
             bucket = {"scenes": PROJECT_SCENES, "props": PROJECT_PROPS, "outfits": OUTFITS}[match[1]]

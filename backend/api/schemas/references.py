@@ -1,4 +1,4 @@
-"""统一参考图目录、视觉摘要、Prompt 预览与参考图生成任务 API Schema。"""
+"""统一参考图目录、正向 Prompt 预览与参考图生成任务 API Schema。"""
 
 from __future__ import annotations
 
@@ -21,15 +21,6 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.models.reference_selection import reference_selection_slots
-from backend.models.reference_visual import (
-    ReferenceProfileRef,
-    ReferenceProfileResponse,
-)
-
-
-class ReferencePromptPair(BaseModel):
-    positive: str
-    negative: str = ""
 
 
 class ReferenceCharacterResponse(BaseModel):
@@ -57,7 +48,7 @@ class ReferencePromptPreviewRequest(BaseModel):
     source_asset_ids: list[int] = Field(default_factory=list)
     canvas_asset_id: int | None = Field(default=None, gt=0)
     sizes: dict[str, dict[str, StrictInt]] = Field(default_factory=dict)
-    refresh_visual_profiles: bool = False
+    refresh_prompts: bool = False
     output_language: AIOutputLanguage | None = None
 
     @model_validator(mode="after")
@@ -86,8 +77,9 @@ class ReferencePromptPreviewRequest(BaseModel):
 
 class CreateReferenceTaskRequest(ReferencePromptPreviewRequest):
     candidate_count: int = Field(default=2, ge=1, le=4)
-    prompts: dict[str, ReferencePromptPair]
-    visual_profile_refs: list[ReferenceProfileRef] | None = None
+    prompts: dict[str, str]
+    negative_prompt: str | None = None
+    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
 
 class ReferencePromptBatchPreviewRequest(BaseModel):
@@ -116,10 +108,11 @@ class CreateReferenceBatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[CreateReferenceTaskRequest] = Field(min_length=1, max_length=100)
     output_language: AIOutputLanguage | None = None
+    negative_prompt: str | None = None
+    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
 
 class ReferencePromptPreviewResponse(BaseModel):
-    visual_profiles: list[ReferenceProfileResponse] = Field(default_factory=list)
     entity_type: VisualEntityType
     character_id: int | None = None
     scene_id: int | None = None
@@ -128,12 +121,12 @@ class ReferencePromptPreviewResponse(BaseModel):
     subject_name: str
     tool_preset_id: int
     prompt_type: str
-    output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH
+    output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.CHINESE
     selected_roles: list[VisualAssetRole]
     source_asset_ids: list[int]
     canvas_asset_id: int | None = None
     warnings: list[str] = Field(default_factory=list)
-    prompts: dict[str, ReferencePromptPair]
+    prompts: dict[str, str]
     sizes: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
@@ -181,7 +174,6 @@ class ReferenceCandidateSetResponse(BaseModel):
 
 
 class ReferenceTaskResponse(BaseModel):
-    visual_profiles: list[ReferenceProfileResponse] = Field(default_factory=list)
     id: int
     project_id: int
     entity_type: VisualEntityType
@@ -198,7 +190,8 @@ class ReferenceTaskResponse(BaseModel):
     selected_roles: list[VisualAssetRole]
     source_asset_ids: list[int]
     sizes: dict[str, dict[str, int]] = Field(default_factory=dict)
-    prompts: dict[str, ReferencePromptPair]
+    prompts: dict[str, str]
+    negative_prompt: str = ""
     progress: dict
     approved_candidate_index: int | None
     error_code: str | None

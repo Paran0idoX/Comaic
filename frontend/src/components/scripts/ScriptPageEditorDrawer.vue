@@ -105,7 +105,7 @@ const showFallbackReviewError = computed(
 )
 
 const showManualBadge = computed(
-  () => props.page?.script_source === 'manual' && Boolean(props.page?.summary),
+  () => props.page?.script_source === 'manual' && Boolean(props.page?.visual_description),
 )
 
 const pageNo = computed(() => props.page?.page_no ?? 1)
@@ -120,24 +120,9 @@ const characterIdsModel = computed({
   set: (value: number[]) => emit('updateField', 'section_character_ids', value),
 })
 
-const summaryModel = computed({
-  get: () => props.form.summary,
-  set: (value: string) => emit('updateField', 'summary', value),
-})
-
-const charactersModel = computed({
-  get: () => props.form.characters,
-  set: (value: string) => emit('updateField', 'characters', value),
-})
-
-const clothingModel = computed({
-  get: () => props.form.clothing,
-  set: (value: string) => emit('updateField', 'clothing', value),
-})
-
-const sceneTextModel = computed({
-  get: () => props.form.scene,
-  set: (value: string) => emit('updateField', 'scene', value),
+const visualDescriptionModel = computed({
+  get: () => props.form.visual_description,
+  set: (value: string) => emit('updateField', 'visual_description', value),
 })
 
 const compositionModel = computed({
@@ -145,9 +130,9 @@ const compositionModel = computed({
   set: (value: string) => emit('updateField', 'composition', value),
 })
 
-const characterActionModel = computed({
-  get: () => props.form.character_action,
-  set: (value: string) => emit('updateField', 'character_action', value),
+const temporaryStateModel = computed({
+  get: () => props.form.temporary_state,
+  set: (value: string) => emit('updateField', 'temporary_state', value),
 })
 
 const dialogueModel = computed({
@@ -375,45 +360,15 @@ defineExpose({
             show-icon
           />
 
-          <el-form-item :label="t('scripts.fields.summary')" required>
+          <el-form-item :label="t('scripts.fields.visualDescription')" required>
             <el-input
-              v-model="summaryModel"
+              v-model="visualDescriptionModel"
               type="textarea"
-              :rows="2"
+              :rows="5"
               :disabled="isReadOnlyLocked"
-              :placeholder="t('scripts.editor.summaryPlaceholder')"
+              :placeholder="t('scripts.editor.visualDescriptionPlaceholder')"
             />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('summary')" />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.fields.characters')" required>
-            <el-input
-              v-model="charactersModel"
-              type="textarea"
-              :rows="3"
-              :disabled="isReadOnlyLocked"
-            />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('characters')" />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.fields.clothing')" required>
-            <el-input
-              v-model="clothingModel"
-              type="textarea"
-              :rows="3"
-              :disabled="isReadOnlyLocked"
-            />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('clothing')" />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.fields.scene')" required>
-            <el-input
-              v-model="sceneTextModel"
-              type="textarea"
-              :rows="3"
-              :disabled="isReadOnlyLocked"
-            />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('scene')" />
+            <ScriptReviewAnnotationBlock :annotations="annotationsForField('visual_description')" />
           </el-form-item>
 
           <el-form-item :label="t('scripts.fields.composition')" required>
@@ -426,14 +381,15 @@ defineExpose({
             <ScriptReviewAnnotationBlock :annotations="annotationsForField('composition')" />
           </el-form-item>
 
-          <el-form-item :label="t('scripts.fields.characterAction')" required>
+          <el-form-item :label="t('scripts.fields.temporaryState')">
             <el-input
-              v-model="characterActionModel"
+              v-model="temporaryStateModel"
               type="textarea"
-              :rows="3"
+              :rows="2"
               :disabled="isReadOnlyLocked"
+              :placeholder="t('scripts.editor.temporaryStatePlaceholder')"
             />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('character_action')" />
+            <ScriptReviewAnnotationBlock :annotations="annotationsForField('temporary_state')" />
           </el-form-item>
 
           <el-form-item :label="t('scripts.fields.dialogue')">

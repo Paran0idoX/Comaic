@@ -111,15 +111,14 @@ def test_reference_roles_follow_fixed_fallback_order_before_latest_version(
             )
 
 
-def test_unknown_framing_uses_full_body_and_old_camera_view_is_normalized() -> None:
+def test_unknown_framing_uses_full_body_and_explicit_back_view_skips_face() -> None:
     plan = _plan("unknown", "unknown")
-    plan["camera"] = {"shot_type": "unspecified"}
     selected = ReferenceSelectionService.select(snapshot=_snapshot(), shot_plan=plan)
     assert selected["items"][0]["role"] == "identity_full_body"
-    plan["subjects"][0]["orientation"] = "背对镜头"
-    selected = ReferenceSelectionService.select(snapshot=_snapshot(), shot_plan=plan)
-    assert selected["items"][0]["role"] == "identity_back"
-    assert not any(item["role"] == "identity_face" for item in selected["items"])
+    back_plan = _plan("back", "full_body")
+    selected_back = ReferenceSelectionService.select(snapshot=_snapshot(), shot_plan=back_plan)
+    assert selected_back["items"][0]["role"] == "identity_back"
+    assert not any(item["role"] == "identity_face" for item in selected_back["items"])
 
 
 @pytest.mark.parametrize(

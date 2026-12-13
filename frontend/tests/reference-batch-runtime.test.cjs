@@ -99,8 +99,12 @@ const harness = (overrides = {}) => {
   }
 
   const api = {
-    visualProfileRefs: profiles => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
-    previewReferencePrompts: async (projectId, request) => { previews.push({ projectId, request }); return { visual_profiles: [{ id: 1, revision: 1, source_hash: 'a'.repeat(64), kind: 'character', project_id: 1, owner_id: 11, format_version: 1, data: { human: true, facts: [] } }], prompts: Object.fromEntries(request.roles.map(role => [role, { positive: `${request.entity_type}-${role}`, negative: '' }])) } },
+    previewReferencePrompts: async (projectId, request) => {
+      previews.push({ projectId, request })
+      return {
+        prompts: Object.fromEntries(request.roles.map(role => [role, `${request.entity_type}-${role}`])),
+      }
+    },
     submitReferencePromptBatch: async (projectId, items) => {
       promptBatches.push({ projectId, items })
       const job = {
@@ -123,8 +127,8 @@ const harness = (overrides = {}) => {
       startMockPromptBatchRunner(job, items)
       return { job }
     },
-    createReferenceBatch: async (projectId, items) => {
-      batches.push({ projectId, items })
+    createReferenceBatch: async (projectId, items, outputLanguage, options) => {
+      batches.push({ projectId, items, outputLanguage, options })
       return items.map((item, index) => {
         const task = { ...item, selected_roles: item.roles, subject_name: `对象 ${index}`, progress: { completed: 0, failed: 0, total: item.roles.length * item.candidate_count }, id: index + batches.length * 100, project_id: projectId, status: 'pending' }
         const job = { id: 5000 + task.id, kind: 'reference_generation', lane: 'render', project_id: projectId, target_type: 'reference_generation_task', target_id: task.id, status: 'queued', cancel_requested: false, error_code: null, error_params: {}, attempt: 0, started_at: null, finished_at: null, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' }
@@ -141,15 +145,26 @@ const harness = (overrides = {}) => {
   }
   const runtime = new Module(file, module)
   runtime.require = id => ({
-    './VisualProfileEditor.vue': {},
     '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
-    vue: { ...vue, onBeforeUnmount: fn => { lifecycle.unmounted = fn } },
+    vue: { ...vue, onMounted: fn => { lifecycle.mounted = fn }, onBeforeUnmount: fn => { lifecycle.unmounted = fn } },
+    'vue-router': { useRoute: () => ({ fullPath: '/visual-settings?tab=references' }) },
     '@/components/workspace/InfoTip.vue': {},
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
     '@/api/errors': { ApiError: TestApiError, apiErrorMessage: (error, _t, fallback) => error?.code || error?.message || fallback },
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [],
+      renderNegativePresetForPromptType: (preset, promptType) => {
+        if (!preset) return ''
+        const tag = (preset.tag_content ?? '').trim()
+        const nl = (preset.natural_language_content ?? '').trim()
+        if (promptType === 'tag') return tag
+        if (promptType === 'natural_language') return nl
+        return [nl, tag].filter(Boolean).join('\n')
+      },
+    },
     '@/api/references': api,
     '@/api/jobs': jobsApiHelpers,
     '@/runs/referencePromptBatch': promptBatchRun,
@@ -232,7 +247,7 @@ test('混合多选按对象创建请求，用途、尺寸、服装、场景和�
     await h.state.prepare()
     assert.equal(h.previews.length, 4)
     assert.equal(h.state.ready.value, true)
-    h.state.rows.value[0].request.prompts.identity_back.positive = '用户编辑的背面描述'
+    h.state.rows.value[0].request.prompts.identity_back = '用户编辑的背面描述'
     await h.state.submit()
     const { projectId, items } = h.batches[0]
     assert.equal(projectId, 1); assert.equal(items.length, 4)
@@ -242,7 +257,7 @@ test('混合多选按对象创建请求，用途、尺寸、服装、场景和�
     assert.equal(items[1].character_id, 12); assert.equal(items[1].outfit_variant_id, null)
     assert.equal(items[2].character_id, null); assert.equal(items[2].scene_id, 21); assert.equal(items[2].prop_id, null)
     assert.equal(items[3].character_id, null); assert.equal(items[3].scene_id, null); assert.equal(items[3].prop_id, 22)
-    assert.equal(items[0].prompts.identity_back.positive, '用户编辑的背面描述')
+    assert.equal(items[0].prompts.identity_back, '用户编辑的背面描述')
     assert.deepEqual(h.events.map(event => event[0]), ['submitted'])
     assert.equal(h.state.stage.value, 2)
   } finally { h.close() }
@@ -263,14 +278,14 @@ test('同人物多造型身体图独立生成，脸部只生成一组，审核�
     assert.equal(new Set(h.state.rows.value.map(row => row.key)).size, 3)
     assert.match(h.state.rowLabel(h.state.rows.value[1]), /围巾/)
     assert.match(h.state.rowLabel(h.state.rows.value[2]), /胸针/)
-    h.state.rows.value[1].request.prompts.identity_side.positive = '围巾造型侧面'
-    h.state.rows.value[2].request.prompts.identity_side.positive = '胸针造型侧面'
+    h.state.rows.value[1].request.prompts.identity_side = '围巾造型侧面'
+    h.state.rows.value[2].request.prompts.identity_side = '胸针造型侧面'
     await h.state.submit()
     const items = h.batches[0].items
     assert.equal(items.length, 3)
     assert.equal(items.flatMap(item => item.roles).filter(role => role === 'identity_face').length, 1)
-    assert.equal(items[1].prompts.identity_side.positive, '围巾造型侧面')
-    assert.equal(items[2].prompts.identity_side.positive, '胸针造型侧面')
+    assert.equal(items[1].prompts.identity_side, '围巾造型侧面')
+    assert.equal(items[2].prompts.identity_side, '胸针造型侧面')
     assert.deepEqual(Object.keys(items[0].sizes), ['identity_face'])
     assert.deepEqual(Object.keys(items[1].sizes), ['identity_full_body', 'identity_side', 'identity_back'])
   } finally { h.close() }
@@ -315,7 +330,7 @@ test('只生成脸部不按造型重复准备，任务上限按展开后的造�
   } finally { h.close() }
 })
 
-test('多造型方案取消再选回保留各自编辑，共用身份摘要更新使旧方案待重新准备', async () => {
+test('多造型方案取消再选回保留各自编辑，支持批量统一覆盖负向词', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']
@@ -323,27 +338,18 @@ test('多造型方案取消再选回保留各自编辑，共用身份摘要更�
     h.state.selections['character:11'].outfitIds = [51, 52]
     await h.state.prepare()
     const first = h.state.rows.value[0], second = h.state.rows.value[1]
-    first.request.prompts.identity_full_body.positive = '造型一编辑'
-    second.request.prompts.identity_full_body.positive = '造型二编辑'
+    first.request.prompts.identity_full_body = '造型一编辑'
+    second.request.prompts.identity_full_body = '造型二编辑'
     await h.state.back(); h.state.selections['character:11'].outfitIds = [52]; await h.state.prepare()
     assert.equal(h.state.rows.value[0], second)
     await h.state.back(); h.state.selections['character:11'].outfitIds = [51, 52]; await h.state.prepare()
     assert.equal(h.state.rows.value[0], first)
-    assert.equal(first.request.prompts.identity_full_body.positive, '造型一编辑')
-    assert.equal(second.request.prompts.identity_full_body.positive, '造型二编辑')
+    assert.equal(first.request.prompts.identity_full_body, '造型一编辑')
+    assert.equal(second.request.prompts.identity_full_body, '造型二编辑')
     assert.equal(h.promptBatches.length, 1)
-    const original = h.api.previewReferencePrompts
-    h.api.previewReferencePrompts = async (...args) => {
-      const result = await original(...args)
-      return { ...result, visual_profiles: result.visual_profiles.map(profile => ({ ...profile, revision: 2 })) }
-    }
-    await h.state.retryRow(first)
-    assert.equal(second.ready, false)
-    assert.equal(second.request.prompts.identity_full_body.positive, '造型二编辑')
-    assert.equal(h.state.ready.value, false)
-    await h.state.submit(); assert.equal(h.batches.length, 0)
-    await h.state.retryRow(second)
-    assert.equal(h.state.ready.value, true)
+    h.state.form.negativePrompt = '批量自定义负向'
+    await h.state.submit()
+    assert.equal(h.batches[0].options.negative_prompt, '批量自定义负向')
   } finally { h.close() }
 })
 
@@ -356,11 +362,11 @@ test('失败预览禁止整批提交，单项重试不覆盖已成功的手改�
     await h.state.prepare()
     assert.equal(h.state.ready.value, false)
     await h.state.submit(); assert.equal(h.batches.length, 0)
-    h.state.rows.value[0].request.prompts.identity_face.positive = '保留编辑'
+    h.state.rows.value[0].request.prompts.identity_face = '保留编辑'
     h.api.previewReferencePrompts = original
     await h.state.retryRow(h.state.rows.value[1])
     assert.equal(h.state.ready.value, true)
-    assert.equal(h.state.rows.value[0].request.prompts.identity_face.positive, '保留编辑')
+    assert.equal(h.state.rows.value[0].request.prompts.identity_face, '保留编辑')
   } finally { h.close() }
 })
 
@@ -414,26 +420,26 @@ test('前端重复点击只提交一次，后台响应前不能关闭弹窗', as
   } finally { h.close() }
 })
 
-test('任一对象的摘要未保存或重新编译失败都阻止整批提交，不影响其它对象手改内容', async () => {
+test('任一对象的提示词为空或重新准备失败都阻止整批提交，不影响其它对象手改内容', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']; h.state.form.keys.prop = ['prop:22']
     await h.state.prepare()
     const [character, object] = h.state.rows.value
-    character.request.prompts.identity_face.positive = '保留人物编辑'
-    object.dirty = true
+    character.request.prompts.identity_face = '保留人物编辑'
+    object.request.prompts.prop_reference = '   '
     assert.equal(h.state.ready.value, false)
     await h.state.submit(); assert.equal(h.batches.length, 0)
     const original = h.api.previewReferencePrompts
-    h.api.previewReferencePrompts = async () => { throw new Error('reference.profile_stale') }
-    await h.state.profileUpdated(object, [{ ...object.profiles[0], revision: 2 }])
+    h.api.previewReferencePrompts = async () => { throw new Error('reference.profile_extraction_failed') }
+    await h.state.retryRow(object, true, true)
     assert.equal(object.ready, false); assert.equal(h.state.ready.value, false)
-    assert.equal(character.request.prompts.identity_face.positive, '保留人物编辑')
+    assert.equal(character.request.prompts.identity_face, '保留人物编辑')
     h.api.previewReferencePrompts = original
-    await h.state.retryRow(object)
+    await h.state.retryRow(object, true, true)
     assert.equal(h.state.ready.value, true)
     await h.state.submit()
-    assert.ok(h.batches[0].items.every(item => item.visual_profile_refs.length === 1))
+    assert.equal(h.batches.length, 1)
   } finally { h.close() }
 })
 
@@ -472,26 +478,27 @@ test('逐条重生成只请求目标用途和尺寸，保留同对象其它手�
   try {
     h.state.form.keys.character = ['character:11']; await h.state.prepare()
     const row = h.state.rows.value[0]
-    row.request.prompts.identity_full_body.positive = '保留全身编辑'
+    row.request.prompts.identity_full_body = '保留全身编辑'
     await h.state.retryPrompt(row, 'identity_face')
     const last = h.previews.at(-1).request
     assert.deepEqual(last.roles, ['identity_face'])
     assert.deepEqual(last.sizes, { identity_face: { width: 768, height: 768 } })
     assert.equal(last.outfit_variant_id, 51)
-    assert.equal(row.request.prompts.identity_full_body.positive, '保留全身编辑')
+    assert.equal(last.refresh_prompts, true)
+    assert.equal(row.request.prompts.identity_full_body, '保留全身编辑')
     assert.equal(h.confirmation.calls.length, 0)
     assert.equal(h.state.ready.value, true)
-    row.request.prompts.identity_face.positive = '手改脸部'
+    row.request.prompts.identity_face = '手改脸部'
     h.confirmation.allow = false
     const count = h.previews.length
     await h.state.retryPrompt(row, 'identity_face')
     assert.equal(h.previews.length, count)
-    assert.equal(row.request.prompts.identity_face.positive, '手改脸部')
+    assert.equal(row.request.prompts.identity_face, '手改脸部')
     assert.equal(h.confirmation.calls.length, 1)
     h.confirmation.allow = true
     await h.state.retryPrompt(row, 'identity_face')
-    assert.equal(row.request.prompts.identity_face.positive, 'character-identity_face')
-    assert.equal(row.request.prompts.identity_full_body.positive, '保留全身编辑')
+    assert.equal(row.request.prompts.identity_face, 'character-identity_face')
+    assert.equal(row.request.prompts.identity_full_body, '保留全身编辑')
   } finally { h.close() }
 })
 
@@ -504,7 +511,7 @@ test('单用途失败保留上次文字并阻止提交，成功重试恢复就�
     await h.state.retryPrompt(row, 'identity_face')
     assert.equal(row.states.identity_face.status, 'failed')
     assert.equal(row.states.identity_full_body.status, 'ready')
-    assert.equal(row.request.prompts.identity_face.positive, 'character-identity_face')
+    assert.equal(row.request.prompts.identity_face, 'character-identity_face')
     assert.equal(h.state.ready.value, false)
     let finish
     const wait = new Promise(resolve => { finish = resolve })
@@ -522,28 +529,7 @@ test('单用途失败保留上次文字并阻止提交，成功重试恢复就�
   } finally { h.close() }
 })
 
-test('局部重生成发现摘要修订变化时标记其它用途过期，保留编辑直到逐条修复', async () => {
-  const h = harness()
-  try {
-    h.state.form.keys.character = ['character:11']; await h.state.prepare()
-    const row = h.state.rows.value[0], original = h.api.previewReferencePrompts
-    row.request.prompts.identity_full_body.positive = '保留旧修订手改内容'
-    h.api.previewReferencePrompts = async (id, request) => {
-      const result = await original(id, request); result.visual_profiles[0].revision = 2; return result
-    }
-    await h.state.retryPrompt(row, 'identity_face')
-    assert.equal(row.states.identity_full_body.status, 'failed')
-    assert.equal(row.states.identity_full_body.error, 'referenceLibrary.batch.profileChanged')
-    assert.equal(row.request.prompts.identity_full_body.positive, '保留旧修订手改内容')
-    assert.equal(h.state.ready.value, false)
-    await h.state.retryPrompt(row, 'identity_full_body')
-    assert.equal(h.confirmation.calls.length, 1)
-    assert.equal(h.state.ready.value, true)
-    assert.equal(row.request.visual_profile_refs[0].revision, 2)
-  } finally { h.close() }
-})
-
-test('后续对象仍在准备时，前面已完成的用途可以单独重生成和修改摘要', async () => {
+test('后续对象仍在准备时，前面已完成的用途可以单独重生成', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']; h.state.form.keys.prop = ['prop:22']
@@ -560,10 +546,6 @@ test('后续对象仍在准备时，前面已完成的用途可以单独重生�
     assert.equal(row.ready, true); assert.equal(h.state.preparing.value, true)
     await h.state.retryPrompt(row, 'identity_face')
     assert.equal(h.previews.filter(item => item.request.entity_type === 'character').length, 2)
-    row.busy = true
-    await h.state.profileUpdated(row, row.profiles)
-    assert.equal(h.previews.filter(item => item.request.entity_type === 'character').length, 3)
-    row.busy = false
     finish(); await prepare
     assert.equal(h.state.ready.value, true)
   } finally { h.close() }
@@ -641,13 +623,12 @@ test('预览缺少某一用途时仅该 Prompt 失败，可逐条补齐后提交
   } finally { h.close() }
 })
 
-test('关闭后迟到的摘要保存事件不能再发起 Prompt 生成，重复关闭不重复通知', async () => {
+test('关闭后迟到的事件不能再发起 Prompt 生成，重复关闭不重复通知', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']; await h.state.prepare()
     const row = h.state.rows.value[0], count = h.previews.length
     h.state.close(); h.state.close()
-    await h.state.profileUpdated(row, [{ ...row.profiles[0], revision: 2 }])
     await h.state.retryPrompt(row, 'identity_face')
     await h.state.retryRow(row)
     await h.state.prepare()
@@ -698,7 +679,7 @@ test('图片阶段只读取本批次同项目任务更新，成功失败暂停�
       { ...character, status: 'succeeded', progress: { total: 4, completed: 4, failed: 0 } },
       { ...prop, status: 'failed', progress: { total: 2, completed: 1, failed: 1 } },
     ]
-    assert.deepEqual(h.state.generationProgress.value, { total: 6, completed: 5, failed: 1, percentage: 100 })
+    assert.deepEqual(h.state.generationProgress.value, { total: 6, completed: 5, failed: 1, percentage: 83 })
     assert.equal(h.state.generationComplete.value, false); assert.equal(h.state.generationAttention.value, true)
     h.props.taskUpdates[1] = { ...prop, status: 'suspended', progress: { total: 2, completed: 1, failed: 0 } }
     assert.equal(h.state.generationAttention.value, true)
@@ -736,7 +717,7 @@ test('五个对象并行准备，乱序完成立即补位，失败不阻塞其�
     gates.get(103).resolve(); await flushPromises()
     assert.deepEqual(started, [100, 101, 102, 103, 104, 105])
     const edited = h.state.rows.value[3]
-    edited.request.prompts.identity_face.positive = '保留并行准备期间的编辑'
+    edited.request.prompts.identity_face = '保留并行准备期间的编辑'
     gates.get(101).reject(new Error('single failure')); await flushPromises()
     assert.equal(started.at(-1), 106)
     assert.equal(h.state.progress.value.failed, 2)
@@ -753,7 +734,7 @@ test('五个对象并行准备，乱序完成立即补位，失败不阻塞其�
     h.api.previewReferencePrompts = original
     await h.state.retryRow(h.state.rows.value[1])
     assert.equal(h.state.ready.value, true)
-    assert.equal(edited.request.prompts.identity_face.positive, '保留并行准备期间的编辑')
+    assert.equal(edited.request.prompts.identity_face, '保留并行准备期间的编辑')
     assert.equal(h.previews.length, 8)
   } finally { h.close() }
 })
@@ -818,7 +799,7 @@ test('后台批处理暂停或中断时仅标记未完成项失败，已成功�
             seq: 1,
             data: { kind: 'item', project_id: projectId, index: 0, status: 'succeeded', preview: preview0, completed: 1, failed: 0, total: 2 },
           }, job)
-          h.state.rows.value[0].request.prompts.identity_face.positive = '保留成功内容的人工修改'
+          h.state.rows.value[0].request.prompts.identity_face = '保留成功内容的人工修改'
           const terminal = { ...job, status: 'suspended', error_code: 'job.interrupted' }
           h.emitToSubscriber(job.id, { type: 'done', seq: 2, data: terminal }, terminal)
         },
@@ -833,29 +814,27 @@ test('后台批处理暂停或中断时仅标记未完成项失败，已成功�
     assert.equal(h.state.ready.value, false)
     await h.state.retryRow(h.state.rows.value[1])
     assert.equal(h.state.ready.value, true)
-    assert.equal(h.state.rows.value[0].request.prompts.identity_face.positive, '保留成功内容的人工修改')
+    assert.equal(h.state.rows.value[0].request.prompts.identity_face, '保留成功内容的人工修改')
   } finally { h.close() }
 })
 
-test('返回选择和 Prompt 保留输入、手改文字、摘要编辑状态和选中视角，不再请求模型', async () => {
+test('返回选择和 Prompt 保留输入、手改文字和选中视角，不再请求模型', async () => {
   const h = harness()
   try {
     h.state.form.keys.character = ['character:11']; await h.state.prepare()
     const row = h.state.rows.value[0]
-    row.request.prompts.identity_face.positive = '手改脸部'
-    row.request.prompts.identity_face.negative = '手改排除'
-    row.activeTab = 'character:11:identity_full_body'; row.dirty = true
+    row.request.prompts.identity_face = '手改脸部'
+    h.state.form.negativePrompt = '手改排除'
+    row.activeTab = 'character:11:identity_full_body'
     await h.state.back()
     assert.equal(h.state.stage.value, 0)
-    assert.equal(h.state.selectionLocked.value, true)
     assert.deepEqual(h.state.form.keys.character, ['character:11'])
     assert.deepEqual(h.state.selections['character:11'].outfitIds, [51])
     await h.state.goToStage(1)
     assert.equal(h.state.rows.value[0], row)
-    assert.equal(row.request.prompts.identity_face.positive, '手改脸部')
-    assert.equal(row.request.prompts.identity_face.negative, '手改排除')
+    assert.equal(row.request.prompts.identity_face, '手改脸部')
+    assert.equal(h.state.form.negativePrompt, '手改排除')
     assert.equal(row.activeTab, 'character:11:identity_full_body')
-    assert.equal(row.dirty, true)
     assert.equal(h.promptBatches.length, 1); assert.equal(h.confirmation.calls.length, 0)
   } finally { h.close() }
 })
@@ -866,7 +845,7 @@ test('修改对象选择只准备新增对象，取消勾选再选回恢复其�
     h.state.form.keys.character = ['character:11']; h.state.form.keys.prop = ['prop:22']
     await h.state.prepare()
     const prop = h.state.rows.value[1]
-    prop.request.prompts.prop_reference.positive = '记住物品修改'
+    prop.request.prompts.prop_reference = '记住物品修改'
     await h.state.back(); h.state.form.keys.prop = []; await h.state.prepare()
     assert.equal(h.promptBatches.length, 1)
     await h.state.back(); h.state.form.keys.prop = ['prop:22']; h.state.form.keys.scene = ['scene:21']
@@ -875,7 +854,7 @@ test('修改对象选择只准备新增对象，取消勾选再选回恢复其�
     assert.equal(h.promptBatches[1].items.length, 1)
     assert.equal(h.promptBatches[1].items[0].entity_type, 'scene')
     assert.equal(h.state.rows.value[2], prop)
-    assert.equal(prop.request.prompts.prop_reference.positive, '记住物品修改')
+    assert.equal(prop.request.prompts.prop_reference, '记住物品修改')
     assert.equal(h.state.ready.value, true)
   } finally { h.close() }
 })
@@ -885,7 +864,7 @@ test('调整数量和尺寸保留手改 Prompt，切换服装方案后可恢复�
   try {
     h.state.form.keys.character = ['character:11']; await h.state.prepare()
     const original = h.state.rows.value[0]
-    original.request.prompts.identity_face.positive = '原方案脸部编辑'
+    original.request.prompts.identity_face = '原方案脸部编辑'
     await h.state.back(); h.state.form.candidateCount = 3
     h.state.form.sizes.identity_full_body = { width: 640, height: 960 }
     await h.state.prepare()
@@ -898,7 +877,7 @@ test('调整数量和尺寸保留手改 Prompt，切换服装方案后可恢复�
     assert.notEqual(h.state.rows.value[0], original)
     await h.state.back(); h.state.selections['character:11'].outfitIds = [51]; await h.state.prepare()
     assert.equal(h.state.rows.value[0], original)
-    assert.equal(original.request.prompts.identity_face.positive, '原方案脸部编辑')
+    assert.equal(original.request.prompts.identity_face, '原方案脸部编辑')
     assert.equal(h.promptBatches.length, 2)
   } finally { h.close() }
 })
@@ -908,7 +887,7 @@ test('图片阶段回退保留实时进度，修改后显式新建批次，原�
   try {
     h.state.form.keys.character = ['character:11']; await h.state.prepare(); await h.state.submit()
     const first = h.state.createdTasks.value[0]
-    const frozen = first.prompts.identity_face.positive
+    const frozen = first.prompts.identity_face
     await h.state.goToStage(1)
     assert.equal(h.state.ready.value, false)
     await h.state.submit(); assert.equal(h.batches.length, 1)
@@ -916,14 +895,14 @@ test('图片阶段回退保留实时进度，修改后显式新建批次，原�
     await h.state.back(); await h.state.goToStage(2)
     assert.equal(h.state.generationProgress.value.completed, 1)
     await h.state.goToStage(1)
-    h.state.rows.value[0].request.prompts.identity_face.positive = '第二批修改'
+    h.state.rows.value[0].request.prompts.identity_face = '第二批修改'
     assert.equal(h.state.ready.value, true)
-    assert.equal(first.prompts.identity_face.positive, frozen)
+    assert.equal(first.prompts.identity_face, frozen)
     await h.state.submit()
     assert.equal(h.batches.length, 2)
     assert.equal(h.state.createdTasks.value.length, 2)
-    assert.equal(first.prompts.identity_face.positive, frozen)
-    assert.equal(h.state.createdTasks.value[1].prompts.identity_face.positive, '第二批修改')
+    assert.equal(first.prompts.identity_face, frozen)
+    assert.equal(h.state.createdTasks.value[1].prompts.identity_face, '第二批修改')
     assert.equal(h.promptBatches.length, 1)
     assert.equal(h.state.generationProgress.value.total, 8)
   } finally { h.close() }

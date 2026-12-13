@@ -142,7 +142,7 @@ async def test_incomplete_context_is_never_truncated_and_passed(kind):
 @pytest.mark.asyncio
 async def test_no_people_and_manual_rebound_scene_use_actual_bindings():
     context = pages_context(1)
-    context["pages"][0].update(character_keys=[], characters="无", clothing="无", character_action="无", dialogue="无")
+    context["pages"][0].update(character_keys=[], visual_description="空书房木桌与铜钥匙", temporary_state="", dialogue="无")
     context["pages"][0]["scene_key"] = "rebound"
     context["section_scenes"].append({**context["section_scenes"][0], "scene_key": "rebound", "name": "人工绑定的走廊"})
     decision = Decision()

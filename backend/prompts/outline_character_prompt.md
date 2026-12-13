@@ -16,7 +16,7 @@
 - classification_reason 简要说明分类依据。只有 kind=character 才填写 character，其余类别的 character 必须是 null。
 - character 内的 name 必须与候选 name 相同，合法角色的 character_key 必须唯一。
 - 早期大纲可以没有角色，entities 可以为空；只有道具、场景或抽象设定时不要硬凑角色。
-- 角色基准设定只保存不怎么会改变的内容：名称、身份、背景、固定样貌、禁止改写项。
+- 角色基准设定只保存不怎么会改变的内容：名称、身份、背景、固定样貌。
 - 发型、服装、配件、色彩也需要设定，但只能作为默认值；后续脚本分段可以按剧情覆盖。
 - 不要把临时造型、某一幕的表情、短暂受伤、湿衣服、换装等内容写成永久设定。
 - 不适用的默认发型、服装、配件填写空字符串，不要编造人类造型，也不要用“不适用”伪装一个非角色条目。
@@ -27,5 +27,4 @@
 - role：角色身份、叙事功能或关系。
 - background：角色背景设定。
 - appearance：固定样貌，例如年龄感、体型、五官、气质、不可变识别特征。
-- negative_constraints：禁止改写、禁止混淆或禁止出现的内容。
 - default_hairstyle / default_clothing / default_accessories / default_color_palette：默认造型，只作为脚本阶段的默认参考。

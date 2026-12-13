@@ -25,7 +25,6 @@ export type ProjectCharacter = {
   role: string
   background: string
   appearance: string
-  negative_constraints: string
   default_hairstyle: string
   default_clothing: string
   default_accessories: string
@@ -43,7 +42,6 @@ export type CreateProjectCharacterPayload = {
   role?: string
   background?: string
   appearance: string
-  negative_constraints?: string
   default_hairstyle?: string
   default_clothing?: string
   default_accessories?: string
@@ -56,7 +54,6 @@ export type UpdateProjectCharacterPayload = {
   role?: string
   background?: string
   appearance?: string
-  negative_constraints?: string
   default_hairstyle?: string
   default_clothing?: string
   default_accessories?: string
@@ -71,7 +68,6 @@ export type ExtractedCharacterPayload = {
   role: string
   background: string
   appearance: string
-  negative_constraints: string
   default_hairstyle: string
   default_clothing: string
   default_accessories: string
@@ -113,7 +109,6 @@ export type CharacterMergeDecisionItem = {
   role: string
   background: string
   appearance: string
-  negative_constraints: string
   default_hairstyle: string
   default_clothing: string
   default_accessories: string

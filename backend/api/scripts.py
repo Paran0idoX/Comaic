@@ -392,12 +392,9 @@ def update_page_script(
     try:
         page = service.update_manual_page_script(
             page_id=page_id,
-            summary=request.summary,
-            characters=request.characters,
-            clothing=request.clothing,
-            scene=request.scene,
+            visual_description=request.visual_description,
             composition=request.composition,
-            character_action=request.character_action,
+            temporary_state=request.temporary_state,
             dialogue=request.dialogue,
             **request.model_dump(
                 exclude_unset=True,

@@ -642,7 +642,7 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
   assert.equal(settingsUi.parseSettingsTab('api'), 'api')
   assert.equal(settingsUi.parseSettingsTab('review-rules'), 'review-rules')
   assert.equal(settingsUi.parseSettingsTab('evaluation'), 'evaluation')
-  assert.equal(settingsUi.parseSettingsTab('general'), 'evaluation')
+  assert.equal(settingsUi.parseSettingsTab('general'), 'api')
   assert.equal(settingsUi.parseSettingsTab('bad'), 'api')
 
   // OpenAI 兼容生图工具缺名称时返回 emptyTool 而非 ComfyUI 的 emptyWorkflow
@@ -794,7 +794,7 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
       listSystemPrompts: async () => [
         { key: 'outline_conversation', content: 'A', default_content: 'A', is_overridden: false, default_files: [] },
         { key: 'script_writer', content: 'B', default_content: 'B', is_overridden: false, default_files: [] },
-        { key: 'reference_visual_extraction', content: 'C', default_content: 'C', is_overridden: false, default_files: ['reference_visual_extraction_prompt.md'] },
+        { key: 'reference_prompt', content: 'C', default_content: 'C', is_overridden: false, default_files: ['reference_prompt.md'] },
       ],
       listLLMConfigs: async () => ({ items: [], active_config_id: null }),
       listModelSystemPrompts: async () => [],
@@ -821,10 +821,10 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
     assert.equal(state.selectedId.value, 'task-outline_conversation')
 
     const writerNode = state.allNodes.value.find((n) => n.id === 'task-script_writer')
-    const referenceNode = state.allNodes.value.find((n) => n.id === 'task-reference_visual_extraction')
-    assert.ok(referenceNode, 'reference_visual_extraction node should appear under reference group')
+    const referenceNode = state.allNodes.value.find((n) => n.id === 'task-reference_prompt')
+    assert.ok(referenceNode, 'reference_prompt node should appear under reference group')
     state.handleCurrentChange(referenceNode)
-    assert.equal(state.selectedId.value, 'task-reference_visual_extraction')
+    assert.equal(state.selectedId.value, 'task-reference_prompt')
     state.handleCurrentChange(writerNode)
     assert.equal(state.selectedId.value, 'task-script_writer')
 
@@ -969,6 +969,7 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     '@/components/layout/ReturnToWorkspaceBar.vue': {},
     '@/components/settings/ImageToolManager.vue': {},
     '@/components/settings/JevSettingsCard.vue': {},
+    '@/components/settings/NegativePromptPresetManager.vue': {},
     '@/components/settings/ScriptReviewRuleManager.vue': {},
     '@/components/settings/SystemPromptManager.vue': {},
     '@/components/settings/settingsUi': settingsUi,

@@ -574,7 +574,7 @@ class ConsistencyEvaluationService:
         if batch.script_id is None:
             errors.append(
                 self._issue(
-                    "consistency.batch_legacy",
+                    "consistency.script_task_not_found",
                     "Batch has no script identity.",
                 )
             )
@@ -764,12 +764,16 @@ class ConsistencyEvaluationService:
             {
                 "page_id": page.id,
                 "page_no": page.page_no,
-                "summary": page.summary or "",
-                "scene": page.scene or "",
+                "summary": page.visual_description or "",
+                "scene": (
+                    (page.bound_scene.environment_details if page.bound_scene else None)
+                    or (page.planned_scene.environment_details if page.planned_scene else None)
+                    or ""
+                ),
                 "composition": page.composition or "",
                 "description": "\n".join(
                     value
-                    for value in (page.character_action, page.dialogue, page.clothing)
+                    for value in (page.visual_description, page.temporary_state, page.dialogue)
                     if value
                 ),
                 "character_keys": [

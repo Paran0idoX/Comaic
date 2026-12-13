@@ -434,7 +434,6 @@ def test_scene_and_prop_upload_and_generation_preserve_strong_owner_fk(
             project_id=fixture["project"].id,
             name="Round clock hall",
             environment_details="bronze case",
-            negative_constraints="no numerals replaced",
         )
         fk = {"scene_id": owner.id}
     else:
@@ -442,7 +441,6 @@ def test_scene_and_prop_upload_and_generation_preserve_strong_owner_fk(
             project_id=fixture["project"].id,
             name="Round clock",
             description="bronze case",
-            negative_constraints="no numerals replaced",
         )
         fk = {"prop_id": owner.id}
 
@@ -467,7 +465,7 @@ def test_scene_and_prop_upload_and_generation_preserve_strong_owner_fk(
     else:
         assert task.prop_id == owner.id and task.scene_id is None
     assert "bronze case" in task.runs[0].positive_prompt
-    assert "replacement numerals" in task.runs[0].negative_prompt
+    assert task.runs[0].negative_prompt == ""
 
     renderer = FakeRenderer(fail_wait_calls={2})
     monkeypatch.setattr(runtime_module, "backend_for_preset", lambda *args, **kwargs: renderer)
@@ -500,8 +498,7 @@ def test_scene_reference_uses_only_fixed_scene_fields_and_rejects_mismatched_fks
         scene_id=scene.id,
     )
     preview = asyncio.run(fixture["service"].preview_reference_prompts(**selection))
-    assert [item["kind"] for item in preview["visual_profiles"]] == ["scene"]
-    positive = preview["prompts"]["scene_master"]["positive"]
+    positive = preview["prompts"]["scene_master"]
     assert "brick walls" in positive and "steel shelving" in positive
 
     generated = _task(fixture, **selection)
@@ -596,7 +593,7 @@ def test_selected_outfit_and_promotion_validate_same_character_owner(catalog_fix
     fixture["session"].add(outfit)
     fixture["session"].commit()
     selection = _selection(fixture, outfit_variant_id=outfit.id)
-    assert "red coat" in asyncio.run(fixture["service"].preview_reference_prompts(**selection))["prompts"]["identity_side"]["positive"]
+    assert "red coat" in asyncio.run(fixture["service"].preview_reference_prompts(**selection))["prompts"]["identity_side"]
     selection["character_id"] = fixture["unused_character"].id
     with pytest.raises(AppError) as exc:
         asyncio.run(fixture["service"].preview_reference_prompts(**selection))
@@ -675,7 +672,6 @@ def _batch_items(fixture):
                 project_id=fixture["project"].id,
                 name="scene",
                 environment_details="blue",
-                negative_constraints="no collage",
             )
             selection = {"project_id": fixture["project"].id, "entity_type": kind, "scene_id": scene.id,
                 "tool_preset_id": fixture["tool"].id, "roles": roles, "source_mode": ReferenceSourceMode.NONE}
@@ -684,7 +680,6 @@ def _batch_items(fixture):
                 project_id=fixture["project"].id,
                 name="prop",
                 description="blue",
-                negative_constraints="no collage",
             )
             selection = {"project_id": fixture["project"].id, "entity_type": kind, "prop_id": prop.id,
                 "tool_preset_id": fixture["tool"].id, "roles": roles, "source_mode": ReferenceSourceMode.NONE}
@@ -779,7 +774,7 @@ def test_reference_batch_rolls_back_earlier_tasks_when_later_input_is_invalid(ca
     from backend.models.comic import ReferenceGenerationTask, ReferenceGenerationRun
     fixture = catalog_fixture
     items = _batch_items(fixture)
-    items[-1]["prompts"]["prop_reference"]["positive"] = ""
+    items[-1]["prompts"]["prop_reference"] = ""
     with pytest.raises(AppError, match="reference.prompts_invalid"):
         fixture["service"].create_reference_tasks(project_id=fixture["project"].id, items=items)
     assert fixture["session"].scalar(select(func.count()).select_from(ReferenceGenerationTask)) == 0

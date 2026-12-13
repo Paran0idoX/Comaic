@@ -61,15 +61,12 @@ def _visible_character_page(**changes):
             "atmosphere": "quiet",
         },
         "character_keys": ["lin_cheng"],
-        "summary": "林澄进入旧书店。",
-        "characters": (
-            "林澄，26岁东亚女性，送件人，安静克制，进门时神情专注，脸颊与短发带轻微雨气；"
-            "陈砚，55岁东亚男性，旧书店主人，高瘦，沉稳，从书架前转身，投来询问的目光。"
+        "visual_description": (
+            "林澄进入旧书店，神情专注，脸颊与短发带轻微雨气；"
+            "陈砚从书架前转身投来询问目光，两人目光相接。"
         ),
-        "clothing": "两人保持当前服装。",
-        "scene": "旧书店。",
         "composition": "右侧为敞开的门与进入的林澄，左侧为书架前的陈砚。",
-        "character_action": "两人目光相接。",
+        "temporary_state": "林澄脸颊与短发带轻微雨气",
         "dialogue": "无",
         **changes,
     }
@@ -146,7 +143,7 @@ def test_characters_mentioning_unlisted_name_does_not_fail_regex_check() -> None
     ScriptWritingService._validate_page_visual_references(
         pages=[
             _visible_character_page(
-                characters="苏晚站在玄关，与陈砚隔着一堵薄墙。",
+                visual_description="苏晚站在玄关，与陈砚隔着一堵薄墙。",
                 character_keys=["lin_cheng"],
             )
         ],
@@ -244,7 +241,7 @@ def test_visual_reference_feedback_lists_allowed_scene_keys() -> None:
                     "scene_key": "hidden_office",
                     "scene_conditions": {"time_of_day": "day"},
                     "character_keys": ["lin_lan"],
-                    "characters": "林岚",
+                    "visual_description": "林岚站在门口",
                 }
             ],
             visual_context={
@@ -353,12 +350,9 @@ async def test_single_page_writing_after_plan_saves_supervisor_passed_status(
         },
         "scene_key": "single_scene",
         "character_keys": ["hero"],
-        "summary": "summary",
-        "characters": "Hero",
-        "clothing": "coat",
-        "scene": "room",
+        "visual_description": "Hero stands in the room wearing a coat.",
         "composition": "medium shot",
-        "character_action": "stands",
+        "temporary_state": "",
         "dialogue": "none",
     }
 
@@ -415,4 +409,4 @@ async def test_single_page_writing_after_plan_saves_supervisor_passed_status(
     assert pages_by_no[3].script_review_status == PageScriptReviewStatus.PASSED
     for other_no in (1, 2, 4, 5):
         assert pages_by_no[other_no].status == ComicPageStatus.PLANNED
-        assert pages_by_no[other_no].summary is None
+        assert pages_by_no[other_no].visual_description is None

@@ -34,10 +34,7 @@ type EditableSection = {
         | 'current_hairstyle'
         | 'current_clothing'
         | 'current_accessories'
-        | 'current_state'
-        | 'emotion'
         | 'temporary_changes'
-        | 'negative_constraints'
       >
     > & {
       id: number | null
@@ -98,7 +95,6 @@ const quickSceneForm = reactive({
   location_type: '',
   environment_details: '',
   color_palette: '',
-  negative_constraints: '',
 })
 
 const mapSectionToDraft = (sec: ScriptSection): EditableSection => {
@@ -130,10 +126,7 @@ const mapSectionToDraft = (sec: ScriptSection): EditableSection => {
       current_hairstyle: c.current_hairstyle,
       current_clothing: c.current_clothing,
       current_accessories: c.current_accessories,
-      current_state: c.current_state,
-      emotion: c.emotion,
       temporary_changes: c.temporary_changes,
-      negative_constraints: c.negative_constraints,
     })),
     page_plans: pagePlans,
   }
@@ -234,10 +227,7 @@ const addCharacterToSection = (section: EditableSection, characterId: number) =>
     current_hairstyle: base?.default_hairstyle ?? '',
     current_clothing: base?.default_clothing ?? '',
     current_accessories: base?.default_accessories ?? '',
-    current_state: '',
-    emotion: '',
     temporary_changes: '',
-    negative_constraints: base?.negative_constraints ?? '',
   })
   markDirty()
 }
@@ -308,10 +298,7 @@ const handleSavePlan = () => {
       current_hairstyle: c.current_hairstyle.trim(),
       current_clothing: c.current_clothing.trim(),
       current_accessories: c.current_accessories.trim(),
-      current_state: c.current_state.trim(),
-      emotion: c.emotion.trim(),
       temporary_changes: c.temporary_changes.trim(),
-      negative_constraints: c.negative_constraints.trim(),
     })),
     page_plans: sec.page_plans.map((p) => ({
       page_no: p.page_no,
@@ -331,7 +318,6 @@ const openQuickSceneDialog = () => {
   quickSceneForm.location_type = ''
   quickSceneForm.environment_details = ''
   quickSceneForm.color_palette = ''
-  quickSceneForm.negative_constraints = ''
   quickSceneVisible.value = true
 }
 
@@ -342,7 +328,6 @@ const submitQuickScene = () => {
     location_type: quickSceneForm.location_type.trim(),
     environment_details: quickSceneForm.environment_details.trim(),
     color_palette: quickSceneForm.color_palette.trim(),
-    negative_constraints: quickSceneForm.negative_constraints.trim(),
   })
   quickSceneVisible.value = false
 }
@@ -660,20 +645,6 @@ const submitQuickScene = () => {
                   @input="markDirty"
                 />
                 <el-input
-                  v-model="char.current_state"
-                  size="small"
-                  :disabled="isLocked"
-                  :placeholder="t('scripts.bindings.attributes.current_state')"
-                  @input="markDirty"
-                />
-                <el-input
-                  v-model="char.emotion"
-                  size="small"
-                  :disabled="isLocked"
-                  :placeholder="t('scripts.bindings.attributes.emotion')"
-                  @input="markDirty"
-                />
-                <el-input
                   v-model="char.temporary_changes"
                   size="small"
                   :disabled="isLocked"
@@ -743,9 +714,6 @@ const submitQuickScene = () => {
         </el-form-item>
         <el-form-item :label="t('scripts.bindings.attributes.color_palette')">
           <el-input v-model="quickSceneForm.color_palette" />
-        </el-form-item>
-        <el-form-item :label="t('visualSettings.details.negativeConstraints')">
-          <el-input v-model="quickSceneForm.negative_constraints" />
         </el-form-item>
       </el-form>
       <template #footer>

@@ -123,7 +123,6 @@ class VisualSettingsService:
                 summary.skipped_characters += 1
                 continue
 
-            negative_constraints = self._first_text(character.negative_constraints)
             outfit_content = {
                 "garment_components": self._text_list(clothing),
                 "layer_order": [],
@@ -132,7 +131,6 @@ class VisualSettingsService:
                 "patterns": [],
                 "accessories": self._text_list(accessories),
                 "trigger_tokens": [],
-                "negative_constraints": negative_constraints,
             }
             digest = hashlib.sha256(
                 canonical_json(outfit_content).encode("utf-8")
@@ -168,7 +166,6 @@ class VisualSettingsService:
                     patterns=outfit_content["patterns"],
                     accessories=outfit_content["accessories"],
                     trigger_tokens=outfit_content["trigger_tokens"],
-                    negative_constraints=negative_constraints,
                     status=ApprovalStatus.DRAFT,
                     commit=False,
                 )
@@ -232,7 +229,6 @@ class VisualSettingsService:
         landmarks: list[Any] | None = None,
         spatial_relations: dict[str, Any] | None = None,
         camera_presets: list[Any] | None = None,
-        negative_constraints: str = "",
         status: ApprovalStatus = ApprovalStatus.DRAFT,
     ) -> ProjectScene:
         self._require_project(project_id)
@@ -256,7 +252,6 @@ class VisualSettingsService:
             landmarks=list(landmarks or []),
             spatial_relations=dict(spatial_relations or {}),
             camera_presets=list(camera_presets or []),
-            negative_constraints=negative_constraints.strip(),
             source=EntitySource.MANUAL,
             status=status,
         )
@@ -272,7 +267,6 @@ class VisualSettingsService:
         landmarks: list[Any] | None = None,
         spatial_relations: dict[str, Any] | None = None,
         camera_presets: list[Any] | None = None,
-        negative_constraints: str | None = None,
     ) -> ProjectScene:
         scene = self.repository.get_scene(scene_id)
         if scene is None or scene.status == ApprovalStatus.DELETED:
@@ -292,8 +286,6 @@ class VisualSettingsService:
             values["spatial_relations"] = dict(spatial_relations)
         if camera_presets is not None:
             values["camera_presets"] = list(camera_presets)
-        if negative_constraints is not None:
-            values["negative_constraints"] = negative_constraints.strip()
         if not values:
             return scene
         return self.repository.update_scene(scene_id, values=values)
@@ -336,7 +328,6 @@ class VisualSettingsService:
         name: str,
         prop_key: str | None = None,
         description: str = "",
-        negative_constraints: str = "",
         status: ApprovalStatus = ApprovalStatus.DRAFT,
     ) -> ProjectProp:
         self._require_project(project_id)
@@ -355,7 +346,6 @@ class VisualSettingsService:
             prop_key=normalized_key,
             name=normalized_name,
             description=description.strip(),
-            negative_constraints=negative_constraints.strip(),
             status=status,
         )
 
@@ -365,7 +355,6 @@ class VisualSettingsService:
         prop_id: int,
         name: str | None = None,
         description: str | None = None,
-        negative_constraints: str | None = None,
     ) -> ProjectProp:
         prop = self.repository.get_prop(prop_id)
         if prop is None or prop.status == ApprovalStatus.DELETED:
@@ -375,8 +364,6 @@ class VisualSettingsService:
             values["name"] = self._required(name, "Prop name")
         if description is not None:
             values["description"] = description.strip()
-        if negative_constraints is not None:
-            values["negative_constraints"] = negative_constraints.strip()
         if not values:
             return prop
         return self.repository.update_prop(prop_id, values=values)
@@ -424,7 +411,6 @@ class VisualSettingsService:
         patterns: list[Any] | None = None,
         accessories: list[Any] | None = None,
         trigger_tokens: list[Any] | None = None,
-        negative_constraints: str = "",
         apply_to: dict[str, Any] | None = None,
     ) -> OutfitVariant:
         """追加造型版本；传入 apply_to 时原子确认并绑定到目标分段角色。"""
@@ -468,7 +454,6 @@ class VisualSettingsService:
             patterns=list(patterns or []),
             accessories=list(accessories or []),
             trigger_tokens=list(trigger_tokens or []),
-            negative_constraints=negative_constraints.strip(),
             status=ApprovalStatus.DRAFT,
         )
 

@@ -199,7 +199,7 @@ def update_image_spec(
     request: Request,
     session: Session = Depends(get_session),
 ) -> ImageSpecResponse:
-    """人工编辑单页 ImageSpec 的正向/负向提示词与参考图顺序，保存为 manual 版本。"""
+    """人工编辑单页 ImageSpec 的正向提示词与参考图顺序，保存为 manual 版本。"""
 
     service = ImageSpecService(ImageSpecRepository(session))
     try:

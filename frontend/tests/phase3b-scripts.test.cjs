@@ -85,8 +85,8 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
       rule_id: 'single_moment',
       rule_name: '单一瞬间',
       reason: '动作链',
-      source_path: '/pages/2/character_action',
-      target_field: 'character_action',
+      source_path: '/pages/2/visual_description',
+      target_field: 'visual_description',
       quote: '起身推门',
       revision_suggestions: ['保留单一动作'],
     },
@@ -127,7 +127,7 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
       revision_suggestions: ['补充钥匙线索'],
     },
   ])
-  assert.equal(grouped.byField.character_action?.length, 1)
+  assert.equal(grouped.byField.visual_description?.length, 1)
   assert.equal(grouped.byField['scene_conditions.weather']?.length, 1)
   assert.equal(grouped.byField.section_character_ids?.length, 1)
   assert.equal(grouped.byField.scene_id?.length, 1)
@@ -139,12 +139,9 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
     scene_id: 301,
     section_character_ids: [1, 2],
     scene_conditions: { time_of_day: '清晨', weather: '薄雾', lighting: '', atmosphere: '' },
-    summary: '摘要',
-    characters: '林夏',
-    clothing: '工装',
-    scene: '维修店',
+    visual_description: '林夏身穿工装在维修店俯身倾听',
     composition: '中景',
-    character_action: '俯身倾听',
+    temporary_state: '',
     dialogue: '',
   }
   const reordered = {
@@ -266,12 +263,9 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
     scene_id: 301,
     section_character_ids: [401],
     scene_conditions: { time_of_day: '清晨', weather: '薄雾', lighting: '暖灯', atmosphere: '' },
-    summary: '原摘要',
-    characters: '林夏',
-    clothing: '工装',
-    scene: '维修店',
+    visual_description: '林夏身穿工装在维修店执行原动作',
     composition: '中景',
-    character_action: '原动作',
+    temporary_state: '',
     dialogue: '',
   })
 
@@ -288,8 +282,8 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
           rule_id: 'single_moment',
           rule_name: '单一瞬间',
           reason: '动作链违规',
-          source_path: '/pages/2/character_action',
-          target_field: 'character_action',
+          source_path: '/pages/2/visual_description',
+          target_field: 'visual_description',
           quote: '原动作',
           revision_suggestions: ['改为单一瞬间'],
         },
@@ -312,13 +306,13 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
   )
 
   try {
-    // 刚打开无脏态，字段级批注映射到 character_action
+    // 刚打开无脏态，字段级批注映射到 visual_description
     assert.equal(state.isDirty.value, false)
-    assert.equal(state.annotationsForField('character_action').length, 1)
-    assert.equal(state.annotationsForField('summary').length, 0)
+    assert.equal(state.annotationsForField('visual_description').length, 1)
+    assert.equal(state.annotationsForField('composition').length, 0)
 
     // 修改字段后触发脏态；尝试关闭被 useUnsavedGuard 拦截
-    form.character_action = '只保留检查齿轮的瞬间'
+    form.visual_description = '只保留检查齿轮的瞬间'
     assert.equal(state.isDirty.value, true)
     const blockedClose = await state.requestClose()
     assert.equal(blockedClose, false)
@@ -437,12 +431,9 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
     character_keys: ['hero'],
     character_bindings: [{ id: 401, character_id: 11, character_key: 'hero', name: '林夏', outfit_variant_id: null }],
     scene_conditions: { time_of_day: '清晨', weather: '薄雾', lighting: '暖灯', atmosphere: '' },
-    summary: '第 1 页',
-    characters: '林夏',
-    clothing: '蓝工装',
-    scene: '维修店',
+    visual_description: '林夏穿蓝工装在维修店检查机器',
     composition: '中景',
-    character_action: '检查机器',
+    temporary_state: '',
     dialogue: '无',
     status: 'spec_ready',
     script_source: 'generated',
@@ -457,7 +448,7 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
     ...page1,
     id: 1002,
     page_no: 2,
-    summary: '第 2 页',
+    visual_description: '第 2 页画面描述',
     status: 'script_ready',
     script_source: 'manual',
     script_review_status: 'failed',
@@ -689,7 +680,7 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
     // 4. 编辑已有下游规格的 P01：去除硬编码 '无' 哨兵，保存后提示下游过期
     state.openEditPage(page1)
     assert.equal(state.editorForm.dialogue, '')
-    state.editorForm.summary = '人工更新第 1 页摘要'
+    state.editorForm.visual_description = '人工更新第 1 页画面描述'
     await state.handleSavePageScript()
     assert.equal(savedPagePayloads.length, 1)
     assert.equal(savedPagePayloads[0].pageId, 1001)

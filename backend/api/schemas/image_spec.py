@@ -18,8 +18,8 @@ from backend.models.enums import (
 
 
 class CompileImageSpecsRequest(BaseModel):
+    prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE
     shot_planner_preset_id: int | None = Field(default=None, gt=0)
-    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
     output_language: AIOutputLanguage | None = None
     concurrency: int = Field(default=8, ge=1, le=20)
     resume_existing: bool = True
@@ -30,10 +30,9 @@ class CompileImageSpecsRequest(BaseModel):
 
 
 class UpdateImageSpecRequest(BaseModel):
-    """单页 ImageSpec 人工编辑请求：支持微调正向/负向提示词与自定义参考图顺序。"""
+    """单页 ImageSpec 人工编辑请求：支持微调正向提示词与自定义参考图顺序。"""
 
     positive_prompt: str = Field(min_length=1)
-    negative_prompt: str = ""
     reference_asset_ids: list[Annotated[int, Field(gt=0)]] | None = None
 
 
@@ -56,6 +55,7 @@ class ImageSpecPresetResponse(ImageSpecPresetRequest):
 class ImageSpecCompilationResponse(BaseModel):
     id: int
     script_id: int
+    prompt_type: ImagePromptType
     source_hash: str
     status: str
     total_pages: int
@@ -85,7 +85,6 @@ class ImageSpecResponse(BaseModel):
     source: ImageSpecSource = ImageSpecSource.COMPILED
     spec: dict[str, Any]
     positive_prompt: str
-    negative_prompt: str
     required_capabilities: list[str]
     warnings: list[Any]
     source_hash: str

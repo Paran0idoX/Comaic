@@ -21,7 +21,6 @@ from backend.tests.script_review_mock import assessment_page
 from backend.tests.script_review_acceptance_cases import samples
 from backend.utils.prompt_loader import PromptLoader
 from backend.utils.script_review_rule_loader import default_script_review_rules
-from backend.utils.script_writer_prompt import load_writer_prompt
 
 
 def supervisor(*, trial=False, retries=1):
@@ -66,7 +65,7 @@ async def test_uncertain_does_not_revise_or_claim_confirmed_pass():
     assert review["passed"] is True and review["revision_suggestions"] == [] and review["violated_rule_ids"] == []
     assert review["summary_code"] == "script.review.llm_uncertain"
     check = next(item for item in review["rule_results"] if item["rule_id"] == "core_story")
-    assert check["decision"] == "uncertain" and check["passed"] is True and check["evidence"] == []
+    assert check["decision"] == "uncertain" and "passed" not in check and check["evidence"] == []
 
 
 @pytest.mark.asyncio
@@ -80,7 +79,7 @@ async def test_blocked_evidence_and_feedback_are_derived_only_from_blocked_rules
     assert review["passed"] is False and review["violated_rule_ids"] == ["consistent_state"]
     assert review["revision_suggestions"] == ["按启用规则修正本页"]
     check = next(item for item in review["rule_results"] if item["rule_id"] == "consistent_state")
-    assert check["evidence"][0]["quote"] == context["pages"][0]["character_action"]
+    assert check["evidence"][0]["quote"] == context["pages"][0]["visual_description"]
 
 
 @pytest.mark.parametrize("invalid", ["quote", "path", "escape", "negative_index", "only_context", "readonly",
@@ -89,7 +88,7 @@ async def test_blocked_evidence_and_feedback_are_derived_only_from_blocked_rules
 @pytest.mark.asyncio
 async def test_invalid_outputs_cannot_pass_and_do_not_log_story(invalid, caplog):
     context = review_context()
-    context["pages"][0]["character_action"] = "SYNTHETIC_PRIVATE_STORY: 林澄握钥匙"
+    context["pages"][0]["visual_description"] = "SYNTHETIC_PRIVATE_STORY: 林澄握钥匙"
     agent = supervisor()
     page = assessment_page(context["pages"][0], agent.rules_snapshot, blocked=["single_space"])
     check = page["rule_results"][0]
@@ -98,7 +97,7 @@ async def test_invalid_outputs_cannot_pass_and_do_not_log_story(invalid, caplog)
     if invalid == "escape": check["evidence"][0]["source_path"] = "/pages/1/~9bad"
     if invalid == "negative_index": check["evidence"][0]["source_path"] = "/section_characters/-1/name"
     if invalid == "only_context": check["evidence"] = [{"source_path": "/outline", "quote": context["outline"]}]
-    if invalid == "readonly": check["evidence"][0]["source_path"] = "/readonly_pages/1/character_action"
+    if invalid == "readonly": check["evidence"][0]["source_path"] = "/readonly_pages/1/visual_description"
     if invalid == "missing_rule": page["rule_results"].pop()
     if invalid == "duplicate_rule": page["rule_results"][-1] = deepcopy(check)
     if invalid == "foreign_rule": check["rule_id"] = "not-enabled"
@@ -171,27 +170,22 @@ def test_supervisor_config_and_injected_model_isolated_without_mutation():
     assert agent.llm.global_system_prompt == "" and original.global_system_prompt == "creative prompt"
 
 
-def test_writer_preserves_custom_text_and_removes_only_exact_known_segments(monkeypatch):
-    legacy = json.loads(PromptLoader.load("script_writer_legacy_rules.json"))
-    exact = next(line for line in legacy if "若固定配件" in line)
-    custom = "用户自定义创作偏好\r\n" + exact + "\r\n" + exact + "（用户改写）\r\n"
+def test_writer_uses_system_prompt_directly(monkeypatch):
+    custom = "用户自定义创作偏好\r\n保留所有自定义句段\r\n"
     monkeypatch.setattr(PromptLoader, "load_system", lambda name: custom)
-    actual = load_writer_prompt("script_writer_prompt.md")
-    assert actual == "用户自定义创作偏好\r\n" + exact + "（用户改写）\r\n"
-    assert load_writer_prompt("custom_writer_prompt.md") == custom
     monkeypatch.setattr("backend.agents.page_script_writer_agent.create_structured_agent", lambda **kw: object())
     disabled = replace(default_script_review_rules(), rules=tuple(rule.model_copy(update={"enabled": False})
                                                                for rule in default_script_review_rules().rules))
     agent = PageScriptWriterAgent(llm=object(), rules_snapshot=disabled)
-    assert "用户自定义创作偏好" in agent.prompt and exact + "\r\n" not in agent.prompt
+    assert agent.prompt.startswith(custom)
 
 
 def test_missing_narrative_reference_not_rendered_as_none_and_schema_neutral():
     context = review_context()
     text = format_section_characters(context["section_characters"])
-    assert "分段基础配件" in text and "剧情参考临时变化：未提供" in text
+    assert "分段基础配件" in text and "剧情参考临时变化与情绪：未提供" in text
     context["section_characters"][0]["temporary_changes"] = "无"
-    assert "剧情参考临时变化：无" in format_section_characters(context["section_characters"])
+    assert "剧情参考临时变化与情绪：无" in format_section_characters(context["section_characters"])
     fields = PageScriptItem.model_json_schema()["properties"]
     assert all("不能包含先后动作" not in value.get("description", "") for value in fields.values())
 

@@ -53,7 +53,6 @@ const toDraftPayload = (item: CharacterExtractionDiffItem): CharacterMergeDecisi
     role: source?.role ?? '',
     background: source?.background ?? '',
     appearance: source?.appearance ?? '',
-    negative_constraints: source?.negative_constraints ?? '',
     default_hairstyle: source?.default_hairstyle ?? '',
     default_clothing: source?.default_clothing ?? '',
     default_accessories: source?.default_accessories ?? '',
@@ -115,7 +114,6 @@ const useExtractedValues = (item: EditableDraftItem) => {
     role: item.extracted.role,
     background: item.extracted.background,
     appearance: item.extracted.appearance,
-    negative_constraints: item.extracted.negative_constraints,
     default_hairstyle: item.extracted.default_hairstyle,
     default_clothing: item.extracted.default_clothing,
     default_accessories: item.extracted.default_accessories,
@@ -131,7 +129,6 @@ const useCurrentValues = (item: EditableDraftItem) => {
     role: item.current.role,
     background: item.current.background,
     appearance: item.current.appearance,
-    negative_constraints: item.current.negative_constraints,
     default_hairstyle: item.current.default_hairstyle,
     default_clothing: item.current.default_clothing,
     default_accessories: item.current.default_accessories,
@@ -305,10 +302,6 @@ const handleDiscard = () => {
                   <el-input v-model="item.draft.default_color_palette" size="small" />
                 </label>
               </div>
-              <label class="diff-editor__field">
-                <span>{{ t('visualSettings.details.negativeConstraints') }}</span>
-                <el-input v-model="item.draft.negative_constraints" size="small" />
-              </label>
             </div>
           </template>
         </article>

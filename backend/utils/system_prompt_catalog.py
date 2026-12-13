@@ -6,7 +6,7 @@ from backend.models.enums import LLMProvider, SystemPromptKey
 SYSTEM_PROMPT_FILES = {
     key: f"{key.value}_prompt.md" for key in SystemPromptKey
 }
-SYSTEM_PROMPT_FILES[SystemPromptKey.SHOT_LANGUAGE] = "image_spec_language_prompt.md"
+SYSTEM_PROMPT_FILES[SystemPromptKey.REFERENCE_PROMPT] = "reference_prompt_generation_prompt.md"
 
 
 def model_prompt_overrides(config) -> dict[str, str]:

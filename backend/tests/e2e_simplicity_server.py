@@ -81,17 +81,19 @@ ORIGINAL_TOOL = {}
 
 
 class E2EPlanner(BatchShotPlanner):
-    async def translate_prompt_components(self, components, language):
-        from backend.tests.test_prompt_language import TRANSLATIONS
-        return dict(TRANSLATIONS[language])
-
     async def plan(self, *, page, **kwargs):
         PLANNED.append(page["page_id"])
         await asyncio.sleep(0.15)
         if CONTROL["fail_page_no"] == page["page_no"]:
             CONTROL["fail_page_no"] = None
             raise AppError("image_spec.shot_plan_invalid", status_code=422, params={"count": 1})
-        return await super().plan(page=page, **kwargs)
+        plan = await super().plan(page=page, **kwargs)
+        lang = getattr(self.output_language, "value", str(self.output_language or "en"))
+        if lang == "zh":
+            plan["positive_prompt"] = "中景画面，角色的琥珀色眼睛注视发电机，水彩漫画单幅。"
+        else:
+            plan["positive_prompt"] = "Medium shot, character with amber eyes inspecting the generator, full-bleed comic illustration."
+        return plan
 
 
 class E2EClient(FakeComfyClient):
@@ -164,7 +166,7 @@ with session_scope() as db:
         asset.mime_type, asset.width, asset.height = ingested.content_type, ingested.width, ingested.height
     tool = _preset(comfy=True)
     bindings, workflow = deepcopy(tool.bindings), deepcopy(tool.workflow)
-    bindings["bindings"].append({"source": "prompt.negative", "node_id": "6", "input_name": "text"})
+    bindings["bindings"].insert(1, {"source": "prompt.negative", "node_id": "6", "input_name": "text"})
     workflow["6"] = {"inputs": {"text": "old negative"}}
     tool.bindings = parse_bindings(bindings).model_dump(mode="json")
     tool.workflow = workflow
@@ -228,7 +230,7 @@ def control(values: dict):
     with session_scope() as db:
         if "stale_page_no" in values:
             page = db.scalar(select(ComicPage).where(ComicPage.page_no == values["stale_page_no"]))
-            page.summary += " Visible E2E revision."
+            page.visual_description = (page.visual_description or "") + " Visible E2E revision."
         if values.get("change_tool"):
             preset = ComicRepository(db).get_image_generation_tool_preset(FIXTURE["tool_id"])
             preset.workflow = {"invalid-current-tool": {"inputs": {}}}

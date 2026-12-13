@@ -44,7 +44,6 @@ class ProjectSceneCreateRequest(BaseModel):
     landmarks: list[Any] = Field(default_factory=list)
     spatial_relations: dict[str, Any] = Field(default_factory=dict)
     camera_presets: list[Any] = Field(default_factory=list)
-    negative_constraints: str = ""
     status: Literal[
         ApprovalStatus.DRAFT, ApprovalStatus.APPROVED, ApprovalStatus.ARCHIVED
     ] = ApprovalStatus.DRAFT
@@ -58,7 +57,6 @@ class ProjectSceneUpdateRequest(BaseModel):
     landmarks: list[Any] | None = None
     spatial_relations: dict[str, Any] | None = None
     camera_presets: list[Any] | None = None
-    negative_constraints: str | None = None
 
 
 class ProjectSceneResponse(BaseModel):
@@ -72,7 +70,6 @@ class ProjectSceneResponse(BaseModel):
     landmarks: list[Any]
     spatial_relations: dict[str, Any]
     camera_presets: list[Any]
-    negative_constraints: str
     source: EntitySource
     status: ApprovalStatus
     approved_at: datetime | None
@@ -89,7 +86,6 @@ class ProjectPropCreateRequest(BaseModel):
     prop_key: str | None = Field(default=None, max_length=120)
     name: str = Field(min_length=1, max_length=255)
     description: str = ""
-    negative_constraints: str = ""
     status: Literal[
         ApprovalStatus.DRAFT, ApprovalStatus.APPROVED, ApprovalStatus.ARCHIVED
     ] = ApprovalStatus.DRAFT
@@ -98,7 +94,6 @@ class ProjectPropCreateRequest(BaseModel):
 class ProjectPropUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = None
-    negative_constraints: str | None = None
 
 
 class ProjectPropResponse(BaseModel):
@@ -107,7 +102,6 @@ class ProjectPropResponse(BaseModel):
     prop_key: str
     name: str
     description: str
-    negative_constraints: str
     status: ApprovalStatus
     approved_at: datetime | None
     created_at: datetime
@@ -130,7 +124,6 @@ class OutfitVariantRequest(BaseModel):
     patterns: list[Any] = Field(default_factory=list)
     accessories: list[Any] = Field(default_factory=list)
     trigger_tokens: list[Any] = Field(default_factory=list)
-    negative_constraints: str = ""
 
 
 class OutfitApplicationTarget(BaseModel):

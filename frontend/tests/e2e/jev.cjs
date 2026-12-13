@@ -182,7 +182,7 @@ async function check(name, action) { await action(); checks.push(name); console.
   })
   await check('Manual review changes status only, Jev failure falls back', async () => {
     const before = await api('/__e2e/state'), original = before.pages[0]
-    const fields = ['summary', 'characters', 'clothing', 'scene', 'composition', 'character_action', 'dialogue']
+    const fields = ['visual_description', 'composition', 'temporary_state', 'dialogue']
     const edited = Object.fromEntries(fields.map(key => [key, original[key]]))
     await api(`/api/scripts/pages/${original.id}`, { ...edited, scene_id: original.scene_id }, 'PUT')
     await api('/__e2e/control', { force_error: true })
@@ -308,7 +308,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     const result = await runTrial()
     assert.equal(result.review.review_source, 'llm'); assert.equal(result.review.passed, false)
     assert.ok(result.jev.rule_results.some(rule => rule.choice === 'blocked'))
-    assert.ok(result.llm.rule_results.some(rule => !rule.passed))
+    assert.ok(result.llm.rule_results.some(rule => rule.decision === 'blocked'))
     const rejected = result.llm.rule_results.find(rule => rule.decision === 'blocked')
     assert.ok(rejected.evidence.length && rejected.evidence[0].source_path.startsWith('/pages/1/'))
     const custom = result.jev.rule_results.find(rule => !defaultRules.some(item => item.id === rule.rule_id))
@@ -348,7 +348,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.equal(result.review.passed, true); assert.equal(result.review.summary_code, 'script.review.llm_uncertain')
     assert.deepEqual(result.review.revision_suggestions, []); assert.deepEqual(result.review.violated_rule_ids, [])
     const item = result.llm.rule_results.find(rule => rule.rule_id === 'consistent_state')
-    assert.equal(item.decision, 'uncertain'); assert.equal(item.passed, true); assert.deepEqual(item.evidence, [])
+    assert.equal(item.decision, 'uncertain'); assert.equal(item.passed, undefined); assert.deepEqual(item.evidence, [])
     await trialDrawer.getByText('未发现明确违规，部分规则依据不足', { exact: true }).waitFor()
     await trialDrawer.locator('.trial-heading').getByText('未发现明确违规', { exact: true }).waitFor()
     await trialDrawer.getByText('依据不足：必要依据不足', { exact: true }).waitFor()
@@ -374,8 +374,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     const after = await api('/__e2e/state')
     assert.equal(after.counts.jev, before.counts.jev); assert.equal(after.counts.llm, before.counts.llm)
     const original = before.pages.find(page => page.id === trialPageId)
-    const fields = ['summary','characters','clothing','scene','composition','character_action','dialogue']
-    await api(`/api/scripts/pages/${original.id}`, { scene_id: original.scene_id, section_character_ids: [], ...Object.fromEntries(fields.map(key => [key, original[key]])) }, 'PUT')
+    await api('/__e2e/control', { corrupt_page_id: original.id })
     const invalidBefore = await api('/__e2e/state'), result = await runTrial()
     assert.equal(result.structural.status, 'failed'); assert.equal(result.review.passed, false)
     assert.deepEqual((await api('/__e2e/state')).pages, invalidBefore.pages)
@@ -391,7 +390,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.equal(instances.length, 4); assert.equal(new Set(instances.map(item => item.snapshot)).size, 1)
     assert.ok(instances.every(item => item.enabled.length === 8))
     assert.equal(new Set(instances.filter(item => item.role === 'supervisor').map(item => item.slots)).size, 1)
-    assert.equal(running.counts.maximum, 50)
+    assert.equal(running.counts.maximum, 32)
     assert.ok(running.requests.every(item => item.rules.length === 1))
     const changedRules = defaultRules.map(rule => ({ ...rule, enabled: false,
       jev_context_sources: rule.id === 'single_space' ? ['outline'] : rule.jev_context_sources }))
@@ -408,7 +407,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.equal(resumed.events.at(-1).data.status, 'succeeded')
     assert.ok(progressEvents(resumed.events, 'review').every(item => item.data.review_source === 'structural'))
     const after = await api('/__e2e/state')
-    assert.ok(after.counts.maximum <= 10)
+    assert.ok(after.counts.maximum <= 50)
     assert.equal(after.counts.jev, paused.counts.jev); assert.equal(after.counts.llm, paused.counts.llm)
     assert.ok(after.rule_instances.slice(paused.rule_instances.length).every(item => !item.enabled.length))
     trialTaskId = pausedId

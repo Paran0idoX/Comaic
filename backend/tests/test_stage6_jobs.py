@@ -99,40 +99,29 @@ def _png(color=(40, 70, 100)) -> bytes:
 class FakeShotPlannerAgent:
     VERSION = "test"
 
-    def __init__(self, **_kwargs):
-        pass
-
-    async def translate_prompt_components(self, components, _language):
-        return dict(components)
+    def __init__(self, *, prompt_type=ImagePromptType.NATURAL_LANGUAGE, **_kwargs):
+        self.prompt_type = ImagePromptType(prompt_type)
 
     async def plan(self, *, snapshot, **_kwargs):
         return {
-            "camera": {
-                "shot_type": "medium shot",
-                "angle": "eye level",
-                "lens_mm": 50,
-            },
             "subjects": [
                 {
                     "character_key": character["character_key"],
-                    "action": "checks the generator",
-                    "pose": "leaning forward",
-                    "expression": "focused",
-                    "gaze": "generator",
-                    "orientation": "three-quarter view",
+                    "reference_view": "three_quarter",
+                    "reference_framing": "half_body",
                     "region": {"x": 0.1, "y": 0.1, "width": 0.5, "height": 0.8},
                     "depth_order": 1,
-                    "control_requirements": [],
+                    "visible_prop_keys": [],
                 }
                 for character in snapshot["characters"]
             ],
             "scene": {
-                "framing_notes": "generator remains behind Alice",
-                "focal_point": "Alice and the generator",
-                "negative_space": "upper right",
-                "control_requirements": [],
+                "background_visible": True,
+                "visible_prop_keys": [],
             },
-            "render_text": False,
+            "positive_prompt": "Medium shot of Alice checking the generator in the workshop.",
+            "control_requirements": [],
+            "warnings": [],
         }
 
 
@@ -336,7 +325,7 @@ def _seed_project(session: Session, store: LocalObjectStore | None = None):
         outfit_variant_id=outfit.id,
         current_hairstyle="short dark hair",
         current_clothing="blue work coat",
-        emotion="focused",
+        temporary_changes="focused",
     )
     session.add(sec_char)
     session.flush()
@@ -351,12 +340,9 @@ def _seed_project(session: Session, store: LocalObjectStore | None = None):
             scene_id=scene.id,
             plan_beat=f"Beat {pno}",
             page_no=pno,
-            summary=f"Repair step {pno}",
-            characters="Alice",
-            clothing="repair coat",
-            scene="workshop",
+            visual_description=f"Repair step {pno}: Alice checks the generator in the workshop wearing a repair coat.",
             composition="medium shot",
-            character_action="checks the generator",
+            temporary_state="",
             dialogue="No text",
             scene_conditions={
                 "time_of_day": "night",
@@ -590,8 +576,8 @@ def test_image_spec_compile_202_sse_replay_and_single_get(tmp_path: Path, monkey
             assert single.status_code == 200
             single_body = single.json()
             assert single_body["status"] == CompilationStatus.SUCCEEDED.value
-            assert single_body["completed_specs"] == 6
-            assert single_body["total_specs"] == 6
+            assert single_body["completed_specs"] == 2
+            assert single_body["total_specs"] == 2
 
             full_sse = http.get(f"/api/jobs/{job['id']}/events")
             assert full_sse.status_code == 200
@@ -707,12 +693,9 @@ async def test_image_spec_compile_concurrent_plan_page_uses_no_shared_session(
                     scene_id=base_page.scene_id,
                     plan_beat=f"Beat {extra_no}",
                     page_no=extra_no,
-                    summary=f"Repair step {extra_no}",
-                    characters="Alice",
-                    clothing="repair coat",
-                    scene="workshop",
+                    visual_description=f"Repair step {extra_no}: Alice checks the generator in the workshop.",
                     composition="medium shot",
-                    character_action="checks the generator",
+                    temporary_state="",
                     dialogue="No text",
                     scene_conditions=deepcopy(base_page.scene_conditions),
                     status=ComicPageStatus.SCRIPT_READY,
@@ -771,7 +754,7 @@ async def test_image_spec_compile_concurrent_plan_page_uses_no_shared_session(
             compilation, job = service.submit_compile_task(
                 script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=4,
             )
             compilation_id = compilation.id
@@ -793,8 +776,8 @@ async def test_image_spec_compile_concurrent_plan_page_uses_no_shared_session(
             refreshed = verify_session.get(ImageSpecCompilation, compilation_id)
             assert refreshed is not None
             assert refreshed.status == CompilationStatus.SUCCEEDED
-            assert refreshed.completed_specs == 12
-            assert len(verify_session.scalars(select(ImageSpec)).all()) == 12
+            assert refreshed.completed_specs == 4
+            assert len(verify_session.scalars(select(ImageSpec)).all()) == 4
     finally:
         engine.dispose()
 
@@ -821,7 +804,7 @@ async def test_image_spec_compile_lease_fencing_rejects_stale_writes(
             compilation, job = service.submit_compile_task(
                 script_id=task.id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=1,
             )
             compilation_id = compilation.id
@@ -984,7 +967,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
                 _comp, spec_job = spec_service.submit_compile_task(
                     script_id=task_id,
                     shot_planner_preset_id=None,
-                    negative_prompt_preset_id=None,
+                    prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                     concurrency=2,
                 )
                 asyncio.run(
@@ -1065,7 +1048,7 @@ async def test_image_generation_lease_fencing_rejects_stale_worker_writes(
             _comp, spec_job = spec_service.submit_compile_task(
                 script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=1,
             )
             await run_submitted_job(session, spec_job.id, ImageSpecCompileHandler(), store=store)
@@ -1163,7 +1146,7 @@ def test_image_spec_compile_concurrent_submissions_only_one_wins_no_orphan(
                     comp, job = service.submit_compile_task(
                         script_id=task_id,
                         shot_planner_preset_id=None,
-                        negative_prompt_preset_id=None,
+                        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                         concurrency=2,
                     )
                     return (comp.id, job.id)
@@ -1202,7 +1185,7 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
             _comp, spec_job = spec_service.submit_compile_task(
                 script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=2,
             )
             asyncio.run(
@@ -1273,7 +1256,7 @@ async def test_image_generation_multicandidate_recovery_guard_and_cancel_during_
             _comp, spec_job = spec_service.submit_compile_task(
                 script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=1,
             )
             await run_submitted_job(session, spec_job.id, ImageSpecCompileHandler(), store=store)

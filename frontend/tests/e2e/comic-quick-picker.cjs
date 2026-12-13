@@ -68,6 +68,8 @@ async function capture(name) {
     if (pathname === '/api/projects') return send({ items: [{ id: 1, title: '漫画快速选图验收', ...stamp }] })
     if (pathname === '/api/projects/1/scripts') return send([{ id: 11, project_id: 1, title: '第一话', total_pages: 4, plan_status: 'confirmed', ...stamp }])
     if (pathname === '/api/image-generation/tools') return send({ items: [{ id: 1, name: '离线工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, capabilities: {}, ...stamp }] })
+    if (pathname === '/api/image-specs/presets') return send({ items: [{ id: 1, name: 'Default negative prompt', kind: 'negative_prompt', content: 'low quality', tag_content: 'low quality', natural_language_content: 'Avoid low quality.', description: null, is_default: true, ...stamp }] })
+    if (pathname === '/api/jobs') return send({ items: [] })
     if (pathname.endsWith('/batches')) return send({ items: [] })
     if (pathname === '/api/image-generation/scripts/11/pages') return send({ items: pages })
     const match = pathname.match(/^\/api\/image-generation\/pages\/(\d+)\/images\/(\d+)\/select$/)

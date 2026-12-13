@@ -14,8 +14,8 @@ export const buildQuickPickerContextForPage = (
   translateRole?: (role: string) => string,
 ): QuickPickerContext | null => {
   if (!page) return null
-  const summary = page.script_summary?.trim() || null
-  const characterAction = page.script_character_action?.trim() || null
+  const summary = page.script_visual_description?.trim() || null
+  const characterAction = page.script_composition?.trim() || null
   const dialogue = page.script_dialogue?.trim() || null
 
   const references: QuickPickerContextReference[] = []
@@ -59,7 +59,7 @@ export const buildComicStripPages = (
         id: img.id,
         object_url: img.object_url,
       })),
-      summary: page.script_summary?.trim() || null,
+      summary: page.script_visual_description?.trim() || null,
     }))
 
 /** 计算整套候选采用将覆盖终稿的页面总数，用于二次确认弹窗提示。 */

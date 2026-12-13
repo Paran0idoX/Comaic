@@ -35,12 +35,9 @@ _PAGE_POINTER_RE = re.compile(r"^/pages/\d+/(.+)$")
 _PAGE_DIRECT_FIELDS = frozenset(
     {
         "scene_key",
-        "summary",
-        "characters",
-        "clothing",
-        "scene",
+        "visual_description",
         "composition",
-        "character_action",
+        "temporary_state",
         "dialogue",
     }
 )
@@ -165,11 +162,13 @@ def script_to_response(
         section_count = len(script.sections)
     if ready_page_count is None or passed_page_count is None:
         pages = list(script.pages)
-        ready_page_count = sum(1 for page in pages if bool((page.summary or "").strip()))
+        ready_page_count = sum(
+            1 for page in pages if bool((page.visual_description or "").strip())
+        )
         passed_page_count = sum(
             1
             for page in pages
-            if bool((page.summary or "").strip())
+            if bool((page.visual_description or "").strip())
             and page.script_review_status == PageScriptReviewStatus.PASSED
         )
     return ComicScriptResponse(
@@ -203,7 +202,6 @@ def scene_item_to_response(scene: ProjectScene) -> ScriptSectionSceneItem:
         location_type=scene.location_type,
         environment_details=scene.environment_details,
         color_palette=scene.color_palette,
-        negative_constraints=scene.negative_constraints,
         status=scene.status.value,
     )
 
@@ -225,10 +223,7 @@ def section_character_to_response(
         current_hairstyle=item.current_hairstyle,
         current_clothing=item.current_clothing,
         current_accessories=item.current_accessories,
-        current_state=item.current_state,
-        emotion=item.emotion,
         temporary_changes=item.temporary_changes,
-        negative_constraints=item.negative_constraints,
         baseline_character=(
             {
                 "id": baseline.id,
@@ -237,7 +232,6 @@ def section_character_to_response(
                 "role": baseline.role,
                 "background": baseline.background,
                 "appearance": baseline.appearance,
-                "negative_constraints": baseline.negative_constraints,
                 "default_hairstyle": baseline.default_hairstyle,
                 "default_clothing": baseline.default_clothing,
                 "default_accessories": baseline.default_accessories,
@@ -261,7 +255,7 @@ def page_to_response(
     script_source = (
         raw_source.value if isinstance(raw_source, PageScriptSource) else str(raw_source)
     )
-    has_script = bool((page.summary or "").strip())
+    has_script = bool((page.visual_description or "").strip())
     plan_outdated = (
         has_script
         and page.script_plan_version is not None
@@ -287,12 +281,9 @@ def page_to_response(
         character_keys=[entry["character_key"] for entry in bindings["character_bindings"]],
         character_bindings=bindings["character_bindings"],
         scene_conditions=bindings["scene_conditions"],
-        summary=page.summary,
-        characters=page.characters,
-        clothing=page.clothing,
-        scene=page.scene,
+        visual_description=page.visual_description,
         composition=page.composition,
-        character_action=page.character_action,
+        temporary_state=page.temporary_state,
         dialogue=page.dialogue,
         status=page.status.value,
         script_source=script_source,

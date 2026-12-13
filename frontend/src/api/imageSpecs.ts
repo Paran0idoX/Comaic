@@ -24,6 +24,7 @@ export type ImageSpecPresetPayload = Omit<ImageSpecPreset, 'id' | 'created_at' |
 export type ImageSpecCompilation = {
   id: number
   script_id: number
+  prompt_type: ImagePromptType
   source_hash: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'suspended'
   total_pages: number
@@ -57,7 +58,6 @@ export type ImageSpec = {
   source: ImageSpecSource
   spec: Record<string, unknown>
   positive_prompt: string
-  negative_prompt: string
   required_capabilities: string[]
   warnings: Array<Record<string, string>>
   source_hash: string
@@ -71,9 +71,9 @@ export type ImageSpec = {
 }
 
 export type CompileImageSpecsPayload = {
+  prompt_type: ImagePromptType
   output_language?: AIOutputLanguage | null
   shot_planner_preset_id: number | null
-  negative_prompt_preset_id: number | null
   concurrency: number
   resume_existing: boolean
   overwrite_manual?: boolean
@@ -82,7 +82,6 @@ export type CompileImageSpecsPayload = {
 
 export type UpdateImageSpecPayload = {
   positive_prompt: string
-  negative_prompt: string
   reference_asset_ids?: number[] | null
 }
 
@@ -94,8 +93,10 @@ export const listImageSpecs = (
     query: { prompt_type: options.promptType },
   })
 
-export const listImageSpecPresets = (): Promise<ImageSpecPreset[]> =>
-  request('/api/image-specs/presets')
+export const listImageSpecPresets = (kind?: ImageSpecPresetKind): Promise<ImageSpecPreset[]> =>
+  request('/api/image-specs/presets', {
+    query: kind ? { kind } : undefined,
+  })
 
 export const createImageSpecPreset = (
   payload: ImageSpecPresetPayload,
@@ -145,3 +146,16 @@ export const resetImageSpec = (specId: number): Promise<ImageSpec> =>
   request<ImageSpec>(`/api/image-specs/${specId}/reset`, {
     method: 'POST',
   })
+
+/** 按目标工具的 prompt_type 从全局负向词预设提取对应文本，与后端 negative_prompt_resolver 保持一致。 */
+export const renderNegativePresetForPromptType = (
+  preset: Pick<ImageSpecPreset, 'tag_content' | 'natural_language_content'> | null | undefined,
+  promptType: ImagePromptType | null | undefined,
+): string => {
+  if (!preset) return ''
+  const tagText = (preset.tag_content ?? '').trim()
+  const naturalText = (preset.natural_language_content ?? '').trim()
+  if (promptType === 'tag') return tagText
+  if (promptType === 'natural_language') return naturalText
+  return [naturalText, tagText].filter(Boolean).join('\n')
+}

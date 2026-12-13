@@ -40,6 +40,7 @@ import ReturnToWorkspaceBar from '@/components/layout/ReturnToWorkspaceBar.vue'
 import type { SettingsTabKey } from '@/components/layout/shellNavigation'
 import ImageToolManager from '@/components/settings/ImageToolManager.vue'
 import JevSettingsCard from '@/components/settings/JevSettingsCard.vue'
+import NegativePromptPresetManager from '@/components/settings/NegativePromptPresetManager.vue'
 import ScriptReviewRuleManager from '@/components/settings/ScriptReviewRuleManager.vue'
 import SystemPromptManager from '@/components/settings/SystemPromptManager.vue'
 import {
@@ -125,12 +126,14 @@ const savedLlmFormJson = ref(serializeLlmForm(form))
 const jevConnectionRef = ref<InstanceType<typeof JevSettingsCard> | null>(null)
 const jevSupervisionRef = ref<InstanceType<typeof JevSettingsCard> | null>(null)
 const imageToolManagerRef = ref<InstanceType<typeof ImageToolManager> | null>(null)
+const negativePresetManagerRef = ref<InstanceType<typeof NegativePromptPresetManager> | null>(null)
 const systemPromptManagerRef = ref<InstanceType<typeof SystemPromptManager> | null>(null)
 const reviewRuleManagerRef = ref<InstanceType<typeof ScriptReviewRuleManager> | null>(null)
 
 const jevConnectionDirty = ref(false)
 const jevSupervisionDirty = ref(false)
 const imageToolDirty = ref(false)
+const negativePresetsDirty = ref(false)
 const systemPromptsDirty = ref(false)
 const systemPromptsDirtyCount = ref(0)
 const reviewRulesDirty = ref(false)
@@ -173,7 +176,7 @@ const unsavedChangeCount = computed(() => {
     )
   }
   if (activeSettingsTab.value === 'image-tools') {
-    return imageToolDirty.value ? 1 : 0
+    return (imageToolDirty.value ? 1 : 0) + (negativePresetsDirty.value ? 1 : 0)
   }
   if (activeSettingsTab.value === 'prompts') {
     return systemPromptsDirty.value ? Math.max(1, systemPromptsDirtyCount.value) : 0
@@ -304,6 +307,7 @@ const resetChildDirtyFlags = () => {
   jevConnectionDirty.value = false
   jevSupervisionDirty.value = false
   imageToolDirty.value = false
+  negativePresetsDirty.value = false
   systemPromptsDirty.value = false
   systemPromptsDirtyCount.value = 0
   reviewRulesDirty.value = false
@@ -318,6 +322,7 @@ const discardActiveTabChanges = () => {
   }
   if (activeSettingsTab.value === 'image-tools') {
     imageToolManagerRef.value?.discard()
+    negativePresetManagerRef.value?.discard()
     return
   }
   if (activeSettingsTab.value === 'prompts') {
@@ -1007,12 +1012,20 @@ onBeforeUnmount(() => {
         />
         </div>
 
-        <ImageToolManager
+        <div
           v-else-if="activeSettingsTab === 'image-tools'"
           key="image-tools"
-          ref="imageToolManagerRef"
-          @dirty-change="imageToolDirty = $event"
-        />
+          class="settings-panel-group"
+        >
+          <ImageToolManager
+            ref="imageToolManagerRef"
+            @dirty-change="imageToolDirty = $event"
+          />
+          <NegativePromptPresetManager
+            ref="negativePresetManagerRef"
+            @dirty-change="negativePresetsDirty = $event"
+          />
+        </div>
 
         <SystemPromptManager
           v-else-if="activeSettingsTab === 'prompts'"

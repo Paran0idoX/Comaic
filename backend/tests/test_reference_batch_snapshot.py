@@ -116,7 +116,7 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
         spec_service,
         script_id=script.id,
         shot_planner_preset_id=None,
-        negative_prompt_preset_id=None,
+        prompt_type=preset.prompt_type,
         concurrency=1,
     )
     assert spec_job.status == JobStatus.SUCCEEDED
@@ -213,9 +213,9 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
     preset.api_base_url, preset.model = "https://should-not-be-called.invalid", "changed-model"
     for page in pages:
         page.script_review_status = PageScriptReviewStatus.UNREVIEWED
-        page.character_action = "changed after batch start"
+        page.visual_description = "changed after batch start"
         page.scene_conditions = {"time_of_day": "day", "weather": "snow", "lighting": "daylight", "atmosphere": "calm"}
-    later_page = ComicPage(project_id=script.project_id, script_id=script.id, section=pages[0].section, page_no=3, summary="added later", status=ComicPageStatus.SCRIPT_READY, script_review_status=PageScriptReviewStatus.UNREVIEWED)
+    later_page = ComicPage(project_id=script.project_id, script_id=script.id, section=pages[0].section, page_no=3, visual_description="added later", status=ComicPageStatus.SCRIPT_READY, script_review_status=PageScriptReviewStatus.UNREVIEWED)
     session.add(later_page)
     for asset in session.scalars(select(VisualAsset)).all():
         asset.status = ApprovalStatus.DRAFT
@@ -310,7 +310,7 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     # 模拟分段并行落库：页面主键与页码不一致，不能按数字 page_id 修复。
     for page_no in range(50, 2, -1):
         page = ComicPage(project_id=script.project_id, script_id=script.id, section=pages[-1].section,
-                         page_no=page_no, summary=f"Page {page_no}",
+                         page_no=page_no, visual_description=f"Page {page_no}",
                          status=ComicPageStatus.SPEC_READY,
                          script_review_status=PageScriptReviewStatus.PASSED)
         session.add(page)

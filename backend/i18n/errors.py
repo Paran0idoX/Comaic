@@ -33,7 +33,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
     "zh": {
         "settings.prompt_empty": "任务系统提示词不能为空。",
         "settings.prompt_model_invalid": "请选择当前 API 配置中的有效模型。",
-        "image_spec.prompt_language_failed": "提示词语言转换失败，请重试准备。",
         "visual.configuration_apply_target_invalid": "当前应用目标与设定不匹配，请重新打开编辑器。",
         "visual.configuration_binding_changed": "该角色或场景的当前版本已变化，请重新打开编辑器后再应用。",
         "image_generation.page_scope_invalid": "请选择当前脚本任务中的有效页面。",
@@ -137,7 +136,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.runtime_not_ready": "ViStoryBench 依赖、权重或 CUDA 尚未就绪。",
         "consistency.threshold_invalid": "一致性评测参考值不合法。",
         "consistency.batch_not_found": "图片生成批次不存在。",
-        "consistency.batch_legacy": "旧版生成记录没有可靠候选关系，请另建图片批次后评测。",
         "consistency.batch_not_complete": "图片生成批次尚未完成。",
         "consistency.script_pages_incomplete": "脚本任务页面不完整。",
         "consistency.no_complete_track": "当前批次没有覆盖全部页面的完整候选轨道。",
@@ -167,7 +165,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
     "en": {
         "settings.prompt_empty": "Task system prompts cannot be empty.",
         "settings.prompt_model_invalid": "Select a model in the current API configuration.",
-        "image_spec.prompt_language_failed": "Prompt language conversion failed. Retry preparation.",
         "visual.configuration_apply_target_invalid": "The application target does not match these settings. Reopen the editor.",
         "visual.configuration_binding_changed": "The current version for this character or scene has changed. Reopen the editor before applying.",
         "image_generation.page_scope_invalid": "Select valid pages from the current script task.",
@@ -271,7 +268,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.runtime_not_ready": "ViStoryBench dependencies, weights, or CUDA are not ready.",
         "consistency.threshold_invalid": "The consistency evaluation benchmarks are invalid.",
         "consistency.batch_not_found": "The image generation batch was not found.",
-        "consistency.batch_legacy": "The legacy generation record has no reliable candidate identity. Generate a new batch for evaluation.",
         "consistency.batch_not_complete": "The image generation batch is not complete.",
         "consistency.script_pages_incomplete": "The script task page range is incomplete.",
         "consistency.no_complete_track": "No candidate track covers every page.",
@@ -302,14 +298,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
 
 
 _REFERENCE_ERROR_MESSAGES = {
-    "reference.profile_model_missing": ("请先在设置中配置可用的语言模型及 API Key，再准备视觉摘要。", "Configure a valid language model and API key in Settings before preparing a visual summary."),
-    "reference.profile_extraction_failed": ("视觉摘要提炼失败，已保留原预览，请重试。", "Visual extraction failed. Your previous preview is preserved; retry preparation."),
-    "reference.profile_empty": ("当前用途没有可用的视觉事实，请检查设定和摘要。", "No visual facts are available for this view. Check the source and visual summary."),
-    "reference.profile_stale": ("视觉摘要或来源已变化，请重新准备后提交。", "The visual summary or its source changed. Prepare the preview again."),
-    "reference.profile_conflict": ("视觉摘要已被其它操作更新，请重新准备。", "The visual summary was updated by another operation. Prepare it again."),
-    "reference.profile_invalid": ("视觉摘要无效，请保留来源依据、英文描述和适用视角。", "Invalid visual summary. Keep source evidence, English descriptions and valid views."),
-    "reference.profile_not_found": ("视觉摘要不存在，请重新准备。", "Visual summary not found. Prepare it again."),
-    "reference.profile_rebuilt": ("来源或提炼格式已变化，视觉摘要已重新提炼。", "The source or extraction format changed; the visual summary was rebuilt."),
+    "reference.profile_model_missing": ("请先在设置中配置可用的语言模型及 API Key，再生成参考图提示词。", "Configure a valid language model and API key in Settings before generating reference prompts."),
+    "reference.profile_extraction_failed": ("参考图提示词生成失败，已保留原预览，请重试。", "Reference prompt generation failed. Your previous preview is preserved; retry preparation."),
+    "reference.profile_stale": ("参考图来源设定已变化，请重新生成提示词后再提交。", "The reference source settings changed. Regenerate the prompt preview before submitting."),
+    "reference.profile_rebuilt": ("来源设定或格式已变化，参考图提示词已重新生成。", "The source settings or format changed; reference prompts were regenerated."),
     "reference.batch_invalid": ("请选择 1–100 个参考图任务，人物的不同造型分别计数。", "Select between 1 and 100 reference tasks. Each character outfit counts separately."),
     "reference.batch_duplicate": ("同一对象、造型和用途不能在批量任务中重复选择；脸部参考由人物共用。", "A subject, outfit and purpose can only be selected once per batch; face references are shared by the character."),
     "reference.project_not_found": ("当前项目不存在。", "The project was not found."),

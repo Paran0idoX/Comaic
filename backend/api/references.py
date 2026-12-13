@@ -1,4 +1,4 @@
-"""统一参考图 API：提供目录、视觉摘要、提示词预览与参考图生成任务。"""
+"""统一参考图 API：提供目录、正向提示词预览与参考图生成任务。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from backend.api.schemas.references import (
     ReferenceImageResponse,
     ReferencePromptBatchJobResponse,
     ReferencePromptBatchPreviewRequest,
-    ReferencePromptPair,
     ReferencePromptPreviewRequest,
     ReferencePromptPreviewResponse,
     ReferenceRunResponse,
@@ -43,16 +42,12 @@ from backend.models.enums import (
     JobLane,
     VisualEntityType,
 )
-from backend.models.reference_visual import (
-    ReferenceProfileResponse,
-    ReferenceProfileUpdate,
-)
 from backend.repositories.reference_generation_repository import (
     ReferenceGenerationRepository,
 )
 from backend.services.references.catalog import REFERENCE_CATALOG, selected_task_roles
 from backend.services.references.generation_service import ReferenceGenerationService
-from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.services.references.profiles import ReferencePromptCacheService
 from backend.storage import object_url
 
 
@@ -172,8 +167,12 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
                 "height": render["height"],
             }
     roles = selected_task_roles(task)
+    resolved_negative = str(
+        snapshot.get("negative_prompt")
+        if snapshot.get("negative_prompt") is not None
+        else (task.runs[0].negative_prompt if task.runs else "")
+    )
     return ReferenceTaskResponse(
-        visual_profiles=snapshot.get("visual_profiles", []),
         id=task.id,
         project_id=task.project_id,
         entity_type=task.entity_type,
@@ -190,11 +189,8 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
         selected_roles=list(roles),
         source_asset_ids=list(task.source_asset_ids or []),
         sizes=sizes,
-        prompts={
-            key: ReferencePromptPair(**value)
-            for key, value in prompts.items()
-            if isinstance(value, dict)
-        },
+        prompts={key: str(value) for key, value in prompts.items()},
+        negative_prompt=resolved_negative,
         progress=progress,
         approved_candidate_index=task.approved_candidate_index,
         error_code=task.error_code,
@@ -295,26 +291,19 @@ async def prepare_preview(
         return ReferencePromptPreviewResponse.model_validate(planned["preview"])
 
     plan = planned["plan"]
-    extraction = await ReferenceVisualProfileService.extract_profiles(
-        plan["missing"],
-        plan["cached"],
-        llm_config=plan["llm_config"],
-        system_prompt=plan.get("system_prompt"),
-        output_language=plan.get("output_language"),
-    )
+    generated_prompts = await ReferencePromptCacheService.generate_prompts(plan)
     finalize_kwargs = {
         key: value
         for key, value in payload_kwargs.items()
-        if key != "refresh_visual_profiles"
+        if key != "refresh_prompts"
     }
 
     def _finalize():
         with active_factory() as session:
             return service(session).finalize_reference_prompt_preview(
                 project_id=project_id,
-                identities=planned["identities"],
                 plan=plan,
-                extraction=extraction,
+                generated_prompts=generated_prompts,
                 **finalize_kwargs,
             )
 
@@ -369,21 +358,6 @@ def preview_batch(
         raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
-
-
-@router.put("/visual-profiles/{profile_id}", response_model=ReferenceProfileResponse)
-def update_visual_profile(
-    profile_id: int,
-    payload: ReferenceProfileUpdate,
-    request: Request,
-    session: Session = Depends(get_session),
-):
-    try:
-        return ReferenceVisualProfileService(session).update(
-            profile_id, payload.expected_revision, payload.data
-        )
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
 
 
 # ----------------------------------------------------------------------
@@ -466,6 +440,8 @@ def create_batch(
             project_id=project_id,
             items=[item.model_dump() for item in payload.items],
             output_language=payload.output_language,
+            negative_prompt=payload.negative_prompt,
+            negative_prompt_preset_id=payload.negative_prompt_preset_id,
             ui_locale=locale,
         )
         result = ReferenceTaskBatchJobResponse(

@@ -320,10 +320,6 @@ const formatDate = (value: string) => formatLocalDateTime(value, locale.value)
                       .join(' / ') || '-'
                   }}
                 </p>
-                <p>
-                  <span>{{ t('visualSettings.details.negativeConstraints') }}</span>
-                  {{ character.negative_constraints || '-' }}
-                </p>
               </article>
             </div>
           </div>

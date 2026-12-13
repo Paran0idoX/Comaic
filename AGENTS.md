@@ -33,7 +33,7 @@
 | 修改 API、SSE、错误码、i18n、Vue 页面或 Pinia 状态 | [`docs/frontend-and-api.md`](docs/frontend-and-api.md) |
 | 跑测试、写回归、查看离线 E2E 与付费实测边界 | [`docs/testing-and-verification.md`](docs/testing-and-verification.md) |
 | 大纲对话、角色基准、分页规划/Writer/Supervisor/Jev/审查规则 | [`docs/domains/outline-and-scripts.md`](docs/domains/outline-and-scripts.md) |
-| 画面设定草稿派生、参考原图、视觉摘要提示词、选图与 ImageSpec | [`docs/domains/references-and-specs.md`](docs/domains/references-and-specs.md) |
+| 画面设定草稿派生、参考原图、参考图正向提示词、选图与 ImageSpec | [`docs/domains/references-and-specs.md`](docs/domains/references-and-specs.md) |
 | 生图工具 Provider、ComfyUI binding/slot、冻结快照、ViStoryBench 评测 | [`docs/domains/generation-and-eval.md`](docs/domains/generation-and-eval.md) |
 
 ## 文档维护约定（Docs as Code）

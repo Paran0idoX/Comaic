@@ -64,7 +64,9 @@ const filteredPages = computed(() => {
       const hay = [
         `p${page.page_no}`,
         page.plan_beat,
-        page.summary,
+        page.visual_description,
+        page.composition,
+        page.temporary_state,
         page.scene_name,
         page.planned_scene_name,
         page.dialogue,
@@ -86,7 +88,7 @@ const reviewTagType = (status: string): 'success' | 'danger' | 'warning' | 'info
 }
 
 const unpassedWrittenPages = computed(() =>
-  props.pages.filter((p) => Boolean(p.summary) && p.script_review_status !== 'passed'),
+  props.pages.filter((p) => Boolean(p.visual_description) && p.script_review_status !== 'passed'),
 )
 
 const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).length)
@@ -224,7 +226,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
               >
                 {{ t(`scripts.reviewStatus.${page.script_review_status}`) }}
               </el-tag>
-              <el-tag v-if="page.script_source === 'manual' && page.summary" size="small" type="info" effect="plain">
+              <el-tag v-if="page.script_source === 'manual' && page.visual_description" size="small" type="info" effect="plain">
                 {{ t('scripts.scriptSource.manual') }}
               </el-tag>
               <el-tag v-if="page.plan_outdated" size="small" type="warning" effect="plain">
@@ -240,8 +242,8 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
                 <strong>{{ t('scripts.plan.pageBeatShort') }}:</strong>
                 {{ page.plan_beat }}
               </p>
-              <p v-if="page.summary" class="page-row__summary">
-                {{ page.summary }}
+              <p v-if="page.visual_description" class="page-row__summary">
+                {{ page.visual_description }}
               </p>
               <p v-else class="page-row__empty-script">
                 {{ t('scripts.pages.noScript') }}
@@ -250,7 +252,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
 
             <div class="page-row__actions">
               <el-button
-                v-if="page.summary"
+                v-if="page.visual_description"
                 size="small"
                 text
                 :icon="View"
@@ -275,10 +277,10 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
                 :disabled="writingActive || llmConfigMissing"
                 @click="emit('write-page', page.page_no)"
               >
-                {{ page.summary ? t('scripts.write.rewritePage') : t('scripts.write.writePage') }}
+                {{ page.visual_description ? t('scripts.write.rewritePage') : t('scripts.write.writePage') }}
               </el-button>
               <el-button
-                v-if="page.summary"
+                v-if="page.visual_description"
                 size="small"
                 text
                 :icon="Check"
@@ -288,7 +290,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
                 {{ t('scripts.actions.reviewPage') }}
               </el-button>
               <el-button
-                v-if="page.summary"
+                v-if="page.visual_description"
                 size="small"
                 text
                 type="danger"

@@ -1,6 +1,6 @@
 # 业务域规范：画面设定、参考原图与 ImageSpec
 
-本文档覆盖脚本视觉设定派生、独立参考原图库、参考图提示词流水线、确定性按页选图及三类 ImageSpec 编译约定。
+本文档覆盖脚本视觉设定派生、独立参考原图库、参考图正向提示词直出流水线、确定性按页选图及按需单轨 ImageSpec 编译约定。
 
 ## 1. 项目级画面设定与服装草稿派生
 
@@ -30,26 +30,27 @@
   - 互斥维度：人物脸部按“人物 + 用途”互斥，人物身体图额外按造型互斥；场景与物品按所属 `scene_id` / `prop_id` 互斥。
   - `promoted_asset_id` 仅表达转存关联，候选是否已确认必须读取关联素材的当前状态。
 
-## 3. 参考图提示词流水线（Cached Visual Summary）
+## 3. 参考图正向提示词流水线（Direct Prompt Cache）
 
-核心文件：`backend/agents/reference_visual_agent.py`、`backend/services/references/profiles.py`、`reference_prompt_service.py`、`backend/services/references/prompt_compiler.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
+核心文件：`backend/agents/reference_prompt_agent.py`、`backend/models/reference_prompt.py`、`backend/services/references/profiles.py`、`backend/repositories/reference_prompt_cache_repository.py`、`backend/services/negative_prompt_resolver.py`、`backend/services/reference_prompt_service.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
 
-- **流水线**：`source settings → cached visual summary → per-view compilation → manual review → frozen generation`。
-- 首次准备按本次冻结的 `output_language`（`zh` / `en`）调用当前 active 语言模型提取视觉摘要并缓存（`reference_visual_profile.output_language` 纳入 `source_hash`，切换语言独立缓存重建，同语言切换视角、工具或尺寸复用缓存摘要）。提炼任务提示词（`SystemPromptKey.REFERENCE_VISUAL_EXTRACTION`，默认模板 `reference_visual_extraction_prompt.md`）已纳入设置页可配置白名单，在短会话规划阶段冻结传给提炼 Agent，并在尾部追加语言协议（保留英文 snake_case `attribute` 与原文 `source_excerpt` 不翻译）。
-- `ReferencePromptCompiler` 与 `_apply_reference_generation_prompt` 配套双语构图与参考输入协议（`reference_visual_framing_zh.json`、`reference_generation_input_protocol_zh.json`）；单项预览、批量准备与单次/批量参考图生成接口均接受可选 `output_language` 并在提交时冻结。
-- 源设定、格式版本或自定义提炼系统提示词变更会使缓存失效；修订冲突需重新准备；准备失败须保留人工编辑并阻止提交。
+- **流水线**：`source settings → direct per-view positive prompt cache → manual review → frozen generation (+ unified global negative prompt)`。
+- 首次准备按本次冻结的 `prompt_type`（`tag` / `natural_language` / `hybrid`）与 `output_language`（`zh` / `en`）调用当前 active 语言模型直接生成各视角正向提示词（人物 4 视角 `identity_face` / `identity_full_body` / `identity_side` / `identity_back`，场景 `scene_master`，物品 `prop_reference`），写入强外键缓存表 `reference_prompt_cache`（不再维护视觉事实树或逐视角负向词）。任务系统提示词（`SystemPromptKey.REFERENCE_PROMPT`，默认模板 `reference_prompt_generation_prompt.md`）已纳入设置页可配置白名单，在短会话规划阶段冻结传给 `ReferencePromptAgent`；模板要求只描述静态外观特征，禁止描写任何神态、表情、情绪、眼神/目光、动作或手持互动。
+- 预览结果直接填充到各视角正向提示词框供人工编辑；源设定、格式、语言或自定义系统提示词变更会使缓存失效；准备失败须保留人工编辑并阻止提交。批量弹窗阶段 1 支持单个视角「重新准备」、多视角单个对象「重试/重新生成此对象」与顶部「全部重新生成」（均传 `refresh_prompts: true` 跳过缓存强制重算）。
+- **统一全局负向词注入与本次可编辑**：参考图不让 AI 生成负向词；单次与批量参考图提交接口接收可选 `negative_prompt` 与 `negative_prompt_preset_id`，创建冻结 `applied_spec` 时统一调用 `resolve_unified_negative_prompt()` 按所选工具 `prompt_type` 从全局负向词预设带出，支持本次临时修改或清空（仅作用于本次任务，不改写全局预设）并记入 `ReferenceGenerationRun.negative_prompt`。
 - **异步两阶段预览与后台批处理（`reference_prompt_batch`）**：
-  - `ReferenceVisualProfileService` 全链路异步化（无 `asyncio.run(`）：将短会话规划（`prepare_plan`）、无会话异步模型提炼（`extract_profiles`）与短事务落库（`commit_prepared`）解耦。单项预览 `POST /api/references/projects/{id}/prompt-preview` 保持短请求同步返回 `200`。
+  - `ReferencePromptCacheService` 全链路异步化（无 `asyncio.run(`）：将短会话规划（`prepare_plan`）、无会话异步模型生成（`generate_prompts`）与短事务落库（`commit_prepared`）解耦。单项预览 `POST /api/references/projects/{id}/prompt-preview` 保持短请求同步返回 `200`。
   - 批量提示词准备 `POST /api/references/projects/{id}/prompt-preview/batch` 同步校验项目存在、数量上限（1–100）与槽位去重，单事务创建 `reference_prompt_batch` 后台 Job（`llm` 通道，`target_type="comic_project"`）并返回 `202 { job }`（同项目活跃期重复提交返回 `409 job.already_active`）。
-  - `ReferencePromptBatchHandler` 按主体串行加锁防止同人物多造型并发重复提炼，同时对不同主体保持上限为 5 的有界并发（先拿主体锁再拿并发槽，避免同人物队列饿死其它主体）；单项错误隔离为稳定 `error_code`（不写本地化原文），支持 `POST /api/jobs/{id}/suspend` 协作取消与 `ctx.db_if_lease_active()` 失租写库围栏。
-- 单次与批量参考图任务的创建、执行和续跑都消费冻结的摘要与编辑后提示词，**运行期间不再调用语言模型**。
-- 参考图生成任务通过 `backend/jobs`（`render` 通道，`ReferenceGenerationHandler`）后台串行执行：创建与续跑单事务提交返回 `202 { job, task }`（批量返回 `{ items: [{ job, task }, ...] }`），进度订阅与暂停统一走 `/api/jobs/{id}/events` 与 `/api/jobs/{id}/suspend`；暂停等待当前外部请求完成保存后停止提交后续视角，续跑为同一任务新建审计 Job（活跃期重复提交返回 `409 job.already_active`）。
+  - `ReferencePromptBatchHandler` 按主体串行加锁防止同人物多造型并发重复生成，同时对不同主体保持上限为 5 的有界并发（先拿主体锁再拿并发槽，避免同人物队列饿死其它主体）；单项错误隔离为稳定 `error_code`（不写本地化原文），支持 `POST /api/jobs/{id}/suspend` 协作取消与 `ctx.db_if_lease_active()` 失租写库控制。
+- 单次与批量参考图任务的创建、执行和续跑都消费冻结的正/负向提示词与参考图输入，**运行期间不再调用语言模型**。
+- 参考图生成任务通过 `backend/jobs`（`render` 通道，`ReferenceGenerationHandler`）后台串行执行：创建与续跑单事务提交返回 `202 { job, task }`（批量返回 `{ items: [{ job, task }, ...] }`），进度订阅与暂停统一走 `/api/jobs/{id}/events` 与 `/api/jobs/{id}/suspend`；暂停等待当前外部请求完成保存后停止提交后续视角，续跑为同一任务新建审计 Job（活跃期重复提交返回 `409 job.already_active`）。`complete_run_artifacts` 对 `comfyui` / `openai_images_compatible` 严格校验返回像素宽高，对仅支持 `imageConfig.aspectRatio` 的 `gemini_generate_content` 跳过精确像素宽高校验（按实际尺寸入库）。
+- 批量生成弹窗阶段 2（`ReferenceBatchGenerator.vue`）的进度条百分比仅按 `completed / total` 计算，与「`{completed} / {total}` 已完成」文案一致；子任务卡片在 `failed > 0` 时单独展示失败数，且长标题不挤压右侧状态徽章。
 
 ## 4. 按页选图规则（ShotPlanner & ReferenceSelectionService）
 
 核心文件：`backend/agents/shot_planner_agent.py`、`backend/services/references/selection.py`。
 
-- **职责分离**：`ShotPlanner` 只输出人物 `reference_view` / `reference_framing` / `visible_prop_keys` 和场景 `background_visible` / `visible_prop_keys`，**不挑选 `asset_id`，不增加逐图视觉 AI**。可见物品 key 必须属于输入目录，不入镜的持有物不自动选图。
+- **职责分离**：`ShotPlanner` 在单次结构化调用中同时产出参考选图元数据（人物 `reference_view` / `reference_framing` / `depth_order` / `visible_prop_keys` / 可选 `region`、场景 `background_visible` / `visible_prop_keys` 与 `control_requirements`）以及目标 `prompt_type` 的 `positive_prompt`，**不挑选 `asset_id`，不增加逐图视觉 AI，不生成负向词**。可见物品 key 必须属于输入目录，不入镜的持有物不自动选图。
 - **用途回退顺序**（先匹配类别，再取最新确认版本）：
   - 脸部：`[脸, 全身]`
   - 半身镜头 & 全身/未知：`[全身, 脸]`（半身仅作镜头景别，不对应独立参考图用途）
@@ -61,31 +62,31 @@
   - 场景只选用当前绑定 `project_scene.id` 下的已确认 `scene_master` 参考图。
 - **统一排序与 `reference_plan`**：
   - 排序顺序：先按 ShotPlan `depth_order`、`character_key` 排全部人物主图 → 人物辅助图 → 入镜场景 → 按 key 排列的可见物品。
-  - 每页三类 Prompt 共用一份 `reference_plan`，记录 `asset_id/version`、原图 metadata、owner、purpose、`reason/reason_code`、priority、`is_primary/is_required` 以及 omitted/fallbacks/warnings；中文界面通过稳定 `reason_code` 翻译，Provider 侧使用自然语言 `reason`。
+  - 每次单轨编译生成该格式下的 `reference_plan`，记录 `asset_id/version`、原图 metadata、owner、purpose、`reason/reason_code`、priority、`is_primary/is_required` 以及 omitted/fallbacks/warnings；中文界面通过稳定 `reason_code` 翻译，Provider 侧使用自然语言 `reason`。
 - **可选增强原则**：不提供普通/严格模式选择；缺少参考图时发出警告并保留文字生成，不要求四类人物图齐备或独立服装图。但实际入选发送的原图在提交前必须校验文件可读且 SHA256 未变。
 
-## 5. ImageSpec 编译与失效机制
+## 5. ImageSpec 按需单轨编译与失效机制
 
 核心文件：`backend/services/image_spec_service.py`、`backend/services/image_spec_compilers.py`、`backend/jobs/handlers/image_spec_compile.py`。
 
-- **三类模型无关 Prompt**：统一使用 `ImagePromptType`（`tag`、`natural_language`、`hybrid`），**不得以具体图片模型、checkpoint 或模型家族做业务分支**。
-  - 每页共享同一个 `ShotPlan`，分别生成 3 条 `ImageSpec`；同页同类型只保留 1 条当前有效规格。
-  - `hybrid` 同时保存 tag 与自然语言组件，正/负向 Prompt 组合顺序均为 **“自然语言 + 换行 + tag”**。
-  - Negative Prompt preset 分别维护 tag 与自然语言内容；ShotPlanner 与 Negative preset 均在生图准备页管理。
+- **按需单轨模型无关 Prompt**：统一使用 `ImagePromptType`（`tag`、`natural_language`、`hybrid`），**不得以具体图片模型、checkpoint 或模型家族做业务分支**。
+  - 每次编译只生成用户选定的 **1 种 `prompt_type`**（前端默认对齐当前默认生图工具的 `prompt_type`），每页仅发起 **1 次 LLM 调用**并落库 **1 条正向 `ImageSpec`**；切换不同格式工具时再按需编译目标格式即可，同页不同格式独立共存，同页同类型只保留 1 条当前有效规格。
+  - `ImageSpec` 只保存正向提示词与参考图方案，不保存 `negative_prompt` 或 `negative_prompt_preset_id`。
+  - 全局 Negative Prompt preset 在「设置 → 生图工具」统一管理（允许 `tag_content` 或 `natural_language_content` 单独留空，至少一项非空），出图提交时按工具 `prompt_type` 解析注入（`hybrid` 按“自然语言 + 换行 + tag”拼接非空部分）；ShotPlanner 规则预设仍在生图准备页管理。
 - **确定性逐页上下文**：
-  - 组合项目级 `project_character`、分段级 `script_character`、项目级 `project_scene`、已批准视觉资产、单页结构化脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
-  - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由页面脚本直接表达。
+  - 组合项目级 `project_character`、分段级 `script_section_character`、项目级 `project_scene`、已批准视觉资产、单页 4 字段脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
+  - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由 `visual_description` 与 `temporary_state` 直接表达。
 - **单页人工微调与覆盖保护（`ImageSpecSource.MANUAL`）**：
-  - 支持对单页指定格式的 `ImageSpec` 进行人工微调（`PUT /api/image-specs/{spec_id}`）：修改 `positive_prompt`、`negative_prompt` 并从本项目已确认的 `visual_asset` 中增删重排 `reference_asset_ids`，追加保存为 `source=manual` 版本并对齐当前页面 `context_hash`。
+  - 支持对单页指定格式的 `ImageSpec` 进行人工微调（`PUT /api/image-specs/{spec_id}`）：修改 `positive_prompt` 并从本项目已确认的 `visual_asset` 中增删重排 `reference_asset_ids`，追加保存为 `source=manual` 版本并对齐当前页面 `context_hash`。
   - 重新编译（`POST /api/image-specs/scripts/{script_id}/compile`）默认 `overwrite_manual=False`，保护已手动微调的规格不被覆盖；显式传入 `overwrite_manual=True` 时允许 AI 重新编译覆盖。
   - 调用 `POST /api/image-specs/{spec_id}/reset` 可放弃人工微调，基于同页同类型最近一次 `compiled` 版本恢复为自动编译规格。
 - **输出语言与显式准备边界**：
-  - 生图准备通过 `output_language`（`follow_ui` / `zh` / `en`，省略时跟随全局默认）在提交编译时解析并冻结为 `zh` 或 `en`。`ShotPlannerAgent` 直接按冻结语言规划镜头（`output_language` 纳入 `ShotPlan` 缓存 Hash 实现跨语言隔离），`BaseImageSpecCompiler` 使用对应双语模板，随后每页统一转换一次 4 个正/负向组件并由三类格式共用，不修改源脚本和设定。
-  - 三类 `ImageSpec` 全部成功后，页面状态更新为 `ComicPageStatus.SPEC_READY`。
+  - 生图准备通过 `output_language`（`follow_ui` / `zh` / `en`，省略时跟随全局默认）在提交编译时解析并冻结为 `zh` 或 `en`。`ShotPlannerAgent` 直接按冻结语言与目标 `prompt_type` 一次输出选图元数据与 `positive_prompt`（`output_language` 与 `prompt_type` 均纳入 `ShotPlan` 缓存隔离），不再做模板二次拼接或二次翻译调用，也不修改源脚本和设定。
+  - 目标 `prompt_type` 的 `ImageSpec` 编译成功后，页面状态更新为 `ComicPageStatus.SPEC_READY`。
   - **漫画出图只消费已有且未过期的 ImageSpec**，绝不自动调 LLM 补齐、翻译或重新准备。
 - **逐页来源 Hash 与局部失效**：
-  - 脚本文本、绑定角色/场景、本页 `scene_conditions`、素材确认/撤回/版本/归属/造型关联变化均进入逐页来源 Hash。
-  - 变更仅使受影响页的准备过期并取消其旧最终选图，保留既有候选图，且不影响已冻结出图批次；再次准备时，来源 Hash 相同的页面复用已有 ShotPlan 与规格。
+  - 脚本文本、绑定角色/场景、本页 `scene_conditions`、素材确认/撤回/版本/归属/造型关联变化均进入逐页来源 Hash（负向词预设变更不会使 `ImageSpec` 失效）。
+  - 变更仅使受影响页的准备过期并取消其旧最终选图，保留既有候选图，且不影响已冻结出图批次；再次准备时，来源 Hash 与目标 `prompt_type` 相同的页面复用已有 ShotPlan 与规格。
 - **后台执行与并发安全**：
   - ImageSpec 编译通过 `backend/jobs` 的 `llm` 通道执行（`ImageSpecCompileHandler`）：`POST /api/image-specs/scripts/{script_id}/compile` 在单事务内校验脚本审查状态与预设、冻结页面快照与预设快照（严禁写入 API Key）、按 `active_key = "image_spec_compile:script:{script_id}"` 互斥建 Job 并返回 `202 { job, task }`（重复提交返回 `409 job.already_active` 且不残留孤儿编译记录）。
   - 并发镜头规划（`plan_page_from_snapshot`）只操作不可变快照字典，绝不共享 SQLAlchemy `Session`；每页编译落库经 `ctx.db_if_lease_active` 打开独立短会话并检查 `run_token` 租约。
