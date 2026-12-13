@@ -475,7 +475,9 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
 
   assert.equal(settingsUi.parseSettingsTab('api'), 'api')
   assert.equal(settingsUi.parseSettingsTab('review-rules'), 'review-rules')
-  assert.equal(settingsUi.parseSettingsTab('bad'), 'general')
+  assert.equal(settingsUi.parseSettingsTab('evaluation'), 'evaluation')
+  assert.equal(settingsUi.parseSettingsTab('general'), 'evaluation')
+  assert.equal(settingsUi.parseSettingsTab('bad'), 'api')
 
   // OpenAI 兼容生图工具缺名称时返回 emptyTool 而非 ComfyUI 的 emptyWorkflow
   const missingOpenAiName = settingsUi.validateImageToolForm({
@@ -534,6 +536,7 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
       },
     },
     '@/components/settings/settingsUi': settingsUi,
+    '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},
   })
 
@@ -558,6 +561,7 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
 
     const savedMissingNode = await state.saveWorkflow()
     assert.equal(savedMissingNode, false)
+    assert.equal(state.activeDialogTab.value, 'workflow')
     assert.ok(state.workflowAdvancedSections.value.includes('node-mapping'))
     assert.deepEqual(focused, ['positiveNodeId'])
     assert.equal(state.invalidFieldKey.value, 'positiveNodeId')
@@ -568,8 +572,9 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
     await flush()
     assert.equal(state.invalidFieldKey.value, null)
 
-    // OpenAI 工具 extra_body_json 非法且 provider-options 折叠：自动展开 provider-options 并聚焦 extra_body_json
+    // OpenAI 工具 extra_body_json 非法：自动切换至 advanced 标签页、展开 provider-options 并聚焦 extra_body_json
     state.workflowAdvancedSections.value = []
+    state.activeDialogTab.value = 'basic'
     state.workflowForm.provider = 'openai_images_compatible'
     state.workflowForm.api_base_url = 'https://api.example.com/v1'
     state.workflowForm.model = 'gpt-image-1'
@@ -580,6 +585,7 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
     }
     const savedBadExtra = await state.saveWorkflow()
     assert.equal(savedBadExtra, false)
+    assert.equal(state.activeDialogTab.value, 'advanced')
     assert.ok(state.workflowAdvancedSections.value.includes('provider-options'))
     assert.equal(focused.at(-1), 'extra_body_json')
 
@@ -631,6 +637,7 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
       },
       updateModelSystemPrompt: async () => ({}),
     },
+    '@/components/workspace/InfoTip.vue': {},
     './SystemPromptEditor.vue': {},
   })
 
@@ -703,13 +710,13 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
   }
 })
 
-test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页签表单接入 useUnsavedGuard 与底部未保存条', async () => {
+test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页签表单接入 useUnsavedGuard 切页拦截', async () => {
   const loader = createSrcLoader()
   const settingsUi = loader.load('components/settings/settingsUi.ts')
 
   const route = vue.reactive({
     path: '/settings',
-    query: { tab: 'general', return_to: '/outline?project_id=3' },
+    query: { tab: 'review-rules', return_to: '/outline?project_id=3' },
   })
   const replacements = []
   let confirmResult = false
@@ -781,6 +788,7 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     '@/components/settings/ScriptReviewRuleManager.vue': {},
     '@/components/settings/SystemPromptManager.vue': {},
     '@/components/settings/settingsUi': settingsUi,
+    '@/components/workspace/InfoTip.vue': {},
     '@/composables/useUnsavedGuard': {
       useUnsavedGuard: ({ isDirty }) => ({
         dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
@@ -800,10 +808,10 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
   try {
     mountedHook()
     await flush()
-    assert.equal(state.activeSettingsTab.value, 'general')
+    assert.equal(state.activeSettingsTab.value, 'review-rules')
     assert.equal(state.hasUnsavedChanges.value, false)
 
-    // 修改通用设置并发数 -> 出现未保存状态
+    // 修改脚本与监督页签的并发数 -> 出现未保存状态
     state.appSettings.script_section_max_concurrency = 6
     assert.equal(state.appSettingsDirty.value, true)
     assert.equal(state.hasUnsavedChanges.value, true)
@@ -813,15 +821,15 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     confirmResult = false
     await state.selectSettingsTab('api')
     assert.equal(confirmCalls, 1)
-    assert.equal(state.activeSettingsTab.value, 'general')
+    assert.equal(state.activeSettingsTab.value, 'review-rules')
     assert.equal(state.appSettings.script_section_max_concurrency, 6)
 
     // 浏览器后退引起的同路由 ?tab= 变化同样被 onBeforeRouteUpdate 拦截
     assert.equal(await routeUpdateGuard({ query: { tab: 'prompts' } }), false)
     assert.equal(confirmCalls, 2)
 
-    // 点击底部栏保存全部修改 -> 落库并清空脏态
-    await state.saveActiveTabChanges()
+    // 卡片内独立保存并发数 -> 落库并清空脏态
+    assert.equal(await state.saveAppSettings(), true)
     assert.equal(savedConcurrency, 6)
     assert.equal(state.hasUnsavedChanges.value, false)
 
@@ -848,7 +856,7 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     assert.equal(state.form.name, 'DeepSeek')
     assert.equal(state.hasUnsavedChanges.value, false)
 
-    // 子模块脏态同样汇总至 hasUnsavedChanges（prompts / image-tools / review-rules）
+    // 子模块脏态同样汇总至 hasUnsavedChanges（prompts / image-tools / review-rules / evaluation）
     state.onSystemPromptsDirtyChange(true, 3)
     assert.equal(state.hasUnsavedChanges.value, true)
     assert.equal(state.unsavedChangeCount.value, 3)
@@ -863,6 +871,13 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     await flush()
     assert.equal(state.activeSettingsTab.value, 'image-tools')
     state.imageToolDirty.value = true
+    assert.equal(state.hasUnsavedChanges.value, true)
+
+    route.query = { tab: 'evaluation', return_to: '/outline?project_id=3' }
+    await flush()
+    assert.equal(state.activeSettingsTab.value, 'evaluation')
+    state.consistencySettings.occm_min = 80
+    assert.equal(state.consistencySettingsDirty.value, true)
     assert.equal(state.hasUnsavedChanges.value, true)
   } finally {
     scope.stop()
@@ -882,6 +897,7 @@ test('JevSettingsCard 与 ScriptReviewRuleManager 正确跟踪脏态、放弃修
     'element-plus': { ElMessage: { success() {}, error() {} } },
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
     '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/components/workspace/InfoTip.vue': {},
     '@/api/settings': {
       getJevConfig: async () => ({
         base_url: 'https://api.typesafe.ai',
@@ -946,9 +962,11 @@ test('JevSettingsCard 与 ScriptReviewRuleManager 正确跟踪脏态、放弃修
       onMounted: (fn) => { ruleMounted = fn },
       onBeforeUnmount: () => {},
     },
+    '@element-plus/icons-vue': {},
     'element-plus': { ElMessage: { success() {}, error() {} } },
     'vue-i18n': { useI18n: () => ({ t: (k) => k, te: () => true }) },
     '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/components/workspace/InfoTip.vue': {},
     '@/api/projects': { listProjects: async () => [] },
     '@/api/scripts': { listProjectScriptTasks: async () => [], listScriptTaskPages: async () => [] },
     '@/api/settings': {
@@ -1032,7 +1050,17 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
   assert.match(convSource, /ai-gradient-button/, 'ConversationPanel keeps the sole AI gradient Send button')
 
   const outlinePanelSource = read('components/outline/OutlinePanel.vue')
-  assert.equal(outlinePanelSource.includes('InfoTip'), false, 'OutlinePanel must not nest InfoTip inside tabs')
+  const outlinePanelTemplate = outlinePanelSource.match(/<template>[\s\S]*<\/template>/)?.[0] || ''
+  assert.equal(
+    /<el-tabs\b[\s\S]*?<InfoTip/.test(outlinePanelTemplate),
+    false,
+    'OutlinePanel must not nest InfoTip inside <el-tabs>',
+  )
+  assert.equal(
+    /<button\b(?:(?!<\/button>)[\s\S])*?<InfoTip/.test(outlinePanelTemplate),
+    false,
+    'OutlinePanel must not nest InfoTip inside <button>',
+  )
   assert.match(outlinePanelSource, /prose-measure/, 'OutlinePanel must apply .prose-measure for 68ch reading')
   assert.equal(outlinePanelSource.includes('localStorage'), false, 'OutlinePanel tab must sync with URL instead of localStorage')
 
@@ -1043,17 +1071,32 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
   assert.match(outlineViewSource, /EmptyGuidance/)
   assert.match(outlineViewSource, /52fr.*48fr/)
 
-  // /settings 专项检查：全页零渐变、零 InfoTip、零手写 tabindex="0" icon
+  // /settings 专项检查：全页零渐变、零手写 tabindex="0" icon，InfoTip 严禁嵌套进 button 或 collapse #title
   for (const rel of settingsFiles) {
     const content = read(rel)
+    const templateMatch = content.match(/<template>[\s\S]*<\/template>/)
+    const template = templateMatch ? templateMatch[0] : ''
     assert.equal(/linear-gradient|radial-gradient|ai-gradient-button/.test(content), false, `${rel} must have zero gradients`)
-    assert.equal(content.includes('InfoTip'), false, `${rel} must not use InfoTip`)
     assert.equal(/<el-icon[^>]*tabindex=/.test(content), false, `${rel} must not use focusable el-icon`)
+    assert.equal(
+      /<button\b(?:(?!<\/button>)[\s\S])*?<InfoTip/.test(template),
+      false,
+      `${rel} must not nest InfoTip inside <button>`,
+    )
+    assert.equal(
+      /<el-collapse-item\b(?:(?!<\/el-collapse-item>)[\s\S])*?<template #title>(?:(?!<\/template>)[\s\S])*?<InfoTip/.test(
+        template,
+      ),
+      false,
+      `${rel} must not nest InfoTip inside collapse #title`,
+    )
   }
 
   const settingsViewSource = read('views/SettingsView.vue')
   assert.match(settingsViewSource, /ReturnToWorkspaceBar/)
   assert.match(settingsViewSource, /useUnsavedGuard/)
+  assert.equal(settingsViewSource.includes('settings-unsaved-bar'), false, 'SettingsView must not render competing bottom unsaved bar')
+  assert.match(settingsViewSource, /role="tablist"/)
   assert.match(settingsViewSource, /<button[\s\S]*class="config-item"/)
   assert.match(settingsViewSource, /autocomplete="off"/)
   assert.match(settingsViewSource, /:spellcheck="false"/)
@@ -1064,6 +1107,8 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
 
   const promptManagerSource = read('components/settings/SystemPromptManager.vue')
   const promptEditorSource = read('components/settings/SystemPromptEditor.vue')
+  assert.equal(promptManagerSource.includes('prompt-manager__icon'), false, 'SystemPromptManager must not render standalone icon box')
+  assert.match(promptManagerSource, /countLeafPrompts/)
   assert.match(promptManagerSource, /@current-change=/)
   for (const lowContrastHex of ['#929bad', '#a0a9b8', '#949eaf', '#9ca5b4', '#9aa4b4', '#8792a4', '#8994a6', '#7a8598']) {
     assert.equal(promptManagerSource.includes(lowContrastHex), false, `SystemPromptManager still has low-contrast ${lowContrastHex}`)

@@ -33,7 +33,7 @@ export const WORKSPACE_TITLE_KEYS: Readonly<Record<string, string>> = {
   '/image-generation': 'routeTitles.imageGeneration',
 }
 
-export type SettingsTabKey = 'general' | 'api' | 'image-tools' | 'prompts' | 'review-rules'
+export type SettingsTabKey = 'api' | 'image-tools' | 'prompts' | 'review-rules' | 'evaluation'
 
 export type ResolvedReturnTarget = {
   fullPath: string

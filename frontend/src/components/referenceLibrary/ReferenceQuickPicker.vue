@@ -102,13 +102,7 @@ const resetScrollKey = computed(() => [
   <UnifiedQuickPicker
     dialog-class="reference-quick-dialog"
     :title="t('referenceLibrary.quick.title')"
-    :help="
-      t(
-        category === 'character'
-          ? 'referenceLibrary.quick.characterHelp'
-          : 'referenceLibrary.quick.autoHelp',
-      )
-    "
+    :help="category === 'character' ? t('referenceLibrary.quick.characterHelp') : ''"
     :sections="sections"
     :highlighted-key="selectedImageKey"
     :busy="busy"

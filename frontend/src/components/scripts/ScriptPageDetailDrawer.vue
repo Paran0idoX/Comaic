@@ -11,6 +11,7 @@ import type {
   ScriptScene,
 } from '@/api/scripts'
 import ScriptReviewAnnotationBlock from '@/components/scripts/ScriptReviewAnnotationBlock.vue'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 
 const props = withDefaults(
@@ -121,17 +122,19 @@ const blockedAnnotations = computed(() =>
         >
           {{ reviewStatusLabel }}
         </el-tag>
+        <span v-if="page?.script_source === 'manual'" class="field-with-info">
+          <el-tag size="small" type="info" effect="plain">
+            {{ t('scripts.scriptSource.manual') }}
+          </el-tag>
+          <InfoTip
+            :content="t('scripts.scriptSource.manualHint')"
+            :label="t('scripts.scriptSource.manual')"
+          />
+        </span>
       </div>
     </template>
 
     <div v-if="page?.summary" class="script-detail">
-      <div v-if="page.script_source === 'manual'" class="script-detail__source-banner">
-        <el-tag size="small" type="info" effect="plain">
-          {{ t('scripts.scriptSource.manual') }}
-        </el-tag>
-        <span>{{ t('scripts.scriptSource.manualHint') }}</span>
-      </div>
-
       <section v-if="blockedAnnotations.length > 0" class="script-detail__section">
         <h3 class="script-detail__heading">{{ t('scripts.annotations.sectionTitle') }}</h3>
         <ScriptReviewAnnotationBlock :annotations="blockedAnnotations" />

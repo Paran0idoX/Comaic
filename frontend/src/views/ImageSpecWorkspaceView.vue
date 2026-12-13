@@ -431,7 +431,7 @@ const activeCompileSummary = computed(() => {
 const historicalCompileBanner = computed<{
   status: JobStatus
   title: string
-  summary: string
+  summary?: string
   percentage: number | null
   errorCode: string | null
   errorMessage: string | null
@@ -451,7 +451,7 @@ const historicalCompileBanner = computed<{
       summary:
         failure.completedSpecs > 0
           ? t('imageSpecs.messages.compiledWithFailures')
-          : t('imageSpecs.runtime.retryAfterFix'),
+          : undefined,
       percentage:
         totalSpecs > 0 ? Math.min(100, Math.round((failure.completedSpecs * 100) / totalSpecs)) : null,
       errorCode: failure.code,
@@ -1744,7 +1744,8 @@ onBeforeUnmount(() => {
 }
 
 .context-task-select {
-  width: min(260px, 100%);
+  width: 260px;
+  max-width: 100%;
 }
 
 .context-btn-count {
@@ -1770,7 +1771,8 @@ onBeforeUnmount(() => {
 }
 
 .spec-result-toolbar :deep(.el-input) {
-  width: min(280px, 100%);
+  width: 280px;
+  max-width: 100%;
 }
 
 .spec-result-toolbar__count {
@@ -1932,7 +1934,8 @@ onBeforeUnmount(() => {
 
 @media (max-width: 1023.98px) {
   .spec-result-toolbar :deep(.el-input) {
-    width: min(240px, 100%);
+    width: 240px;
+    max-width: 100%;
   }
 }
 

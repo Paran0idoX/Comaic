@@ -3,26 +3,29 @@ import type { LLMProvider } from '@/api/settings'
 import type { SettingsTabKey } from '@/components/layout/shellNavigation'
 
 export const SETTINGS_TABS: readonly SettingsTabKey[] = [
-  'general',
   'api',
   'image-tools',
   'prompts',
   'review-rules',
+  'evaluation',
 ]
 
-/** 解析系统设置页的 ?tab= 查询参数，未知或空值统一回退到 general。 */
+/** 解析系统设置页的 ?tab= 查询参数；兼容历史 general 链接映射至 evaluation，其余空值或未知值默认落到 api。 */
 export const parseSettingsTab = (raw: unknown): SettingsTabKey => {
   const candidate = Array.isArray(raw) ? raw[0] : raw
   if (
-    candidate === 'general' ||
     candidate === 'api' ||
     candidate === 'image-tools' ||
     candidate === 'prompts' ||
-    candidate === 'review-rules'
+    candidate === 'review-rules' ||
+    candidate === 'evaluation'
   ) {
     return candidate
   }
-  return 'general'
+  if (candidate === 'general') {
+    return 'evaluation'
+  }
+  return 'api'
 }
 
 export type LlmFormSnapshotInput = {
@@ -60,6 +63,8 @@ export const serializeConsistencySettings = (settings: ConsistencyThresholds): s
 
 export type ImageToolCollapseSection = 'node-mapping' | 'provider-options' | 'structured-json'
 
+export type ImageToolDialogTab = 'basic' | 'workflow' | 'advanced'
+
 export type ImageToolFieldKey =
   | 'name'
   | 'workflow_json'
@@ -75,6 +80,7 @@ export type ImageToolFieldKey =
 
 export type ImageToolValidationIssue = {
   field: ImageToolFieldKey
+  tab: ImageToolDialogTab
   section: ImageToolCollapseSection | null
   messageKey: string
   fieldLabelKey?: string
@@ -123,8 +129,8 @@ export const hasExplicitBindingSource = (bindings: unknown, source: string): boo
   )
 
 /**
- * 按表单从上到下顺序校验生图工具表单，返回首个不合法字段及其所属折叠区，
- * 以便提交失败时自动展开折叠区并把焦点移到首个错误输入项。
+ * 按表单从上到下顺序校验生图工具表单，返回首个不合法字段、所属标签页与折叠区，
+ * 以便提交失败时自动切到对应标签页、展开折叠区并把焦点移到首个错误输入项。
  */
 export const validateImageToolForm = (
   form: ImageToolFormValidationInput,
@@ -132,6 +138,7 @@ export const validateImageToolForm = (
   if (!form.name.trim()) {
     return {
       field: 'name',
+      tab: 'basic',
       section: null,
       messageKey:
         form.provider === 'openai_images_compatible'
@@ -148,6 +155,7 @@ export const validateImageToolForm = (
     if (!form.workflow_json.trim()) {
       return {
         field: 'workflow_json',
+        tab: 'workflow',
         section: null,
         messageKey: 'imageGeneration.errors.emptyWorkflow',
       }
@@ -155,6 +163,7 @@ export const validateImageToolForm = (
     if (!isJsonObjectString(form.workflow_json)) {
       return {
         field: 'workflow_json',
+        tab: 'workflow',
         section: null,
         messageKey: 'imageGeneration.errors.workflowJsonInvalid',
       }
@@ -162,6 +171,7 @@ export const validateImageToolForm = (
     if (form.bindingsJsonEdited && parsedBindings === null) {
       return {
         field: 'bindings_json',
+        tab: 'advanced',
         section: 'structured-json',
         messageKey: 'imageGeneration.errors.configurationJsonInvalid',
         fieldLabelKey: 'imageGeneration.workflows.bindings',
@@ -176,12 +186,14 @@ export const validateImageToolForm = (
       if (form.bindingsJsonEdited && hasExplicitBindings) {
         return {
           field: 'bindings_json',
+          tab: 'advanced',
           section: 'structured-json',
           messageKey: 'imageGeneration.workflows.nodeMappingRequired',
         }
       }
       return {
         field: !form.positiveNodeId.trim() ? 'positiveNodeId' : 'positiveInputName',
+        tab: 'workflow',
         section: 'node-mapping',
         messageKey: 'imageGeneration.workflows.nodeMappingRequired',
       }
@@ -190,6 +202,7 @@ export const validateImageToolForm = (
     if (!form.bindingsJsonEdited && seedMismatch) {
       return {
         field: !form.seedNodeId.trim() ? 'seedNodeId' : 'seedInputName',
+        tab: 'workflow',
         section: 'node-mapping',
         messageKey: 'imageGeneration.workflows.seedPairInvalid',
       }
@@ -198,6 +211,7 @@ export const validateImageToolForm = (
     if (!form.api_base_url.trim()) {
       return {
         field: 'api_base_url',
+        tab: 'workflow',
         section: null,
         messageKey: 'imageGeneration.errors.emptyTool',
       }
@@ -205,6 +219,7 @@ export const validateImageToolForm = (
     if (!form.model.trim()) {
       return {
         field: 'model',
+        tab: 'workflow',
         section: null,
         messageKey: 'imageGeneration.errors.emptyTool',
       }
@@ -212,6 +227,7 @@ export const validateImageToolForm = (
     if (form.extra_body_json.trim() && !isJsonObjectString(form.extra_body_json)) {
       return {
         field: 'extra_body_json',
+        tab: 'advanced',
         section: 'provider-options',
         messageKey: 'imageGeneration.errors.extraBodyJsonInvalid',
       }
@@ -221,6 +237,7 @@ export const validateImageToolForm = (
   if (!isJsonObjectString(form.capabilities_json)) {
     return {
       field: 'capabilities_json',
+      tab: 'advanced',
       section: 'structured-json',
       messageKey: 'imageGeneration.errors.configurationJsonInvalid',
       fieldLabelKey: 'imageGeneration.workflows.capabilities',
@@ -230,6 +247,7 @@ export const validateImageToolForm = (
   if (parsedBindings === null) {
     return {
       field: 'bindings_json',
+      tab: 'advanced',
       section: 'structured-json',
       messageKey: 'imageGeneration.errors.configurationJsonInvalid',
       fieldLabelKey: 'imageGeneration.workflows.bindings',

@@ -43,6 +43,15 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
+const promptTypesInfoContent = computed(() =>
+  [
+    t('imageSpecs.promptTypeHint'),
+    ...IMAGE_SPEC_PROMPT_TYPE_ORDER.map(
+      (type) => `${t(`imageSpecs.promptTypes.${type}`)}${t('reviewRules.labelSeparator')}${t(`imageSpecs.promptTypes.${type}Hint`)}`,
+    ),
+  ].join(' '),
+)
+
 const drawerVisible = computed({
   get: () => props.visible,
   set: (value: boolean) => emit('update:visible', value),
@@ -113,7 +122,6 @@ const handleTabKeydown = (event: KeyboardEvent) => {
     <template #header>
       <div class="spec-config-drawer__header">
         <h2 class="spec-config-drawer__title">{{ t('imageSpecs.configDrawerTitle') }}</h2>
-        <p class="spec-config-drawer__subtitle">{{ t('imageSpecs.configDrawerSubtitle') }}</p>
       </div>
     </template>
 
@@ -216,22 +224,11 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         </el-form>
 
         <div class="spec-config-drawer__scope">
-          <span class="spec-config-drawer__scope-label">{{ t('imageSpecs.readiness.scope') }}</span>
+          <span class="spec-config-drawer__scope-label field-with-info">
+            {{ t('imageSpecs.readiness.scope') }}
+            <InfoTip :content="promptTypesInfoContent" :label="t('imageSpecs.readiness.scope')" />
+          </span>
           <strong class="tabular">{{ scopeText }}</strong>
-        </div>
-
-        <div class="spec-config-drawer__formats">
-          <p class="spec-config-drawer__formats-hint">{{ t('imageSpecs.promptTypeHint') }}</p>
-          <div class="spec-config-drawer__format-list">
-            <div
-              v-for="type in IMAGE_SPEC_PROMPT_TYPE_ORDER"
-              :key="type"
-              class="spec-config-drawer__format-item"
-            >
-              <strong>{{ t(`imageSpecs.promptTypes.${type}`) }}</strong>
-              <span>{{ t(`imageSpecs.promptTypes.${type}Hint`) }}</span>
-            </div>
-          </div>
         </div>
 
         <div class="spec-config-drawer__submit">
@@ -256,10 +253,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         class="spec-config-drawer__section"
       >
         <div class="spec-config-drawer__presets-bar">
-          <div class="title-with-info">
-            <h3>{{ t('imageSpecs.presets.title') }}</h3>
-            <InfoTip :content="t('imageSpecs.presets.hint')" :label="t('imageSpecs.presets.title')" />
-          </div>
+          <h3>{{ t('imageSpecs.presets.title') }}</h3>
           <el-button
             size="small"
             :icon="Plus"
@@ -278,8 +272,8 @@ const handleTabKeydown = (event: KeyboardEvent) => {
               </el-tag>
             </div>
             <strong class="spec-config-drawer__preset-name">{{ preset.name }}</strong>
-            <p class="spec-config-drawer__preset-desc">
-              {{ preset.description || t('imageSpecs.presets.noDescription') }}
+            <p v-if="preset.description" class="spec-config-drawer__preset-desc">
+              {{ preset.description }}
             </p>
             <div class="spec-config-drawer__preset-actions">
               <el-button link type="primary" :icon="EditPen" @click="emit('editPreset', preset)">

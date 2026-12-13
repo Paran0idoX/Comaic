@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import {
+  ArrowDown,
+  ArrowRight,
   Connection,
   Delete,
-  MoreFilled,
   Plus,
   RefreshRight,
   Select,
   Star,
-  Warning,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -46,6 +46,7 @@ import {
   serializeConsistencySettings,
   serializeLlmForm,
 } from '@/components/settings/settingsUi'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import { formatLocalDateTime } from '@/utils/datetime'
 
@@ -58,7 +59,6 @@ const saving = ref(false)
 const savingAppSettings = ref(false)
 const loadingConsistencySettings = ref(false)
 const savingConsistencySettings = ref(false)
-const savingAll = ref(false)
 const testing = ref(false)
 const activating = ref(false)
 const deleting = ref(false)
@@ -78,7 +78,7 @@ const syncNarrowViewport = () => {
   isNarrowViewport.value = narrowViewportMedia.matches
 }
 
-const consistencyAdvancedSections = ref<string[]>([])
+const runtimeDetailsExpanded = ref(false)
 const appSettingsLoaded = ref(false)
 const appSettings = reactive({
   script_section_max_concurrency: 10,
@@ -115,7 +115,7 @@ const form = reactive({
 })
 const savedLlmFormJson = ref(serializeLlmForm(form))
 
-// 子模块未保存状态与引用，统一汇聚到页面级 useUnsavedGuard 和底部未保存条。
+// 子模块未保存状态统一汇总至页面级 useUnsavedGuard，切页或切标签时统一拦截提醒，页面内由各卡片独立保存。
 const jevConnectionRef = ref<InstanceType<typeof JevSettingsCard> | null>(null)
 const jevSupervisionRef = ref<InstanceType<typeof JevSettingsCard> | null>(null)
 const imageToolManagerRef = ref<InstanceType<typeof ImageToolManager> | null>(null)
@@ -153,9 +153,6 @@ const llmFormDirty = computed(
 )
 
 const unsavedChangeCount = computed(() => {
-  if (activeSettingsTab.value === 'general') {
-    return (appSettingsDirty.value ? 1 : 0) + (consistencySettingsDirty.value ? 1 : 0)
-  }
   if (activeSettingsTab.value === 'api') {
     return (llmFormDirty.value ? 1 : 0) + (jevConnectionDirty.value ? 1 : 0)
   }
@@ -165,7 +162,14 @@ const unsavedChangeCount = computed(() => {
   if (activeSettingsTab.value === 'prompts') {
     return systemPromptsDirty.value ? Math.max(1, systemPromptsDirtyCount.value) : 0
   }
-  return (jevSupervisionDirty.value ? 1 : 0) + (reviewRulesDirty.value ? 1 : 0)
+  if (activeSettingsTab.value === 'review-rules') {
+    return (
+      (appSettingsDirty.value ? 1 : 0) +
+      (jevSupervisionDirty.value ? 1 : 0) +
+      (reviewRulesDirty.value ? 1 : 0)
+    )
+  }
+  return consistencySettingsDirty.value ? 1 : 0
 })
 
 const hasUnsavedChanges = computed(() => unsavedChangeCount.value > 0)
@@ -200,11 +204,11 @@ const selectedProviderRequiresBaseUrl = computed(
 )
 
 const settingsNavItems = computed<Array<{ key: SettingsTabKey; label: string }>>(() => [
-  { key: 'general', label: t('settings.tabs.general') },
   { key: 'api', label: t('settings.tabs.api') },
   { key: 'image-tools', label: t('settings.tabs.imageTools') },
   { key: 'prompts', label: t('systemPrompts.title') },
-  { key: 'review-rules', label: t('reviewRules.title') },
+  { key: 'review-rules', label: t('settings.tabs.scriptsAndReview') },
+  { key: 'evaluation', label: t('settings.tabs.evaluation') },
 ])
 
 const providerLabel = (provider: LLMProvider) => {
@@ -286,11 +290,6 @@ const resetChildDirtyFlags = () => {
 }
 
 const discardActiveTabChanges = () => {
-  if (activeSettingsTab.value === 'general') {
-    discardAppSettings()
-    discardConsistencySettings()
-    return
-  }
   if (activeSettingsTab.value === 'api') {
     discardLlmForm()
     jevConnectionRef.value?.discard()
@@ -304,8 +303,13 @@ const discardActiveTabChanges = () => {
     systemPromptManagerRef.value?.discardAll()
     return
   }
-  jevSupervisionRef.value?.discard()
-  reviewRuleManagerRef.value?.discard()
+  if (activeSettingsTab.value === 'review-rules') {
+    discardAppSettings()
+    jevSupervisionRef.value?.discard()
+    reviewRuleManagerRef.value?.discard()
+    return
+  }
+  discardConsistencySettings()
 }
 
 const selectSettingsTab = async (nextTab: SettingsTabKey) => {
@@ -402,8 +406,8 @@ const loadConsistencySettings = async () => {
   try {
     const result = await getConsistencySettings()
     applyConsistencySettings(result)
-    if (!result.runtime.ready && !consistencyAdvancedSections.value.includes('runtime')) {
-      consistencyAdvancedSections.value.push('runtime')
+    if (!result.runtime.ready) {
+      runtimeDetailsExpanded.value = true
     }
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('settings.errors.consistencyLoadFailed')))
@@ -414,9 +418,6 @@ const loadConsistencySettings = async () => {
 
 const applyRecommendedConsistencySettings = () => {
   Object.assign(consistencySettings, recommendedConsistencyThresholds)
-  if (!consistencyAdvancedSections.value.includes('thresholds')) {
-    consistencyAdvancedSections.value.push('thresholds')
-  }
   ElMessage.info(t('settings.messages.consistencyDefaultsApplied'))
 }
 
@@ -552,35 +553,6 @@ const saveConfig = async (): Promise<boolean> => {
   }
 }
 
-const saveActiveTabChanges = async () => {
-  if (savingAll.value || !hasUnsavedChanges.value) return
-  savingAll.value = true
-  try {
-    if (activeSettingsTab.value === 'general') {
-      if (appSettingsDirty.value) await saveAppSettings()
-      if (consistencySettingsDirty.value) await saveConsistencySettings()
-      return
-    }
-    if (activeSettingsTab.value === 'api') {
-      if (llmFormDirty.value) await saveConfig()
-      if (jevConnectionDirty.value) await jevConnectionRef.value?.save()
-      return
-    }
-    if (activeSettingsTab.value === 'image-tools') {
-      if (imageToolDirty.value) await imageToolManagerRef.value?.save()
-      return
-    }
-    if (activeSettingsTab.value === 'prompts') {
-      if (systemPromptsDirty.value) await systemPromptManagerRef.value?.saveAll()
-      return
-    }
-    if (jevSupervisionDirty.value) await jevSupervisionRef.value?.save()
-    if (reviewRulesDirty.value) await reviewRuleManagerRef.value?.save()
-  } finally {
-    savingAll.value = false
-  }
-}
-
 const activateSelectedConfig = async () => {
   if (selectedConfigId.value === null) {
     return
@@ -666,7 +638,7 @@ watch(
 )
 
 watch(activeSettingsTab, (tab) => {
-  if (tab === 'general' && consistencyRuntime.value === null && !loadingConsistencySettings.value) {
+  if (tab === 'evaluation' && consistencyRuntime.value === null && !loadingConsistencySettings.value) {
     void loadConsistencySettings()
   }
 })
@@ -678,7 +650,7 @@ onMounted(() => {
     narrowViewportMedia.addEventListener('change', syncNarrowViewport)
   }
   void loadConfigs()
-  if (activeSettingsTab.value === 'general') {
+  if (activeSettingsTab.value === 'evaluation') {
     void loadConsistencySettings()
   }
 })
@@ -692,326 +664,99 @@ onBeforeUnmount(() => {
   <section v-loading="loading" class="settings-page">
     <ReturnToWorkspaceBar />
 
-    <div class="settings-shell">
-      <nav class="sheet settings-nav" :aria-label="t('settings.title')">
-        <button
-          v-for="item in settingsNavItems"
-          :key="item.key"
-          type="button"
-          class="settings-nav__item"
-          :class="{ 'settings-nav__item--active': activeSettingsTab === item.key }"
-          :aria-current="activeSettingsTab === item.key ? 'page' : undefined"
-          @click="selectSettingsTab(item.key)"
+    <!-- 顶部吸顶水平分段导航，释放左侧 238px 工作宽度，全页严格零渐变。 -->
+    <nav class="sheet settings-tabs" role="tablist" :aria-label="t('settings.title')">
+      <button
+        v-for="item in settingsNavItems"
+        :key="item.key"
+        type="button"
+        role="tab"
+        class="settings-tabs__item"
+        :class="{ 'is-active': activeSettingsTab === item.key }"
+        :aria-selected="activeSettingsTab === item.key"
+        :data-testid="`settings-tab-${item.key}`"
+        @click="selectSettingsTab(item.key)"
+      >
+        {{ item.label }}
+      </button>
+    </nav>
+
+    <div class="settings-content">
+      <template v-if="activeSettingsTab === 'api'">
+        <section
+          class="sheet api-workspace"
+          :class="{ 'api-workspace--single': configs.length === 0 }"
         >
-          {{ item.label }}
-        </button>
-      </nav>
-
-      <div class="settings-content">
-        <template v-if="activeSettingsTab === 'review-rules'">
-          <JevSettingsCard
-            ref="jevSupervisionRef"
-            mode="supervision"
-            @dirty-change="jevSupervisionDirty = $event"
-          />
-          <ScriptReviewRuleManager
-            ref="reviewRuleManagerRef"
-            @dirty-change="reviewRulesDirty = $event"
-          />
-        </template>
-
-        <SystemPromptManager
-          v-if="activeSettingsTab === 'prompts'"
-          ref="systemPromptManagerRef"
-          @dirty-change="onSystemPromptsDirtyChange"
-        />
-
-        <ImageToolManager
-          v-if="activeSettingsTab === 'image-tools'"
-          ref="imageToolManagerRef"
-          @dirty-change="imageToolDirty = $event"
-        />
-
-        <template v-if="activeSettingsTab === 'general'">
-          <section class="sheet settings-card">
-            <header class="panel-header">
-              <div class="panel-header__copy">
-                <h2>{{ t('settings.generation.title') }}</h2>
-                <p class="panel-subtitle">{{ t('settings.generation.description') }}</p>
+          <aside v-if="configs.length" class="api-workspace__list">
+            <header class="api-list-header">
+              <div class="api-list-header__title">
+                <h2>{{ t('settings.llm.configs') }}</h2>
+                <span class="count-pill tabular">{{ configs.length }}</span>
               </div>
+              <el-button size="small" :icon="Plus" @click="createNewConfig">
+                {{ t('settings.actions.addConfigShort') }}
+              </el-button>
             </header>
-            <div class="settings-form settings-form--compact">
-              <el-form label-position="top" class="settings-form-grid">
-                <el-form-item :label="t('settings.generation.scriptSectionMaxConcurrency')">
-                  <el-input-number
-                    v-model="appSettings.script_section_max_concurrency"
-                    class="tabular"
-                    :min="1"
-                    :max="20"
-                    :aria-label="t('settings.generation.scriptSectionMaxConcurrency')"
-                  />
-                  <p class="field-hint">
-                    {{ t('settings.generation.scriptSectionMaxConcurrencyHint') }}
-                  </p>
-                </el-form-item>
-              </el-form>
-            </div>
-            <footer class="settings-footer">
-              <span class="settings-footer__note">{{ t('settings.generation.appliesToNewTasks') }}</span>
-              <div class="settings-actions">
-                <el-button
-                  type="primary"
-                  :icon="Select"
-                  :loading="savingAppSettings"
-                  @click="saveAppSettings"
-                >
-                  {{ t('settings.actions.saveGeneration') }}
-                </el-button>
-              </div>
-            </footer>
-          </section>
 
-          <section v-loading="loadingConsistencySettings" class="sheet settings-card">
-            <header class="panel-header">
-              <div class="panel-header__copy">
-                <h2>{{ t('settings.consistency.title') }}</h2>
-                <p class="panel-subtitle">{{ t('settings.consistency.description') }}</p>
-              </div>
-              <el-tag
-                :type="consistencyRuntime?.ready ? 'success' : 'danger'"
-                effect="plain"
+            <div class="config-items">
+              <button
+                v-for="config in configs"
+                :key="config.id"
+                type="button"
+                class="config-item"
+                :class="{ 'config-item--selected': !isCreating && config.id === selectedConfigId }"
+                :aria-pressed="!isCreating && config.id === selectedConfigId"
+                @click="selectConfig(config)"
               >
-                {{
-                  consistencyRuntime?.ready
-                    ? t('settings.consistency.runtimeReady')
-                    : t('settings.consistency.runtimeNotReady')
-                }}
-              </el-tag>
-            </header>
-            <div class="settings-form consistency-settings-form">
-              <el-collapse v-model="consistencyAdvancedSections" class="settings-advanced-collapse">
-                <el-collapse-item name="thresholds">
-                  <template #title>
-                    <div class="collapse-title">
-                      <strong>{{ t('settings.consistency.thresholdSection') }}</strong>
-                      <span>{{ t('settings.consistency.thresholdSectionHint') }}</span>
-                    </div>
-                  </template>
-                  <div class="advanced-section-body">
-                    <div class="advanced-section-header">
-                      <p class="section-hint">{{ t('settings.consistency.thresholdHint') }}</p>
-                      <el-button :icon="RefreshRight" @click="applyRecommendedConsistencySettings">
-                        {{ t('settings.consistency.restoreDefaults') }}
-                      </el-button>
-                    </div>
-                    <el-form label-position="top" class="consistency-threshold-grid">
-                      <el-form-item :label="t('settings.consistency.cidsCrossMin')">
-                        <el-input-number
-                          v-model="consistencySettings.cids_cross_min"
-                          class="tabular"
-                          :min="0"
-                          :max="1"
-                          :step="0.01"
-                          :precision="2"
-                        />
-                        <p class="field-hint">{{ t('settings.consistency.metricHints.cidsCross') }}</p>
-                      </el-form-item>
-                      <el-form-item :label="t('settings.consistency.cidsSelfMin')">
-                        <el-input-number
-                          v-model="consistencySettings.cids_self_min"
-                          class="tabular"
-                          :min="0"
-                          :max="1"
-                          :step="0.01"
-                          :precision="2"
-                        />
-                        <p class="field-hint">{{ t('settings.consistency.metricHints.cidsSelf') }}</p>
-                      </el-form-item>
-                      <el-form-item :label="t('settings.consistency.csdCrossMin')">
-                        <el-input-number
-                          v-model="consistencySettings.csd_cross_min"
-                          class="tabular"
-                          :min="0"
-                          :max="1"
-                          :step="0.01"
-                          :precision="2"
-                        />
-                        <p class="field-hint">{{ t('settings.consistency.metricHints.csdCross') }}</p>
-                      </el-form-item>
-                      <el-form-item :label="t('settings.consistency.csdSelfMin')">
-                        <el-input-number
-                          v-model="consistencySettings.csd_self_min"
-                          class="tabular"
-                          :min="0"
-                          :max="1"
-                          :step="0.01"
-                          :precision="2"
-                        />
-                        <p class="field-hint">{{ t('settings.consistency.metricHints.csdSelf') }}</p>
-                      </el-form-item>
-                      <el-form-item :label="t('settings.consistency.occmMin')">
-                        <el-input-number
-                          v-model="consistencySettings.occm_min"
-                          class="tabular"
-                          :min="0"
-                          :max="100"
-                          :step="1"
-                          :precision="1"
-                        />
-                        <p class="field-hint">{{ t('settings.consistency.metricHints.occm') }}</p>
-                      </el-form-item>
-                      <el-form-item :label="t('settings.consistency.copyPasteMax')">
-                        <el-input-number
-                          v-model="consistencySettings.copy_paste_max"
-                          class="tabular"
-                          :min="0"
-                          :max="1"
-                          :step="0.01"
-                          :precision="2"
-                        />
-                        <p class="field-hint">{{ t('settings.consistency.metricHints.copyPaste') }}</p>
-                      </el-form-item>
-                    </el-form>
-                  </div>
-                </el-collapse-item>
-
-                <el-collapse-item name="runtime">
-                  <template #title>
-                    <div class="collapse-title">
-                      <strong>{{ t('settings.consistency.runtimeSection') }}</strong>
-                      <span>{{ t('settings.consistency.runtimeSectionHint') }}</span>
-                    </div>
-                  </template>
-                  <div class="advanced-section-body">
-                    <div v-if="consistencyRuntime" class="runtime-descriptions">
-                      <el-descriptions :column="isNarrowViewport ? 1 : 2" border>
-                        <el-descriptions-item :label="t('settings.consistency.metricVersion')">
-                          <span class="tabular">{{ consistencyMetricVersion }}</span>
-                        </el-descriptions-item>
-                        <el-descriptions-item :label="t('settings.consistency.device')">
-                          {{ consistencyRuntime.cuda_device || '-' }}
-                        </el-descriptions-item>
-                        <el-descriptions-item :label="t('settings.consistency.torchVersion')">
-                          <span class="tabular">{{ consistencyRuntime.torch_version || '-' }}</span>
-                        </el-descriptions-item>
-                        <el-descriptions-item :label="t('settings.consistency.arcfaceProvider')">
-                          {{ consistencyRuntime.arcface_provider.toUpperCase() }}
-                        </el-descriptions-item>
-                        <el-descriptions-item :label="t('settings.consistency.python')">
-                          <span class="technical-detail">{{ consistencyRuntime.python_executable }}</span>
-                        </el-descriptions-item>
-                        <el-descriptions-item
-                          v-if="
-                            consistencyRuntime.missing_modules.length ||
-                            consistencyRuntime.missing_source_files.length ||
-                            consistencyRuntime.missing_weights.length ||
-                            consistencyRuntime.invalid_source_files.length ||
-                            consistencyRuntime.invalid_weights.length
-                          "
-                          :label="t('settings.consistency.runtimeIssues')"
-                          :span="isNarrowViewport ? 1 : 2"
-                        >
-                          <span class="technical-detail">
-                            {{
-                              [
-                                ...consistencyRuntime.missing_modules,
-                                ...consistencyRuntime.missing_source_files,
-                                ...consistencyRuntime.missing_weights,
-                                ...consistencyRuntime.invalid_source_files,
-                                ...consistencyRuntime.invalid_weights,
-                              ].join(', ')
-                            }}
-                          </span>
-                        </el-descriptions-item>
-                      </el-descriptions>
-                    </div>
-                  </div>
-                </el-collapse-item>
-              </el-collapse>
+                <span class="config-item__title">
+                  <strong>{{ config.name }}</strong>
+                  <el-tag
+                    v-if="config.is_active"
+                    type="success"
+                    size="small"
+                    effect="plain"
+                    :disable-transitions="true"
+                  >
+                    {{ t('settings.llm.active') }}
+                  </el-tag>
+                </span>
+                <span v-if="config.base_url" class="config-item__url">{{ config.base_url }}</span>
+                <small class="tabular">
+                  {{ providerLabel(config.provider) }} ·
+                  {{ t('settings.llm.modelCount', { count: config.model_names.length }, config.model_names.length) }}
+                  · {{ config.default_model }}
+                </small>
+                <span class="config-item__tags">
+                  <el-tag
+                    :type="config.api_key_set ? 'success' : 'warning'"
+                    size="small"
+                    effect="plain"
+                    :disable-transitions="true"
+                  >
+                    {{
+                      config.api_key_set
+                        ? t('settings.llm.keyConfigured')
+                        : t('settings.llm.keyMissing')
+                    }}
+                  </el-tag>
+                </span>
+              </button>
             </div>
-            <footer class="settings-footer">
-              <span class="settings-footer__note">{{ t('settings.consistency.snapshotHint') }}</span>
-              <div class="settings-actions">
-                <el-button
-                  type="primary"
-                  :icon="Select"
-                  :loading="savingConsistencySettings"
-                  @click="saveConsistencySettings"
-                >
-                  {{ t('settings.actions.saveConsistency') }}
-                </el-button>
-              </div>
-            </footer>
-          </section>
-        </template>
+          </aside>
 
-        <template v-else-if="activeSettingsTab === 'api'">
-          <div class="settings-api-toolbar">
-            <el-button :icon="Plus" @click="createNewConfig">
-              {{ t('settings.actions.addConfig') }}
-            </el-button>
-          </div>
-          <div class="settings-layout" :class="{ 'settings-layout--single': configs.length === 0 }">
-            <section v-if="configs.length" class="sheet config-list">
-              <header class="panel-header">
-                <div class="panel-header__copy">
-                  <div class="panel-header__title-row">
-                    <h2>{{ t('settings.llm.configs') }}</h2>
-                    <span class="count-pill tabular">{{ configs.length }}</span>
-                  </div>
-                  <p class="panel-subtitle">{{ t('settings.llm.configsDescription') }}</p>
-                </div>
-              </header>
-              <div class="config-items">
-                <button
-                  v-for="config in configs"
-                  :key="config.id"
-                  type="button"
-                  class="config-item"
-                  :class="{ 'config-item--selected': !isCreating && config.id === selectedConfigId }"
-                  :aria-pressed="!isCreating && config.id === selectedConfigId"
-                  @click="selectConfig(config)"
-                >
-                  <span class="config-item__title">
-                    <strong>{{ config.name }}</strong>
-                    <el-tag v-if="config.is_active" type="success" size="small" effect="plain">
-                      {{ t('settings.llm.active') }}
-                    </el-tag>
-                  </span>
-                  <span v-if="config.base_url" class="config-item__url">{{ config.base_url }}</span>
-                  <small class="tabular">
-                    {{ t('settings.llm.provider') }}{{ t('reviewRules.labelSeparator') }}{{ providerLabel(config.provider) }}
-                    ·
-                    {{ t('settings.llm.modelCount', { count: config.model_names.length }, config.model_names.length) }}
-                    · {{ t('settings.llm.defaultModel') }}{{ t('reviewRules.labelSeparator') }}{{ config.default_model }}
-                  </small>
-                  <span class="config-item__tags">
-                    <el-tag
-                      :type="config.api_key_set ? 'success' : 'warning'"
-                      size="small"
-                      effect="plain"
-                    >
-                      {{
-                        config.api_key_set
-                          ? t('settings.llm.keyConfigured')
-                          : t('settings.llm.keyMissing')
-                      }}
-                    </el-tag>
-                  </span>
-                </button>
+          <div class="api-workspace__detail">
+            <header class="panel-header">
+              <div class="panel-header__copy">
+                <h2>{{ isCreating ? t('settings.llm.createTitle') : t('settings.llm.editTitle') }}</h2>
               </div>
-            </section>
-
-            <section class="sheet settings-card">
-              <header class="panel-header">
-                <div class="panel-header__copy">
-                  <h2>{{ isCreating ? t('settings.llm.createTitle') : t('settings.llm.editTitle') }}</h2>
-                  <p class="panel-subtitle">{{ t('settings.llm.description') }}</p>
-                </div>
+              <div class="panel-header__meta">
                 <el-tag
                   v-if="!isCreating && selectedConfig"
                   :type="selectedConfig.api_key_set ? 'success' : 'warning'"
                   effect="plain"
+                  size="small"
+                  :disable-transitions="true"
+                  class="status-tag"
                 >
                   {{
                     selectedConfig.api_key_set
@@ -1019,9 +764,19 @@ onBeforeUnmount(() => {
                       : t('settings.llm.keyMissing')
                   }}
                 </el-tag>
-              </header>
+                <el-button
+                  v-if="configs.length === 0"
+                  size="small"
+                  :icon="Plus"
+                  @click="createNewConfig"
+                >
+                  {{ t('settings.actions.addConfig') }}
+                </el-button>
+              </div>
+            </header>
 
-              <el-form label-position="top" class="settings-form">
+            <el-form label-position="top" class="settings-form">
+              <div class="api-form-grid">
                 <el-form-item :label="t('settings.llm.name')">
                   <el-input v-model="form.name" :aria-label="t('settings.llm.name')" />
                 </el-form-item>
@@ -1039,146 +794,444 @@ onBeforeUnmount(() => {
                     />
                   </el-select>
                 </el-form-item>
-                <el-form-item
-                  v-if="selectedProviderRequiresBaseUrl"
-                  :label="t('settings.llm.baseUrl')"
-                >
-                  <el-input
-                    v-model="form.base_url"
-                    :spellcheck="false"
-                    :aria-label="t('settings.llm.baseUrl')"
-                    placeholder="https://api.openai.com/v1"
-                  />
-                  <p class="field-hint">{{ t('settings.llm.baseUrlRequiredHint') }}</p>
-                </el-form-item>
-                <el-form-item :label="t('settings.llm.apiKey')">
-                  <el-input
-                    v-model="form.api_key"
-                    type="password"
-                    show-password
-                    autocomplete="off"
-                    :spellcheck="false"
-                    :disabled="form.clear_api_key"
-                    :placeholder="t('settings.llm.newKeyPlaceholder')"
-                    :aria-label="t('settings.llm.apiKey')"
-                  />
-                  <p class="field-hint">{{ t('settings.llm.apiKeyVisibleHint') }}</p>
-                </el-form-item>
-                <el-form-item>
+              </div>
+
+              <el-form-item
+                v-if="selectedProviderRequiresBaseUrl"
+                :label="t('settings.llm.baseUrl')"
+              >
+                <el-input
+                  v-model="form.base_url"
+                  type="url"
+                  :spellcheck="false"
+                  :aria-label="t('settings.llm.baseUrl')"
+                  placeholder="https://api.openai.com/v1…"
+                />
+              </el-form-item>
+
+              <el-form-item :label="t('settings.llm.apiKey')" class="api-key-item">
+                <el-input
+                  v-model="form.api_key"
+                  type="password"
+                  show-password
+                  autocomplete="off"
+                  :spellcheck="false"
+                  :disabled="form.clear_api_key"
+                  :placeholder="t('settings.llm.newKeyPlaceholder')"
+                  :aria-label="t('settings.llm.apiKey')"
+                />
+                <div class="api-key-meta">
                   <el-checkbox v-model="form.clear_api_key">
                     {{ t('settings.llm.clearKey') }}
                   </el-checkbox>
-                </el-form-item>
-                <el-form-item :label="t('settings.llm.modelNames')">
-                  <div class="model-editor">
-                    <div class="model-tags">
-                      <el-tag
-                        v-for="modelName in form.model_names"
-                        :key="modelName"
-                        closable
-                        @close="removeModelName(modelName)"
-                      >
-                        {{ modelName }}
-                      </el-tag>
-                    </div>
-                    <div class="model-input">
-                      <el-input
-                        v-model="modelDraft"
-                        :spellcheck="false"
-                        :placeholder="t('settings.llm.modelPlaceholder')"
-                        :aria-label="t('settings.llm.modelNames')"
-                        @keyup.enter="addModelName"
-                      />
-                      <el-button :icon="Plus" @click="addModelName">
-                        {{ t('settings.actions.addModel') }}
-                      </el-button>
-                    </div>
-                  </div>
-                </el-form-item>
-                <el-form-item :label="t('settings.llm.defaultModel')">
-                  <el-select
-                    v-model="form.default_model"
-                    :aria-label="t('settings.llm.defaultModel')"
-                  >
-                    <el-option
+                </div>
+              </el-form-item>
+
+              <el-form-item :label="t('settings.llm.modelNames')">
+                <div class="model-editor">
+                  <div v-if="form.model_names.length" class="model-tags">
+                    <el-tag
                       v-for="modelName in form.model_names"
                       :key="modelName"
-                      :label="modelName"
-                      :value="modelName"
+                      closable
+                      :disable-transitions="true"
+                      @close="removeModelName(modelName)"
+                    >
+                      {{ modelName }}
+                    </el-tag>
+                  </div>
+                  <div class="model-input">
+                    <el-input
+                      v-model="modelDraft"
+                      :spellcheck="false"
+                      :placeholder="t('settings.llm.modelPlaceholder')"
+                      :aria-label="t('settings.llm.modelNames')"
+                      @keyup.enter="addModelName"
                     />
-                  </el-select>
-                </el-form-item>
-              </el-form>
-
-              <footer class="settings-footer">
-                <span class="updated-at tabular">
-                  {{ t('settings.llm.updatedAt') }}{{ t('reviewRules.labelSeparator') }}{{ isCreating ? '-' : formatDate(selectedConfig?.updated_at) }}
-                </span>
-                <div class="settings-actions">
-                  <el-button :icon="Connection" :loading="testing" @click="testConfig">
-                    {{ t('settings.actions.test') }}
-                  </el-button>
-                  <el-button
-                    v-if="!isCreating && selectedConfig && !selectedConfig.is_active"
-                    :icon="Star"
-                    :loading="activating"
-                    @click="activateSelectedConfig"
-                  >
-                    {{ t('settings.actions.activate') }}
-                  </el-button>
-                  <el-dropdown v-if="!isCreating" trigger="click">
-                    <el-button :icon="MoreFilled" :disabled="deleting">
-                      {{ t('settings.actions.more') }}
+                    <el-button :icon="Plus" @click="addModelName">
+                      {{ t('settings.actions.addModel') }}
                     </el-button>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item :icon="Delete" divided @click="deleteSelectedConfig">
-                          {{ t('settings.actions.delete') }}
-                        </el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
-                  <el-button type="primary" :icon="Select" :loading="saving" @click="saveConfig">
-                    {{ t('settings.actions.save') }}
-                  </el-button>
+                  </div>
                 </div>
-              </footer>
-            </section>
-          </div>
-          <JevSettingsCard
-            ref="jevConnectionRef"
-            mode="connection"
-            @dirty-change="jevConnectionDirty = $event"
-          />
-        </template>
-      </div>
-    </div>
+              </el-form-item>
 
-    <aside
-      v-if="hasUnsavedChanges"
-      class="settings-unsaved-bar sheet"
-      role="status"
-      aria-live="polite"
-    >
-      <div class="settings-unsaved-bar__copy">
-        <el-icon class="settings-unsaved-bar__icon" aria-hidden="true"><Warning /></el-icon>
-        <span class="tabular">
-          {{
-            unsavedChangeCount > 1
-              ? t('settings.unsavedBar.count', { count: unsavedChangeCount }, unsavedChangeCount)
-              : t('settings.unsavedBar.message')
-          }}
-        </span>
-      </div>
-      <div class="settings-unsaved-bar__actions">
-        <el-button :disabled="savingAll" @click="discardActiveTabChanges">
-          {{ t('settings.unsavedBar.discard') }}
-        </el-button>
-        <el-button type="primary" :loading="savingAll" @click="saveActiveTabChanges">
-          {{ t('settings.unsavedBar.save') }}
-        </el-button>
-      </div>
-    </aside>
+              <el-form-item :label="t('settings.llm.defaultModel')" class="api-default-model">
+                <el-select
+                  v-model="form.default_model"
+                  :aria-label="t('settings.llm.defaultModel')"
+                >
+                  <el-option
+                    v-for="modelName in form.model_names"
+                    :key="modelName"
+                    :label="modelName"
+                    :value="modelName"
+                  />
+                </el-select>
+              </el-form-item>
+            </el-form>
+
+            <footer class="settings-footer">
+              <span class="updated-at tabular">
+                {{ t('settings.llm.updatedAt') }}{{ t('reviewRules.labelSeparator') }}{{ isCreating ? '-' : formatDate(selectedConfig?.updated_at) }}
+              </span>
+              <div class="settings-actions">
+                <el-button :icon="Connection" :loading="testing" @click="testConfig">
+                  {{ t('settings.actions.test') }}
+                </el-button>
+                <el-button
+                  v-if="!isCreating && selectedConfig && !selectedConfig.is_active"
+                  :icon="Star"
+                  :loading="activating"
+                  @click="activateSelectedConfig"
+                >
+                  {{ t('settings.actions.activate') }}
+                </el-button>
+                <el-button
+                  v-if="!isCreating"
+                  text
+                  type="danger"
+                  :icon="Delete"
+                  :loading="deleting"
+                  @click="deleteSelectedConfig"
+                >
+                  {{ t('settings.actions.delete') }}
+                </el-button>
+                <el-button type="primary" :icon="Select" :loading="saving" @click="saveConfig">
+                  {{ t('settings.actions.save') }}
+                </el-button>
+              </div>
+            </footer>
+          </div>
+        </section>
+
+        <JevSettingsCard
+          ref="jevConnectionRef"
+          mode="connection"
+          @dirty-change="jevConnectionDirty = $event"
+        />
+      </template>
+
+      <ImageToolManager
+        v-else-if="activeSettingsTab === 'image-tools'"
+        ref="imageToolManagerRef"
+        @dirty-change="imageToolDirty = $event"
+      />
+
+      <SystemPromptManager
+        v-else-if="activeSettingsTab === 'prompts'"
+        ref="systemPromptManagerRef"
+        @dirty-change="onSystemPromptsDirtyChange"
+      />
+
+      <template v-else-if="activeSettingsTab === 'review-rules'">
+        <!-- 合并脚本并发数与 Jev 监督开关至一张单纸面双区面板，消除孤立稀疏大卡与嵌套边框。 -->
+        <section class="sheet scripts-runtime-panel">
+          <div class="scripts-runtime-panel__concurrency">
+            <header class="runtime-pane-header">
+              <h2>{{ t('settings.generation.title') }}</h2>
+            </header>
+            <el-form label-position="top" class="runtime-pane-form">
+              <el-form-item :label="t('settings.generation.scriptSectionMaxConcurrency')">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.generation.scriptSectionMaxConcurrency') }}
+                    <InfoTip
+                      :content="t('settings.generation.scriptSectionMaxConcurrencyHint')"
+                      :label="t('settings.generation.scriptSectionMaxConcurrency')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="appSettings.script_section_max_concurrency"
+                  class="tabular"
+                  :min="1"
+                  :max="20"
+                  :aria-label="t('settings.generation.scriptSectionMaxConcurrency')"
+                />
+              </el-form-item>
+            </el-form>
+            <footer class="runtime-pane-footer">
+              <el-button
+                type="primary"
+                :icon="Select"
+                :loading="savingAppSettings"
+                @click="saveAppSettings"
+              >
+                {{ t('settings.actions.saveGeneration') }}
+              </el-button>
+            </footer>
+          </div>
+
+          <div class="scripts-runtime-panel__jev">
+            <JevSettingsCard
+              ref="jevSupervisionRef"
+              mode="supervision"
+              embedded
+              @dirty-change="jevSupervisionDirty = $event"
+            />
+          </div>
+        </section>
+
+        <ScriptReviewRuleManager
+          ref="reviewRuleManagerRef"
+          @dirty-change="reviewRulesDirty = $event"
+        />
+      </template>
+
+      <template v-else-if="activeSettingsTab === 'evaluation'">
+        <!-- 卡片 1，只读本地评测环境，与可编辑阈值彻底解耦。 -->
+        <section v-loading="loadingConsistencySettings" class="sheet settings-card">
+          <header class="panel-header">
+            <div class="panel-header__copy">
+              <div class="panel-header__title-row">
+                <h2>{{ t('settings.consistency.title') }}</h2>
+                <el-tag
+                  v-if="consistencyRuntime"
+                  :type="consistencyRuntime.ready ? 'success' : 'danger'"
+                  effect="plain"
+                  size="small"
+                  :disable-transitions="true"
+                  class="status-tag"
+                >
+                  {{
+                    consistencyRuntime.ready
+                      ? t('settings.consistency.runtimeReady')
+                      : t('settings.consistency.runtimeNotReady')
+                  }}
+                </el-tag>
+              </div>
+            </div>
+            <el-button
+              :icon="RefreshRight"
+              :loading="loadingConsistencySettings"
+              @click="loadConsistencySettings"
+            >
+              {{ t('settings.consistency.recheckRuntime') }}
+            </el-button>
+          </header>
+
+          <div class="runtime-card-body">
+            <div class="runtime-disclosure-box">
+              <button
+                type="button"
+                class="runtime-disclosure"
+                :aria-expanded="runtimeDetailsExpanded"
+                data-testid="consistency-runtime-toggle"
+                @click="runtimeDetailsExpanded = !runtimeDetailsExpanded"
+              >
+                <span class="runtime-disclosure__main">
+                  <el-icon class="runtime-disclosure__icon" aria-hidden="true">
+                    <ArrowDown v-if="runtimeDetailsExpanded" />
+                    <ArrowRight v-else />
+                  </el-icon>
+                  <strong>{{ t('settings.consistency.runtimeSection') }}</strong>
+                </span>
+                <span class="runtime-disclosure__action">
+                  {{
+                    runtimeDetailsExpanded
+                      ? t('reviewRules.collapseContext')
+                      : t('settings.consistency.expandDetails')
+                  }}
+                </span>
+              </button>
+
+              <div v-if="runtimeDetailsExpanded && consistencyRuntime" class="runtime-descriptions">
+                <el-descriptions :column="isNarrowViewport ? 1 : 2" border>
+                  <el-descriptions-item :label="t('settings.consistency.metricVersion')">
+                    <span class="tabular">{{ consistencyMetricVersion }}</span>
+                  </el-descriptions-item>
+                  <el-descriptions-item :label="t('settings.consistency.device')">
+                    {{ consistencyRuntime.cuda_device || '-' }}
+                  </el-descriptions-item>
+                  <el-descriptions-item :label="t('settings.consistency.torchVersion')">
+                    <span class="tabular">{{ consistencyRuntime.torch_version || '-' }}</span>
+                  </el-descriptions-item>
+                  <el-descriptions-item :label="t('settings.consistency.arcfaceProvider')">
+                    {{ consistencyRuntime.arcface_provider.toUpperCase() }}
+                  </el-descriptions-item>
+                  <el-descriptions-item :label="t('settings.consistency.python')">
+                    <span class="technical-detail">{{ consistencyRuntime.python_executable }}</span>
+                  </el-descriptions-item>
+                  <el-descriptions-item
+                    v-if="
+                      consistencyRuntime.missing_modules.length ||
+                      consistencyRuntime.missing_source_files.length ||
+                      consistencyRuntime.missing_weights.length ||
+                      consistencyRuntime.invalid_source_files.length ||
+                      consistencyRuntime.invalid_weights.length
+                    "
+                    :label="t('settings.consistency.runtimeIssues')"
+                    :span="isNarrowViewport ? 1 : 2"
+                  >
+                    <span class="technical-detail">
+                      {{
+                        [
+                          ...consistencyRuntime.missing_modules,
+                          ...consistencyRuntime.missing_source_files,
+                          ...consistencyRuntime.missing_weights,
+                          ...consistencyRuntime.invalid_source_files,
+                          ...consistencyRuntime.invalid_weights,
+                        ].join(', ')
+                      }}
+                    </span>
+                  </el-descriptions-item>
+                </el-descriptions>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 卡片 2，可编辑评测参考阈值（各项说明收进 InfoTip 按需悬停查看）。 -->
+        <section v-loading="loadingConsistencySettings" class="sheet settings-card">
+          <header class="panel-header">
+            <div class="panel-header__copy">
+              <div class="title-with-info">
+                <h2>{{ t('settings.consistency.thresholdSection') }}</h2>
+                <InfoTip
+                  :content="`${t('settings.consistency.thresholdHint')} ${t('settings.consistency.snapshotHint')}`"
+                  :label="t('settings.consistency.thresholdSection')"
+                />
+              </div>
+            </div>
+            <el-button :icon="RefreshRight" @click="applyRecommendedConsistencySettings">
+              {{ t('settings.consistency.restoreDefaults') }}
+            </el-button>
+          </header>
+
+          <div class="settings-form">
+            <el-form label-position="top" class="consistency-threshold-grid">
+              <el-form-item :label="t('settings.consistency.cidsCrossMin')" class="threshold-cell">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.consistency.cidsCrossMin') }}
+                    <InfoTip
+                      :content="t('settings.consistency.metricHints.cidsCross')"
+                      :label="t('settings.consistency.cidsCrossMin')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="consistencySettings.cids_cross_min"
+                  class="tabular"
+                  :min="0"
+                  :max="1"
+                  :step="0.01"
+                  :precision="2"
+                />
+              </el-form-item>
+              <el-form-item :label="t('settings.consistency.cidsSelfMin')" class="threshold-cell">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.consistency.cidsSelfMin') }}
+                    <InfoTip
+                      :content="t('settings.consistency.metricHints.cidsSelf')"
+                      :label="t('settings.consistency.cidsSelfMin')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="consistencySettings.cids_self_min"
+                  class="tabular"
+                  :min="0"
+                  :max="1"
+                  :step="0.01"
+                  :precision="2"
+                />
+              </el-form-item>
+              <el-form-item :label="t('settings.consistency.csdCrossMin')" class="threshold-cell">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.consistency.csdCrossMin') }}
+                    <InfoTip
+                      :content="t('settings.consistency.metricHints.csdCross')"
+                      :label="t('settings.consistency.csdCrossMin')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="consistencySettings.csd_cross_min"
+                  class="tabular"
+                  :min="0"
+                  :max="1"
+                  :step="0.01"
+                  :precision="2"
+                />
+              </el-form-item>
+              <el-form-item :label="t('settings.consistency.csdSelfMin')" class="threshold-cell">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.consistency.csdSelfMin') }}
+                    <InfoTip
+                      :content="t('settings.consistency.metricHints.csdSelf')"
+                      :label="t('settings.consistency.csdSelfMin')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="consistencySettings.csd_self_min"
+                  class="tabular"
+                  :min="0"
+                  :max="1"
+                  :step="0.01"
+                  :precision="2"
+                />
+              </el-form-item>
+              <el-form-item :label="t('settings.consistency.occmMin')" class="threshold-cell">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.consistency.occmMin') }}
+                    <InfoTip
+                      :content="t('settings.consistency.metricHints.occm')"
+                      :label="t('settings.consistency.occmMin')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="consistencySettings.occm_min"
+                  class="tabular"
+                  :min="0"
+                  :max="100"
+                  :step="1"
+                  :precision="1"
+                />
+              </el-form-item>
+              <el-form-item :label="t('settings.consistency.copyPasteMax')" class="threshold-cell">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('settings.consistency.copyPasteMax') }}
+                    <InfoTip
+                      :content="t('settings.consistency.metricHints.copyPaste')"
+                      :label="t('settings.consistency.copyPasteMax')"
+                    />
+                  </span>
+                </template>
+                <el-input-number
+                  v-model="consistencySettings.copy_paste_max"
+                  class="tabular"
+                  :min="0"
+                  :max="1"
+                  :step="0.01"
+                  :precision="2"
+                />
+              </el-form-item>
+            </el-form>
+          </div>
+
+          <footer class="settings-footer">
+            <div class="settings-actions">
+              <el-button
+                type="primary"
+                :icon="Select"
+                :loading="savingConsistencySettings"
+                @click="saveConsistencySettings"
+              >
+                {{ t('settings.actions.saveConsistency') }}
+              </el-button>
+            </div>
+          </footer>
+        </section>
+      </template>
+    </div>
   </section>
 </template>
 
@@ -1186,13 +1239,61 @@ onBeforeUnmount(() => {
 .settings-page {
   display: grid;
   gap: 16px;
+  min-width: 0;
 }
 
-.settings-shell {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
+.settings-tabs {
+  position: sticky;
+  top: var(--topbar-height);
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.settings-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-tabs__item {
+  position: relative;
+  flex: 0 0 auto;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--c-ink-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.settings-tabs__item:hover {
+  color: var(--c-ink-primary);
+}
+
+/* 设置页二级导航采用平面底部强调条，全页严格零渐变。 */
+.settings-tabs__item.is-active {
+  color: var(--c-accent-text);
+  font-weight: 600;
+}
+
+.settings-tabs__item.is-active::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--c-accent);
 }
 
 .settings-content {
@@ -1207,48 +1308,55 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.settings-nav {
+/* 模型与 API：统一单纸面 Master-Detail，去除外部漂浮按钮与双层嵌套卡片边框。 */
+.api-workspace {
   display: grid;
-  gap: 4px;
-  padding: 8px;
+  grid-template-columns: 280px minmax(0, 1fr);
+  overflow: hidden;
   min-width: 0;
-  max-width: 100%;
 }
 
-.settings-nav__item {
-  width: 100%;
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
-  padding: 10px 12px;
-  background: transparent;
-  color: var(--c-ink-secondary);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease;
+.api-workspace--single {
+  grid-template-columns: minmax(0, 1fr);
 }
 
-.settings-nav__item:not(.settings-nav__item--active):hover {
-  color: var(--c-ink-primary);
+.api-workspace__list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-right: 1px solid var(--c-border);
   background: var(--c-surface-subtle);
 }
 
-/* 设置页二级导航采用平面浅蓝激活态，全页严格零渐变。 */
-.settings-nav__item--active {
-  border-color: var(--c-accent-border);
-  background: var(--c-accent-soft);
-  color: var(--c-accent-text);
-  font-weight: 600;
+.api-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--c-border);
 }
 
-.settings-api-toolbar {
+.api-list-header__title {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.api-list-header__title h2 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.api-workspace__detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--c-surface);
 }
 
 .panel-header,
@@ -1267,40 +1375,6 @@ onBeforeUnmount(() => {
   align-items: flex-start;
 }
 
-.settings-actions,
-.model-input {
-  align-items: center;
-  gap: 8px;
-}
-
-.settings-layout {
-  display: grid;
-  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-}
-
-.settings-layout--single {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-/* 设置面板宽度受侧栏影响，按可用空间切换列数。 */
-@container (max-width: 900px) {
-  .settings-content .settings-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .settings-content .consistency-threshold-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container (max-width: 580px) {
-  .settings-content .consistency-threshold-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 .panel-header {
   flex-wrap: wrap;
   padding: 18px 24px;
@@ -1311,13 +1385,22 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.panel-header__title-row {
+.panel-header__meta {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
-.panel-header h2 {
+.panel-header__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.panel-header h2,
+.runtime-pane-header h2 {
   margin: 0;
   color: var(--c-ink-primary);
   font-size: 15px;
@@ -1332,6 +1415,17 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 
+.status-tag {
+  align-self: flex-start;
+  flex-shrink: 0;
+}
+
+.settings-actions,
+.model-input {
+  align-items: center;
+  gap: 8px;
+}
+
 .settings-actions {
   flex-wrap: wrap;
 }
@@ -1342,17 +1436,18 @@ onBeforeUnmount(() => {
 
 .config-items {
   display: grid;
+  align-content: start;
   gap: 8px;
-  padding: 14px;
+  padding: 12px;
 }
 
 .config-item {
   display: grid;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
   min-width: 0;
-  padding: 12px 14px;
-  border: 1px solid var(--c-border);
+  padding: 11px 12px;
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: var(--c-surface);
   color: var(--c-ink-primary);
@@ -1367,7 +1462,7 @@ onBeforeUnmount(() => {
 
 .config-item:hover {
   border-color: var(--c-border-strong);
-  background: var(--c-surface-subtle);
+  background: var(--c-surface);
 }
 
 .config-item--selected {
@@ -1387,6 +1482,13 @@ onBeforeUnmount(() => {
   line-height: 1.45;
 }
 
+.config-item__url {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .config-item__tags {
   display: flex;
   flex-wrap: wrap;
@@ -1394,17 +1496,31 @@ onBeforeUnmount(() => {
 }
 
 .settings-form {
-  padding: 20px 24px 8px;
+  padding: 18px 24px 8px;
 }
 
-.settings-form--compact {
-  padding-bottom: 4px;
-}
-
-.settings-form-grid {
+.api-form-grid {
   display: grid;
-  max-width: 100%;
-  grid-template-columns: minmax(0, 420px);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 16px;
+}
+
+.api-key-item {
+  margin-bottom: 14px;
+}
+
+.api-key-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.api-default-model {
+  max-width: 360px;
 }
 
 .field-hint {
@@ -1415,86 +1531,9 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 
-.consistency-settings-form {
-  display: grid;
-  gap: 16px;
-}
-
-.settings-advanced-collapse {
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-md);
-}
-
-.settings-advanced-collapse :deep(.el-collapse-item__header) {
-  min-height: 52px;
-  height: auto;
-  padding: 10px 16px;
-  border-radius: var(--radius-md);
-}
-
-.settings-advanced-collapse :deep(.el-collapse-item__content) {
-  padding-bottom: 0;
-}
-
-.collapse-title {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-
-.collapse-title strong {
-  color: var(--c-ink-primary);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.collapse-title span {
-  overflow: hidden;
-  color: var(--c-ink-muted);
-  font-size: 12px;
-  font-weight: 400;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.advanced-section-body {
-  padding: 4px 16px 18px;
-  min-width: 0;
-}
-
-.runtime-descriptions {
-  max-width: 100%;
-  overflow-x: auto;
-}
-
-.technical-detail {
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  font-family: var(--font-mono);
-  font-size: 12px;
-}
-
-.advanced-section-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 16px;
-  margin-bottom: 14px;
-}
-
-.section-hint {
-  margin: 0;
-  color: var(--c-ink-muted);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.consistency-threshold-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(180px, 1fr));
-  gap: 4px 16px;
+.field-hint--inline {
+  width: auto;
+  margin-top: 0;
 }
 
 .model-editor {
@@ -1507,13 +1546,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  min-height: 32px;
 }
 
 .settings-footer {
   align-items: center;
   flex-wrap: wrap;
-  padding: 12px 24px 20px;
+  margin-top: auto;
+  padding: 12px 24px 18px;
+  border-top: 1px solid var(--c-border);
 }
 
 .settings-footer__note,
@@ -1527,70 +1567,150 @@ onBeforeUnmount(() => {
   margin-left: auto;
 }
 
-.settings-unsaved-bar {
-  position: sticky;
-  bottom: 16px;
-  z-index: 15;
+/* 脚本与监督顶部双区合并面板 */
+.scripts-runtime-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.scripts-runtime-panel__concurrency {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 18px 22px;
+  border-right: 1px solid var(--c-border);
+}
+
+.scripts-runtime-panel__jev {
+  min-width: 0;
+}
+
+.runtime-pane-header {
+  margin-bottom: 16px;
+}
+
+.runtime-pane-form {
+  flex: 1;
+}
+
+.runtime-pane-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-top: 12px;
+}
+
+/* 一致性评测：本地环境折叠与 3×2 阈值格 */
+.runtime-card-body {
+  padding: 16px 24px 20px;
+}
+
+.runtime-disclosure-box {
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+  overflow: hidden;
+}
+
+.runtime-disclosure {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 16px;
-  padding: 10px 16px;
-  border-color: var(--c-job-suspended-border);
-  background: var(--c-surface);
-  box-shadow: var(--shadow-overlay);
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--c-ink-primary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
 }
 
-.settings-unsaved-bar__copy {
+.runtime-disclosure:hover {
+  background: var(--c-surface-hover);
+}
+
+.runtime-disclosure__main {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  color: var(--c-ink-primary);
-  font-size: 13px;
-  font-weight: 500;
+  min-width: 0;
 }
 
-.settings-unsaved-bar__icon {
-  color: var(--c-job-suspended-fg);
-  font-size: 16px;
+.runtime-disclosure__main strong {
+  font-weight: 600;
+}
+
+.runtime-disclosure__icon {
+  color: var(--c-ink-secondary);
   flex-shrink: 0;
 }
 
-.settings-unsaved-bar__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
+.runtime-disclosure__action {
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.settings-unsaved-bar__actions :deep(.el-button + .el-button) {
-  margin-left: 0;
+.runtime-descriptions {
+  max-width: 100%;
+  padding: 14px;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-surface);
+  overflow-x: auto;
 }
 
-@media (max-width: 1023.98px) {
-  .settings-shell {
+.consistency-threshold-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.threshold-cell {
+  margin-bottom: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+@container (max-width: 920px) {
+  .settings-content .api-workspace {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .settings-nav {
-    display: flex;
-    overflow-x: auto;
+  .settings-content .api-workspace__list {
+    border-right: 0;
+    border-bottom: 1px solid var(--c-border);
   }
 
-  .settings-nav__item {
-    flex: 0 0 auto;
-    width: auto;
-    min-width: 120px;
-    text-align: center;
-    white-space: nowrap;
-  }
-
-  .settings-layout {
+  .settings-content .scripts-runtime-panel {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .consistency-threshold-grid {
+  .settings-content .scripts-runtime-panel__concurrency {
+    border-right: 0;
+    border-bottom: 1px solid var(--c-border);
+  }
+
+  .settings-content .consistency-threshold-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 600px) {
+  .settings-content .api-form-grid,
+  .settings-content .consistency-threshold-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1598,30 +1718,25 @@ onBeforeUnmount(() => {
 @media (max-width: 767.98px) {
   .panel-header,
   .settings-form,
-  .settings-footer {
+  .settings-footer,
+  .runtime-card-body {
     padding-right: 16px;
     padding-left: 16px;
+  }
+
+  .scripts-runtime-panel__concurrency {
+    padding: 16px;
   }
 
   .panel-header,
   .settings-footer {
     flex-direction: column;
-    align-items: stretch;
+    align-items: flex-start;
   }
 
   .settings-footer > .settings-actions {
     margin-left: 0;
-    justify-content: flex-end;
-  }
-
-  .collapse-title {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .collapse-title span {
-    max-width: 240px;
+    justify-content: flex-start;
   }
 }
 </style>

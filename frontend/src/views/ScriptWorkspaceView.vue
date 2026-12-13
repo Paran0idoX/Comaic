@@ -8,7 +8,6 @@ import {
   Plus,
   Refresh,
   Search,
-  Setting,
   Tickets,
   View,
   WarningFilled,
@@ -58,7 +57,6 @@ import ScriptProgressDrawer, {
 import ScriptRunConfigDrawer from '@/components/scripts/ScriptRunConfigDrawer.vue'
 import {
   buildScriptStageItems,
-  formatFolioList,
   isPageDownstreamAffected,
   normalizeDialogueForEditor,
   parsePositiveQueryInt,
@@ -112,7 +110,6 @@ const visualCharacters = ref<ScriptCharacter[]>([])
 const pages = ref<ScriptPage[]>([])
 const taskImageSpecs = ref<ImageSpec[]>([])
 const editedDownstreamStalePageNos = ref<number[]>([])
-const staleBannerDismissed = ref(false)
 const llmConfigMissing = ref(false)
 const projectManagerVisible = ref(false)
 
@@ -463,6 +460,9 @@ const canDeleteTaskSections = computed(
 )
 const canDeleteAllScripts = computed(
   () => canEditScripts.value && !projectHasActiveScriptJob.value && mergedPages.value.length > 0,
+)
+const hasContextMoreActions = computed(
+  () => canContinueBatch.value || canDeleteTaskSections.value || canDeleteAllScripts.value,
 )
 const pendingReviewCount = computed(
   () =>
@@ -1016,7 +1016,6 @@ const clearTaskView = () => {
   visualCharacters.value = []
   taskImageSpecs.value = []
   editedDownstreamStalePageNos.value = []
-  staleBannerDismissed.value = false
   selectedPage.value = null
   detailVisible.value = false
   scriptDialogVisible.value = false
@@ -1833,7 +1832,6 @@ const saveManualScript = async () => {
             page.page_no,
           ].sort((a, b) => a - b)
         }
-        staleBannerDismissed.value = false
         void loadTaskImageSpecs()
       }
     }
@@ -1978,11 +1976,6 @@ const goOutline = () => {
     path: '/outline',
     query: { project_id: String(selectedProjectId.value) },
   })
-}
-
-const goRecompileImageSpecs = () => {
-  if (!imageSpecsRecompileLocation.value) return
-  void router.push(imageSpecsRecompileLocation.value)
 }
 
 const resetPageFilters = () => {
@@ -2264,8 +2257,14 @@ onMounted(async () => {
     mobileMediaQuery.addEventListener('change', syncViewportMedia)
     compactTableMediaQuery.addEventListener('change', syncViewportMedia)
   }
-  await Promise.all([loadProjects(), checkLlmConfig()])
-  await jobsStore.fetchActiveJobs().catch(() => [])
+  // 初始挂载由 applyRouteSelection 统一拉取大纲版本与任务，避免 loadProjects 触发重复 watch 竞态。
+  applyingRouteSelection = true
+  try {
+    await Promise.all([loadProjects(), checkLlmConfig()])
+    await jobsStore.fetchActiveJobs().catch(() => [])
+  } finally {
+    applyingRouteSelection = false
+  }
   await applyRouteSelection()
   if (typeof window !== 'undefined') {
     window.addEventListener('focus', handleWindowFocus)
@@ -2291,7 +2290,11 @@ onBeforeUnmount(() => {
       :next-label="t('scripts.handoff.toVisualSettings')"
       :next-to="visualSettingsHandoffLocation"
       :next-disabled="selectedProjectId === null || selectedTaskId === null || mergedPages.length === 0"
-      :next-hint="t('scripts.handoff.toVisualSettingsHint')"
+      :next-hint="
+        selectedProjectId === null || selectedTaskId === null || mergedPages.length === 0
+          ? t('scripts.handoff.toVisualSettingsHint')
+          : undefined
+      "
     >
       <div class="script-context__selectors">
         <div class="script-context__field">
@@ -2344,7 +2347,7 @@ onBeforeUnmount(() => {
       </template>
 
       <template #actions>
-        <!-- 全页至多 1 处 AI 渐变按钮：抽屉打开时由抽屉提交钮承接渐变预算 -->
+        <!-- 全页至多 1 处 AI 渐变按钮：弹窗打开时由弹窗提交钮承接渐变预算 -->
         <el-button
           v-if="canContinueBatch"
           :class="{ 'ai-gradient-button': !configurationExpanded }"
@@ -2368,21 +2371,45 @@ onBeforeUnmount(() => {
           {{ currentTask ? t('scripts.actions.newTask') : t('scripts.actions.generateBatch') }}
         </el-button>
 
-        <el-button
-          plain
-          :icon="Setting"
-          :disabled="selectedProjectId === null"
-          @click="openConfigDrawer"
-        >
-          {{ t('scripts.actions.openConfig') }}
-        </el-button>
-
         <el-button plain :icon="Tickets" @click="openProgressDrawer">
           <span>{{ t('scripts.actions.openProgress') }}</span>
           <span v-if="progressEvents.length > 0" class="count-pill script-btn-pill tabular">
             {{ progressEvents.length }}
           </span>
         </el-button>
+
+        <el-dropdown v-if="hasContextMoreActions" trigger="click">
+          <el-button plain :icon="MoreFilled" :aria-label="t('scripts.actions.more')" />
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-if="canContinueBatch"
+                :icon="Tickets"
+                :disabled="generationDisabled"
+                @click="startNewScriptTask"
+              >
+                {{ t('scripts.actions.newTask') }}
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="canDeleteTaskSections"
+                :icon="Delete"
+                :disabled="selectedTaskHasActiveJob"
+                @click="deleteCurrentTaskSections"
+              >
+                {{ t('scripts.actions.deleteTaskSections') }}
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="canDeleteAllScripts"
+                :icon="Delete"
+                :divided="canContinueBatch || canDeleteTaskSections"
+                :disabled="selectedTaskHasActiveJob"
+                @click="deleteAllScripts"
+              >
+                {{ t('scripts.actions.deleteAllScripts') }}
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
       </template>
     </WorkspaceContextBar>
 
@@ -2466,38 +2493,6 @@ onBeforeUnmount(() => {
       :closable="false"
       :title="t('activityCenter.targetUnavailable')"
     />
-
-    <!-- 手工编辑已有下游生图规格页面后的显式过期提醒 + 前往重编直达链接 -->
-    <section
-      v-if="editedDownstreamStalePageNos.length > 0 && !staleBannerDismissed"
-      class="script-stale-notice sheet"
-      role="status"
-    >
-      <div class="script-stale-notice__copy">
-        <el-icon class="script-stale-notice__icon" aria-hidden="true">
-          <WarningFilled />
-        </el-icon>
-        <div>
-          <strong>{{ t('scripts.downstreamStale.title') }}</strong>
-          <p class="tabular">
-            {{
-              t('scripts.downstreamStale.description', {
-                pages: formatFolioList(editedDownstreamStalePageNos),
-              })
-            }}
-          </p>
-        </div>
-      </div>
-      <div class="script-stale-notice__actions">
-        <el-button type="primary" size="small" plain @click="goRecompileImageSpecs">
-          <span>{{ t('scripts.actions.goRecompile') }}</span>
-          <el-icon class="script-inline-arrow" aria-hidden="true"><ArrowRight /></el-icon>
-        </el-button>
-        <el-button link size="small" @click="staleBannerDismissed = true">
-          {{ t('scripts.actions.close') }}
-        </el-button>
-      </div>
-    </section>
 
     <!-- 前置空态诊断：缺项目 / 缺大纲 / 缺 LLM（无任务时）/ 无脚本任务 -->
     <EmptyGuidance
@@ -2943,10 +2938,7 @@ onBeforeUnmount(() => {
 
           <section v-loading="loadingSections" class="sheet script-sections-sheet">
             <header class="script-sheet-header">
-              <div>
-                <h2>{{ t('scripts.sections.title') }}</h2>
-                <p>{{ t('scripts.sections.description') }}</p>
-              </div>
+              <h2>{{ t('scripts.sections.title') }}</h2>
               <el-button
                 v-if="mergedSections.length > 0"
                 type="danger"
@@ -3025,10 +3017,7 @@ onBeforeUnmount(() => {
 
           <section v-loading="loadingVisualSettings" class="sheet script-cast-sheet">
             <header class="script-sheet-header">
-              <div>
-                <h2>{{ t('scripts.visual.title') }}</h2>
-                <p>{{ t('scripts.visual.description') }}</p>
-              </div>
+              <h2>{{ t('scripts.visual.title') }}</h2>
             </header>
 
             <div class="visual-settings__grid">
@@ -3126,25 +3115,17 @@ onBeforeUnmount(() => {
       </el-tabs>
     </div>
 
-    <!-- 右侧抽屉 1：生成配置与危险操作 -->
+    <!-- 居中弹窗：批量生成脚本参数配置 -->
     <ScriptRunConfigDrawer
       v-model:visible="configurationExpanded"
       v-model:total-pages="totalPages"
       v-model:user-requirement="userRequirement"
       :selected-outline-version="selectedOutlineVersion"
       :is-selected-outline-confirmed="isSelectedOutlineConfirmed"
-      :current-task="currentTask"
       :can-generate="canGenerate"
-      :can-continue="canContinueBatch"
       :generating-batch="generatingBatch"
-      :continuing-batch="continuingBatch"
-      :can-delete-task-sections="canDeleteTaskSections"
-      :can-delete-all-scripts="canDeleteAllScripts"
       :is-read-only-locked="selectedTaskHasActiveJob"
       @generate-batch="generateBatch"
-      @continue-batch="continueBatch"
-      @delete-task-sections="deleteCurrentTaskSections"
-      @delete-all-scripts="deleteAllScripts"
       @go-outline="goOutline"
     />
 
@@ -3241,6 +3222,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .script-context__label {
@@ -3251,62 +3233,19 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+/* inline-flex 容器下严禁对 el-select 使用 width: min(100%, ...)，否则失焦时会塌缩为仅剩箭头宽度并隐藏回显文本。 */
 .script-context__select--outline {
-  width: min(100%, 240px);
+  width: 240px;
+  max-width: 100%;
 }
 
 .script-context__select--task {
-  width: min(100%, 290px);
+  width: 250px;
+  max-width: 100%;
 }
 
 .script-btn-pill {
   margin-left: 6px;
-}
-
-.script-stale-notice {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-  padding: 12px 16px;
-  border-color: var(--c-job-suspended-border);
-  background: var(--c-job-suspended-bg);
-}
-
-.script-stale-notice__copy {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-width: 0;
-}
-
-.script-stale-notice__icon {
-  flex: 0 0 auto;
-  margin-top: 2px;
-  color: var(--c-job-suspended-fg);
-  font-size: 16px;
-}
-
-.script-stale-notice__copy strong {
-  display: block;
-  color: var(--c-ink-primary);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.script-stale-notice__copy p {
-  margin: 2px 0 0;
-  color: var(--c-ink-secondary);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.script-stale-notice__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
 }
 
 .script-inline-arrow {
@@ -3343,7 +3282,8 @@ onBeforeUnmount(() => {
 }
 
 .script-pages-toolbar__search {
-  width: min(100%, 260px);
+  width: 260px;
+  max-width: 100%;
 }
 
 .script-pages-toolbar__select {
@@ -3796,7 +3736,8 @@ onBeforeUnmount(() => {
 
   .script-context__select--outline,
   .script-context__select--task {
-    width: min(100%, 220px);
+    width: 220px;
+    max-width: 100%;
   }
 }
 
@@ -3807,6 +3748,7 @@ onBeforeUnmount(() => {
   }
 
   .script-context__field {
+    width: 100%;
     flex-direction: column;
     align-items: stretch;
     gap: 4px;

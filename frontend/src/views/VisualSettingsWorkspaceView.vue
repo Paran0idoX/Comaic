@@ -63,6 +63,7 @@ import {
   type VisualSettingsTab,
 } from '@/components/visualSettings/visualSettingsUi'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import type { StageStatusItem } from '@/components/workspace/stageStatus'
 import StageStatusStrip from '@/components/workspace/StageStatusStrip.vue'
 import VisualSettingDetails from '@/components/workspace/VisualSettingDetails.vue'
@@ -1197,21 +1198,27 @@ onMounted(async () => {
             <section class="sheet section-card">
               <header class="section-card__heading">
                 <div class="section-card__title-group">
-                  <h2>{{ t('visualSettings.assignments.outfitBindings') }}</h2>
+                  <div class="title-with-info">
+                    <h2>{{ t('visualSettings.assignments.outfitBindings') }}</h2>
+                    <InfoTip
+                      :content="t('visualSettings.assignments.hint')"
+                      :label="t('visualSettings.assignments.outfitBindings')"
+                    />
+                  </div>
                   <span v-if="characters.length > 0" class="count-pill tabular">
                     {{ characters.length }}
                   </span>
                 </div>
-                <p class="section-card__hint">{{ t('visualSettings.assignments.hint') }}</p>
               </header>
 
               <div class="section-card__body">
                 <div v-if="outlineCharacterOptions.length > 0" class="face-type-section">
-                  <div class="face-type-section__header">
+                  <div class="face-type-section__header title-with-info">
                     <h3>{{ t('visualSettings.assignments.faceEvalType') }}</h3>
-                    <p class="section-card__hint">
-                      {{ t('visualSettings.assignments.characterTypesHint') }}
-                    </p>
+                    <InfoTip
+                      :content="t('visualSettings.assignments.characterTypesHint')"
+                      :label="t('visualSettings.assignments.faceEvalType')"
+                    />
                   </div>
 
                   <el-table
@@ -1426,10 +1433,7 @@ onMounted(async () => {
 
           <section class="sheet section-card review-inbox">
             <header class="section-card__heading section-card__heading--row">
-              <div>
-                <h2>{{ t('visualSettings.tabs.drafts') }}</h2>
-                <p class="section-card__hint">{{ t('visualSettings.review.description') }}</p>
-              </div>
+              <h2>{{ t('visualSettings.tabs.drafts') }}</h2>
               <el-segmented
                 v-model="libraryStatusFilter"
                 :options="[
@@ -1753,7 +1757,18 @@ onMounted(async () => {
       :title="copiedOutfit ? t('ux.copyAndEdit') : t('visualSettings.outfits.add')"
       width="min(620px, 96vw)"
     >
-      <p v-if="copiedOutfit" class="dialog-copy-hint">{{ t('visualSettings.details.copyHint') }}</p>
+      <template #header>
+        <div class="title-with-info">
+          <span class="el-dialog__title">
+            {{ copiedOutfit ? t('ux.copyAndEdit') : t('visualSettings.outfits.add') }}
+          </span>
+          <InfoTip
+            v-if="copiedOutfit"
+            :content="t('visualSettings.details.copyHint')"
+            :label="t('ux.copyAndEdit')"
+          />
+        </div>
+      </template>
       <el-alert
         v-if="outfitEditTarget"
         class="dialog-apply-alert"
@@ -1842,7 +1857,18 @@ onMounted(async () => {
       :title="copiedScene ? t('ux.copyAndEdit') : t('visualSettings.scenes.add')"
       width="min(680px, 96vw)"
     >
-      <p v-if="copiedScene" class="dialog-copy-hint">{{ t('visualSettings.details.copyHint') }}</p>
+      <template #header>
+        <div class="title-with-info">
+          <span class="el-dialog__title">
+            {{ copiedScene ? t('ux.copyAndEdit') : t('visualSettings.scenes.add') }}
+          </span>
+          <InfoTip
+            v-if="copiedScene"
+            :content="t('visualSettings.details.copyHint')"
+            :label="t('ux.copyAndEdit')"
+          />
+        </div>
+      </template>
       <el-alert
         v-if="sceneEditTarget"
         class="dialog-apply-alert"
@@ -1912,7 +1938,8 @@ onMounted(async () => {
 }
 
 .script-task-select {
-  width: min(360px, 100%);
+  width: 360px;
+  max-width: 100%;
   min-width: 220px;
 }
 

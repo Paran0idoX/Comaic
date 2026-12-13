@@ -10,6 +10,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import {
   resolveQuickPickerKeyAction,
   type QuickPickerContext,
@@ -246,7 +247,7 @@ onBeforeUnmount(() => {
       <div class="unified-quick-header">
         <div class="unified-quick-header__intro">
           <h2>{{ title }}</h2>
-          <p v-if="help" class="quick-help">{{ help }}</p>
+          <InfoTip v-if="help" :content="help" :label="title" />
         </div>
         <div v-if="$slots.controls" class="unified-quick-controls">
           <slot name="controls" />
@@ -599,6 +600,12 @@ onBeforeUnmount(() => {
   padding-right: 28px;
 }
 
+.unified-quick-header__intro {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .unified-quick-header__intro h2 {
   margin: 0;
   color: var(--c-ink-inverse);
@@ -607,11 +614,14 @@ onBeforeUnmount(() => {
   line-height: 1.35;
 }
 
-.quick-help {
-  margin: 4px 0 0;
-  color: #94a3b8;
-  font-size: 12px;
-  line-height: 1.5;
+.unified-quick-header__intro :deep(.info-tip) {
+  color: #cbd5e1;
+}
+
+.unified-quick-header__intro :deep(.info-tip:hover),
+.unified-quick-header__intro :deep(.info-tip:focus-visible) {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--c-ink-inverse);
 }
 
 .unified-quick-controls {

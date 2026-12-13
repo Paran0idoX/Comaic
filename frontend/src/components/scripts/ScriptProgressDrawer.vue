@@ -65,7 +65,6 @@ const eventCountLabel = computed(() =>
           <h2 class="script-progress-drawer__title">{{ t('scripts.progress.title') }}</h2>
           <span v-if="events.length > 0" class="count-pill tabular">{{ eventCountLabel }}</span>
         </div>
-        <p class="script-progress-drawer__subtitle">{{ t('scripts.progress.drawerSubtitle') }}</p>
       </div>
     </template>
 

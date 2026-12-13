@@ -790,6 +790,7 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
       useSlots: () => ({}),
     },
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/quickPicker': quickPicker,
   })
 
@@ -1330,7 +1331,7 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
     ['referenceInputs.capacity', (n) => [{ count: n }], /up to 1 image$/, /up to 2 images$/],
     ['referenceLibrary.readinessSummary', (n) => [{ count: n, pending: 1 }], /1 approved reference/, /2 approved references/],
     ['referenceLibrary.pendingUploads', (n) => [{ count: n }], /^1 image waiting/, /^2 images waiting/],
-    ['referenceLibrary.requestCount', (n) => [{ count: n }], /submits 1 generation request\./, /submits 2 generation requests\./],
+    ['referenceLibrary.requestCount', (n) => [{ count: n }], /^1 image request \(billed per tool\)$/, /^2 image requests \(billed per tool\)$/],
     ['referenceLibrary.batch.activityLabel', (n) => [{ total: n }, n], /^1 reference item$/, /^2 reference items$/],
     ['referenceLibrary.batch.subjectCount', (n) => [{ count: n }], /^1 subject$/, /^2 subjects$/],
     ['referenceLibrary.batch.taskCount', (n) => [{ count: n }], /^1 task$/, /^2 tasks$/],

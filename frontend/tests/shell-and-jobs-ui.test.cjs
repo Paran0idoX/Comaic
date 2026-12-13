@@ -633,6 +633,11 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
     await state.handleProjectDeleted(1)
     assert.equal(replacements.length, 1)
     assert.deepEqual(replacements[0].query, { tab: 'results', project_id: '2', script_task_id: '22' })
+
+    // 切到系统设置路由时识别为全局作用域（隐藏项目下拉框）
+    assert.equal(state.isSettingsRoute.value, false)
+    route.path = '/settings'
+    assert.equal(state.isSettingsRoute.value, true)
   } finally {
     scope.stop()
   }

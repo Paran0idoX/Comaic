@@ -244,6 +244,7 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
     '@/components/scripts/ScriptReviewAnnotationBlock.vue': {},
     '@/components/scripts/scriptUi': scriptUi,
+    '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/composables/useUnsavedGuard': {
       useUnsavedGuard: ({ isDirty }) => ({
@@ -658,6 +659,27 @@ test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、
     assert.equal(emojiRe.test(content), false, `${rel} must not contain system emojis`)
     assert.equal(legacyVarRe.test(content), false, `${rel} must not use legacy CSS variables`)
   }
+
+  const scriptViewSource = fs.readFileSync(path.join(SRC_ROOT, 'views/ScriptWorkspaceView.vue'), 'utf8')
+  const batchDialogSource = fs.readFileSync(
+    path.join(SRC_ROOT, 'components/scripts/ScriptRunConfigDrawer.vue'),
+    'utf8',
+  )
+  assert.doesNotMatch(
+    scriptViewSource,
+    /\.script-context__select--(?:outline|task)\s*\{[^}]*width:\s*min\([^)]*100%/,
+    'ScriptWorkspaceView context selects must use definite pixel widths instead of width: min(100%, ...) inside inline-flex',
+  )
+  assert.equal(
+    scriptViewSource.includes('scripts.actions.openConfig'),
+    false,
+    'ScriptWorkspaceView must not render standalone Generation Setup button',
+  )
+  assert.match(
+    batchDialogSource,
+    /<el-dialog\b/,
+    'ScriptRunConfigDrawer must present batch script configuration as a modal dialog',
+  )
 
   // 确认英文页签不与 Visual Settings 撞名
   const messagesSrc = fs.readFileSync(path.join(SRC_ROOT, 'i18n/messages.ts'), 'utf8')

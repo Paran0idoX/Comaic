@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowDown, ArrowUp, Document, Folder, FolderOpened, Search } from '@element-plus/icons-vue'
+import { Document, Folder, FolderOpened, Search } from '@element-plus/icons-vue'
 import { ElMessage, type TreeInstance } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -87,6 +87,13 @@ const treeData = computed<PromptNode[]>(() => [
 
 const flatten = (nodes: PromptNode[]): PromptNode[] =>
   nodes.flatMap((node) => [node, ...flatten(node.children ?? [])])
+
+/** 递归统计目录节点下的真实提示词叶子总数，避免父分组显示子目录个数造成口径冲突。 */
+const countLeafPrompts = (node: PromptNode): number => {
+  if (node.item) return 1
+  if (!node.children?.length) return 0
+  return node.children.reduce((total, child) => total + countLeafPrompts(child), 0)
+}
 
 const allNodes = computed(() => flatten(treeData.value))
 const selected = computed(() => allNodes.value.find((node) => node.id === selectedId.value && node.item))
@@ -344,17 +351,13 @@ defineExpose({
   <section v-loading="loading" class="sheet prompt-manager">
     <header class="prompt-manager__header">
       <div class="prompt-manager__heading">
-        <span class="prompt-manager__icon" aria-hidden="true">
-          <el-icon><Document /></el-icon>
-        </span>
-        <div>
+        <div class="prompt-manager__title-row">
           <h2>{{ t('systemPrompts.title') }}</h2>
-          <p>{{ t('systemPrompts.description') }}</p>
+          <span v-if="promptCount > 0" class="count-pill tabular">
+            {{ t('systemPrompts.count', { count: promptCount }, promptCount) }}
+          </span>
         </div>
       </div>
-      <span v-if="promptCount > 0" class="count-pill tabular">
-        {{ t('systemPrompts.count', { count: promptCount }, promptCount) }}
-      </span>
     </header>
     <el-button v-if="!loaded && !loading" class="prompt-manager__retry" @click="load">
       {{ t('systemPrompts.retry') }}
@@ -371,22 +374,20 @@ defineExpose({
         <div class="prompt-manager__tree-toolbar">
           <span>{{ t('systemPrompts.directory') }}</span>
           <div class="prompt-manager__tree-controls">
-            <el-tooltip :content="t('systemPrompts.expandAll')">
-              <el-button
-                text
-                :icon="ArrowDown"
-                :aria-label="t('systemPrompts.expandAll')"
-                @click="toggleAll(true)"
-              />
-            </el-tooltip>
-            <el-tooltip :content="t('systemPrompts.collapseAll')">
-              <el-button
-                text
-                :icon="ArrowUp"
-                :aria-label="t('systemPrompts.collapseAll')"
-                @click="toggleAll(false)"
-              />
-            </el-tooltip>
+            <button
+              type="button"
+              class="prompt-manager__tree-btn"
+              @click="toggleAll(true)"
+            >
+              {{ t('systemPrompts.expandAll') }}
+            </button>
+            <button
+              type="button"
+              class="prompt-manager__tree-btn"
+              @click="toggleAll(false)"
+            >
+              {{ t('systemPrompts.collapseAll') }}
+            </button>
           </div>
         </div>
         <div
@@ -426,10 +427,10 @@ defineExpose({
                   :title="t('systemPrompts.custom')"
                 />
                 <span
-                  v-else-if="data.children && data.children.length > 0"
+                  v-else-if="data.children && countLeafPrompts(data) > 0"
                   class="count-pill prompt-manager__node-count tabular"
                 >
-                  {{ data.children.length }}
+                  {{ countLeafPrompts(data) }}
                 </span>
               </span>
             </template>
@@ -474,22 +475,14 @@ defineExpose({
 }
 
 .prompt-manager__heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
   min-width: 0;
 }
 
-.prompt-manager__icon {
-  display: grid;
-  place-items: center;
-  flex: 0 0 36px;
-  height: 36px;
-  border: 1px solid var(--c-accent-border);
-  border-radius: var(--radius-md);
-  background: var(--c-accent-soft);
-  color: var(--c-accent-text);
-  font-size: 16px;
+.prompt-manager__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .prompt-manager__heading h2 {
@@ -509,7 +502,7 @@ defineExpose({
 
 .prompt-manager__layout {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: 272px minmax(0, 1fr);
   height: clamp(580px, calc(100dvh - 240px), 840px);
 }
 
@@ -542,15 +535,30 @@ defineExpose({
 .prompt-manager__tree-controls {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 
-.prompt-manager__tree-toolbar .el-button {
-  margin: 0;
-  width: 28px;
-  height: 26px;
-  padding: 4px;
+.prompt-manager__tree-btn {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.prompt-manager__tree-btn:hover {
+  border-color: var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-ink-primary);
 }
 
 .prompt-manager__tree-scroll {
@@ -656,10 +664,6 @@ defineExpose({
   .prompt-manager__header {
     padding: 16px;
     align-items: flex-start;
-  }
-
-  .prompt-manager__icon {
-    display: none;
   }
 
   .prompt-manager__layout {

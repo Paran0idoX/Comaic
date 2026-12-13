@@ -42,6 +42,11 @@
   outline-offset: 2px;
 }
 
+/* 鼠标点击折叠标题不残留焦点框，键盘导航继续由全局 :focus-visible 提供明确焦点环。 */
+.el-collapse-item__header:focus:not(:focus-visible) {
+  outline: none;
+}
+
 /* 核心 AI 生成主按钮（每页至多 1 处）：严禁发光投影，禁用态回退纯灰。 */
 .ai-gradient-button.el-button {
   border-color: transparent;

@@ -109,9 +109,6 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         <h2 class="generation-advanced-drawer__title">
           {{ t('imageGeneration.advancedDrawer.title') }}
         </h2>
-        <p class="generation-advanced-drawer__subtitle">
-          {{ t('imageGeneration.advancedDrawer.subtitle') }}
-        </p>
       </div>
     </template>
 

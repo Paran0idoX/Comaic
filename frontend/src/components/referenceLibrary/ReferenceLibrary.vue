@@ -2132,7 +2132,6 @@ onBeforeUnmount(() => {
 
     <el-collapse v-if="historicalAssets.length" class="historical-materials">
       <el-collapse-item :title="t('referenceLibrary.historical')" name="historical">
-        <p>{{ t('referenceLibrary.historicalHelp') }}</p>
         <div class="image-grid">
           <article v-for="asset in historicalAssets" :key="asset.id" class="asset-card">
             <el-image
@@ -2195,8 +2194,16 @@ onBeforeUnmount(() => {
         <el-form-item
           :label="t(editingFixedScene ? 'referenceLibrary.fixedSceneDescription' : 'referenceLibrary.appearance')"
         >
+          <template v-if="editingFixedScene" #label>
+            <span class="field-with-info">
+              {{ t('referenceLibrary.fixedSceneDescription') }}
+              <InfoTip
+                :content="t('referenceLibrary.fixedSceneHelp')"
+                :label="t('referenceLibrary.fixedSceneDescription')"
+              />
+            </span>
+          </template>
           <el-input v-model="subjectForm.description" type="textarea" :rows="4" />
-          <p v-if="editingFixedScene" class="help">{{ t('referenceLibrary.fixedSceneHelp') }}</p>
         </el-form-item>
         <el-form-item :label="t('referenceLibrary.constraints')">
           <el-input v-model="subjectForm.negative_constraints" type="textarea" :rows="3" />
@@ -2366,6 +2373,15 @@ onBeforeUnmount(() => {
           </el-form-item>
 
           <el-form-item v-if="generateForm.roles.length" :label="t('referenceLibrary.sizeInlineLabel')">
+            <template #label>
+              <span class="field-with-info">
+                {{ t('referenceLibrary.sizeInlineLabel') }}
+                <InfoTip
+                  :content="t('referenceLibrary.sizeHelp')"
+                  :label="t('referenceLibrary.sizeInlineLabel')"
+                />
+              </span>
+            </template>
             <div class="size-inline-list">
               <div
                 v-for="role in generateForm.roles"
@@ -2402,7 +2418,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-            <p class="help">{{ t('referenceLibrary.sizeHelp') }}</p>
           </el-form-item>
           <el-alert
             v-if="!toolSupportsSize"
@@ -2413,21 +2428,33 @@ onBeforeUnmount(() => {
           />
 
           <el-form-item :label="t('referenceLibrary.inputImages')">
+            <template #label>
+              <span class="field-with-info">
+                {{ t('referenceLibrary.inputImages') }}
+                <InfoTip
+                  :content="t('referenceLibrary.batch.sourcesHelp')"
+                  :label="t('referenceLibrary.inputImages')"
+                />
+              </span>
+            </template>
             <el-segmented
               v-model="generateForm.source_mode"
               :options="['auto', 'none', 'manual'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
               @change="configurationChanged"
             />
-            <p v-if="generateForm.source_mode === 'auto'" class="help">
+            <p
+              v-if="
+                generateForm.source_mode === 'auto' &&
+                editorOwner?.category === 'character' &&
+                ((!toolSupportsImages && autoSource) || !autoSource)
+              "
+              class="help"
+            >
               {{
                 t(
-                  editorOwner?.category !== 'character'
-                    ? 'referenceLibrary.autoSubjectHelp'
-                    : !toolSupportsImages && autoSource
-                      ? 'referenceLibrary.autoTextFallback'
-                      : autoSource
-                        ? 'referenceLibrary.autoFaceHelp'
-                        : 'referenceLibrary.noAutoFace',
+                  !toolSupportsImages && autoSource
+                    ? 'referenceLibrary.autoTextFallback'
+                    : 'referenceLibrary.noAutoFace',
                   { name: editorOwner?.name || '' },
                 )
               }}
@@ -2816,6 +2843,7 @@ onBeforeUnmount(() => {
 
 .scene-binding .el-select {
   width: 240px;
+  max-width: 100%;
 }
 
 /* 4 视角槽位卡片：内嵌已确认参考图缩略图 */
@@ -2982,7 +3010,8 @@ onBeforeUnmount(() => {
 }
 
 .task-history__select {
-  width: min(520px, 100%);
+  width: 520px;
+  max-width: 100%;
   margin: 12px 0;
 }
 

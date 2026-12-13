@@ -176,7 +176,6 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
     <template #header>
       <div class="job-drawer__header">
         <h2 class="job-drawer__title">{{ t('activityCenter.title') }}</h2>
-        <p class="job-drawer__subtitle">{{ t('activityCenter.description') }}</p>
       </div>
     </template>
 

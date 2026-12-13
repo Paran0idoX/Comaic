@@ -18,6 +18,7 @@ import {
   type ScriptEditorFieldKey,
   type ScriptEditorFormState,
 } from '@/components/scripts/scriptUi'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 
@@ -281,9 +282,15 @@ defineExpose({
       >
         <!-- 左栏 36%：绑定与环境条件 -->
         <section class="script-editor-drawer__column script-editor-drawer__column--left">
-          <h3 class="script-editor-drawer__section-title">
-            {{ t('scripts.editor.bindingsHeading') }}
-          </h3>
+          <div class="title-with-info script-editor-drawer__section-head">
+            <h3 class="script-editor-drawer__section-title">
+              {{ t('scripts.editor.bindingsHeading') }}
+            </h3>
+            <InfoTip
+              :content="t('scripts.bindings.editHelp')"
+              :label="t('scripts.editor.bindingsHeading')"
+            />
+          </div>
 
           <el-form-item :label="t('scripts.pages.columns.pageNo')">
             <el-input-number
@@ -366,10 +373,6 @@ defineExpose({
               />
             </el-form-item>
           </div>
-
-          <p class="script-editor-drawer__help">
-            {{ t('scripts.bindings.editHelp') }}
-          </p>
         </section>
 
         <!-- 右栏 64%：页面脚本正文与字段级阻断批注 -->

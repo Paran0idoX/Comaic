@@ -125,6 +125,9 @@ const currentLocale = computed({
   set: (value: SupportedLocale) => setLocale(value),
 })
 
+// 系统设置为全局配置，顶栏隐藏当前项目选择器并显示全局作用域胶囊，避免误解为仅作用于单个项目。
+const isSettingsRoute = computed(() => route.path === '/settings')
+
 const pillSummary = computed(() => summarizeActivityPill(activityCenter.activities))
 
 const jobPillLabel = computed(() => {
@@ -173,7 +176,16 @@ const jobPillCompactCount = computed<number | null>(() => {
 
       <h1 class="top-bar__title">{{ title }}</h1>
 
+      <span
+        v-if="isSettingsRoute"
+        class="top-bar__global-scope"
+        data-testid="topbar-global-scope"
+      >
+        {{ t('shell.globalSettingsScope') }}
+      </span>
+
       <el-select
+        v-else
         ref="projectSelect"
         :model-value="selectedProjectId"
         :loading="loadingProjects"
@@ -332,6 +344,22 @@ const jobPillCompactCount = computed<number | null>(() => {
 
 .top-bar__project {
   width: 220px;
+  flex-shrink: 0;
+}
+
+.top-bar__global-scope {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -518,6 +546,10 @@ const jobPillCompactCount = computed<number | null>(() => {
     flex: 0 1 124px;
     min-width: 84px;
     max-width: 132px;
+  }
+
+  .top-bar__global-scope {
+    display: none;
   }
 
   .top-bar__right {

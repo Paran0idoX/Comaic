@@ -176,14 +176,12 @@ async function check(name, fn) {
     await page.locator('.image-card').first().getByRole('button', { name: /更多/ }).click()
     await page.getByRole('menuitem', { name: '生成溯源', exact: true }).click(); await widths('07-provenance')
   })
-  await check('设置通用、模型 API 与两类生图工具弹窗', async () => {
-    await open('/settings?tab=general'); await widths('08-settings')
-    await page.getByText('高级评测参考值', { exact: true }).click(); await widths('08-evaluation-settings')
+  await check('设置模型 API、一致性评测与两类生图工具弹窗', async () => {
     await open('/settings?tab=api'); await widths('08-api-settings')
+    await open('/settings?tab=evaluation'); await widths('08-evaluation-settings')
     await open('/settings?tab=image-tools'); await widths('08-image-tools')
     await page.getByRole('button', { name: '编辑', exact: true }).click(); await widths('08-api-tool', true); await closeDialog()
     await page.getByRole('button', { name: '新增生图工具', exact: true }).click(); await widths('08-comfy-tool', true)
-    assert.equal(await page.getByText('请补全标记为必填的字段，并修正 JSON 格式后再保存。', { exact: true }).isVisible(), true)
     await closeDialog()
   })
   await check('空项目及任务中心；英文界面不溢出', async () => {

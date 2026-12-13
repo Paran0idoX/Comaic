@@ -963,9 +963,8 @@ onBeforeUnmount(() => cleanupSubscription())
     @close="close"
   >
     <template #header>
-      <div class="batch-dialog-heading title-with-info">
+      <div class="batch-dialog-heading">
         <span>{{ t('referenceLibrary.batch.title') }}</span>
-        <InfoTip :content="t('referenceLibrary.batch.help')" :label="t('referenceLibrary.batch.title')" />
       </div>
       <ol class="batch-stages" :aria-label="t('referenceLibrary.batch.stagesLabel')">
         <li
@@ -1107,7 +1106,10 @@ onBeforeUnmount(() => cleanupSubscription())
           <template #label>
             <span class="field-with-info">
               {{ t('referenceLibrary.applicability') }}
-              <InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" />
+              <InfoTip
+                :content="`${t('referenceLibrary.outfitHelp')} ${t('referenceLibrary.batch.outfitsHelp')}`"
+                :label="t('referenceLibrary.applicability')"
+              />
             </span>
           </template>
           <el-select
@@ -1136,7 +1138,6 @@ onBeforeUnmount(() => cleanupSubscription())
           >
             {{ t('referenceLibrary.batch.allOutfits') }}
           </el-button>
-          <p class="batch-help">{{ t('referenceLibrary.batch.outfitsHelp') }}</p>
         </el-form-item>
         <el-form-item v-if="needsCanvas" :label="t('referenceInputs.canvas')" required>
           <el-select
@@ -1287,10 +1288,7 @@ onBeforeUnmount(() => cleanupSubscription())
                 :closable="false"
                 :title="row.states[role]!.error"
               />
-              <p v-if="!row.request.prompts[role]" class="batch-help">
-                {{ t(`referenceLibrary.batch.promptHints.${row.states[role]!.status}`) }}
-              </p>
-              <el-form v-else label-position="top">
+              <el-form v-if="row.request.prompts[role]" label-position="top">
                 <el-form-item :label="t('imageSpecs.positivePrompt')">
                   <el-input
                     v-model="row.request.prompts[role]!.positive"

@@ -223,7 +223,6 @@ onBeforeUnmount(() => {
     <header class="conversation-panel__header">
       <div class="conversation-panel__heading">
         <h2>{{ t('outline.conversation.title') }}</h2>
-        <p class="conversation-panel__subtitle">{{ t('outline.conversation.description') }}</p>
       </div>
       <el-tag v-if="loading" type="info" effect="plain" size="small" aria-live="polite">
         {{ t('outline.conversation.loadingSession') }}
@@ -239,14 +238,12 @@ onBeforeUnmount(() => {
       >
         <div class="conversation-panel__messages">
           <el-empty
-            v-if="messages.length === 0"
-            :description="
-              loading ? t('outline.conversation.loadingDescription') : t('outline.conversation.empty')
-            "
+            v-if="!loading && messages.length === 0"
+            :description="t('outline.conversation.empty')"
           />
           <div
             v-for="message in messages"
-            v-else
+            v-else-if="messages.length > 0"
             :key="message.id"
             class="conversation-panel__message"
             :class="`conversation-panel__message--${message.role}`"

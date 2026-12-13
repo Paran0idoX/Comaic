@@ -5,6 +5,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { parseOutlineTab, type OutlinePanelTab } from '@/components/outline/outlineUi'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import { formatLocalDateTime } from '@/utils/datetime'
 
 export type OutlineCharacterItem = {
@@ -90,9 +91,9 @@ const formatDate = (value: string) => {
 <template>
   <section v-loading="loading" class="outline-panel sheet" :aria-busy="loading">
     <header class="outline-panel__header">
-      <div class="outline-panel__heading">
+      <div class="outline-panel__heading title-with-info">
         <h2>{{ t('outline.panel.title') }}</h2>
-        <p class="outline-panel__subtitle">{{ t('outline.panel.description') }}</p>
+        <InfoTip :content="t('outline.panel.description')" :label="t('outline.panel.title')" />
       </div>
       <el-button
         type="success"
@@ -128,7 +129,6 @@ const formatDate = (value: string) => {
             </span>
           </template>
           <div class="outline-panel__tab-scroll">
-            <p class="outline-panel__pane-hint">{{ t('outline.characters.description') }}</p>
             <el-empty
               v-if="currentCharacters.length === 0"
               :description="t('outline.characters.empty')"
@@ -221,9 +221,6 @@ const formatDate = (value: string) => {
 }
 
 .outline-panel__heading {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
   min-width: 0;
 }
 
@@ -233,13 +230,6 @@ const formatDate = (value: string) => {
   font-size: 15px;
   font-weight: 600;
   line-height: 1.4;
-}
-
-.outline-panel__subtitle {
-  margin: 0;
-  color: var(--c-ink-muted);
-  font-size: 12px;
-  line-height: 1.45;
 }
 
 .outline-panel__content {
@@ -289,13 +279,6 @@ const formatDate = (value: string) => {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-right: 4px;
-}
-
-.outline-panel__pane-hint {
-  margin: 0 0 12px;
-  color: var(--c-ink-muted);
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 .outline-panel__outline {

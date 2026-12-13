@@ -6,6 +6,7 @@ import { useI18n } from 'vue-i18n'
 
 import { apiErrorMessage } from '@/api/errors'
 import { updateModelSystemPrompt, updateSystemPrompt, type SystemPrompt } from '@/api/settings'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 
 const props = defineProps<{
   nodeId: string
@@ -34,6 +35,16 @@ const currentCharCount = computed(() =>
   mode.value === 'edit' ? props.draft.length : props.item.default_content.length,
 )
 
+const editorHint = computed(() => {
+  if (props.configId !== undefined) {
+    return t('systemPrompts.emptyHint')
+  }
+  if (props.item.key === 'script_supervisor') {
+    return t('reviewRules.promptHint')
+  }
+  return ''
+})
+
 const save = async (content: string | null) => {
   // 保存目标在请求前固定；切换节点后，旧响应也只更新原节点与草稿。
   const target = { nodeId: props.nodeId, key: props.item.key, configId: props.configId }
@@ -58,7 +69,10 @@ const save = async (content: string | null) => {
     <header class="prompt-editor__heading">
       <div class="prompt-editor__breadcrumb">{{ path.join(' / ') }}</div>
       <div class="prompt-editor__title-row">
-        <h3>{{ title }}</h3>
+        <div class="title-with-info">
+          <h3>{{ title }}</h3>
+          <InfoTip v-if="editorHint" :content="editorHint" :label="title" />
+        </div>
         <span
           class="prompt-editor__status"
           :class="{ 'prompt-editor__status--custom': item.is_overridden }"
@@ -67,12 +81,6 @@ const save = async (content: string | null) => {
         </span>
         <span v-if="dirty" class="prompt-editor__unsaved">{{ t('systemPrompts.unsaved') }}</span>
       </div>
-      <p
-        v-if="configId === undefined && item.key === 'script_supervisor'"
-        class="prompt-editor__supervisor-hint"
-      >
-        {{ t('reviewRules.promptHint') }}
-      </p>
     </header>
     <div class="prompt-editor__workspace">
       <div class="prompt-editor__toolbar">
@@ -120,7 +128,6 @@ const save = async (content: string | null) => {
       <span v-else>{{ t('systemPrompts.emptyDefault') }}</span>
     </div>
     <footer class="prompt-editor__footer">
-      <p>{{ t(configId === undefined ? 'systemPrompts.appliesNew' : 'systemPrompts.emptyHint') }}</p>
       <div class="prompt-editor__actions">
         <el-button
           text
@@ -234,6 +241,7 @@ const save = async (content: string | null) => {
 
 .prompt-editor__workspace:focus-within {
   border-color: var(--c-accent);
+  box-shadow: 0 0 0 3px rgba(23, 109, 255, 0.14);
 }
 
 .prompt-editor__toolbar {

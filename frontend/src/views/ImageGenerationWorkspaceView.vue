@@ -2417,7 +2417,7 @@ onBeforeUnmount(() => {
           <div class="title-with-info">
             <h2>{{ t('imageGeneration.consistency.title') }}</h2>
             <InfoTip
-              :content="t('imageGeneration.consistency.description')"
+              :content="`${t('imageGeneration.consistency.description')} ${t('imageGeneration.consistency.manualHint')}`"
               :label="t('imageGeneration.consistency.title')"
             />
           </div>
@@ -2527,10 +2527,6 @@ onBeforeUnmount(() => {
             >
               {{ t('imageGeneration.consistency.suspend') }}
             </el-button>
-            <InfoTip
-              :content="t('imageGeneration.consistency.manualHint')"
-              :label="t('imageGeneration.consistency.evaluate')"
-            />
           </div>
 
           <JobInlineBanner
@@ -3050,15 +3046,6 @@ onBeforeUnmount(() => {
       :title="t('imageGeneration.promotion.title')"
       width="min(620px, 94vw)"
     >
-      <template #header>
-        <div class="title-with-info">
-          <span>{{ t('imageGeneration.promotion.title') }}</span>
-          <InfoTip
-            :content="t('imageGeneration.promotion.hint')"
-            :label="t('imageGeneration.promotion.title')"
-          />
-        </div>
-      </template>
       <el-form label-position="top" class="promotion-form">
         <div class="promotion-form__grid">
           <el-form-item :label="t('imageGeneration.promotion.entityType')">
@@ -3169,11 +3156,13 @@ onBeforeUnmount(() => {
 }
 
 .context-select--task {
-  width: min(210px, 100%);
+  width: 210px;
+  max-width: 100%;
 }
 
 .context-select--batch {
-  width: min(260px, 100%);
+  width: 260px;
+  max-width: 100%;
 }
 
 /* 48px 单行紧凑参数条：将工具、候选数与宽高收拢于一行，保障 1440×900 首屏直接看到候选图画廊首行。 */
@@ -3195,7 +3184,8 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: min(230px, 100%);
+  width: 230px;
+  max-width: 100%;
 }
 
 .generation-param-bar__item--tool :deep(.el-select) {

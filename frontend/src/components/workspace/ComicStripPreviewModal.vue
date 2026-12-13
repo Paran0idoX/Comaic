@@ -192,7 +192,6 @@ onBeforeUnmount(() => {
         <div class="comic-strip-header__top">
           <div class="comic-strip-header__titles">
             <h2>{{ resolvedTitle }}</h2>
-            <p>{{ t('comicStrip.subtitle') }}</p>
           </div>
 
           <div class="comic-strip-header__metrics">
@@ -332,12 +331,8 @@ onBeforeUnmount(() => {
                   : t('comicStrip.missingTitle')
               }}
             </strong>
-            <p class="comic-strip-gap__hint">
-              {{
-                entry.state === 'unselected'
-                  ? t('comicStrip.unselectedHint', { count: entry.candidateCount })
-                  : t('comicStrip.missingHint')
-              }}
+            <p v-if="entry.state === 'unselected'" class="comic-strip-gap__hint">
+              {{ t('comicStrip.unselectedHint', { count: entry.candidateCount }) }}
             </p>
             <el-button
               v-if="entry.state === 'unselected'"

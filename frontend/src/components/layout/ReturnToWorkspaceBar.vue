@@ -46,7 +46,7 @@ const actionLabel = computed(() => {
   return t('returnBar.backToWorkspace')
 })
 
-const hintText = computed(() => props.hint?.trim() || t('returnBar.hint'))
+const hintText = computed(() => props.hint?.trim() || '')
 
 const isNavigationAborted = (result: unknown): boolean =>
   Boolean(result && typeof result === 'object' && 'type' in result && 'from' in result && 'to' in result)
@@ -66,7 +66,7 @@ const handleReturn = async () => {
     <el-button class="return-bar__btn" size="small" :icon="ArrowLeft" @click="handleReturn">
       {{ actionLabel }}
     </el-button>
-    <span class="return-bar__hint">{{ hintText }}</span>
+    <span v-if="hintText" class="return-bar__hint">{{ hintText }}</span>
   </nav>
 </template>
 

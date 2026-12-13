@@ -186,8 +186,6 @@ const confirmDelete = async (project: Project) => {
     width="560px"
   >
     <div class="project-manager">
-      <p class="project-manager__subtitle">{{ t('projects.manageSubtitle') }}</p>
-
       <form class="project-manager__create" @submit.prevent="handleCreate">
         <el-input
           v-model="newProjectTitle"
