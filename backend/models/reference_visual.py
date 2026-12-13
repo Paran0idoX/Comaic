@@ -3,6 +3,7 @@
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
 from backend.models.enums import (
     ReferenceFactKind,
     ReferenceFactPolarity,
@@ -37,7 +38,11 @@ class ReferenceVisualFact(BaseModel):
 
     @model_validator(mode="after")
     def validate_choice(self):
-        if self.selected >= len(self.options) or self.default_index >= len(self.options) or len(set(self.views)) != len(self.views):
+        if (
+            self.selected >= len(self.options)
+            or self.default_index >= len(self.options)
+            or len(set(self.views)) != len(self.views)
+        ):
             raise ValueError("Invalid visual choice or duplicate views")
         if not self.default_is_explicit and self.default_index != 0:
             raise ValueError("Without an explicit default, select the first candidate")
@@ -64,8 +69,12 @@ class ReferenceVisualExtraction(BaseModel):
 class FixedSceneVisualFact(ReferenceVisualFact):
     """在模型输出协议中限制固定场景，正负事实共用地点语义。"""
 
-    kind: Literal[ReferenceFactKind.ENVIRONMENT, ReferenceFactKind.LAYOUT,
-                  ReferenceFactKind.MATERIAL, ReferenceFactKind.COLOR]
+    kind: Literal[
+        ReferenceFactKind.ENVIRONMENT,
+        ReferenceFactKind.LAYOUT,
+        ReferenceFactKind.MATERIAL,
+        ReferenceFactKind.COLOR,
+    ]
 
 
 class FixedSceneVisualData(ReferenceVisualData):
@@ -73,12 +82,12 @@ class FixedSceneVisualData(ReferenceVisualData):
 
 
 class FixedSceneVisualProfile(ExtractedVisualProfile):
-    kind: Literal[ReferenceProfileKind.SCENE_SUBJECT]
+    kind: Literal[ReferenceProfileKind.SCENE]
     data: FixedSceneVisualData
 
 
 class FixedSceneVisualExtraction(ReferenceVisualExtraction):
-    """场景目录的提炼协议；持久化和公开 API 仍使用通用摘要结构。"""
+    """固定场景的提炼协议；持久化和公开 API 仍使用通用摘要结构。"""
 
     profiles: list[FixedSceneVisualProfile] = Field(min_length=1, max_length=2)
 

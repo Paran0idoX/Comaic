@@ -26,11 +26,9 @@ from backend.jobs.repository import JobRepository
 from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import (
     ComicProject,
-    ConversationSession,
     ImageGenerationToolPreset,
     LLMConfig,
-    OutlineCharacter,
-    OutlineVersion,
+    ProjectCharacter,
     ReferenceVisualProfile,
 )
 from backend.models.enums import (
@@ -41,8 +39,6 @@ from backend.models.enums import (
     JobStatus,
     JobTargetType,
     LLMProvider,
-    OutlineVersionStatus,
-    SessionPurpose,
 )
 from backend.models.time import utc_now
 from backend.services.references.profiles import ReferenceVisualProfileService
@@ -207,22 +203,23 @@ def test_reference_prompt_batch_handler_bounded_concurrency_and_isolated_item_er
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        started.append(item.entity_id)
+        started.append(item.character_id)
         try:
-            await asyncio.sleep(0.05 if item.entity_id == 1 else 0.015)
-            if item.entity_id == 2:
+            await asyncio.sleep(0.05 if item.character_id == 1 else 0.015)
+            if item.character_id == 2:
                 raise AppError("reference.owner_invalid", status_code=422)
             return {
                 "entity_type": item.entity_type.value,
-                "entity_id": item.entity_id,
-                "reference_subject_id": item.reference_subject_id,
+                "character_id": item.character_id,
+                "scene_id": item.scene_id,
+                "prop_id": item.prop_id,
                 "outfit_variant_id": item.outfit_variant_id,
-                "subject_name": f"Char {item.entity_id}",
+                "subject_name": f"Char {item.character_id}",
                 "tool_preset_id": item.tool_preset_id,
                 "prompt_type": "natural_language",
                 "selected_roles": [role.value for role in item.roles],
                 "source_asset_ids": [],
-                "prompts": {"identity_face": {"positive": f"Char {item.entity_id}.", "negative": ""}},
+                "prompts": {"identity_face": {"positive": f"Char {item.character_id}.", "negative": ""}},
                 "canvas_asset_id": None,
                 "warnings": [],
                 "sizes": {},
@@ -246,7 +243,7 @@ def test_reference_prompt_batch_handler_bounded_concurrency_and_isolated_item_er
         items = [
             {
                 "entity_type": "character",
-                "entity_id": index + 1,
+                "character_id": index + 1,
                 "tool_preset_id": 1,
                 "roles": ["identity_face"],
             }
@@ -316,7 +313,7 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
         if not state_events:
             state_events["char1_active"] = asyncio.Event()
             state_events["char2_seen"] = asyncio.Event()
-        owner_id = int(item.entity_id)
+        owner_id = int(item.character_id)
         active_by_owner[owner_id] = active_by_owner.get(owner_id, 0) + 1
         if active_by_owner[owner_id] > 1:
             overlaps.append(owner_id)
@@ -334,7 +331,7 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
                 await asyncio.sleep(0.005)
             return {
                 "entity_type": "character",
-                "entity_id": owner_id,
+                "character_id": owner_id,
                 "outfit_variant_id": item.outfit_variant_id,
                 "prompts": {},
                 "visual_profiles": [],
@@ -354,14 +351,14 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
     )
     runtime.start()
     try:
-        base = {"entity_type": "character", "entity_id": 1, "tool_preset_id": 1}
+        base = {"entity_type": "character", "character_id": 1, "tool_preset_id": 1}
         items = [
             {**base, "roles": ["identity_face"]},
             *[
                 {**base, "outfit_variant_id": index + 1, "roles": ["identity_full_body", "identity_back"]}
                 for index in range(6)
             ],
-            {**base, "entity_id": 2, "roles": ["identity_face"]},
+            {**base, "character_id": 2, "roles": ["identity_face"]},
         ]
         with factory() as session:
             job = JobRepository(session).create_job(
@@ -398,25 +395,8 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         project = ComicProject(title="暂停与失租围栏")
         session.add(project)
         session.flush()
-        conv = ConversationSession(
+        character = ProjectCharacter(
             project_id=project.id,
-            thread_id="prompt-batch-cancel-thread",
-            purpose=SessionPurpose.OUTLINE,
-        )
-        session.add(conv)
-        session.flush()
-        outline = OutlineVersion(
-            project_id=project.id,
-            session_id=conv.id,
-            version_no=1,
-            content="雾港侦探故事",
-            status=OutlineVersionStatus.ACTIVE,
-            confirmed_at=utc_now(),
-        )
-        session.add(outline)
-        session.flush()
-        character = OutlineCharacter(
-            outline_version_id=outline.id,
             character_key="lin",
             name="林",
             role="主角",
@@ -428,8 +408,8 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
             default_accessories="黄铜怀表",
             default_color_palette="深蓝、暖灰",
         )
-        second_character = OutlineCharacter(
-            outline_version_id=outline.id,
+        second_character = ProjectCharacter(
+            project_id=project.id,
             character_key="chen",
             name="陈",
             role="配角",
@@ -494,13 +474,13 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         items = [
             {
                 "entity_type": "character",
-                "entity_id": character_id,
+                "character_id": character_id,
                 "tool_preset_id": tool_id,
                 "roles": ["identity_face"],
             },
             {
                 "entity_type": "character",
-                "entity_id": second_character_id,
+                "character_id": second_character_id,
                 "tool_preset_id": tool_id,
                 "roles": ["identity_face"],
             },

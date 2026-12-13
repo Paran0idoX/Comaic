@@ -38,9 +38,13 @@ def _owner_lock_key(item: ReferencePromptPreviewRequest) -> tuple[str, int | Non
     """同人物多造型共享身份摘要，必须按主体串行；不同主体共享并发配额。"""
 
     owner_id = (
-        item.entity_id
+        item.character_id
         if item.entity_type == VisualEntityType.CHARACTER
-        else (item.reference_subject_id or item.entity_id)
+        else (
+            item.scene_id
+            if item.entity_type == VisualEntityType.SCENE
+            else item.prop_id
+        )
     )
     return (item.entity_type.value, owner_id)
 

@@ -167,33 +167,32 @@ def test_global_and_language_settings_change_preparation_sources(settings_db):
 @pytest.mark.asyncio
 async def test_reference_visual_extraction_prompt_override_affects_agent_and_cache(settings_db, monkeypatch):
     import backend.agents.reference_visual_agent as visual_agent_module
-    from backend.models.comic import ComicProject, ReferenceSubject, ReferenceVisualProfile
-    from backend.models.enums import ReferenceProfileKind, VisualEntityType
+    from backend.models.comic import ComicProject, ProjectScene, ReferenceVisualProfile
+    from backend.models.enums import ReferenceProfileKind
     from backend.services.references.profiles import ReferenceVisualProfileService, source_hash
 
     session, service = settings_db
     project = ComicProject(title="Prompt Test")
     session.add(project)
     session.flush()
-    subject = ReferenceSubject(
+    scene = ProjectScene(
         project_id=project.id,
-        entity_type=VisualEntityType.SCENE,
-        key="hall",
+        scene_key="hall",
         name="旧礼堂",
-        description="木制长椅与高窗。",
+        environment_details="木制长椅与高窗。",
     )
-    session.add(subject)
+    session.add(scene)
     session.commit()
 
     profile_service = ReferenceVisualProfileService(session)
-    source = profile_service.source(project.id, ReferenceProfileKind.SCENE_SUBJECT, subject.id)
+    source = profile_service.source(project.id, ReferenceProfileKind.SCENE, scene.id)
     default_hash = source_hash(source)
     # 预置默认提示词对应的缓存记录
     session.add(
         ReferenceVisualProfile(
             project_id=project.id,
-            kind=ReferenceProfileKind.SCENE_SUBJECT,
-            owner_id=subject.id,
+            kind=ReferenceProfileKind.SCENE,
+            owner_id=scene.id,
             source_hash=default_hash,
             format_version=1,
             revision=1,
@@ -203,7 +202,7 @@ async def test_reference_visual_extraction_prompt_override_affects_agent_and_cac
     session.commit()
 
     default_plan = profile_service.prepare_plan(
-        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+        project.id, [(ReferenceProfileKind.SCENE, scene.id)]
     )
     assert default_plan["missing"] == []
     assert default_plan["system_prompt"] == PromptLoader.load("reference_visual_extraction_prompt.md")
@@ -214,7 +213,7 @@ async def test_reference_visual_extraction_prompt_override_affects_agent_and_cac
         content="CUSTOM REFERENCE EXTRACTION PROMPT",
     )
     custom_plan = profile_service.prepare_plan(
-        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+        project.id, [(ReferenceProfileKind.SCENE, scene.id)]
     )
     assert len(custom_plan["missing"]) == 1
     assert "reference.profile_rebuilt" in custom_plan["warnings"]
@@ -230,8 +229,8 @@ async def test_reference_visual_extraction_prompt_override_affects_agent_and_cac
                 "structured_response": {
                     "profiles": [
                         {
-                            "kind": "scene_subject",
-                            "owner_id": subject.id,
+                            "kind": "scene",
+                            "owner_id": scene.id,
                             "data": {
                                 "human": False,
                                 "facts": [
@@ -240,7 +239,7 @@ async def test_reference_visual_extraction_prompt_override_affects_agent_and_cac
                                         "attribute": "benches",
                                         "polarity": "required",
                                         "views": ["scene_master"],
-                                        "source_field": "description",
+                                        "source_field": "environment_details",
                                         "source_excerpt": "木制长椅",
                                         "options": [{"natural": "Wooden benches.", "tags": ["wooden benches"]}],
                                         "default_index": 0,
@@ -267,7 +266,7 @@ async def test_reference_visual_extraction_prompt_override_affects_agent_and_cac
     restored = service.update_system_prompt(key=SystemPromptKey.REFERENCE_VISUAL_EXTRACTION, content=None)
     assert not restored["is_overridden"]
     restored_plan = profile_service.prepare_plan(
-        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+        project.id, [(ReferenceProfileKind.SCENE, scene.id)]
     )
     assert restored_plan["missing"] == []
     assert restored_plan["system_prompt_hash"] is None

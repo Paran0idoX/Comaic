@@ -81,6 +81,8 @@ const computedAriaLabel = computed(() => props.ariaLabel || t('aiOutputLanguage.
     :class="`output-language-select--${variant}`"
     :size="variant === 'compact' ? 'small' : 'default'"
     :disabled="disabled"
+    :empty-values="[undefined, null]"
+    :placeholder="globalDefaultOptionLabel"
     :aria-label="computedAriaLabel"
     :data-testid="testId"
   >

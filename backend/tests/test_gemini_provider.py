@@ -119,7 +119,6 @@ def test_gemini_submit_and_wait_with_inline_references_and_thought_skip(monkeypa
             "items": [
                 {
                     "asset_id": 1,
-                    "storage_kind": "local_file",
                     "object_id": 1,
                     "object_key": ref_key,
                     "mime_type": "image/png",
@@ -146,7 +145,7 @@ def test_gemini_submit_and_wait_with_inline_references_and_thought_skip(monkeypa
     parts = captured["json"]["contents"][0]["parts"]
     assert parts[0]["inlineData"]["mimeType"] == "image/png"
     assert base64.b64decode(parts[0]["inlineData"]["data"]) == ref_bytes
-    assert "<image1>: Alice" in parts[1]["text"]
+    assert "the image: Alice" in parts[1]["text"]
     assert captured["json"]["generationConfig"]["responseModalities"] == ["TEXT", "IMAGE"]
     assert captured["json"]["generationConfig"]["imageConfig"] == {
         "aspectRatio": "2:3",

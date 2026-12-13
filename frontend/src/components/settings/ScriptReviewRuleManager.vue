@@ -7,10 +7,10 @@ import { useI18n } from 'vue-i18n'
 import { apiErrorMessage } from '@/api/errors'
 import { listProjects, type Project } from '@/api/projects'
 import {
-  listProjectScriptTasks,
-  listScriptTaskPages,
+  listProjectScripts,
+  listScriptPages,
+  type ComicScript,
   type ScriptPage,
-  type ScriptTask,
 } from '@/api/scripts'
 import {
   getScriptReviewRules,
@@ -69,7 +69,7 @@ const selectedContextSummary = computed(() => {
 })
 
 const projects = ref<Project[]>([])
-const tasks = ref<ScriptTask[]>([])
+const tasks = ref<ComicScript[]>([])
 const pages = ref<ScriptPage[]>([])
 const projectId = ref<number>()
 const taskId = ref<number>()
@@ -217,7 +217,7 @@ async function loadTasks() {
   if (!projectId.value) return
   loadingTargets.value = true
   try {
-    const values = await listProjectScriptTasks(projectId.value)
+    const values = await listProjectScripts(projectId.value)
     if (revision === targetRevision) tasks.value = values
   } catch (error) {
     if (revision === targetRevision) {
@@ -236,7 +236,7 @@ async function loadPages() {
   if (!taskId.value) return
   loadingTargets.value = true
   try {
-    const values = await listScriptTaskPages(taskId.value)
+    const values = await listScriptPages(taskId.value)
     if (revision === targetRevision) pages.value = values.filter((page) => page.summary)
   } catch (error) {
     if (revision === targetRevision) {
@@ -570,7 +570,7 @@ defineExpose({
             <el-option
               v-for="task in tasks"
               :key="task.id"
-              :label="t('reviewRules.taskLabel', { id: task.id })"
+              :label="`${task.title || t('reviewRules.taskLabel', { id: task.id })} (#${task.id})`"
               :value="task.id"
             />
           </el-select>

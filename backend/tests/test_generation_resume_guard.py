@@ -107,8 +107,8 @@ async def test_pause_during_request_rejects_continue_without_resubmission(tmp_pa
         return await original_wait(backend, submission, **kwargs)
 
     monkeypatch.setattr(ComfyUIBackend, "wait", waiting)
-    batch, first_job = service.submit_generate_for_script_task(
-        task_id=task.id,
+    batch, first_job = service.submit_generate_for_script(
+        script_id=task.id,
         tool_preset_id=preset.id,
         candidates_per_page=1,
     )
@@ -186,8 +186,8 @@ async def test_simultaneous_continues_claim_once_and_cancel_releases(tmp_path, m
     )
     del spec_fixtures
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    batch, initial_job = service.submit_generate_for_script_task(
-        task_id=task.id,
+    batch, initial_job = service.submit_generate_for_script(
+        script_id=task.id,
         tool_preset_id=preset.id,
     )
     cancel_token = asyncio.Event()
@@ -250,8 +250,8 @@ async def test_simultaneous_continues_claim_once_and_cancel_releases(tmp_path, m
 @pytest.mark.asyncio
 async def test_preflight_failure_leaves_no_active_job(tmp_path, monkeypatch):
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
-    batch, initial_job = service.submit_generate_for_script_task(
-        task_id=task.id,
+    batch, initial_job = service.submit_generate_for_script(
+        script_id=task.id,
         tool_preset_id=preset.id,
     )
     cancel_token = asyncio.Event()
@@ -291,8 +291,8 @@ async def interrupted_batch(tmp_path, monkeypatch, *, after_image: bool = False)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(ComfyUIBackend, "wait", hanging_wait)
-    batch, first_job = service.submit_generate_for_script_task(
-        task_id=task.id,
+    batch, first_job = service.submit_generate_for_script(
+        script_id=task.id,
         tool_preset_id=preset.id,
         candidates_per_page=1,
     )

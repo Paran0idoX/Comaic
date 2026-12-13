@@ -8,7 +8,7 @@ const root = path.resolve(__dirname, '../../..')
 const artifacts = path.join(root, '.codex-artifacts', `workspace-layout-${Date.now()}`)
 fs.mkdirSync(artifacts, { recursive: true })
 const base = 'http://127.0.0.1:15274', api = 'http://127.0.0.1:18124'
-const query = 'project_id=1&script_task_id=101'
+const query = 'project_id=1&script_id=101'
 const children = [], logs = [], checks = [], errors = [], snapshots = []
 let context, page
 function start(command, args, name) {
@@ -103,28 +103,24 @@ async function check(name, fn) {
     await page.getByRole('button', { name: /管理项目/ }).click()
     await widths('02-project-manager', true); await closeDialog()
   })
-  await check('脚本列表、分段设定、详情与编辑弹窗', async () => {
-    await open(`/scripts?${query}`); await widths('03-scripts')
-    await page.locator('.script-results__table').getByRole('button', { name: '查看', exact: true }).first().click()
-    await widths('03-script-detail', true); await closeDialog()
-    await page.locator('.script-results__table').getByRole('button', { name: '编辑', exact: true }).first().click()
-    await widths('03-script-edit', true)
-    const body = page.locator('.el-dialog:visible .el-dialog__body')
-    assert.ok(await body.evaluate(el => el.scrollHeight > el.clientHeight), 'Long script editor must scroll within the dialog')
-    await body.evaluate(el => { el.scrollTop = el.scrollHeight })
-    await capture('03-script-edit-bottom', true); await closeDialog()
-    await page.getByRole('tab', { name: /分段角色与场景/ }).click(); await widths('03-section-settings')
+  await check('剧本规划步、写作步、详情与编辑抽屉', async () => {
+    await open(`/scripts?${query}&tab=plan`); await widths('03-scripts-plan')
+    await open(`/scripts?${query}&tab=write`); await widths('03-scripts-write')
+    await page.getByRole('button', { name: '查看', exact: true }).first().click()
+    await widths('03-script-detail')
+    await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
+    await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+    await widths('03-script-edit')
+    await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
   })
-  await check('画面设定、版本详情、服装与场景弹窗', async () => {
-    await open(`/visual-settings?${query}&tab=bindings`); await widths('04-bindings')
-    await page.getByRole('button', { name: '完整详情', exact: true }).first().click(); await widths('04-setting-details')
-    await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
-    await page.getByRole('button', { name: '复制并修改', exact: true }).first().click()
+  await check('画面设定、角色造型、固定场景与物品弹窗', async () => {
+    await open(`/visual-settings?${query}&tab=settings`); await widths('04-settings')
+    await page.getByRole('button', { name: '新增造型', exact: true }).first().click()
     await widths('04-outfit', true); await closeDialog()
-    await page.locator('.binding-section--scenes').getByRole('button', { name: '复制并修改', exact: true }).first().click()
+    await page.getByRole('button', { name: '新增场景', exact: true }).first().click()
     await widths('04-scene', true); await closeDialog()
-    await page.getByRole('button', { name: /版本库/ }).click(); await widths('04-setting-library')
-    await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
+    await page.getByRole('button', { name: '新增物品', exact: true }).first().click()
+    await widths('04-prop', true); await closeDialog()
   })
   await check('参考素材分类、上传、单个生成、新建对象与批量步骤', async () => {
     await open(`/visual-settings?${query}&tab=references`); await widths('05-reference-library')
@@ -163,7 +159,7 @@ async function check(name, fn) {
     // 内存素材使 mock 返回可展示的候选图，生产数据不受影响。
     const form = new FormData()
     form.append('file', new Blob([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Z1kAAAAASUVORK5CYII=', 'base64')], { type: 'image/png' }), 'layout.png')
-    for (const [key, value] of Object.entries({ entity_type: 'character', entity_id: '11', role: 'identity_face', approve: 'true' })) form.append(key, value)
+    for (const [key, value] of Object.entries({ entity_type: 'character', character_id: '11', role: 'identity_face', approve: 'true' })) form.append(key, value)
     const response = await fetch(`${api}/api/visual-settings/projects/1/assets/upload`, { method: 'POST', body: form })
     assert.ok(response.ok)
     const asset = await response.json()

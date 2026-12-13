@@ -20,6 +20,7 @@ const props = defineProps<{
   shotPresetId: number | null
   negativePresetId: number | null
   concurrency: number
+  overwriteManual: boolean
   shotPresets: ImageSpecPreset[]
   negativePresets: ImageSpecPreset[]
   presets: ImageSpecPreset[]
@@ -36,6 +37,7 @@ const emit = defineEmits<{
   'update:shotPresetId': [value: number | null]
   'update:negativePresetId': [value: number | null]
   'update:concurrency': [value: number]
+  'update:overwriteManual': [value: boolean]
   compile: []
   createPreset: [kind: ImageSpecPresetKind]
   editPreset: [preset: ImageSpecPreset]
@@ -85,6 +87,11 @@ const localConcurrency = computed<number>({
       emit('update:concurrency', Math.max(1, Math.min(20, Math.trunc(value))))
     }
   },
+})
+
+const localOverwriteManual = computed<boolean>({
+  get: () => props.overwriteManual,
+  set: (value: boolean) => emit('update:overwriteManual', value),
 })
 
 const scopeText = computed(() =>
@@ -216,6 +223,15 @@ const handleTabKeydown = (event: KeyboardEvent) => {
               :max="20"
               :disabled="compiling"
             />
+          </el-form-item>
+
+          <el-form-item>
+            <el-checkbox v-model="localOverwriteManual" :disabled="compiling">
+              {{ t('imageSpecs.overwriteManual') }}
+            </el-checkbox>
+            <p class="spec-config-drawer__formats-hint">
+              {{ t('imageSpecs.overwriteManualHint') }}
+            </p>
           </el-form-item>
         </el-form>
 

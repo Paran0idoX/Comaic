@@ -32,7 +32,7 @@ from backend.models.comic import (
     ConsistencyEvaluationTask,
     ConsistencyEvaluationTrack,
     GenerationRun,
-    OutlineCharacter,
+    ProjectCharacter,
     StoredObject,
 )
 from backend.models.enums import (
@@ -181,7 +181,7 @@ class ConsistencyEvaluationService:
         self.repository.rollback()
         return self.repository.create_task(
             batch_task_id=batch_task_id,
-            script_task_id=int(manifest["script_task_id"]),
+            script_id=int(manifest["script_id"]),
             source_hash=source_hash,
             thresholds=manifest["thresholds"],
             manifest=manifest,
@@ -206,7 +206,7 @@ class ConsistencyEvaluationService:
         source_hash = readiness["source_hash"]
         assert manifest is not None and source_hash is not None
         project_id = int(manifest["project_id"])
-        script_task_id = int(manifest["script_task_id"])
+        script_id = int(manifest["script_id"])
         thresholds = manifest["thresholds"]
         job_repo = JobRepository(self.session)
 
@@ -225,7 +225,7 @@ class ConsistencyEvaluationService:
                     self.repository.rollback()
                     task, created = self.repository.create_task_or_existing(
                         batch_task_id=batch_task_id,
-                        script_task_id=script_task_id,
+                        script_id=script_id,
                         source_hash=source_hash,
                         thresholds=thresholds,
                         manifest=manifest,
@@ -571,11 +571,11 @@ class ConsistencyEvaluationService:
                 )
             )
             return None
-        if batch.script_task_id is None:
+        if batch.script_id is None:
             errors.append(
                 self._issue(
                     "consistency.batch_legacy",
-                    "Legacy batch has no script-task identity.",
+                    "Batch has no script identity.",
                 )
             )
             return None
@@ -586,22 +586,22 @@ class ConsistencyEvaluationService:
                     "Generation batch is not complete.",
                 )
             )
-        script_task = self.comic_repository.get_script_task(batch.script_task_id)
-        if script_task is None:
+        script = self.comic_repository.get_script(batch.script_id)
+        if script is None:
             errors.append(
                 self._issue(
-                    "consistency.script_task_not_found", "Script task not found."
+                    "consistency.script_task_not_found", "Script not found."
                 )
             )
             return None
-        pages = self.comic_repository.list_script_task_pages(script_task.id)
-        expected_page_nos = set(range(1, script_task.total_pages + 1))
+        pages = self.comic_repository.list_script_pages(script.id)
+        expected_page_nos = set(range(1, script.total_pages + 1))
         actual_page_nos = {page.page_no for page in pages}
         if actual_page_nos != expected_page_nos:
             errors.append(
                 self._issue(
                     "consistency.script_pages_incomplete",
-                    "Script task does not contain the complete page range.",
+                    "Script does not contain the complete page range.",
                     missing_pages=sorted(expected_page_nos - actual_page_nos),
                 )
             )
@@ -661,40 +661,39 @@ class ConsistencyEvaluationService:
                 )
             )
 
-        character_by_id: dict[int, OutlineCharacter] = {}
+        character_by_id: dict[int, ProjectCharacter] = {}
         page_character_ids: dict[int, list[int]] = defaultdict(list)
         for page in pages:
-            for script_character in page.visual_characters:
-                outline_character = script_character.outline_character
-                if outline_character is None:
+            for section_char in page.visual_characters:
+                project_character = section_char.character
+                if project_character is None:
                     errors.append(
                         self._issue(
                             "consistency.character_binding_missing",
-                            "Page character cannot be traced to an outline character.",
+                            "Page character cannot be traced to a project character.",
                             page_no=page.page_no,
-                            script_character_id=script_character.id,
+                            section_character_id=section_char.id,
                         )
                     )
                     continue
-                character_by_id[outline_character.id] = outline_character
-                if outline_character.id not in page_character_ids[page.id]:
-                    page_character_ids[page.id].append(outline_character.id)
+                character_by_id[project_character.id] = project_character
+                if project_character.id not in page_character_ids[page.id]:
+                    page_character_ids[page.id].append(project_character.id)
         if not character_by_id:
             errors.append(
                 self._issue(
                     "consistency.characters_missing",
-                    "The script task has no structured character bindings.",
+                    "The script has no structured character bindings.",
                 )
             )
         assets = self.repository.list_approved_identity_assets(
-            project_id=script_task.project_id,
-            outline_character_ids=set(character_by_id),
+            project_id=script.project_id,
+            character_ids=set(character_by_id),
         )
         assets_by_character: dict[int, list[Any]] = defaultdict(list)
         for asset in assets:
-            # 在清单层再检查一次，避免自定义 Repository 或历史数据把背面图交给人脸指标。
-            if asset.entity_id is not None and asset.role in FACE_VISIBLE_IDENTITY_ASSET_ROLES:
-                assets_by_character[asset.entity_id].append(asset)
+            if asset.character_id is not None and asset.role in FACE_VISIBLE_IDENTITY_ASSET_ROLES:
+                assets_by_character[asset.character_id].append(asset)
         characters: list[dict[str, Any]] = []
         baseline_characters: list[dict[str, Any]] = []
         character_key_by_id: dict[int, str] = {}
@@ -781,8 +780,8 @@ class ConsistencyEvaluationService:
             }
             for page in pages
         ]
-        project_id = script_task.project_id
-        script_task_id = script_task.id
+        project_id = script.project_id
+        script_id = script.id
         resolved_batch_id = batch.id
         config = self.repository.get_config()
         thresholds = {
@@ -798,10 +797,10 @@ class ConsistencyEvaluationService:
             "characters": baseline_characters,
         }
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "metric_version": METRIC_VERSION,
             "project_id": project_id,
-            "script_task_id": script_task_id,
+            "script_id": script_id,
             "batch_task_id": resolved_batch_id,
             "thresholds": thresholds,
             "pages": page_payloads,

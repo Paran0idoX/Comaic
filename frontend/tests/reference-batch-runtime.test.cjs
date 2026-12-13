@@ -23,14 +23,13 @@ const harness = (overrides = {}) => {
   const events = [], previews = [], batches = [], promptBatches = [], activities = [], lifecycle = {}, confirmation = { allow: true, calls: [] }
   const props = vue.reactive({
     projectId: 1, characters: [{ id: 11, label: '林' }, { id: 12, label: '陈' }],
-    subjects: [{ id: 21, entity_type: 'scene', name: '车站' }, { id: 22, entity_type: 'prop', name: '怀表' }],
+    scenes: [{ id: 21, project_id: 1, name: '车站', location_type: '', environment_details: '站台', color_palette: '', landmarks: [], spatial_relations: {}, camera_presets: [], negative_constraints: '', status: 'approved' }],
+    propsList: [{ id: 22, project_id: 1, name: '怀表', description: '黄铜', negative_constraints: '', status: 'approved' }],
     catalog: Object.entries(roles).map(([entity_type, list]) => ({ entity_type, roles: list.map(role => ({ role, label_key: role })) })),
     tools: [{ id: 1, name: '工具', provider: 'openai_images_compatible', is_default: true, capabilities: { features: ['txt2img'] } }],
-    outfits: [{ id: 51, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'], status: 'approved' }, { id: 52, outline_character_id: 11, name: '旅行装', version: 1, accessories: ['胸针'], status: 'draft' }],
-    currentCharacters: [{ outline_character_id: 11, outfit_variant_id: 51 }],
-    scenes: [{ id: 31, reference_subject_id: 21, name: '车站' }],
-    sceneVersions: [{ id: 61, script_scene_id: 31, status: 'approved' }, { id: 62, script_scene_id: 31, status: 'archived' }],
-    assets: [{ id: 81, project_id: 1, status: 'approved', entity_type: 'scene', role: 'scene_master', object_id: 81, object_url: '/api/objects/81/content' }],
+    outfits: [{ id: 51, character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'], status: 'approved' }, { id: 52, character_id: 11, name: '旅行装', version: 1, accessories: ['胸针'], status: 'draft' }],
+    currentCharacters: [{ character_id: 11, outfit_variant_id: 51 }],
+    assets: [{ id: 81, project_id: 1, status: 'approved', entity_type: 'scene', character_id: null, scene_id: 21, prop_id: null, role: 'scene_master', object_id: 81, object_url: '/api/objects/81/content' }],
     taskUpdates: [],
     ...overrides,
   })
@@ -163,8 +162,10 @@ const harness = (overrides = {}) => {
       }),
     },
     '@/composables/useJob': {
-      useJob: (_targetType, _targetId, options) => {
+      useJob: (targetType, _targetId, options) => {
         activeJobHandle = {
+          targetType,
+          kind: options.kind,
           subscribedJobId: null,
           onEvent: options.onEvent,
           onDone: options.onDone,
@@ -201,18 +202,21 @@ const harness = (overrides = {}) => {
   const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...event) => events.push(event), expose() {} }))
   return {
     props, state, api, previews, batches, promptBatches, activities, events, confirmation, jobRuns, currentJobRef, emitToSubscriber,
+    get jobScope() { return activeJobHandle ? { targetType: activeJobHandle.targetType, kind: activeJobHandle.kind } : null },
     triggerStreamError(error, job) { activeJobHandle?.onError?.(error, job) },
     close() { lifecycle.unmounted?.(); scope.stop() },
   }
 }
 
-test('固定场景批量生成只提交条目，不附带场景版本 ID', async () => {
-  const h = harness({ subjects: [{ id: 21, entity_type: 'scene', name: '储物间' }] })
+test('固定场景批量生成提交强外键 scene_id，useJob 限定 reference_prompt_batch', async () => {
+  const h = harness({ scenes: [{ id: 21, project_id: 1, name: '储物间', environment_details: '', negative_constraints: '', status: 'approved' }] })
   try {
+    assert.deepEqual(h.jobScope, { targetType: 'comic_project', kind: 'reference_prompt_batch' })
     h.state.form.keys.scene = ['scene:21']
     await h.state.prepare(); await h.state.submit()
-    assert.equal(h.batches[0].items[0].entity_id, null)
-    assert.equal(h.batches[0].items[0].reference_subject_id, 21)
+    assert.equal(h.batches[0].items[0].character_id, null)
+    assert.equal(h.batches[0].items[0].scene_id, 21)
+    assert.equal(h.batches[0].items[0].prop_id, null)
   } finally { h.close() }
 })
 
@@ -234,10 +238,10 @@ test('混合多选按对象创建请求，用途、尺寸、服装、场景和�
     assert.equal(projectId, 1); assert.equal(items.length, 4)
     assert.deepEqual(items[0].roles, ['identity_face', 'identity_back'])
     assert.deepEqual(items[0].sizes.identity_back, { width: 640, height: 960 })
-    assert.equal(items[0].outfit_variant_id, 51)
-    assert.equal(items[1].outfit_variant_id, null)
-    assert.equal(items[2].entity_id, null); assert.equal(items[2].reference_subject_id, 21)
-    assert.equal(items[3].entity_id, null); assert.equal(items[3].reference_subject_id, 22)
+    assert.equal(items[0].character_id, 11); assert.equal(items[0].outfit_variant_id, 51)
+    assert.equal(items[1].character_id, 12); assert.equal(items[1].outfit_variant_id, null)
+    assert.equal(items[2].character_id, null); assert.equal(items[2].scene_id, 21); assert.equal(items[2].prop_id, null)
+    assert.equal(items[3].character_id, null); assert.equal(items[3].scene_id, null); assert.equal(items[3].prop_id, 22)
     assert.equal(items[0].prompts.identity_back.positive, '用户编辑的背面描述')
     assert.deepEqual(h.events.map(event => event[0]), ['submitted'])
     assert.equal(h.state.stage.value, 2)
@@ -273,9 +277,9 @@ test('同人物多造型身体图独立生成，脸部只生成一组，审核�
 })
 
 test('多分段造型要求明确多选，全选排除归档和其它人物造型，通用图可单独选入', async () => {
-  const h = harness({ currentCharacters: [{ outline_character_id: 11, outfit_variant_id: 51 }, { outline_character_id: 11, outfit_variant_id: 52 }] })
+  const h = harness({ currentCharacters: [{ character_id: 11, outfit_variant_id: 51 }, { character_id: 11, outfit_variant_id: 52 }] })
   try {
-    h.props.outfits.push({ id: 53, outline_character_id: 11, status: 'archived' }, { id: 54, outline_character_id: 12, status: 'approved' })
+    h.props.outfits.push({ id: 53, character_id: 11, status: 'archived' }, { id: 54, character_id: 12, status: 'approved' })
     h.state.form.keys.character = ['character:11']
     assert.equal(h.state.selectionValid.value, false)
     h.state.selectAllOutfits(h.state.selectedOwners.value[0])
@@ -296,7 +300,7 @@ test('多分段造型要求明确多选，全选排除归档和其它人物造�
 test('只生成脸部不按造型重复准备，任务上限按展开后的造型计数', async () => {
   const h = harness()
   try {
-    h.props.outfits = Array.from({ length: 100 }, (_, index) => ({ id: index + 51, outline_character_id: 11, status: 'approved' }))
+    h.props.outfits = Array.from({ length: 100 }, (_, index) => ({ id: index + 51, character_id: 11, status: 'approved' }))
     h.state.form.keys.character = ['character:11']
     h.state.selectAllOutfits(h.state.selectedOwners.value[0])
     assert.equal(h.state.plannedTasks.value.length, 101)
@@ -717,9 +721,9 @@ test('五个对象并行准备，乱序完成立即补位，失败不阻塞其�
     const gates = new Map(), started = []
     let active = 0, peak = 0
     h.api.previewReferencePrompts = async (id, request) => {
-      started.push(request.entity_id); active++; peak = Math.max(peak, active)
+      started.push(request.character_id); active++; peak = Math.max(peak, active)
       try {
-        await new Promise((resolve, reject) => gates.set(request.entity_id, { resolve, reject }))
+        await new Promise((resolve, reject) => gates.set(request.character_id, { resolve, reject }))
         return await original(id, request)
       } finally { active-- }
     }
@@ -760,7 +764,7 @@ test('主动暂停后台批处理阻止后续对象启动；关闭弹窗仅解�
     h.state.form.keys.character = parallelCharacters.map(item => `character:${item.id}`)
     const original = h.api.previewReferencePrompts, finishes = [], started = []
     h.api.previewReferencePrompts = async (id, request) => {
-      started.push(request.entity_id)
+      started.push(request.character_id)
       await new Promise(resolve => finishes.push(resolve))
       return original(id, request)
     }

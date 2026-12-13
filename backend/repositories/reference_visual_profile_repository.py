@@ -1,16 +1,18 @@
 """视觉摘要的持久化与修订冲突检查，不调用模型。"""
 
 from copy import deepcopy
+
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
+
 from backend.i18n.errors import AppError
 from backend.models.comic import ReferenceVisualProfile
 from backend.models.enums import ResolvedOutputLanguage
-from backend.models.reference_visual import ReferenceProfileResponse, PROFILE_FORMAT_VERSION
+from backend.models.reference_visual import PROFILE_FORMAT_VERSION, ReferenceProfileResponse
 from backend.models.time import utc_now
 
 
-def profile_response(profile):
+def profile_response(profile: ReferenceVisualProfile) -> ReferenceProfileResponse:
     return ReferenceProfileResponse(
         id=profile.id,
         project_id=profile.project_id,
@@ -28,23 +30,31 @@ class ReferenceVisualProfileRepository:
     def __init__(self, session):
         self.session = session
 
-    def find(self, project_id, kind, owner_id):
-        return self.session.scalar(select(ReferenceVisualProfile).where(
-            ReferenceVisualProfile.project_id == project_id, ReferenceVisualProfile.kind == kind,
-            ReferenceVisualProfile.owner_id == owner_id).execution_options(populate_existing=True))
+    def find(self, project_id: int, kind, owner_id: int):
+        return self.session.scalar(
+            select(ReferenceVisualProfile)
+            .where(
+                ReferenceVisualProfile.project_id == project_id,
+                ReferenceVisualProfile.kind == kind,
+                ReferenceVisualProfile.owner_id == owner_id,
+            )
+            .execution_options(populate_existing=True)
+        )
 
-    def get(self, profile_id):
-        return self.session.get(ReferenceVisualProfile, profile_id, populate_existing=True)
+    def get(self, profile_id: int):
+        return self.session.get(
+            ReferenceVisualProfile, profile_id, populate_existing=True
+        )
 
     def save(
         self,
         *,
-        project_id,
+        project_id: int,
         kind,
-        owner_id,
-        source_hash,
-        data,
-        expected_revision,
+        owner_id: int,
+        source_hash: str,
+        data: dict,
+        expected_revision: int | None,
         output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH,
     ):
         """比较修订号，避免迟到的模型结果覆盖人工编辑或另一次提炼。"""
@@ -93,11 +103,6 @@ class ReferenceVisualProfileRepository:
 
     def get_owner(self, model: type, owner_id: int):
         return self.session.get(model, owner_id, populate_existing=True)
-
-    def get_script_scene(self, scene_id: int):
-        from backend.models.comic import ScriptScene
-
-        return self.session.get(ScriptScene, scene_id, populate_existing=True)
 
     def commit(self) -> None:
         self.session.commit()

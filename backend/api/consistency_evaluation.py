@@ -50,7 +50,7 @@ def task_to_response(task: ConsistencyEvaluationTask) -> ConsistencyTaskResponse
     return ConsistencyTaskResponse(
         id=task.id,
         batch_task_id=task.batch_task_id,
-        script_task_id=task.script_task_id,
+        script_id=task.script_id,
         status=task.status.value,
         source_hash=task.source_hash,
         thresholds=dict(task.thresholds or {}),

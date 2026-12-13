@@ -1,26 +1,26 @@
 import type { LocationQueryRaw, RouteLocationRaw } from 'vue-router'
 
-export const SCRIPT_TASK_ROUTES = new Set<string>([
+export const SCRIPT_ROUTES = new Set<string>([
   '/scripts',
   '/visual-settings',
   '/image-specs',
   '/image-generation',
 ])
 
-export const isScriptTaskRoute = (path: string): boolean => SCRIPT_TASK_ROUTES.has(path)
+export const isScriptRoute = (path: string): boolean => SCRIPT_ROUTES.has(path)
 
-/** 构造 01–05 工作台链接，自动继承当前项目及该项目的最近脚本任务上下文。 */
+/** 构造 01–05 工作台链接，自动继承当前项目及该项目的最近剧本上下文。 */
 export const buildWorkflowLocation = (
   path: string,
   projectId: number | null,
-  lastScriptTaskId: number | null,
+  lastScriptId: number | null,
 ): RouteLocationRaw => {
   if (projectId === null) {
     return { path }
   }
   const query: LocationQueryRaw = { project_id: String(projectId) }
-  if (isScriptTaskRoute(path) && lastScriptTaskId !== null) {
-    query.script_task_id = String(lastScriptTaskId)
+  if (isScriptRoute(path) && lastScriptId !== null) {
+    query.script_id = String(lastScriptId)
   }
   return { path, query }
 }
@@ -110,12 +110,12 @@ export const resolveReturnToLocation = (raw: unknown): ResolvedReturnTarget | nu
   }
 }
 
-/** 切换项目时生成干净的路由查询参数：清除旧项目任务定位，按需恢复目标项目的最近脚本任务。 */
+/** 切换项目时生成干净的路由查询参数：清除旧项目任务定位，按需恢复目标项目的最近剧本。 */
 export const buildProjectSwitchQuery = (
   currentPath: string,
   currentQuery: Record<string, unknown>,
   nextProjectId: number | null,
-  rememberedScriptTaskId: number | null,
+  rememberedScriptId: number | null,
 ): LocationQueryRaw => {
   const query: LocationQueryRaw = {}
   const tab = currentQuery.tab
@@ -131,8 +131,8 @@ export const buildProjectSwitchQuery = (
   }
   if (nextProjectId !== null) {
     query.project_id = String(nextProjectId)
-    if (isScriptTaskRoute(currentPath) && rememberedScriptTaskId !== null) {
-      query.script_task_id = String(rememberedScriptTaskId)
+    if (isScriptRoute(currentPath) && rememberedScriptId !== null) {
+      query.script_id = String(rememberedScriptId)
     }
   }
   return query

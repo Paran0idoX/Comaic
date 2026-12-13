@@ -391,3 +391,87 @@ msgstr "当前脚本任务还没有可续跑的图片生成批次，请先发起
 
 msgid "image_spec.compilation_not_found"
 msgstr "视觉规格编译记录不存在。"
+
+msgid "outline.empty"
+msgstr "大纲内容不能为空。"
+
+msgid "outline.not_confirmed"
+msgstr "请先确认大纲版本。"
+
+msgid "outline.character_not_found"
+msgstr "角色基准设定不存在。"
+
+msgid "outline.character_invalid"
+msgstr "角色标识与名称不能为空且长度需合法。"
+
+msgid "outline.character_key_exists"
+msgstr "角色标识已存在，请更换其他标识。"
+
+msgid "outline.character_key_duplicate"
+msgstr "提交的角色列表中存在重复标识。"
+
+msgid "outline.character_in_use"
+msgstr "该角色已被剧本分段引用，无法删除；可改为归档。"
+
+msgid "outline.extraction_not_found"
+msgstr "未找到对应的角色提取草案。"
+
+msgid "outline.extraction_state_invalid"
+msgstr "该角色提取草案已处理，不能重复确认或丢弃。"
+
+msgid "script.not_found"
+msgstr "剧本不存在。"
+
+msgid "script.plan_empty"
+msgstr "请先生成或填写分段规划。"
+
+msgid "script.plan_invalid"
+msgstr "分段规划内容不合法或不完整。"
+
+msgid "script.plan_not_confirmed"
+msgstr "请先确认分段规划，再继续后续步骤。"
+
+msgid "script.plan_page_range_invalid"
+msgstr "分段页码必须从 1 到总页数连续覆盖且不能重叠。"
+
+msgid "script.plan_beat_required"
+msgstr "每一页的分段规划都需要填写核心情节点。"
+
+msgid "script.total_pages_change_via_plan"
+msgstr "已有分段规划时，请在分段规划编辑器中调整总页数。"
+
+msgid "script.pages_not_ready"
+msgstr "当前剧本还没有已写完的页面脚本。"
+
+msgid "visual.owner_invalid"
+msgstr "目标归属无效或不属于当前项目。"
+
+msgid "visual.scene_not_found"
+msgstr "固定场景不存在。"
+
+msgid "visual.scene_invalid"
+msgstr "场景名称和标识不能为空且长度需合法。"
+
+msgid "visual.scene_key_exists"
+msgstr "该场景标识已存在，请更换其他标识。"
+
+msgid "visual.scene_in_use"
+msgstr "该场景已被剧本分段或页面引用，无法删除；可改为归档。"
+
+msgid "visual.prop_not_found"
+msgstr "物品条目不存在。"
+
+msgid "visual.prop_invalid"
+msgstr "物品名称和标识不能为空且长度需合法。"
+
+msgid "visual.prop_key_exists"
+msgstr "该物品标识已存在，请更换其他标识。"
+
+msgid "image_spec.prompt_invalid"
+msgstr "正向提示词不能为空。"
+
+msgid "image_spec.asset_invalid"
+msgstr "所选参考图必须属于当前项目且已确认。"
+
+msgid "image_spec.no_compiled_version"
+msgstr "当前页面没有可恢复的自动编译规格。"

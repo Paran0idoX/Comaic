@@ -123,7 +123,7 @@ class ImageGenerationHandler:
         ctx.raise_if_cancelled()
 
         project_id = int(plan["project_id"])
-        script_task_id = plan["script_task_id"]
+        script_id = plan["script_id"]
         detached_preset = plan["detached_preset"]
         seed_strategy: SeedStrategy = plan["seed_strategy"]
         candidate_count = int(plan["candidate_count"])
@@ -193,7 +193,7 @@ class ImageGenerationHandler:
             {
                 "stage": "start",
                 "task_id": batch_task_id,
-                "script_task_id": script_task_id,
+                "script_id": script_id,
                 "total": total_pages,
                 "completed": 0,
                 "succeeded": 0,
@@ -212,7 +212,7 @@ class ImageGenerationHandler:
                 status=JobStatus.SUCCEEDED,
                 result=self._result_summary(
                     batch_task_id=batch_task_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     succeeded_pages=0,
                     failed_pages=0,
                     total_pages=0,
@@ -228,7 +228,7 @@ class ImageGenerationHandler:
                     status=JobStatus.SUSPENDED,
                     result=self._result_summary(
                         batch_task_id=batch_task_id,
-                        script_task_id=script_task_id,
+                        script_id=script_id,
                         succeeded_pages=succeeded_pages,
                         failed_pages=failed_pages,
                         total_pages=total_pages,
@@ -246,7 +246,7 @@ class ImageGenerationHandler:
             page_task_id = await self._create_page_task(
                 ctx=ctx,
                 project_id=project_id,
-                script_task_id=script_task_id,
+                script_id=script_id,
                 batch_task_id=batch_task_id,
                 page_id=page_id,
                 tool_preset_id=detached_preset.id,
@@ -258,7 +258,7 @@ class ImageGenerationHandler:
                 {
                     "stage": "page_task",
                     "task_id": batch_task_id,
-                    "script_task_id": script_task_id,
+                    "script_id": script_id,
                     "page_task_id": page_task_id,
                     "page_id": page_id,
                     "page_no": page_no,
@@ -328,7 +328,7 @@ class ImageGenerationHandler:
                             {
                                 "stage": "queued",
                                 "task_id": batch_task_id,
-                                "script_task_id": script_task_id,
+                                "script_id": script_id,
                                 "page_task_id": page_task_id,
                                 "generation_run_id": run_id,
                                 "page_id": page_id,
@@ -367,7 +367,7 @@ class ImageGenerationHandler:
                                 {
                                     "stage": "image",
                                     "task_id": batch_task_id,
-                                    "script_task_id": script_task_id,
+                                    "script_id": script_id,
                                     "page_task_id": page_task_id,
                                     "generation_run_id": run_id,
                                     "page_id": page_id,
@@ -399,7 +399,7 @@ class ImageGenerationHandler:
                     {
                         "stage": "page_error",
                         "task_id": batch_task_id,
-                        "script_task_id": script_task_id,
+                        "script_id": script_id,
                         "page_task_id": page_task_id,
                         "page_id": page_id,
                         "page_no": page_no,
@@ -420,7 +420,7 @@ class ImageGenerationHandler:
                     status=JobStatus.SUSPENDED,
                     result=self._result_summary(
                         batch_task_id=batch_task_id,
-                        script_task_id=script_task_id,
+                        script_id=script_id,
                         succeeded_pages=succeeded_pages,
                         failed_pages=failed_pages,
                         total_pages=total_pages,
@@ -436,7 +436,7 @@ class ImageGenerationHandler:
                     {
                         "stage": "page_done",
                         "task_id": batch_task_id,
-                        "script_task_id": script_task_id,
+                        "script_id": script_id,
                         "page_task_id": page_task_id,
                         "page_id": page_id,
                         "page_no": page_no,
@@ -451,7 +451,7 @@ class ImageGenerationHandler:
 
         result_summary = self._result_summary(
             batch_task_id=batch_task_id,
-            script_task_id=script_task_id,
+            script_id=script_id,
             succeeded_pages=succeeded_pages,
             failed_pages=failed_pages,
             total_pages=total_pages,
@@ -511,7 +511,7 @@ class ImageGenerationHandler:
         *,
         ctx: JobContext,
         project_id: int,
-        script_task_id: int | None,
+        script_id: int | None,
         batch_task_id: int,
         page_id: int,
         tool_preset_id: int,
@@ -526,7 +526,7 @@ class ImageGenerationHandler:
                     session, ctx.store
                 ).create_page_task(
                     project_id=project_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     batch_task_id=batch_task_id,
                     page_id=page_id,
                     tool_preset_id=tool_preset_id,
@@ -692,7 +692,7 @@ class ImageGenerationHandler:
     def _result_summary(
         *,
         batch_task_id: int,
-        script_task_id: int | None,
+        script_id: int | None,
         succeeded_pages: int,
         failed_pages: int,
         total_pages: int,
@@ -701,7 +701,7 @@ class ImageGenerationHandler:
     ) -> dict[str, Any]:
         return {
             "task_id": batch_task_id,
-            "script_task_id": script_task_id,
+            "script_id": script_id,
             "total": total_pages,
             "succeeded": succeeded_pages,
             "failed": failed_pages,

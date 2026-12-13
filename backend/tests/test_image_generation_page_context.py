@@ -17,26 +17,27 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ComicScript,
     GenerationRun,
     GenerationTask,
     ImageGenerationToolPreset,
     ImageSpec,
     PageShotPlan,
-    ScriptGenerationTask,
-    ScriptScene,
+    ProjectScene,
     ScriptSection,
 )
 from backend.models.enums import (
+    ApprovalStatus,
     ComicPageStatus,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
+    ImageSpecSource,
     ResolvedOutputLanguage,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
-    ScriptSectionStatus,
+    ScriptPlanStatus,
+    ScriptSectionWritingStatus,
     SeedStrategy,
     VisualAssetRole,
 )
@@ -73,41 +74,42 @@ def _seed_two_pages(tmp_path: Path):
     session.add(project)
     session.flush()
 
-    script_task = ScriptGenerationTask(
+    script = ComicScript(
         project_id=project.id,
-        status=ScriptGenerationTaskStatus.SUCCEEDED,
-        mode=ScriptGenerationMode.BATCH,
+        title="雾港第一话",
+        plan_status=ScriptPlanStatus.CONFIRMED,
         total_pages=2,
     )
-    session.add(script_task)
+    session.add(script)
     session.flush()
 
     section = ScriptSection(
-        task_id=script_task.id,
+        script_id=script.id,
         section_no=1,
         page_start=1,
         page_end=2,
         title="第一章",
         description="维修店开端",
-        status=ScriptSectionStatus.COMPLETED,
+        writing_status=ScriptSectionWritingStatus.COMPLETED,
     )
-    scene = ScriptScene(
-        task_id=script_task.id,
+    scene = ProjectScene(
+        project_id=project.id,
         scene_key="harbor",
         name="雾港维修店",
         location_type="室内",
-        time_of_day="清晨",
-        lighting="暖灯",
-        weather="薄雾",
         environment_details="木制工作台与圆窗",
         color_palette="暖橙、灰蓝",
+        status=ApprovalStatus.APPROVED,
     )
     session.add_all([section, scene])
     session.flush()
+    section.scenes.append(scene)
 
     page1 = ComicPage(
         project_id=project.id,
+        script_id=script.id,
         section_id=section.id,
+        planned_scene_id=scene.id,
         scene_id=scene.id,
         page_no=1,
         summary="第 1 页：林夏俯身检查发出声响的旧机器",
@@ -117,7 +119,9 @@ def _seed_two_pages(tmp_path: Path):
     )
     page2 = ComicPage(
         project_id=project.id,
+        script_id=script.id,
         section_id=section.id,
+        planned_scene_id=scene.id,
         scene_id=scene.id,
         page_no=2,
         summary="第 2 页：林夏举起黄铜齿轮对着圆窗端详",
@@ -212,7 +216,7 @@ def _seed_two_pages(tmp_path: Path):
 
     batch = GenerationTask(
         project_id=project.id,
-        script_task_id=script_task.id,
+        script_id=script.id,
         tool_preset_id=preset.id,
         task_kind=GenerationTaskKind.BATCH,
         seed_strategy=SeedStrategy.PER_PAGE,
@@ -282,7 +286,7 @@ def _seed_two_pages(tmp_path: Path):
     return {
         "engine": engine,
         "session": session,
-        "script_task": script_task,
+        "script": script,
         "page1": page1,
         "page2": page2,
         "image1": image1,
@@ -296,7 +300,7 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
     ctx = _seed_two_pages(tmp_path)
     try:
         client = _build_client(ctx["session"])
-        resp = client.get(f"/api/image-generation/script-tasks/{ctx['script_task'].id}/pages")
+        resp = client.get(f"/api/image-generation/scripts/{ctx['script'].id}/pages")
         assert resp.status_code == 200
         raw_text = resp.text
         assert "local_path" not in raw_text
@@ -304,10 +308,13 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
         assert "plan-only.png" not in raw_text
 
         payload = resp.json()
+        assert payload["script_id"] == ctx["script"].id
         assert len(payload["items"]) == 2
         item1, item2 = payload["items"]
 
-        # 第 1 页：优先展示 GenerationRun.resolved_assets 中的实际传图
+        # 第 1 页：优先展示 GenerationRun.resolved_assets 中的实际传图，并透出 spec_source
+        assert item1["spec_source"] == ImageSpecSource.COMPILED.value
+        assert item2["spec_source"] == ImageSpecSource.COMPILED.value
         assert item1["script_summary"] == "第 1 页：林夏俯身检查发出声响的旧机器"
         assert item1["script_character_action"] == "单手扶着外壳，侧耳贴近机箱倾听"
         assert item1["script_dialogue"] == "这声音是谁留下的？"
@@ -350,7 +357,7 @@ def test_select_image_returns_consistent_readonly_script_and_reference_context(t
     ctx = _seed_two_pages(tmp_path)
     try:
         client = _build_client(ctx["session"])
-        list_resp = client.get(f"/api/image-generation/script-tasks/{ctx['script_task'].id}/pages")
+        list_resp = client.get(f"/api/image-generation/scripts/{ctx['script'].id}/pages")
         assert list_resp.status_code == 200
         listed_page1 = list_resp.json()["items"][0]
 
@@ -385,7 +392,7 @@ def test_run_with_empty_resolved_assets_does_not_fabricate_planned_references(tm
         session.commit()
 
         client = _build_client(session)
-        resp = client.get(f"/api/image-generation/script-tasks/{ctx['script_task'].id}/pages")
+        resp = client.get(f"/api/image-generation/scripts/{ctx['script'].id}/pages")
         assert resp.status_code == 200
         item1 = resp.json()["items"][0]
         assert item1["reference_images"] == []
@@ -514,7 +521,7 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
         shot1 = session.query(PageShotPlan).filter(PageShotPlan.page_id == page1.id).one()
         spec_service = ImageSpecService(ImageSpecRepository(session))
         real_hash = spec_service.current_page_context_hashes(
-            ctx["script_task"].id, page_ids=[page1.id]
+            ctx["script"].id, page_ids=[page1.id]
         )[page1.id]
         shot1.context_hash = real_hash
         shot1.plan_hash = spec_service._shot_plan_source_hash(

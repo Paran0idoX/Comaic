@@ -4,6 +4,7 @@ import type { AIOutputLanguage } from './settings'
 
 export type ImagePromptType = 'tag' | 'natural_language' | 'hybrid'
 export type ImageSpecPresetKind = 'shot_planner_system_prompt' | 'negative_prompt'
+export type ImageSpecSource = 'compiled' | 'manual'
 
 export type ImageSpecPreset = {
   id: number
@@ -22,7 +23,7 @@ export type ImageSpecPresetPayload = Omit<ImageSpecPreset, 'id' | 'created_at' |
 
 export type ImageSpecCompilation = {
   id: number
-  task_id: number
+  script_id: number
   source_hash: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'suspended'
   total_pages: number
@@ -53,6 +54,7 @@ export type ImageSpec = {
   page_no: number
   shot_plan_id: number
   prompt_type: ImagePromptType
+  source: ImageSpecSource
   spec: Record<string, unknown>
   positive_prompt: string
   negative_prompt: string
@@ -63,6 +65,7 @@ export type ImageSpec = {
   compiler_key: string
   compiler_version: string
   created_at: string
+  updated_at: string
   spec_stale: boolean
   stale_reasons: string[]
 }
@@ -73,10 +76,23 @@ export type CompileImageSpecsPayload = {
   negative_prompt_preset_id: number | null
   concurrency: number
   resume_existing: boolean
+  overwrite_manual?: boolean
+  page_ids?: number[] | null
 }
 
-export const listImageSpecs = (taskId: number): Promise<ImageSpec[]> =>
-  request(`/api/image-specs/script-tasks/${taskId}`)
+export type UpdateImageSpecPayload = {
+  positive_prompt: string
+  negative_prompt: string
+  reference_asset_ids?: number[] | null
+}
+
+export const listImageSpecs = (
+  scriptId: number,
+  options: { promptType?: ImagePromptType } = {},
+): Promise<ImageSpec[]> =>
+  request(`/api/image-specs/scripts/${scriptId}`, {
+    query: { prompt_type: options.promptType },
+  })
 
 export const listImageSpecPresets = (): Promise<ImageSpecPreset[]> =>
   request('/api/image-specs/presets')
@@ -101,17 +117,31 @@ export const updateImageSpecPreset = (
 export const deleteImageSpecPreset = (id: number): Promise<void> =>
   request(`/api/image-specs/presets/${id}`, { method: 'DELETE' })
 
-export const listImageSpecCompilations = (taskId: number): Promise<ImageSpecCompilation[]> =>
-  request(`/api/image-specs/script-tasks/${taskId}/compilations`)
+export const listImageSpecCompilations = (scriptId: number): Promise<ImageSpecCompilation[]> =>
+  request(`/api/image-specs/scripts/${scriptId}/compilations`)
 
 export const getImageSpecCompilation = (compilationId: number): Promise<ImageSpecCompilation> =>
   request(`/api/image-specs/compilations/${compilationId}`)
 
 export const compileImageSpecs = (
-  taskId: number,
+  scriptId: number,
   payload: CompileImageSpecsPayload,
 ): Promise<ImageSpecCompilationJobResponse> =>
-  request<ImageSpecCompilationJobResponse>(`/api/image-specs/script-tasks/${taskId}/compile`, {
+  request<ImageSpecCompilationJobResponse>(`/api/image-specs/scripts/${scriptId}/compile`, {
     method: 'POST',
     body: JSON.stringify(payload),
+  })
+
+export const updateImageSpec = (
+  specId: number,
+  payload: UpdateImageSpecPayload,
+): Promise<ImageSpec> =>
+  request<ImageSpec>(`/api/image-specs/${specId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+
+export const resetImageSpec = (specId: number): Promise<ImageSpec> =>
+  request<ImageSpec>(`/api/image-specs/${specId}/reset`, {
+    method: 'POST',
   })

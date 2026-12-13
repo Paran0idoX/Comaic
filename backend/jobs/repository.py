@@ -455,7 +455,7 @@ class JobRepository:
         *,
         target_type: str,
         target_ids: list[int],
-        kinds: tuple[JobKind, ...] = (JobKind.SCRIPT_GENERATION, JobKind.SCRIPT_REVIEW),
+        kinds: tuple[JobKind, ...] = (JobKind.SCRIPT_WRITING, JobKind.SCRIPT_REVIEW),
     ) -> list[tuple[BackgroundJob, JobEvent]]:
         """按最新 Job 与事件倒序读取目标任务的 progress 事件，用于只读聚合逐规则审查批注。"""
 

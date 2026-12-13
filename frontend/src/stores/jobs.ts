@@ -253,24 +253,42 @@ export const useJobsStore = defineStore('jobs', () => {
 
   const getJobRecord = (jobId: number): JobRecord | null => records.value[jobId] ?? null
 
-  const getActiveJobForTarget = (targetType: JobTargetType, targetId: number): BackgroundJob | null => {
+  const matchesJobKind = (
+    jobKind: JobKind,
+    filter?: JobKind | readonly JobKind[],
+  ): boolean => {
+    if (!filter) return true
+    return typeof filter === 'string' ? jobKind === filter : filter.includes(jobKind)
+  }
+
+  const getActiveJobForTarget = (
+    targetType: JobTargetType,
+    targetId: number,
+    kind?: JobKind | readonly JobKind[],
+  ): BackgroundJob | null => {
     let best: BackgroundJob | null = null
     for (const record of Object.values(records.value)) {
       const job = record.job
       if (job.target_type !== targetType || job.target_id !== targetId) continue
+      if (!matchesJobKind(job.kind, kind)) continue
       if (!isActiveJobStatus(job.status)) continue
       if (best === null || job.id > best.id) best = job
     }
     return best
   }
 
-  const getLatestJobForTarget = (targetType: JobTargetType, targetId: number): BackgroundJob | null => {
-    const active = getActiveJobForTarget(targetType, targetId)
+  const getLatestJobForTarget = (
+    targetType: JobTargetType,
+    targetId: number,
+    kind?: JobKind | readonly JobKind[],
+  ): BackgroundJob | null => {
+    const active = getActiveJobForTarget(targetType, targetId, kind)
     if (active !== null) return active
     let best: BackgroundJob | null = null
     for (const record of Object.values(records.value)) {
       const job = record.job
       if (job.target_type !== targetType || job.target_id !== targetId) continue
+      if (!matchesJobKind(job.kind, kind)) continue
       if (best === null || job.id > best.id) best = job
     }
     return best
@@ -375,16 +393,21 @@ export const useJobsStore = defineStore('jobs', () => {
   const fetchTargetJobs = async (
     targetType: JobTargetType,
     targetId: number,
-    options: { activeOnly?: boolean; limit?: number } = {},
+    options: { activeOnly?: boolean; limit?: number; kind?: JobKind | readonly JobKind[] } = {},
   ): Promise<BackgroundJob[]> => {
+    const singleKind = typeof options.kind === 'string' ? options.kind : undefined
     const items = await listJobs({
       targetType,
       targetId,
+      kind: singleKind,
       active: options.activeOnly ? true : undefined,
       limit: options.limit ?? 10,
     })
-    upsertJobs(items)
-    return items
+    const filtered = options.kind
+      ? items.filter((item) => matchesJobKind(item.kind, options.kind))
+      : items
+    upsertJobs(filtered)
+    return filtered
   }
 
   const notifyEvent = (jobId: number, entry: SubscriptionEntry, event: JobStreamEvent) => {
@@ -617,10 +640,15 @@ export const useJobsStore = defineStore('jobs', () => {
   const suspendTarget = async (
     targetType: JobTargetType,
     targetId: number,
+    kind?: JobKind | readonly JobKind[],
   ): Promise<BackgroundJob> => {
-    let job = getActiveJobForTarget(targetType, targetId)
+    let job = getActiveJobForTarget(targetType, targetId, kind)
     if (!job) {
-      const fetched = await fetchTargetJobs(targetType, targetId, { activeOnly: true, limit: 1 })
+      const fetched = await fetchTargetJobs(targetType, targetId, {
+        activeOnly: true,
+        limit: 5,
+        kind,
+      })
       job = fetched[0] ?? null
     }
     if (!job) {

@@ -15,7 +15,7 @@ from backend.models.comic import ComicPage, GenerationRun, GenerationTask, Image
 from backend.models.enums import (
     ApprovalStatus, ComicPageStatus, GenerationTaskKind,
     GenerationTaskStatus, ImageGenerationProvider, ImagePromptType,
-    JobStatus, PageScriptReviewStatus, SeedStrategy, VisualAssetRole, VisualAssetStorageKind,
+    JobStatus, PageScriptReviewStatus, SeedStrategy, VisualAssetRole,
 )
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -94,14 +94,12 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
     monkeypatch.setattr("backend.services.renderer_backends.requests.post", no_api_requests)
     monkeypatch.setattr("backend.services.image_spec_service.ShotPlannerAgent", BatchShotPlanner)
     session = _session()
-    task, pages = _seed_project(session)
+    script, pages = _seed_project(session)
     ingest = ImageIngestService(session, get_object_store())
     for index, asset in enumerate(session.scalars(select(VisualAsset)).all(), 1):
         content = _png((index * 10, 40, 70))
         ingested = ingest.ingest(content)
-        asset.storage_kind = VisualAssetStorageKind.LOCAL_FILE
         asset.object_id = ingested.stored_object.id
-        asset.renderer_locator = None
         asset.mime_type = ingested.content_type
         asset.width = ingested.width
         asset.height = ingested.height
@@ -116,7 +114,7 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
     spec_service = ImageSpecService(ImageSpecRepository(session))
     _comp, spec_job, _spec_events = await compile_specs_via_job(
         spec_service,
-        task_id=task.id,
+        script_id=script.id,
         shot_planner_preset_id=None,
         negative_prompt_preset_id=None,
         concurrency=1,
@@ -124,13 +122,13 @@ async def _setup_batch(tmp_path, monkeypatch, *, capacity=3):
     assert spec_job.status == JobStatus.SUCCEEDED
     client = FakeComfyClient()
     service = ImageGenerationService(ComicRepository(session), comfy_client=client)
-    return session, task, pages, preset, client, service
+    return session, script, pages, preset, client, service
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["invalid_binding", "missing_second_page_file"])
 async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tmp_path, monkeypatch, failure):
-    session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     if failure == "invalid_binding":
         bindings = deepcopy(preset.bindings)
         bindings["bindings"][0]["node_id"] = "nonexistent-node"
@@ -141,7 +139,7 @@ async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tm
         prop = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.PROP_REFERENCE))
         get_object_store().delete(prop.stored_object.key)
     with pytest.raises((AppError, ValueError)):
-        service.submit_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)
+        service.submit_generate_for_script(script_id=script.id, tool_preset_id=preset.id, candidates_per_page=1)
     assert client.uploads == client.queued == []
     assert session.scalars(select(GenerationRun)).all() == []
     assert session.scalars(select(GenerationTask).where(GenerationTask.task_kind == GenerationTaskKind.BATCH)).all() == []
@@ -150,13 +148,13 @@ async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tm
 @pytest.mark.asyncio
 async def test_stale_context_hash_fails_before_any_submission(tmp_path, monkeypatch):
     """未开始批次中过期上下文的规格必须重新准备，不能在校验前上传或提交。"""
-    session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     for spec in session.scalars(select(ImageSpec).where(ImageSpec.page_id == _pages[0].id)).all():
         spec.context_hash = "0" * 64
     session.commit()
     with pytest.raises(ValueError, match="ImageSpec is stale"):
-        service.submit_generate_for_script_task(
-            task_id=task.id,
+        service.submit_generate_for_script(
+            script_id=script.id,
             tool_preset_id=preset.id,
             candidates_per_page=1,
             seed_strategy=SeedStrategy.PER_PAGE,
@@ -168,7 +166,7 @@ async def test_stale_context_hash_fails_before_any_submission(tmp_path, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_prompt", [False, True])
 async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_path, monkeypatch, legacy_prompt):
-    session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     original_tool_id = preset.id
     original_bindings = deepcopy(preset.bindings)
     cancel_token = asyncio.Event()
@@ -180,7 +178,7 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
         return result
 
     monkeypatch.setattr(client, "queue_prompt", queue_then_cancel)
-    batch, job = service.submit_generate_for_script_task(task_id=task.id, tool_preset_id=preset.id, candidates_per_page=1)
+    batch, job = service.submit_generate_for_script(script_id=script.id, tool_preset_id=preset.id, candidates_per_page=1)
     batch_id = batch.id
     final_job, _events = await run_submitted_job(
         session,
@@ -217,7 +215,7 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
         page.script_review_status = PageScriptReviewStatus.UNREVIEWED
         page.character_action = "changed after batch start"
         page.scene_conditions = {"time_of_day": "day", "weather": "snow", "lighting": "daylight", "atmosphere": "calm"}
-    later_page = ComicPage(project_id=task.project_id, section=pages[0].section, page_no=3, summary="added later", status=ComicPageStatus.SCRIPT_READY, script_review_status=PageScriptReviewStatus.UNREVIEWED)
+    later_page = ComicPage(project_id=script.project_id, script_id=script.id, section=pages[0].section, page_no=3, summary="added later", status=ComicPageStatus.SCRIPT_READY, script_review_status=PageScriptReviewStatus.UNREVIEWED)
     session.add(later_page)
     for asset in session.scalars(select(VisualAsset)).all():
         asset.status = ApprovalStatus.DRAFT
@@ -259,7 +257,7 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
 @pytest.mark.asyncio
 async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_page(tmp_path, monkeypatch):
     """批次部分失败不能显示为全部成功；继续仅补齐失败页面且沿用冻结 seed。"""
-    session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     queue = client.queue_prompt
     failed_once = False
 
@@ -271,8 +269,8 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
         return queue(workflow)
 
     monkeypatch.setattr(client, "queue_prompt", fail_second_submission_once)
-    batch, job = service.submit_generate_for_script_task(
-        task_id=task.id, tool_preset_id=preset.id,
+    batch, job = service.submit_generate_for_script(
+        script_id=script.id, tool_preset_id=preset.id,
         candidates_per_page=1,
     )
     batch_id = batch.id
@@ -304,14 +302,14 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
 @pytest.mark.parametrize("legacy_snapshot", [False, True])
 async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypatch, legacy_snapshot):
     """两位数页 ID 经规范 JSON 排序后，续跑仍必须按冻结的页序提交。"""
-    session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     template = session.scalar(select(ImageSpec).where(
         ImageSpec.page_id == pages[-1].id,
         ImageSpec.prompt_type == ImagePromptType.NATURAL_LANGUAGE,
     ))
     # 模拟分段并行落库：页面主键与页码不一致，不能按数字 page_id 修复。
     for page_no in range(50, 2, -1):
-        page = ComicPage(project_id=task.project_id, section=pages[-1].section,
+        page = ComicPage(project_id=script.project_id, script_id=script.id, section=pages[-1].section,
                          page_no=page_no, summary=f"Page {page_no}",
                          status=ComicPageStatus.SPEC_READY,
                          script_review_status=PageScriptReviewStatus.PASSED)
@@ -320,13 +318,13 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
         # 只放大已编译的本地 fixture，测试提交顺序而不调用规划/生图模型。
         values = {column.name: getattr(template, column.name)
                   for column in ImageSpec.__table__.columns
-                  if column.name not in {"id", "page_id", "created_at"}}
+                  if column.name not in {"id", "page_id", "created_at", "updated_at"}}
         session.add(ImageSpec(page_id=page.id, **values))
         pages.append(page)
     pages.sort(key=lambda page: page.page_no)
     session.commit()
     monkeypatch.setattr(ImageSpecService, "current_page_context_hashes",
-                        lambda _self, _task_id, **_kwargs: {
+                        lambda _self, _script_id, **_kwargs: {
                             item.page_id: item.context_hash
                             for item in session.scalars(select(ImageSpec)).all()
                         })
@@ -343,8 +341,8 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
         return result
 
     monkeypatch.setattr(client, "queue_prompt", queue_three_then_cancel)
-    batch, job = service.submit_generate_for_script_task(
-        task_id=task.id, tool_preset_id=preset.id,
+    batch, job = service.submit_generate_for_script(
+        script_id=script.id, tool_preset_id=preset.id,
         candidates_per_page=1,
     )
     batch_id = batch.id

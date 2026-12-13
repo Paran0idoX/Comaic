@@ -66,10 +66,10 @@ async function capture(name) {
     if (pathname.startsWith('/api/fixtures/')) return route.fulfill({ contentType: 'image/svg+xml', body:
       '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="480"><rect width="360" height="480" fill="#dfebf4"/><rect x="24" y="24" width="312" height="300" rx="12" fill="#97bcd0"/><circle cx="180" cy="160" r="65" fill="#f9d7a6"/><path d="M85 310Q180 190 275 310" fill="#466477"/><text x="30" y="420" font-size="26" fill="#466477">Offline comic candidate</text></svg>' })
     if (pathname === '/api/projects') return send({ items: [{ id: 1, title: '漫画快速选图验收', ...stamp }] })
-    if (pathname === '/api/projects/1/script-tasks') return send([{ id: 11, project_id: 1, status: 'succeeded', mode: 'batch', total_pages: 4, ...stamp }])
+    if (pathname === '/api/projects/1/scripts') return send([{ id: 11, project_id: 1, title: '第一话', total_pages: 4, plan_status: 'confirmed', ...stamp }])
     if (pathname === '/api/image-generation/tools') return send({ items: [{ id: 1, name: '离线工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, capabilities: {}, ...stamp }] })
     if (pathname.endsWith('/batches')) return send({ items: [] })
-    if (pathname === '/api/image-generation/script-tasks/11/pages') return send({ items: pages })
+    if (pathname === '/api/image-generation/scripts/11/pages') return send({ items: pages })
     const match = pathname.match(/^\/api\/image-generation\/pages\/(\d+)\/images\/(\d+)\/select$/)
     if (match) {
       assert.equal(request.method(), 'POST')
@@ -86,7 +86,7 @@ async function capture(name) {
     return send({}, 404)
   })
   const base = `http://127.0.0.1:${server.address().port}`
-  await page.goto(`${base}/image-generation?project_id=1&script_task_id=11&tab=results`)
+  await page.goto(`${base}/image-generation?project_id=1&script_id=11&tab=results`)
   await page.getByRole('button', { name: '快速选图', exact: true }).click()
   await card(1000).waitFor()
   await check('桌面及窄屏保持图片独立滚动、底部按钮可见，文案完整', async () => {

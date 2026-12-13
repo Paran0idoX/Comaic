@@ -70,10 +70,10 @@ def language_planner(monkeypatch):
     return LanguagePlanner
 
 
-async def compile_task(service, task, language, **extra):
+async def compile_script(service, script, language, **extra):
     return await compile_specs_via_job(
         service,
-        task_id=task.id,
+        script_id=script.id,
         shot_planner_preset_id=None,
         negative_prompt_preset_id=None,
         output_language=language,
@@ -86,17 +86,17 @@ async def test_language_change_isolates_shot_plans_and_translates_four_component
     language_planner,
 ):
     with _session() as session:
-        task, _pages = _seed_project(session)
+        script, _pages = _seed_project(session)
         service = ImageSpecService(ImageSpecRepository(session))
 
         shot_plan_ids_by_lang = {}
         for index, language in enumerate(
             (ResolvedOutputLanguage.CHINESE, ResolvedOutputLanguage.ENGLISH), start=1
         ):
-            compilation, job, _events = await compile_task(service, task, language)
+            compilation, job, _events = await compile_script(service, script, language)
             assert job.status == JobStatus.SUCCEEDED
             assert compilation.completed_specs == 6
-            specs = service.repository.list_latest_specs(task_id=task.id)
+            specs = service.repository.list_latest_specs(script_id=script.id)
             shot_plan_ids_by_lang[language] = {spec.page_id: spec.shot_plan_id for spec in specs}
             for spec in specs:
                 data = spec.spec
@@ -133,8 +133,8 @@ async def test_language_change_isolates_shot_plans_and_translates_four_component
         )
 
         # 相同语言二次编译应直接命中复用，不重复规划也不重复转换。
-        _c_resume, j_resume, events = await compile_task(
-            service, task, ResolvedOutputLanguage.ENGLISH
+        _c_resume, j_resume, events = await compile_script(
+            service, script, ResolvedOutputLanguage.ENGLISH
         )
         assert j_resume.status == JobStatus.SUCCEEDED
         assert any(ev.type == "progress" and ev.data.get("kind") == "resume" for ev in events)
@@ -145,11 +145,11 @@ async def test_language_change_isolates_shot_plans_and_translates_four_component
 @pytest.mark.asyncio
 async def test_translation_failure_saves_no_partial_prompts(language_planner):
     with _session() as session:
-        task, _ = _seed_project(session)
+        script, _ = _seed_project(session)
         language_planner.fail_translation = True
-        compilation, job, _events = await compile_task(
+        compilation, job, _events = await compile_script(
             ImageSpecService(ImageSpecRepository(session)),
-            task,
+            script,
             ResolvedOutputLanguage.CHINESE,
         )
         assert job.status == JobStatus.FAILED
@@ -164,7 +164,7 @@ async def test_translation_failure_saves_no_partial_prompts(language_planner):
 async def test_generation_consumes_prepared_language_without_converting_again(
     tmp_path, monkeypatch, single_page, language
 ):
-    session, task, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     monkeypatch.setattr(
         BatchShotPlanner,
         "translate_prompt_components",
@@ -173,8 +173,8 @@ async def test_generation_consumes_prepared_language_without_converting_again(
     )
     BatchShotPlanner.translations, BatchShotPlanner.fail_translation = [], False
     spec_service = ImageSpecService(ImageSpecRepository(session))
-    _comp, spec_job, _spec_events = await compile_task(
-        spec_service, task, language, page_ids=[pages[1].id], resume_existing=False
+    _comp, spec_job, _spec_events = await compile_script(
+        spec_service, script, language, page_ids=[pages[1].id], resume_existing=False
     )
     assert spec_job.status == JobStatus.SUCCEEDED
     BatchShotPlanner.fail_translation = True
@@ -182,7 +182,7 @@ async def test_generation_consumes_prepared_language_without_converting_again(
     batch, job = (
         service.submit_generate_for_page(page_id=pages[1].id, **common)
         if single_page
-        else service.submit_generate_for_script_task(task_id=task.id, page_ids=[pages[1].id], **common)
+        else service.submit_generate_for_script(script_id=script.id, page_ids=[pages[1].id], **common)
     )
     final_job, events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
     assert final_job.status == JobStatus.SUCCEEDED
@@ -217,11 +217,11 @@ def test_language_request_validation():
 @pytest.mark.asyncio
 async def test_legacy_original_spec_tolerated_on_read_and_marked_stale(language_planner):
     with _session() as session:
-        task, _pages = _seed_project(session)
+        script, _pages = _seed_project(session)
         service = ImageSpecService(ImageSpecRepository(session))
-        _comp, job, _events = await compile_task(service, task, ResolvedOutputLanguage.ENGLISH)
+        _comp, job, _events = await compile_script(service, script, ResolvedOutputLanguage.ENGLISH)
         assert job.status == JobStatus.SUCCEEDED
-        spec = service.repository.list_latest_specs(task_id=task.id)[0]
+        spec = service.repository.list_latest_specs(script_id=script.id)[0]
         legacy_payload = deepcopy(spec.spec)
         legacy_payload["prompt_language"] = "original"
         spec.spec = legacy_payload

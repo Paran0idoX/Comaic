@@ -91,7 +91,7 @@ class ReferencePromptCompiler:
                 if role == R.IDENTITY_FACE and profile.kind == K.OUTFIT:
                     continue
                 incoming = [fact for fact in profile.data.facts if role in fact.views]
-                if profile.kind in {K.OUTFIT, K.SCENE_VERSION}:
+                if profile.kind == K.OUTFIT:
                     keys = {(fact.kind, fact.attribute, fact.polarity) for fact in incoming}
                     facts = [fact for fact in facts if (fact.kind, fact.attribute, fact.polarity) not in keys]
                 facts.extend(incoming)

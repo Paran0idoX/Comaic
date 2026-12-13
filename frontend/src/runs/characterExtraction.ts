@@ -1,15 +1,14 @@
 import type { JobStatus, JobStreamEvent } from '@/api/jobs'
-import type { OutlineVersion } from '@/api/outline'
+import type { CharacterExtractionProposal } from '@/api/outline'
 
-export type OutlineSnapshotPhase = 'idle' | 'extracting_characters' | 'saved'
+export type CharacterExtractionPhase = 'idle' | 'extracting_characters' | 'ready'
 
-export type OutlineSnapshotRunState = {
-  sessionId: number | null
+export type CharacterExtractionRunState = {
   projectId: number | null
-  threadId: string | null
+  outlineVersionId: number | null
   status: JobStatus | 'idle'
-  phase: OutlineSnapshotPhase
-  savedOutline: OutlineVersion | null
+  phase: CharacterExtractionPhase
+  proposal: CharacterExtractionProposal | null
   errorCode: string | null
   errorParams: Record<string, unknown>
   done: boolean
@@ -21,34 +20,32 @@ const toRecord = (value: unknown): Record<string, unknown> | null =>
     ? (value as Record<string, unknown>)
     : null
 
-const toOutlineVersion = (value: unknown): OutlineVersion | null => {
+const toProposal = (value: unknown): CharacterExtractionProposal | null => {
   const rec = toRecord(value)
   if (!rec) return null
-  if (typeof rec.version_id !== 'number' || typeof rec.outline !== 'string') return null
-  return rec as unknown as OutlineVersion
+  if (typeof rec.id !== 'number' || !Array.isArray(rec.items)) return null
+  return rec as unknown as CharacterExtractionProposal
 }
 
-export const createOutlineSnapshotRunState = (
-  sessionId: number | null = null,
+export const createCharacterExtractionRunState = (
   projectId: number | null = null,
-): OutlineSnapshotRunState => ({
-  sessionId,
+): CharacterExtractionRunState => ({
   projectId,
-  threadId: null,
+  outlineVersionId: null,
   status: 'idle',
   phase: 'idle',
-  savedOutline: null,
+  proposal: null,
   errorCode: null,
   errorParams: {},
   done: false,
   lastSeq: 0,
 })
 
-/** 大纲版本快照 Job 的纯函数事件归约器：捕获角色提取进度、落库版本与终态错误码。 */
-export const reduceOutlineSnapshotEvent = (
-  state: OutlineSnapshotRunState,
+/** 显式大纲角色提取 Job 的纯函数事件归约器：捕获提取进度、Diff 草案与终态错误码。 */
+export const reduceCharacterExtractionEvent = (
+  state: CharacterExtractionRunState,
   event: JobStreamEvent,
-): OutlineSnapshotRunState => {
+): CharacterExtractionRunState => {
   if (event.type !== 'done' && event.seq > 0 && event.seq <= state.lastSeq) {
     return state
   }
@@ -56,33 +53,26 @@ export const reduceOutlineSnapshotEvent = (
   if (event.type === 'status') {
     const nextStatus = event.data.status
     const result = toRecord(event.data.result)
-    const savedOutline = toOutlineVersion(result?.outline) ?? state.savedOutline
-    const sessionId = typeof result?.session_id === 'number' ? result.session_id : state.sessionId
+    const proposal = toProposal(result?.proposal) ?? state.proposal
     const projectId = typeof result?.project_id === 'number' ? result.project_id : state.projectId
-    const threadId = typeof result?.thread_id === 'string' ? result.thread_id : state.threadId
-    const nextErrorCode =
+    const clearsOldError =
       nextStatus === 'queued' || nextStatus === 'running' || nextStatus === 'succeeded'
+    return {
+      ...state,
+      projectId,
+      status: nextStatus,
+      phase: proposal ? 'ready' : state.phase,
+      proposal,
+      errorCode: clearsOldError
         ? null
         : event.data.error_code !== undefined
           ? event.data.error_code
-          : state.errorCode
-    const nextErrorParams =
-      nextStatus === 'queued' || nextStatus === 'running' || nextStatus === 'succeeded'
+          : state.errorCode,
+      errorParams: clearsOldError
         ? {}
         : event.data.error_params !== undefined
           ? { ...event.data.error_params }
-          : state.errorParams
-
-    return {
-      ...state,
-      sessionId,
-      projectId,
-      threadId,
-      status: nextStatus,
-      phase: savedOutline ? 'saved' : state.phase,
-      savedOutline,
-      errorCode: nextErrorCode,
-      errorParams: nextErrorParams,
+          : state.errorParams,
       lastSeq: Math.max(state.lastSeq, event.seq),
     }
   }
@@ -90,25 +80,23 @@ export const reduceOutlineSnapshotEvent = (
   if (event.type === 'progress') {
     const data = event.data
     const kind = typeof data.kind === 'string' ? data.kind : ''
-    const sessionId = typeof data.session_id === 'number' ? data.session_id : state.sessionId
     const projectId = typeof data.project_id === 'number' ? data.project_id : state.projectId
-    const threadId = typeof data.thread_id === 'string' ? data.thread_id : state.threadId
-    const savedOutline = toOutlineVersion(data.outline) ?? state.savedOutline
-    const phase: OutlineSnapshotPhase =
-      kind === 'outline_saved' || savedOutline
-        ? 'saved'
+    const outlineVersionId =
+      typeof data.outline_version_id === 'number' ? data.outline_version_id : state.outlineVersionId
+    const proposal = toProposal(data.proposal) ?? state.proposal
+    const phase: CharacterExtractionPhase =
+      kind === 'extraction_ready' || proposal
+        ? 'ready'
         : kind === 'extracting_characters'
           ? 'extracting_characters'
           : state.phase
-
     return {
       ...state,
-      sessionId,
       projectId,
-      threadId,
+      outlineVersionId,
       status: state.status === 'idle' || state.status === 'queued' ? 'running' : state.status,
       phase,
-      savedOutline,
+      proposal,
       lastSeq: Math.max(state.lastSeq, event.seq),
     }
   }
@@ -126,10 +114,9 @@ export const reduceOutlineSnapshotEvent = (
     const job = event.data
     return {
       ...state,
-      sessionId: job.target_type === 'conversation_session' ? job.target_id : state.sessionId,
       projectId: job.project_id ?? state.projectId,
       status: job.status,
-      phase: job.status === 'succeeded' ? 'saved' : state.phase,
+      phase: job.status === 'succeeded' ? 'ready' : state.phase,
       errorCode: job.status === 'succeeded' ? null : (job.error_code ?? state.errorCode),
       errorParams:
         job.status === 'succeeded'

@@ -16,13 +16,12 @@ import {
   type ReferenceRequest,
   type ReferenceRole,
   type ReferenceSize,
-  type ReferenceSubject,
   type ReferenceTask,
   type ReferenceTaskRequest,
   type VisualProfile,
   visualProfileRefs,
 } from '@/api/references'
-import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualSettings'
+import type { OutfitVariant, ProjectProp, ProjectScene, VisualAsset } from '@/api/visualSettings'
 import type { AIOutputLanguageOverride } from '@/api/settings'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
@@ -44,14 +43,13 @@ import VisualProfileEditor from './VisualProfileEditor.vue'
 const props = defineProps<{
   projectId: number
   characters: Array<{ id: number; label: string }>
-  subjects: ReferenceSubject[]
+  scenes: ProjectScene[]
+  propsList: ProjectProp[]
   catalog: ReferenceCategoryDefinition[]
   tools: ImageGenerationTool[]
   assets: VisualAsset[]
   outfits: OutfitVariant[]
-  currentCharacters: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
-  scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>
-  sceneVersions: SceneVisualVersion[]
+  currentCharacters: Array<{ character_id: number; outfit_variant_id: number | null }>
   taskUpdates?: ReferenceTask[]
 }>()
 
@@ -105,19 +103,35 @@ const owners: ReferenceOwner[] = [
     category: 'character' as const,
     name: character.label,
     characterId: character.id,
-    subjectId: null,
+    sceneId: null,
+    propId: null,
     description: '',
     negativeConstraints: '',
   })),
-  ...props.subjects.map((subject) => ({
-    key: `${subject.entity_type}:${subject.id}`,
-    category: subject.entity_type,
-    name: subject.name,
-    characterId: null,
-    subjectId: subject.id,
-    description: subject.description,
-    negativeConstraints: subject.negative_constraints,
-  })),
+  ...props.scenes
+    .filter((scene) => scene.status !== 'archived')
+    .map((scene) => ({
+      key: `scene:${scene.id}`,
+      category: 'scene' as const,
+      name: scene.name,
+      characterId: null,
+      sceneId: scene.id,
+      propId: null,
+      description: scene.environment_details,
+      negativeConstraints: scene.negative_constraints,
+    })),
+  ...props.propsList
+    .filter((prop) => prop.status !== 'archived')
+    .map((prop) => ({
+      key: `prop:${prop.id}`,
+      category: 'prop' as const,
+      name: prop.name,
+      characterId: null,
+      sceneId: null,
+      propId: prop.id,
+      description: prop.description,
+      negativeConstraints: prop.negative_constraints,
+    })),
 ]
 
 const ownersByCategory: Record<ReferenceCategory, ReferenceOwner[]> = {
@@ -145,7 +159,7 @@ for (const owner of owners) {
   const currentIds = [
     ...new Set(
       props.currentCharacters
-        .filter((character) => character.outline_character_id === owner.characterId)
+        .filter((character) => character.character_id === owner.characterId)
         .map((character) => character.outfit_variant_id)
         .filter(
           (id): id is number =>
@@ -181,8 +195,7 @@ const canvasOptions = computed(() =>
       asset.project_id === props.projectId &&
       asset.status === 'approved' &&
       ['character', 'scene', 'prop'].includes(asset.entity_type) &&
-      (Boolean(asset.object_url) ||
-        (selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))),
+      Boolean(asset.object_url),
   ),
 )
 
@@ -190,9 +203,9 @@ const outfitsByCharacterId = computed(() => {
   const map = new Map<number, OutfitVariant[]>()
   for (const outfit of props.outfits) {
     if (outfit.status === 'archived') continue
-    const list = map.get(outfit.outline_character_id)
+    const list = map.get(outfit.character_id)
     if (list) list.push(outfit)
-    else map.set(outfit.outline_character_id, [outfit])
+    else map.set(outfit.character_id, [outfit])
   }
   return map
 })
@@ -437,8 +450,9 @@ function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }>
       owner,
       request: {
         entity_type: owner.category,
-        entity_id: owner.category === 'scene' ? null : owner.characterId,
-        reference_subject_id: owner.subjectId,
+        character_id: owner.characterId,
+        scene_id: owner.sceneId,
+        prop_id: owner.propId,
         outfit_variant_id: variant.outfitId,
         tool_preset_id: form.toolId!,
         roles: variant.roles,
@@ -459,8 +473,9 @@ const requestKey = (owner: ReferenceOwner, request: ReferenceRequest) =>
     owner.key,
     request.tool_preset_id,
     props.tools.find((tool) => tool.id === request.tool_preset_id)?.prompt_type,
-    request.entity_id,
-    request.reference_subject_id,
+    request.character_id,
+    request.scene_id,
+    request.prop_id,
     request.outfit_variant_id,
     request.source_mode,
     request.canvas_asset_id,
@@ -536,8 +551,9 @@ const applyPreview = (
 
 const toPreviewRequest = (request: ReferenceTaskRequest): ReferenceRequest => ({
   entity_type: request.entity_type,
-  entity_id: request.entity_id,
-  reference_subject_id: request.reference_subject_id,
+  character_id: request.character_id,
+  scene_id: request.scene_id,
+  prop_id: request.prop_id,
   outfit_variant_id: request.outfit_variant_id,
   tool_preset_id: request.tool_preset_id,
   roles: request.roles,
@@ -693,6 +709,7 @@ const promptBatchJob = useJob<ReferencePromptBatchRunState>(
   'comic_project',
   () => props.projectId,
   {
+    kind: 'reference_prompt_batch',
     reducer: reduceReferencePromptBatchEvent,
     initialState: () => createReferencePromptBatchRunState(props.projectId),
     autoDiscover: true,
@@ -1363,10 +1380,7 @@ onBeforeUnmount(() => cleanupSubscription())
           <strong>
             {{
               task.entity_type === 'character'
-                ? selectionLabel(
-                    task.subject_name || task.character_name || '',
-                    task.outfit_variant_id,
-                  )
+                ? selectionLabel(task.subject_name || '', task.outfit_variant_id)
                 : task.subject_name
             }}
           </strong>

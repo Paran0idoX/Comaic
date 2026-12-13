@@ -19,25 +19,21 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
-    ConversationSession,
     ImageGenerationToolPreset,
     ImageSpec,
-    OutlineCharacter,
-    OutlineVersion,
+    ProjectCharacter,
     ReferenceImage,
     VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
+    EntityLifecycleStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
-    OutlineVersionStatus,
-    SessionPurpose,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.models.time import utc_now
@@ -123,21 +119,8 @@ def reference_fixture(tmp_path: Path, monkeypatch):
     Session = sessionmaker(bind=engine, future=True)
     with Session() as session:
         project = ComicProject(title="Character References")
-        outline_session = ConversationSession(
+        character = ProjectCharacter(
             project=project,
-            thread_id="reference-generation-test",
-            purpose=SessionPurpose.OUTLINE,
-        )
-        outline = OutlineVersion(
-            project=project,
-            session=outline_session,
-            version_no=1,
-            content="test outline",
-            status=OutlineVersionStatus.ACTIVE,
-            confirmed_at=utc_now(),
-        )
-        character = OutlineCharacter(
-            outline_version=outline,
             character_key="hero",
             name="Lin",
             role="detective",
@@ -149,13 +132,13 @@ def reference_fixture(tmp_path: Path, monkeypatch):
             default_accessories="silver compass pendant",
             default_color_palette="navy, amber, silver",
         )
-        unused_character = OutlineCharacter(
-            outline_version=outline,
+        unused_character = ProjectCharacter(
+            project=project,
             character_key="mentor",
             name="Qiao",
             appearance="older archivist",
         )
-        session.add(project)
+        session.add_all([project, character, unused_character])
         session.flush()
         tool = ImageGenerationToolPreset(
             name="Fake Hybrid Renderer",
@@ -241,14 +224,20 @@ def test_preview_uses_visual_profiles(reference_fixture):
     assert f["service"].preview_visual_profiles[0]["revision"] == 1
 
 
-def test_outline_character_list_includes_characters_without_script_appearances(
+def test_project_character_list_includes_active_characters_and_excludes_archived(
     reference_fixture,
 ) -> None:
-    characters = reference_fixture["service"].list_outline_characters(
-        reference_fixture["character"].outline_version_id
+    archived = ProjectCharacter(
+        project=reference_fixture["project"],
+        character_key="retired",
+        name="Old NPC",
+        appearance="faded coat",
+        status=EntityLifecycleStatus.ARCHIVED,
     )
-    assert [character.character_key for character in characters] == ["hero", "mentor"]
-    project_characters = reference_fixture["service"].list_project_outline_characters(
+    reference_fixture["session"].add(archived)
+    reference_fixture["session"].commit()
+
+    project_characters = reference_fixture["service"].list_project_characters(
         reference_fixture["project"].id
     )
     assert [character.character_key for character in project_characters] == [
@@ -425,9 +414,8 @@ def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candi
     historical = VisualAsset(
         project_id=reference_fixture["project"].id,
         entity_type=VisualEntityType.CHARACTER,
-        entity_id=reference_fixture["character"].id,
+        character_id=reference_fixture["character"].id,
         role=VisualAssetRole.IDENTITY_FACE,
-        storage_kind=VisualAssetStorageKind.LOCAL_FILE,
         object_id=ingested.stored_object.id,
         mime_type=ingested.content_type,
         sha256=ingested.sha256,
@@ -457,7 +445,7 @@ def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candi
         session.scalars(
             select(VisualAsset).where(
                 VisualAsset.source == VisualAssetSource.GENERATED_IMAGE,
-                VisualAsset.entity_id == reference_fixture["character"].id,
+                VisualAsset.character_id == reference_fixture["character"].id,
             )
         )
     )

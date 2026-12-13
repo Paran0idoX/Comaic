@@ -21,16 +21,12 @@ import type { BackgroundJob } from '@/api/jobs'
 import type { AIOutputLanguageOverride } from '@/api/settings'
 import {
   approveReferenceImage,
-  bindSceneReferenceSubject,
   continueReferenceTask,
-  createReferenceSubject,
   createReferenceTask,
   getReferenceTask,
   listReferenceCategories,
-  listReferenceSubjects,
   listReferenceTasks,
   previewReferencePrompts,
-  updateReferenceSubject,
   visualProfileRefs,
   type ReferenceCategory,
   type ReferenceCategoryDefinition,
@@ -38,15 +34,19 @@ import {
   type ReferenceRequest,
   type ReferenceRole,
   type ReferenceSize,
-  type ReferenceSubject,
   type ReferenceTask,
   type VisualProfile,
 } from '@/api/references'
 import {
+  createProjectProp,
+  createProjectScene,
   setVisualAssetStatus,
+  updateProjectProp,
+  updateProjectScene,
   uploadVisualAsset,
   type OutfitVariant,
-  type SceneVisualVersion,
+  type ProjectProp,
+  type ProjectScene,
   type VisualAsset,
 } from '@/api/visualSettings'
 import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
@@ -85,12 +85,12 @@ import VisualProfileEditor from './VisualProfileEditor.vue'
 
 const props = defineProps<{
   projectId: number | null
-  scriptTaskId: number | null
+  scriptId: number | null
   characters: Array<{ id: number; label: string }>
+  scenes: ProjectScene[]
+  propsList: ProjectProp[]
   outfits: OutfitVariant[]
-  currentCharacters?: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
-  scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>
-  sceneVersions?: SceneVisualVersion[]
+  currentCharacters?: Array<{ character_id: number; outfit_variant_id: number | null }>
   assets: VisualAsset[]
   tools: ImageGenerationTool[]
   approvingOutfitId?: number | null
@@ -98,8 +98,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   changed: []
-  task: [task: ReferenceTask, scriptTaskId: number | null]
-  bound: [sceneId: number, subjectId: number | null]
+  task: [task: ReferenceTask, scriptId: number | null]
   approveOutfit: [outfitId: number]
 }>()
 
@@ -115,7 +114,6 @@ const jobsStore = useJobsStore()
 const catalog = ref<ReferenceCategoryDefinition[]>([])
 const categories = computed(() => catalog.value.map((item) => item.entity_type))
 const catalogFailed = ref(false)
-const subjects = ref<ReferenceSubject[]>([])
 const tasks = ref<ReferenceTask[]>([])
 const category = ref<ReferenceCategory>('character')
 const selectedOwnerKey = ref<string | null>(null)
@@ -138,16 +136,15 @@ const uploadDialog = ref(false)
 const generateDialog = ref(false)
 const batchContext = ref<{
   projectId: number
-  scriptTaskId: number | null
+  scriptId: number | null
   characters: Array<{ id: number; label: string }>
-  subjects: ReferenceSubject[]
+  scenes: ProjectScene[]
+  propsList: ProjectProp[]
   catalog: ReferenceCategoryDefinition[]
   tools: ImageGenerationTool[]
   assets: VisualAsset[]
   outfits: OutfitVariant[]
-  currentCharacters: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
-  scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>
-  sceneVersions: SceneVisualVersion[]
+  currentCharacters: Array<{ character_id: number; outfit_variant_id: number | null }>
   taskUpdates: ReferenceTask[]
 } | null>(null)
 const subjectDialog = ref(false)
@@ -171,8 +168,7 @@ const visualDirty = ref(false)
 const visualBusy = ref(false)
 const profileRebuilt = ref(false)
 const editedSubjectId = ref<number | null>(null)
-const bindSceneId = ref<number | null>(null)
-const inputContextScriptTaskId = ref<number | null>(null)
+const inputContextScriptId = ref<number | null>(null)
 let loadSequence = 0
 let promptSequence = 0
 const taskScriptContexts = new Map<number, number | null>()
@@ -205,32 +201,46 @@ const generateForm = reactive({
   prompts: {} as Partial<Record<ReferenceRole, { positive: string; negative: string }>>,
 })
 
-const owners = computed<ReferenceOwner[]>(() =>
-  category.value === 'character'
-    ? props.characters.map((character) => ({
-        key: `character:${character.id}`,
-        category: 'character',
-        name: character.label,
-        characterId: character.id,
-        subjectId: null,
-        description: '',
-        negativeConstraints: '',
+const owners = computed<ReferenceOwner[]>(() => {
+  if (category.value === 'character') {
+    return props.characters.map((character) => ({
+      key: `character:${character.id}`,
+      category: 'character',
+      name: character.label,
+      characterId: character.id,
+      sceneId: null,
+      propId: null,
+      description: '',
+      negativeConstraints: '',
+    }))
+  }
+  if (category.value === 'scene') {
+    return props.scenes
+      .filter((scene) => scene.status !== 'archived')
+      .map((scene) => ({
+        key: `scene:${scene.id}`,
+        category: 'scene',
+        name: scene.name,
+        characterId: null,
+        sceneId: scene.id,
+        propId: null,
+        description: scene.environment_details,
+        negativeConstraints: scene.negative_constraints,
       }))
-    : subjects.value
-        .filter(
-          (subject) =>
-            subject.project_id === props.projectId && subject.entity_type === category.value,
-        )
-        .map((subject) => ({
-          key: `${subject.entity_type}:${subject.id}`,
-          category: subject.entity_type,
-          name: subject.name,
-          characterId: null,
-          subjectId: subject.id,
-          description: subject.description,
-          negativeConstraints: subject.negative_constraints,
-        })),
-)
+  }
+  return props.propsList
+    .filter((prop) => prop.status !== 'archived')
+    .map((prop) => ({
+      key: `prop:${prop.id}`,
+      category: 'prop',
+      name: prop.name,
+      characterId: null,
+      sceneId: null,
+      propId: prop.id,
+      description: prop.description,
+      negativeConstraints: prop.negative_constraints,
+    }))
+})
 const selectedOwner = computed(
   () => owners.value.find((owner) => owner.key === selectedOwnerKey.value) ?? null,
 )
@@ -255,14 +265,7 @@ const availableAssets = computed(() => [
 ])
 const currentAssets = computed(() =>
   selectedOwner.value && props.projectId !== null
-    ? ownerAssets(
-        availableAssets.value,
-        {
-          ...selectedOwner.value,
-          ...(category.value === 'scene' ? { sceneVersionId: selectedSceneScope.value || null } : {}),
-        },
-        props.projectId,
-      )
+    ? ownerAssets(availableAssets.value, selectedOwner.value, props.projectId)
     : [],
 )
 
@@ -283,16 +286,18 @@ const filteredAssets = computed(() =>
 const currentTasks = computed(() =>
   selectedOwner.value
     ? tasks.value
-        .filter(
-          (task) =>
-            task.project_id === props.projectId &&
-            task.entity_type === selectedOwner.value!.category &&
-            (selectedOwner.value!.category === 'character'
-              ? task.entity_id === selectedOwner.value!.characterId
-              : task.reference_subject_id === selectedOwner.value!.subjectId &&
-                (selectedOwner.value!.category !== 'scene' ||
-                  (task.entity_id ?? null) === (selectedSceneScope.value || null))),
-        )
+        .filter((task) => {
+          if (task.project_id !== props.projectId || task.entity_type !== selectedOwner.value!.category) {
+            return false
+          }
+          if (selectedOwner.value!.category === 'character') {
+            return task.character_id === selectedOwner.value!.characterId
+          }
+          if (selectedOwner.value!.category === 'scene') {
+            return task.scene_id === selectedOwner.value!.sceneId
+          }
+          return task.prop_id === selectedOwner.value!.propId
+        })
         .sort((a, b) => b.id - a.id)
     : [],
 )
@@ -318,7 +323,7 @@ const roleOptions = computed(() => categoryRoles(editorOwner.value?.category ?? 
 const outfitOptions = computed(() =>
   editorOutfits.value.filter(
     (outfit) =>
-      outfit.outline_character_id === editorOwner.value?.characterId &&
+      outfit.character_id === editorOwner.value?.characterId &&
       outfit.status !== 'archived',
   ),
 )
@@ -328,8 +333,7 @@ const sourceOptions = computed(() =>
     (asset) =>
       asset.project_id === editorProjectId.value &&
       asset.status === 'approved' &&
-      (Boolean(asset.object_url) ||
-        (selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))) &&
+      Boolean(asset.object_url) &&
       ['character', 'scene', 'prop'].includes(asset.entity_type),
   ),
 )
@@ -458,23 +462,14 @@ const canCreate = computed(
       generateForm.outfit_variant_id != null),
 )
 const requestCount = computed(() => generateForm.roles.length * generateForm.candidate_count)
-const boundScenes = computed(() =>
-  props.scenes.filter((scene) => scene.reference_subject_id === selectedOwner.value?.subjectId),
-)
-const historicalAssets = computed(() =>
-  props.assets.filter(
-    (asset) =>
-      asset.entity_type === 'control' ||
-      (asset.entity_type === 'scene' && !asset.reference_subject_id),
-  ),
-)
 const locationUnavailable = computed(
   () =>
     !loading.value &&
-    (((Number(route.query.character_id) > 0 || Number(route.query.reference_subject_id) > 0) &&
+    (((Number(route.query.character_id) > 0 ||
+      Number(route.query.scene_id) > 0 ||
+      Number(route.query.prop_id) > 0) &&
       !selectedOwner.value) ||
       (Number(route.query.reference_task_id) > 0 && !displayedTask.value) ||
-      (category.value === 'scene' && !sceneScopeAvailable.value) ||
       (category.value === 'character' &&
         selectedOutfitScope.value > 0 &&
         !outfitScopeOptions.value.some((option) => option.id === selectedOutfitScope.value))),
@@ -493,38 +488,30 @@ const recompileSpecsLocation = computed<RouteLocationRaw>(() => ({
   path: '/image-specs',
   query: {
     project_id: props.projectId !== null ? String(props.projectId) : undefined,
-    script_task_id: props.scriptTaskId !== null ? String(props.scriptTaskId) : undefined,
+    script_id: props.scriptId !== null ? String(props.scriptId) : undefined,
   },
 }))
 
-// 单趟预计算各对象已确认数量，避免下拉项渲染期重复执行 O(N×M log M) 筛选排序。
 const approvedCountByOwnerKey = computed(() => {
   const counts = new Map<string, number>()
   if (props.projectId === null) return counts
   for (const asset of availableAssets.value) {
     if (asset.project_id !== props.projectId || asset.status !== 'approved') continue
     const key =
-      asset.entity_type === 'character'
-        ? asset.entity_id !== null
-          ? `character:${asset.entity_id}`
-          : null
-        : asset.reference_subject_id != null
-          ? `${asset.entity_type}:${asset.reference_subject_id}`
-          : null
+      asset.entity_type === 'character' && asset.character_id !== null
+        ? `character:${asset.character_id}`
+        : asset.entity_type === 'scene' && asset.scene_id !== null
+          ? `scene:${asset.scene_id}`
+          : asset.entity_type === 'prop' && asset.prop_id !== null
+            ? `prop:${asset.prop_id}`
+            : null
     if (key) counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   return counts
 })
 
-const approvedCount = (owner: ReferenceOwner) => {
-  if (props.projectId === null) return 0
-  if (owner.sceneVersionId === undefined) {
-    return approvedCountByOwnerKey.value.get(owner.key) ?? 0
-  }
-  return ownerAssets(availableAssets.value, owner, props.projectId).filter(
-    (asset) => asset.status === 'approved',
-  ).length
-}
+const approvedCount = (owner: ReferenceOwner) =>
+  props.projectId === null ? 0 : (approvedCountByOwnerKey.value.get(owner.key) ?? 0)
 
 const taskRoles = (task: ReferenceTask) =>
   task.selected_roles?.length
@@ -550,7 +537,7 @@ const outfitScopeOptions = computed(() => {
   return props.outfits
     .filter(
       (outfit) =>
-        outfit.outline_character_id === selectedOwner.value?.characterId &&
+        outfit.character_id === selectedOwner.value?.characterId &&
         (outfit.status !== 'archived' || knownIds.has(outfit.id)),
     )
     .map((outfit) => ({
@@ -628,18 +615,21 @@ const displayedTaskRoles = computed(() => {
 const characterLabelById = computed(
   () => new Map(props.characters.map((item) => [item.id, item.label])),
 )
-const subjectNameById = computed(
-  () => new Map(subjects.value.map((item) => [item.id, item.name])),
+const sceneNameById = computed(
+  () => new Map(props.scenes.map((item) => [item.id, item.name])),
+)
+const propNameById = computed(
+  () => new Map(props.propsList.map((item) => [item.id, item.name])),
 )
 const assetLabel = (asset: VisualAsset) => {
   const ownerName =
-    asset.entity_type === 'character'
-      ? asset.entity_id !== null
-        ? characterLabelById.value.get(asset.entity_id)
-        : undefined
-      : asset.reference_subject_id != null
-        ? subjectNameById.value.get(asset.reference_subject_id)
-        : undefined
+    asset.entity_type === 'character' && asset.character_id !== null
+      ? characterLabelById.value.get(asset.character_id)
+      : asset.entity_type === 'scene' && asset.scene_id !== null
+        ? sceneNameById.value.get(asset.scene_id)
+        : asset.entity_type === 'prop' && asset.prop_id !== null
+          ? propNameById.value.get(asset.prop_id)
+          : undefined
   return `${ownerName || t(`referenceLibrary.categories.${asset.entity_type}`)} · ${roleLabel(asset.role)} · v${asset.version}`
 }
 
@@ -725,13 +715,10 @@ const syncLocation = (owner: ReferenceOwner | null, taskId: number | null = null
     ...route.query,
     tab: 'references',
     reference_category: category.value,
-    script_task_id: props.scriptTaskId ? String(props.scriptTaskId) : undefined,
+    script_id: props.scriptId ? String(props.scriptId) : undefined,
     character_id: owner?.characterId ? String(owner.characterId) : undefined,
-    reference_subject_id: owner?.subjectId ? String(owner.subjectId) : undefined,
-    scene_visual_version_id:
-      owner?.category === 'scene' && selectedSceneScope.value > 0
-        ? String(selectedSceneScope.value)
-        : undefined,
+    scene_id: owner?.sceneId ? String(owner.sceneId) : undefined,
+    prop_id: owner?.propId ? String(owner.propId) : undefined,
     reference_outfit_id:
       owner?.category === 'character' && selectedOutfitScope.value >= 0
         ? String(selectedOutfitScope.value)
@@ -748,18 +735,17 @@ const applyLocation = () => {
     category.value = requestedCategory as ReferenceCategory
   }
   const characterId = Number(route.query.character_id)
-  const subjectId = Number(route.query.reference_subject_id)
+  const sceneId = Number(route.query.scene_id)
+  const propId = Number(route.query.prop_id)
   const requestedTaskId = Number(route.query.reference_task_id)
   const requestedOutfitId =
     route.query.reference_outfit_id == null ? -1 : Number(route.query.reference_outfit_id)
-  if (subjectId > 0) {
-    const subject = subjects.value.find((item) => item.id === subjectId)
-    if (subject) {
-      category.value = subject.entity_type
-      selectedOwnerKey.value = `${subject.entity_type}:${subject.id}`
-    } else {
-      selectedOwnerKey.value = null
-    }
+  if (sceneId > 0) {
+    category.value = 'scene'
+    selectedOwnerKey.value = `scene:${sceneId}`
+  } else if (propId > 0) {
+    category.value = 'prop'
+    selectedOwnerKey.value = `prop:${propId}`
   } else if (characterId > 0) {
     category.value = 'character'
     selectedOwnerKey.value = `character:${characterId}`
@@ -771,8 +757,10 @@ const applyLocation = () => {
       category.value = exactTask.entity_type
       selectedOwnerKey.value =
         exactTask.entity_type === 'character'
-          ? `character:${exactTask.entity_id}`
-          : `${exactTask.entity_type}:${exactTask.reference_subject_id}`
+          ? `character:${exactTask.character_id}`
+          : exactTask.entity_type === 'scene'
+            ? `scene:${exactTask.scene_id}`
+            : `prop:${exactTask.prop_id}`
     } else {
       selectedOwnerKey.value = null
     }
@@ -868,34 +856,32 @@ const referenceWatchers = useTargetJobWatchers('reference_generation_task', {
 
 const watchTask = (
   task: ReferenceTask,
-  scriptTaskId = props.scriptTaskId,
+  scriptId = props.scriptId,
   explicitJob?: BackgroundJob | null,
 ) => {
   knownTasks.set(task.id, task)
-  taskScriptContexts.set(task.id, scriptTaskId)
+  taskScriptContexts.set(task.id, scriptId)
   referenceWatchers.watch(task.id, explicitJob)
 }
 
 const refresh = async () => {
   const projectId = props.projectId
-  const scriptTaskId = props.scriptTaskId
+  const scriptId = props.scriptId
   const requestedTaskId = Number(route.query.reference_task_id)
-  const requestedScriptTaskId = Number(route.query.script_task_id)
+  const requestedScriptId = Number(route.query.script_id)
   const token = ++loadSequence
   if (projectId === null) return
   loading.value = true
   try {
-    const [nextCatalog, nextSubjects, nextTasks] = await Promise.all([
+    const [nextCatalog, nextTasks] = await Promise.all([
       listReferenceCategories(),
-      listReferenceSubjects(projectId),
       listReferenceTasks(projectId),
       jobsStore.fetchActiveJobs({ projectId, targetType: 'reference_generation_task' }).catch(() => []),
     ])
     nextTasks.forEach((task) => {
       knownTasks.set(task.id, task)
-      // 项目级历史列表没有原脚本信息，不能把浏览中的批次写成每项任务的原归属。
       const requestedContext =
-        requestedTaskId === task.id && requestedScriptTaskId > 0 ? requestedScriptTaskId : null
+        requestedTaskId === task.id && requestedScriptId > 0 ? requestedScriptId : null
       emit(
         'task',
         task,
@@ -905,7 +891,6 @@ const refresh = async () => {
     if (token !== loadSequence || projectId !== props.projectId) return
     catalog.value = nextCatalog
     catalogFailed.value = false
-    subjects.value = nextSubjects
     tasks.value = nextTasks
     applyLocation()
     nextTasks
@@ -920,7 +905,7 @@ const refresh = async () => {
           taskScriptContexts.has(task.id)
             ? taskScriptContexts.get(task.id)!
             : requestedTaskId === task.id
-              ? scriptTaskId
+              ? scriptId
               : null,
           jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
         ),
@@ -950,7 +935,6 @@ const selectOwner = (key: string) => {
   selectedSceneScope.value = 0
   selectedOutfitScope.value = -1
   selectedTaskId.value = currentTasks.value[0]?.id ?? null
-  bindSceneId.value = null
   return syncLocation(selectedOwner.value)
 }
 
@@ -1046,16 +1030,29 @@ const moveQuickOwner = (direction: -1 | 1) => {
 
 const openSubjectEditor = (edit = false) => {
   editorProjectId.value = props.projectId
-  const subject = edit
-    ? subjects.value.find((item) => item.id === selectedOwner.value?.subjectId)
-    : null
-  editedSubjectId.value = subject?.id ?? null
-  Object.assign(subjectForm, {
-    entity_type: subject?.entity_type ?? (category.value === 'prop' ? 'prop' : 'scene'),
-    name: subject?.name ?? '',
-    description: subject?.description ?? '',
-    negative_constraints: subject?.negative_constraints ?? '',
-  })
+  if (category.value === 'scene') {
+    const scene = edit
+      ? props.scenes.find((item) => item.id === selectedOwner.value?.sceneId)
+      : null
+    editedSubjectId.value = scene?.id ?? null
+    Object.assign(subjectForm, {
+      entity_type: 'scene',
+      name: scene?.name ?? '',
+      description: scene?.environment_details ?? '',
+      negative_constraints: scene?.negative_constraints ?? '',
+    })
+  } else {
+    const prop = edit
+      ? props.propsList.find((item) => item.id === selectedOwner.value?.propId)
+      : null
+    editedSubjectId.value = prop?.id ?? null
+    Object.assign(subjectForm, {
+      entity_type: 'prop',
+      name: prop?.name ?? '',
+      description: prop?.description ?? '',
+      negative_constraints: prop?.negative_constraints ?? '',
+    })
+  }
   subjectDialog.value = true
 }
 
@@ -1064,22 +1061,42 @@ const saveSubject = async () => {
   if (projectId === null || !subjectForm.name.trim() || saving.value) return
   saving.value = true
   try {
-    const result =
-      editedSubjectId.value === null
-        ? await createReferenceSubject(projectId, {
-            ...subjectForm,
-            name: subjectForm.name.trim(),
-          })
-        : await updateReferenceSubject(editedSubjectId.value, {
-            name: subjectForm.name.trim(),
-            description: subjectForm.description,
-            negative_constraints: subjectForm.negative_constraints,
-          })
+    let createdId: number
+    if (subjectForm.entity_type === 'scene') {
+      const result =
+        editedSubjectId.value === null
+          ? await createProjectScene(projectId, {
+              name: subjectForm.name.trim(),
+              environment_details: subjectForm.description,
+              negative_constraints: subjectForm.negative_constraints,
+            })
+          : await updateProjectScene(editedSubjectId.value, {
+              name: subjectForm.name.trim(),
+              environment_details: subjectForm.description,
+              negative_constraints: subjectForm.negative_constraints,
+            })
+      createdId = result.id
+    } else {
+      const result =
+        editedSubjectId.value === null
+          ? await createProjectProp(projectId, {
+              name: subjectForm.name.trim(),
+              description: subjectForm.description,
+              negative_constraints: subjectForm.negative_constraints,
+            })
+          : await updateProjectProp(editedSubjectId.value, {
+              name: subjectForm.name.trim(),
+              description: subjectForm.description,
+              negative_constraints: subjectForm.negative_constraints,
+            })
+      createdId = result.id
+    }
     subjectDialog.value = false
     if (projectId === props.projectId) {
+      emit('changed')
       await refresh()
-      category.value = result.entity_type
-      selectOwner(`${result.entity_type}:${result.id}`)
+      category.value = subjectForm.entity_type
+      selectOwner(`${subjectForm.entity_type}:${createdId}`)
     }
     ElMessage.success(t('referenceLibrary.saved'))
   } catch (error) {
@@ -1115,7 +1132,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
   editorCurrentOutfitIds.value = [
     ...new Set(
       (props.currentCharacters || [])
-        .filter((character) => character.outline_character_id === owner.characterId)
+        .filter((character) => character.character_id === owner.characterId)
         .map((character) => character.outfit_variant_id)
         .filter(
           (value): value is number =>
@@ -1123,7 +1140,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
             editorOutfits.value.some(
               (outfit) =>
                 outfit.id === value &&
-                outfit.outline_character_id === owner.characterId &&
+                outfit.character_id === owner.characterId &&
                 outfit.status !== 'archived',
             ),
         ),
@@ -1139,7 +1156,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
     editorOutfits.value.some(
       (outfit) =>
         outfit.id === requested &&
-        outfit.outline_character_id === owner.characterId &&
+        outfit.character_id === owner.characterId &&
         outfit.status !== 'archived',
     )
   ) {
@@ -1176,8 +1193,9 @@ const saveUpload = async () => {
       form.append('entity_type', owner.category)
       form.append('role', selection.role)
       form.append('approve', 'false')
-      if (owner.characterId) form.append('entity_id', String(owner.characterId))
-      if (owner.subjectId) form.append('reference_subject_id', String(owner.subjectId))
+      if (owner.characterId) form.append('character_id', String(owner.characterId))
+      if (owner.sceneId) form.append('scene_id', String(owner.sceneId))
+      if (owner.propId) form.append('prop_id', String(owner.propId))
       if (selection.outfit_variant_id && selection.role !== 'identity_face') {
         form.append('outfit_variant_id', String(selection.outfit_variant_id))
       }
@@ -1219,8 +1237,9 @@ const requestPayload = (): ReferenceRequest | null => {
   if (!editorOwner.value || generateForm.tool_preset_id === null) return null
   return {
     entity_type: editorOwner.value.category,
-    entity_id: editorOwner.value.category === 'scene' ? null : editorOwner.value.characterId,
-    reference_subject_id: editorOwner.value.subjectId,
+    character_id: editorOwner.value.characterId,
+    scene_id: editorOwner.value.sceneId,
+    prop_id: editorOwner.value.propId,
     outfit_variant_id: generateForm.outfit_variant_id ?? null,
     tool_preset_id: generateForm.tool_preset_id,
     roles: [...generateForm.roles],
@@ -1308,7 +1327,7 @@ const openGenerator = (role: ReferenceRole) => {
   if (!selectedOwner.value) return
   editorProjectId.value = props.projectId
   editorOwner.value = { ...selectedOwner.value }
-  inputContextScriptTaskId.value = props.scriptTaskId
+  inputContextScriptId.value = props.scriptId
   editorAssets.value = [...props.assets]
   editorOutfits.value = [...props.outfits]
   editorTools.value = [...props.tools]
@@ -1376,14 +1395,13 @@ const submitGeneration = async () => {
       ),
     })
     jobsStore.upsertJob(job)
-    receiveTask(task, inputContextScriptTaskId.value)
+    receiveTask(task, inputContextScriptId.value)
     if (projectId === props.projectId && selectedOwner.value?.key === submittedOwner?.key) {
-      if (task.entity_type === 'scene') selectedSceneScope.value = task.entity_id ?? 0
       selectedTaskId.value = task.id
       syncLocation(selectedOwner.value, task.id)
     }
     if (['pending', 'running'].includes(task.status)) {
-      watchTask(task, inputContextScriptTaskId.value, job)
+      watchTask(task, inputContextScriptId.value, job)
     }
     generateDialog.value = false
     ElMessage.success(t('referenceLibrary.taskSubmitted'))
@@ -1396,27 +1414,25 @@ const submitGeneration = async () => {
 
 const openBatchGenerator = () => {
   if (props.projectId === null || catalogFailed.value || loading.value) return
-  // 弹窗使用打开时的项目和设定快照，切换项目不能把已选主体提交到另一项目。
   batchContext.value = JSON.parse(
     JSON.stringify({
       projectId: props.projectId,
-      scriptTaskId: props.scriptTaskId,
+      scriptId: props.scriptId,
       characters: props.characters,
-      subjects: subjects.value,
+      scenes: props.scenes,
+      propsList: props.propsList,
       catalog: catalog.value,
       tools: props.tools,
       assets: props.assets,
       outfits: props.outfits,
       currentCharacters: props.currentCharacters || [],
-      scenes: props.scenes,
-      sceneVersions: props.sceneVersions || [],
       taskUpdates: [],
     }),
   )
 }
 
 const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJob[] = []) => {
-  const scriptTaskId = batchContext.value?.scriptTaskId ?? null
+  const scriptId = batchContext.value?.scriptId ?? null
   if (createdJobs.length > 0) jobsStore.upsertJobs(createdJobs)
   const jobByTaskId = new Map(createdJobs.map((job) => [job.target_id, job]))
   if (batchContext.value) {
@@ -1430,22 +1446,23 @@ const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJo
     ]
   }
   for (const task of createdTasks) {
-    receiveTask(task, scriptTaskId)
+    receiveTask(task, scriptId)
     if (['pending', 'running'].includes(task.status)) {
       watchTask(
         task,
-        scriptTaskId,
+        scriptId,
         jobByTaskId.get(task.id) ?? jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
       )
     }
   }
-  // 保持当前人物和造型；新批次只生成其它造型时，不把当前范围定位到不相符的任务。
   const ownerTasks = createdTasks.filter(
     (task) =>
       task.entity_type === selectedOwner.value?.category &&
       (task.entity_type === 'character'
-        ? task.entity_id === selectedOwner.value?.characterId
-        : task.reference_subject_id === selectedOwner.value?.subjectId),
+        ? task.character_id === selectedOwner.value?.characterId
+        : task.entity_type === 'scene'
+          ? task.scene_id === selectedOwner.value?.sceneId
+          : task.prop_id === selectedOwner.value?.propId),
   )
   const current =
     ownerTasks.find(
@@ -1462,7 +1479,6 @@ const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJo
         taskRoles(task).some((role) => matchesOutfitScope(role, task.outfit_variant_id)),
     )
   if (current?.project_id === props.projectId) {
-    if (current.entity_type === 'scene') selectedSceneScope.value = current.entity_id ?? 0
     selectedTaskId.value = current.id
     syncLocation(selectedOwner.value, current.id)
   }
@@ -1587,7 +1603,7 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
   const context = {
     session: quickSession,
     projectId: props.projectId,
-    scriptTaskId: props.scriptTaskId,
+    scriptId: props.scriptId,
     category: category.value,
     ownerKey: selectedOwnerKey.value,
     scope: selectedSceneScope.value,
@@ -1599,7 +1615,7 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
     quickDialog.value &&
     quickSession === context.session &&
     props.projectId === context.projectId &&
-    props.scriptTaskId === context.scriptTaskId
+    props.scriptId === context.scriptId
   const selectionActive = () =>
     sessionActive() &&
     category.value === context.category &&
@@ -1638,29 +1654,18 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
 
 const taskAction = (task: ReferenceTask, resume: boolean) =>
   runAction(`task-${task.id}`, async () => {
-    const scriptTaskId = taskScriptContexts.get(task.id) ?? props.scriptTaskId
+    const scriptId = taskScriptContexts.get(task.id) ?? props.scriptId
     if (resume) {
       const { job, task: updated } = await continueReferenceTask(task.id)
       jobsStore.upsertJob(job)
-      receiveTask(updated, scriptTaskId)
-      watchTask(updated, scriptTaskId, job)
+      receiveTask(updated, scriptId)
+      watchTask(updated, scriptId, job)
       return
     }
     await referenceWatchers.suspend(task.id)
     const updated = await getReferenceTask(task.id)
-    receiveTask(updated, scriptTaskId)
+    receiveTask(updated, scriptId)
   })
-
-const bindScene = () => {
-  const subjectId = selectedOwner.value?.subjectId
-  const sceneId = bindSceneId.value
-  if (!subjectId || !sceneId) return
-  return runAction(`bind-${sceneId}`, async () => {
-    await bindSceneReferenceSubject(sceneId, subjectId)
-    emit('bound', sceneId, subjectId)
-    ElMessage.success(t('referenceLibrary.bound'))
-  })
-}
 
 watch(
   () => props.projectId,
@@ -1668,13 +1673,10 @@ watch(
     resetQuickPicker()
     approvedAssets.value = {}
     downstreamStaleNotice.value = false
-    bindSceneId.value = null
     focusRefreshThrottle.reset()
     loadSequence += 1
-    // 已打开的批量弹窗仍属于原项目，只保留其生成订阅，其余列表订阅随项目切换释放。
     const batchIds = new Set(batchContext.value?.taskUpdates.map((task) => task.id) || [])
     referenceWatchers.stopAll(batchIds)
-    subjects.value = []
     tasks.value = []
     selectedOwnerKey.value = null
     selectedTaskId.value = null
@@ -1683,11 +1685,10 @@ watch(
   { immediate: true },
 )
 watch(
-  () => props.scriptTaskId,
+  () => props.scriptId,
   () => {
     resetQuickPicker()
     downstreamStaleNotice.value = false
-    bindSceneId.value = null
   },
 )
 watch(
@@ -1706,6 +1707,7 @@ watch(
 )
 watch(() => props.characters, applyLocation)
 watch(() => props.scenes, applyLocation)
+watch(() => props.propsList, applyLocation)
 watch(
   () => route.query,
   () => {
@@ -1915,22 +1917,6 @@ onBeforeUnmount(() => {
         </span>
       </p>
 
-      <div v-if="category === 'scene' && scenes.length" class="scene-binding">
-        <span>
-          {{ t('referenceLibrary.boundScenes') }}{{ colonSeparator }}{{ boundScenes.map((scene) => scene.name).join(listSeparator) || t('referenceLibrary.notBound') }}
-        </span>
-        <el-select
-          v-model="bindSceneId"
-          :placeholder="t('referenceLibrary.selectScriptScene')"
-          :aria-label="t('referenceLibrary.selectScriptScene')"
-        >
-          <el-option v-for="scene in scenes" :key="scene.id" :value="scene.id" :label="scene.name" />
-        </el-select>
-        <el-button :disabled="bindSceneId === null" @click="bindScene">
-          {{ t('referenceLibrary.bind') }}
-        </el-button>
-      </div>
-
       <!-- 4 视角（或场景/道具）槽位卡片：直接内嵌已确认参考图缩略图 -->
       <div class="role-grid">
         <article v-for="role in activeCategoryRoles" :key="role" class="role-card">
@@ -2135,26 +2121,6 @@ onBeforeUnmount(() => {
         </template>
       </section>
     </template>
-
-    <el-collapse v-if="historicalAssets.length" class="historical-materials">
-      <el-collapse-item :title="t('referenceLibrary.historical')" name="historical">
-        <div class="image-grid">
-          <article v-for="asset in historicalAssets" :key="asset.id" class="asset-card">
-            <el-image
-              v-if="assetImageUrl(asset)"
-              :src="assetImageUrl(asset)!"
-              :preview-src-list="[assetImageUrl(asset)!]"
-              :alt="assetLabel(asset)"
-              fit="contain"
-              lazy
-              preview-teleported
-            />
-            <strong class="tabular">{{ roleLabel(asset.role) }} · v{{ asset.version }}</strong>
-            <el-tag>{{ t(`visualSettings.status.${asset.status}`) }}</el-tag>
-          </article>
-        </div>
-      </el-collapse-item>
-    </el-collapse>
 
     <ReferenceQuickPicker
       v-if="quickDialog"

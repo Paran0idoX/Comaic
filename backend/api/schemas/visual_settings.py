@@ -1,3 +1,7 @@
+"""画面设定（项目级场景、物品、服装造型版本与强类型参考原图）API Schema。"""
+
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Any, Literal
 
@@ -6,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from backend.models.enums import (
     ApprovalStatus,
     CharacterVisualType,
+    EntitySource,
     VisualAssetRole,
     VisualEntityType,
 )
@@ -19,10 +24,105 @@ class CharacterVisualTypeResponse(UpdateCharacterVisualTypeRequest):
     id: int
 
 
-class OutfitVariantRequest(BaseModel):
-    outline_character_id: int = Field(gt=0)
-    key: str
+class ApprovalRequest(BaseModel):
+    status: Literal[
+        ApprovalStatus.DRAFT, ApprovalStatus.APPROVED, ApprovalStatus.ARCHIVED
+    ]
+
+
+# ------------------------------------------------------------------
+# ProjectScene
+# ------------------------------------------------------------------
+
+
+class ProjectSceneCreateRequest(BaseModel):
+    scene_key: str | None = Field(default=None, max_length=120)
+    name: str = Field(min_length=1, max_length=255)
+    location_type: str = Field(default="", max_length=120)
+    environment_details: str = ""
+    color_palette: str = Field(default="", max_length=255)
+    landmarks: list[Any] = Field(default_factory=list)
+    spatial_relations: dict[str, Any] = Field(default_factory=dict)
+    camera_presets: list[Any] = Field(default_factory=list)
+    negative_constraints: str = ""
+    status: Literal[
+        ApprovalStatus.DRAFT, ApprovalStatus.APPROVED, ApprovalStatus.ARCHIVED
+    ] = ApprovalStatus.DRAFT
+
+
+class ProjectSceneUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    location_type: str | None = Field(default=None, max_length=120)
+    environment_details: str | None = None
+    color_palette: str | None = Field(default=None, max_length=255)
+    landmarks: list[Any] | None = None
+    spatial_relations: dict[str, Any] | None = None
+    camera_presets: list[Any] | None = None
+    negative_constraints: str | None = None
+
+
+class ProjectSceneResponse(BaseModel):
+    id: int
+    project_id: int
+    scene_key: str
     name: str
+    location_type: str
+    environment_details: str
+    color_palette: str
+    landmarks: list[Any]
+    spatial_relations: dict[str, Any]
+    camera_presets: list[Any]
+    negative_constraints: str
+    source: EntitySource
+    status: ApprovalStatus
+    approved_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ------------------------------------------------------------------
+# ProjectProp
+# ------------------------------------------------------------------
+
+
+class ProjectPropCreateRequest(BaseModel):
+    prop_key: str | None = Field(default=None, max_length=120)
+    name: str = Field(min_length=1, max_length=255)
+    description: str = ""
+    negative_constraints: str = ""
+    status: Literal[
+        ApprovalStatus.DRAFT, ApprovalStatus.APPROVED, ApprovalStatus.ARCHIVED
+    ] = ApprovalStatus.DRAFT
+
+
+class ProjectPropUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = None
+    negative_constraints: str | None = None
+
+
+class ProjectPropResponse(BaseModel):
+    id: int
+    project_id: int
+    prop_key: str
+    name: str
+    description: str
+    negative_constraints: str
+    status: ApprovalStatus
+    approved_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ------------------------------------------------------------------
+# OutfitVariant
+# ------------------------------------------------------------------
+
+
+class OutfitVariantRequest(BaseModel):
+    character_id: int = Field(gt=0)
+    key: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=255)
     garment_components: list[Any] = Field(default_factory=list)
     layer_order: list[Any] = Field(default_factory=list)
     colors: list[Any] = Field(default_factory=list)
@@ -31,6 +131,18 @@ class OutfitVariantRequest(BaseModel):
     accessories: list[Any] = Field(default_factory=list)
     trigger_tokens: list[Any] = Field(default_factory=list)
     negative_constraints: str = ""
+
+
+class OutfitApplicationTarget(BaseModel):
+    """显式保留编辑入口与原绑定，避免编辑期间覆盖另一分段或新选择。"""
+
+    section_character_id: int = Field(gt=0)
+    script_id: int = Field(gt=0)
+    expected_outfit_variant_id: int | None = Field(default=None, gt=0)
+
+
+class OutfitVariantCreateRequest(OutfitVariantRequest):
+    apply_to: OutfitApplicationTarget | None = None
 
 
 class OutfitVariantResponse(OutfitVariantRequest):
@@ -43,108 +155,54 @@ class OutfitVariantResponse(OutfitVariantRequest):
     updated_at: datetime
 
 
-class OutfitApplicationTarget(BaseModel):
-    """显式保留编辑入口和原绑定，避免编辑期间覆盖另一分段或新选择。"""
-
-    script_character_id: int = Field(gt=0)
-    script_task_id: int = Field(gt=0)
-    expected_outfit_variant_id: int | None = Field(gt=0)
+class AssignOutfitRequest(BaseModel):
+    outfit_variant_id: int | None = Field(default=None, gt=0)
 
 
-class OutfitVariantCreateRequest(OutfitVariantRequest):
-    apply_to: OutfitApplicationTarget | None = None
-
-
-class SceneVisualVersionRequest(BaseModel):
-    script_scene_id: int = Field(gt=0)
-    landmarks: list[Any] = Field(default_factory=list)
-    spatial_relations: dict[str, Any] = Field(default_factory=dict)
-    camera_presets: list[Any] = Field(default_factory=list)
-    object_states: dict[str, Any] = Field(default_factory=dict)
-    color_palette: list[Any] = Field(default_factory=list)
-    lighting_state: dict[str, Any] = Field(default_factory=dict)
-
-
-class SceneVisualVersionResponse(SceneVisualVersionRequest):
-    id: int
-    project_id: int
-    version: int
-    status: ApprovalStatus
-    approved_at: datetime | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class SceneApplicationTarget(BaseModel):
-    script_task_id: int = Field(gt=0)
-    expected_visual_version_id: int | None = Field(gt=0)
-
-
-class SceneVisualVersionCreateRequest(SceneVisualVersionRequest):
-    apply_to: SceneApplicationTarget | None = None
-
-
-class ApprovalRequest(BaseModel):
-    status: Literal[ApprovalStatus.DRAFT, ApprovalStatus.APPROVED, ApprovalStatus.ARCHIVED]
-
-
-class VisualAssetLocatorRequest(BaseModel):
-    entity_type: VisualEntityType
-    entity_id: int | None = Field(default=None, gt=0)
-    entity_key: str | None = None
-    role: VisualAssetRole
-    renderer_locator: str
-    sha256: str | None = None
-    approve: bool = False
-
-    @model_validator(mode="after")
-    def validate_owner(self):
-        if self.entity_id is None and not (self.entity_key or "").strip():
-            raise ValueError("entity_id or entity_key is required")
-        return self
+# ------------------------------------------------------------------
+# VisualAsset
+# ------------------------------------------------------------------
 
 
 class PromoteImageRequest(BaseModel):
     entity_type: VisualEntityType
-    entity_id: int | None = Field(default=None, gt=0)
-    entity_key: str | None = None
+    character_id: int | None = Field(default=None, gt=0)
+    scene_id: int | None = Field(default=None, gt=0)
+    prop_id: int | None = Field(default=None, gt=0)
+    outfit_variant_id: int | None = Field(default=None, gt=0)
     role: VisualAssetRole
     approve: bool = False
-    reference_subject_id: int | None = Field(default=None, gt=0)
-    outfit_variant_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def validate_owner(self):
+        owners = [self.character_id, self.scene_id, self.prop_id]
+        if sum(item is not None for item in owners) != 1:
+            raise ValueError(
+                "Exactly one of character_id, scene_id, or prop_id is required."
+            )
+        return self
 
 
 class VisualAssetResponse(BaseModel):
     id: int
     project_id: int
     entity_type: VisualEntityType
-    entity_id: int | None
-    entity_key: str | None
-    reference_subject_id: int | None = None
+    character_id: int | None = None
+    scene_id: int | None = None
+    prop_id: int | None = None
     outfit_variant_id: int | None = None
     role: VisualAssetRole
-    storage_kind: str
-    object_id: int | None
-    object_url: str | None
-    renderer_locator: str | None
+    object_id: int
+    object_url: str
     mime_type: str | None
-    sha256: str | None
+    sha256: str
     width: int | None
     height: int | None
     version: int
     status: ApprovalStatus
     source: str
     source_image_id: int | None
-    crop_metadata: dict[str, Any]
-    mask_asset_id: int | None
+    derived_from_asset_id: int | None = None
     approved_at: datetime | None
     created_at: datetime
     updated_at: datetime
-
-
-class AssignOutfitRequest(BaseModel):
-    outfit_variant_id: int | None = Field(default=None, gt=0)
-
-
-class SelectSceneVersionRequest(BaseModel):
-    scene_visual_version_id: int | None = Field(default=None, gt=0)

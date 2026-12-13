@@ -27,6 +27,7 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ComicScript,
     ConsistencyEvaluationTask,
     ConsistencyEvaluationTrack,
     ConversationSession,
@@ -36,19 +37,17 @@ from backend.models.comic import (
     ImageSpec,
     ImageSpecCompilation,
     OutfitVariant,
-    OutlineCharacter,
     OutlineVersion,
     PageShotPlan,
+    ProjectCharacter,
+    ProjectProp,
+    ProjectScene,
     ReferenceGenerationRun,
     ReferenceGenerationTask,
     ReferenceImage,
-    ReferenceSubject,
     ReferenceVisualProfile,
-    SceneVisualVersion,
-    ScriptCharacter,
-    ScriptGenerationTask,
-    ScriptScene,
     ScriptSection,
+    ScriptSectionCharacter,
     StoredObject,
     VisualAsset,
 )
@@ -61,13 +60,11 @@ from backend.models.enums import (
     ImagePromptType,
     OutlineVersionStatus,
     ReferenceProfileKind,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
+    ScriptPlanStatus,
     SeedStrategy,
     SessionPurpose,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.models.time import utc_now
@@ -377,6 +374,9 @@ def test_upload_and_unified_object_content_endpoint_headers_and_404s(
 ) -> None:
     project = ComicProject(title="Storage API Test")
     db_session.add(project)
+    db_session.flush()
+    prop = ProjectProp(project_id=project.id, prop_key="watch", name="Pocket Watch")
+    db_session.add(prop)
     db_session.commit()
 
     png = _encode_image("PNG", color=(15, 190, 95), size=(20, 20))
@@ -384,7 +384,11 @@ def test_upload_and_unified_object_content_endpoint_headers_and_404s(
         upload = client.post(
             f"/api/visual-settings/projects/{project.id}/assets/upload",
             files={"file": ("hero.png", png, "image/png")},
-            data={"entity_type": "prop", "entity_key": "watch", "role": "prop_reference"},
+            data={
+                "entity_type": "prop",
+                "prop_id": str(prop.id),
+                "role": "prop_reference",
+            },
         )
         assert upload.status_code == 201, upload.text
         body = upload.json()
@@ -403,7 +407,11 @@ def test_upload_and_unified_object_content_endpoint_headers_and_404s(
         svg_res = client.post(
             f"/api/visual-settings/projects/{project.id}/assets/upload",
             files={"file": ("evil.svg", b"<svg></svg>", "image/svg+xml")},
-            data={"entity_type": "prop", "entity_key": "watch", "role": "prop_reference"},
+            data={
+                "entity_type": "prop",
+                "prop_id": str(prop.id),
+                "role": "prop_reference",
+            },
         )
         assert svg_res.status_code == 422
         assert svg_res.json()["detail"]["code"] == "storage.invalid_image"
@@ -450,7 +458,10 @@ def test_gc_protects_referenced_and_recent_objects_and_collects_expired_orphans(
     isolated_object_store: LocalObjectStore,
 ) -> None:
     project = ComicProject(title="GC Test")
-    page = ComicPage(project=project, page_no=1)
+    script = ComicScript(project=project, title="GC Script", total_pages=1, plan_status=ScriptPlanStatus.CONFIRMED)
+    section = ScriptSection(script=script, section_no=1, page_start=1, page_end=1)
+    page = ComicPage(project=project, script=script, section=section, page_no=1)
+    prop = ProjectProp(project=project, prop_key="k", name="Prop K")
     tool = ImageGenerationToolPreset(
         name="GC Tool",
         provider=ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
@@ -458,7 +469,7 @@ def test_gc_protects_referenced_and_recent_objects_and_collects_expired_orphans(
         api_base_url="https://api.invalid",
         model="m",
     )
-    db_session.add_all([project, page, tool])
+    db_session.add_all([project, script, section, page, prop, tool])
     db_session.flush()
 
     ingest = ImageIngestService(db_session, isolated_object_store)
@@ -473,10 +484,10 @@ def test_gc_protects_referenced_and_recent_objects_and_collects_expired_orphans(
         VisualAsset(
             project_id=project.id,
             entity_type=VisualEntityType.PROP,
-            entity_key="k",
+            prop_id=prop.id,
             role=VisualAssetRole.PROP_REFERENCE,
-            storage_kind=VisualAssetStorageKind.LOCAL_FILE,
             object_id=img_asset.stored_object.id,
+            sha256=img_asset.sha256,
             status=ApprovalStatus.DRAFT,
             source=VisualAssetSource.UPLOAD,
         )
@@ -484,6 +495,7 @@ def test_gc_protects_referenced_and_recent_objects_and_collects_expired_orphans(
     ref_task = ReferenceGenerationTask(
         project_id=project.id,
         entity_type=VisualEntityType.PROP,
+        prop_id=prop.id,
         tool_preset_id=tool.id,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
@@ -562,6 +574,9 @@ def test_gc_protects_concurrently_referenced_object_without_deleting_blob(tmp_pa
             project = ComicProject(title="GC Race Project")
             setup_session.add(project)
             setup_session.flush()
+            prop = ProjectProp(project_id=project.id, prop_key="concurrent-prop", name="Concurrent Prop")
+            setup_session.add(prop)
+            setup_session.flush()
             ingest = ImageIngestService(setup_session, store)
             orphan_1 = ingest.ingest(_encode_image("PNG", color=(11, 11, 11)))
             orphan_2 = ingest.ingest(_encode_image("PNG", color=(22, 22, 22)))
@@ -570,8 +585,9 @@ def test_gc_protects_concurrently_referenced_object_without_deleting_blob(tmp_pa
             orphan_2.stored_object.created_at = old_ts
             setup_session.commit()
             project_id = project.id
+            prop_id = prop.id
             id1, key1 = orphan_1.stored_object.id, orphan_1.stored_object.key
-            id2, key2 = orphan_2.stored_object.id, orphan_2.stored_object.key
+            id2, key2, sha2 = orphan_2.stored_object.id, orphan_2.stored_object.key, orphan_2.sha256
 
         # 模拟 GC 扫描完引用后、删除 id2 前，另一个并发会话重新复用 id2 挂接 VisualAsset。
         import backend.storage.gc as gc_module
@@ -585,10 +601,10 @@ def test_gc_protects_concurrently_referenced_object_without_deleting_blob(tmp_pa
                     VisualAsset(
                         project_id=project_id,
                         entity_type=VisualEntityType.PROP,
-                        entity_key="concurrent-prop",
+                        prop_id=prop_id,
                         role=VisualAssetRole.PROP_REFERENCE,
-                        storage_kind=VisualAssetStorageKind.LOCAL_FILE,
                         object_id=id2,
+                        sha256=sha2,
                         status=ApprovalStatus.APPROVED,
                         source=VisualAssetSource.UPLOAD,
                     )
@@ -628,17 +644,17 @@ def test_project_delete_cascades_cleanly_under_foreign_keys_on(
     project = ComicProject(title="Cascade Test")
     conv = ConversationSession(project=project, thread_id="cascade-thread", purpose=SessionPurpose.OUTLINE)
     outline = OutlineVersion(project=project, session=conv, version_no=1, content="story", status=OutlineVersionStatus.ACTIVE)
-    char = OutlineCharacter(outline_version=outline, character_key="c1", name="Hero")
-    script_task = ScriptGenerationTask(
+    char = ProjectCharacter(project=project, character_key="c1", name="Hero", appearance="dark hair")
+    script = ComicScript(
         project=project,
         outline_version=outline,
-        status=ScriptGenerationTaskStatus.SUCCEEDED,
-        mode=ScriptGenerationMode.BATCH,
+        title="Cascade Script",
         total_pages=1,
+        plan_status=ScriptPlanStatus.CONFIRMED,
     )
-    section = ScriptSection(task=script_task, section_no=1, page_start=1, page_end=1)
-    page = ComicPage(project=project, section=section, page_no=1)
-    db_session.add_all([project, conv, outline, char, script_task, section, page])
+    section = ScriptSection(script=script, section_no=1, page_start=1, page_end=1)
+    page = ComicPage(project=project, script=script, section=section, page_no=1)
+    db_session.add_all([project, conv, outline, char, script, section, page])
     db_session.flush()
 
     ingested = ImageIngestService(db_session, isolated_object_store).ingest(_encode_image("PNG", color=(99, 88, 77)))
@@ -646,10 +662,10 @@ def test_project_delete_cascades_cleanly_under_foreign_keys_on(
     asset = VisualAsset(
         project_id=project.id,
         entity_type=VisualEntityType.CHARACTER,
-        entity_id=char.id,
+        character_id=char.id,
         role=VisualAssetRole.IDENTITY_FACE,
-        storage_kind=VisualAssetStorageKind.LOCAL_FILE,
         object_id=ingested.stored_object.id,
+        sha256=ingested.sha256,
         status=ApprovalStatus.APPROVED,
         source=VisualAssetSource.UPLOAD,
     )
@@ -665,6 +681,7 @@ def test_project_delete_cascades_cleanly_under_foreign_keys_on(
     assert db_session.scalars(select(ComicPage)).all() == []
     assert db_session.scalars(select(ComicImage)).all() == []
     assert db_session.scalars(select(VisualAsset)).all() == []
+    assert db_session.scalars(select(ProjectCharacter)).all() == []
     # StoredObject 保持 RESTRICT/留给 GC，不随项目级联误删共享内容寻址对象
     assert db_session.get(StoredObject, stored_id) is not None
 
@@ -678,7 +695,9 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     project = ComicProject(title="Full Cascade Graph")
     conv = ConversationSession(project=project, thread_id="full-cascade-thread", purpose=SessionPurpose.OUTLINE)
     outline = OutlineVersion(project=project, session=conv, version_no=1, content="story", status=OutlineVersionStatus.ACTIVE)
-    char = OutlineCharacter(outline_version=outline, character_key="c1", name="Hero")
+    char = ProjectCharacter(project=project, character_key="c1", name="Hero", appearance="dark hair")
+    scene = ProjectScene(project=project, scene_key="sc1", name="Workshop")
+    prop = ProjectProp(project=project, prop_key="p1", name="Lantern")
     tool = ImageGenerationToolPreset(
         name="Cascade Tool",
         provider=ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
@@ -686,46 +705,45 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
         api_base_url="https://api.invalid",
         model="m",
     )
-    db_session.add_all([project, conv, outline, char, tool])
+    db_session.add_all([project, conv, outline, char, scene, prop, tool])
     db_session.flush()
 
-    outfit = OutfitVariant(project_id=project.id, outline_character_id=char.id, key="o1", name="Outfit 1")
-    subject = ReferenceSubject(project_id=project.id, entity_type=VisualEntityType.SCENE, key="s1", name="Scene 1")
+    outfit = OutfitVariant(project_id=project.id, character_id=char.id, key="o1", name="Outfit 1")
     profile = ReferenceVisualProfile(
         project_id=project.id,
         kind=ReferenceProfileKind.CHARACTER,
         owner_id=char.id,
         source_hash="a" * 64,
     )
-    script_task = ScriptGenerationTask(
+    script = ComicScript(
         project=project,
         outline_version=outline,
-        status=ScriptGenerationTaskStatus.SUCCEEDED,
-        mode=ScriptGenerationMode.BATCH,
+        title="Full Cascade Script",
         total_pages=1,
+        plan_status=ScriptPlanStatus.CONFIRMED,
     )
-    db_session.add_all([outfit, subject, profile, script_task])
+    db_session.add_all([outfit, profile, script])
     db_session.flush()
 
-    section = ScriptSection(task=script_task, section_no=1, page_start=1, page_end=1)
-    scene = ScriptScene(task=script_task, scene_key="sc1", name="Workshop", reference_subject_id=subject.id)
-    comp = ImageSpecCompilation(script_task=script_task, source_hash="a" * 64)
-    db_session.add_all([section, scene, comp])
+    section = ScriptSection(script=script, section_no=1, page_start=1, page_end=1)
+    section.scenes.append(scene)
+    comp = ImageSpecCompilation(script=script, source_hash="a" * 64)
+    db_session.add_all([section, comp])
     db_session.flush()
 
-    svv = SceneVisualVersion(project_id=project.id, script_scene_id=scene.id, version=1)
-    db_session.add(svv)
-    db_session.flush()
-    scene.selected_visual_version_id = svv.id
-
-    schar = ScriptCharacter(
+    schar = ScriptSectionCharacter(
         section=section,
-        outline_character_id=char.id,
+        character_id=char.id,
         outfit_variant_id=outfit.id,
-        character_key="c1",
-        name="Hero",
     )
-    page = ComicPage(project=project, section=section, scene_id=scene.id, page_no=1)
+    page = ComicPage(
+        project=project,
+        script=script,
+        section=section,
+        planned_scene_id=scene.id,
+        scene_id=scene.id,
+        page_no=1,
+    )
     page.visual_characters.append(schar)
     db_session.add_all([schar, page])
     db_session.flush()
@@ -746,7 +764,7 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     )
     batch = GenerationTask(
         project_id=project.id,
-        script_task_id=script_task.id,
+        script_id=script.id,
         tool_preset_id=tool.id,
         task_kind=GenerationTaskKind.BATCH,
         status=GenerationTaskStatus.SUCCEEDED,
@@ -757,7 +775,7 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     page_task = GenerationTask(
         project_id=project.id,
         page_id=page.id,
-        script_task_id=script_task.id,
+        script_id=script.id,
         tool_preset_id=tool.id,
         parent_task_id=batch.id,
         task_kind=GenerationTaskKind.PAGE,
@@ -789,7 +807,7 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
 
     ev_task = ConsistencyEvaluationTask(
         batch_task_id=batch.id,
-        script_task_id=script_task.id,
+        script_id=script.id,
         source_hash="a" * 64,
         metric_version="1",
     )
@@ -799,19 +817,18 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     asset = VisualAsset(
         project_id=project.id,
         entity_type=VisualEntityType.CHARACTER,
-        entity_id=char.id,
+        character_id=char.id,
         role=VisualAssetRole.IDENTITY_FACE,
-        storage_kind=VisualAssetStorageKind.LOCAL_FILE,
         object_id=ingested.stored_object.id,
+        sha256=ingested.sha256,
         status=ApprovalStatus.APPROVED,
         source=VisualAssetSource.GENERATED_IMAGE,
         source_image_id=cimg.id,
     )
     ref_task = ReferenceGenerationTask(
         project_id=project.id,
-        outline_character_id=char.id,
         entity_type=VisualEntityType.CHARACTER,
-        entity_id=char.id,
+        character_id=char.id,
         tool_preset_id=tool.id,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
     )
@@ -842,7 +859,7 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     stored_id = ingested.stored_object.id
     tool_id = tool.id
     # 预加载全部关联关系以验证 ORM 级联与数据库 ON DELETE CASCADE 不发生冲突
-    _ = (list(project.tasks), [list(t.runs) for t in project.tasks], list(project.pages), list(project.script_tasks))
+    _ = (list(project.tasks), [list(t.runs) for t in project.tasks], list(project.pages), list(project.scripts))
     db_session.delete(project)
     db_session.commit()
 
@@ -851,7 +868,10 @@ def test_project_delete_cascades_full_graph_with_runs_evals_scenes_and_reference
     assert db_session.scalars(select(ConsistencyEvaluationTrack)).all() == []
     assert db_session.scalars(select(ReferenceGenerationTask)).all() == []
     assert db_session.scalars(select(ReferenceImage)).all() == []
-    assert db_session.scalars(select(SceneVisualVersion)).all() == []
+    assert db_session.scalars(select(ProjectScene)).all() == []
+    assert db_session.scalars(select(ProjectProp)).all() == []
+    assert db_session.scalars(select(ProjectCharacter)).all() == []
+    assert db_session.scalars(select(ComicScript)).all() == []
     assert db_session.scalars(select(VisualAsset)).all() == []
     # 全局工具配置与 StoredObject 不被项目级联误删
     assert db_session.get(ImageGenerationToolPreset, tool_id) is not None
@@ -864,7 +884,9 @@ def test_delete_tool_in_use_returns_409_and_unused_returns_204(
     reference_kind: str,
 ) -> None:
     project = ComicProject(title="Tool FK Test")
-    page = ComicPage(project=project, page_no=1)
+    script = ComicScript(project=project, title="Tool Script", total_pages=1, plan_status=ScriptPlanStatus.CONFIRMED)
+    section = ScriptSection(script=script, section_no=1, page_start=1, page_end=1)
+    page = ComicPage(project=project, script=script, section=section, page_no=1)
     used_tool = ImageGenerationToolPreset(
         name="Used Tool",
         provider=ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
@@ -879,13 +901,21 @@ def test_delete_tool_in_use_returns_409_and_unused_returns_204(
         api_base_url="https://api.invalid",
         model="m2",
     )
-    db_session.add_all([project, page, used_tool, unused_tool])
+    other_tool = ImageGenerationToolPreset(
+        name="Parent Tool",
+        provider=ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        api_base_url="https://api.invalid",
+        model="m3",
+    )
+    db_session.add_all([project, script, section, page, used_tool, unused_tool, other_tool])
     db_session.flush()
 
     if reference_kind == "generation_task":
         db_session.add(
             GenerationTask(
                 project_id=project.id,
+                script_id=script.id,
                 tool_preset_id=used_tool.id,
                 task_kind=GenerationTaskKind.BATCH,
                 status=GenerationTaskStatus.SUCCEEDED,
@@ -894,6 +924,8 @@ def test_delete_tool_in_use_returns_409_and_unused_returns_204(
     elif reference_kind == "generation_run":
         task = GenerationTask(
             project_id=project.id,
+            script_id=script.id,
+            tool_preset_id=other_tool.id,
             task_kind=GenerationTaskKind.PAGE,
             status=GenerationTaskStatus.SUCCEEDED,
         )

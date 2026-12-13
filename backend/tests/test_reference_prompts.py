@@ -35,9 +35,9 @@ def character_profile():
 def test_three_expressions_project_selected_facts_and_keep_hybrid_order(role):
     compiler = ReferencePromptCompiler()
     base = character_profile()
-    outfit_fact = fact("garment_components_json", "green coat", "A green raincoat and brown boots.", "clothing", VIEWS[1:])
+    outfit_fact = fact("garment_components", "green coat", "A green raincoat and brown boots.", "clothing", VIEWS[1:])
     outfit_fact["attribute"] = "garments"
-    watch = fact("accessories_json", "wristwatch", "A wristwatch worn on the wrist.", "wearable", VIEWS[1:])
+    watch = fact("accessories", "wristwatch", "A wristwatch worn on the wrist.", "wearable", VIEWS[1:])
     watch["attribute"] = "wristwatch"
     profiles = [base, profile("outfit", [outfit_fact, watch], owner_id=2)]
     pairs = {kind: compiler.compile(profiles=profiles, prompt_type=kind, roles=(role,))[role.value] for kind in T}
@@ -66,22 +66,21 @@ def test_three_expressions_project_selected_facts_and_keep_hybrid_order(role):
         assert "Cool eyes" not in positive
 
 
-def test_scene_specific_state_overrides_corresponding_attribute_only():
-    wall = fact("description", "brick walls", "Brick walls.", "material", ["scene_master"]); wall["attribute"] = "walls"
-    daylight = fact("description", "day", "Daylight.", "lighting", ["scene_master"]); daylight["attribute"] = "lighting"
-    night = fact("lighting_state_json", "night", "Warm lamps at night.", "lighting", ["scene_master"]); night["attribute"] = "lighting"
+def test_scene_compiles_fixed_details_and_exclusions_across_expressions():
+    wall = fact("environment_details", "brick walls", "Brick walls.", "material", ["scene_master"]); wall["attribute"] = "walls"
+    layout = fact("landmarks", "iron arch", "An iron arch framing the platform.", "layout", ["scene_master"]); layout["attribute"] = "arch"
     absent = fact("negative_constraints", "no screens", "Modern screens.", "environment", ["scene_master"], "forbidden")
-    profiles = [profile("scene_subject", [wall, daylight, absent]), profile("scene_version", [night], owner_id=2)]
+    profiles = [profile("scene", [wall, layout, absent], human=False)]
     for expression in T:
         result = ReferencePromptCompiler().compile(profiles=profiles, prompt_type=expression, roles=(R.SCENE_MASTER,))["scene_master"]
-        assert "Brick walls" in result["positive"] and "Warm lamps at night" in result["positive"]
-        assert "Daylight" not in result["positive"] and "Modern screens" not in result["positive"]
+        assert "Brick walls" in result["positive"] and "iron arch" in result["positive"]
+        assert "Modern screens" not in result["positive"]
         assert "Modern screens" in result["negative"]
 
 
 def test_single_prop_preserves_exterior_and_does_not_invent_internal_contents():
     exterior = fact("description", "closed bronze case", "A closed bronze watch case.", "shape", ["prop_reference"])
-    p = profile("prop_subject", [exterior])
+    p = profile("prop", [exterior], human=False)
     result = ReferencePromptCompiler().compile(profiles=[p], prompt_type=T.HYBRID, roles=(R.PROP_REFERENCE,))["prop_reference"]
     assert "closed bronze watch case" in result["positive"] and "one object" in result["positive"]
     assert "gears" not in result["positive"] and "people" not in result["positive"]
@@ -198,7 +197,7 @@ def test_visual_schema_does_not_offer_historical_asset_roles(view):
 def test_outfit_positive_override_preserves_same_attribute_negative_constraint():
     base_coat = fact("default_clothing", "blue coat", "A blue coat.", "clothing", VIEWS[1:])
     absent = fact("negative_constraints", "no torn coat", "A torn coat.", "clothing", VIEWS[1:], "forbidden")
-    replacement = fact("garment_components_json", "green coat", "A green coat.", "clothing", VIEWS[1:])
+    replacement = fact("garment_components", "green coat", "A green coat.", "clothing", VIEWS[1:])
     for item in (base_coat, absent, replacement): item["attribute"] = "torso_garment"
     pair = ReferencePromptCompiler().compile(profiles=[profile("character", [base_coat, absent]),
         profile("outfit", [replacement], owner_id=2)], prompt_type=T.NATURAL_LANGUAGE,

@@ -6,9 +6,9 @@ import { useI18n } from 'vue-i18n'
 import type {
   PageCharacterBinding,
   SceneConditions,
-  ScriptCharacter,
   ScriptPage,
-  ScriptScene,
+  ScriptSectionCharacter,
+  ScriptSectionSceneItem,
 } from '@/api/scripts'
 import ScriptReviewAnnotationBlock from '@/components/scripts/ScriptReviewAnnotationBlock.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
@@ -19,9 +19,9 @@ const props = withDefaults(
     visible: boolean
     page: ScriptPage | null
     characterBindings: PageCharacterBinding[]
-    characterDetails: ScriptCharacter[]
+    characterDetails: ScriptSectionCharacter[]
     sceneName: string
-    sceneDetails?: ScriptScene | null
+    sceneDetails?: ScriptSectionSceneItem | null
     conditions: SceneConditions
     canEdit: boolean
     reviewStatusLabel: string
@@ -86,7 +86,7 @@ const detailFieldValue = (value: unknown) =>
   typeof value === 'string' && value.trim() ? value : t('scripts.bindings.unspecified')
 
 const characterDetailById = computed(() => {
-  const map = new Map<number, ScriptCharacter>()
+  const map = new Map<number, ScriptSectionCharacter>()
   for (const item of props.characterDetails) {
     map.set(item.id, item)
   }
@@ -166,12 +166,12 @@ const blockedAnnotations = computed(() =>
           <template v-if="characterDetailById.get(binding.id)">
             <h4>{{ t('scripts.bindings.identity') }}</h4>
             <dl
-              v-if="characterDetailById.get(binding.id)?.outline_character"
+              v-if="characterDetailById.get(binding.id)?.baseline_character"
               class="script-detail__fields"
             >
               <div v-for="field in baselineFields" :key="field">
                 <dt>{{ t(`scripts.bindings.attributes.${field}`) }}</dt>
-                <dd>{{ detailFieldValue(characterDetailById.get(binding.id)?.outline_character?.[field]) }}</dd>
+                <dd>{{ detailFieldValue(characterDetailById.get(binding.id)?.baseline_character?.[field]) }}</dd>
               </div>
             </dl>
             <p v-else>{{ t('scripts.bindings.unbound') }}</p>

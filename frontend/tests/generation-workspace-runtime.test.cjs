@@ -31,21 +31,30 @@ const harness = (kind = 'image', query = {}) => {
     setItem: (key, value) => local.set(key, value),
     removeItem: (key) => local.delete(key),
   }
-  const route = vue.reactive({ path: kind === 'image' ? '/image-generation' : '/image-specs', query: { project_id: '1', script_task_id: '11', ...query } })
+  const route = vue.reactive({ path: kind === 'image' ? '/image-generation' : '/image-specs', query: { project_id: '1', script_id: '11', ...query } })
   const selectedProjectId = vue.ref(1)
   const projects = vue.ref([])
   const loadingProjects = vue.ref(false)
-  const projectContext = { selectedProjectId, projects, loadingProjects, refreshProjects: async () => { projects.value = [{ id: 1, title: '甲' }, { id: 2, title: '乙' }] } }
+  const lastScriptByProject = new Map()
+  const projectContext = {
+    selectedProjectId,
+    projects,
+    loadingProjects,
+    refreshProjects: async () => { projects.value = [{ id: 1, title: '甲' }, { id: 2, title: '乙' }] },
+    getLastScriptId: (projectId) => lastScriptByProject.get(projectId) ?? null,
+    setLastScriptId: (projectId, scriptId) => { if (projectId != null && scriptId != null) lastScriptByProject.set(projectId, scriptId) },
+    clearLastScriptId: (projectId) => { if (projectId != null) lastScriptByProject.delete(projectId) },
+  }
   const activities = new Map()
   const notifications = []
   const translations = {}
   const suspended = []
   const suspendedJobs = []
   const lifecycle = {}
-  const tasks = [11, 12, 21].map((id) => ({ id, project_id: id < 20 ? 1 : 2, total_pages: 1, status: 'succeeded', mode: 'batch' }))
-  const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_task_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
-  const page = (taskId) => ({ page_id: taskId * 10, page_no: 1, images: [], selected_image_id: null, latest_spec_id: taskId, spec_warnings: [], positive_prompt: '页面', completed_candidates: 0 })
-  const compilation = (taskId, id = taskId * 10 + 1) => ({ id, task_id: taskId, status: 'succeeded', total_pages: 1, completed_pages: 1, total_specs: 3, completed_specs: 3, failed_pages: [], source_hash: 'hash', updated_at: '2026-10-01T00:00:00Z' })
+  const tasks = [11, 12, 21].map((id) => ({ id, project_id: id < 20 ? 1 : 2, title: `剧本 ${id}`, total_pages: 1, plan_status: 'confirmed' }))
+  const batches = [111, 121, 211].map((id) => ({ id, project_id: id < 200 ? 1 : 2, script_id: Math.floor(id / 10), tool_preset_id: 1, status: 'succeeded', candidate_count: 1, seed_strategy: 'per_page', updated_at: '2026-10-01T00:00:00Z' }))
+  const page = (taskId) => ({ page_id: taskId * 10, page_no: 1, images: [], selected_image_id: null, latest_spec_id: taskId, spec_source: 'compiled', spec_warnings: [], positive_prompt: '页面', completed_candidates: 0 })
+  const compilation = (taskId, id = taskId * 10 + 1) => ({ id, script_id: taskId, status: 'succeeded', total_pages: 1, completed_pages: 1, total_specs: 3, completed_specs: 3, failed_pages: [], source_hash: 'hash', updated_at: '2026-10-01T00:00:00Z' })
   const presets = [
     { id: 1, name: '规划规则', kind: 'shot_planner_system_prompt', is_default: true },
     { id: 2, name: '排除内容', kind: 'negative_prompt', is_default: true },
@@ -132,22 +141,22 @@ const harness = (kind = 'image', query = {}) => {
   })
   const imageApi = {
     listImageGenerationTools: async () => [{ id: 1, name: '模拟工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, bindings: { schema_version: 1, bindings: [{ source: 'render.seed', node_id: '1', input_name: 'seed' }] } }],
-    listGenerationBatches: async (taskId) => batches.filter((item) => item.script_task_id === taskId).map((item) => ({ ...item })),
+    listGenerationBatches: async (scriptId) => batches.filter((item) => item.script_id === scriptId).map((item) => ({ ...item })),
     getGenerationBatch: async (batchId) => {
       const found = batches.find((item) => item.id === batchId)
       if (!found) throw new Error(`Batch ${batchId} not found`)
       return { ...found }
     },
-    listImageGenerationPages: async (taskId) => pendingPages?.taskId === taskId ? pendingPages.promise : [page(taskId)],
-    generateImagesForTask: async (taskId, payload) => {
-      generated.push({ taskId, payload })
-      const taskInfo = tasks.find((item) => item.id === taskId)
+    listImageGenerationPages: async (scriptId) => pendingPages?.taskId === scriptId ? pendingPages.promise : [page(scriptId)],
+    generateImagesForScript: async (scriptId, payload) => {
+      generated.push({ scriptId, taskId: scriptId, payload })
+      const taskInfo = tasks.find((item) => item.id === scriptId)
       const batchId = nextBatchId++
       const batch = {
         id: batchId,
         project_id: taskInfo?.project_id ?? 1,
         page_id: null,
-        script_task_id: taskId,
+        script_id: scriptId,
         tool_preset_id: payload.tool_preset_id,
         parent_task_id: null,
         task_kind: 'batch',
@@ -169,14 +178,14 @@ const harness = (kind = 'image', query = {}) => {
     },
     generateImagesForPage: async (pageId, payload) => {
       generated.push({ pageId, payload })
-      const scriptTaskId = Math.floor(pageId / 10)
-      const taskInfo = tasks.find((item) => item.id === scriptTaskId)
+      const scriptId = Math.floor(pageId / 10)
+      const taskInfo = tasks.find((item) => item.id === scriptId)
       const batchId = nextBatchId++
       const batch = {
         id: batchId,
         project_id: taskInfo?.project_id ?? 1,
         page_id: pageId,
-        script_task_id: scriptTaskId,
+        script_id: scriptId,
         tool_preset_id: payload.tool_preset_id,
         parent_task_id: null,
         task_kind: 'batch',
@@ -206,22 +215,56 @@ const harness = (kind = 'image', query = {}) => {
       return { job: { ...job }, task: { ...batch } }
     },
   }
+  const specEdits = []
+  const specResets = []
   const specApi = {
     listImageSpecPresets: async () => presets,
-    listImageSpecs: async (taskId) => [{ id: taskId, page_no: 1, prompt_type: 'natural_language', positive_prompt: '页面', negative_prompt: '', warnings: [] }],
-    listImageSpecCompilations: async (taskId) => compilationItems.filter((item) => item.task_id === taskId).map((item) => ({ ...item })),
+    listImageSpecs: async (scriptId) => [{ id: scriptId, page_id: scriptId * 10, page_no: 1, prompt_type: 'natural_language', source: 'compiled', spec_stale: false, stale_reasons: [], positive_prompt: '页面', negative_prompt: '', warnings: [], spec: {} }],
+    listImageSpecCompilations: async (scriptId) => compilationItems.filter((item) => item.script_id === scriptId).map((item) => ({ ...item })),
     getImageSpecCompilation: async (compilationId) => {
       const found = compilationItems.find((item) => item.id === compilationId)
       if (!found) throw new Error(`Compilation ${compilationId} not found`)
       return { ...found }
     },
-    compileImageSpecs: async (taskId, payload) => {
-      compileRequests.push({ taskId, payload })
-      const taskInfo = tasks.find((item) => item.id === taskId)
+    updateImageSpec: async (specId, payload) => {
+      specEdits.push({ specId, payload })
+      return {
+        id: specId,
+        page_id: specId * 10,
+        page_no: 1,
+        prompt_type: 'natural_language',
+        source: 'manual',
+        spec_stale: false,
+        stale_reasons: [],
+        positive_prompt: payload.positive_prompt,
+        negative_prompt: payload.negative_prompt,
+        warnings: [],
+        spec: { reference_plan: { selected_asset_ids: payload.reference_asset_ids } },
+      }
+    },
+    resetImageSpec: async (specId) => {
+      specResets.push(specId)
+      return {
+        id: specId,
+        page_id: specId * 10,
+        page_no: 1,
+        prompt_type: 'natural_language',
+        source: 'compiled',
+        spec_stale: false,
+        stale_reasons: [],
+        positive_prompt: '恢复后的编译提示词',
+        negative_prompt: '',
+        warnings: [],
+        spec: {},
+      }
+    },
+    compileImageSpecs: async (scriptId, payload) => {
+      compileRequests.push({ scriptId, taskId: scriptId, payload })
+      const taskInfo = tasks.find((item) => item.id === scriptId)
       const compId = nextCompilationId++
       const comp = {
         id: compId,
-        task_id: taskId,
+        script_id: scriptId,
         source_hash: 'hash',
         status: 'pending',
         total_pages: taskInfo?.total_pages ?? 1,
@@ -266,7 +309,8 @@ const harness = (kind = 'image', query = {}) => {
     'element-plus': { ElMessage: Object.fromEntries(['error', 'warning', 'success', 'info'].map(level => [level, message => notifications.push({ level, message })])), ElMessageBox: { confirm: async () => {} } },
     '@element-plus/icons-vue': {},
     '@/api/projects': { listProjects: async () => [{ id: 1, title: '甲' }, { id: 2, title: '乙' }] },
-    '@/api/scripts': { listProjectScriptTasks: async (projectId) => tasks.filter((item) => item.project_id === projectId) },
+    '@/api/outline': { listProjectCharacters: async () => [] },
+    '@/api/scripts': { listProjectScripts: async (projectId) => tasks.filter((item) => item.project_id === projectId) },
     '@/api/errors': { apiErrorMessage: (error, translate, fallback) => {
       const key = `backendErrors.${error?.code}`
       return error?.code && translate(key) !== key ? translate(key) : fallback
@@ -274,8 +318,8 @@ const harness = (kind = 'image', query = {}) => {
     '@/api/jobs': jobsApi,
     '@/api/imageGeneration': imageApi,
     '@/api/imageSpecs': specApi,
-    '@/api/references': {},
-    '@/api/visualSettings': {},
+    '@/api/references': { listProjectReferenceCharacters: async () => [], listReferenceCategories: async () => [] },
+    '@/api/visualSettings': { listVisualAssets: async () => [], listProjectScenes: async () => [], listProjectProps: async () => [], listOutfits: async () => [], promoteGeneratedImage: async () => ({}) },
     '@/api/consistencyEvaluation': consistencyApi,
     '@/api/settings': {
       listLLMConfigs: async () => ({
@@ -293,6 +337,7 @@ const harness = (kind = 'image', query = {}) => {
     '@/runs/imageGeneration': genRunMod,
     '@/runs/imageSpecCompile': specRunMod,
     '@/components/imageSpecs/ImageSpecConfigDrawer.vue': {},
+    '@/components/imageSpecs/ImageSpecEditorDrawer.vue': {},
     '@/components/imageSpecs/imageSpecUi': imageSpecUiMod,
     '@/components/imageGeneration/ImageGenerationAdvancedDrawer.vue': {},
     '@/components/imageGeneration/imageGenerationUi': imageGenerationUiMod,
@@ -319,7 +364,7 @@ const harness = (kind = 'image', query = {}) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 12; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, suspendedJobs, continued, generated, modeModule, compileRequests, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi, jobsApi, jobsStore, jobList, eventSources, makeJobRecord,
+  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, suspendedJobs, continued, generated, modeModule, compileRequests, specEdits, specResets, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi, jobsApi, jobsStore, jobList, eventSources, makeJobRecord,
     get stream() { return stream },
     get callbacks() { return callbacks },
     resetStream() { stream = deferred() },
@@ -460,7 +505,7 @@ test('历史出图批次深链准确选择项目、脚本和批次；同路由�
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.selectedTaskId.value, 11)
     assert.equal(h.state.selectedBatchId.value, 111)
-    h.route.query = { project_id: '2', script_task_id: '21', batch_id: '211', tab: 'results' }
+    h.route.query = { project_id: '2', script_id: '21', batch_id: '211', tab: 'results' }
     await h.flush()
     assert.equal(h.selectedProjectId.value, 2)
     assert.equal(h.state.selectedTaskId.value, 21)
@@ -486,13 +531,13 @@ test('刷新出图页面后自动发现运行中批次 Job 并重放候选图与
     assert.equal(h.eventSources[0].url, '/api/jobs/8101/events')
 
     h.eventSources[0].emitEvent('progress', {
-      stage: 'start', task_id: 111, script_task_id: 11, total: 2, batch_size: 2,
+      stage: 'start', task_id: 111, script_id: 11, total: 2, batch_size: 2,
       completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2,
     }, 1)
     const img = { id: 900, page_id: 110, page_no: 1, object_id: 900, object_url: '/api/objects/900/content' }
     imageItems = [img]
     h.eventSources[0].emitEvent('progress', {
-      stage: 'image', task_id: 111, script_task_id: 11, page_id: 110, page_no: 1, image: img,
+      stage: 'image', task_id: 111, script_id: 11, page_id: 110, page_no: 1, image: img,
       completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2,
     }, 2)
     await h.flush()
@@ -506,7 +551,7 @@ test('刷新出图页面后自动发现运行中批次 Job 并重放候选图与
     imageItems = [img, { id: 901, page_id: 110, page_no: 1, object_id: 901, object_url: '/api/objects/901/content' }]
     h.eventSources[0].emitEvent('status', {
       status: 'succeeded',
-      result: { task_id: 111, script_task_id: 11, total: 2, succeeded: 2, failed: 0, progress: { completed: 2, succeeded: 2, failed: 0, total: 2, completed_candidates: 2, total_candidates: 2 } },
+      result: { task_id: 111, script_id: 11, total: 2, succeeded: 2, failed: 0, progress: { completed: 2, succeeded: 2, failed: 0, total: 2, completed_candidates: 2, total_candidates: 2 } },
     }, 3)
     await h.flush()
     assert.equal(h.eventSources[0].closed, false, '终态 status 到达时须继续等待 done 帧')
@@ -579,7 +624,7 @@ test('刷新准备页自动发现运行中编译 Job 并通过 useJob 续接进�
     assert.equal(h.state.visibleCompilation.value.completedSpecs, 3)
 
     h.eventSources[0].emitEvent('progress', {
-      kind: 'page_done', task_id: 11, compilation_id: 112,
+      kind: 'page_done', script_id: 11, compilation_id: 112,
       total_pages: 4, completed_pages: 2, completed: 6, total: 12,
       completed_specs: 6, total_specs: 12, failed_pages: [],
     }, 1)
@@ -768,10 +813,10 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用统一 /api/
     const job = h.jobList[0]
     job.status = 'running'
     es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
-    es.emitEvent('progress', { stage: 'start', task_id: 112, script_task_id: 11, total: 1, batch_size: 1 }, 2)
-    es.emitEvent('progress', { stage: 'queued', task_id: 112, script_task_id: 11, page_no: 1, external_request_id: 'current-provider-id', comfy_prompt_id: 'legacy-id' }, 3)
+    es.emitEvent('progress', { stage: 'start', task_id: 112, script_id: 11, total: 1, batch_size: 1 }, 2)
+    es.emitEvent('progress', { stage: 'queued', task_id: 112, script_id: 11, page_no: 1, external_request_id: 'current-provider-id', comfy_prompt_id: 'legacy-id' }, 3)
     assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：current-provider-id')
-    es.emitEvent('progress', { stage: 'queued', task_id: 112, script_task_id: 11, page_no: 1, comfy_prompt_id: 'legacy-only-id' }, 4)
+    es.emitEvent('progress', { stage: 'queued', task_id: 112, script_id: 11, page_no: 1, comfy_prompt_id: 'legacy-only-id' }, 4)
     assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：legacy-only-id')
 
     // 切到项目 2：关闭项目 1 的视图订阅，不向项目 2 页面串写图片。
@@ -782,7 +827,7 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用统一 /api/
 
     // 切回项目 1 批次 112：自动重新发现并订阅原 Job，支持暂停。
     h.batches.find((item) => item.id === 112).status = 'running'
-    h.route.query = { project_id: '1', script_task_id: '11', batch_id: '112', tab: 'results' }; await h.flush()
+    h.route.query = { project_id: '1', script_id: '11', batch_id: '112', tab: 'results' }; await h.flush()
     assert.equal(h.eventSources.length, 2)
     await h.state.suspendGeneration()
     assert.deepEqual(h.suspendedJobs, [job.id])
@@ -792,8 +837,8 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用统一 /api/
     const activity = h.activities.get('image-generation-112')
     assert.equal(activity.status, 'succeeded')
     assert.equal(activity.projectId, 1)
-    assert.equal(activity.scriptTaskId, 11)
-    assert.match(activity.route, /project_id=1&script_task_id=11&batch_id=112/)
+    assert.equal(activity.scriptId, 11)
+    assert.match(activity.route, /project_id=1&script_id=11&batch_id=112/)
   } finally { h.close() }
 })
 
@@ -808,9 +853,9 @@ for (const completion of [{ status: 'failed', failed: 1 }, { status: 'failed', f
       const batch = h.batches.find((item) => item.id === 112)
       const image = { id: 900, page_id: 110, page_no: 1, object_id: 900, object_url: '/api/objects/900/content' }
       es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
-      es.emitEvent('progress', { stage: 'start', task_id: 112, script_task_id: 11, total: 2, batch_size: 2, completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2 }, 2)
-      es.emitEvent('progress', { stage: 'image', task_id: 112, script_task_id: 11, page_id: 110, page_no: 1, image, completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 3)
-      es.emitEvent('progress', { stage: 'page_error', task_id: 112, script_task_id: 11, page_id: 111, page_no: 2, error_code: 'image_generation.comfyui_execution_failed', completed: 1, succeeded: 1, failed: completion.failed, total: 2, completed_candidates: 1, total_candidates: 2 }, 4)
+      es.emitEvent('progress', { stage: 'start', task_id: 112, script_id: 11, total: 2, batch_size: 2, completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2 }, 2)
+      es.emitEvent('progress', { stage: 'image', task_id: 112, script_id: 11, page_id: 110, page_no: 1, image, completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 3)
+      es.emitEvent('progress', { stage: 'page_error', task_id: 112, script_id: 11, page_id: 111, page_no: 2, error_code: 'image_generation.comfyui_execution_failed', completed: 1, succeeded: 1, failed: completion.failed, total: 2, completed_candidates: 1, total_candidates: 2 }, 4)
       await h.flush()
       assert.equal(h.state.pages.value[0].images[0].id, 900)
 
@@ -837,7 +882,7 @@ test('过期出图页面查询不能覆盖后来选择的脚本', async () => {
     await h.lifecycle.mounted(); await h.flush()
     const old = h.holdPages(11)
     const loading = h.state.loadPages()
-    h.route.query = { project_id: '1', script_task_id: '12', batch_id: '121', tab: 'results' }; await h.flush()
+    h.route.query = { project_id: '1', script_id: '12', batch_id: '121', tab: 'results' }; await h.flush()
     old.resolve([h.page(11)]); await loading
     assert.equal(h.state.selectedTaskId.value, 12)
     assert.ok(h.state.pages.value.every((item) => item.page_id === 120))
@@ -854,7 +899,7 @@ test('准备页按钮与规则缺项状态一致，恢复准确编译', async ()
     h.state.negativePresetId.value = null
     assert.equal(h.state.canCompile.value, false)
     assert.equal(h.state.imageSpecReadinessItems.value.find((item) => item.key === 'presets').status, 'blocked')
-    h.route.query = { project_id: '2', script_task_id: '21', compilation_id: '211', tab: 'results' }; await h.flush()
+    h.route.query = { project_id: '2', script_id: '21', compilation_id: '211', tab: 'results' }; await h.flush()
     assert.equal(h.state.selectedTaskId.value, 21)
     assert.equal(h.state.latestSpecCompilation.value.id, 211)
     assert.equal(h.state.selectedStyleId, undefined)
@@ -968,7 +1013,7 @@ test('准备页直接准备提示词并显示耗时', async () => {
     const batch = h.compilationItems.find((item) => item.id === job.target_id)
     es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
     es.emitEvent('progress', {
-      kind: 'start', task_id: 11, compilation_id: batch.id,
+      kind: 'start', script_id: 11, compilation_id: batch.id,
       total_pages: 50, completed_pages: 0, completed: 0, total: 150,
       completed_specs: 0, total_specs: 150, failed_pages: [],
     }, 2)
@@ -980,7 +1025,7 @@ test('准备页直接准备提示词并显示耗时', async () => {
     assert.equal(h.state.compilationElapsedTime.value, '1:05')
 
     es.emitEvent('progress', {
-      kind: 'page_done', task_id: 11, compilation_id: batch.id,
+      kind: 'page_done', script_id: 11, compilation_id: batch.id,
       total_pages: 50, completed_pages: 1, completed: 3, total: 150,
       completed_specs: 3, total_specs: 150, failed_pages: [],
     }, 3)
@@ -989,7 +1034,7 @@ test('准备页直接准备提示词并显示耗时', async () => {
     assert.equal(h.activities.get(`image-spec-${batch.id}`).progress, 2)
 
     Object.assign(batch, { status: 'succeeded', total_pages: 50, total_specs: 150, completed_specs: 150, completed_pages: 50 })
-    es.emitEvent('status', { status: 'succeeded', result: { compilation_id: batch.id, task_id: 11, progress: { completed: 150, total: 150, completed_specs: 150, total_specs: 150, completed_pages: 50, total_pages: 50, failed_pages: [] } } }, 4)
+    es.emitEvent('status', { status: 'succeeded', result: { compilation_id: batch.id, script_id: 11, progress: { completed: 150, total: 150, completed_specs: 150, total_specs: 150, completed_pages: 50, total_pages: 50, failed_pages: [] } } }, 4)
     es.emitEvent('done', { ...job, status: 'succeeded' }, 4)
     await h.flush()
     assert.equal(h.state.visibleCompilation.value, null)
@@ -1070,7 +1115,7 @@ for (const completion of [{ status: 'failed' }, { failed_pages: [{ page_id: 2, p
         error_code: 'image_spec.shot_plan_invalid',
       })
       es.emitEvent('progress', {
-        kind: 'page_done', task_id: 11, compilation_id: batch.id,
+        kind: 'page_done', script_id: 11, compilation_id: batch.id,
         total_pages: 12, completed_pages: 9, completed: 27, total: 36,
         completed_specs: 27, total_specs: 36, failed_pages: completion.failed_pages ?? [],
       }, 1)
@@ -1108,7 +1153,7 @@ test('准备页切项目关闭旧编译 SSE，不串写新项目结果且原活�
     assert.equal(activity.projectId, 1)
     assert.equal(activity.compilationId, compId)
     assert.equal(activity.jobId, job.id)
-    assert.match(activity.route, new RegExp(`project_id=1&script_task_id=11&compilation_id=${compId}`))
+    assert.match(activity.route, new RegExp(`project_id=1&script_id=11&compilation_id=${compId}`))
   } finally { h.close() }
 })
 
@@ -1147,14 +1192,14 @@ for (const kind of ['image', 'spec']) {
   })
 
   test(`${kind} 精确脚本 ID 不存在时保留原 query 和空选择，不回退其他任务`, async () => {
-    const h = harness(kind, { script_task_id: '999' })
+    const h = harness(kind, { script_id: '999' })
     try {
       await h.lifecycle.mounted(); await h.flush()
       assert.equal(h.state.selectedTaskId.value, null)
       assert.equal(h.state.targetUnavailable.value, true)
-      assert.equal(h.route.query.script_task_id, '999')
+      assert.equal(h.route.query.script_id, '999')
       assert.deepEqual(kind === 'image' ? h.state.pages.value : h.state.specs.value, [])
-      h.route.query = { project_id: '1', script_task_id: '11' }; await h.flush()
+      h.route.query = { project_id: '1', script_id: '11' }; await h.flush()
       assert.equal(h.state.selectedTaskId.value, 11)
       assert.equal(h.state.targetUnavailable.value, false)
     } finally { h.close() }
@@ -1170,7 +1215,7 @@ for (const kind of ['image', 'spec']) {
       assert.equal(h.state.targetUnavailable.value, true)
       assert.equal(h.route.query[idKey], '999')
       assert.deepEqual(kind === 'image' ? h.state.pages.value : h.state.specs.value, [])
-      h.route.query = { project_id: '1', script_task_id: '11', [idKey]: '111', tab: 'results' }; await h.flush()
+      h.route.query = { project_id: '1', script_id: '11', [idKey]: '111', tab: 'results' }; await h.flush()
       assert.equal(kind === 'image' ? h.state.selectedBatchId.value : h.state.latestSpecCompilation.value.id, 111)
       assert.equal(h.state.targetUnavailable.value, false)
       assert.ok((kind === 'image' ? h.state.pages.value : h.state.specs.value).length > 0)
@@ -1356,7 +1401,7 @@ test('冻结子集续跑进度由服务端剩余候选数校正，不使用任�
     h.state.pages.value = Array.from({ length: 10 }, (_, i) => ({ ...h.page(11), page_id: 110 + i, page_no: i + 1 }))
     await h.state.continueBatch(); await h.flush()
     h.eventSources[0].emitEvent('progress', {
-      stage: 'start', task_id: 111, script_task_id: 11, total: 1, batch_size: 2,
+      stage: 'start', task_id: 111, script_id: 11, total: 1, batch_size: 2,
       completed: 0, succeeded: 0, failed: 0, completed_candidates: 3, total_candidates: 5,
     }, 1)
     await h.flush()
@@ -1419,7 +1464,7 @@ test('一致性评测通过 useJob 订阅 SSE 推进阶段并在 done 后回读�
   const baseTask = {
     id: 501,
     batch_task_id: 111,
-    script_task_id: 11,
+    script_id: 11,
     status: 'pending',
     source_hash: 'hash-1',
     thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
@@ -1498,7 +1543,7 @@ test('刷新评测页面后自动发现运行中一致性评测 Job 并续接进
   const runningTask = {
     id: 502,
     batch_task_id: 111,
-    script_task_id: 11,
+    script_id: 11,
     status: 'waiting_resource',
     source_hash: 'hash-2',
     thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
@@ -1560,7 +1605,7 @@ test('一致性评测在终态 status 与 done 分帧到达时保持订阅并完
   const baseTask = {
     id: 503,
     batch_task_id: 111,
-    script_task_id: 11,
+    script_id: 11,
     status: 'pending',
     source_hash: 'hash-3',
     thresholds: { cids_cross_min: 0.5, cids_self_min: 0.5, csd_cross_min: 0.5, csd_self_min: 0.5, occm_min: 0.5, copy_paste_max: 0.5 },
@@ -1636,16 +1681,16 @@ test('一致性评测在终态 status 与 done 分帧到达时保持订阅并完
 test('出图提交与流式进行期间触发窗口获焦不会中断订阅或吞掉新批次', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
   const submitGate = deferred()
-  const originalGenerate = h.imageApi.generateImagesForTask
+  const originalGenerate = h.imageApi.generateImagesForScript
   let listBatchCalls = 0
   const originalListBatches = h.imageApi.listGenerationBatches
-  h.imageApi.listGenerationBatches = async (taskId) => {
+  h.imageApi.listGenerationBatches = async (scriptId) => {
     listBatchCalls += 1
-    return originalListBatches(taskId)
+    return originalListBatches(scriptId)
   }
-  h.imageApi.generateImagesForTask = async (taskId, payload) => {
+  h.imageApi.generateImagesForScript = async (scriptId, payload) => {
     await submitGate.promise
-    return originalGenerate(taskId, payload)
+    return originalGenerate(scriptId, payload)
   }
   try {
     await h.lifecycle.mounted(); await h.flush()
@@ -1683,7 +1728,7 @@ test('恢复保护拒绝且单条回读失败时批次仍退回原可续跑状�
     h.imageApi.getGenerationBatch = async () => { throw new Error('network down') }
     h.imageApi.listGenerationBatches = async () => [{ ...h.batches[0], status: 'suspended' }]
     es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
-    es.emitEvent('progress', { stage: 'page_done', task_id: 111, script_task_id: 11, page_id: 110, page_no: 1, completed: 1, succeeded: 1, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 2)
+    es.emitEvent('progress', { stage: 'page_done', task_id: 111, script_id: 11, page_id: 110, page_no: 1, completed: 1, succeeded: 1, failed: 0, total: 2, completed_candidates: 1, total_candidates: 2 }, 2)
     await h.flush()
     const pageDoneEntry = h.state.progressEvents.value.find((item) => item.content.includes('1/2'))
     assert.ok(pageDoneEntry, 'page_done 时间线应包含可读进度描述')
@@ -1732,7 +1777,7 @@ test('准备页 onDone 刷新期间切项目不串写错误提示或标签页，
     h.selectedProjectId.value = 1
     await h.flush()
     const queuedComp = {
-      id: 199, task_id: 11, source_hash: 'h', status: 'pending',
+      id: 199, script_id: 11, source_hash: 'h', status: 'pending',
       total_pages: 2, completed_pages: 0, total_specs: 6, completed_specs: 0,
       failed_pages: [], error_code: null, error_message: null,
       created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
@@ -1766,7 +1811,7 @@ test('准备页有其他运行中编译时禁用编译按钮，且失败记录�
   h.translations['backendErrors.image_spec.compilation_interrupted'] = '生图准备编译已中断'
   try {
     h.compilationItems.unshift({
-      id: 113, task_id: 11, source_hash: 'h', status: 'running',
+      id: 113, script_id: 11, source_hash: 'h', status: 'running',
       total_pages: 2, completed_pages: 0, total_specs: 6, completed_specs: 0,
       failed_pages: [], error_code: null, error_message: null,
       created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
@@ -1781,5 +1826,35 @@ test('准备页有其他运行中编译时禁用编译按钮，且失败记录�
     await h.state.loadTask(); await h.flush()
     assert.equal(h.state.latestSpecCompilation.value.id, 113)
     assert.equal(h.state.latestCompilationErrorMessage.value, '生图准备编译已中断')
+  } finally { h.close() }
+})
+
+test('准备页支持手动编辑、重置单页规格，并将 overwrite_manual 传入编译请求', async () => {
+  const h = harness('spec', { tab: 'results' })
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    const targetSpec = h.state.specs.value[0]
+    h.state.openSpecEditor(targetSpec)
+    assert.equal(h.state.editorVisible.value, true)
+    assert.equal(h.state.editingSpec.value.id, targetSpec.id)
+
+    await h.state.saveEditedSpec(targetSpec.id, {
+      positive_prompt: '人工精修提示词',
+      negative_prompt: '无文字水印',
+      reference_asset_ids: [81],
+    })
+    assert.equal(h.specEdits.length, 1)
+    assert.equal(h.state.editorVisible.value, false)
+    assert.equal(h.state.specs.value[0].source, 'manual')
+    assert.equal(h.state.specs.value[0].positive_prompt, '人工精修提示词')
+
+    await h.state.resetEditedSpec(h.state.specs.value[0])
+    assert.deepEqual(h.specResets, [targetSpec.id])
+    assert.equal(h.state.specs.value[0].source, 'compiled')
+    assert.equal(h.state.specs.value[0].positive_prompt, '恢复后的编译提示词')
+
+    h.state.overwriteManual.value = true
+    await h.state.compile(); await h.flush()
+    assert.equal(h.compileRequests.at(-1).payload.overwrite_manual, true)
   } finally { h.close() }
 })

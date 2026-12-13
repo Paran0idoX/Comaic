@@ -5,7 +5,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import SidebarNav from '@/components/layout/SidebarNav.vue'
 import TopBar from '@/components/layout/TopBar.vue'
-import { isScriptTaskRoute } from '@/components/layout/shellNavigation'
+import { isScriptRoute } from '@/components/layout/shellNavigation'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { positiveId } from '@/utils/workspaceActivity'
 
@@ -182,21 +182,21 @@ watch(
   },
 )
 
-// 仅在路由显式携带 project_id 与 script_task_id 时记录上下文，避免切换 selectedProjectId 时串写旧项目任务。
+// 仅在路由显式携带 project_id 与 script_id 时记录上下文，避免切换 selectedProjectId 时串写旧项目剧本。
 watch(
   () => [
     route.path,
     route.query.project_id,
-    route.query.script_task_id,
+    route.query.script_id,
     route.query.activity_legacy,
   ],
-  ([path, rawProjectId, rawScriptTaskId, legacyFlag]) => {
-    if (typeof path !== 'string' || !isScriptTaskRoute(path)) return
+  ([path, rawProjectId, rawScriptId, legacyFlag]) => {
+    if (typeof path !== 'string' || !isScriptRoute(path)) return
     if (legacyFlag === '1') return
     const projectId = positiveId(rawProjectId)
-    const scriptTaskId = positiveId(rawScriptTaskId)
-    if (projectId !== null && scriptTaskId !== null) {
-      projectContext.setLastScriptTaskId(projectId, scriptTaskId)
+    const scriptId = positiveId(rawScriptId)
+    if (projectId !== null && scriptId !== null) {
+      projectContext.setLastScriptId(projectId, scriptId)
     }
   },
   { immediate: true },

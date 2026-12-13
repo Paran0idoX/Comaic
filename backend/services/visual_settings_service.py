@@ -1,22 +1,27 @@
+"""画面设定业务层：统一管理项目级固定场景、物品、服装造型版本与强类型参考原图。"""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
 import hashlib
 import re
 from typing import Any
+from uuid import uuid4
 
 from backend.i18n.errors import AppError
 from backend.models.comic import (
     OutfitVariant,
-    SceneVisualVersion,
-    ScriptCharacter,
-    ScriptScene,
+    ProjectProp,
+    ProjectScene,
+    ScriptSectionCharacter,
     VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
     CharacterVisualType,
+    EntitySource,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.models.time import utc_now
@@ -28,87 +33,47 @@ from backend.utils.json_utils import canonical_json
 
 
 MAX_ASSET_BYTES = MAX_IMAGE_BYTES
-ALLOWED_ASSET_ROLES = {
+ALLOWED_ASSET_ROLES: dict[VisualEntityType, set[VisualAssetRole]] = {
     VisualEntityType.CHARACTER: {
         VisualAssetRole.IDENTITY_FACE,
         VisualAssetRole.IDENTITY_FULL_BODY,
         VisualAssetRole.IDENTITY_SIDE,
         VisualAssetRole.IDENTITY_BACK,
-        VisualAssetRole.POSE,
-        VisualAssetRole.DEPTH,
-        VisualAssetRole.CANNY,
-        VisualAssetRole.LINEART,
-        VisualAssetRole.SEGMENTATION,
-        VisualAssetRole.MASK,
-    },
-    VisualEntityType.OUTFIT: {
-        VisualAssetRole.OUTFIT_FRONT,
-        VisualAssetRole.OUTFIT_BACK,
-        VisualAssetRole.OUTFIT_DETAIL,
-        VisualAssetRole.MASK,
     },
     VisualEntityType.SCENE: {
         VisualAssetRole.SCENE_MASTER,
-        VisualAssetRole.PROP_REFERENCE,
-        VisualAssetRole.DEPTH,
-        VisualAssetRole.CANNY,
-        VisualAssetRole.LINEART,
-        VisualAssetRole.SEGMENTATION,
-        VisualAssetRole.MASK,
     },
     VisualEntityType.PROP: {
         VisualAssetRole.PROP_REFERENCE,
-        VisualAssetRole.MASK,
-    },
-    VisualEntityType.CONTROL: {
-        VisualAssetRole.POSE,
-        VisualAssetRole.DEPTH,
-        VisualAssetRole.CANNY,
-        VisualAssetRole.LINEART,
-        VisualAssetRole.SEGMENTATION,
-        VisualAssetRole.MASK,
     },
 }
 
 
 @dataclass
 class VisualSettingsDraftSummary:
-    """脚本视觉设定同步到画面设定后的结果统计。"""
+    """确认分段规划后自动派生服装造型草稿的统计摘要。"""
 
     created_outfits: int = 0
     reused_outfits: int = 0
     preserved_outfits: int = 0
     skipped_characters: int = 0
-    created_scenes: int = 0
-    reused_scenes: int = 0
-    preserved_scenes: int = 0
 
     @property
     def outfit_count(self) -> int:
-        """返回已绑定到画面设定服装版本的分段角色数量。"""
-
         return self.created_outfits + self.reused_outfits + self.preserved_outfits
 
-    @property
-    def scene_count(self) -> int:
-        """返回已绑定到画面设定场景版本的脚本场景数量。"""
-
-        return self.created_scenes + self.reused_scenes + self.preserved_scenes
-
     def event_payload(self) -> dict[str, int]:
-        """转换为稳定的 SSE 数据，不把数据库实体暴露给前端。"""
-
         return {
             "outfit_count": self.outfit_count,
-            "scene_count": self.scene_count,
-            "created_outfit_count": self.created_outfits,
-            "created_scene_count": self.created_scenes,
-            "skipped_character_count": self.skipped_characters,
+            "created_outfits": self.created_outfits,
+            "reused_outfits": self.reused_outfits,
+            "preserved_outfits": self.preserved_outfits,
+            "skipped_characters": self.skipped_characters,
         }
 
 
 class VisualSettingsService:
-    """画面设定业务层：验证版本归属、资产文件和人工批准边界。"""
+    """项目级视觉设定与参考原图业务层：验证实体归属、文件完整性与人工确认边界。"""
 
     def __init__(
         self,
@@ -119,60 +84,46 @@ class VisualSettingsService:
         self.repository = repository
         self.store = store or get_object_store()
 
-    def derive_script_visual_drafts(
+    # ------------------------------------------------------------------
+    # 自动派生分段服装造型草稿
+    # ------------------------------------------------------------------
+
+    def derive_script_outfit_drafts(
         self,
         *,
         project_id: int,
-        scenes: list[ScriptScene],
-        characters: list[ScriptCharacter],
+        section_characters: list[ScriptSectionCharacter],
+        commit: bool = True,
     ) -> VisualSettingsDraftSummary:
-        """从已锁定脚本设定派生可审核草稿，并幂等绑定到场景和分段角色。
-
-        自动派生只补齐空绑定；人工已经选中的版本不会被脚本续跑覆盖。草稿仍需
-        人工批准后才会进入最终 ImageSpec，因而不会绕过画面设定的审核边界。
-        """
+        """从已确认分段规划派生服装造型草稿并幂等绑定；人工已有绑定保持不动。"""
 
         self._require_project(project_id)
         summary = VisualSettingsDraftSummary()
-        for character in characters:
-            if character.outfit_variant_id is not None:
+        for section_char in section_characters:
+            if section_char.outfit_variant_id is not None:
                 summary.preserved_outfits += 1
                 continue
-            if character.outline_character_id is None:
+            character = section_char.character or self.repository.get_character(
+                section_char.character_id
+            )
+            if character is None or character.project_id != project_id:
                 summary.skipped_characters += 1
                 continue
 
-            outline_character = self.repository.get_outline_character(
-                character.outline_character_id
-            )
-            if (
-                outline_character is None
-                or outline_character.outline_version.project_id != project_id
-            ):
-                raise ValueError(
-                    "ScriptCharacter outline baseline does not belong to project: "
-                    f"{character.id}"
-                )
-
             clothing = self._stable_outfit_text(
-                character.current_clothing,
-                outline_character.default_clothing,
+                section_char.current_clothing,
+                character.default_clothing,
             )
             accessories = self._stable_outfit_text(
-                character.current_accessories,
-                outline_character.default_accessories,
+                section_char.current_accessories,
+                character.default_accessories,
             )
-            color_palette = self._first_text(outline_character.default_color_palette)
+            color_palette = self._first_text(character.default_color_palette)
             if not any((clothing, accessories, color_palette)):
                 summary.skipped_characters += 1
                 continue
 
-            # 分段角色的 negative_constraints 会由连续性事件按 section 写入
-            # ImageSpec；它可能包含“不要显示追踪者正脸”一类剧情约束，不能参与
-            # 服装版本哈希，否则相同基础服装会被误拆成多个草稿。
-            negative_constraints = self._first_text(
-                outline_character.negative_constraints
-            )
+            negative_constraints = self._first_text(character.negative_constraints)
             outfit_content = {
                 "garment_components": self._text_list(clothing),
                 "layer_order": [],
@@ -188,24 +139,26 @@ class VisualSettingsService:
             ).hexdigest()[:20]
             outfit_key = f"script_{digest}"
             outfit = self.repository.get_latest_outfit_variant_by_key(
-                outline_character_id=outline_character.id,
+                character_id=character.id,
                 key=outfit_key,
             )
-            # 用户已舍弃的内容保持空绑定；内容变化会产生新的 key，仍可派生草稿。
-            if outfit is not None and outfit.status in (ApprovalStatus.DELETED, ApprovalStatus.ARCHIVED):
+            if outfit is not None and outfit.status in (
+                ApprovalStatus.DELETED,
+                ApprovalStatus.ARCHIVED,
+            ):
                 summary.skipped_characters += 1
                 continue
             if outfit is None:
                 outfit = self.repository.create_outfit_variant(
                     project_id=project_id,
-                    outline_character_id=outline_character.id,
+                    character_id=character.id,
                     key=outfit_key,
                     version=self.repository.next_outfit_version(
-                        outline_character_id=outline_character.id,
+                        character_id=character.id,
                         key=outfit_key,
                     ),
                     name=self._automatic_outfit_name(
-                        character.name or outline_character.name,
+                        character.name or character.character_key,
                         clothing or accessories or color_palette,
                     ),
                     garment_components=outfit_content["garment_components"],
@@ -217,93 +170,657 @@ class VisualSettingsService:
                     trigger_tokens=outfit_content["trigger_tokens"],
                     negative_constraints=negative_constraints,
                     status=ApprovalStatus.DRAFT,
+                    commit=False,
                 )
                 summary.created_outfits += 1
             else:
                 summary.reused_outfits += 1
             self.repository.assign_outfit_variant(
-                script_character_id=character.id,
+                section_character_id=section_char.id,
                 outfit_variant_id=outfit.id,
+                commit=False,
             )
 
-        for scene in scenes:
-            if scene.task.project_id != project_id:
-                raise ValueError(
-                    f"ScriptScene does not belong to project {project_id}: {scene.id}"
-                )
-            if scene.selected_visual_version_id is not None:
-                summary.preserved_scenes += 1
-                continue
-
-            scene_content = {
-                "landmarks": self._distinct_text_list(
-                    scene.environment_details,
-                ),
-                "spatial_relations": {},
-                "camera_presets": [],
-                "object_states": {},
-                "color_palette": self._text_list(scene.color_palette),
-                "lighting_state": {},
-            }
-            version = self.repository.get_scene_version_by_content(
-                script_scene_id=scene.id,
-                **scene_content,
-            )
-            if version is not None and version.status in (ApprovalStatus.DELETED, ApprovalStatus.ARCHIVED):
-                continue
-            if version is None:
-                version = self.repository.create_scene_version(
-                    project_id=project_id,
-                    script_scene_id=scene.id,
-                    version=self.repository.next_scene_version(scene.id),
-                    **scene_content,
-                    status=ApprovalStatus.DRAFT,
-                )
-                summary.created_scenes += 1
-            else:
-                summary.reused_scenes += 1
-            self.repository.select_scene_version(
-                script_scene_id=scene.id,
-                version_id=version.id,
-            )
-
-        # 脚本完成即可在目录和生图准备中定位场景，不依赖用户先打开素材页。
-        from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-        from backend.services.references.catalog import ReferenceSubjectService
-
-        ReferenceSubjectService(ReferenceSubjectRepository(self.repository.session)).sync_script_scenes(project_id)
+        if commit:
+            self.repository.commit()
         return summary
 
-    # Versioned visual settings ----------------------------------------
+    # ------------------------------------------------------------------
+    # 角色视觉类型（ViStoryBench CIDS 路由）
+    # ------------------------------------------------------------------
+
     def update_character_visual_type(
         self,
         *,
         character_id: int,
         visual_type: CharacterVisualType,
     ):
-        """更新 CIDS 编码器路由类型；角色归属仍由现有大纲关系约束。"""
-
-        character = self.repository.get_outline_character(character_id)
+        character = self.repository.get_character(character_id)
         if character is None:
-            raise ValueError(f"OutlineCharacter not found: {character_id}")
-        return self.repository.update_outline_character_visual_type(
+            raise AppError(
+                code="outline.character_not_found",
+                status_code=404,
+                debug_message=f"ProjectCharacter not found: {character_id}",
+            )
+        return self.repository.update_character_visual_type(
             character_id=character_id,
             visual_type=visual_type,
         )
 
+    # ------------------------------------------------------------------
+    # ProjectScene（项目级固定场景唯一真值）
+    # ------------------------------------------------------------------
+
+    def list_scenes(
+        self, *, project_id: int, include_archived: bool = False
+    ) -> list[ProjectScene]:
+        self._require_project(project_id)
+        return self.repository.list_scenes(
+            project_id=project_id,
+            include_archived=include_archived,
+        )
+
+    def create_scene(
+        self,
+        *,
+        project_id: int,
+        name: str,
+        scene_key: str | None = None,
+        location_type: str = "",
+        environment_details: str = "",
+        color_palette: str = "",
+        landmarks: list[Any] | None = None,
+        spatial_relations: dict[str, Any] | None = None,
+        camera_presets: list[Any] | None = None,
+        negative_constraints: str = "",
+        status: ApprovalStatus = ApprovalStatus.DRAFT,
+    ) -> ProjectScene:
+        self._require_project(project_id)
+        if status == ApprovalStatus.DELETED:
+            raise AppError("visual.configuration_deleted", status_code=409)
+        normalized_name = self._required(name, "Scene name")
+        normalized_key = (scene_key or f"scene_{uuid4().hex[:12]}").strip()
+        if not normalized_key or len(normalized_key) > 120:
+            raise AppError("visual.scene_invalid", status_code=422)
+        if self.repository.get_scene_by_key(
+            project_id=project_id, scene_key=normalized_key
+        ):
+            raise AppError("visual.scene_key_exists", status_code=409)
+        return self.repository.create_scene(
+            project_id=project_id,
+            scene_key=normalized_key,
+            name=normalized_name,
+            location_type=location_type.strip(),
+            environment_details=environment_details.strip(),
+            color_palette=color_palette.strip(),
+            landmarks=list(landmarks or []),
+            spatial_relations=dict(spatial_relations or {}),
+            camera_presets=list(camera_presets or []),
+            negative_constraints=negative_constraints.strip(),
+            source=EntitySource.MANUAL,
+            status=status,
+        )
+
+    def update_scene(
+        self,
+        *,
+        scene_id: int,
+        name: str | None = None,
+        location_type: str | None = None,
+        environment_details: str | None = None,
+        color_palette: str | None = None,
+        landmarks: list[Any] | None = None,
+        spatial_relations: dict[str, Any] | None = None,
+        camera_presets: list[Any] | None = None,
+        negative_constraints: str | None = None,
+    ) -> ProjectScene:
+        scene = self.repository.get_scene(scene_id)
+        if scene is None or scene.status == ApprovalStatus.DELETED:
+            raise AppError("visual.scene_not_found", status_code=404)
+        values: dict[str, Any] = {}
+        if name is not None:
+            values["name"] = self._required(name, "Scene name")
+        if location_type is not None:
+            values["location_type"] = location_type.strip()
+        if environment_details is not None:
+            values["environment_details"] = environment_details.strip()
+        if color_palette is not None:
+            values["color_palette"] = color_palette.strip()
+        if landmarks is not None:
+            values["landmarks"] = list(landmarks)
+        if spatial_relations is not None:
+            values["spatial_relations"] = dict(spatial_relations)
+        if camera_presets is not None:
+            values["camera_presets"] = list(camera_presets)
+        if negative_constraints is not None:
+            values["negative_constraints"] = negative_constraints.strip()
+        if not values:
+            return scene
+        return self.repository.update_scene(scene_id, values=values)
+
+    def set_scene_status(
+        self, *, scene_id: int, status: ApprovalStatus
+    ) -> ProjectScene:
+        scene = self.repository.get_scene(scene_id)
+        if scene is None or scene.status == ApprovalStatus.DELETED:
+            raise AppError("visual.scene_not_found", status_code=404)
+        if status == ApprovalStatus.DELETED:
+            raise AppError("visual.configuration_deleted", status_code=409)
+        return self.repository.set_approval_status(scene, status)
+
+    def delete_scene(self, *, scene_id: int) -> None:
+        scene = self.repository.get_scene(scene_id)
+        if scene is None:
+            raise AppError("visual.scene_not_found", status_code=404)
+        if self.repository.is_scene_referenced(scene_id):
+            raise AppError("visual.scene_in_use", status_code=409)
+        self.repository.delete_scene(scene_id)
+
+    # ------------------------------------------------------------------
+    # ProjectProp（项目级物品目录）
+    # ------------------------------------------------------------------
+
+    def list_props(
+        self, *, project_id: int, include_archived: bool = False
+    ) -> list[ProjectProp]:
+        self._require_project(project_id)
+        return self.repository.list_props(
+            project_id=project_id,
+            include_archived=include_archived,
+        )
+
+    def create_prop(
+        self,
+        *,
+        project_id: int,
+        name: str,
+        prop_key: str | None = None,
+        description: str = "",
+        negative_constraints: str = "",
+        status: ApprovalStatus = ApprovalStatus.DRAFT,
+    ) -> ProjectProp:
+        self._require_project(project_id)
+        if status == ApprovalStatus.DELETED:
+            raise AppError("visual.configuration_deleted", status_code=409)
+        normalized_name = self._required(name, "Prop name")
+        normalized_key = (prop_key or f"prop_{uuid4().hex[:12]}").strip()
+        if not normalized_key or len(normalized_key) > 120:
+            raise AppError("visual.prop_invalid", status_code=422)
+        if self.repository.get_prop_by_key(
+            project_id=project_id, prop_key=normalized_key
+        ):
+            raise AppError("visual.prop_key_exists", status_code=409)
+        return self.repository.create_prop(
+            project_id=project_id,
+            prop_key=normalized_key,
+            name=normalized_name,
+            description=description.strip(),
+            negative_constraints=negative_constraints.strip(),
+            status=status,
+        )
+
+    def update_prop(
+        self,
+        *,
+        prop_id: int,
+        name: str | None = None,
+        description: str | None = None,
+        negative_constraints: str | None = None,
+    ) -> ProjectProp:
+        prop = self.repository.get_prop(prop_id)
+        if prop is None or prop.status == ApprovalStatus.DELETED:
+            raise AppError("visual.prop_not_found", status_code=404)
+        values: dict[str, Any] = {}
+        if name is not None:
+            values["name"] = self._required(name, "Prop name")
+        if description is not None:
+            values["description"] = description.strip()
+        if negative_constraints is not None:
+            values["negative_constraints"] = negative_constraints.strip()
+        if not values:
+            return prop
+        return self.repository.update_prop(prop_id, values=values)
+
+    def set_prop_status(
+        self, *, prop_id: int, status: ApprovalStatus
+    ) -> ProjectProp:
+        prop = self.repository.get_prop(prop_id)
+        if prop is None or prop.status == ApprovalStatus.DELETED:
+            raise AppError("visual.prop_not_found", status_code=404)
+        if status == ApprovalStatus.DELETED:
+            raise AppError("visual.configuration_deleted", status_code=409)
+        return self.repository.set_approval_status(prop, status)
+
+    def delete_prop(self, *, prop_id: int) -> None:
+        prop = self.repository.get_prop(prop_id)
+        if prop is None:
+            raise AppError("visual.prop_not_found", status_code=404)
+        self.repository.delete_prop(prop_id)
+
+    # ------------------------------------------------------------------
+    # OutfitVariant（角色服装造型版本）
+    # ------------------------------------------------------------------
+
     def list_outfits(
-        self, *, project_id: int, outline_character_id: int | None = None
+        self, *, project_id: int, character_id: int | None = None
     ) -> list[OutfitVariant]:
         self._require_project(project_id)
         return self.repository.list_outfit_variants(
             project_id=project_id,
-            outline_character_id=outline_character_id,
+            character_id=character_id,
         )
+
+    def create_outfit(
+        self,
+        *,
+        project_id: int,
+        character_id: int,
+        key: str,
+        name: str,
+        garment_components: list[Any] | None = None,
+        layer_order: list[Any] | None = None,
+        colors: list[Any] | None = None,
+        materials: list[Any] | None = None,
+        patterns: list[Any] | None = None,
+        accessories: list[Any] | None = None,
+        trigger_tokens: list[Any] | None = None,
+        negative_constraints: str = "",
+        apply_to: dict[str, Any] | None = None,
+    ) -> OutfitVariant:
+        """追加造型版本；传入 apply_to 时原子确认并绑定到目标分段角色。"""
+
+        self._validate_character_owner(project_id, character_id)
+        section_char = None
+        if apply_to is not None:
+            section_char = self.repository.get_section_character(
+                int(apply_to["section_character_id"])
+            )
+            if (
+                section_char is None
+                or section_char.section.script_id != int(apply_to["script_id"])
+                or section_char.character_id != character_id
+                or section_char.character.project_id != project_id
+            ):
+                raise AppError(
+                    code="visual.configuration_apply_target_invalid",
+                    status_code=422,
+                )
+        normalized_key = self._required(key, "Outfit key")
+        return self.repository.create_outfit_variant(
+            apply_to_section_character_id=(
+                section_char.id if section_char is not None else None
+            ),
+            expected_outfit_variant_id=(
+                apply_to.get("expected_outfit_variant_id") if apply_to else None
+            ),
+            project_id=project_id,
+            character_id=character_id,
+            key=normalized_key,
+            version=self.repository.next_outfit_version(
+                character_id=character_id,
+                key=normalized_key,
+            ),
+            name=self._required(name, "Outfit name"),
+            garment_components=list(garment_components or []),
+            layer_order=list(layer_order or []),
+            colors=list(colors or []),
+            materials=list(materials or []),
+            patterns=list(patterns or []),
+            accessories=list(accessories or []),
+            trigger_tokens=list(trigger_tokens or []),
+            negative_constraints=negative_constraints.strip(),
+            status=ApprovalStatus.DRAFT,
+        )
+
+    def set_outfit_status(
+        self, *, outfit_id: int, status: ApprovalStatus
+    ) -> OutfitVariant:
+        outfit = self.repository.get_outfit_variant(outfit_id)
+        if outfit is None:
+            raise AppError("common.not_found", status_code=404)
+        if outfit.status == ApprovalStatus.DELETED or status == ApprovalStatus.DELETED:
+            raise AppError("visual.configuration_deleted", status_code=409)
+        if status == ApprovalStatus.ARCHIVED:
+            self.repository.retire_outfit(outfit, status)
+            return outfit
+        return self.repository.set_approval_status(outfit, status)
+
+    def outfit_usage(self, *, outfit_id: int) -> dict[str, Any]:
+        outfit = self.repository.get_outfit_variant(outfit_id)
+        if outfit is None:
+            raise AppError("common.not_found", status_code=404)
+        bindings = self.repository.outfit_bindings(outfit.id)
+        return {
+            "id": outfit.id,
+            "status": outfit.status.value,
+            "binding_count": len(bindings),
+            "bindings": [
+                {
+                    "id": binding.id,
+                    "script_id": binding.section.script_id,
+                    "section_no": binding.section.section_no,
+                    "character_id": binding.character_id,
+                }
+                for binding in bindings
+            ],
+        }
+
+    def delete_outfit_draft(self, *, outfit_id: int) -> dict[str, int]:
+        outfit = self.repository.get_outfit_variant(outfit_id)
+        if outfit is None:
+            raise AppError("common.not_found", status_code=404)
+        if outfit.status == ApprovalStatus.DELETED:
+            return {"id": outfit_id}
+        if outfit.status != ApprovalStatus.DRAFT:
+            raise AppError(
+                code="visual.configuration_delete_requires_draft",
+                status_code=409,
+            )
+        self.repository.retire_outfit(outfit, ApprovalStatus.DELETED)
+        return {"id": outfit_id}
+
+    def assign_outfit(
+        self, *, section_character_id: int, outfit_variant_id: int | None
+    ) -> ScriptSectionCharacter:
+        section_char = self.repository.get_section_character(section_character_id)
+        if section_char is None:
+            raise AppError("common.not_found", status_code=404)
+        if outfit_variant_id is not None:
+            variant = self.repository.get_outfit_variant(outfit_variant_id)
+            if (
+                variant is None
+                or variant.character_id != section_char.character_id
+                or variant.status != ApprovalStatus.APPROVED
+            ):
+                raise AppError("visual.owner_invalid", status_code=422)
+        return self.repository.assign_outfit_variant(
+            section_character_id=section_character_id,
+            outfit_variant_id=outfit_variant_id,
+        )
+
+    # ------------------------------------------------------------------
+    # VisualAsset（强类型独立参考原图）
+    # ------------------------------------------------------------------
+
+    def list_assets(
+        self,
+        *,
+        project_id: int,
+        entity_type: VisualEntityType | None = None,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
+        status: ApprovalStatus | None = None,
+    ) -> list[VisualAsset]:
+        self._require_project(project_id)
+        return self.repository.list_assets(
+            project_id=project_id,
+            entity_type=entity_type,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            status=status,
+        )
+
+    def upload_asset(
+        self,
+        *,
+        project_id: int,
+        entity_type: VisualEntityType,
+        role: VisualAssetRole,
+        content: bytes,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
+        outfit_variant_id: int | None = None,
+        source: VisualAssetSource = VisualAssetSource.UPLOAD,
+        source_image_id: int | None = None,
+        approve: bool = False,
+        commit: bool = True,
+    ) -> VisualAsset:
+        self._validate_asset_owner(
+            project_id=project_id,
+            entity_type=entity_type,
+            role=role,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            outfit_variant_id=outfit_variant_id,
+        )
+        ingested = ImageIngestService(self.repository.session, self.store).ingest(
+            content
+        )
+        version = self.repository.next_asset_version(
+            project_id=project_id,
+            entity_type=entity_type,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            role=role,
+        )
+        status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
+        return self.repository.create_asset(
+            project_id=project_id,
+            entity_type=entity_type,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            outfit_variant_id=outfit_variant_id,
+            role=role,
+            source=source,
+            version=version,
+            object_id=ingested.stored_object.id,
+            mime_type=ingested.content_type,
+            sha256=ingested.sha256,
+            width=ingested.width,
+            height=ingested.height,
+            source_image_id=source_image_id,
+            status=status,
+            approved_at=utc_now() if approve else None,
+            commit=commit,
+        )
+
+    def create_asset_from_object(
+        self,
+        *,
+        project_id: int,
+        entity_type: VisualEntityType,
+        role: VisualAssetRole,
+        object_id: int,
+        mime_type: str | None,
+        sha256: str,
+        width: int | None,
+        height: int | None,
+        source: VisualAssetSource,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
+        outfit_variant_id: int | None = None,
+        source_image_id: int | None = None,
+        approve: bool = False,
+        commit: bool = True,
+    ) -> VisualAsset:
+        """复用已入库的内容寻址对象创建视觉资产，不重复复制二进制内容。"""
+
+        self._validate_asset_owner(
+            project_id=project_id,
+            entity_type=entity_type,
+            role=role,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            outfit_variant_id=outfit_variant_id,
+        )
+        version = self.repository.next_asset_version(
+            project_id=project_id,
+            entity_type=entity_type,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            role=role,
+        )
+        status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
+        return self.repository.create_asset(
+            project_id=project_id,
+            entity_type=entity_type,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            outfit_variant_id=outfit_variant_id,
+            role=role,
+            source=source,
+            version=version,
+            object_id=object_id,
+            mime_type=mime_type,
+            sha256=sha256,
+            width=width,
+            height=height,
+            source_image_id=source_image_id,
+            status=status,
+            approved_at=utc_now() if approve else None,
+            commit=commit,
+        )
+
+    def promote_image(
+        self,
+        *,
+        image_id: int,
+        entity_type: VisualEntityType,
+        role: VisualAssetRole,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
+        outfit_variant_id: int | None = None,
+        approve: bool = False,
+    ) -> VisualAsset:
+        image = self.repository.get_comic_image(image_id)
+        if (
+            image is None
+            or image.stored_object is None
+            or not self.store.exists(image.stored_object.key)
+        ):
+            raise AppError(
+                code="common.not_found",
+                status_code=404,
+                debug_message=f"ComicImage file not found: {image_id}",
+            )
+        return self.create_asset_from_object(
+            project_id=image.page.project_id,
+            entity_type=entity_type,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            outfit_variant_id=outfit_variant_id,
+            role=role,
+            object_id=image.object_id,
+            mime_type=image.stored_object.content_type,
+            sha256=image.sha256 or image.stored_object.sha256,
+            width=image.width,
+            height=image.height,
+            source=VisualAssetSource.GENERATED_IMAGE,
+            source_image_id=image.id,
+            approve=approve,
+        )
+
+    def set_asset_status(
+        self, *, asset_id: int, status: ApprovalStatus, commit: bool = True
+    ) -> VisualAsset:
+        asset = self.repository.get_asset(asset_id)
+        if asset is None:
+            raise AppError(
+                code="common.not_found",
+                status_code=404,
+                debug_message=f"VisualAsset not found: {asset_id}",
+            )
+        if status == ApprovalStatus.DELETED:
+            raise AppError("visual.configuration_deleted", status_code=409)
+        return self.repository.set_asset_approval_status(asset, status, commit=commit)
+
+    # ------------------------------------------------------------------
+    # 校验与文本辅助
+    # ------------------------------------------------------------------
+
+    def _require_project(self, project_id: int) -> None:
+        if self.repository.get_project(project_id) is None:
+            raise AppError(
+                code="project.not_found",
+                status_code=404,
+                debug_message=f"ComicProject not found: {project_id}",
+            )
+
+    def _validate_character_owner(self, project_id: int, character_id: int) -> None:
+        character = self.repository.get_character(character_id)
+        if character is None or character.project_id != project_id:
+            raise AppError(
+                code="reference.owner_invalid",
+                status_code=422,
+                debug_message=f"ProjectCharacter not found for project {project_id}: {character_id}",
+            )
+
+    def _validate_asset_owner(
+        self,
+        *,
+        project_id: int,
+        entity_type: VisualEntityType,
+        role: VisualAssetRole,
+        character_id: int | None,
+        scene_id: int | None,
+        prop_id: int | None,
+        outfit_variant_id: int | None,
+    ) -> None:
+        self._require_project(project_id)
+        if role not in ALLOWED_ASSET_ROLES.get(entity_type, set()):
+            raise AppError(
+                code="reference.roles_invalid",
+                status_code=422,
+                debug_message=f"Visual asset role {role.value} is not valid for {entity_type.value}.",
+            )
+        if entity_type == VisualEntityType.CHARACTER:
+            if character_id is None or scene_id is not None or prop_id is not None:
+                raise AppError("reference.owner_invalid", status_code=422)
+            self._validate_character_owner(project_id, character_id)
+            if outfit_variant_id is not None:
+                outfit = self.repository.get_outfit_variant(outfit_variant_id)
+                if (
+                    outfit is None
+                    or outfit.project_id != project_id
+                    or outfit.character_id != character_id
+                    or outfit.status in {ApprovalStatus.ARCHIVED, ApprovalStatus.DELETED}
+                ):
+                    raise AppError("reference.outfit_invalid", status_code=422)
+            return
+
+        if outfit_variant_id is not None:
+            raise AppError("reference.outfit_invalid", status_code=422)
+
+        if entity_type == VisualEntityType.SCENE:
+            if scene_id is None or character_id is not None or prop_id is not None:
+                raise AppError("reference.owner_invalid", status_code=422)
+            scene = self.repository.get_scene(scene_id)
+            if (
+                scene is None
+                or scene.project_id != project_id
+                or scene.status == ApprovalStatus.DELETED
+            ):
+                raise AppError("reference.owner_invalid", status_code=422)
+            return
+
+        if entity_type == VisualEntityType.PROP:
+            if prop_id is None or character_id is not None or scene_id is not None:
+                raise AppError("reference.owner_invalid", status_code=422)
+            prop = self.repository.get_prop(prop_id)
+            if (
+                prop is None
+                or prop.project_id != project_id
+                or prop.status == ApprovalStatus.DELETED
+            ):
+                raise AppError("reference.owner_invalid", status_code=422)
+            return
+
+        raise AppError("reference.owner_invalid", status_code=422)
 
     @staticmethod
     def _first_text(*values: Any) -> str:
-        """按优先级返回第一个非空文本。"""
-
         for value in values:
             normalized = str(value or "").strip()
             if normalized:
@@ -322,7 +839,6 @@ class VisualSettingsService:
             return current_text
 
         def head(value: str) -> str:
-            # Agent 通常先写服饰名，再用逗号或括号补充分段状态。
             first = re.split(r"[，,。；;（(]", value, maxsplit=1)[0]
             return "".join(first.casefold().split())
 
@@ -338,596 +854,14 @@ class VisualSettingsService:
 
     @classmethod
     def _text_list(cls, value: Any) -> list[str]:
-        """保留 Agent 自由文本整体，避免按标点误拆语义。"""
-
         normalized = cls._first_text(value)
         return [normalized] if normalized else []
 
     @classmethod
-    def _distinct_text_list(cls, *values: Any) -> list[str]:
-        """去重组合多个视觉描述，保持原始出现顺序。"""
-
-        result: list[str] = []
-        for value in values:
-            normalized = cls._first_text(value)
-            if normalized and normalized not in result:
-                result.append(normalized)
-        return result
-
-    @classmethod
-    def _join_distinct_text(cls, *values: Any) -> str:
-        """合并大纲和分段禁止项，同时去掉完全重复的文本。"""
-
-        return "\n".join(cls._distinct_text_list(*values))
-
-    @classmethod
-    def _non_empty_mapping(cls, **values: Any) -> dict[str, str]:
-        """只保存脚本实际提供的场景光照状态。"""
-
-        return {
-            key: normalized
-            for key, value in values.items()
-            if (normalized := cls._first_text(value))
-        }
-
-    @classmethod
     def _automatic_outfit_name(cls, character_name: Any, description: Any) -> str:
-        """生成可辨认但不参与稳定 key 的草稿名称。"""
-
         name = cls._first_text(character_name) or "角色"
         detail = cls._first_text(description) or "脚本造型"
         return f"{name} · {detail}"[:255]
-
-    def create_outfit(
-        self,
-        *,
-        project_id: int,
-        outline_character_id: int,
-        key: str,
-        name: str,
-        garment_components: list[Any] | None = None,
-        layer_order: list[Any] | None = None,
-        colors: list[Any] | None = None,
-        materials: list[Any] | None = None,
-        patterns: list[Any] | None = None,
-        accessories: list[Any] | None = None,
-        trigger_tokens: list[Any] | None = None,
-        negative_constraints: str = "",
-        apply_to: dict[str, Any] | None = None,
-    ) -> OutfitVariant:
-        """追加造型版本，可由明确的分段编辑入口一次确认并应用。"""
-        self._validate_character_owner(project_id, outline_character_id)
-        character = None
-        if apply_to is not None:
-            character = self.repository.get_script_character(apply_to["script_character_id"])
-            if (
-                character is None
-                or character.section.task_id != apply_to["script_task_id"]
-                or character.section.task.project_id != project_id
-                or character.outline_character_id != outline_character_id
-            ):
-                raise AppError(code="visual.configuration_apply_target_invalid", status_code=422)
-        normalized_key = self._required(key, "Outfit key")
-        return self.repository.create_outfit_variant(
-            apply_to_character_id=character.id if character is not None else None,
-            expected_outfit_variant_id=apply_to["expected_outfit_variant_id"] if apply_to else None,
-            project_id=project_id,
-            outline_character_id=outline_character_id,
-            key=normalized_key,
-            version=self.repository.next_outfit_version(
-                outline_character_id=outline_character_id,
-                key=normalized_key,
-            ),
-            name=self._required(name, "Outfit name"),
-            garment_components=list(garment_components or []),
-            layer_order=list(layer_order or []),
-            colors=list(colors or []),
-            materials=list(materials or []),
-            patterns=list(patterns or []),
-            accessories=list(accessories or []),
-            trigger_tokens=list(trigger_tokens or []),
-            negative_constraints=negative_constraints.strip(),
-            status=ApprovalStatus.DRAFT,
-        )
-
-    def create_scene_version(
-        self,
-        *,
-        project_id: int,
-        script_scene_id: int,
-        landmarks: list[Any] | None = None,
-        spatial_relations: dict[str, Any] | None = None,
-        camera_presets: list[Any] | None = None,
-        object_states: dict[str, Any] | None = None,
-        color_palette: list[Any] | None = None,
-        lighting_state: dict[str, Any] | None = None,
-        apply_to: dict[str, Any] | None = None,
-    ) -> SceneVisualVersion:
-        """追加场景版本；固定地点只保存固有空间事实，临时状态与光照由页面条件负责。"""
-        self._validate_scene_owner(project_id, script_scene_id)
-        scene = self.repository.get_script_scene(script_scene_id)
-        object_states, lighting_state = {}, {}
-        if apply_to is not None:
-            if scene.task_id != apply_to["script_task_id"]:
-                raise AppError(code="visual.configuration_apply_target_invalid", status_code=422)
-        return self.repository.create_scene_version(
-            apply_to_scene=apply_to is not None,
-            expected_visual_version_id=apply_to["expected_visual_version_id"] if apply_to else None,
-            project_id=project_id,
-            script_scene_id=script_scene_id,
-            version=self.repository.next_scene_version(script_scene_id),
-            landmarks=list(landmarks or []),
-            spatial_relations=dict(spatial_relations or {}),
-            camera_presets=list(camera_presets or []),
-            object_states=dict(object_states or {}),
-            color_palette=list(color_palette or []),
-            lighting_state=dict(lighting_state or {}),
-            status=ApprovalStatus.DRAFT,
-        )
-
-    def list_scene_versions(
-        self,
-        *,
-        project_id: int,
-        script_scene_id: int | None = None,
-    ) -> list[SceneVisualVersion]:
-        self._require_project(project_id)
-        return self.repository.list_scene_versions(
-            project_id=project_id,
-            script_scene_id=script_scene_id,
-        )
-
-    def _require_removable_configuration(
-        self, kind: VisualEntityType, item_id: int,
-    ) -> OutfitVariant | SceneVisualVersion:
-        """删除入口只允许服装和场景，风格及参考原图不参与此次生命周期变更。"""
-        getters = {
-            VisualEntityType.OUTFIT: self.repository.get_outfit_variant,
-            VisualEntityType.SCENE: self.repository.get_scene_version,
-        }
-        getter = getters.get(kind)
-        if getter is None:
-            raise AppError(code="common.validation_error", status_code=422)
-        entity = getter(item_id)
-        if entity is None:
-            raise AppError(code="common.not_found", status_code=404)
-        return entity
-
-    def configuration_usage(self, *, kind: VisualEntityType, item_id: int) -> dict:
-        """返回跨任务的真实绑定范围，供删除确认框展示。"""
-        entity = self._require_removable_configuration(kind, item_id)
-        bindings = self.repository.configuration_bindings(entity)
-        return {
-            "id": entity.id,
-            "status": entity.status.value,
-            "binding_count": len(bindings),
-            "bindings": [{"id": binding.id, "name": binding.name} for binding in bindings],
-        }
-
-    def delete_configuration_draft(self, *, kind: VisualEntityType, item_id: int) -> dict:
-        """删除草稿并解除所有脚本绑定；已确认版本须使用归档入口。"""
-        entity = self._require_removable_configuration(kind, item_id)
-        if entity.status == ApprovalStatus.DELETED:
-            return {"id": item_id}
-        if entity.status != ApprovalStatus.DRAFT:
-            raise AppError(code="visual.configuration_delete_requires_draft", status_code=409)
-        self.repository.retire_configuration(entity, ApprovalStatus.DELETED)
-        return {"id": item_id}
-
-    def set_configuration_status(
-        self,
-        *,
-        kind: str,
-        item_id: int,
-        status: ApprovalStatus,
-    ) -> OutfitVariant | SceneVisualVersion:
-        getters = {
-            "outfit": self.repository.get_outfit_variant,
-            "scene": self.repository.get_scene_version,
-        }
-        getter = getters.get(kind)
-        if getter is None:
-            raise ValueError(f"Unsupported visual configuration kind: {kind}")
-        entity = getter(item_id)
-        if entity is None:
-            raise ValueError(f"Visual configuration not found: {kind}/{item_id}")
-        if entity.status == ApprovalStatus.DELETED or status == ApprovalStatus.DELETED:
-            raise AppError(code="visual.configuration_deleted", status_code=409)
-        if status == ApprovalStatus.ARCHIVED and isinstance(entity, (OutfitVariant, SceneVisualVersion)):
-            self.repository.retire_configuration(entity, status)
-            return entity
-        return self.repository.set_approval_status(entity, status)
-
-    def assign_outfit(self, *, script_character_id: int, outfit_variant_id: int | None):
-        character = self.repository.get_script_character(script_character_id)
-        if character is None:
-            raise ValueError(f"ScriptCharacter not found: {script_character_id}")
-        if outfit_variant_id is not None:
-            variant = self.repository.get_outfit_variant(outfit_variant_id)
-            if (
-                variant is None
-                or variant.outline_character_id != character.outline_character_id
-                or variant.status != ApprovalStatus.APPROVED
-            ):
-                raise ValueError(
-                    f"Approved OutfitVariant not found for character {script_character_id}: "
-                    f"{outfit_variant_id}"
-                )
-        return self.repository.assign_outfit_variant(
-            script_character_id=script_character_id,
-            outfit_variant_id=outfit_variant_id,
-        )
-
-    def select_scene_version(self, *, script_scene_id: int, version_id: int | None):
-        if version_id is not None:
-            version = self.repository.get_scene_version(version_id)
-            if (
-                version is None
-                or version.script_scene_id != script_scene_id
-                or version.status != ApprovalStatus.APPROVED
-            ):
-                raise ValueError(
-                    f"Approved SceneVisualVersion not found for scene {script_scene_id}: "
-                    f"{version_id}"
-                )
-        return self.repository.select_scene_version(
-            script_scene_id=script_scene_id,
-            version_id=version_id,
-        )
-
-    # Assets ------------------------------------------------------------
-    def list_assets(
-        self,
-        *,
-        project_id: int,
-        entity_type: VisualEntityType | None = None,
-        entity_id: int | None = None,
-        status: ApprovalStatus | None = None,
-    ) -> list[VisualAsset]:
-        self._require_project(project_id)
-        return self.repository.list_assets(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            status=status,
-        )
-
-    def upload_asset(
-        self,
-        *,
-        project_id: int,
-        entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
-        role: VisualAssetRole,
-        content: bytes,
-        crop_metadata: dict[str, Any] | None = None,
-        mask_asset_id: int | None = None,
-        source: VisualAssetSource = VisualAssetSource.UPLOAD,
-        source_image_id: int | None = None,
-        approve: bool = False,
-        commit: bool = True,
-        reference_subject_id: int | None = None,
-        outfit_variant_id: int | None = None,
-    ) -> VisualAsset:
-        entity_key = self._reference_owner_key(project_id, entity_type, entity_id,
-            entity_key, reference_subject_id, outfit_variant_id)
-        self._validate_asset_owner(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=entity_key,
-            role=role,
-            reference_subject_id=reference_subject_id,
-        )
-        self._validate_mask_asset(
-            project_id=project_id,
-            mask_asset_id=mask_asset_id,
-            require_approved=approve,
-        )
-        ingested = ImageIngestService(self.repository.session, self.store).ingest(content)
-        version = self.repository.next_asset_version(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=self._optional(entity_key),
-            role=role,
-        )
-        status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
-        return self.repository.create_asset(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=self._optional(entity_key),
-            role=role,
-            storage_kind=VisualAssetStorageKind.LOCAL_FILE,
-            source=source,
-            version=version,
-            object_id=ingested.stored_object.id,
-            mime_type=ingested.content_type,
-            sha256=ingested.sha256,
-            width=ingested.width,
-            height=ingested.height,
-            source_image_id=source_image_id,
-            crop_metadata=crop_metadata or {},
-            mask_asset_id=mask_asset_id,
-            status=status,
-            approved_at=utc_now() if approve else None,
-            commit=commit,
-            reference_subject_id=reference_subject_id,
-            outfit_variant_id=outfit_variant_id,
-        )
-
-    def create_asset_from_object(
-        self,
-        *,
-        project_id: int,
-        entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
-        role: VisualAssetRole,
-        object_id: int,
-        mime_type: str | None,
-        sha256: str | None,
-        width: int | None,
-        height: int | None,
-        source: VisualAssetSource,
-        source_image_id: int | None = None,
-        crop_metadata: dict[str, Any] | None = None,
-        mask_asset_id: int | None = None,
-        approve: bool = False,
-        commit: bool = True,
-        reference_subject_id: int | None = None,
-        outfit_variant_id: int | None = None,
-    ) -> VisualAsset:
-        """复用已入库的内容寻址对象创建视觉资产，不重复复制二进制内容。"""
-
-        entity_key = self._reference_owner_key(
-            project_id,
-            entity_type,
-            entity_id,
-            entity_key,
-            reference_subject_id,
-            outfit_variant_id,
-        )
-        self._validate_asset_owner(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=entity_key,
-            role=role,
-            reference_subject_id=reference_subject_id,
-        )
-        self._validate_mask_asset(
-            project_id=project_id,
-            mask_asset_id=mask_asset_id,
-            require_approved=approve,
-        )
-        version = self.repository.next_asset_version(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=self._optional(entity_key),
-            role=role,
-        )
-        status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
-        return self.repository.create_asset(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=self._optional(entity_key),
-            role=role,
-            storage_kind=VisualAssetStorageKind.LOCAL_FILE,
-            source=source,
-            version=version,
-            object_id=object_id,
-            mime_type=mime_type,
-            sha256=sha256,
-            width=width,
-            height=height,
-            source_image_id=source_image_id,
-            crop_metadata=crop_metadata or {},
-            mask_asset_id=mask_asset_id,
-            status=status,
-            approved_at=utc_now() if approve else None,
-            commit=commit,
-            reference_subject_id=reference_subject_id,
-            outfit_variant_id=outfit_variant_id,
-        )
-
-    def register_renderer_asset(
-        self,
-        *,
-        project_id: int,
-        entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
-        role: VisualAssetRole,
-        renderer_locator: str,
-        sha256: str | None = None,
-        approve: bool = False,
-        reference_subject_id: int | None = None,
-        outfit_variant_id: int | None = None,
-    ) -> VisualAsset:
-        entity_key = self._reference_owner_key(project_id, entity_type, entity_id,
-            entity_key, reference_subject_id, outfit_variant_id)
-        self._validate_asset_owner(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=entity_key,
-            role=role,
-            reference_subject_id=reference_subject_id,
-        )
-        locator = self._required(renderer_locator, "Renderer locator")
-        normalized_hash = self._optional_sha256(sha256, "Asset sha256")
-        status = ApprovalStatus.APPROVED if approve else ApprovalStatus.DRAFT
-        from backend.models.time import utc_now
-
-        return self.repository.create_asset(
-            project_id=project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=self._optional(entity_key),
-            role=role,
-            storage_kind=VisualAssetStorageKind.RENDERER_LOCATOR,
-            source=VisualAssetSource.RENDERER_LOCATOR,
-            version=self.repository.next_asset_version(
-                project_id=project_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                entity_key=self._optional(entity_key),
-                role=role,
-            ),
-            renderer_locator=locator,
-            sha256=normalized_hash,
-            status=status,
-            approved_at=utc_now() if approve else None,
-            reference_subject_id=reference_subject_id,
-            outfit_variant_id=outfit_variant_id,
-        )
-
-    def promote_image(
-        self,
-        *,
-        image_id: int,
-        entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
-        role: VisualAssetRole,
-        approve: bool = False,
-        reference_subject_id: int | None = None,
-        outfit_variant_id: int | None = None,
-    ) -> VisualAsset:
-        image = self.repository.get_comic_image(image_id)
-        if image is None or image.stored_object is None or not self.store.exists(image.stored_object.key):
-            raise ValueError(f"ComicImage file not found: {image_id}")
-        return self.create_asset_from_object(
-            project_id=image.page.project_id,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=entity_key,
-            role=role,
-            object_id=image.object_id,
-            mime_type=image.stored_object.content_type,
-            sha256=image.sha256 or image.stored_object.sha256,
-            width=image.width,
-            height=image.height,
-            source=VisualAssetSource.GENERATED_IMAGE,
-            source_image_id=image.id,
-            approve=approve,
-            reference_subject_id=reference_subject_id,
-            outfit_variant_id=outfit_variant_id,
-        )
-
-    def set_asset_status(self, *, asset_id: int, status: ApprovalStatus, commit: bool = True) -> VisualAsset:
-        asset = self.repository.get_asset(asset_id)
-        if asset is None:
-            raise ValueError(f"VisualAsset not found: {asset_id}")
-        if status == ApprovalStatus.APPROVED:
-            self._validate_mask_asset(
-                project_id=asset.project_id,
-                mask_asset_id=asset.mask_asset_id,
-                require_approved=True,
-            )
-        return self.repository.set_asset_approval_status(asset, status, commit=commit)
-
-    # Validation --------------------------------------------------------
-    def _reference_owner_key(self, project_id, entity_type, entity_id, entity_key,
-            reference_subject_id, outfit_variant_id):
-        """统一上传、生成图转存和远端登记的归属校验，避免目录 id 混入旧版本 id。"""
-        if reference_subject_id is not None:
-            subject = self.repository.get_reference_subject(reference_subject_id)
-            if subject is None or subject.project_id != project_id or subject.entity_type != entity_type:
-                raise AppError("reference.owner_invalid", status_code=422)
-            if entity_type not in {VisualEntityType.SCENE, VisualEntityType.PROP}:
-                raise AppError("reference.owner_invalid", status_code=422)
-            if entity_id is not None:
-                raise AppError("reference.owner_invalid", status_code=422)
-            entity_key = subject.key
-        if outfit_variant_id is not None:
-            outfit = self.repository.get_outfit_variant(outfit_variant_id)
-            if (entity_type != VisualEntityType.CHARACTER or outfit is None
-                    or outfit.project_id != project_id or outfit.outline_character_id != entity_id):
-                raise AppError("reference.outfit_invalid", status_code=422)
-        return entity_key
-
-    def _require_project(self, project_id: int) -> None:
-        if self.repository.get_project(project_id) is None:
-            raise ValueError(f"ComicProject not found: {project_id}")
-
-    def _validate_character_owner(self, project_id: int, character_id: int) -> None:
-        character = self.repository.get_outline_character(character_id)
-        if character is None or character.outline_version.project_id != project_id:
-            raise ValueError(
-                f"OutlineCharacter not found for project {project_id}: {character_id}"
-            )
-
-    def _validate_scene_owner(self, project_id: int, scene_id: int) -> None:
-        scene = self.repository.get_script_scene(scene_id)
-        if scene is None or scene.task.project_id != project_id:
-            raise ValueError(f"ScriptScene not found for project {project_id}: {scene_id}")
-
-    def _validate_asset_owner(
-        self,
-        *,
-        project_id: int,
-        entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
-        role: VisualAssetRole,
-        reference_subject_id: int | None = None,
-    ) -> None:
-        self._require_project(project_id)
-        if role not in ALLOWED_ASSET_ROLES[entity_type]:
-            raise ValueError(
-                f"Visual asset role {role.value} is not valid for {entity_type.value}."
-            )
-        if entity_type == VisualEntityType.CHARACTER:
-            if entity_id is None:
-                raise ValueError("Character visual asset requires entity_id.")
-            self._validate_character_owner(project_id, entity_id)
-            return
-        if entity_type == VisualEntityType.OUTFIT:
-            variant = self.repository.get_outfit_variant(entity_id or 0)
-            if variant is None or variant.project_id != project_id:
-                raise ValueError(f"OutfitVariant not found for project {project_id}: {entity_id}")
-            return
-        if entity_type == VisualEntityType.SCENE:
-            if reference_subject_id is not None:
-                subject = self.repository.get_reference_subject(reference_subject_id)
-                if subject is not None and subject.project_id == project_id and subject.entity_type == entity_type:
-                    return
-                raise AppError("reference.owner_invalid", status_code=422)
-            version = self.repository.get_scene_version(entity_id or 0)
-            if version is None or version.project_id != project_id:
-                raise ValueError(
-                    f"SceneVisualVersion not found for project {project_id}: {entity_id}"
-                )
-            return
-        if not self._optional(entity_key):
-            raise ValueError(f"{entity_type.value} visual asset requires entity_key.")
-
-    def _validate_mask_asset(
-        self,
-        *,
-        project_id: int,
-        mask_asset_id: int | None,
-        require_approved: bool,
-    ) -> None:
-        if mask_asset_id is None:
-            return
-        mask = self.repository.get_asset(mask_asset_id)
-        if (
-            mask is None
-            or mask.project_id != project_id
-            or mask.role != VisualAssetRole.MASK
-            or (require_approved and mask.status != ApprovalStatus.APPROVED)
-        ):
-            raise ValueError(
-                f"Approved mask VisualAsset not found for project {project_id}: "
-                f"{mask_asset_id}"
-            )
 
     @staticmethod
     def _required(value: str, field_name: str) -> str:
@@ -935,23 +869,3 @@ class VisualSettingsService:
         if not normalized:
             raise ValueError(f"{field_name} cannot be empty.")
         return normalized
-
-    @staticmethod
-    def _optional(value: Any) -> str | None:
-        if value is None:
-            return None
-        normalized = str(value).strip()
-        return normalized or None
-
-    @classmethod
-    def _optional_sha256(cls, value: Any, field_name: str) -> str | None:
-        normalized = cls._optional(value)
-        if normalized is None:
-            return None
-        if len(normalized) != 64 or any(
-            character not in "0123456789abcdefABCDEF" for character in normalized
-        ):
-            raise ValueError(
-                f"{field_name} must contain exactly 64 hexadecimal characters."
-            )
-        return normalized.lower()

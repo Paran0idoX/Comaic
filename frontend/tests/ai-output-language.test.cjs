@@ -166,6 +166,7 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
   })
 
   const outlineApi = loader.load('api/outline.ts')
+  const scriptsApi = loader.load('api/scripts.ts')
   const settingsApi = loader.load('api/settings.ts')
   const imageSpecsApi = loader.load('api/imageSpecs.ts')
   const referencesApi = loader.load('api/references.ts')
@@ -201,13 +202,25 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
   assert.equal(requests.at(-1).body.page_id, 1)
   assert.equal(requests.at(-1).body.output_language, 'zh')
 
+  await outlineApi.extractCharactersFromOutline(1, { output_language: 'en' })
+  assert.equal(requests.at(-1).body.output_language, 'en')
+
+  await scriptsApi.generateScriptPlan(10, { output_language: 'en' })
+  assert.equal(requests.at(-1).body.output_language, 'en')
+
+  await scriptsApi.writeScriptPages(10, { output_language: 'zh' })
+  assert.equal(requests.at(-1).body.output_language, 'zh')
+
+  await scriptsApi.reviewScriptPages(10, { output_language: 'follow_ui' })
+  assert.equal(requests.at(-1).body.output_language, 'follow_ui')
+
   await imageSpecsApi.compileImageSpecs(10, { output_language: 'en' })
   assert.equal(requests.at(-1).body.output_language, 'en')
   assert.equal(Object.hasOwn(requests.at(-1).body, 'prompt_language'), false)
 
   await referencesApi.previewReferencePrompts(1, {
     entity_type: 'character',
-    entity_id: 2,
+    character_id: 2,
     roles: ['identity_face'],
     output_language: 'en',
   })

@@ -1,37 +1,40 @@
-from copy import deepcopy
+"""画面设定与项目级资产数据访问层：统一管理服装造型、固定场景、物品与强类型参考原图。"""
+
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
+from backend.i18n.errors import AppError
 from backend.models.comic import (
     ComicImage,
+    ComicPage,
     ComicProject,
+    OutfitVariant,
+    ProjectCharacter,
+    ProjectProp,
+    ProjectScene,
     ReferenceGenerationRun,
     ReferenceImage,
-    OutlineCharacter,
-    OutfitVariant,
-    ReferenceSubject,
-    SceneVisualVersion,
-    ScriptCharacter,
-    ScriptScene,
+    ScriptSectionCharacter,
     VisualAsset,
+    script_section_scene_table,
 )
 from backend.models.enums import (
     ApprovalStatus,
     CharacterVisualType,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.models.time import utc_now
-from backend.i18n.errors import AppError
 
 
 class VisualSettingsRepository:
-    """画面设定数据访问层；只负责实体的查询、版本追加和状态更新。"""
+    """项目级视觉资产（服装、场景、物品、参考原图）的数据访问层。"""
 
     def __init__(self, session: Session):
         self.session = session
@@ -39,54 +42,62 @@ class VisualSettingsRepository:
     def get_project(self, project_id: int) -> ComicProject | None:
         return self.session.get(ComicProject, project_id)
 
-    def get_outline_character(self, character_id: int) -> OutlineCharacter | None:
-        return self.session.get(OutlineCharacter, character_id)
+    def get_character(self, character_id: int) -> ProjectCharacter | None:
+        return self.session.get(ProjectCharacter, character_id)
 
-    def update_outline_character_visual_type(
+    def update_character_visual_type(
         self,
         *,
         character_id: int,
         visual_type: CharacterVisualType,
-    ) -> OutlineCharacter:
-        character = self.get_outline_character(character_id)
+    ) -> ProjectCharacter:
+        character = self.get_character(character_id)
         if character is None:
-            raise ValueError(f"OutlineCharacter not found: {character_id}")
+            raise ValueError(f"ProjectCharacter not found: {character_id}")
         character.visual_type = visual_type
         self.session.commit()
         self.session.refresh(character)
         return character
 
-    def get_script_scene(self, scene_id: int) -> ScriptScene | None:
-        return self.session.get(ScriptScene, scene_id)
-
-    def get_script_character(self, character_id: int) -> ScriptCharacter | None:
-        return self.session.get(ScriptCharacter, character_id)
+    def get_section_character(
+        self, section_character_id: int
+    ) -> ScriptSectionCharacter | None:
+        return self.session.scalar(
+            select(ScriptSectionCharacter)
+            .where(ScriptSectionCharacter.id == section_character_id)
+            .options(
+                selectinload(ScriptSectionCharacter.section),
+                selectinload(ScriptSectionCharacter.character),
+            )
+        )
 
     def get_comic_image(self, image_id: int) -> ComicImage | None:
-        return self.session.get(ComicImage, image_id)
+        return self.session.scalar(
+            select(ComicImage)
+            .where(ComicImage.id == image_id)
+            .options(selectinload(ComicImage.stored_object))
+        )
 
-    def get_reference_subject(self, subject_id: int) -> ReferenceSubject | None:
-        return self.session.get(ReferenceSubject, subject_id)
+    # ------------------------------------------------------------------
+    # Outfit variants（角色服装造型版本）
+    # ------------------------------------------------------------------
 
-    # Outfit variants ---------------------------------------------------
     def list_outfit_variants(
         self,
         *,
         project_id: int,
-        outline_character_id: int | None = None,
+        character_id: int | None = None,
     ) -> list[OutfitVariant]:
         statement = select(OutfitVariant).where(
             OutfitVariant.project_id == project_id,
             OutfitVariant.status != ApprovalStatus.DELETED,
         )
-        if outline_character_id is not None:
-            statement = statement.where(
-                OutfitVariant.outline_character_id == outline_character_id
-            )
+        if character_id is not None:
+            statement = statement.where(OutfitVariant.character_id == character_id)
         return list(
             self.session.scalars(
                 statement.order_by(
-                    OutfitVariant.outline_character_id,
+                    OutfitVariant.character_id,
                     OutfitVariant.key,
                     OutfitVariant.version.desc(),
                 )
@@ -97,225 +108,297 @@ class VisualSettingsRepository:
         return self.session.get(OutfitVariant, variant_id)
 
     def get_latest_outfit_variant_by_key(
-        self,
-        *,
-        outline_character_id: int,
-        key: str,
+        self, *, character_id: int, key: str
     ) -> OutfitVariant | None:
-        """按 key 读取最新版本，包含删除/归档标记以阻止已舍弃内容重新派生。"""
-
         statement = (
             select(OutfitVariant)
-            .where(
-                OutfitVariant.outline_character_id == outline_character_id,
-                OutfitVariant.key == key,
-            )
+            .where(OutfitVariant.character_id == character_id, OutfitVariant.key == key)
             .order_by(OutfitVariant.version.desc())
             .limit(1)
         )
         return self.session.scalar(statement)
 
-    def next_outfit_version(self, *, outline_character_id: int, key: str) -> int:
+    def next_outfit_version(self, *, character_id: int, key: str) -> int:
         current = self.session.scalar(
             select(func.max(OutfitVariant.version)).where(
-                OutfitVariant.outline_character_id == outline_character_id,
+                OutfitVariant.character_id == character_id,
                 OutfitVariant.key == key,
             )
         )
         return int(current or 0) + 1
 
     def create_outfit_variant(
-        self, *, apply_to_character_id: int | None = None,
-        expected_outfit_variant_id: int | None = None, **values: Any,
+        self,
+        *,
+        apply_to_section_character_id: int | None = None,
+        expected_outfit_variant_id: int | None = None,
+        commit: bool = True,
+        **values: Any,
     ) -> OutfitVariant:
-        """将新增、人工确认与单个分段的绑定放在同一事务中。"""
         variant = OutfitVariant(**values)
         self.session.add(variant)
         try:
-            if apply_to_character_id is not None:
+            if apply_to_section_character_id is not None:
                 variant.status = ApprovalStatus.APPROVED
                 variant.approved_at = utc_now()
                 self.session.flush()
                 result = self.session.execute(
-                    update(ScriptCharacter).where(
-                        ScriptCharacter.id == apply_to_character_id,
-                        ScriptCharacter.outfit_variant_id == expected_outfit_variant_id,
-                    ).values(outfit_variant_id=variant.id).execution_options(synchronize_session=False)
+                    update(ScriptSectionCharacter)
+                    .where(
+                        ScriptSectionCharacter.id == apply_to_section_character_id,
+                        ScriptSectionCharacter.outfit_variant_id
+                        == expected_outfit_variant_id,
+                    )
+                    .values(outfit_variant_id=variant.id)
+                    .execution_options(synchronize_session=False)
                 )
                 if result.rowcount != 1:
-                    raise AppError(code="visual.configuration_binding_changed", status_code=409)
-            self.session.commit()
+                    raise AppError(
+                        code="visual.configuration_binding_changed", status_code=409
+                    )
+            if commit:
+                self.session.commit()
+                self.session.refresh(variant)
+            else:
+                self.session.flush()
         except Exception:
-            self.session.rollback()
+            if commit:
+                self.session.rollback()
             raise
-        self.session.refresh(variant)
         return variant
 
     def assign_outfit_variant(
         self,
         *,
-        script_character_id: int,
+        section_character_id: int,
         outfit_variant_id: int | None,
-    ) -> ScriptCharacter:
-        character = self.session.get(ScriptCharacter, script_character_id)
-        if character is None:
-            raise ValueError(f"ScriptCharacter not found: {script_character_id}")
-        character.outfit_variant_id = outfit_variant_id
-        self.session.commit()
-        self.session.refresh(character)
-        return character
+        commit: bool = True,
+    ) -> ScriptSectionCharacter:
+        item = self.session.get(ScriptSectionCharacter, section_character_id)
+        if item is None:
+            raise ValueError(f"ScriptSectionCharacter not found: {section_character_id}")
+        item.outfit_variant_id = outfit_variant_id
+        if commit:
+            self.session.commit()
+            self.session.refresh(item)
+        else:
+            self.session.flush()
+        return item
 
-    # Scene visual versions --------------------------------------------
-    def list_scene_versions(
+    def outfit_bindings(self, outfit_id: int) -> list[ScriptSectionCharacter]:
+        return list(
+            self.session.scalars(
+                select(ScriptSectionCharacter)
+                .where(ScriptSectionCharacter.outfit_variant_id == outfit_id)
+                .options(selectinload(ScriptSectionCharacter.section))
+            )
+        )
+
+    def retire_outfit(self, outfit: OutfitVariant, status: ApprovalStatus) -> None:
+        for binding in self.outfit_bindings(outfit.id):
+            binding.outfit_variant_id = None
+        outfit.status = status
+        if status != ApprovalStatus.APPROVED:
+            outfit.approved_at = None
+        self.session.commit()
+
+    # ------------------------------------------------------------------
+    # ProjectScene（项目级固定场景唯一真值）
+    # ------------------------------------------------------------------
+
+    def list_scenes(
         self,
         *,
         project_id: int,
-        script_scene_id: int | None = None,
-    ) -> list[SceneVisualVersion]:
-        statement = select(SceneVisualVersion).where(
-            SceneVisualVersion.project_id == project_id,
-            SceneVisualVersion.status != ApprovalStatus.DELETED,
+        include_archived: bool = False,
+    ) -> list[ProjectScene]:
+        statement = select(ProjectScene).where(
+            ProjectScene.project_id == project_id,
+            ProjectScene.status != ApprovalStatus.DELETED,
         )
-        if script_scene_id is not None:
-            statement = statement.where(
-                SceneVisualVersion.script_scene_id == script_scene_id
-            )
+        if not include_archived:
+            statement = statement.where(ProjectScene.status != ApprovalStatus.ARCHIVED)
         return list(
             self.session.scalars(
-                statement.order_by(
-                    SceneVisualVersion.script_scene_id,
-                    SceneVisualVersion.version.desc(),
-                )
+                statement.order_by(ProjectScene.scene_key, ProjectScene.id)
             )
         )
 
-    def get_scene_version(self, version_id: int) -> SceneVisualVersion | None:
-        return self.session.get(SceneVisualVersion, version_id)
+    def get_scene(self, scene_id: int) -> ProjectScene | None:
+        return self.session.get(ProjectScene, scene_id)
 
-    def get_scene_version_by_content(
-        self,
-        *,
-        script_scene_id: int,
-        landmarks: list[Any],
-        spatial_relations: dict[str, Any],
-        camera_presets: list[Any],
-        object_states: dict[str, Any],
-        color_palette: list[Any],
-        lighting_state: dict[str, Any],
-    ) -> SceneVisualVersion | None:
-        """按内容匹配版本，保留删除/归档标记供自动派生识别用户舍弃意图。"""
-
-        versions = self.session.scalars(
-            select(SceneVisualVersion)
-            .where(SceneVisualVersion.script_scene_id == script_scene_id)
-            .order_by(SceneVisualVersion.version.desc())
-        )
-        for item in versions:
-            if (
-                item.landmarks == landmarks
-                and item.spatial_relations == spatial_relations
-                and item.camera_presets == camera_presets
-                and item.object_states == object_states
-                and item.color_palette == color_palette
-                and item.lighting_state == lighting_state
-            ):
-                return item
-        return None
-
-    def next_scene_version(self, script_scene_id: int) -> int:
-        current = self.session.scalar(
-            select(func.max(SceneVisualVersion.version)).where(
-                SceneVisualVersion.script_scene_id == script_scene_id
+    def get_scene_by_key(self, *, project_id: int, scene_key: str) -> ProjectScene | None:
+        return self.session.scalar(
+            select(ProjectScene).where(
+                ProjectScene.project_id == project_id,
+                ProjectScene.scene_key == scene_key,
             )
         )
-        return int(current or 0) + 1
 
-    def create_scene_version(
-        self, *, apply_to_scene: bool = False,
-        expected_visual_version_id: int | None = None, **values: Any,
-    ) -> SceneVisualVersion:
-        """仅更新目标场景；原绑定变化时回滚新增版本及确认状态。"""
-        version = SceneVisualVersion(**values)
-        self.session.add(version)
-        try:
-            if apply_to_scene:
-                version.status = ApprovalStatus.APPROVED
-                version.approved_at = utc_now()
-                self.session.flush()
-                result = self.session.execute(
-                    update(ScriptScene).where(
-                        ScriptScene.id == version.script_scene_id,
-                        ScriptScene.selected_visual_version_id == expected_visual_version_id,
-                    ).values(selected_visual_version_id=version.id).execution_options(synchronize_session=False)
-                )
-                if result.rowcount != 1:
-                    raise AppError(code="visual.configuration_binding_changed", status_code=409)
+    def create_scene(self, *, commit: bool = True, **values: Any) -> ProjectScene:
+        scene = ProjectScene(**values)
+        if scene.status == ApprovalStatus.APPROVED and scene.approved_at is None:
+            scene.approved_at = utc_now()
+        self.session.add(scene)
+        if commit:
             self.session.commit()
-        except Exception:
-            self.session.rollback()
-            raise
-        self.session.refresh(version)
-        return version
-
-    def select_scene_version(
-        self,
-        *,
-        script_scene_id: int,
-        version_id: int | None,
-    ) -> ScriptScene:
-        scene = self.session.get(ScriptScene, script_scene_id)
-        if scene is None:
-            raise ValueError(f"ScriptScene not found: {script_scene_id}")
-        scene.selected_visual_version_id = version_id
-        self.session.commit()
-        self.session.refresh(scene)
+            self.session.refresh(scene)
+        else:
+            self.session.flush()
         return scene
 
-    def configuration_bindings(
-        self, entity: OutfitVariant | SceneVisualVersion,
-    ) -> list[ScriptCharacter | ScriptScene]:
-        """查询所有脚本任务中的绑定，删除共享服装不能只处理当前分段。"""
-        if isinstance(entity, OutfitVariant):
-            statement = select(ScriptCharacter).where(ScriptCharacter.outfit_variant_id == entity.id)
+    def update_scene(
+        self, scene_id: int, *, values: dict[str, Any], commit: bool = True
+    ) -> ProjectScene:
+        scene = self.session.get(ProjectScene, scene_id)
+        if scene is None:
+            raise ValueError(f"ProjectScene not found: {scene_id}")
+        for key, value in values.items():
+            setattr(scene, key, value)
+        if commit:
+            self.session.commit()
+            self.session.refresh(scene)
         else:
-            statement = select(ScriptScene).where(ScriptScene.selected_visual_version_id == entity.id)
-        return list(self.session.scalars(statement))
+            self.session.flush()
+        return scene
 
-    def retire_configuration(
-        self, entity: OutfitVariant | SceneVisualVersion, status: ApprovalStatus,
-    ) -> None:
-        """同一事务解除绑定并记录删除/归档；保留行和原图，避免历史溯源断裂。"""
-        for binding in self.configuration_bindings(entity):
-            if isinstance(binding, ScriptCharacter):
-                binding.outfit_variant_id = None
-            else:
-                binding.selected_visual_version_id = None
-        entity.status = status
-        self.session.commit()
+    def is_scene_referenced(self, scene_id: int) -> bool:
+        in_section = (
+            self.session.scalar(
+                select(script_section_scene_table.c.section_id)
+                .where(script_section_scene_table.c.scene_id == scene_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if in_section:
+            return True
+        return (
+            self.session.scalar(
+                select(ComicPage.id)
+                .where(
+                    (ComicPage.scene_id == scene_id)
+                    | (ComicPage.planned_scene_id == scene_id)
+                )
+                .limit(1)
+            )
+            is not None
+        )
 
-    # Visual assets -----------------------------------------------------
+    def delete_scene(self, scene_id: int, *, commit: bool = True) -> None:
+        scene = self.session.get(ProjectScene, scene_id)
+        if scene is None:
+            raise ValueError(f"ProjectScene not found: {scene_id}")
+        self.session.delete(scene)
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+
+    # ------------------------------------------------------------------
+    # ProjectProp（项目级物品目录）
+    # ------------------------------------------------------------------
+
+    def list_props(
+        self,
+        *,
+        project_id: int,
+        include_archived: bool = False,
+    ) -> list[ProjectProp]:
+        statement = select(ProjectProp).where(
+            ProjectProp.project_id == project_id,
+            ProjectProp.status != ApprovalStatus.DELETED,
+        )
+        if not include_archived:
+            statement = statement.where(ProjectProp.status != ApprovalStatus.ARCHIVED)
+        return list(
+            self.session.scalars(statement.order_by(ProjectProp.prop_key, ProjectProp.id))
+        )
+
+    def get_prop(self, prop_id: int) -> ProjectProp | None:
+        return self.session.get(ProjectProp, prop_id)
+
+    def get_prop_by_key(self, *, project_id: int, prop_key: str) -> ProjectProp | None:
+        return self.session.scalar(
+            select(ProjectProp).where(
+                ProjectProp.project_id == project_id,
+                ProjectProp.prop_key == prop_key,
+            )
+        )
+
+    def create_prop(self, *, commit: bool = True, **values: Any) -> ProjectProp:
+        prop = ProjectProp(**values)
+        if prop.status == ApprovalStatus.APPROVED and prop.approved_at is None:
+            prop.approved_at = utc_now()
+        self.session.add(prop)
+        if commit:
+            self.session.commit()
+            self.session.refresh(prop)
+        else:
+            self.session.flush()
+        return prop
+
+    def update_prop(
+        self, prop_id: int, *, values: dict[str, Any], commit: bool = True
+    ) -> ProjectProp:
+        prop = self.session.get(ProjectProp, prop_id)
+        if prop is None:
+            raise ValueError(f"ProjectProp not found: {prop_id}")
+        for key, value in values.items():
+            setattr(prop, key, value)
+        if commit:
+            self.session.commit()
+            self.session.refresh(prop)
+        else:
+            self.session.flush()
+        return prop
+
+    def delete_prop(self, prop_id: int, *, commit: bool = True) -> None:
+        prop = self.session.get(ProjectProp, prop_id)
+        if prop is None:
+            raise ValueError(f"ProjectProp not found: {prop_id}")
+        self.session.delete(prop)
+        if commit:
+            self.session.commit()
+        else:
+            self.session.flush()
+
+    # ------------------------------------------------------------------
+    # VisualAsset（强类型独立参考原图与互斥审批）
+    # ------------------------------------------------------------------
+
     def list_assets(
         self,
         *,
         project_id: int,
         entity_type: VisualEntityType | None = None,
-        entity_id: int | None = None,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
         status: ApprovalStatus | None = None,
     ) -> list[VisualAsset]:
-        statement = select(VisualAsset).where(VisualAsset.project_id == project_id).options(
-            selectinload(VisualAsset.stored_object)
+        statement = (
+            select(VisualAsset)
+            .where(VisualAsset.project_id == project_id)
+            .options(selectinload(VisualAsset.stored_object))
         )
         if entity_type is not None:
             statement = statement.where(VisualAsset.entity_type == entity_type)
-        if entity_id is not None:
-            statement = statement.where(VisualAsset.entity_id == entity_id)
+        if character_id is not None:
+            statement = statement.where(VisualAsset.character_id == character_id)
+        if scene_id is not None:
+            statement = statement.where(VisualAsset.scene_id == scene_id)
+        if prop_id is not None:
+            statement = statement.where(VisualAsset.prop_id == prop_id)
         if status is not None:
             statement = statement.where(VisualAsset.status == status)
         return list(
             self.session.scalars(
                 statement.order_by(
                     VisualAsset.entity_type,
-                    VisualAsset.entity_id,
+                    VisualAsset.character_id,
+                    VisualAsset.scene_id,
+                    VisualAsset.prop_id,
                     VisualAsset.role,
                     VisualAsset.version.desc(),
                 )
@@ -334,16 +417,18 @@ class VisualSettingsRepository:
         *,
         project_id: int,
         entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
         role: VisualAssetRole,
     ) -> int:
         current = self.session.scalar(
             select(func.max(VisualAsset.version)).where(
                 VisualAsset.project_id == project_id,
                 VisualAsset.entity_type == entity_type,
-                VisualAsset.entity_id == entity_id,
-                VisualAsset.entity_key == entity_key,
+                VisualAsset.character_id == character_id,
+                VisualAsset.scene_id == scene_id,
+                VisualAsset.prop_id == prop_id,
                 VisualAsset.role == role,
             )
         )
@@ -354,37 +439,33 @@ class VisualSettingsRepository:
         *,
         project_id: int,
         entity_type: VisualEntityType,
-        entity_id: int | None,
-        entity_key: str | None,
         role: VisualAssetRole,
-        storage_kind: VisualAssetStorageKind,
         source: VisualAssetSource,
         version: int,
-        object_id: int | None = None,
-        renderer_locator: str | None = None,
+        object_id: int,
+        sha256: str,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
+        outfit_variant_id: int | None = None,
         mime_type: str | None = None,
-        sha256: str | None = None,
         width: int | None = None,
         height: int | None = None,
         source_image_id: int | None = None,
         derived_from_asset_id: int | None = None,
-        crop_metadata: dict[str, Any] | None = None,
-        mask_asset_id: int | None = None,
         status: ApprovalStatus = ApprovalStatus.DRAFT,
         approved_at: datetime | None = None,
         commit: bool = True,
-        reference_subject_id: int | None = None,
-        outfit_variant_id: int | None = None,
     ) -> VisualAsset:
         asset = VisualAsset(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=entity_key,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
+            outfit_variant_id=outfit_variant_id,
             role=role,
-            storage_kind=storage_kind,
             object_id=object_id,
-            renderer_locator=renderer_locator,
             mime_type=mime_type,
             sha256=sha256,
             width=width,
@@ -393,29 +474,22 @@ class VisualSettingsRepository:
             status=status,
             source=source,
             source_image_id=source_image_id,
-            reference_subject_id=reference_subject_id,
-            outfit_variant_id=outfit_variant_id,
             derived_from_asset_id=derived_from_asset_id,
-            crop_metadata=deepcopy(crop_metadata) if crop_metadata is not None else {},
-            mask_asset_id=mask_asset_id,
             approved_at=approved_at,
         )
         self.session.add(asset)
         if status == ApprovalStatus.APPROVED:
-            # 先获得新素材 id，与同槽旧图的撤回一起提交，不能留下两个当前参考图。
             self.session.flush()
             self.set_asset_approval_status(asset, status, commit=False)
         if commit:
             self.session.commit()
-            self.session.refresh(asset)
-        else:
-            # 三件套批准需要三个资产与候选状态在同一事务中提交。
-            self.session.flush()
+            return self.get_asset(asset.id)  # type: ignore[return-value]
+        self.session.flush()
         return asset
 
     def set_approval_status(
         self,
-        entity: OutfitVariant | SceneVisualVersion | VisualAsset,
+        entity: OutfitVariant | ProjectScene | ProjectProp | VisualAsset,
         status: ApprovalStatus,
     ):
         if isinstance(entity, VisualAsset):
@@ -426,15 +500,30 @@ class VisualSettingsRepository:
         self.session.refresh(entity)
         return entity
 
-    def set_asset_approval_status(self, asset: VisualAsset, status: ApprovalStatus, *, commit: bool = True):
-        """确认图与同用途、同适用范围旧图的撤回在同一事务中完成；旧图回到候选。"""
+    def set_asset_approval_status(
+        self,
+        asset: VisualAsset,
+        status: ApprovalStatus,
+        *,
+        commit: bool = True,
+    ) -> VisualAsset:
+        """确认新图时同槽旧图在同一事务退回 DRAFT，保证每槽最多 1 张已确认原图。"""
+
         changed_ids = [asset.id]
         if status == ApprovalStatus.APPROVED:
             scope = self._reference_slot_scope(asset)
-            if scope is not None:
-                changed_ids.extend(self.session.scalars(update(VisualAsset).where(
-                    VisualAsset.id != asset.id, VisualAsset.status == ApprovalStatus.APPROVED, *scope,
-                ).values(status=ApprovalStatus.DRAFT, approved_at=None).returning(VisualAsset.id)))
+            changed_ids.extend(
+                self.session.scalars(
+                    update(VisualAsset)
+                    .where(
+                        VisualAsset.id != asset.id,
+                        VisualAsset.status == ApprovalStatus.APPROVED,
+                        *scope,
+                    )
+                    .values(status=ApprovalStatus.DRAFT, approved_at=None)
+                    .returning(VisualAsset.id)
+                )
+            )
         previously_approved = asset.status == ApprovalStatus.APPROVED
         asset.status = status
         if status != ApprovalStatus.APPROVED:
@@ -442,48 +531,50 @@ class VisualSettingsRepository:
         elif not previously_approved or asset.approved_at is None:
             asset.approved_at = utc_now()
         self.session.flush()
-        runs = self.session.scalars(select(ReferenceGenerationRun).where(
-            ReferenceGenerationRun.id.in_(select(ReferenceImage.run_id).where(
-                ReferenceImage.promoted_asset_id.in_(changed_ids)))))
+
+        runs = self.session.scalars(
+            select(ReferenceGenerationRun).where(
+                ReferenceGenerationRun.id.in_(
+                    select(ReferenceImage.run_id).where(
+                        ReferenceImage.promoted_asset_id.in_(changed_ids)
+                    )
+                )
+            )
+        )
         for run in runs:
-            # promoted_asset_id 保留转存关联；是否可用由素材当前状态决定，便于再次确认同一原图。
-            run.review_status = ApprovalStatus.APPROVED if any(
-                image.promoted_asset and image.promoted_asset.status == ApprovalStatus.APPROVED
-                for image in run.images) else ApprovalStatus.DRAFT
+            run.review_status = (
+                ApprovalStatus.APPROVED
+                if any(
+                    image.promoted_asset
+                    and image.promoted_asset.status == ApprovalStatus.APPROVED
+                    for image in run.images
+                )
+                else ApprovalStatus.DRAFT
+            )
         if commit:
             self.session.commit()
-            self.session.refresh(asset)
+            return self.get_asset(asset.id)  # type: ignore[return-value]
         return asset
 
-    def _reference_slot_scope(self, asset: VisualAsset):
-        """仅三个参考类别互斥，控制图与历史风格不参与；人物用途和场景范围不能互相撤回。"""
-        scope = [VisualAsset.project_id == asset.project_id, VisualAsset.entity_type == asset.entity_type,
-                 VisualAsset.role == asset.role]
-        if asset.entity_type == VisualEntityType.CHARACTER and asset.role in {
-            VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_FULL_BODY,
-            VisualAssetRole.IDENTITY_SIDE, VisualAssetRole.IDENTITY_BACK,
-        }:
-            scope.append(VisualAsset.entity_id == asset.entity_id)
+    @staticmethod
+    def _reference_slot_scope(asset: VisualAsset) -> list[Any]:
+        scope: list[Any] = [
+            VisualAsset.project_id == asset.project_id,
+            VisualAsset.entity_type == asset.entity_type,
+            VisualAsset.role == asset.role,
+        ]
+        if asset.entity_type == VisualEntityType.CHARACTER:
+            scope.append(VisualAsset.character_id == asset.character_id)
             if asset.role != VisualAssetRole.IDENTITY_FACE:
                 scope.append(VisualAsset.outfit_variant_id == asset.outfit_variant_id)
-        elif asset.entity_type == VisualEntityType.SCENE and asset.role == VisualAssetRole.SCENE_MASTER:
-            scope.append(VisualAsset.entity_id == asset.entity_id)
-            subject_id = asset.reference_subject_id
-            if asset.entity_id is not None:
-                version = self.get_scene_version(asset.entity_id)
-                subject_id = subject_id or (version.script_scene.reference_subject_id if version else None)
-                # 旧版本专用图没有目录 id；只与本版本当前条目的新图互斥，避免波及已改绑条目。
-                scope.append(or_(VisualAsset.reference_subject_id == subject_id,
-                                 VisualAsset.reference_subject_id.is_(None)))
-            else:
-                scope.append(VisualAsset.reference_subject_id == subject_id)
-                if subject_id is None:
-                    scope.append(VisualAsset.entity_key == asset.entity_key)
-        elif asset.entity_type == VisualEntityType.PROP and asset.role == VisualAssetRole.PROP_REFERENCE:
-            scope.extend([VisualAsset.reference_subject_id == asset.reference_subject_id,
-                          VisualAsset.entity_id == asset.entity_id])
-            if asset.reference_subject_id is None:
-                scope.append(VisualAsset.entity_key == asset.entity_key)
+        elif asset.entity_type == VisualEntityType.SCENE:
+            scope.append(VisualAsset.scene_id == asset.scene_id)
         else:
-            return None
+            scope.append(VisualAsset.prop_id == asset.prop_id)
         return scope
+
+    def commit(self) -> None:
+        self.session.commit()
+
+    def rollback(self) -> None:
+        self.session.rollback()

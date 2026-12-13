@@ -1,7 +1,7 @@
 import type { JobStatus, JobStreamEvent } from '@/api/jobs'
-import type { ScriptPage, ScriptSection, ScriptTask } from '@/api/scripts'
+import type { ComicScript, ScriptPage, ScriptSection } from '@/api/scripts'
 
-export type ScriptJobKind = 'script_generation' | 'script_review'
+export type ScriptWritingJobKind = 'script_writing' | 'script_review'
 
 export type ScriptRunEventEntry = {
   seq: number
@@ -16,9 +16,9 @@ export type ScriptRunReviewSummary = {
   failedPageNos: number[]
 }
 
-export type ScriptRunState = {
-  jobKind: ScriptJobKind | null
-  taskId: number | null
+export type ScriptWritingRunState = {
+  jobKind: ScriptWritingJobKind | null
+  scriptId: number | null
   projectId: number | null
   status: JobStatus | 'idle'
   total: number
@@ -65,7 +65,7 @@ const isScriptSection = (value: unknown): value is ScriptSection => {
   return Boolean(
     rec &&
       typeof rec.id === 'number' &&
-      typeof rec.task_id === 'number' &&
+      typeof rec.script_id === 'number' &&
       typeof rec.section_no === 'number',
   )
 }
@@ -96,55 +96,34 @@ const prependTimeline = (
   entry: ScriptRunEventEntry,
 ): ScriptRunEventEntry[] => [entry, ...timeline].slice(0, MAX_TIMELINE_ENTRIES)
 
-export const mapJobStatusToScriptTaskStatus = (status: JobStatus): ScriptTask['status'] =>
-  status === 'queued' ? 'pending' : status
+export const createScriptWritingRunState = (
+  script?: Pick<ComicScript, 'id' | 'project_id' | 'total_pages'> | null,
+  jobKind: ScriptWritingJobKind | null = null,
+): ScriptWritingRunState => ({
+  jobKind,
+  scriptId: script?.id ?? null,
+  projectId: script?.project_id ?? null,
+  status: 'idle',
+  total: jobKind === 'script_review' ? 0 : toNonNegativeInt(script?.total_pages, 0),
+  completed: 0,
+  failed: 0,
+  percentage: 0,
+  sectionsById: {},
+  pagesById: {},
+  timeline: [],
+  structureRevision: 0,
+  reviewSummary: null,
+  errorCode: null,
+  errorParams: {},
+  done: false,
+  lastSeq: 0,
+})
 
-const mapTaskStatusToJobStatus = (status: string | undefined): JobStatus | 'idle' => {
-  if (status === 'pending' || status === 'queued') return 'queued'
-  if (status === 'running' || status === 'succeeded' || status === 'failed' || status === 'suspended') {
-    return status
-  }
-  return 'idle'
-}
-
-export const createScriptRunState = (
-  task?: Pick<
-    ScriptTask,
-    'id' | 'project_id' | 'status' | 'mode' | 'total_pages' | 'error_code'
-  > | null,
-  jobKind: ScriptJobKind | null = null,
-): ScriptRunState => {
-  const expectedTotal =
-    task?.mode === 'single' ? 1 : toNonNegativeInt(task?.total_pages, 0)
-  const status =
-    jobKind === 'script_review' ? 'idle' : mapTaskStatusToJobStatus(task?.status)
-  return {
-    jobKind,
-    taskId: task?.id ?? null,
-    projectId: task?.project_id ?? null,
-    status,
-    total: jobKind === 'script_review' ? 0 : expectedTotal,
-    completed: 0,
-    failed: 0,
-    percentage: status === 'succeeded' ? 100 : 0,
-    sectionsById: {},
-    pagesById: {},
-    timeline: [],
-    structureRevision: 0,
-    reviewSummary: null,
-    errorCode: jobKind === 'script_review' ? null : (task?.error_code ?? null),
-    errorParams: {},
-    // 仅在归约到本轮事件流的 done 帧后置为 true，避免历史终态基线短路新订阅。
-    done: false,
-    lastSeq: 0,
-  }
-}
-
-/** 分页脚本生成与复审 Job 事件纯函数归约器：幂等消费重放与实时事件，不修改入参对象。 */
-export const reduceScriptRunEvent = (
-  state: ScriptRunState,
+/** Step 2 页面脚本写作与复审 Job 事件纯函数归约器：幂等消费重放与实时事件。 */
+export const reduceScriptWritingEvent = (
+  state: ScriptWritingRunState,
   event: JobStreamEvent,
-): ScriptRunState => {
+): ScriptWritingRunState => {
   if (event.type !== 'done' && event.seq > 0 && event.seq <= state.lastSeq) {
     return state
   }
@@ -153,7 +132,7 @@ export const reduceScriptRunEvent = (
     const result = toRecord(event.data.result)
     const resultProgress = toRecord(result?.progress)
     const nextStatus = event.data.status
-    const taskId = toPositiveInt(result?.task_id, state.taskId)
+    const scriptId = toPositiveInt(result?.script_id, state.scriptId)
     const projectId = toPositiveInt(result?.project_id, state.projectId)
     const total = resultProgress
       ? toNonNegativeInt(resultProgress.total, state.total)
@@ -179,24 +158,10 @@ export const reduceScriptRunEvent = (
       : state.reviewSummary
     const clearsOldError =
       nextStatus === 'queued' || nextStatus === 'running' || nextStatus === 'succeeded'
-    const nextErrorCode = clearsOldError
-      ? null
-      : event.data.error_code !== undefined
-        ? event.data.error_code
-        : nextStatus === 'suspended'
-          ? null
-          : state.errorCode
-    const nextErrorParams = clearsOldError
-      ? {}
-      : event.data.error_params !== undefined
-        ? { ...event.data.error_params }
-        : nextStatus === 'suspended'
-          ? {}
-          : state.errorParams
 
     return {
       ...state,
-      taskId,
+      scriptId,
       projectId,
       status: nextStatus,
       total,
@@ -207,8 +172,20 @@ export const reduceScriptRunEvent = (
           ? 100
           : computePercentage(completed, failed, total, state.percentage),
       reviewSummary,
-      errorCode: nextErrorCode,
-      errorParams: nextErrorParams,
+      errorCode: clearsOldError
+        ? null
+        : event.data.error_code !== undefined
+          ? event.data.error_code
+          : nextStatus === 'suspended'
+            ? null
+            : state.errorCode,
+      errorParams: clearsOldError
+        ? {}
+        : event.data.error_params !== undefined
+          ? { ...event.data.error_params }
+          : nextStatus === 'suspended'
+            ? {}
+            : state.errorParams,
       lastSeq: Math.max(state.lastSeq, event.seq),
     }
   }
@@ -216,35 +193,24 @@ export const reduceScriptRunEvent = (
   if (event.type === 'progress') {
     const data = event.data
     const kind = typeof data.kind === 'string' && data.kind ? data.kind : 'phase'
-    const taskId = toPositiveInt(data.task_id, state.taskId)
+    const scriptId = toPositiveInt(data.script_id, state.scriptId)
     const projectId = toPositiveInt(data.project_id, state.projectId)
     const total = toNonNegativeInt(data.total, state.total)
     const completed = toNonNegativeInt(data.completed, state.completed)
     const failed = toNonNegativeInt(data.failed, state.failed)
-    const inferredKind: ScriptJobKind | null =
+    const inferredKind: ScriptWritingJobKind | null =
       state.jobKind ??
       (kind === 'phase' && data.code === 'script.review_existing.started'
         ? 'script_review'
-        : kind === 'section_plan' || kind === 'section' || kind === 'section_pages'
-          ? 'script_generation'
+        : kind === 'section' || kind === 'section_pages'
+          ? 'script_writing'
           : null)
 
     let sectionsById = state.sectionsById
     let pagesById = state.pagesById
     let structureRevision = state.structureRevision
 
-    if (kind === 'section_plan') {
-      if (Array.isArray(data.sections)) {
-        const nextSections = { ...sectionsById }
-        for (const item of data.sections) {
-          if (isScriptSection(item)) {
-            nextSections[item.id] = item
-          }
-        }
-        sectionsById = nextSections
-      }
-      structureRevision += 1
-    } else if (kind === 'section') {
+    if (kind === 'section') {
       const candidate = data.section ?? data
       if (isScriptSection(candidate)) {
         sectionsById = { ...sectionsById, [candidate.id]: candidate }
@@ -267,8 +233,6 @@ export const reduceScriptRunEvent = (
         pagesById = nextPages
       }
       structureRevision += 1
-    } else if (kind === 'phase' && data.code === 'script.visual_settings.drafts_ready') {
-      structureRevision += 1
     }
 
     const timeline = prependTimeline(state.timeline, {
@@ -280,7 +244,7 @@ export const reduceScriptRunEvent = (
     return {
       ...state,
       jobKind: inferredKind,
-      taskId,
+      scriptId,
       projectId,
       status: state.status === 'idle' || state.status === 'queued' ? 'running' : state.status,
       total,
@@ -318,13 +282,13 @@ export const reduceScriptRunEvent = (
   }
 
   const finalStatus = event.data.status
-  const nextKind: ScriptJobKind | null =
+  const nextKind: ScriptWritingJobKind | null =
     event.data.kind === 'script_review'
       ? 'script_review'
-      : event.data.kind === 'script_generation'
-        ? 'script_generation'
+      : event.data.kind === 'script_writing'
+        ? 'script_writing'
         : state.jobKind
-  const nextTaskId = state.taskId ?? event.data.target_id
+  const nextScriptId = state.scriptId ?? event.data.target_id
   const nextProjectId = state.projectId ?? event.data.project_id
   const nextErrorCode =
     event.data.error_code ?? (finalStatus === 'failed' ? state.errorCode : null)
@@ -341,7 +305,7 @@ export const reduceScriptRunEvent = (
       seq: event.seq,
       kind: 'done',
       payload: {
-        task_id: nextTaskId,
+        script_id: nextScriptId,
         status: finalStatus,
         ...(state.reviewSummary
           ? {
@@ -358,7 +322,7 @@ export const reduceScriptRunEvent = (
       seq: event.seq,
       kind: 'suspended',
       payload: {
-        task_id: nextTaskId,
+        script_id: nextScriptId,
         status: finalStatus,
         ...(nextErrorCode ? { code: nextErrorCode } : {}),
       },
@@ -368,7 +332,7 @@ export const reduceScriptRunEvent = (
       seq: event.seq,
       kind: 'error',
       payload: {
-        task_id: nextTaskId,
+        script_id: nextScriptId,
         status: finalStatus,
         ...(nextErrorCode ? { code: nextErrorCode } : {}),
       },
@@ -378,7 +342,7 @@ export const reduceScriptRunEvent = (
   return {
     ...state,
     jobKind: nextKind,
-    taskId: nextTaskId,
+    scriptId: nextScriptId,
     projectId: nextProjectId,
     status: finalStatus,
     percentage: finalStatus === 'succeeded' ? 100 : state.percentage,
@@ -390,31 +354,14 @@ export const reduceScriptRunEvent = (
   }
 }
 
-/** 将脚本生成 Job 的实时状态合入当前展示的 ScriptTask；复审任务不改变任务主状态。 */
-export const applyScriptRunToTask = (task: ScriptTask, state: ScriptRunState): ScriptTask => {
-  if (state.taskId !== null && state.taskId !== task.id) return task
-  if (state.jobKind === 'script_review' || state.status === 'idle') return task
-  const nextStatus = mapJobStatusToScriptTaskStatus(state.status)
-  return {
-    ...task,
-    status: nextStatus,
-    error_code:
-      nextStatus === 'pending' || nextStatus === 'running' || nextStatus === 'succeeded'
-        ? null
-        : state.done
-          ? state.errorCode
-          : state.errorCode ?? task.error_code ?? null,
-  }
-}
-
 /** 按主键把增量分段事件合入基线分段列表并按 section_no 排序。 */
 export const mergeScriptSections = (
   base: ScriptSection[],
   updates: Record<number, ScriptSection>,
-  taskId: number | null,
+  scriptId: number | null,
 ): ScriptSection[] => {
   const entries = Object.values(updates).filter(
-    (section) => taskId === null || section.task_id === taskId,
+    (section) => scriptId === null || section.script_id === scriptId,
   )
   if (entries.length === 0) return base
   const byId = new Map<number, ScriptSection>()
@@ -426,6 +373,11 @@ export const mergeScriptSections = (
     byId.set(section.id, {
       ...existing,
       ...section,
+      scenes: section.scenes && section.scenes.length > 0 ? section.scenes : (existing?.scenes ?? []),
+      characters:
+        section.characters && section.characters.length > 0
+          ? section.characters
+          : (existing?.characters ?? []),
       pages: section.pages && section.pages.length > 0 ? section.pages : (existing?.pages ?? []),
     })
   }
@@ -437,12 +389,12 @@ export const mergeScriptPages = (
   base: ScriptPage[],
   updates: Record<number, ScriptPage>,
   projectId: number | null,
-  taskId: number | null,
+  scriptId: number | null,
 ): ScriptPage[] => {
   const entries = Object.values(updates).filter(
     (page) =>
       (projectId === null || page.project_id === projectId) &&
-      (taskId === null || page.task_id === taskId),
+      (scriptId === null || page.script_id === scriptId),
   )
   if (entries.length === 0) return base
   const byId = new Map<number, ScriptPage>()

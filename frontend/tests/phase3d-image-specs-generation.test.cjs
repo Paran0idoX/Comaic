@@ -271,7 +271,7 @@ test('imageGenerationUi 正确映射暗室选图上下文、整本连看排序�
     specsStaleDetail: '1 页已过期',
     openSpecsLabel: '前往生图准备',
     goRecompileLabel: '前往重编',
-    imageSpecsLocation: { path: '/image-specs', query: { project_id: '1', script_task_id: '101' } },
+    imageSpecsLocation: { path: '/image-specs', query: { project_id: '1', script_id: '101' } },
     hasTool: true,
     toolLabel: '生图工具',
     toolDetail: '工具 A',
@@ -329,6 +329,8 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
   const cachedTasks = new Map([[1, 999]])
   const clearedProjects = []
   const compilePayloads = []
+  const updatedSpecs = []
+  const resetSpecIds = []
   let specItems = []
   const selectedProjectId = vue.ref(1)
   const projects = vue.ref([{ id: 1, title: '雾港故事' }])
@@ -365,8 +367,43 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     '@element-plus/icons-vue': {},
     '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
     '@/api/jobs': jobsApi,
+    '@/api/outline': {
+      listProjectCharacters: async () => [{ id: 11, name: '林夏' }],
+    },
+    '@/api/visualSettings': {
+      listVisualAssets: async () => [
+        {
+          id: 501,
+          project_id: 1,
+          entity_type: 'character',
+          character_id: 11,
+          scene_id: null,
+          prop_id: null,
+          role: 'identity_face',
+          version: 1,
+          status: 'approved',
+          object_id: 501,
+          object_url: '/api/objects/501/content',
+        },
+        {
+          id: 502,
+          project_id: 1,
+          entity_type: 'scene',
+          character_id: null,
+          scene_id: 21,
+          prop_id: null,
+          role: 'scene_master',
+          version: 1,
+          status: 'approved',
+          object_id: 502,
+          object_url: '/api/objects/502/content',
+        },
+      ],
+      listProjectScenes: async () => [{ id: 21, name: '雾港维修店' }],
+      listProjectProps: async () => [{ id: 31, name: '怀表' }],
+    },
     '@/api/scripts': {
-      listProjectScriptTasks: async () => [{ id: 101, project_id: 1, total_pages: 2, status: 'succeeded' }],
+      listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
     },
     '@/api/settings': {
       listLLMConfigs: async () => ({
@@ -382,8 +419,8 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
       listImageSpecs: async () => specItems,
       listImageSpecCompilations: async () => [],
       getImageSpecCompilation: async () => null,
-      compileImageSpecs: async (taskId, payload) => {
-        compilePayloads.push({ taskId, payload })
+      compileImageSpecs: async (scriptId, payload) => {
+        compilePayloads.push({ scriptId, payload })
         return {
           job: {
             id: 5001,
@@ -402,7 +439,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
           },
           task: {
             id: 301,
-            task_id: taskId,
+            script_id: scriptId,
             source_hash: 'h',
             status: 'pending',
             total_pages: 2,
@@ -417,8 +454,30 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
           },
         }
       },
+      updateImageSpec: async (specId, payload) => {
+        updatedSpecs.push({ specId, payload })
+        const existing = specItems.find((s) => s.id === specId)
+        return {
+          ...existing,
+          source: 'manual',
+          positive_prompt: payload.positive_prompt,
+          negative_prompt: payload.negative_prompt,
+          spec_stale: false,
+          stale_reasons: [],
+        }
+      },
+      resetImageSpec: async (specId) => {
+        resetSpecIds.push(specId)
+        const existing = specItems.find((s) => s.id === specId)
+        return {
+          ...existing,
+          source: 'compiled',
+          positive_prompt: 'restored-compiled',
+        }
+      },
     },
     '@/components/imageSpecs/ImageSpecConfigDrawer.vue': {},
+    '@/components/imageSpecs/ImageSpecEditorDrawer.vue': {},
     '@/components/imageSpecs/imageSpecUi': imageSpecUiMod,
     '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/layout/ProjectManagerDialog.vue': {},
@@ -439,9 +498,9 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
         selectedProjectId,
         projects,
         refreshProjects: async () => {},
-        getLastScriptTaskId: (pid) => cachedTasks.get(pid) ?? null,
-        setLastScriptTaskId: (pid, tid) => cachedTasks.set(pid, tid),
-        clearLastScriptTaskId: (pid) => {
+        getLastScriptId: (pid) => cachedTasks.get(pid) ?? null,
+        setLastScriptId: (pid, tid) => cachedTasks.set(pid, tid),
+        clearLastScriptId: (pid) => {
           clearedProjects.push(pid)
           cachedTasks.delete(pid)
         },
@@ -467,8 +526,10 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     // 有已编译过期规格时抽屉保持收起，阶段条提供「仅重编过期页」且提交 resume_existing=true
     specItems = ['tag', 'natural_language', 'hybrid'].map((type, idx) => ({
       id: idx + 1,
+      page_id: 1001,
       page_no: 1,
       prompt_type: type,
+      source: 'compiled',
       spec_stale: true,
       stale_reasons: ['page_script_changed'],
       positive_prompt: `prompt-${type}`,
@@ -486,12 +547,33 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     await flush()
     assert.equal(compilePayloads.length, 1)
     assert.equal(compilePayloads[0].payload.resume_existing, true)
+    assert.equal(compilePayloads[0].payload.overwrite_manual, false)
+
+    // 人工编辑与重置单页 ImageSpec：标记 manual 并替换列表，重置恢复 compiled
+    state.openSpecEditor(state.specs.value[1])
+    assert.equal(state.editorVisible.value, true)
+    await state.saveEditedSpec(2, {
+      positive_prompt: '人工精修提示词',
+      negative_prompt: '模糊',
+      reference_asset_ids: [501, 502],
+    })
+    assert.equal(updatedSpecs.length, 1)
+    assert.equal(state.editorVisible.value, false)
+    assert.equal(state.specs.value.find((s) => s.id === 2)?.source, 'manual')
+    assert.equal(state.specs.value.find((s) => s.id === 2)?.positive_prompt, '人工精修提示词')
+    assert.equal(state.assetOwnerLabel(state.approvedAssets.value[0]), '林夏')
+    assert.equal(state.assetOwnerLabel(state.approvedAssets.value[1]), '雾港维修店')
+
+    await state.resetEditedSpec(state.specs.value.find((s) => s.id === 2))
+    assert.deepEqual(resetSpecIds, [2])
+    assert.equal(state.specs.value.find((s) => s.id === 2)?.source, 'compiled')
+    assert.equal(state.specs.value.find((s) => s.id === 2)?.positive_prompt, 'restored-compiled')
 
     // 手动打开抽屉后，焦点刷新（loadTask）不得强行关闭用户正在编辑的抽屉
     state.specCompilations.value = [
       {
         id: 302,
-        task_id: 101,
+        script_id: 101,
         source_hash: 'h',
         status: 'succeeded',
         total_pages: 2,
@@ -506,7 +588,6 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
       },
     ]
     state.selectedCompilationId.value = 302
-    // 刷新后 status='succeeded' 但存在 failed_pages 时，历史失败横幅仍应展示失败页
     assert.ok(state.historicalCompileBanner.value)
     assert.equal(state.historicalCompileBanner.value.status, 'failed')
     assert.deepEqual(state.historicalCompileBanner.value.failedPages, [2])
@@ -518,7 +599,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     assert.equal(state.configDrawerVisible.value, true)
 
     // 通过 ?tab=presets 打开后关闭抽屉，应重置 activeSpecTab='results' 避免后续 query 变化重复弹出
-    route.query = { project_id: '1', script_task_id: '101', tab: 'presets' }
+    route.query = { project_id: '1', script_id: '101', tab: 'presets' }
     await flush()
     assert.equal(state.configDrawerVisible.value, true)
     state.handleConfigDrawerVisibleChange(false)
@@ -526,10 +607,10 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     assert.equal(state.configDrawerVisible.value, false)
     assert.equal(state.activeSpecTab.value, 'results')
 
-    // 省略 project_id 且携带失效 script_task_id 深链时，也必须识别失效并清理缓存
+    // 省略 project_id 且携带失效 script_id 深链时，也必须识别失效并清理缓存
     cachedTasks.set(1, 101)
     clearedProjects.length = 0
-    route.query = { script_task_id: '9999' }
+    route.query = { script_id: '9999' }
     await state.loadProject()
     await flush()
     assert.equal(state.taskLocationUnavailable.value, true)
@@ -644,7 +725,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
     '@/api/jobs': jobsApi,
     '@/api/scripts': {
-      listProjectScriptTasks: async () => [{ id: 101, project_id: 1, total_pages: 2, status: 'succeeded' }],
+      listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
     },
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [
@@ -751,9 +832,9 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
         selectedProjectId,
         projects,
         refreshProjects: async () => {},
-        getLastScriptTaskId: (pid) => cachedTasks.get(pid) ?? null,
-        setLastScriptTaskId: (pid, tid) => cachedTasks.set(pid, tid),
-        clearLastScriptTaskId: (pid) => {
+        getLastScriptId: (pid) => cachedTasks.get(pid) ?? null,
+        setLastScriptId: (pid, tid) => cachedTasks.set(pid, tid),
+        clearLastScriptId: (pid) => {
           clearedProjects.push(pid)
           cachedTasks.delete(pid)
         },
@@ -856,10 +937,10 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     assert.equal(state.streamPayload().height, 1536)
     assert.equal(state.streamPayload().candidates_per_page, 1)
 
-    // 7. 省略 project_id 且携带失效 script_task_id 深链时，也必须识别失效并清理缓存
+    // 7. 省略 project_id 且携带失效 script_id 深链时，也必须识别失效并清理缓存
     cachedTasks.set(1, 101)
     clearedProjects.length = 0
-    route.query = { script_task_id: '9999' }
+    route.query = { script_id: '9999' }
     await state.loadTasks()
     await flush()
     assert.equal(state.taskLocationUnavailable.value, true)
@@ -872,10 +953,78 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
   }
 })
 
+test('ImageSpecEditorDrawer 支持正负向提示词修改、按类别筛选并重排参考图及重置回编译版', async () => {
+  const emitted = []
+  const comp = compileSfcSetup('components/imageSpecs/ImageSpecEditorDrawer.vue', {
+    '@element-plus/icons-vue': {},
+    'vue-i18n': { useI18n: () => ({ t: (k) => k, te: () => true }) },
+    '@/components/workspace/PageFolioBadge.vue': {},
+  })
+  const props = vue.reactive({
+    visible: true,
+    spec: {
+      id: 71,
+      page_id: 1001,
+      page_no: 1,
+      prompt_type: 'natural_language',
+      source: 'manual',
+      positive_prompt: '初始提示词',
+      negative_prompt: '旧负向',
+      spec: { reference_plan: { items: [{ asset_id: 501 }, { asset_id: 502 }] } },
+    },
+    approvedAssets: [
+      { id: 501, entity_type: 'character', character_id: 11, scene_id: null, prop_id: null, role: 'identity_face', version: 1, object_url: '/api/objects/501/content' },
+      { id: 502, entity_type: 'scene', character_id: null, scene_id: 21, prop_id: null, role: 'scene_master', version: 1, object_url: '/api/objects/502/content' },
+      { id: 503, entity_type: 'prop', character_id: null, scene_id: null, prop_id: 31, role: 'prop_reference', version: 1, object_url: '/api/objects/503/content' },
+    ],
+    assetOwnerLabel: (asset) => `#${asset.id}`,
+    saving: false,
+    resetting: false,
+  })
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (...args) => emitted.push(args),
+      expose() {},
+    }),
+  )
+  try {
+    assert.deepEqual(state.selectedAssetIds.value, [501, 502])
+    assert.deepEqual(state.availableAssets.value.map((a) => a.id), [503])
+
+    // 添加道具参考图并上移调整顺序
+    state.assetFilter.value = 'prop'
+    assert.deepEqual(state.availableAssets.value.map((a) => a.id), [503])
+    state.assetToAdd.value = 503
+    state.addSelectedAsset()
+    assert.deepEqual(state.selectedAssetIds.value, [501, 502, 503])
+    state.moveAsset(2, -1)
+    assert.deepEqual(state.selectedAssetIds.value, [501, 503, 502])
+    state.removeAssetAt(0)
+    assert.deepEqual(state.selectedAssetIds.value, [503, 502])
+
+    state.positivePrompt.value = '  人工重写提示词  '
+    state.negativePrompt.value = '  水印  '
+    state.submit()
+    assert.deepEqual(emitted[0], [
+      'save',
+      71,
+      {
+        positive_prompt: '人工重写提示词',
+        negative_prompt: '水印',
+        reference_asset_ids: [503, 502],
+      },
+    ])
+  } finally {
+    scope.stop()
+  }
+})
+
 test('Phase 3D 静态红线校验：零 el-badge、零空 el-tab-pane、零 110px 滚动条、零 .workflow- 死样式、零 pollExternalBatch、零硬编码英文、零 Emoji、零旧变量', () => {
   const phase3dFiles = [
     'views/ImageSpecWorkspaceView.vue',
     'components/imageSpecs/ImageSpecConfigDrawer.vue',
+    'components/imageSpecs/ImageSpecEditorDrawer.vue',
     'components/imageSpecs/imageSpecUi.ts',
     'views/ImageGenerationWorkspaceView.vue',
     'components/imageGeneration/ImageGenerationAdvancedDrawer.vue',

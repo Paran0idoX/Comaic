@@ -7,6 +7,7 @@ from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
     ImageGenerationProvider,
     ImagePromptType,
+    ImageSpecSource,
     SeedStrategy,
 )
 
@@ -111,6 +112,7 @@ class ImageGenerationPageResponse(BaseModel):
     status: str
     selected_image_id: int | None
     latest_spec_id: int | None = None
+    spec_source: ImageSpecSource | None = None
     spec_stale: bool = False
     spec_warnings: list[dict] = Field(default_factory=list)
     completed_candidates: int = 0
@@ -122,9 +124,9 @@ class ImageGenerationPageResponse(BaseModel):
 
 
 class ImageGenerationPageListResponse(BaseModel):
-    """脚本任务下可生成图片页面的响应。"""
+    """剧本下可生成图片页面的响应。"""
 
-    task_id: int
+    script_id: int
     project_id: int
     items: list[ImageGenerationPageResponse]
 
@@ -152,12 +154,12 @@ class GenerationBatchProgress(BaseModel):
 
 
 class GenerationTaskResponse(BaseModel):
-    """ComfyUI 生成任务响应体。"""
+    """图片生成任务响应体。"""
 
     id: int
     project_id: int
     page_id: int | None
-    script_task_id: int | None
+    script_id: int | None
     tool_preset_id: int | None
     parent_task_id: int | None
     task_kind: str

@@ -10,7 +10,7 @@ PAGE_FIELDS = ("page_no", "section_no", "scene_key", "character_keys", "summary"
                "clothing", "scene", "composition", "character_action", "dialogue")
 SCENE_FIELDS = ("id", "scene_key", "name", "location_type",
                 "environment_details", "color_palette", "negative_constraints")
-CHARACTER_FIELDS = ("id", "character_key", "outline_character_id", "name", "section_role", "current_hairstyle",
+CHARACTER_FIELDS = ("id", "character_key", "character_id", "name", "section_role", "current_hairstyle",
                     "current_clothing", "current_accessories", "current_state", "emotion", "temporary_changes",
                     "negative_constraints")
 BASELINE_FIELDS = ("id", "character_key", "name", "role", "background", "appearance", "negative_constraints",

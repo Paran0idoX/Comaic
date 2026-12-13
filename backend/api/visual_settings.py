@@ -1,6 +1,8 @@
-import json
+"""画面设定 API：统一管理项目级固定场景、物品、服装造型版本与强类型参考原图。"""
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.visual_settings import (
@@ -9,20 +11,23 @@ from backend.api.schemas.visual_settings import (
     CharacterVisualTypeResponse,
     OutfitVariantCreateRequest,
     OutfitVariantResponse,
+    ProjectPropCreateRequest,
+    ProjectPropResponse,
+    ProjectPropUpdateRequest,
+    ProjectSceneCreateRequest,
+    ProjectSceneResponse,
+    ProjectSceneUpdateRequest,
     PromoteImageRequest,
-    SceneVisualVersionCreateRequest,
-    SceneVisualVersionResponse,
-    SelectSceneVersionRequest,
     UpdateCharacterVisualTypeRequest,
-    VisualAssetLocatorRequest,
     VisualAssetResponse,
 )
 from backend.db.session import get_session
-from backend.i18n.errors import AppError, http_exception
+from backend.i18n.errors import http_exception
 from backend.i18n.locale import request_locale
 from backend.models.comic import (
     OutfitVariant,
-    SceneVisualVersion,
+    ProjectProp,
+    ProjectScene,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -31,36 +36,49 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
-from backend.services.visual_settings_service import MAX_ASSET_BYTES, VisualSettingsService
+from backend.services.visual_settings_service import (
+    MAX_ASSET_BYTES,
+    VisualSettingsService,
+)
 from backend.storage import object_url
 
 
 router = APIRouter(prefix="/api/visual-settings", tags=["visual-settings"])
 
 
-@router.put(
-    "/outline-characters/{character_id}/visual-type",
-    response_model=CharacterVisualTypeResponse,
-)
-def update_character_visual_type(
-    character_id: int,
-    payload: UpdateCharacterVisualTypeRequest,
-    http_request: Request,
-    db_session: Session = Depends(get_session),
-) -> CharacterVisualTypeResponse:
-    """设置角色在 ViStoryBench CIDS 中使用的人脸或 CLIP 路径。"""
+def scene_response(item: ProjectScene) -> ProjectSceneResponse:
+    return ProjectSceneResponse(
+        id=item.id,
+        project_id=item.project_id,
+        scene_key=item.scene_key,
+        name=item.name,
+        location_type=item.location_type,
+        environment_details=item.environment_details,
+        color_palette=item.color_palette,
+        landmarks=list(item.landmarks or []),
+        spatial_relations=dict(item.spatial_relations or {}),
+        camera_presets=list(item.camera_presets or []),
+        negative_constraints=item.negative_constraints,
+        source=item.source,
+        status=item.status,
+        approved_at=item.approved_at,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+    )
 
-    service = VisualSettingsService(VisualSettingsRepository(db_session))
-    try:
-        character = service.update_character_visual_type(
-            character_id=character_id,
-            visual_type=payload.visual_type,
-        )
-    except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
-    return CharacterVisualTypeResponse(
-        id=character.id,
-        visual_type=character.visual_type,
+
+def prop_response(item: ProjectProp) -> ProjectPropResponse:
+    return ProjectPropResponse(
+        id=item.id,
+        project_id=item.project_id,
+        prop_key=item.prop_key,
+        name=item.name,
+        description=item.description,
+        negative_constraints=item.negative_constraints,
+        status=item.status,
+        approved_at=item.approved_at,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
     )
 
 
@@ -68,7 +86,7 @@ def outfit_response(item: OutfitVariant) -> OutfitVariantResponse:
     return OutfitVariantResponse(
         id=item.id,
         project_id=item.project_id,
-        outline_character_id=item.outline_character_id,
+        character_id=item.character_id,
         key=item.key,
         version=item.version,
         name=item.name,
@@ -87,39 +105,18 @@ def outfit_response(item: OutfitVariant) -> OutfitVariantResponse:
     )
 
 
-def scene_response(item: SceneVisualVersion) -> SceneVisualVersionResponse:
-    return SceneVisualVersionResponse(
-        id=item.id,
-        project_id=item.project_id,
-        script_scene_id=item.script_scene_id,
-        version=item.version,
-        landmarks=list(item.landmarks or []),
-        spatial_relations=dict(item.spatial_relations or {}),
-        camera_presets=list(item.camera_presets or []),
-        object_states=dict(item.object_states or {}),
-        color_palette=list(item.color_palette or []),
-        lighting_state=dict(item.lighting_state or {}),
-        status=item.status,
-        approved_at=item.approved_at,
-        created_at=item.created_at,
-        updated_at=item.updated_at,
-    )
-
-
 def asset_response(item: VisualAsset) -> VisualAssetResponse:
     return VisualAssetResponse(
         id=item.id,
         project_id=item.project_id,
         entity_type=item.entity_type,
-        entity_id=item.entity_id,
-        entity_key=item.entity_key,
-        reference_subject_id=item.reference_subject_id,
+        character_id=item.character_id,
+        scene_id=item.scene_id,
+        prop_id=item.prop_id,
         outfit_variant_id=item.outfit_variant_id,
         role=item.role,
-        storage_kind=item.storage_kind.value,
         object_id=item.object_id,
-        object_url=object_url(item.object_id),
-        renderer_locator=item.renderer_locator,
+        object_url=object_url(item.object_id) or "",
         mime_type=item.mime_type,
         sha256=item.sha256,
         width=item.width,
@@ -128,28 +125,237 @@ def asset_response(item: VisualAsset) -> VisualAssetResponse:
         status=item.status,
         source=item.source.value,
         source_image_id=item.source_image_id,
-        crop_metadata=dict(item.crop_metadata or {}),
-        mask_asset_id=item.mask_asset_id,
+        derived_from_asset_id=item.derived_from_asset_id,
         approved_at=item.approved_at,
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
 
 
+# ------------------------------------------------------------------
+# 角色视觉类型
+# ------------------------------------------------------------------
+
+
+@router.put(
+    "/characters/{character_id}/visual-type",
+    response_model=CharacterVisualTypeResponse,
+)
+def update_character_visual_type(
+    character_id: int,
+    payload: UpdateCharacterVisualTypeRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> CharacterVisualTypeResponse:
+    service = VisualSettingsService(VisualSettingsRepository(db_session))
+    try:
+        character = service.update_character_visual_type(
+            character_id=character_id,
+            visual_type=payload.visual_type,
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return CharacterVisualTypeResponse(
+        id=character.id,
+        visual_type=character.visual_type,
+    )
+
+
+# ------------------------------------------------------------------
+# ProjectScene
+# ------------------------------------------------------------------
+
+
+@router.get("/projects/{project_id}/scenes", response_model=list[ProjectSceneResponse])
+def list_scenes(
+    project_id: int,
+    request: Request,
+    include_archived: bool = False,
+    session: Session = Depends(get_session),
+) -> list[ProjectSceneResponse]:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        items = service.list_scenes(
+            project_id=project_id,
+            include_archived=include_archived,
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [scene_response(item) for item in items]
+
+
+@router.post(
+    "/projects/{project_id}/scenes",
+    response_model=ProjectSceneResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_scene(
+    project_id: int,
+    payload: ProjectSceneCreateRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectSceneResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        item = service.create_scene(project_id=project_id, **payload.model_dump())
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return scene_response(item)
+
+
+@router.put("/scenes/{scene_id}", response_model=ProjectSceneResponse)
+def update_scene(
+    scene_id: int,
+    payload: ProjectSceneUpdateRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectSceneResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        item = service.update_scene(
+            scene_id=scene_id, **payload.model_dump(exclude_unset=True)
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return scene_response(item)
+
+
+@router.post("/scenes/{scene_id}/status", response_model=ProjectSceneResponse)
+def set_scene_status(
+    scene_id: int,
+    payload: ApprovalRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectSceneResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        item = service.set_scene_status(scene_id=scene_id, status=payload.status)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return scene_response(item)
+
+
+@router.delete("/scenes/{scene_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_scene(
+    scene_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> Response:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        service.delete_scene(scene_id=scene_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ------------------------------------------------------------------
+# ProjectProp
+# ------------------------------------------------------------------
+
+
+@router.get("/projects/{project_id}/props", response_model=list[ProjectPropResponse])
+def list_props(
+    project_id: int,
+    request: Request,
+    include_archived: bool = False,
+    session: Session = Depends(get_session),
+) -> list[ProjectPropResponse]:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        items = service.list_props(
+            project_id=project_id,
+            include_archived=include_archived,
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return [prop_response(item) for item in items]
+
+
+@router.post(
+    "/projects/{project_id}/props",
+    response_model=ProjectPropResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_prop(
+    project_id: int,
+    payload: ProjectPropCreateRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectPropResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        item = service.create_prop(project_id=project_id, **payload.model_dump())
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return prop_response(item)
+
+
+@router.put("/props/{prop_id}", response_model=ProjectPropResponse)
+def update_prop(
+    prop_id: int,
+    payload: ProjectPropUpdateRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectPropResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        item = service.update_prop(
+            prop_id=prop_id, **payload.model_dump(exclude_unset=True)
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return prop_response(item)
+
+
+@router.post("/props/{prop_id}/status", response_model=ProjectPropResponse)
+def set_prop_status(
+    prop_id: int,
+    payload: ApprovalRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectPropResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        item = service.set_prop_status(prop_id=prop_id, status=payload.status)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return prop_response(item)
+
+
+@router.delete("/props/{prop_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_prop(
+    prop_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> Response:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        service.delete_prop(prop_id=prop_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ------------------------------------------------------------------
+# OutfitVariant
+# ------------------------------------------------------------------
+
+
 @router.get("/projects/{project_id}/outfits", response_model=list[OutfitVariantResponse])
 def list_outfits(
     project_id: int,
     request: Request,
-    outline_character_id: int | None = None,
+    character_id: int | None = None,
     session: Session = Depends(get_session),
 ) -> list[OutfitVariantResponse]:
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         items = service.list_outfits(
             project_id=project_id,
-            outline_character_id=outline_character_id,
+            character_id=character_id,
         )
-    except ValueError as exc:
+    except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return [outfit_response(item) for item in items]
 
@@ -173,99 +379,50 @@ def create_outfit(
     return outfit_response(item)
 
 
-@router.get(
-    "/projects/{project_id}/scene-versions",
-    response_model=list[SceneVisualVersionResponse],
-)
-def list_scene_versions(
-    project_id: int,
-    request: Request,
-    script_scene_id: int | None = None,
-    session: Session = Depends(get_session),
-) -> list[SceneVisualVersionResponse]:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        items = service.list_scene_versions(
-            project_id=project_id,
-            script_scene_id=script_scene_id,
-        )
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-    return [scene_response(item) for item in items]
-
-
-@router.post(
-    "/projects/{project_id}/scene-versions",
-    response_model=SceneVisualVersionResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_scene_version(
-    project_id: int,
-    payload: SceneVisualVersionCreateRequest,
-    request: Request,
-    session: Session = Depends(get_session),
-) -> SceneVisualVersionResponse:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        item = service.create_scene_version(project_id=project_id, **payload.model_dump())
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-    return scene_response(item)
-
-
-@router.post("/configurations/{kind}/{item_id}/status")
-def set_configuration_status(
-    kind: str,
-    item_id: int,
+@router.post("/outfits/{outfit_id}/status")
+def set_outfit_status(
+    outfit_id: int,
     payload: ApprovalRequest,
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
-        item = service.set_configuration_status(
-            kind=kind,
-            item_id=item_id,
-            status=payload.status,
-        )
+        item = service.set_outfit_status(outfit_id=outfit_id, status=payload.status)
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return {"id": item.id, "status": item.status.value}
 
 
-@router.get("/configurations/{kind}/{item_id}/usage")
-def configuration_usage(
-    kind: VisualEntityType,
-    item_id: int,
+@router.get("/outfits/{outfit_id}/usage")
+def outfit_usage(
+    outfit_id: int,
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
-    """删除前展示所有任务中的绑定范围。"""
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
-        return service.configuration_usage(kind=kind, item_id=item_id)
+        return service.outfit_usage(outfit_id=outfit_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.delete("/configurations/{kind}/{item_id}")
-def delete_configuration_draft(
-    kind: VisualEntityType,
-    item_id: int,
+@router.delete("/outfits/{outfit_id}")
+def delete_outfit_draft(
+    outfit_id: int,
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
-    """移除草稿但不删除关联原图和历史运行记录。"""
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
-        return service.delete_configuration_draft(kind=kind, item_id=item_id)
+        return service.delete_outfit_draft(outfit_id=outfit_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.put("/script-characters/{character_id}/outfit")
+@router.put("/section-characters/{section_character_id}/outfit")
 def assign_outfit(
-    character_id: int,
+    section_character_id: int,
     payload: AssignOutfitRequest,
     request: Request,
     session: Session = Depends(get_session),
@@ -273,30 +430,17 @@ def assign_outfit(
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.assign_outfit(
-            script_character_id=character_id,
+            section_character_id=section_character_id,
             outfit_variant_id=payload.outfit_variant_id,
         )
-    except ValueError as exc:
+    except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return {"id": item.id, "outfit_variant_id": item.outfit_variant_id}
 
 
-@router.put("/script-scenes/{scene_id}/visual-version")
-def select_scene_version(
-    scene_id: int,
-    payload: SelectSceneVersionRequest,
-    request: Request,
-    session: Session = Depends(get_session),
-) -> dict:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        item = service.select_scene_version(
-            script_scene_id=scene_id,
-            version_id=payload.scene_visual_version_id,
-        )
-    except ValueError as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-    return {"id": item.id, "selected_visual_version_id": item.selected_visual_version_id}
+# ------------------------------------------------------------------
+# VisualAsset
+# ------------------------------------------------------------------
 
 
 @router.get("/projects/{project_id}/assets", response_model=list[VisualAssetResponse])
@@ -304,7 +448,9 @@ def list_assets(
     project_id: int,
     request: Request,
     entity_type: VisualEntityType | None = None,
-    entity_id: int | None = None,
+    character_id: int | None = None,
+    scene_id: int | None = None,
+    prop_id: int | None = None,
     approval_status: ApprovalStatus | None = None,
     session: Session = Depends(get_session),
 ) -> list[VisualAssetResponse]:
@@ -313,10 +459,12 @@ def list_assets(
         items = service.list_assets(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             status=approval_status,
         )
-    except ValueError as exc:
+    except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return [asset_response(item) for item in items]
 
@@ -332,12 +480,10 @@ def upload_asset(
     file: UploadFile = File(...),
     entity_type: VisualEntityType = Form(...),
     role: VisualAssetRole = Form(...),
-    entity_id: int | None = Form(None),
-    entity_key: str | None = Form(None),
-    reference_subject_id: int | None = Form(None),
+    character_id: int | None = Form(None),
+    scene_id: int | None = Form(None),
+    prop_id: int | None = Form(None),
     outfit_variant_id: int | None = Form(None),
-    crop_metadata_json: str = Form("{}"),
-    mask_asset_id: int | None = Form(None),
     approve: bool = Form(False),
     session: Session = Depends(get_session),
 ) -> VisualAssetResponse:
@@ -345,49 +491,22 @@ def upload_asset(
 
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
-        crop_metadata = json.loads(crop_metadata_json)
-        if not isinstance(crop_metadata, dict):
-            raise ValueError("crop_metadata_json must be an object.")
-        # 只多读一个字节用于判定超限，避免恶意 multipart 占满进程内存。
         content = file.file.read(MAX_ASSET_BYTES + 1)
         item = service.upload_asset(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            entity_key=entity_key,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             role=role,
             content=content,
-            crop_metadata=crop_metadata,
-            mask_asset_id=mask_asset_id,
             approve=approve,
         )
-    except AppError as exc:
+    except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
-    except (ValueError, json.JSONDecodeError) as exc:
-        raise http_exception(ValueError(str(exc)), request_locale(request)) from exc
     finally:
         file.file.close()
-    return asset_response(item)
-
-
-@router.post(
-    "/projects/{project_id}/assets/register",
-    response_model=VisualAssetResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def register_asset(
-    project_id: int,
-    payload: VisualAssetLocatorRequest,
-    request: Request,
-    session: Session = Depends(get_session),
-) -> VisualAssetResponse:
-    service = VisualSettingsService(VisualSettingsRepository(session))
-    try:
-        item = service.register_renderer_asset(project_id=project_id, **payload.model_dump())
-    except (ValueError, AppError) as exc:
-        raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)
 
 
@@ -401,7 +520,7 @@ def set_asset_status(
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.set_asset_status(asset_id=asset_id, status=payload.status)
-    except (ValueError, AppError) as exc:
+    except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)
 
@@ -416,6 +535,6 @@ def promote_image(
     service = VisualSettingsService(VisualSettingsRepository(session))
     try:
         item = service.promote_image(image_id=image_id, **payload.model_dump())
-    except (ValueError, AppError) as exc:
+    except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)

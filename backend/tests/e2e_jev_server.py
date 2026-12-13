@@ -25,15 +25,16 @@ import uvicorn
 from sqlalchemy import select
 from backend.main import app
 from backend.db.session import init_db, session_scope
-from backend.models.comic import ComicProject, ConversationSession, OutlineVersion, OutlineCharacter, ScriptGenerationTask
+from backend.models.comic import ComicProject, ComicScript, ConversationSession, OutlineVersion, ProjectCharacter
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.decision_clients.jev import JevClient
 from backend.decision_clients.models import DecisionResponse
 from backend.i18n.errors import AppError
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent
-from backend.api.scripts import page_to_response
-import backend.services.script_service as script_module
+from backend.api.serializers.scripts import page_to_response
+import backend.services.script_plan_service as script_plan_module
+import backend.services.script_writing_service as script_writing_module
 from backend.tests.jev_semantic_cases import review_context
 from backend.tests.script_review_mock import assessment_page
 
@@ -150,9 +151,9 @@ def supervisor(**kwargs):
 
 
 JevClient.evaluate = decision_evaluate
-script_module.ScriptPlanningAgent = Planner
-script_module.PageScriptWriterAgent = Writer
-script_module.ScriptSupervisorAgent = supervisor
+script_plan_module.ScriptPlanningAgent = Planner
+script_writing_module.PageScriptWriterAgent = Writer
+script_writing_module.ScriptSupervisorAgent = supervisor
 init_db()
 with session_scope() as db:
     context = review_context()
@@ -166,7 +167,7 @@ with session_scope() as db:
                              content=context["outline"], confirmed_at=utc_now())
     db.add(outline)
     db.flush()
-    db.add(OutlineCharacter(outline_version_id=outline.id, **context["outline_characters"][0]))
+    db.add(ProjectCharacter(project_id=project.id, **context["outline_characters"][0]))
     db.commit()
     PROJECT_ID, OUTLINE_ID = project.id, outline.id
 
@@ -175,12 +176,20 @@ with session_scope() as db:
 def state():
     with session_scope() as db:
         repository = ComicRepository(db)
+        scripts = list(
+            db.scalars(
+                select(ComicScript)
+                .where(ComicScript.project_id == PROJECT_ID)
+                .order_by(ComicScript.id)
+            )
+        )
         return {"project_id": PROJECT_ID, "outline_id": OUTLINE_ID, "counts": COUNTS,
                 "llm_pages": LLM_PAGES, "control": CONTROL,
                 "rule_instances": RULE_INSTANCES,
                 "requests": REQUESTS,
-                "tasks": [{"id": task.id, "status": task.status.value} for task in db.scalars(select(ScriptGenerationTask))],
-                "pages": [page_to_response(page).model_dump(mode="json") for page in repository.list_project_pages(PROJECT_ID)]}
+                "scripts": [{"id": script.id, "plan_status": script.plan_status.value} for script in scripts],
+                "tasks": [{"id": script.id, "plan_status": script.plan_status.value} for script in scripts],
+                "pages": [page_to_response(page).model_dump(mode="json") for script in scripts for page in repository.list_script_pages(script.id)]}
 
 
 @app.post("/__e2e/control")

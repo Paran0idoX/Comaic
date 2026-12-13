@@ -1,6 +1,6 @@
 import { computed, ref, unref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { getScriptTask } from '@/api/scripts'
+import { getScript } from '@/api/scripts'
 import { getReferenceTask } from '@/api/references'
 import { getGenerationBatch, listGenerationBatches } from '@/api/imageGeneration'
 import { getImageSpecCompilation, listImageSpecCompilations } from '@/api/imageSpecs'
@@ -19,8 +19,19 @@ import type { ActivityKind, WorkspaceActivity } from '@/utils/workspaceActivity'
 
 export type { ActivityKind, ActivityStatus, WorkspaceActivity } from '@/utils/workspaceActivity'
 
-const STORAGE_KEY = 'comaic-workspace-activities'
+const STORAGE_KEY = 'comaic-workspace-activities-v2'
 const MAX_ACTIVITIES = 20
+
+const VALID_KINDS: ReadonlySet<string> = new Set([
+  'characterExtraction',
+  'scriptPlan',
+  'scriptWrite',
+  'imageSpec',
+  'referenceImage',
+  'referencePromptBatch',
+  'imageGeneration',
+  'consistencyEvaluation',
+])
 
 const readStoredActivities = (): WorkspaceActivity[] => {
   try {
@@ -33,15 +44,7 @@ const readStoredActivities = (): WorkspaceActivity[] => {
         typeof item === 'object' &&
         typeof (item as WorkspaceActivity).id === 'string' &&
         typeof (item as WorkspaceActivity).route === 'string' &&
-        [
-          'script',
-          'imageSpec',
-          'referenceImage',
-          'referencePromptBatch',
-          'imageGeneration',
-          'consistencyEvaluation',
-          'outlineSnapshot',
-        ].includes((item as WorkspaceActivity).kind),
+        VALID_KINDS.has((item as WorkspaceActivity).kind),
     )
   } catch {
     return []
@@ -59,14 +62,20 @@ const writeStoredActivities = (value: WorkspaceActivity[]) => {
 
 const activityTargetKey = (activity: WorkspaceActivity): string | null => {
   const ids = activityLocator(activity)
+  if (activity.kind === 'characterExtraction' && ids.projectId) {
+    return `characterExtraction:${ids.projectId}`
+  }
+  if (activity.kind === 'scriptPlan' && ids.scriptId) {
+    return `scriptPlan:${ids.scriptId}`
+  }
+  if (activity.kind === 'scriptWrite' && ids.scriptId) {
+    return `scriptWrite:${ids.scriptId}`
+  }
   if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
     return `referenceImage:${ids.referenceTaskId}`
   }
   if (activity.kind === 'referencePromptBatch' && ids.projectId) {
     return `referencePromptBatch:${ids.projectId}`
-  }
-  if (activity.kind === 'outlineSnapshot' && ids.sessionId) {
-    return `outlineSnapshot:${ids.sessionId}`
   }
   if (activity.kind === 'consistencyEvaluation' && ids.evaluationTaskId) {
     return `consistencyEvaluation:${ids.evaluationTaskId}`
@@ -76,9 +85,6 @@ const activityTargetKey = (activity: WorkspaceActivity): string | null => {
   }
   if (activity.kind === 'imageSpec' && ids.compilationId) {
     return `imageSpec:${ids.compilationId}`
-  }
-  if (activity.kind === 'script' && ids.scriptTaskId) {
-    return `script:${ids.scriptTaskId}`
   }
   return null
 }
@@ -92,8 +98,8 @@ const parseTime = (value: string): number => {
 
 /**
  * 任务中心状态由统一后台 Job 注册表（stores/jobs）与本地元数据快照共同派生：
- * - 已接入 backend/jobs 的任务在刷新或跨页后直接由 /api/jobs?active=true 找回并实时反映状态；
- * - 尚未迁移的传统任务与人工可读标签/定位信息保存在轻量本地快照中，二者按目标自动合并。
+ * - 活跃与近期后台任务在刷新或跨页后直接由 /api/jobs?active=true 找回并实时反映状态；
+ * - 人工可读标签与定位信息保存在轻量本地快照中，二者按业务目标自动合并。
  */
 export const useActivityCenterStore = defineStore('activityCenter', () => {
   const jobsStore = useJobsStore()
@@ -102,7 +108,6 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
   const refreshing = ref(false)
   let refreshPromise: Promise<void> | null = null
 
-  /** 同一业务目标可能存在多条历史/续跑 Job，先按“活跃优先、其次最新 jobId”选出代表，再过滤已清理终态，防止旧任务复活。 */
   const winningJobRecords = computed<Map<string, JobRecord>>(() => {
     const winners = new Map<string, JobRecord>()
     const rawRecords = unref(jobsStore.records) as Record<number, JobRecord>
@@ -117,7 +122,10 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       }
       const nextActive = isActiveJobStatus(record.job.status)
       const currentActive = isActiveJobStatus(current.job.status)
-      if ((nextActive && !currentActive) || (nextActive === currentActive && record.job.id > current.job.id)) {
+      if (
+        (nextActive && !currentActive) ||
+        (nextActive === currentActive && record.job.id > current.job.id)
+      ) {
         winners.set(key, record)
       }
     }
@@ -155,7 +163,6 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     }
     derivedOnly.sort((left, right) => parseTime(right.updatedAt) - parseTime(left.updatedAt))
 
-    // 活跃或新发现的后台任务置顶，保持最近可见项在上限内。
     return [...derivedOnly, ...merged].slice(0, MAX_ACTIVITIES)
   })
 
@@ -184,7 +191,6 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
   }
 
   const clearFinished = (projectId: number | null = null) => {
-    // 必须先对当前派生列表拍快照，避免先修改 dismissedJobIds 导致旧本地快照回退为非 succeeded 而漏清。
     const matchesProject = (item: WorkspaceActivity) =>
       projectId === null || item.projectId === projectId
     const finished = activities.value.filter(
@@ -210,6 +216,17 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     storedActivities.value = storedActivities.value.filter((item) => item.id !== id)
   }
 
+  /** 删除项目后清理该项目关联的全部持久化活动与已记 job，避免重载触发 404 刷新。 */
+  const removeProjectActivities = (projectId: number) => {
+    const matchingJobIds = activities.value
+      .filter((item) => item.projectId === projectId && item.jobId !== undefined)
+      .map((item) => item.jobId as number)
+    if (matchingJobIds.length > 0) {
+      dismissedJobIds.value = [...new Set([...dismissedJobIds.value, ...matchingJobIds])]
+    }
+    storedActivities.value = storedActivities.value.filter((item) => item.projectId !== projectId)
+  }
+
   const refreshSingleActivity = async (
     activity: WorkspaceActivity,
     batches: Map<number, ReturnType<typeof listGenerationBatches>>,
@@ -220,39 +237,57 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     let progress = activity.progress
     let enriched: Partial<WorkspaceActivity> = {}
 
-    if (activity.kind === 'script' && ids.scriptTaskId) {
-      const result = await getScriptTask(ids.scriptTaskId)
-      if (ids.projectId !== null && result.project_id !== ids.projectId) throw new Error('Project mismatch')
-      task = result
+    if (
+      (activity.kind === 'scriptPlan' || activity.kind === 'scriptWrite') &&
+      activity.jobId !== undefined
+    ) {
+      const [job, script] = await Promise.all([
+        jobsStore.refreshJob(activity.jobId),
+        ids.scriptId ? getScript(ids.scriptId).catch(() => null) : Promise.resolve(null),
+      ])
+      if (!job) throw new Error('Job unavailable')
+      if (ids.projectId !== null && job.project_id !== null && job.project_id !== ids.projectId) {
+        throw new Error('Project mismatch')
+      }
+      task = job
+      progress = taskProgressPercent(jobsStore.getJobRecord(job.id)?.lastProgress) ?? progress
+      const tab = activity.kind === 'scriptPlan' ? 'plan' : 'write'
+      const resolvedScriptId = script?.id ?? ids.scriptId ?? job.target_id
+      const resolvedProjectId = script?.project_id ?? job.project_id ?? activity.projectId
       enriched = {
-        projectId: result.project_id,
-        scriptTaskId: result.id,
-        route: `/scripts?project_id=${result.project_id}&script_task_id=${result.id}`,
+        projectId: resolvedProjectId,
+        scriptId: resolvedScriptId,
+        jobId: job.id,
+        label:
+          activity.label.startsWith('#') && script?.title ? script.title : activity.label,
+        route: `/scripts?project_id=${resolvedProjectId ?? ''}&script_id=${resolvedScriptId}&tab=${tab}`,
       }
     } else if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
       const result = await getReferenceTask(ids.referenceTaskId)
-      if (ids.projectId !== null && result.project_id !== ids.projectId) throw new Error('Project mismatch')
+      if (ids.projectId !== null && result.project_id !== ids.projectId) {
+        throw new Error('Project mismatch')
+      }
       task = result
       progress = taskProgressPercent(result.progress)
       enriched = {
         projectId: result.project_id,
         label: activity.label.startsWith('#')
-          ? result.subject_name || result.character_name || activity.label
+          ? result.subject_name || activity.label
           : activity.label,
-        characterId:
-          activity.characterId ??
-          (result.entity_type === 'character' ? (result.entity_id ?? result.outline_character_id ?? undefined) : undefined),
-        referenceSubjectId: activity.referenceSubjectId ?? result.reference_subject_id ?? undefined,
+        characterId: activity.characterId ?? result.character_id ?? undefined,
+        sceneId: activity.sceneId ?? result.scene_id ?? undefined,
+        propId: activity.propId ?? result.prop_id ?? undefined,
         entityType: activity.entityType ?? result.entity_type,
       }
     } else if (activity.kind === 'imageGeneration' && ids.batchId) {
       let result: Awaited<ReturnType<typeof getGenerationBatch>> | undefined
-      if (ids.scriptTaskId) {
-        if (!batches.has(ids.scriptTaskId)) {
-          batches.set(ids.scriptTaskId, listGenerationBatches(ids.scriptTaskId))
+      if (ids.scriptId) {
+        if (!batches.has(ids.scriptId)) {
+          batches.set(ids.scriptId, listGenerationBatches(ids.scriptId))
         }
-        result = (await batches.get(ids.scriptTaskId))?.find(
-          (item) => item.id === ids.batchId && (ids.projectId === null || item.project_id === ids.projectId),
+        result = (await batches.get(ids.scriptId))?.find(
+          (item) =>
+            item.id === ids.batchId && (ids.projectId === null || item.project_id === ids.projectId),
         )
       } else {
         result = await getGenerationBatch(ids.batchId)
@@ -268,24 +303,24 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
             Math.min(100, Math.round((result.progress.completed_candidates / result.batch_size) * 100)),
           )
         }
-        const scriptTaskId = result.script_task_id ?? ids.scriptTaskId ?? undefined
+        const scriptId = result.script_id ?? ids.scriptId ?? undefined
         enriched = {
           projectId: result.project_id,
-          scriptTaskId,
+          scriptId,
           batchId: result.id,
           route:
-            ids.scriptTaskId !== null
+            ids.scriptId !== null
               ? activity.route
-              : `/image-generation?project_id=${result.project_id}${scriptTaskId ? `&script_task_id=${scriptTaskId}` : ''}&batch_id=${result.id}&tab=results`,
+              : `/image-generation?project_id=${result.project_id}${scriptId ? `&script_id=${scriptId}` : ''}&batch_id=${result.id}&tab=results`,
         }
       }
     } else if (activity.kind === 'imageSpec' && ids.compilationId) {
       let result: Awaited<ReturnType<typeof getImageSpecCompilation>> | undefined
-      if (ids.scriptTaskId) {
-        if (!compilations.has(ids.scriptTaskId)) {
-          compilations.set(ids.scriptTaskId, listImageSpecCompilations(ids.scriptTaskId))
+      if (ids.scriptId) {
+        if (!compilations.has(ids.scriptId)) {
+          compilations.set(ids.scriptId, listImageSpecCompilations(ids.scriptId))
         }
-        result = (await compilations.get(ids.scriptTaskId))?.find(
+        result = (await compilations.get(ids.scriptId))?.find(
           (item) => item.id === ids.compilationId,
         )
       } else {
@@ -301,35 +336,38 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
               : null
         const projectId = ids.projectId
         enriched = {
-          scriptTaskId: result.task_id,
+          scriptId: result.script_id,
           compilationId: result.id,
           label: activity.label.startsWith('#')
             ? `#${result.id} · ${result.completed_specs}/${result.total_specs}`
             : activity.label,
           route:
-            ids.scriptTaskId !== null
+            ids.scriptId !== null
               ? activity.route
-              : `/image-specs?project_id=${projectId ?? ''}&script_task_id=${result.task_id}&compilation_id=${result.id}&tab=results`,
+              : `/image-specs?project_id=${projectId ?? ''}&script_id=${result.script_id}&compilation_id=${result.id}&tab=results`,
         }
       }
     } else if (activity.kind === 'consistencyEvaluation' && ids.evaluationTaskId) {
       const result = await getConsistencyEvaluation(ids.evaluationTaskId)
-      if (ids.scriptTaskId !== null && result.script_task_id !== ids.scriptTaskId) {
-        throw new Error('Task mismatch')
+      if (ids.scriptId !== null && result.script_id !== ids.scriptId) {
+        throw new Error('Script mismatch')
       }
       task = result
       progress = taskProgressPercent(result.progress)
       const projectId = ids.projectId
       enriched = {
-        scriptTaskId: result.script_task_id,
+        scriptId: result.script_id,
         batchId: result.batch_task_id,
         evaluationTaskId: result.id,
         route:
-          ids.scriptTaskId !== null && ids.batchId !== null
+          ids.scriptId !== null && ids.batchId !== null
             ? activity.route
-            : `/image-generation?project_id=${projectId ?? ''}&script_task_id=${result.script_task_id}&batch_id=${result.batch_task_id}&evaluation_task_id=${result.id}&tab=consistency`,
+            : `/image-generation?project_id=${projectId ?? ''}&script_id=${result.script_id}&batch_id=${result.batch_task_id}&evaluation_task_id=${result.id}&tab=consistency`,
       }
-    } else if (activity.kind === 'referencePromptBatch' || activity.kind === 'outlineSnapshot') {
+    } else if (
+      activity.kind === 'referencePromptBatch' ||
+      activity.kind === 'characterExtraction'
+    ) {
       if (activity.jobId === undefined) return null
       const result = await jobsStore.refreshJob(activity.jobId)
       if (!result) throw new Error('Job unavailable')
@@ -341,10 +379,9 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       enriched = {
         projectId: result.project_id ?? activity.projectId,
         jobId: result.id,
-        ...(activity.kind === 'outlineSnapshot' ? { sessionId: result.target_id } : {}),
       }
     } else {
-      return null // 旧记录缺少主键时保留快照，点击后说明无法精确定位。
+      return null
     }
 
     if (!task) throw new Error('Task unavailable')
@@ -365,7 +402,6 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     refreshing.value = true
     const snapshots = [...activities.value]
     const initialStored = new Map(storedActivities.value.map((item) => [item.id, item]))
-    // 同一脚本的多个批次/编译记录共用一次列表请求。
     const batches = new Map<number, ReturnType<typeof listGenerationBatches>>()
     const compilations = new Map<number, ReturnType<typeof listImageSpecCompilations>>()
 
@@ -382,14 +418,12 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       snapshots.forEach((snapshot, index) => {
         const currentStored = storedActivities.value.find((item) => item.id === snapshot.id)
         const originalStored = initialStored.get(snapshot.id)
-        // 刷新期间用户主动清除或删除的活动、以及已忽略的 jobId 不得被慢响应复活。
         if (snapshot.jobId !== undefined && dismissedSet.has(snapshot.jobId)) {
           return
         }
         if (originalStored && !currentStored) {
           return
         }
-        // 查询期间页面可能收到更新的流式事件，不用旧查询覆盖该快照。
         if (
           currentStored &&
           originalStored &&
@@ -416,7 +450,6 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
         storedActivities.value = nextStored.slice(0, MAX_ACTIVITIES)
       }
 
-      // 首次从 /api/jobs?active=true 发现的新任务若无本地元数据，顺带补拉一次标签与定位参数。
       const refreshedIds = new Set(snapshots.map((item) => item.id))
       const refreshedTargetKeys = new Set(
         snapshots.map((item) => activityTargetKey(item)).filter((key): key is string => key !== null),
@@ -426,7 +459,12 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
           if (dismissedSet.has(job.id)) return null
           const id = activityIdForJob(job)
           const kind = activityKindForJobKind(job.kind)
-          if (!id || !kind || refreshedIds.has(id) || refreshedTargetKeys.has(jobTargetKey(kind, job.target_id))) {
+          if (
+            !id ||
+            !kind ||
+            refreshedIds.has(id) ||
+            refreshedTargetKeys.has(jobTargetKey(kind, job.target_id))
+          ) {
             return null
           }
           return deriveActivityFromJob(job, jobsStore.getJobRecord(job.id)?.lastProgress ?? null)
@@ -460,5 +498,13 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     { deep: true },
   )
 
-  return { activities, refreshing, upsertActivity, refreshActivities, clearFinished, removeActivity }
+  return {
+    activities,
+    refreshing,
+    upsertActivity,
+    refreshActivities,
+    clearFinished,
+    removeActivity,
+    removeProjectActivities,
+  }
 })

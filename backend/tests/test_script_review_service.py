@@ -7,24 +7,44 @@ from backend.i18n.errors import AppError
 from backend.models.comic import (
     ComicPage,
     ComicProject,
+    ComicScript,
     ConversationSession,
+    LLMConfig,
     OutlineVersion,
-    ScriptCharacter,
-    ScriptGenerationTask,
-    ScriptScene,
+    ProjectCharacter,
+    ProjectScene,
     ScriptSection,
+    ScriptSectionCharacter,
 )
 from backend.models.enums import (
+    ComicPageStatus,
     JobStatus,
+    LLMProvider,
     OutlineVersionStatus,
     PageScriptReviewStatus,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
-    ScriptSectionStatus,
+    ScriptPlanStatus,
+    ScriptSectionWritingStatus,
 )
+from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
-from backend.services.script_service import ScriptService, await_with_cancel
+from backend.services.script_writing_service import ScriptWritingService, await_with_cancel
 from backend.tests.job_test_helpers import run_script_review_job
+
+
+def _ensure_active_llm(session) -> None:
+    if session.query(LLMConfig).filter(LLMConfig.is_active.is_(True)).first() is None:
+        session.add(
+            LLMConfig(
+                name="review-test-llm",
+                provider=LLMProvider.OPENAI_COMPATIBLE,
+                base_url="http://127.0.0.1:9999/v1",
+                model_names=["mock-model"],
+                default_model="mock-model",
+                api_key="test-key",
+                is_active=True,
+            )
+        )
+        session.flush()
 
 
 def _seed_review_task(
@@ -33,8 +53,9 @@ def _seed_review_task(
     page_specs: list[tuple[int, PageScriptReviewStatus, str, list[str]]],
     characters: list[tuple[str, str]] | None = None,
 ):
-    """在独立 SQLite 会话中构造已完成的脚本任务与页面，用于真实复审 Job 回归。"""
+    """在独立 SQLite 会话中构造已完成的剧本与页面，用于真实复审 Job 回归。"""
 
+    _ensure_active_llm(session)
     project = ComicProject(title="复审测试项目")
     session.add(project)
     session.flush()
@@ -50,50 +71,13 @@ def _seed_review_task(
         version_no=1,
         content="合成测试大纲",
         status=OutlineVersionStatus.ACTIVE,
+        confirmed_at=utc_now(),
     )
     session.add(outline)
     session.flush()
 
-    page_nos = [spec[0] for spec in page_specs]
-    task = ScriptGenerationTask(
+    scene = ProjectScene(
         project_id=project.id,
-        outline_version_id=outline.id,
-        mode=ScriptGenerationMode.BATCH,
-        status=ScriptGenerationTaskStatus.SUCCEEDED,
-        total_pages=max(page_nos),
-        section_plan=[
-            {
-                "section_no": 1,
-                "page_start": min(page_nos),
-                "page_end": max(page_nos),
-                "title": "合成分段",
-                "description": "合成分段剧情",
-                "scenes": [{"scene_key": "room", "name": "房间", "environment_details": "固定书桌"}],
-                "characters": [],
-                "page_plan": [
-                    {"page_no": pno, "scene_key": "room", "beat": f"第 {pno} 页剧情"}
-                    for pno in page_nos
-                ],
-            }
-        ],
-    )
-    session.add(task)
-    session.flush()
-
-    section = ScriptSection(
-        task_id=task.id,
-        section_no=1,
-        page_start=min(page_nos),
-        page_end=max(page_nos),
-        title="合成分段",
-        description="合成分段剧情",
-        status=ScriptSectionStatus.COMPLETED,
-    )
-    session.add(section)
-    session.flush()
-
-    scene = ScriptScene(
-        task_id=task.id,
         scene_key="room",
         name="房间",
         environment_details="固定书桌",
@@ -101,12 +85,49 @@ def _seed_review_task(
     session.add(scene)
     session.flush()
 
-    char_map: dict[str, ScriptCharacter] = {}
+    proj_chars: dict[str, ProjectCharacter] = {}
     for key, name in (characters or [("hero", "主角")]):
-        char = ScriptCharacter(
-            section_id=section.id,
+        proj_char = ProjectCharacter(
+            project_id=project.id,
             character_key=key,
             name=name,
+            role="出场角色",
+            appearance="黑色短发",
+        )
+        session.add(proj_char)
+        session.flush()
+        proj_chars[key] = proj_char
+
+    page_nos = [spec[0] for spec in page_specs]
+    script = ComicScript(
+        project_id=project.id,
+        outline_version_id=outline.id,
+        title="复审测试剧本",
+        total_pages=max(page_nos),
+        plan_status=ScriptPlanStatus.CONFIRMED,
+        plan_confirmed_at=utc_now(),
+    )
+    session.add(script)
+    session.flush()
+
+    section = ScriptSection(
+        script_id=script.id,
+        section_no=1,
+        page_start=min(page_nos),
+        page_end=max(page_nos),
+        title="合成分段",
+        description="合成分段剧情",
+        writing_status=ScriptSectionWritingStatus.COMPLETED,
+    )
+    section.scenes.append(scene)
+    session.add(section)
+    session.flush()
+
+    char_map: dict[str, ScriptSectionCharacter] = {}
+    for key, proj_char in proj_chars.items():
+        char = ScriptSectionCharacter(
+            section_id=section.id,
+            character_id=proj_char.id,
             section_role="出场角色",
         )
         session.add(char)
@@ -117,9 +138,15 @@ def _seed_review_task(
     for page_no, review_status, chars_text, char_keys in page_specs:
         page = ComicPage(
             project_id=project.id,
+            script_id=script.id,
             section_id=section.id,
+            planned_scene_id=scene.id,
             scene_id=scene.id,
             page_no=page_no,
+            plan_beat=f"第 {page_no} 页剧情",
+            plan_version=1,
+            script_plan_version=1,
+            status=ComicPageStatus.SCRIPT_READY,
             summary=f"page {page_no} summary",
             characters=chars_text,
             clothing="日常装",
@@ -141,7 +168,7 @@ def _seed_review_task(
         pages.append(page)
 
     session.commit()
-    return task, pages
+    return script, pages
 
 
 @pytest.mark.asyncio
@@ -188,7 +215,7 @@ async def test_cancelling_parent_worker_closes_pending_agent_call():
 async def test_review_existing_pages_updates_each_result_without_rewriting(
     db_session, monkeypatch
 ) -> None:
-    task, pages = _seed_review_task(
+    script, pages = _seed_review_task(
         db_session,
         page_specs=[
             (41, PageScriptReviewStatus.UNREVIEWED, "主角", ["hero"]),
@@ -197,7 +224,7 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(
         ],
     )
     repository = ComicRepository(db_session)
-    service = ScriptService(repository)
+    service = ScriptWritingService(repository)
 
     class Supervisor:
         async def review_section_pages(self, **kwargs):
@@ -216,13 +243,14 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(
             }
 
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor()
+        "backend.services.script_writing_service.ScriptSupervisorAgent",
+        lambda **kwargs: Supervisor(),
     )
 
-    _task, job = service.submit_review_script_pages(task_id=task.id)
+    _script, job = service.submit_review_job(script_id=script.id)
     final_job, events = await run_script_review_job(db_session, job.id)
 
-    refreshed = {page.page_no: page for page in repository.list_script_task_pages(task.id)}
+    refreshed = {page.page_no: page for page in repository.list_script_pages(script.id)}
     assert final_job.status == JobStatus.SUCCEEDED
     assert refreshed[41].script_review_status == PageScriptReviewStatus.PASSED
     assert refreshed[42].script_review_status == PageScriptReviewStatus.FAILED
@@ -232,7 +260,7 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(
     assert refreshed[42].summary == "page 42 summary"
 
     final_status = [e for e in events if e.type == "status"][-1]
-    assert final_status.data["result"]["task_id"] == task.id
+    assert final_status.data["result"]["script_id"] == script.id
     assert final_status.data["result"]["total"] == 2
     assert final_status.data["result"]["passed"] == 1
     assert final_status.data["result"]["failed"] == 1
@@ -240,35 +268,45 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(
 
 
 @pytest.mark.asyncio
-async def test_existing_page_missing_visible_binding_cannot_pass_supervisor(
+async def test_existing_page_missing_scene_binding_cannot_pass_supervisor(
     db_session, monkeypatch
 ) -> None:
-    task, pages = _seed_review_task(
+    """缺少合法场景绑定的页面在结构硬校验阶段即被拦下，不会跳过校验直接通过。"""
+
+    script, pages = _seed_review_task(
         db_session,
         page_specs=[
-            (1, PageScriptReviewStatus.UNREVIEWED, "林澄走进门；陈砚从书架前转身。", ["lin_cheng"]),
+            (1, PageScriptReviewStatus.UNREVIEWED, "林澄走进门", ["lin_cheng"]),
         ],
         characters=[("lin_cheng", "林澄"), ("chen_yan", "陈砚")],
     )
+    pages[0].scene_id = None
+    db_session.commit()
+
     repository = ComicRepository(db_session)
-    service = ScriptService(repository)
+    service = ScriptWritingService(repository)
+    supervisor_called = False
 
     class Supervisor:
         async def review_section_pages(self, **_kwargs):
+            nonlocal supervisor_called
+            supervisor_called = True
             return {"reviews": [{"page_no": 1, "passed": True, "summary": "ok"}]}
 
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor()
+        "backend.services.script_writing_service.ScriptSupervisorAgent",
+        lambda **kwargs: Supervisor(),
     )
 
-    _task, job = service.submit_review_script_pages(task_id=task.id)
+    _script, job = service.submit_review_job(script_id=script.id)
     final_job, events = await run_script_review_job(db_session, job.id)
 
     refreshed = repository.get_page(pages[0].id)
     assert final_job.status == JobStatus.SUCCEEDED
+    assert supervisor_called is False
     assert refreshed is not None
     assert refreshed.script_review_status == PageScriptReviewStatus.FAILED
-    assert "chen_yan" in (refreshed.script_review_error or "")
+    assert "scene_key" in (refreshed.script_review_error or "")
     final_status = [e for e in events if e.type == "status"][-1]
     assert final_status.data["result"]["failed_page_nos"] == [1]
     assert final_status.data["result"]["passed"] == 0
@@ -278,57 +316,59 @@ async def test_existing_page_missing_visible_binding_cannot_pass_supervisor(
 async def test_review_existing_pages_failure_does_not_leave_reviewing(
     db_session, monkeypatch
 ) -> None:
-    task, pages = _seed_review_task(
+    script, pages = _seed_review_task(
         db_session,
         page_specs=[(41, PageScriptReviewStatus.UNREVIEWED, "主角", ["hero"])],
     )
+    section_id = pages[0].section_id
     repository = ComicRepository(db_session)
-    service = ScriptService(repository)
+    service = ScriptWritingService(repository)
 
     class Supervisor:
         async def review_section_pages(self, **_kwargs):
             raise RuntimeError("provider failed")
 
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent", lambda **kwargs: Supervisor()
+        "backend.services.script_writing_service.ScriptSupervisorAgent",
+        lambda **kwargs: Supervisor(),
     )
 
-    _task, job = service.submit_review_script_pages(task_id=task.id)
+    _script, job = service.submit_review_job(script_id=script.id)
     final_job, _events = await run_script_review_job(db_session, job.id)
 
     refreshed_page = repository.get_page(pages[0].id)
-    refreshed_task = repository.get_script_task(task.id)
+    refreshed_section = repository.get_script_section(section_id)
     assert final_job.status == JobStatus.FAILED
     assert refreshed_page is not None
     assert refreshed_page.script_review_status == PageScriptReviewStatus.UNREVIEWED
     assert refreshed_page.script_review_error is None
-    assert refreshed_task is not None
-    assert refreshed_task.status == ScriptGenerationTaskStatus.SUCCEEDED
+    assert refreshed_section is not None
+    assert refreshed_section.writing_status == ScriptSectionWritingStatus.COMPLETED
 
 
 def test_review_existing_pages_rejects_when_every_page_passed(db_session) -> None:
-    task, _pages = _seed_review_task(
+    script, _pages = _seed_review_task(
         db_session,
         page_specs=[(41, PageScriptReviewStatus.PASSED, "主角", ["hero"])],
     )
-    service = ScriptService(ComicRepository(db_session))
+    service = ScriptWritingService(ComicRepository(db_session))
 
     with pytest.raises(AppError) as exc_info:
-        service.submit_review_script_pages(task_id=task.id)
+        service.submit_review_job(script_id=script.id)
 
     assert exc_info.value.code == "script.pages_review_not_needed"
     assert exc_info.value.status_code == 409
 
 
 def test_review_existing_pages_rejects_invalid_page_numbers_before_agent(db_session) -> None:
-    task, _pages = _seed_review_task(
+    script, _pages = _seed_review_task(
         db_session,
         page_specs=[(41, PageScriptReviewStatus.UNREVIEWED, "主角", ["hero"])],
     )
-    service = ScriptService(ComicRepository(db_session))
+    service = ScriptWritingService(ComicRepository(db_session))
 
     with pytest.raises(AppError) as exc_info:
-        service.submit_review_script_pages(task_id=task.id, page_nos=[])
+        service.submit_review_job(script_id=script.id, page_nos=[])
 
     assert exc_info.value.code == "common.validation_error"
     assert exc_info.value.status_code == 422

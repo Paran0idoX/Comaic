@@ -38,7 +38,7 @@ def test_cache_reuses_identity_across_views_tools_and_sizes(catalog_fixture):
 
 def test_one_call_extracts_identity_and_outfit_then_only_missing_outfit(catalog_fixture):
     f = catalog_fixture
-    outfit = OutfitVariant(project_id=f["project"].id, outline_character_id=f["character"].id,
+    outfit = OutfitVariant(project_id=f["project"].id, character_id=f["character"].id,
         key="rain", version=1, name="Rain", garment_components=["green raincoat"])
     f["session"].add(outfit); f["session"].commit()
     selection = _selection(f, (R.IDENTITY_FACE, R.IDENTITY_FULL_BODY), outfit_variant_id=outfit.id)
@@ -100,8 +100,8 @@ def test_model_call_has_no_transaction_and_rechecks_source_and_cached_revision(c
         async def extract(self, sources, cached):
             result = await super().extract(sources, cached)
             with factory() as other:
-                from backend.models.comic import OutlineCharacter
-                other.get(OutlineCharacter, character_id).default_hairstyle = "red braid"
+                from backend.models.comic import ProjectCharacter
+                other.get(ProjectCharacter, character_id).default_hairstyle = "red braid"
                 other.commit()
             return result
     normalizer.agent_factory = RacingAgent
@@ -114,7 +114,7 @@ def test_model_call_has_no_transaction_and_rechecks_source_and_cached_revision(c
 def test_delayed_outfit_extraction_cannot_overwrite_edited_identity(catalog_fixture):
     f = catalog_fixture
     first = asyncio.run(f["service"].preview_reference_prompts(**_selection(f)))["visual_profiles"][0]
-    outfit = OutfitVariant(project_id=f["project"].id, outline_character_id=f["character"].id, key="coat", version=1,
+    outfit = OutfitVariant(project_id=f["project"].id, character_id=f["character"].id, key="coat", version=1,
         garment_components=["green coat"])
     f["session"].add(outfit); f["session"].commit()
     factory = sessionmaker(bind=f["session"].bind)
@@ -193,7 +193,7 @@ def test_stale_source_revision_wrong_owner_and_project_are_rejected(catalog_fixt
     assert stale.value.code == "reference.profile_stale"
     fresh = asyncio.run(f["service"].preview_reference_prompts(**selection))
     with pytest.raises(AppError): f["service"].create_reference_task(**args)
-    args["entity_id"] = f["unused_character"].id
+    args["character_id"] = f["unused_character"].id
     args["visual_profile_refs"] = refs(fresh["visual_profiles"])
     with pytest.raises(AppError): f["service"].create_reference_task(**args)
     other = ComicProject(title="Other"); f["session"].add(other); f["session"].commit()
@@ -206,8 +206,8 @@ def test_foreign_changes_are_seen_even_with_existing_orm_identity_cache(catalog_
     preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
     factory = sessionmaker(bind=f["session"].bind)
     with factory() as other:
-        from backend.models.comic import OutlineCharacter
-        other.get(OutlineCharacter, f["character"].id).appearance = "changed remotely"
+        from backend.models.comic import ProjectCharacter
+        other.get(ProjectCharacter, f["character"].id).appearance = "changed remotely"
         other.commit()
     with pytest.raises(AppError) as stale:
         f["service"].create_reference_task(**selection, candidate_count=1, prompts=preview["prompts"], visual_profile_refs=refs(preview["visual_profiles"]))
@@ -218,7 +218,7 @@ def test_batch_stale_last_item_rolls_back_entire_batch(catalog_fixture):
     f = catalog_fixture
     requests = []
     for character in (f["character"], f["unused_character"]):
-        selection = _selection(f, entity_id=character.id)
+        selection = _selection(f, character_id=character.id)
         preview = asyncio.run(f["service"].preview_reference_prompts(**selection))
         requests.append({key: value for key, value in {**selection, "candidate_count": 1,
             "prompts": preview["prompts"], "visual_profile_refs": refs(preview["visual_profiles"])}.items() if key != "project_id"})
@@ -230,9 +230,14 @@ def test_batch_stale_last_item_rolls_back_entire_batch(catalog_fixture):
 def test_visual_profile_update_api_cas_and_invalid_evidence(catalog_fixture, monkeypatch):
     f = catalog_fixture
     import backend.api.references as api
-    from backend.db.session import get_session_factory
+    from backend.db.session import get_session, get_session_factory
+    factory = sessionmaker(bind=f["session"].bind)
+    def override_session():
+        with factory() as session:
+            yield session
     app = FastAPI(); app.include_router(api.router)
-    app.dependency_overrides[get_session_factory] = lambda: sessionmaker(bind=f["session"].bind)
+    app.dependency_overrides[get_session_factory] = lambda: factory
+    app.dependency_overrides[get_session] = override_session
     client = TestClient(app)
     payload = {key: value for key, value in _selection(f).items() if key != "project_id"}
     payload["roles"] = ["identity_side"]

@@ -21,27 +21,15 @@ from backend.services.references.selection import IDENTITY_ROLES, ReferenceSelec
 
 
 IDENTITY_REFERENCE_ROLES = IDENTITY_ROLES
-OUTFIT_REFERENCE_ROLES = {
-    VisualAssetRole.OUTFIT_FRONT.value,
-    VisualAssetRole.OUTFIT_BACK.value,
-    VisualAssetRole.OUTFIT_DETAIL.value,
-}
 SCENE_REFERENCE_ROLES = {
     VisualAssetRole.SCENE_MASTER.value,
     VisualAssetRole.PROP_REFERENCE.value,
 }
-SCENE_ROLES = {
-    *SCENE_REFERENCE_ROLES,
-    VisualAssetRole.DEPTH.value,
-    VisualAssetRole.CANNY.value,
-    VisualAssetRole.LINEART.value,
-    VisualAssetRole.SEGMENTATION.value,
-}
 CONTROL_CAPABILITY_BY_ROLE = {
-    VisualAssetRole.POSE.value: WorkflowCapability.POSE.value,
-    VisualAssetRole.DEPTH.value: WorkflowCapability.DEPTH.value,
-    VisualAssetRole.CANNY.value: WorkflowCapability.CANNY.value,
-    VisualAssetRole.LINEART.value: WorkflowCapability.LINEART.value,
+    "pose": WorkflowCapability.POSE.value,
+    "depth": WorkflowCapability.DEPTH.value,
+    "canny": WorkflowCapability.CANNY.value,
+    "lineart": WorkflowCapability.LINEART.value,
 }
 
 SINGLE_FRAME_TAGS = (

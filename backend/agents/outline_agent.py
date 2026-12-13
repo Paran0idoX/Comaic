@@ -57,6 +57,7 @@ class OutlineAgent:
         self._agent = None
         self._tools = []
         self._current_outline = ""
+        self._current_characters: list[dict[str, Any]] = []
         self._current_user_prompt = ""
         self._last_updated_outline: str | None = None
 
@@ -96,11 +97,13 @@ class OutlineAgent:
         thread_id: str,
         user_message: str,
         current_outline: str = "",
+        current_characters: list[dict[str, Any]] | None = None,
         output_language: ResolvedOutputLanguage | str | None = None,
     ) -> AsyncIterator[str]:
         """继续大纲讨论，并以 token/chunk 的形式流式返回回复。"""
 
         self._current_outline = current_outline
+        self._current_characters = list(current_characters or [])
         self._current_user_prompt = user_message
         self._current_output_language = (
             coerce_resolved_output_language(output_language)
@@ -109,15 +112,17 @@ class OutlineAgent:
         )
         self._last_updated_outline = None
         logger.info(
-            "OutlineAgent chat started thread_id=%s user_message_chars=%s current_outline_chars=%s output_language=%s",
+            "OutlineAgent chat started thread_id=%s user_message_chars=%s current_outline_chars=%s character_count=%s output_language=%s",
             thread_id,
             len(user_message),
             len(current_outline),
+            len(self._current_characters),
             self._current_output_language.value,
         )
-        # 当前大纲与输出语言作为本轮临时 system context 注入，不写入 checkpoint 的普通对话历史。
+        # 当前大纲、项目角色基准与输出语言作为本轮临时 system context 注入，不写入 checkpoint。
         self._agent = self._create_agent(
             current_outline=current_outline,
+            current_characters=self._current_characters,
             output_language=self._current_output_language,
         )
 
@@ -144,9 +149,10 @@ class OutlineAgent:
         self,
         *,
         current_outline: str = "",
+        current_characters: list[dict[str, Any]] | None = None,
         output_language: ResolvedOutputLanguage | None = None,
     ):
-        """创建主 Agent；当前大纲与输出语言只作为临时 system prompt 上下文传入。"""
+        """创建主 Agent；当前大纲、角色基准与输出语言只作为临时 system prompt 上下文传入。"""
 
         self._ensure_checkpointer_ready()
         resolved_language = output_language or self._current_output_language
@@ -161,6 +167,17 @@ class OutlineAgent:
             system_prompt = (
                 f"{system_prompt}\n\n"
                 "当前大纲：暂无。请结合本轮用户输入判断是否需要调用 update_outline 创建第一版阶段性大纲。"
+            )
+        if current_characters:
+            character_lines = [
+                f"- {item.get('name', '')} ({item.get('character_key', '')})："
+                f"{item.get('role', '')}；样貌：{item.get('appearance', '')}"
+                for item in current_characters
+            ]
+            system_prompt = (
+                f"{system_prompt}\n\n"
+                "项目当前已维护的角色基准设定（可能包含用户手工修改，更新大纲时请尊重这些设定，不要擅自改名或推翻）：\n"
+                + "\n".join(character_lines)
             )
         system_prompt = append_output_language_protocol(
             system_prompt,

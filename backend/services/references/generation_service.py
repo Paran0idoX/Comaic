@@ -17,7 +17,7 @@ from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository
 from backend.models.comic import (
     ImageGenerationToolPreset,
-    OutlineCharacter,
+    ProjectCharacter,
     ReferenceGenerationRun,
     ReferenceGenerationTask,
     ReferenceImage,
@@ -25,6 +25,7 @@ from backend.models.comic import (
 from backend.models.enums import (
     AIOutputLanguage,
     ApprovalStatus,
+    EntityLifecycleStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
@@ -115,7 +116,7 @@ class ReferenceGenerationService:
         self.preview_visual_profiles, _ = await ReferenceVisualProfileService(
             self.repository.session
         ).prepare(
-            character.outline_version.project_id,
+            character.project_id,
             [(ReferenceProfileKind.CHARACTER, character.id)],
             force=refresh_visual_profiles,
         )
@@ -129,8 +130,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -143,8 +145,9 @@ class ReferenceGenerationService:
         owner, _outfit, snapshot, key = self._owner(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
         )
         roles = self._roles(entity_type, roles)
@@ -154,7 +157,7 @@ class ReferenceGenerationService:
         sources = self._source_assets(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
+            character_id=character_id,
             roles=roles,
             source_mode=source_mode,
             source_asset_ids=source_asset_ids or [],
@@ -191,7 +194,7 @@ class ReferenceGenerationService:
                 asset
                 for asset in [*sources, *([canvas] if canvas else [])]
                 if asset.entity_type == VisualEntityType.CHARACTER
-                and asset.entity_id == entity_id
+                and asset.character_id == character_id
                 and asset.role
                 in {
                     VisualAssetRole.IDENTITY_FACE,
@@ -233,8 +236,9 @@ class ReferenceGenerationService:
         context: dict[str, Any],
         *,
         entity_type: VisualEntityType,
-        entity_id: int | None,
-        reference_subject_id: int | None,
+        character_id: int | None,
+        scene_id: int | None,
+        prop_id: int | None,
         outfit_variant_id: int | None,
         canvas_asset_id: int | None,
         profiles: list[dict[str, Any]],
@@ -251,8 +255,9 @@ class ReferenceGenerationService:
         )
         return {
             "entity_type": entity_type.value,
-            "entity_id": entity_id,
-            "reference_subject_id": reference_subject_id,
+            "character_id": character_id,
+            "scene_id": scene_id,
+            "prop_id": prop_id,
             "outfit_variant_id": outfit_variant_id,
             "subject_name": context["snapshot"]["name"],
             "tool_preset_id": context["tool"].id,
@@ -272,8 +277,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -294,8 +300,9 @@ class ReferenceGenerationService:
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -307,8 +314,9 @@ class ReferenceGenerationService:
         profile_service = ReferenceVisualProfileService(self.repository.session)
         identities = profile_service.identities(
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
         )
         plan = profile_service.prepare_plan(
@@ -323,8 +331,9 @@ class ReferenceGenerationService:
                 "preview": self._serialize_preview_context(
                     context,
                     entity_type=entity_type,
-                    entity_id=entity_id,
-                    reference_subject_id=reference_subject_id,
+                    character_id=character_id,
+                    scene_id=scene_id,
+                    prop_id=prop_id,
                     outfit_variant_id=outfit_variant_id,
                     canvas_asset_id=canvas_asset_id,
                     profiles=plan["cached"],
@@ -343,8 +352,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -374,8 +384,9 @@ class ReferenceGenerationService:
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -387,8 +398,9 @@ class ReferenceGenerationService:
         return self._serialize_preview_context(
             context,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             canvas_asset_id=canvas_asset_id,
             profiles=profiles,
@@ -401,8 +413,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -424,8 +437,9 @@ class ReferenceGenerationService:
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -439,8 +453,9 @@ class ReferenceGenerationService:
         profile_service = ReferenceVisualProfileService(self.repository.session)
         identities = profile_service.identities(
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
         )
         profiles, profile_warnings = await profile_service.prepare(
@@ -453,8 +468,9 @@ class ReferenceGenerationService:
         refreshed = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -549,19 +565,20 @@ class ReferenceGenerationService:
             )
         normalized_prompts = self._validate_default_character_prompts(prompts)
         profiles = ReferenceVisualProfileService(self.repository.session).check_refs(
-            character.outline_version.project_id,
+            character.project_id,
             [(ReferenceProfileKind.CHARACTER, character.id)],
             visual_profile_refs,
         )
         seeds = self._generate_unique_seeds(candidate_count)
         return self.repository.create_task(
-            project_id=character.outline_version.project_id,
+            project_id=character.project_id,
+            entity_type=VisualEntityType.CHARACTER,
             character_id=character.id,
             tool=tool,
             candidate_count=candidate_count,
             prompts=normalized_prompts,
             seeds=seeds,
-            subject_snapshot={"visual_profiles": profiles},
+            subject_snapshot={"name": character.name or character.character_key, "visual_profiles": profiles},
         )
 
     def create_reference_tasks(
@@ -793,11 +810,10 @@ class ReferenceGenerationService:
         entity_type = selection["entity_type"]
         task = self.repository.create_task(
             project_id=project_id,
-            character_id=selection.get("entity_id") if entity_type == VisualEntityType.CHARACTER else None,
             entity_type=entity_type,
-            entity_id=selection.get("entity_id"),
-            entity_key=context["key"],
-            reference_subject_id=selection.get("reference_subject_id"),
+            character_id=selection.get("character_id"),
+            scene_id=selection.get("scene_id"),
+            prop_id=selection.get("prop_id"),
             outfit_variant_id=selection.get("outfit_variant_id"),
             tool=tool,
             candidate_count=candidate_count,
@@ -843,39 +859,29 @@ class ReferenceGenerationService:
         project_id: int,
         *,
         entity_type=None,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
     ) -> list[ReferenceGenerationTask]:
         if self.repository.get_project(project_id) is None:
             raise AppError("reference.project_not_found", status_code=404)
         ids = self.repository.list_project_task_ids(
             project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
         )
         return [self.get_task(task_id) for task_id in ids]
 
-    def list_outline_characters(self, outline_version_id: int) -> list[OutlineCharacter]:
-        if self.repository.get_outline_version(outline_version_id) is None:
-            raise AppError(
-                "outline.version_not_found",
-                status_code=404,
-                debug_message=f"OutlineVersion not found: {outline_version_id}",
-            )
-        return self.repository.list_outline_characters(outline_version_id)
-
-    def list_project_outline_characters(self, project_id: int) -> list[OutlineCharacter]:
+    def list_project_characters(self, project_id: int) -> list[ProjectCharacter]:
         if self.repository.get_project(project_id) is None:
             raise AppError(
                 "project.not_found",
                 status_code=404,
                 debug_message=f"ComicProject not found: {project_id}",
             )
-        outline_version = self.repository.get_active_confirmed_outline_version(project_id)
-        if outline_version is None:
-            return []
-        return self.repository.list_outline_characters(outline_version.id)
+        return self.repository.list_project_characters(project_id)
 
     # ------------------------------------------------------------------
     # Lifecycle & execution
@@ -1372,9 +1378,9 @@ class ReferenceGenerationService:
                 asset = visual_service.create_asset_from_object(
                     project_id=task.project_id,
                     entity_type=task.entity_type,
-                    entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
-                    entity_key=task.entity_key,
-                    reference_subject_id=task.reference_subject_id,
+                    character_id=task.character_id,
+                    scene_id=task.scene_id,
+                    prop_id=task.prop_id,
                     outfit_variant_id=task.outfit_variant_id,
                     role=role,
                     object_id=primary.object_id,
@@ -1430,9 +1436,9 @@ class ReferenceGenerationService:
             asset = service.create_asset_from_object(
                 project_id=task.project_id,
                 entity_type=task.entity_type,
-                entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
-                entity_key=task.entity_key,
-                reference_subject_id=task.reference_subject_id,
+                character_id=task.character_id,
+                scene_id=task.scene_id,
+                prop_id=task.prop_id,
                 outfit_variant_id=task.outfit_variant_id,
                 role=run.role,
                 object_id=image.object_id,
@@ -1461,8 +1467,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
     ):
         if self.repository.get_project(project_id) is None:
@@ -1471,17 +1478,17 @@ class ReferenceGenerationService:
             raise AppError("reference.subject_type_invalid", status_code=422)
         outfit = None
         if entity_type == VisualEntityType.CHARACTER:
-            if reference_subject_id is not None:
+            if character_id is None or scene_id is not None or prop_id is not None:
                 raise AppError("reference.owner_invalid", status_code=422)
-            character = self._get_character(entity_id or 0)
-            if character.outline_version.project_id != project_id:
+            character = self._get_character(character_id)
+            if character.project_id != project_id:
                 raise AppError("reference.owner_invalid", status_code=422)
             if outfit_variant_id is not None:
                 outfit = self.repository.get_outfit_variant(outfit_variant_id)
                 if (
                     outfit is None
                     or outfit.project_id != project_id
-                    or outfit.outline_character_id != character.id
+                    or outfit.character_id != character.id
                     or outfit.status in {ApprovalStatus.ARCHIVED, ApprovalStatus.DELETED}
                 ):
                     raise AppError("reference.outfit_invalid", status_code=422)
@@ -1496,44 +1503,55 @@ class ReferenceGenerationService:
                 "accessories": character.default_accessories,
                 "color_palette": character.default_color_palette,
             }
-            return character, outfit, snapshot, None
+            return character, outfit, snapshot, character.character_key
+
         if outfit_variant_id is not None:
             raise AppError("reference.outfit_invalid", status_code=422)
-        if reference_subject_id is not None:
-            subject = self.repository.get_reference_subject(reference_subject_id)
-            if subject is None or subject.project_id != project_id or subject.entity_type != entity_type:
+
+        if entity_type == VisualEntityType.SCENE:
+            if scene_id is None or character_id is not None or prop_id is not None:
+                raise AppError("reference.owner_invalid", status_code=422)
+            scene = self.repository.get_scene(scene_id)
+            if (
+                scene is None
+                or scene.project_id != project_id
+                or scene.status == ApprovalStatus.DELETED
+            ):
                 raise AppError("reference.owner_invalid", status_code=422)
             snapshot = {
-                "name": subject.name,
-                "description": subject.description,
-                "negative_constraints": subject.negative_constraints,
-                "key": subject.key,
+                "name": scene.name or scene.scene_key,
+                "description": "\n".join(
+                    value
+                    for value in (
+                        scene.location_type,
+                        scene.environment_details,
+                        scene.color_palette,
+                    )
+                    if value
+                ),
+                "negative_constraints": scene.negative_constraints,
+                "key": scene.scene_key,
             }
-            if entity_id is not None:
+            return scene, None, snapshot, scene.scene_key
+
+        if entity_type == VisualEntityType.PROP:
+            if prop_id is None or character_id is not None or scene_id is not None:
                 raise AppError("reference.owner_invalid", status_code=422)
-            return subject, None, snapshot, subject.key
-        if entity_type == VisualEntityType.SCENE:
-            version = self.repository.get_scene_visual_version(entity_id or 0)
-            if version is not None and version.project_id == project_id:
-                scene = version.script_scene
-                return (
-                    version,
-                    None,
-                    {
-                        "name": scene.name or scene.scene_key,
-                        "description": "\n".join(
-                            value
-                            for value in (
-                                scene.environment_details,
-                                scene.lighting,
-                                scene.color_palette,
-                            )
-                            if value
-                        ),
-                        "negative_constraints": scene.negative_constraints,
-                    },
-                    None,
-                )
+            prop = self.repository.get_prop(prop_id)
+            if (
+                prop is None
+                or prop.project_id != project_id
+                or prop.status == ApprovalStatus.DELETED
+            ):
+                raise AppError("reference.owner_invalid", status_code=422)
+            snapshot = {
+                "name": prop.name or prop.prop_key,
+                "description": prop.description,
+                "negative_constraints": prop.negative_constraints,
+                "key": prop.prop_key,
+            }
+            return prop, None, snapshot, prop.prop_key
+
         raise AppError("reference.owner_invalid", status_code=422)
 
     @staticmethod
@@ -1548,7 +1566,7 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id,
+        character_id,
         roles,
         source_mode,
         source_asset_ids,
@@ -1556,14 +1574,15 @@ class ReferenceGenerationService:
         if source_mode == ReferenceSourceMode.NONE:
             return []
         if source_mode == ReferenceSourceMode.AUTO:
-            if entity_type != VisualEntityType.CHARACTER or not any(
-                role != VisualAssetRole.IDENTITY_FACE for role in roles
+            if (
+                entity_type != VisualEntityType.CHARACTER
+                or character_id is None
+                or not any(role != VisualAssetRole.IDENTITY_FACE for role in roles)
             ):
                 return []
             face = self.repository.get_latest_approved_character_face_asset(
                 project_id=project_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
+                character_id=character_id,
             )
             return [face] if face is not None else []
         if not source_asset_ids or len(set(source_asset_ids)) != len(source_asset_ids):
@@ -1582,20 +1601,21 @@ class ReferenceGenerationService:
 
     def _reference_item(self, asset, order):
         category = asset.entity_type.value
-        name = asset.entity_key or ""
-        key = asset.entity_key or str(asset.entity_id or "")
-        if asset.entity_type == VisualEntityType.CHARACTER:
-            owner = self.repository.get_character(asset.entity_id or 0)
-            name = owner.name if owner else name
-            key = owner.character_key if owner else key
-        elif asset.reference_subject_id:
-            owner = self.repository.get_reference_subject(asset.reference_subject_id)
-            name = owner.name if owner else name
-            key = owner.key if owner else key
-        elif asset.entity_type == VisualEntityType.SCENE:
-            version = self.repository.get_scene_visual_version(asset.entity_id or 0)
-            if version is not None:
-                name, key = version.script_scene.name, version.script_scene.scene_key
+        owner_id = asset.character_id or asset.scene_id or asset.prop_id
+        name = ""
+        key = str(owner_id or "")
+        if asset.entity_type == VisualEntityType.CHARACTER and asset.character_id:
+            owner = self.repository.get_character(asset.character_id)
+            if owner is not None:
+                name, key = owner.name, owner.character_key
+        elif asset.entity_type == VisualEntityType.SCENE and asset.scene_id:
+            owner = self.repository.get_scene(asset.scene_id)
+            if owner is not None:
+                name, key = owner.name, owner.scene_key
+        elif asset.entity_type == VisualEntityType.PROP and asset.prop_id:
+            owner = self.repository.get_prop(asset.prop_id)
+            if owner is not None:
+                name, key = owner.name, owner.prop_key
         purpose = {
             VisualEntityType.CHARACTER: (
                 ReferencePurpose.IDENTITY
@@ -1614,20 +1634,19 @@ class ReferenceGenerationService:
             "object_id": asset.object_id,
             "object_key": asset.stored_object.key if asset.stored_object else None,
             "object_url": object_url(asset.object_id),
-            "renderer_locator": asset.renderer_locator,
-            "storage_kind": asset.storage_kind.value,
             "sha256": asset.sha256,
             "width": asset.width,
             "height": asset.height,
             "mime_type": asset.mime_type,
-            "entity_id": asset.entity_id,
-            "reference_subject_id": asset.reference_subject_id,
+            "character_id": asset.character_id,
+            "scene_id": asset.scene_id,
+            "prop_id": asset.prop_id,
             "outfit_variant_id": asset.outfit_variant_id,
             "owner": {
                 "category": category,
-                "id": asset.reference_subject_id or asset.entity_id,
+                "id": owner_id,
                 "key": key,
-                "name": name,
+                "name": name or key,
             },
             "purpose": purpose.value,
             "reason": "Preserve the approved reference subject",
@@ -1636,19 +1655,13 @@ class ReferenceGenerationService:
             "is_required": True,
         }
 
-    def _get_character(self, character_id: int) -> OutlineCharacter:
+    def _get_character(self, character_id: int) -> ProjectCharacter:
         character = self.repository.get_character(character_id)
-        if character is None:
+        if character is None or character.status != EntityLifecycleStatus.ACTIVE:
             raise AppError(
                 "reference_generation.character_not_found",
                 status_code=404,
-                debug_message=f"OutlineCharacter not found: {character_id}",
-            )
-        if character.outline_version.confirmed_at is None:
-            raise AppError(
-                "outline.version_not_confirmed",
-                status_code=409,
-                debug_message=f"OutlineVersion is not confirmed: {character.outline_version_id}",
+                debug_message=f"ProjectCharacter not found or archived: {character_id}",
             )
         return character
 

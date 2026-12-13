@@ -365,6 +365,40 @@ for _code, (_zh_message, _en_message) in _JEV_MESSAGES.items():
     ERROR_MESSAGES["zh"][_code] = _zh_message
     ERROR_MESSAGES["en"][_code] = _en_message
 
+_WORKFLOW_REFACTOR_MESSAGES = {
+    "outline.empty": ("大纲内容不能为空。", "Outline content cannot be empty."),
+    "outline.not_confirmed": ("请先确认大纲版本。", "Confirm the outline version first."),
+    "outline.character_not_found": ("角色基准设定不存在。", "Project character baseline not found."),
+    "outline.character_invalid": ("角色标识与名称不能为空且长度需合法。", "Character key and name must be non-empty and valid."),
+    "outline.character_key_exists": ("角色标识已存在，请更换其他标识。", "Character key already exists."),
+    "outline.character_key_duplicate": ("提交的角色列表中存在重复标识。", "Duplicate character keys found in request."),
+    "outline.character_in_use": ("该角色已被剧本分段引用，无法删除；可改为归档。", "This character is referenced by script sections and cannot be deleted; archive it instead."),
+    "outline.extraction_not_found": ("未找到对应的角色提取草案。", "Character extraction proposal not found."),
+    "outline.extraction_state_invalid": ("该角色提取草案已处理，不能重复确认或丢弃。", "This character extraction proposal has already been resolved."),
+    "script.not_found": ("剧本不存在。", "Comic script not found."),
+    "script.plan_empty": ("请先生成或填写分段规划。", "Generate or create a section plan first."),
+    "script.plan_invalid": ("分段规划内容不合法或不完整。", "The section plan is invalid or incomplete."),
+    "script.plan_not_confirmed": ("请先确认分段规划，再继续后续步骤。", "Confirm the section plan before proceeding."),
+    "script.plan_page_range_invalid": ("分段页码必须从 1 到总页数连续覆盖且不能重叠。", "Section page ranges must continuously cover pages 1 to total_pages without overlap."),
+    "script.plan_beat_required": ("每一页的分段规划都需要填写核心情节点。", "Every planned page requires a core beat."),
+    "script.total_pages_change_via_plan": ("已有分段规划时，请在分段规划编辑器中调整总页数。", "Adjust total pages in the section plan editor once a plan exists."),
+    "script.pages_not_ready": ("当前剧本还没有已写完的页面脚本。", "This script has no written page scripts yet."),
+    "visual.owner_invalid": ("目标归属无效或不属于当前项目。", "Target owner is invalid or does not belong to this project."),
+    "visual.scene_not_found": ("固定场景不存在。", "Project scene not found."),
+    "visual.scene_invalid": ("场景名称和标识不能为空且长度需合法。", "Scene name and key must be non-empty and valid."),
+    "visual.scene_key_exists": ("该场景标识已存在，请更换其他标识。", "Scene key already exists."),
+    "visual.scene_in_use": ("该场景已被剧本分段或页面引用，无法删除；可改为归档。", "This scene is referenced by script sections or pages and cannot be deleted; archive it instead."),
+    "visual.prop_not_found": ("物品条目不存在。", "Project prop not found."),
+    "visual.prop_invalid": ("物品名称和标识不能为空且长度需合法。", "Prop name and key must be non-empty and valid."),
+    "visual.prop_key_exists": ("该物品标识已存在，请更换其他标识。", "Prop key already exists."),
+    "image_spec.prompt_invalid": ("正向提示词不能为空。", "Positive prompt cannot be empty."),
+    "image_spec.asset_invalid": ("所选参考图必须属于当前项目且已确认。", "Selected reference assets must belong to this project and be approved."),
+    "image_spec.no_compiled_version": ("当前页面没有可恢复的自动编译规格。", "No compiled ImageSpec version is available to restore."),
+}
+for _code, (_zh_message, _en_message) in _WORKFLOW_REFACTOR_MESSAGES.items():
+    ERROR_MESSAGES["zh"][_code] = _zh_message
+    ERROR_MESSAGES["en"][_code] = _en_message
+
 
 @dataclass(slots=True)
 class AppError(Exception):

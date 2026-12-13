@@ -1,9 +1,16 @@
 """按来源缓存视觉提炼；外部模型调用前释放数据库事务。"""
 
+from __future__ import annotations
+
 import hashlib
 
 from backend.i18n.errors import AppError
-from backend.models.comic import OutlineCharacter, OutfitVariant, ReferenceSubject, SceneVisualVersion
+from backend.models.comic import (
+    OutfitVariant,
+    ProjectCharacter,
+    ProjectProp,
+    ProjectScene,
+)
 from backend.models.enums import (
     ApprovalStatus,
     ReferenceFactKind as F,
@@ -13,7 +20,10 @@ from backend.models.enums import (
     VisualAssetRole as R,
     VisualEntityType,
 )
-from backend.models.reference_visual import PROFILE_FORMAT_VERSION, ReferenceVisualExtraction
+from backend.models.reference_visual import (
+    PROFILE_FORMAT_VERSION,
+    ReferenceVisualExtraction,
+)
 from backend.repositories.reference_visual_profile_repository import (
     ReferenceVisualProfileRepository,
     profile_response,
@@ -21,11 +31,22 @@ from backend.repositories.reference_visual_profile_repository import (
 from backend.utils.json_utils import canonical_json
 from backend.utils.output_language import coerce_resolved_output_language
 
-CHARACTER_VIEWS = {R.IDENTITY_FACE, R.IDENTITY_FULL_BODY, R.IDENTITY_SIDE, R.IDENTITY_BACK}
+
+CHARACTER_VIEWS = {
+    R.IDENTITY_FACE,
+    R.IDENTITY_FULL_BODY,
+    R.IDENTITY_SIDE,
+    R.IDENTITY_BACK,
+}
 OUTFIT_KINDS = {F.CLOTHING, F.WEARABLE, F.COLOR}
 FIXED_SCENE_KINDS = {F.ENVIRONMENT, F.LAYOUT, F.MATERIAL, F.COLOR}
-# 肤色与颈部结构跨脸图/身体图可见，不能与身高、腰臀等完整身形一概拒绝。
-FACE_VISIBLE_BODY_ATTRIBUTES = {"skin_tone", "skin_color", "skin_texture", "neck_shape", "neck_length"}
+FACE_VISIBLE_BODY_ATTRIBUTES = {
+    "skin_tone",
+    "skin_color",
+    "skin_texture",
+    "neck_shape",
+    "neck_length",
+}
 PLACEHOLDER_NATURAL_VALUES = {
     "not specified",
     "none",
@@ -60,8 +81,9 @@ def source_hash(
 
 def validate_data(data, source, *, extracted=False):
     """验证来源及可见范围，不靠删词规则猜测自由文本语义。"""
+
     kind = K(source["kind"])
-    if kind == K.SCENE_SUBJECT:
+    if kind == K.SCENE:
         invalid = [fact for fact in data.facts if fact.kind not in FIXED_SCENE_KINDS]
         if invalid:
             locations = "; ".join(
@@ -70,7 +92,7 @@ def validate_data(data, source, *, extracted=False):
                 for fact in invalid
             )
             raise ValueError(
-                f"scene_subject/{source.get('owner_id', '?')}: invalid fixed-scene facts: {locations}. "
+                f"scene/{source.get('owner_id', '?')}: invalid fixed-scene facts: {locations}. "
                 "Use only environment, layout, material, color for both required and forbidden facts. "
                 "Describe permanent fixtures and worn surfaces with those kinds. "
                 "Omit time, weather, lighting, atmosphere, occupancy and temporary states, including "
@@ -81,7 +103,7 @@ def validate_data(data, source, *, extracted=False):
     allowed_views = (
         CHARACTER_VIEWS
         if kind in {K.CHARACTER, K.OUTFIT}
-        else {R.PROP_REFERENCE if kind == K.PROP_SUBJECT else R.SCENE_MASTER}
+        else ({R.PROP_REFERENCE} if kind == K.PROP else {R.SCENE_MASTER})
     )
     for fact in data.facts:
         key = (fact.kind, fact.attribute, fact.polarity)
@@ -103,17 +125,22 @@ def validate_data(data, source, *, extracted=False):
         if kind == K.OUTFIT and fact.kind not in OUTFIT_KINDS:
             raise ValueError("Outfit cannot change identity")
         if fact.kind == F.FACE and R.IDENTITY_BACK in fact.views:
-            raise ValueError(f"{location}: remove identity_back; facial details are not visible from the back")
+            raise ValueError(
+                f"{location}: remove identity_back; facial details are not visible from the back"
+            )
         if fact.polarity == ReferenceFactPolarity.REQUIRED and R.IDENTITY_FACE in fact.views:
             if fact.kind == F.CLOTHING or (
-                fact.kind == F.BODY and fact.attribute not in FACE_VISIBLE_BODY_ATTRIBUTES
+                fact.kind == F.BODY
+                and fact.attribute not in FACE_VISIBLE_BODY_ATTRIBUTES
             ):
                 raise ValueError(
                     f"{location}: remove identity_face; full body/clothing is outside the face crop. "
                     "Only body attributes skin_tone, skin_color, skin_texture, neck_shape, neck_length may apply to the face crop"
                 )
         if extracted and fact.selected != fact.default_index:
-            raise ValueError("Initial selection must use the explicit default or first option")
+            raise ValueError(
+                "Initial selection must use the explicit default or first option"
+            )
         for option in fact.options:
             if any(not tag.strip() for tag in option.tags):
                 raise ValueError("Generated visual tags must be nonempty")
@@ -127,7 +154,11 @@ def validate_extraction(response, sources):
     if len(actual) != len(set(actual)) or set(actual) != set(expected):
         raise ValueError("Extraction must return exactly the missing source profiles")
     for profile in response.profiles:
-        validate_data(profile.data, expected[(profile.kind, profile.owner_id)], extracted=True)
+        validate_data(
+            profile.data,
+            expected[(profile.kind, profile.owner_id)],
+            extracted=True,
+        )
 
 
 class ReferenceVisualProfileService:
@@ -137,29 +168,27 @@ class ReferenceVisualProfileService:
         self.agent_factory = agent_factory
 
     def source(self, project_id, kind, owner_id):
-        """读取最小视觉来源；版本内容与绑定关系都进入 Hash。"""
+        """读取最小视觉来源；实体内容与绑定关系都进入 Hash。"""
+
         kind = K(kind)
         model = {
-            K.CHARACTER: OutlineCharacter,
+            K.CHARACTER: ProjectCharacter,
             K.OUTFIT: OutfitVariant,
-            K.SCENE_SUBJECT: ReferenceSubject,
-            K.PROP_SUBJECT: ReferenceSubject,
-            K.SCENE_VERSION: SceneVisualVersion,
+            K.SCENE: ProjectScene,
+            K.PROP: ProjectProp,
         }[kind]
         owner = self.repo.get_owner(model, owner_id)
-        valid = owner is not None
-        if valid:
-            owner_project = owner.outline_version.project_id if kind == K.CHARACTER else owner.project_id
-            valid = owner_project == project_id
-        if valid and kind in {K.SCENE_SUBJECT, K.PROP_SUBJECT}:
-            valid = owner.entity_type == (
-                VisualEntityType.SCENE if kind == K.SCENE_SUBJECT else VisualEntityType.PROP
-            )
-        if valid and kind in {K.OUTFIT, K.SCENE_VERSION}:
-            valid = owner.status not in {ApprovalStatus.ARCHIVED, ApprovalStatus.DELETED}
+        valid = owner is not None and owner.project_id == project_id
+        if valid and kind == K.OUTFIT:
+            valid = owner.status not in {
+                ApprovalStatus.ARCHIVED,
+                ApprovalStatus.DELETED,
+            }
+        if valid and kind in {K.SCENE, K.PROP}:
+            valid = owner.status != ApprovalStatus.DELETED
         if not valid:
             raise AppError("reference.owner_invalid", status_code=422)
-        scene = None
+
         if kind == K.CHARACTER:
             fields = {
                 key: getattr(owner, key) or ""
@@ -172,6 +201,7 @@ class ReferenceVisualProfileService:
                     "default_color_palette",
                 )
             }
+            bindings = {}
         elif kind == K.OUTFIT:
             fields = {
                 key: (
@@ -189,64 +219,59 @@ class ReferenceVisualProfileService:
                     "negative_constraints",
                 )
             }
-        elif kind == K.SCENE_VERSION:
+            bindings = {"character_id": owner.character_id}
+        elif kind == K.SCENE:
             fields = {
-                key: (
-                    canonical_json(value)
-                    if isinstance(value := getattr(owner, key), (list, dict)) and value
+                "name": owner.name or "",
+                "location_type": owner.location_type or "",
+                "environment_details": owner.environment_details or "",
+                "color_palette": owner.color_palette or "",
+                "landmarks": (
+                    canonical_json(owner.landmarks) if owner.landmarks else ""
+                ),
+                "spatial_relations": (
+                    canonical_json(owner.spatial_relations)
+                    if owner.spatial_relations
                     else ""
-                )
-                for key in (
-                    "landmarks",
-                    "spatial_relations",
-                    "camera_presets",
-                    "object_states",
-                    "color_palette",
-                    "lighting_state",
-                )
+                ),
+                "camera_presets": (
+                    canonical_json(owner.camera_presets) if owner.camera_presets else ""
+                ),
+                "negative_constraints": owner.negative_constraints or "",
             }
-            scene = self.repo.get_script_scene(owner.script_scene_id)
-            fields.update(
-                environment_details=scene.environment_details or "",
-                negative_constraints=scene.negative_constraints or "",
-                base_lighting=scene.lighting or "",
-                base_color_palette=scene.color_palette or "",
-                base_weather=scene.weather or "",
-                base_time_of_day=scene.time_of_day or "",
-                location_type=scene.location_type or "",
-            )
+            bindings = {}
         else:
-            fields = {key: getattr(owner, key) or "" for key in ("name", "description", "negative_constraints")}
-        bindings = (
-            {"character_id": owner.outline_character_id}
-            if kind == K.OUTFIT
-            else {"reference_subject_id": scene.reference_subject_id}
-            if kind == K.SCENE_VERSION and scene is not None
-            else {}
-        )
-        result = {"kind": kind.value, "owner_id": owner_id, "fields": fields, "bindings": bindings}
-        return result
+            fields = {
+                key: getattr(owner, key) or ""
+                for key in ("name", "description", "negative_constraints")
+            }
+            bindings = {}
+        return {
+            "kind": kind.value,
+            "owner_id": owner_id,
+            "fields": fields,
+            "bindings": bindings,
+        }
 
     def identities(
         self,
         *,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         **_,
     ):
         if entity_type == VisualEntityType.CHARACTER:
-            return [(K.CHARACTER, entity_id)] + ([(K.OUTFIT, outfit_variant_id)] if outfit_variant_id else [])
-        if entity_type == VisualEntityType.PROP:
-            return [(K.PROP_SUBJECT, reference_subject_id)]
-        items = [(K.SCENE_SUBJECT, reference_subject_id)] if reference_subject_id else []
-        if entity_id:
-            items.append((K.SCENE_VERSION, entity_id))
-        return items
+            return [(K.CHARACTER, character_id)] + (
+                [(K.OUTFIT, outfit_variant_id)] if outfit_variant_id else []
+            )
+        if entity_type == VisualEntityType.SCENE:
+            return [(K.SCENE, scene_id)]
+        return [(K.PROP, prop_id)]
 
     def _extraction_system_prompt(self) -> tuple[str, str | None]:
-        """在当前短会话内解析任务提示词；仅自定义覆盖参与来源 Hash，避免默认状态误使历史缓存失效。"""
         from backend.utils.prompt_loader import PromptLoader
 
         default_prompt = PromptLoader.load("reference_visual_extraction_prompt.md")
@@ -280,7 +305,6 @@ class ReferenceVisualProfileService:
         force=False,
         output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
     ):
-        """在短会话内计算来源哈希、缓存命中与缺失摘要，并冻结只读模型配置、语言与系统提示词快照。"""
         resolved_language = coerce_resolved_output_language(
             output_language,
             default=ResolvedOutputLanguage.ENGLISH,
@@ -308,7 +332,9 @@ class ReferenceVisualProfileService:
                 if record is not None:
                     warnings.append("reference.profile_rebuilt")
                 missing.append(source)
-                revisions[(kind, owner_id)] = record.revision if record is not None else None
+                revisions[(kind, owner_id)] = (
+                    record.revision if record is not None else None
+                )
         llm_config = None
         if missing:
             from backend.llm_clients.factory import get_active_chat_config_snapshot
@@ -341,7 +367,6 @@ class ReferenceVisualProfileService:
         output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
         agent_factory=None,
     ) -> ReferenceVisualExtraction:
-        """在当前事件循环异步提炼缺失视觉摘要，执行期间不持有数据库会话。"""
         resolved_language = coerce_resolved_output_language(
             output_language,
             default=ResolvedOutputLanguage.ENGLISH,
@@ -365,10 +390,11 @@ class ReferenceVisualProfileService:
         except AppError:
             raise
         except Exception as exc:
-            raise AppError("reference.profile_extraction_failed", status_code=422) from exc
+            raise AppError(
+                "reference.profile_extraction_failed", status_code=422
+            ) from exc
 
     def commit_prepared(self, project_id, identities, plan, result):
-        """在独立短事务内复核缓存修订与来源哈希，再持久化新提炼摘要。"""
         sources = plan["sources"]
         cached = plan["cached"]
         missing = plan["missing"]
@@ -384,7 +410,6 @@ class ReferenceVisualProfileService:
             _, current_prompt_hash = self._extraction_system_prompt()
             if current_prompt_hash != planned_prompt_hash:
                 raise AppError("reference.profile_stale", status_code=409)
-            # 也检查缓存基准修订，防止提炼新造型时依据了旧身份或旧场景。
             for profile in cached:
                 current = self.repo.get(profile["id"])
                 if (
@@ -394,7 +419,9 @@ class ReferenceVisualProfileService:
                 ):
                     raise AppError("reference.profile_conflict", status_code=409)
             for source in sources:
-                current = self.source(project_id, K(source["kind"]), source["owner_id"])
+                current = self.source(
+                    project_id, K(source["kind"]), source["owner_id"]
+                )
                 if self._source_hash(
                     current,
                     system_prompt_hash=current_prompt_hash,
@@ -409,7 +436,8 @@ class ReferenceVisualProfileService:
                 source = next(
                     item
                     for item in missing
-                    if item["kind"] == profile.kind.value and item["owner_id"] == profile.owner_id
+                    if item["kind"] == profile.kind.value
+                    and item["owner_id"] == profile.owner_id
                 )
                 self.repo.save(
                     project_id=project_id,
@@ -429,7 +457,9 @@ class ReferenceVisualProfileService:
             self.repo.rollback()
             raise
         return [
-            profile_response(self.repo.find(project_id, kind, owner_id)).model_dump(mode="json")
+            profile_response(
+                self.repo.find(project_id, kind, owner_id)
+            ).model_dump(mode="json")
             for kind, owner_id in identities
         ], warnings
 
@@ -441,7 +471,6 @@ class ReferenceVisualProfileService:
         force=False,
         output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.ENGLISH,
     ):
-        """异步提炼并缓存视觉摘要；外部模型调用前释放只读事务，不嵌套 asyncio.run。"""
         plan = self.prepare_plan(
             project_id,
             identities,
@@ -450,7 +479,6 @@ class ReferenceVisualProfileService:
         )
         if not plan["missing"]:
             return plan["cached"], plan["warnings"]
-        # 此方法只用于准备预览；创建任务不能调用它，以免回滚半批任务。
         self.repo.rollback()
         result = await self.extract_profiles(
             plan["missing"],
@@ -470,20 +498,25 @@ class ReferenceVisualProfileService:
         *,
         output_language: ResolvedOutputLanguage | str | None = None,
     ):
-        """新界面必须使用准确摘要修订，旧手写 Prompt 客户端可不传引用。"""
         if refs is None:
             return []
         _, current_prompt_hash = self._extraction_system_prompt()
         expected = set(identities)
         expected_language = (
-            coerce_resolved_output_language(output_language, default=ResolvedOutputLanguage.ENGLISH)
+            coerce_resolved_output_language(
+                output_language, default=ResolvedOutputLanguage.ENGLISH
+            )
             if output_language is not None
             else None
         )
         profiles = []
         for ref in refs:
             record = self.repo.get(ref["id"])
-            if record is None or record.project_id != project_id or (record.kind, record.owner_id) not in expected:
+            if (
+                record is None
+                or record.project_id != project_id
+                or (record.kind, record.owner_id) not in expected
+            ):
                 raise AppError("reference.profile_stale", status_code=409)
             record_language = record.output_language or ResolvedOutputLanguage.ENGLISH
             if expected_language is not None and record_language != expected_language:
@@ -502,7 +535,9 @@ class ReferenceVisualProfileService:
             ):
                 raise AppError("reference.profile_stale", status_code=409)
             profiles.append(profile_response(record).model_dump(mode="json"))
-        if len(profiles) != len(expected) or len({item["id"] for item in profiles}) != len(expected):
+        if len(profiles) != len(expected) or len(
+            {item["id"] for item in profiles}
+        ) != len(expected):
             raise AppError("reference.profile_stale", status_code=409)
         return profiles
 

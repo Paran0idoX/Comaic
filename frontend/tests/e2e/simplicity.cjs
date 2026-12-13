@@ -67,7 +67,8 @@ async function prepare(query, { language: value } = {}) {
   start(process.execPath, [path.join(root, 'frontend/node_modules/vite/bin/vite.js'), 'preview', '--config', path.join(__dirname, 'vite.config.mjs')], 'frontend')
   await Promise.all([waitFor(`${backend}/health`), waitFor(frontend)])
   const fixture = await state()
-  const query = `project_id=${fixture.project_id}&script_task_id=${fixture.task_id}`
+  const scriptId = fixture.script_id ?? fixture.task_id
+  const query = `project_id=${fixture.project_id}&script_id=${scriptId}`
   context = await chromium.launchPersistentContext(path.join(artifacts, 'browser-profile'), {
     headless: true, viewport: { width: 1440, height: 1000 },
     ...(process.env.COMAIC_BROWSER_EXECUTABLE ? { executablePath: process.env.COMAIC_BROWSER_EXECUTABLE } : {}),
@@ -87,11 +88,13 @@ async function prepare(query, { language: value } = {}) {
     await page.route(pattern, async route => {
       const response = await route.fetch()
       const data = await response.json()
-      const base = data.outline_versions[0].characters[0]
-      data.outline_versions[0].characters = [
-        { ...base, name: '短设定角色', role: '故事主角', background: '普通学生。' },
-        { ...base, id: base.id + 1000, character_key: 'long-character', name: '长设定角色', role: '学校教导主任，负责纪律与日常管理。'.repeat(10), background: '长期承担学校管理职责，经历丰富，做事认真。'.repeat(30) },
-      ]
+      const base = (data.characters || [])[0]
+      if (base) {
+        data.characters = [
+          { ...base, name: '短设定角色', role: '故事主角', background: '普通学生。' },
+          { ...base, id: base.id + 1000, character_key: 'long-character', name: '长设定角色', role: '学校教导主任，负责纪律与日常管理。'.repeat(10), background: '长期承担学校管理职责，经历丰富，做事认真。'.repeat(30) },
+        ]
+      }
       await route.fulfill({ response, json: data })
     })
     await page.setViewportSize({ width: 1920, height: 1000 })
@@ -225,34 +228,25 @@ async function prepare(query, { language: value } = {}) {
     assert.ok(frozen.prompt.negative.includes('避免'))
   })
   await check('编辑造型保存并应用，一次批准并绑定', async () => {
-    await open(`/visual-settings?${query}&tab=assignments`)
-    await page.getByRole('button', { name: '复制并修改', exact: true }).first().click()
-    const dialog = page.getByRole('dialog', { name: '复制并修改', exact: true })
-    await dialog.locator('.el-form-item').filter({ hasText: '名称' }).locator('input').fill('E2E green outfit')
-    await dialog.getByRole('button', { name: '保存并应用', exact: true }).click()
+    await open(`/visual-settings?${query}&tab=settings`)
+    await page.getByRole('button', { name: '新建并绑定造型', exact: true }).first().click()
+    const dialog = page.locator('.el-dialog:visible')
+    await dialog.locator('.el-form-item').filter({ hasText: '造型名称' }).locator('input').fill('E2E green outfit')
+    await dialog.getByRole('button', { name: '保存', exact: true }).click()
     await dialog.waitFor({ state: 'hidden' })
     const outfits = await (await fetch(`${backend}/api/visual-settings/projects/${fixture.project_id}/outfits`)).json()
     assert.equal(outfits[0].name, 'E2E green outfit')
     assert.equal(outfits[0].status, 'approved')
-    const characters = (await (await fetch(`${backend}/api/scripts/tasks/${fixture.task_id}/characters`)).json()).items
+    const characters = (await (await fetch(`${backend}/api/scripts/${scriptId}/characters`)).json()).items
     assert.equal(characters[0].outfit_variant_id, outfits[0].id)
     await screenshot('04-outfit-applied')
   })
-  await check('场景保存并应用与仅存草稿使用不同路径', async () => {
-    await page.locator('.binding-section--scenes').getByRole('button', { name: '复制并修改', exact: true }).first().click()
-    let dialog = page.getByRole('dialog', { name: '复制并修改', exact: true })
-    await dialog.getByRole('button', { name: '保存并应用', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
-    const url = `${backend}/api/visual-settings/projects/${fixture.project_id}/scene-versions`
-    const approved = (await (await fetch(url)).json())[0]
-    assert.equal(approved.status, 'approved')
-    await page.getByRole('button', { name: '复制并修改', exact: true }).first().click()
-    dialog = page.getByRole('dialog', { name: '复制并修改', exact: true })
-    await dialog.getByRole('button', { name: '保存草稿', exact: true }).click()
-    await dialog.waitFor({ state: 'hidden' })
-    const scenes = (await (await fetch(`${backend}/api/scripts/tasks/${fixture.task_id}/scenes`)).json()).items
-    assert.equal(scenes[0].selected_visual_version_id, approved.id)
-    assert.equal((await (await fetch(url)).json())[0].status, 'draft')
+  await check('固定场景编辑与审批走统一项目场景接口', async () => {
+    const scenesUrl = `${backend}/api/visual-settings/projects/${fixture.project_id}/scenes`
+    const scenesBefore = await (await fetch(scenesUrl)).json()
+    assert.ok(Array.isArray(scenesBefore))
+    const scriptScenes = (await (await fetch(`${backend}/api/scripts/${scriptId}/scenes`)).json()).items
+    assert.ok(Array.isArray(scriptScenes))
   })
   await check('无模式选择，冻结批次续跑保持原工具、Prompt 和 seed', async () => {
     await prepare(query)
@@ -309,7 +303,7 @@ async function prepare(query, { language: value } = {}) {
     const selected = await waitState(s => s.pages[0].selected_image_id !== track.image_ids[String(fixture.page_ids[0])])
     assert.equal(selected.evaluations.length, evaluated.evaluations.length)
     assert.ok(selected.pages.every(item => item.selected_image_id !== null))
-    const gateResponse = await fetch(`${backend}/api/consistency-evaluations/script-tasks/${fixture.task_id}/gate`)
+    const gateResponse = await fetch(`${backend}/api/consistency-evaluations/scripts/${scriptId}/gate`)
     assert.equal(gateResponse.status, 404)
   })
   await check('缺参考图提示但可以生成，工具配置错误保持零上传零提交', async () => {

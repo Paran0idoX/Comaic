@@ -5,10 +5,10 @@ import { useI18n } from 'vue-i18n'
 
 import type {
   SceneConditions,
-  ScriptCharacter,
   ScriptPage,
   ScriptPageReviewAnnotation,
-  ScriptScene,
+  ScriptSectionCharacter,
+  ScriptSectionSceneItem,
 } from '@/api/scripts'
 import ScriptReviewAnnotationBlock from '@/components/scripts/ScriptReviewAnnotationBlock.vue'
 import {
@@ -25,22 +25,16 @@ import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 const props = withDefaults(
   defineProps<{
     visible: boolean
-    mode: 'create' | 'edit'
-    pageNo: number
-    maxPageNo: number
-    disablePageNo?: boolean
-    page?: ScriptPage | null
+    page: ScriptPage | null
     form: ScriptEditorFormState
-    scenes: ScriptScene[]
-    characters: ScriptCharacter[]
+    scenes: ScriptSectionSceneItem[]
+    characters: ScriptSectionCharacter[]
     loadingVisualSettings?: boolean
     canSave: boolean
     saving: boolean
     isReadOnlyLocked?: boolean
   }>(),
   {
-    disablePageNo: false,
-    page: null,
     loadingVisualSettings: false,
     isReadOnlyLocked: false,
   },
@@ -48,7 +42,6 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:visible': [value: boolean]
-  'update:pageNo': [value: number]
   updateField: [field: Exclude<keyof ScriptEditorFormState, 'scene_conditions'>, value: unknown]
   updateCondition: [field: keyof SceneConditions, value: string]
   save: []
@@ -64,18 +57,16 @@ const conditionFields: Array<keyof SceneConditions> = [
 ]
 
 const baselineForm = ref<ScriptEditorFormState>(cloneScriptEditorForm(props.form))
-const baselinePageNo = ref<number>(props.pageNo)
 
 const syncBaseline = () => {
   baselineForm.value = cloneScriptEditorForm(props.form)
-  baselinePageNo.value = props.pageNo
 }
 
 watch(
-  () => [props.visible, props.mode, props.page?.id ?? null] as const,
+  () => [props.visible, props.page?.id ?? null] as const,
   ([visible], prev) => {
     const wasVisible = prev?.[0] ?? false
-    if (visible && (!wasVisible || prev?.[1] !== props.mode || prev?.[2] !== (props.page?.id ?? null))) {
+    if (visible && (!wasVisible || prev?.[1] !== (props.page?.id ?? null))) {
       syncBaseline()
     }
   },
@@ -83,7 +74,7 @@ watch(
 )
 
 const isDirty = computed(() =>
-  props.visible && isScriptFormDirty(props.form, baselineForm.value, props.pageNo, baselinePageNo.value),
+  props.visible && isScriptFormDirty(props.form, baselineForm.value),
 )
 
 const unsavedGuard = useUnsavedGuard({
@@ -95,7 +86,7 @@ const unsavedGuard = useUnsavedGuard({
 })
 
 const pageAnnotations = computed<ScriptPageReviewAnnotation[]>(() => {
-  if (props.mode !== 'edit' || !props.page || props.page.script_review_status !== 'failed') {
+  if (!props.page || props.page.script_review_status !== 'failed') {
     return []
   }
   return props.page.script_review_annotations ?? []
@@ -108,24 +99,16 @@ const annotationsForField = (field: ScriptEditorFieldKey): ScriptPageReviewAnnot
 
 const showFallbackReviewError = computed(
   () =>
-    props.mode === 'edit' &&
     props.page?.script_review_status === 'failed' &&
     pageAnnotations.value.length === 0 &&
     Boolean(props.page.script_review_error),
 )
 
 const showManualBadge = computed(
-  () => props.mode === 'edit' && props.page?.script_source === 'manual' && Boolean(props.page?.summary),
+  () => props.page?.script_source === 'manual' && Boolean(props.page?.summary),
 )
 
-const localPageNo = computed({
-  get: () => props.pageNo,
-  set: (value: number | undefined) => {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      emit('update:pageNo', Math.max(1, Math.min(props.maxPageNo, Math.trunc(value))))
-    }
-  },
-})
+const pageNo = computed(() => props.page?.page_no ?? 1)
 
 const sceneIdModel = computed({
   get: () => props.form.scene_id,
@@ -133,8 +116,8 @@ const sceneIdModel = computed({
 })
 
 const characterIdsModel = computed({
-  get: () => props.form.character_ids,
-  set: (value: number[]) => emit('updateField', 'character_ids', value),
+  get: () => props.form.section_character_ids,
+  set: (value: number[]) => emit('updateField', 'section_character_ids', value),
 })
 
 const summaryModel = computed({
@@ -241,11 +224,7 @@ defineExpose({
         <div class="script-editor-drawer__title-row">
           <PageFolioBadge :page-no="pageNo" tone="accent" />
           <h2 class="script-editor-drawer__title">
-            {{
-              mode === 'create'
-                ? t('scripts.editor.createTitle')
-                : t('scripts.editor.editTitle', { pageNo })
-            }}
+            {{ t('scripts.editor.editTitle', { pageNo }) }}
           </h2>
           <el-tag
             v-if="showManualBadge"
@@ -275,6 +254,14 @@ defineExpose({
         <span>{{ t('scripts.editor.readOnlyNotice') }}</span>
       </div>
 
+      <div v-if="page?.plan_beat" class="script-editor-drawer__plan-ref">
+        <strong>{{ t('scripts.plan.pageBeatLabel') }}</strong>
+        <span>{{ page.plan_beat }}</span>
+        <span v-if="page.planned_scene_name" class="script-editor-drawer__plan-scene">
+          ({{ page.planned_scene_name }})
+        </span>
+      </div>
+
       <el-form
         label-position="top"
         class="script-editor-drawer__grid"
@@ -291,16 +278,6 @@ defineExpose({
               :label="t('scripts.editor.bindingsHeading')"
             />
           </div>
-
-          <el-form-item :label="t('scripts.pages.columns.pageNo')">
-            <el-input-number
-              v-model="localPageNo"
-              class="tabular"
-              :min="1"
-              :max="maxPageNo"
-              :disabled="disablePageNo || mode === 'edit' || isReadOnlyLocked"
-            />
-          </el-form-item>
 
           <el-form-item :label="t('scripts.bindings.scene')" required>
             <el-select
@@ -342,7 +319,7 @@ defineExpose({
               />
             </el-select>
             <ScriptReviewAnnotationBlock
-              :annotations="annotationsForField('character_ids')"
+              :annotations="annotationsForField('section_character_ids')"
               compact
             />
           </el-form-item>
@@ -548,6 +525,24 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.script-editor-drawer__plan-ref {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  font-size: 13px;
+  color: var(--c-ink-primary);
+}
+
+.script-editor-drawer__plan-scene {
+  color: var(--c-ink-muted);
+  font-size: 12px;
 }
 
 .script-editor-drawer__lock-banner {

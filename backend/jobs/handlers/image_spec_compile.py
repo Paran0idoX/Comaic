@@ -88,13 +88,14 @@ class ImageSpecCompileHandler:
 
     async def run(self, ctx: JobContext) -> JobRunOutcome:
         compilation_id = int(ctx.params.get("compilation_id", ctx.target_id))
-        script_task_id = int(ctx.params["task_id"])
+        script_id = int(ctx.params["script_id"])
         total_pages = int(ctx.params.get("total_pages", 0))
         total_specs = int(ctx.params.get("total_specs", total_pages * len(ImagePromptType)))
         completed_pages = int(ctx.params.get("initial_completed_pages", 0))
         completed_specs = int(ctx.params.get("initial_completed_specs", 0))
         reused_page_nos = [int(item) for item in ctx.params.get("reused_page_nos", [])]
         pending_pages = list(ctx.params.get("pending_pages") or [])
+        overwrite_manual = bool(ctx.params.get("overwrite_manual", False))
         concurrency = max(1, min(int(ctx.params.get("concurrency", 8)), 20))
         output_language = coerce_resolved_output_language(
             ctx.params.get("output_language") or ctx.params.get("prompt_language"),
@@ -120,7 +121,7 @@ class ImageSpecCompileHandler:
         await ctx.progress(
             {
                 "kind": "resume" if reused_page_nos else "start",
-                "task_id": script_task_id,
+                "script_id": script_id,
                 "compilation_id": compilation_id,
                 "total_pages": total_pages,
                 "completed_pages": completed_pages,
@@ -140,7 +141,7 @@ class ImageSpecCompileHandler:
                 status=JobStatus.SUCCEEDED,
                 result=self._result_summary(
                     compilation_id=compilation_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     completed_pages=total_pages,
                     total_pages=total_pages,
                     completed_specs=total_specs,
@@ -216,7 +217,7 @@ class ImageSpecCompileHandler:
                         status=JobStatus.SUSPENDED,
                         result=self._result_summary(
                             compilation_id=compilation_id,
-                            script_task_id=script_task_id,
+                            script_id=script_id,
                             completed_pages=completed_pages,
                             total_pages=total_pages,
                             completed_specs=completed_specs,
@@ -233,7 +234,7 @@ class ImageSpecCompileHandler:
                         status=JobStatus.SUSPENDED,
                         result=self._result_summary(
                             compilation_id=compilation_id,
-                            script_task_id=script_task_id,
+                            script_id=script_id,
                             completed_pages=completed_pages,
                             total_pages=total_pages,
                             completed_specs=completed_specs,
@@ -253,7 +254,7 @@ class ImageSpecCompileHandler:
                             status=JobStatus.SUSPENDED,
                             result=self._result_summary(
                                 compilation_id=compilation_id,
-                                script_task_id=script_task_id,
+                                script_id=script_id,
                                 completed_pages=completed_pages,
                                 total_pages=total_pages,
                                 completed_specs=completed_specs,
@@ -267,7 +268,7 @@ class ImageSpecCompileHandler:
                             status=JobStatus.SUSPENDED,
                             result=self._result_summary(
                                 compilation_id=compilation_id,
-                                script_task_id=script_task_id,
+                                script_id=script_id,
                                 completed_pages=completed_pages,
                                 total_pages=total_pages,
                                 completed_specs=completed_specs,
@@ -296,7 +297,7 @@ class ImageSpecCompileHandler:
                         await ctx.progress(
                             {
                                 "kind": "page_error",
-                                "task_id": script_task_id,
+                                "script_id": script_id,
                                 "compilation_id": compilation_id,
                                 "page_id": page_id,
                                 "page_no": page_no,
@@ -332,13 +333,14 @@ class ImageSpecCompileHandler:
                             completed_pages=next_completed_pages,
                             completed_specs=next_completed_specs,
                             failed_pages=failed_pages,
+                            overwrite_manual=overwrite_manual,
                         )
                         completed_pages = next_completed_pages
                         completed_specs = next_completed_specs
                         await ctx.progress(
                             {
                                 "kind": "page_done",
-                                "task_id": script_task_id,
+                                "script_id": script_id,
                                 "compilation_id": compilation_id,
                                 "page_id": page_id,
                                 "page_no": page_no,
@@ -372,7 +374,7 @@ class ImageSpecCompileHandler:
                         await ctx.progress(
                             {
                                 "kind": "page_error",
-                                "task_id": script_task_id,
+                                "script_id": script_id,
                                 "compilation_id": compilation_id,
                                 "page_id": page_id,
                                 "page_no": page_no,
@@ -401,7 +403,7 @@ class ImageSpecCompileHandler:
                 status=JobStatus.SUSPENDED,
                 result=self._result_summary(
                     compilation_id=compilation_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     completed_pages=completed_pages,
                     total_pages=total_pages,
                     completed_specs=completed_specs,
@@ -420,7 +422,7 @@ class ImageSpecCompileHandler:
                 error_params={"count": len(failed_pages)},
                 result=self._result_summary(
                     compilation_id=compilation_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     completed_pages=completed_pages,
                     total_pages=total_pages,
                     completed_specs=completed_specs,
@@ -433,7 +435,7 @@ class ImageSpecCompileHandler:
             status=JobStatus.SUCCEEDED,
             result=self._result_summary(
                 compilation_id=compilation_id,
-                script_task_id=script_task_id,
+                script_id=script_id,
                 completed_pages=total_pages,
                 total_pages=total_pages,
                 completed_specs=total_specs,
@@ -469,6 +471,7 @@ class ImageSpecCompileHandler:
         completed_pages: int,
         completed_specs: int,
         failed_pages: list[dict[str, Any]],
+        overwrite_manual: bool = False,
     ) -> dict[str, Any]:
         def _write(session: Session) -> dict[str, Any]:
             service = self._service_factory(session)
@@ -488,6 +491,7 @@ class ImageSpecCompileHandler:
                 completed_pages=completed_pages,
                 completed_specs=completed_specs,
                 failed_pages=failed_pages,
+                overwrite_manual=overwrite_manual,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
@@ -533,7 +537,7 @@ class ImageSpecCompileHandler:
     def _result_summary(
         *,
         compilation_id: int,
-        script_task_id: int,
+        script_id: int,
         completed_pages: int,
         total_pages: int,
         completed_specs: int,
@@ -542,7 +546,7 @@ class ImageSpecCompileHandler:
     ) -> dict[str, Any]:
         return {
             "compilation_id": compilation_id,
-            "task_id": script_task_id,
+            "script_id": script_id,
             "progress": {
                 "completed": completed_specs,
                 "total": total_specs,

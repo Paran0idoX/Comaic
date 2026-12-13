@@ -50,8 +50,8 @@ class ReferenceVisualAgent:
         """一个对象一次调用补齐缺失摘要；缓存身份只作只读上下文。"""
         from backend.services.references.profiles import validate_extraction
         agent, response_model = self.agent, ReferenceVisualExtraction
-        # 场景目录统一在 schema 层排除人物/临时状态类型，不根据历史版本放宽规则。
-        if sources and all(source["kind"] == ReferenceProfileKind.SCENE_SUBJECT.value for source in sources):
+        # 固定场景统一在 schema 层排除人物/临时状态类型。
+        if sources and all(source["kind"] == ReferenceProfileKind.SCENE.value for source in sources):
             response_model = FixedSceneVisualExtraction
             agent = create_structured_agent(model=self.llm,
                 system_prompt=self.prompt,

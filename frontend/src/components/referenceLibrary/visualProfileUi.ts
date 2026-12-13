@@ -14,9 +14,8 @@ const PROP_VIEWS: readonly ReferenceRole[] = ['prop_reference']
 export const VIEWS_BY_PROFILE_KIND: Record<VisualProfile['kind'], readonly ReferenceRole[]> = {
   character: CHARACTER_VIEWS,
   outfit: CHARACTER_VIEWS,
-  scene_subject: SCENE_VIEWS,
-  scene_version: SCENE_VIEWS,
-  prop_subject: PROP_VIEWS,
+  scene: SCENE_VIEWS,
+  prop: PROP_VIEWS,
 }
 
 export const viewsForProfileKind = (kind: VisualProfile['kind']): readonly ReferenceRole[] =>

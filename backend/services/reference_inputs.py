@@ -134,7 +134,6 @@ def prepare_renderer_spec(
             item.get("asset_id", item.get("id"))
             or item.get("object_id")
             or item.get("object_key")
-            or item.get("renderer_locator")
         )
         if identity in seen:
             continue
@@ -211,7 +210,7 @@ def validate_renderer_spec(
 
         def check_objects(value: Any) -> None:
             if isinstance(value, dict):
-                if value.get("storage_kind") == "local_file":
+                if value.get("object_key"):
                     read_verified_object_bytes(value, require_local=True, store=resolved_store)
                 for child in value.values():
                     check_objects(child)
@@ -232,12 +231,10 @@ def validate_renderer_spec(
         checked = deepcopy(spec)
 
         def mark_upload_names(value: Any) -> None:
-            # 旧 binding 可直接指向 .renderer_name；真实上传前用占位值验证同一条路径。
+            # 真实上传前用占位值验证同一条 binding 路径。
             if isinstance(value, dict):
-                if value.get("storage_kind") == "local_file" and value.get("object_key"):
+                if value.get("object_key"):
                     value["renderer_name"] = "pending-upload.png"
-                elif value.get("storage_kind") == "renderer_locator" and value.get("renderer_locator"):
-                    value["renderer_name"] = value["renderer_locator"]
                 for child in value.values():
                     mark_upload_names(child)
             elif isinstance(value, list):
@@ -291,8 +288,6 @@ def read_verified_object_bytes(
 
     object_key = item.get("object_key")
     if not object_key:
-        if not require_local and item.get("renderer_locator"):
-            return None
         raise AppError("reference.input.file_unavailable")
     resolved_store = store or get_object_store()
     try:

@@ -30,7 +30,7 @@ import { apiErrorMessage } from '@/api/errors'
 import {
   continueImagesForBatch,
   generateImagesForPage,
-  generateImagesForTask,
+  generateImagesForScript,
   getGenerationBatch,
   getGenerationRun,
   listGenerationBatches,
@@ -47,16 +47,18 @@ import { isTerminalJobStatus, type BackgroundJob, type JobStatus } from '@/api/j
 import {
   listProjectReferenceCharacters,
   listReferenceCategories,
-  listReferenceSubjects,
   type ReferenceCategoryDefinition,
   type ReferenceCharacter,
-  type ReferenceSubject,
 } from '@/api/references'
-import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
+import { listProjectScripts, type ComicScript } from '@/api/scripts'
 import {
   listOutfits,
+  listProjectProps,
+  listProjectScenes,
   promoteGeneratedImage,
   type OutfitVariant,
+  type ProjectProp,
+  type ProjectScene,
   type VisualAssetRole,
   type VisualEntityType,
 } from '@/api/visualSettings'
@@ -120,7 +122,7 @@ const activityCenter = useActivityCenterStore()
 const jobsStore = useJobsStore()
 const { selectedProjectId, projects } = storeToRefs(projectContext)
 
-const tasks = ref<ScriptTask[]>([])
+const tasks = ref<ComicScript[]>([])
 const workflows = ref<ImageGenerationTool[]>([])
 const pages = ref<ImageGenerationPage[]>([])
 const batches = ref<GenerationTask[]>([])
@@ -153,7 +155,8 @@ const promoteImage = ref<GeneratedImage | null>(null)
 const promoteVisible = ref(false)
 const promotionProjectId = ref<number | null>(null)
 const promotionCharacters = ref<ReferenceCharacter[]>([])
-const promotionSubjects = ref<ReferenceSubject[]>([])
+const promotionScenes = ref<ProjectScene[]>([])
+const promotionProps = ref<ProjectProp[]>([])
 const promotionCatalog = ref<ReferenceCategoryDefinition[]>([])
 const promotionOutfits = ref<OutfitVariant[]>([])
 const promoting = ref(false)
@@ -209,9 +212,9 @@ const generationForm = reactive({
 
 const promoteForm = reactive({
   entity_type: 'character' as VisualEntityType,
-  entity_id: null as number | null,
-  entity_key: '',
-  reference_subject_id: null as number | null,
+  character_id: null as number | null,
+  scene_id: null as number | null,
+  prop_id: null as number | null,
   outfit_variant_id: null as number | null,
   role: 'identity_face' as VisualAssetRole,
   approve: false,
@@ -454,7 +457,7 @@ const imageSpecsLocation = computed<RouteLocationRaw>(() => ({
   path: '/image-specs',
   query: {
     project_id: selectedProjectId.value?.toString(),
-    script_task_id: selectedTaskId.value?.toString(),
+    script_id: selectedTaskId.value?.toString(),
   },
 }))
 
@@ -599,8 +602,8 @@ const shortText = (value: string | null, maxLength = 120) => {
 const imagePreviewUrls = (images: GeneratedImage[]) =>
   images.map((item) => item.object_url || '').filter((url) => url.length > 0)
 
-const taskLabel = (task: ScriptTask) =>
-  `#${task.id} · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
+const taskLabel = (task: ComicScript) =>
+  `${task.title || `#${task.id}`} (#${task.id}) · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
 
 const batchLabel = (batch: GenerationTask) =>
   `#${batch.id} · ${t(
@@ -1072,32 +1075,32 @@ const loadTasks = async () => {
   }
   loadingTasks.value = true
   try {
-    const items = await listProjectScriptTasks(projectId, { status: 'succeeded' })
+    const items = await listProjectScripts(projectId)
     if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
     tasks.value = items
     const queryProjectId = queryId(route.query.project_id)
     const requested =
       queryProjectId === null || queryProjectId === projectId
-        ? queryId(route.query.script_task_id)
+        ? queryId(route.query.script_id)
         : null
     taskLocationUnavailable.value =
       !legacyActivityLocation.value &&
       requested !== null &&
       !items.some((item) => item.id === requested)
     if (taskLocationUnavailable.value) {
-      projectContext.clearLastScriptTaskId?.(projectId)
+      projectContext.clearLastScriptId?.(projectId)
       selectedTaskId.value = null
     } else if (legacyActivityLocation.value) {
       selectedTaskId.value = null
     } else if (requested !== null && items.some((item) => item.id === requested)) {
       selectedTaskId.value = requested
     } else {
-      const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
+      const cachedTaskId = projectContext.getLastScriptId?.(projectId) ?? null
       if (cachedTaskId !== null && items.some((item) => item.id === cachedTaskId)) {
         selectedTaskId.value = cachedTaskId
       } else {
         if (cachedTaskId !== null) {
-          projectContext.clearLastScriptTaskId?.(projectId)
+          projectContext.clearLastScriptId?.(projectId)
         }
         selectedTaskId.value = items.some((item) => item.id === selectedTaskId.value)
           ? selectedTaskId.value
@@ -1105,7 +1108,7 @@ const loadTasks = async () => {
       }
     }
     if (selectedTaskId.value !== null && items.some((item) => item.id === selectedTaskId.value)) {
-      projectContext.setLastScriptTaskId?.(projectId, selectedTaskId.value)
+      projectContext.setLastScriptId?.(projectId, selectedTaskId.value)
     }
   } finally {
     if (token === projectLoadToken) {
@@ -1432,7 +1435,7 @@ const generateBatch = async () => {
   const pageIds = targetPages.value.map((page) => page.page_id)
   const payload = { ...streamPayload(), page_ids: pageIds }
   await submitGenerationJob('generate', projectId, scriptTaskId, () =>
-    generateImagesForTask(scriptTaskId, payload),
+    generateImagesForScript(scriptTaskId, payload),
   )
 }
 
@@ -1455,10 +1458,10 @@ const continueBatch = async () => {
     ElMessage.warning(t('imageGeneration.errors.selectWorkflow'))
     return
   }
-  if (batch.script_task_id === null) return
+  if (batch.script_id === null) return
   recoveryFallbackStatuses.set(batch.id, batch.status)
   const payload = continuationPayload(batch)
-  await submitGenerationJob('continue', batch.project_id, batch.script_task_id, () =>
+  await submitGenerationJob('continue', batch.project_id, batch.script_id, () =>
     continueImagesForBatch(batch.id, payload),
   )
 }
@@ -1488,10 +1491,10 @@ const evaluateConsistency = async () => {
         label: `#${task.id}`,
         status: normalizeActivityStatus(task.status),
         progress: null,
-        route: `/image-generation?project_id=${projectId}&script_task_id=${task.script_task_id}&batch_id=${batchId}&evaluation_task_id=${task.id}&tab=consistency`,
+        route: `/image-generation?project_id=${projectId}&script_id=${task.script_id}&batch_id=${batchId}&evaluation_task_id=${task.id}&tab=consistency`,
         projectId,
         jobId: job?.id,
-        scriptTaskId: task.script_task_id,
+        scriptId: task.script_id,
         batchId,
         evaluationTaskId: task.id,
         updatedAt: task.updated_at,
@@ -1759,18 +1762,21 @@ const openProvenance = async (image: GeneratedImage) => {
 const promotionRoles = computed(
   () => promotionCatalog.value.find((item) => item.entity_type === promoteForm.entity_type)?.roles ?? [],
 )
-const promotionOwners = computed(() =>
-  promoteForm.entity_type === 'character'
-    ? promotionCharacters.value.map((item) => ({ id: item.id, name: item.name }))
-    : promotionSubjects.value
-        .filter((item) => item.entity_type === promoteForm.entity_type)
-        .map((item) => ({ id: item.id, name: item.name })),
-)
+const promotionOwners = computed(() => {
+  if (promoteForm.entity_type === 'character') {
+    return promotionCharacters.value.map((item) => ({ id: item.id, name: item.name }))
+  }
+  if (promoteForm.entity_type === 'scene') {
+    return promotionScenes.value.map((item) => ({ id: item.id, name: item.name }))
+  }
+  return promotionProps.value.map((item) => ({ id: item.id, name: item.name }))
+})
 watch(
   () => promoteForm.entity_type,
   () => {
-    promoteForm.entity_id = null
-    promoteForm.reference_subject_id = null
+    promoteForm.character_id = null
+    promoteForm.scene_id = null
+    promoteForm.prop_id = null
     promoteForm.outfit_variant_id = null
     promoteForm.role = promotionRoles.value[0]?.role ?? 'identity_face'
   },
@@ -1782,25 +1788,28 @@ const openPromote = async (image: GeneratedImage) => {
   promotionProjectId.value = projectId
   promoteImage.value = image
   promoteForm.entity_type = 'character'
-  promoteForm.entity_id = null
-  promoteForm.entity_key = ''
-  promoteForm.reference_subject_id = null
+  promoteForm.character_id = null
+  promoteForm.scene_id = null
+  promoteForm.prop_id = null
   promoteForm.outfit_variant_id = null
   promoteForm.role = 'identity_face'
   promoteForm.approve = false
   promoteVisible.value = true
   promotionCharacters.value = []
-  promotionSubjects.value = []
+  promotionScenes.value = []
+  promotionProps.value = []
   try {
-    const [characters, subjects, catalog, outfits] = await Promise.all([
+    const [characters, scenes, propsList, catalog, outfits] = await Promise.all([
       listProjectReferenceCharacters(projectId),
-      listReferenceSubjects(projectId),
+      listProjectScenes(projectId),
+      listProjectProps(projectId),
       listReferenceCategories(),
       listOutfits(projectId),
     ])
     if (projectId !== selectedProjectId.value || image !== promoteImage.value) return
     promotionCharacters.value = characters
-    promotionSubjects.value = subjects
+    promotionScenes.value = scenes
+    promotionProps.value = propsList
     promotionCatalog.value = catalog
     promotionOutfits.value = outfits
   } catch (error) {
@@ -1821,11 +1830,11 @@ const syncGenerationActivity = (batch: GenerationTask, pageCount: number, jobId?
     label: batchLabel(batch),
     status: normalizeActivityStatus(batch.status),
     progress: batch.status === 'running' && completed === 0 ? null : (completed / total) * 100,
-    route: `/image-generation?project_id=${batch.project_id}&script_task_id=${batch.script_task_id ?? ''}&batch_id=${batch.id}&tab=results`,
+    route: `/image-generation?project_id=${batch.project_id}&script_id=${batch.script_id ?? ''}&batch_id=${batch.id}&tab=results`,
     projectId: batch.project_id,
     jobId:
       jobId ?? (generationJob.job.value?.target_id === batch.id ? generationJob.job.value.id : undefined),
-    scriptTaskId: batch.script_task_id ?? undefined,
+    scriptId: batch.script_id ?? undefined,
     batchId: batch.id,
     updatedAt: batch.updated_at,
   })
@@ -1845,22 +1854,28 @@ const syncConsistencyActivity = () => {
     label: `#${task.id} · ${completed}/${total}`,
     status: normalizeActivityStatus(task.status),
     progress: total > 0 ? (completed / total) * 100 : null,
-    route: `/image-generation?project_id=${projectId}&script_task_id=${task.script_task_id}&batch_id=${task.batch_task_id}&evaluation_task_id=${task.id}&tab=consistency`,
+    route: `/image-generation?project_id=${projectId}&script_id=${task.script_id}&batch_id=${task.batch_task_id}&evaluation_task_id=${task.id}&tab=consistency`,
     projectId,
     jobId: consistencyJob.job.value?.id,
-    scriptTaskId: task.script_task_id,
+    scriptId: task.script_id,
     batchId: task.batch_task_id,
     evaluationTaskId: task.id,
     updatedAt: task.updated_at,
   })
 }
 
+const hasPromoteOwner = computed(() => {
+  if (promoteForm.entity_type === 'character') return promoteForm.character_id !== null
+  if (promoteForm.entity_type === 'scene') return promoteForm.scene_id !== null
+  return promoteForm.prop_id !== null
+})
+
 const savePromotion = async () => {
   const image = promoteImage.value
   if (
     image === null ||
     promotionProjectId.value !== selectedProjectId.value ||
-    (promoteForm.entity_id === null && promoteForm.reference_subject_id === null)
+    !hasPromoteOwner.value
   ) {
     ElMessage.warning(t('imageGeneration.errors.promoteOwnerRequired'))
     return
@@ -1869,10 +1884,11 @@ const savePromotion = async () => {
   try {
     await promoteGeneratedImage(image.id, {
       entity_type: promoteForm.entity_type,
-      entity_id: promoteForm.entity_id,
-      entity_key: promoteForm.entity_key.trim() || null,
-      reference_subject_id: promoteForm.reference_subject_id,
-      outfit_variant_id: promoteForm.outfit_variant_id,
+      character_id: promoteForm.entity_type === 'character' ? promoteForm.character_id : null,
+      scene_id: promoteForm.entity_type === 'scene' ? promoteForm.scene_id : null,
+      prop_id: promoteForm.entity_type === 'prop' ? promoteForm.prop_id : null,
+      outfit_variant_id:
+        promoteForm.entity_type === 'character' ? promoteForm.outfit_variant_id : null,
       role: promoteForm.role,
       approve: promoteForm.approve,
     })
@@ -1891,8 +1907,8 @@ const syncContextQuery = () => {
   const query = {
     ...route.query,
     project_id: selectedProjectId.value?.toString(),
-    script_task_id: taskLocationUnavailable.value
-      ? route.query.script_task_id
+    script_id: taskLocationUnavailable.value
+      ? route.query.script_id
       : selectedTaskId.value?.toString(),
     batch_id:
       targetUnavailable.value && selectedBatchId.value === null
@@ -1917,7 +1933,7 @@ const applyRouteContext = () => {
     selectedProjectId.value = projectId
     return
   }
-  const taskId = queryId(route.query.script_task_id)
+  const taskId = queryId(route.query.script_id)
   if (legacyActivityLocation.value) {
     taskLocationUnavailable.value = false
     batchLocationUnavailable.value = false
@@ -1933,7 +1949,7 @@ const applyRouteContext = () => {
   if (taskId !== null && !loadingTasks.value && !tasks.value.some((item) => item.id === taskId)) {
     taskLocationUnavailable.value = true
     if (selectedProjectId.value !== null) {
-      projectContext.clearLastScriptTaskId?.(selectedProjectId.value)
+      projectContext.clearLastScriptId?.(selectedProjectId.value)
     }
     selectedTaskId.value = null
     pages.value = []
@@ -1992,7 +2008,7 @@ watch(selectedProjectId, () => {
       query: {
         ...route.query,
         project_id: selectedProjectId.value?.toString(),
-        script_task_id: undefined,
+        script_id: undefined,
         batch_id: undefined,
         evaluation_task_id: undefined,
       },
@@ -2007,7 +2023,7 @@ watch(selectedTaskId, () => {
   pageRangeStart.value = null
   pageRangeEnd.value = null
   stripPreviewVisible.value = false
-  if (selectedTaskId.value !== null && queryId(route.query.script_task_id) !== selectedTaskId.value) {
+  if (selectedTaskId.value !== null && queryId(route.query.script_id) !== selectedTaskId.value) {
     taskLocationUnavailable.value = false
   }
   if (
@@ -2015,7 +2031,7 @@ watch(selectedTaskId, () => {
     selectedTaskId.value !== null &&
     tasks.value.some((item) => item.id === selectedTaskId.value)
   ) {
-    projectContext.setLastScriptTaskId?.(selectedProjectId.value, selectedTaskId.value)
+    projectContext.setLastScriptId?.(selectedProjectId.value, selectedTaskId.value)
   }
   batchLocationUnavailable.value = false
   ++pageLoadToken
@@ -2027,7 +2043,7 @@ watch(selectedTaskId, () => {
   pages.value = []
   batches.value = []
   selectedBatchId.value =
-    queryId(route.query.script_task_id) === selectedTaskId.value ? queryId(route.query.batch_id) : null
+    queryId(route.query.script_id) === selectedTaskId.value ? queryId(route.query.batch_id) : null
   syncContextQuery()
   clearConsistencyState()
   void Promise.all([loadPages(), loadBatches()])
@@ -2785,6 +2801,14 @@ onBeforeUnmount(() => {
                         : t('imageGeneration.pages.specMissing')
                   }}
                 </el-tag>
+                <el-tag
+                  v-if="page.spec_source === 'manual'"
+                  size="small"
+                  type="primary"
+                  effect="plain"
+                >
+                  {{ t('imageSpecs.source.manual') }}
+                </el-tag>
                 <el-tag v-if="page.spec_warnings.length" size="small" type="warning" class="tabular">
                   {{
                     t(
@@ -3063,7 +3087,7 @@ onBeforeUnmount(() => {
           <el-form-item :label="t('imageGeneration.promotion.ownerId')" required>
             <el-select
               v-if="promoteForm.entity_type === 'character'"
-              v-model="promoteForm.entity_id"
+              v-model="promoteForm.character_id"
               filterable
             >
               <el-option
@@ -3073,7 +3097,19 @@ onBeforeUnmount(() => {
                 :value="owner.id"
               />
             </el-select>
-            <el-select v-else v-model="promoteForm.reference_subject_id" filterable>
+            <el-select
+              v-else-if="promoteForm.entity_type === 'scene'"
+              v-model="promoteForm.scene_id"
+              filterable
+            >
+              <el-option
+                v-for="owner in promotionOwners"
+                :key="owner.id"
+                :label="owner.name"
+                :value="owner.id"
+              />
+            </el-select>
+            <el-select v-else v-model="promoteForm.prop_id" filterable>
               <el-option
                 v-for="owner in promotionOwners"
                 :key="owner.id"
@@ -3102,7 +3138,7 @@ onBeforeUnmount(() => {
             >
               <el-option
                 v-for="outfit in promotionOutfits.filter(
-                  (item) => item.outline_character_id === promoteForm.entity_id,
+                  (item) => item.character_id === promoteForm.character_id,
                 )"
                 :key="outfit.id"
                 :label="outfit.name"
@@ -3132,11 +3168,7 @@ onBeforeUnmount(() => {
         <el-button
           type="primary"
           :loading="promoting"
-          :disabled="
-            promoteForm.entity_type === 'character'
-              ? promoteForm.entity_id === null
-              : promoteForm.reference_subject_id === null
-          "
+          :disabled="!hasPromoteOwner"
           @click="savePromotion"
         >
           {{ t('imageGeneration.actions.promote') }}

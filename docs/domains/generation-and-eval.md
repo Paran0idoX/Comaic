@@ -39,7 +39,7 @@
 ## 3. 后台执行、出图提交、候选保留与暂停约定
 
 - **后台 Job 编排（`render` 通道）**：
-  - `POST /api/image-generation/script-tasks/{id}/generate`、`/script-tasks/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
+  - `POST /api/image-generation/scripts/{id}/generate`、`/scripts/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
   - 所有外部请求提交与等待在无数据库会话状态下执行，全部落库动作经 `ctx.db_if_lease_active` + `run_token` 租约检查在短会话内提交；数据库仅落稳定错误码（`generation_task.error_code` / `generation_run.error_code`），不落原文或本地化报错。
   - 租约过期对账将批次及运行中页子任务置为 `suspended`（`image_generation.runtime_interrupted`）并保留遗留 `generation_run`；下次续跑先向 Provider 探测队列与历史记录，若原请求仍在执行或无法确认状态则返回对应保护错误码（`batch_busy` / `batch_recovery_unavailable` / `batch_recovery_unsupported`）并保持原批次可续跑状态，绝不重复提交。
 - **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一经 `ImageIngestService` 写入 `ObjectStore` 并以 `object_id` 追加保存到 `comic_image`，**绝不自动删除旧候选图**。
@@ -61,5 +61,5 @@
   - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
   - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
 - **选图上下文与采用规则**：
-  - `GET /api/image-generation/script-tasks/{task_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `script_summary`、`script_character_action`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供暗室选图对照。
+  - `GET /api/image-generation/scripts/{script_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `spec_source`（`compiled` / `manual`）、`script_summary`、`script_character_action`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供暗室选图对照。
   - 参考值仅作达标标记；环境或评测失败不影响逐页选图；用户可人工采用任意完整套组，低分不阻止采用（前端在调用 `adoptTrack` 覆盖多页终稿前执行二次确认；整套采用仍校验输入未过期，逐页选图不查评测）。

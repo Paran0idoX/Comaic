@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -27,6 +29,7 @@ from backend.config import REPO_ROOT, sqlite_url_for_path
 from backend.db.base import Base
 from backend.db.engine import create_db_engine
 from backend.db.session import create_session_factory, get_session_factory
+from backend.evaluation.runtime import METRIC_VERSION, RuntimeReadiness
 from backend.i18n.errors import AppError
 from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.handlers.consistency_evaluation import ConsistencyEvaluationHandler
@@ -40,6 +43,7 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ComicScript,
     ConsistencyEvaluationConfig,
     ConsistencyEvaluationTask,
     ConversationSession,
@@ -47,13 +51,13 @@ from backend.models.comic import (
     GenerationTask,
     ImageGenerationToolPreset,
     ImageSpec,
-    OutlineCharacter,
     OutlineVersion,
     PageShotPlan,
+    ProjectCharacter,
+    ProjectScene,
     ReferenceGenerationTask,
-    ScriptCharacter,
-    ScriptGenerationTask,
     ScriptSection,
+    ScriptSectionCharacter,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -72,28 +76,131 @@ from backend.models.enums import (
     JobTargetType,
     OutlineVersionStatus,
     PageScriptReviewStatus,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
-    ScriptSectionStatus,
+    ScriptPlanStatus,
+    ScriptSectionWritingStatus,
     SeedStrategy,
     SessionPurpose,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.models.time import utc_now
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
 import backend.services.references.generation_service as ref_gen_service_module
+from backend.services.renderer_backends import RenderedArtifact, RendererSubmission
 from backend.storage import get_object_store
 from backend.storage.ingest import ImageIngestService
-from backend.tests.test_consistency_evaluation_service import (
-    FakeComfyClient as EvalFakeComfyClient,
-    PassingRunner,
-    _image_bytes,
-    _ready_runtime,
-)
-from backend.tests.test_reference_generation_service import FakeRenderer, _png_bytes
+
+
+def _image_bytes(color: tuple[int, int, int]) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (32, 32), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _png_bytes(color: tuple[int, int, int] = (56, 120, 210), size=(32, 40)) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", size, color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _ready_runtime() -> RuntimeReadiness:
+    return RuntimeReadiness(
+        ready=True,
+        python_executable="python",
+        source_root="third_party/vistorybench",
+        pretrain_root="data/models/vistorybench",
+        missing_modules=[],
+        missing_source_files=[],
+        missing_weights=[],
+        torch_version="test",
+        cuda_available=True,
+        cuda_device="test-gpu",
+    )
+
+
+class EvalFakeComfyClient:
+    def __init__(self) -> None:
+        self.freed = False
+
+    def get_queue(self):
+        return {"queue_running": [], "queue_pending": []}
+
+    @staticmethod
+    def queue_is_idle(payload):
+        return not payload["queue_running"] and not payload["queue_pending"]
+
+    def free_memory(self, *, unload_models=True):
+        assert unload_models is True
+        self.freed = True
+        return {}
+
+
+class PassingRunner:
+    def run(self, *, manifest, work_dir):
+        del work_dir
+        return {
+            "metric_version": METRIC_VERSION,
+            "tracks": [
+                {
+                    "candidate_index": track["candidate_index"],
+                    "metrics": {
+                        "cids_cross": 0.70,
+                        "cids_self": 0.75,
+                        "csd_cross": 0.65,
+                        "csd_self": 0.72,
+                        "occm": 95.0,
+                        "copy_paste": 0.10,
+                    },
+                    "applicability": {
+                        "cids_cross": True,
+                        "cids_self": True,
+                        "csd_cross": True,
+                        "csd_self": True,
+                        "occm": True,
+                        "copy_paste": True,
+                    },
+                    "details": {},
+                }
+                for track in manifest["tracks"]
+            ],
+        }
+
+
+class FakeRenderer:
+    def __init__(self, *, artifact_count: int = 1):
+        self.artifact_count = artifact_count
+        self.submissions: list[tuple[dict, int]] = []
+        self.wait_calls = 0
+
+    async def submit(self, *, spec, seed):
+        self.submissions.append((spec, seed))
+        index = len(self.submissions)
+        return RendererSubmission(
+            external_id=f"fake-request-{index}",
+            applied_spec=spec,
+            workflow={"fake": index},
+            workflow_hash=f"hash-{index}",
+            degradations=[],
+            seed_applied=False,
+        )
+
+    async def wait(self, submission, *, poll_interval_seconds, timeout_seconds):
+        del poll_interval_seconds, timeout_seconds
+        self.wait_calls += 1
+        return [
+            RenderedArtifact(
+                content=_png_bytes(
+                    (self.wait_calls * 20 % 255, 80, 160),
+                    size=(
+                        submission.applied_spec.get("render", {}).get("width", 32),
+                        submission.applied_spec.get("render", {}).get("height", 40),
+                    ),
+                ),
+                filename=f"ref-{self.wait_calls}-{idx}.png",
+            )
+            for idx in range(self.artifact_count)
+        ]
 
 
 def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.05) -> None:
@@ -136,7 +243,7 @@ class _StubHandler:
     def __init__(
         self,
         *,
-        kind: JobKind = JobKind.OUTLINE_SNAPSHOT,
+        kind: JobKind = JobKind.CHARACTER_EXTRACTION,
         lane: JobLane = JobLane.LLM,
         run_fn=None,
     ) -> None:
@@ -192,10 +299,10 @@ def test_concurrent_claim_only_allows_one_winner(tmp_path: Path) -> None:
     try:
         with factory() as session:
             job = JobRepository(session).create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=101,
             )
             job_id = job.id
@@ -289,7 +396,7 @@ def test_suspend_queued_and_running_jobs_and_terminal_409(tmp_path: Path) -> Non
         raise JobCancelledError("user suspended")
 
     registry = JobRegistry()
-    handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM, run_fn=slow_run)
+    handler = _StubHandler(kind=JobKind.CHARACTER_EXTRACTION, lane=JobLane.LLM, run_fn=slow_run)
     registry.register(handler)
     runtime = JobRuntime(
         session_factory=factory,
@@ -310,10 +417,10 @@ def test_suspend_queued_and_running_jobs_and_terminal_409(tmp_path: Path) -> Non
             # 1) 尚未启动 Runner 时暂停 queued Job -> 直接转 suspended 并同步 handler.on_finish。
             with factory() as session:
                 queued_job = JobRepository(session).create_job(
-                    kind=JobKind.OUTLINE_SNAPSHOT,
+                    kind=JobKind.CHARACTER_EXTRACTION,
                     lane=JobLane.LLM,
                     project_id=None,
-                    target_type=JobTargetType.CONVERSATION_SESSION.value,
+                    target_type=JobTargetType.COMIC_PROJECT.value,
                     target_id=1,
                 )
                 queued_id = queued_job.id
@@ -333,10 +440,10 @@ def test_suspend_queued_and_running_jobs_and_terminal_409(tmp_path: Path) -> Non
             runtime.start()
             with factory() as session:
                 running_job = JobRepository(session).create_job(
-                    kind=JobKind.OUTLINE_SNAPSHOT,
+                    kind=JobKind.CHARACTER_EXTRACTION,
                     lane=JobLane.LLM,
                     project_id=None,
-                    target_type=JobTargetType.CONVERSATION_SESSION.value,
+                    target_type=JobTargetType.COMIC_PROJECT.value,
                     target_id=2,
                 )
                 running_id = running_job.id
@@ -360,10 +467,10 @@ def test_suspend_queued_and_running_jobs_and_terminal_409(tmp_path: Path) -> Non
             entered.clear()
             with factory() as session:
                 cross_job = JobRepository(session).create_job(
-                    kind=JobKind.OUTLINE_SNAPSHOT,
+                    kind=JobKind.CHARACTER_EXTRACTION,
                     lane=JobLane.LLM,
                     project_id=None,
-                    target_type=JobTargetType.CONVERSATION_SESSION.value,
+                    target_type=JobTargetType.COMIC_PROJECT.value,
                     target_id=3,
                 )
                 cross_id = cross_job.id
@@ -390,17 +497,17 @@ def test_lease_expiry_reconciles_and_fences_stale_worker(tmp_path: Path) -> None
 
     engine, factory = _file_session_factory(tmp_path, "reconcile.sqlite3")
     registry = JobRegistry()
-    handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM)
+    handler = _StubHandler(kind=JobKind.CHARACTER_EXTRACTION, lane=JobLane.LLM)
     registry.register(handler)
     runtime = JobRuntime(session_factory=factory, registry=registry)
     try:
         with factory() as session:
             repo = JobRepository(session)
             job = repo.create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=77,
             )
             claimed = repo.claim_next(JobLane.LLM, owner_id="dead-node", lease_seconds=5.0)
@@ -451,10 +558,10 @@ def test_events_sse_replays_from_last_event_id_and_emits_done(tmp_path: Path) ->
         with factory() as session:
             repo = JobRepository(session)
             job = repo.create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=9,
             )
             claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
@@ -520,7 +627,7 @@ def test_events_sse_streams_live_updates_via_notifier_and_closes_on_done(
 
     registry = JobRegistry()
     registry.register(
-        _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM, run_fn=progressive_run)
+        _StubHandler(kind=JobKind.CHARACTER_EXTRACTION, lane=JobLane.LLM, run_fn=progressive_run)
     )
     # 故意设置较长兜底轮询周期，验证是 EventNotifier 即时唤醒而非等轮询超时。
     runtime = JobRuntime(
@@ -537,10 +644,10 @@ def test_events_sse_streams_live_updates_via_notifier_and_closes_on_done(
     try:
         with factory() as session:
             job = JobRepository(session).create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=88,
             )
             job_id = job.id
@@ -578,10 +685,10 @@ def test_purge_old_events_only_removes_expired_terminal_jobs(
 
     repo = JobRepository(db_session)
     old_job = repo.create_job(
-        kind=JobKind.OUTLINE_SNAPSHOT,
+        kind=JobKind.CHARACTER_EXTRACTION,
         lane=JobLane.LLM,
         project_id=None,
-        target_type=JobTargetType.CONVERSATION_SESSION.value,
+        target_type=JobTargetType.COMIC_PROJECT.value,
         target_id=1,
     )
     old_claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
@@ -596,10 +703,10 @@ def test_purge_old_events_only_removes_expired_terminal_jobs(
     db_session.commit()
 
     recent_job = repo.create_job(
-        kind=JobKind.OUTLINE_SNAPSHOT,
+        kind=JobKind.CHARACTER_EXTRACTION,
         lane=JobLane.LLM,
         project_id=None,
-        target_type=JobTargetType.CONVERSATION_SESSION.value,
+        target_type=JobTargetType.COMIC_PROJECT.value,
         target_id=2,
     )
     recent_claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
@@ -610,10 +717,10 @@ def test_purge_old_events_only_removes_expired_terminal_jobs(
     )
 
     active_job = repo.create_job(
-        kind=JobKind.OUTLINE_SNAPSHOT,
+        kind=JobKind.CHARACTER_EXTRACTION,
         lane=JobLane.LLM,
         project_id=None,
-        target_type=JobTargetType.CONVERSATION_SESSION.value,
+        target_type=JobTargetType.COMIC_PROJECT.value,
         target_id=3,
     )
     repo.append_event(active_job.id, event_type="progress", data={"active": True})
@@ -639,18 +746,18 @@ def test_process_kill_restart_reconciles_running_and_resumes_queued(
     with factory() as session:
         repo = JobRepository(session)
         running_job = repo.create_job(
-            kind=JobKind.OUTLINE_SNAPSHOT,
+            kind=JobKind.CHARACTER_EXTRACTION,
             lane=JobLane.LLM,
             project_id=None,
-            target_type=JobTargetType.CONVERSATION_SESSION.value,
+            target_type=JobTargetType.COMIC_PROJECT.value,
             target_id=501,
             params={"mode": "hang"},
         )
         queued_job = repo.create_job(
-            kind=JobKind.OUTLINE_SNAPSHOT,
+            kind=JobKind.CHARACTER_EXTRACTION,
             lane=JobLane.LLM,
             project_id=None,
-            target_type=JobTargetType.CONVERSATION_SESSION.value,
+            target_type=JobTargetType.COMIC_PROJECT.value,
             target_id=502,
             params={"mode": "finish"},
         )
@@ -671,7 +778,7 @@ from backend.jobs.runner import JobRuntime
 from backend.models.enums import JobKind, JobLane, JobStatus
 
 class HangHandler:
-    kind = JobKind.OUTLINE_SNAPSHOT
+    kind = JobKind.CHARACTER_EXTRACTION
     lane = JobLane.LLM
     def on_start(self, session, job): pass
     def on_finish(self, session, job, status, **kw): pass
@@ -717,7 +824,7 @@ time.sleep(60)
 
     # 3) 模拟重启后的新进程实例：短租约周期内对账 running -> suspended，同时自动认领并完成 queued_job。
     restarted_registry = JobRegistry()
-    restarted_handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM)
+    restarted_handler = _StubHandler(kind=JobKind.CHARACTER_EXTRACTION, lane=JobLane.LLM)
     restarted_registry.register(restarted_handler)
     restarted_runtime = JobRuntime(
         session_factory=factory,
@@ -779,8 +886,8 @@ def _seed_reference_project(factory: sessionmaker[Session]) -> dict[str, int]:
             status=OutlineVersionStatus.ACTIVE,
             confirmed_at=utc_now(),
         )
-        character = OutlineCharacter(
-            outline_version=outline,
+        character = ProjectCharacter(
+            project=project,
             character_key="hero",
             name="Lin",
             appearance="short black hair",
@@ -858,7 +965,7 @@ def test_reference_generation_job_lifecycle_suspend_continue_and_duplicate_409(
         with TestClient(app) as client:
             payload = {
                 "entity_type": "character",
-                "entity_id": ids["character_id"],
+                "character_id": ids["character_id"],
                 "tool_preset_id": ids["tool_id"],
                 "roles": ["identity_face", "identity_full_body"],
                 "source_mode": "none",
@@ -964,37 +1071,48 @@ def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
             version_no=1,
             content="outline",
             status=OutlineVersionStatus.ACTIVE,
+            confirmed_at=utc_now(),
         )
-        character = OutlineCharacter(
-            outline_version=outline,
+        character = ProjectCharacter(
+            project=project,
             character_key="hero",
             name="Hero",
             appearance="red hair",
             visual_type=CharacterVisualType.STYLIZED_HUMAN,
         )
-        script_task = ScriptGenerationTask(
+        scene = ProjectScene(
+            project=project,
+            scene_key="room",
+            name="Room",
+            status=ApprovalStatus.APPROVED,
+            approved_at=utc_now(),
+        )
+        script = ComicScript(
             project=project,
             outline_version=outline,
-            status=ScriptGenerationTaskStatus.SUCCEEDED,
-            mode=ScriptGenerationMode.BATCH,
+            title="Eval Script",
             total_pages=1,
+            plan_status=ScriptPlanStatus.CONFIRMED,
+            plan_confirmed_at=utc_now(),
         )
         section = ScriptSection(
-            task=script_task,
+            script=script,
             section_no=1,
             page_start=1,
             page_end=1,
-            status=ScriptSectionStatus.COMPLETED,
+            writing_status=ScriptSectionWritingStatus.COMPLETED,
         )
-        script_character = ScriptCharacter(
+        section.scenes.append(scene)
+        script_character = ScriptSectionCharacter(
             section=section,
-            outline_character=character,
-            character_key="hero",
-            name="Hero",
+            character=character,
         )
         page = ComicPage(
             project=project,
+            script=script,
             section=section,
+            planned_scene=scene,
+            bound_scene=scene,
             page_no=1,
             summary="page 1",
             scene="room",
@@ -1013,7 +1131,7 @@ def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
         session.flush()
         batch = GenerationTask(
             project_id=project.id,
-            script_task_id=script_task.id,
+            script_id=script.id,
             tool_preset_id=preset.id,
             task_kind=GenerationTaskKind.BATCH,
             seed_strategy=SeedStrategy.SHARED_CANDIDATE,
@@ -1026,7 +1144,7 @@ def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
         page_task = GenerationTask(
             project_id=project.id,
             page_id=page.id,
-            script_task_id=script_task.id,
+            script_id=script.id,
             tool_preset_id=preset.id,
             parent_task_id=batch.id,
             task_kind=GenerationTaskKind.PAGE,
@@ -1093,10 +1211,8 @@ def _seed_evaluation_project(factory: sessionmaker[Session]) -> dict[str, int]:
             VisualAsset(
                 project_id=project.id,
                 entity_type=VisualEntityType.CHARACTER,
-                entity_id=character.id,
-                entity_key=character.character_key,
+                character_id=character.id,
                 role=VisualAssetRole.IDENTITY_FULL_BODY,
-                storage_kind=VisualAssetStorageKind.LOCAL_FILE,
                 object_id=ref_ingested.stored_object.id,
                 mime_type="image/png",
                 sha256=ref_ingested.sha256,
@@ -1314,7 +1430,7 @@ def test_mark_started_fences_reconciled_job_and_honors_prestart_cancel_request(
         return JobRunOutcome(status=JobStatus.SUCCEEDED)
 
     registry = JobRegistry()
-    handler = _StubHandler(kind=JobKind.OUTLINE_SNAPSHOT, lane=JobLane.LLM, run_fn=tracked_run)
+    handler = _StubHandler(kind=JobKind.CHARACTER_EXTRACTION, lane=JobLane.LLM, run_fn=tracked_run)
     registry.register(handler)
     runtime = JobRuntime(session_factory=factory, registry=registry)
     runner = runtime._lanes[JobLane.LLM]
@@ -1324,10 +1440,10 @@ def test_mark_started_fences_reconciled_job_and_honors_prestart_cancel_request(
         with factory() as session:
             repo = JobRepository(session)
             j1 = repo.create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=901,
             )
             claimed1 = repo.claim_next(JobLane.LLM, owner_id="w1", lease_seconds=5.0)
@@ -1359,10 +1475,10 @@ def test_mark_started_fences_reconciled_job_and_honors_prestart_cancel_request(
         with factory() as session:
             repo = JobRepository(session)
             j2 = repo.create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=902,
             )
             claimed2 = repo.claim_next(JobLane.LLM, owner_id="w1", lease_seconds=30.0)
@@ -1405,10 +1521,10 @@ def test_events_sse_pagination_over_500_events_and_concurrent_append(
         with factory() as session:
             repo = JobRepository(session)
             job = repo.create_job(
-                kind=JobKind.OUTLINE_SNAPSHOT,
+                kind=JobKind.CHARACTER_EXTRACTION,
                 lane=JobLane.LLM,
                 project_id=None,
-                target_type=JobTargetType.CONVERSATION_SESSION.value,
+                target_type=JobTargetType.COMIC_PROJECT.value,
                 target_id=903,
             )
             claimed = repo.claim_next(JobLane.LLM, owner_id="w", lease_seconds=30.0)
@@ -1653,7 +1769,7 @@ def test_fenced_zombie_reference_worker_cannot_double_submit_or_mutate_after_con
             ).submit_reference_task(
                 project_id=ids["project_id"],
                 entity_type=VisualEntityType.CHARACTER,
-                entity_id=ids["character_id"],
+                character_id=ids["character_id"],
                 tool_preset_id=ids["tool_id"],
                 roles=[VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_FULL_BODY],
                 source_mode=ReferenceSourceMode.NONE,
@@ -2146,7 +2262,7 @@ def test_concurrent_reference_continue_returns_one_success_and_409_conflict(
             ).submit_reference_task(
                 project_id=ids["project_id"],
                 entity_type=VisualEntityType.CHARACTER,
-                entity_id=ids["character_id"],
+                character_id=ids["character_id"],
                 tool_preset_id=ids["tool_id"],
                 roles=[VisualAssetRole.IDENTITY_FACE],
                 source_mode=ReferenceSourceMode.NONE,
@@ -2486,7 +2602,7 @@ def test_reference_continue_racing_with_completion_rolls_back_uncommitted_job(
             ).submit_reference_task(
                 project_id=ids["project_id"],
                 entity_type=VisualEntityType.CHARACTER,
-                entity_id=ids["character_id"],
+                character_id=ids["character_id"],
                 tool_preset_id=ids["tool_id"],
                 roles=[VisualAssetRole.IDENTITY_FACE],
                 source_mode=ReferenceSourceMode.NONE,
@@ -2618,7 +2734,7 @@ def test_concurrent_consistency_evaluation_update_config_and_commit_true_create_
                     assert t0_created.wait(timeout=5.0)
                 task = repo.create_task(
                     batch_task_id=ids2["batch_id"],
-                    script_task_id=int(manifest["script_task_id"]),
+                    script_id=int(manifest["script_id"]),
                     source_hash=source_hash,
                     thresholds=manifest["thresholds"],
                     manifest=manifest,

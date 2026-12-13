@@ -52,21 +52,21 @@ const flush = async () => {
   }
 }
 
-test('scriptUi 正确解析 URL 页签与筛选、映射逐规则 JSON Pointer、判断脏态与下游过期及阶段就绪条', () => {
+test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer、判断脏态与下游过期及阶段就绪条', () => {
   const loader = createSrcLoader()
   const scriptUi = loader.load('components/scripts/scriptUi.ts')
   const stageStatus = loader.load('components/workspace/stageStatus.ts')
 
-  // Tab 解析兼容历史 visual 并收敛为单层 3 页签
-  assert.equal(scriptUi.parseScriptTab('pages'), 'pages')
-  assert.equal(scriptUi.parseScriptTab('sections'), 'sections')
-  assert.equal(scriptUi.parseScriptTab('cast-scenes'), 'cast-scenes')
-  assert.equal(scriptUi.parseScriptTab('visual'), 'cast-scenes')
-  assert.equal(scriptUi.parseScriptTab('bad'), 'pages')
+  // 两步页签解析兼容历史 pages 并收敛为 plan / write
+  assert.equal(scriptUi.parseScriptStep('plan'), 'plan')
+  assert.equal(scriptUi.parseScriptStep('write'), 'write')
+  assert.equal(scriptUi.parseScriptStep('pages'), 'write')
+  assert.equal(scriptUi.parseScriptStep('bad'), 'plan')
 
-  // 筛选解析
+  // 筛选解析（含 outdated）
   assert.equal(scriptUi.parseScriptStatusFilter('failed'), 'failed')
   assert.equal(scriptUi.parseScriptStatusFilter('manual'), 'manual')
+  assert.equal(scriptUi.parseScriptStatusFilter('outdated'), 'outdated')
   assert.equal(scriptUi.parseScriptStatusFilter('other'), 'all')
   assert.equal(scriptUi.parsePositiveQueryInt('3'), 3)
   assert.equal(scriptUi.parsePositiveQueryInt('0'), null)
@@ -129,15 +129,15 @@ test('scriptUi 正确解析 URL 页签与筛选、映射逐规则 JSON Pointer�
   ])
   assert.equal(grouped.byField.character_action?.length, 1)
   assert.equal(grouped.byField['scene_conditions.weather']?.length, 1)
-  assert.equal(grouped.byField.character_ids?.length, 1)
+  assert.equal(grouped.byField.section_character_ids?.length, 1)
   assert.equal(grouped.byField.scene_id?.length, 1)
   assert.equal(grouped.unmapped.length, 1)
   assert.equal(grouped.unmapped[0].rule_id, 'core_story')
 
-  // 脏态判定：character_ids 顺序无关，任一正文或条件改动即判脏
+  // 脏态判定：section_character_ids 顺序无关，任一正文或条件改动即判脏
   const baseForm = {
     scene_id: 301,
-    character_ids: [1, 2],
+    section_character_ids: [1, 2],
     scene_conditions: { time_of_day: '清晨', weather: '薄雾', lighting: '', atmosphere: '' },
     summary: '摘要',
     characters: '林夏',
@@ -147,14 +147,16 @@ test('scriptUi 正确解析 URL 页签与筛选、映射逐规则 JSON Pointer�
     character_action: '俯身倾听',
     dialogue: '',
   }
-  const reordered = { ...baseForm, character_ids: [2, 1], scene_conditions: { ...baseForm.scene_conditions } }
-  assert.equal(scriptUi.isScriptFormDirty(reordered, baseForm, 1, 1), false)
+  const reordered = {
+    ...baseForm,
+    section_character_ids: [2, 1],
+    scene_conditions: { ...baseForm.scene_conditions },
+  }
+  assert.equal(scriptUi.isScriptFormDirty(reordered, baseForm), false)
   assert.equal(
     scriptUi.isScriptFormDirty(
       { ...reordered, scene_conditions: { ...baseForm.scene_conditions, weather: '暴雨' } },
       baseForm,
-      1,
-      1,
     ),
     true,
   )
@@ -168,64 +170,65 @@ test('scriptUi 正确解析 URL 页签与筛选、映射逐规则 JSON Pointer�
   )
   assert.equal(scriptUi.isPageDownstreamAffected({ id: 1, page_no: 1, status: 'script_ready' }, []), false)
 
-  // StageStatusStrip 汇总：全部就绪自动收折；存在过期下游规格时展开并带重编路由
+  // StageStatusStrip 汇总：全部就绪自动收折；存在规划过期页或下游过期规格时展开并带重编路由
   const t = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key)
   const readyItems = scriptUi.buildScriptStageItems({
     projectId: 1,
-    hasOutlineVersion: true,
+    hasConfirmedOutline: true,
     outlineVersionNo: 1,
-    isOutlineConfirmed: true,
-    llmConfigMissing: false,
-    settingsApiTo: { path: '/settings', query: { tab: 'api' } },
-    hasTask: true,
-    taskStatus: 'succeeded',
+    hasScript: true,
+    planStatus: 'confirmed',
     totalPages: 2,
-    completedPages: 2,
+    passedPages: 2,
     failedPages: 0,
-    manualPendingPages: 0,
-    pendingReviewPages: 0,
-    canContinue: false,
-    canReview: false,
-    canGenerate: true,
-    isActiveJob: false,
+    outdatedPages: 0,
     staleDownstreamPageNos: [],
-    recompileTo: { path: '/image-specs', query: { project_id: '1', script_task_id: '101' } },
-    onOpenConfig: () => {},
-    onFilterFailed: () => {},
-    onReviewManual: () => {},
-    onReviewPending: () => {},
-    onContinue: () => {},
+    recompileTo: { path: '/image-specs', query: { project_id: '1', script_id: '101' } },
+    onCreateScript: () => {},
+    onGoPlan: () => {},
+    onGoWrite: () => {},
     t,
   })
   assert.equal(stageStatus.summarizeStageItems(readyItems).allReady, true)
 
-  const staleItems = scriptUi.buildScriptStageItems({
+  const draftPlanItems = scriptUi.buildScriptStageItems({
     projectId: 1,
-    hasOutlineVersion: true,
+    hasConfirmedOutline: true,
     outlineVersionNo: 1,
-    isOutlineConfirmed: true,
-    llmConfigMissing: false,
-    settingsApiTo: { path: '/settings', query: { tab: 'api' } },
-    hasTask: true,
-    taskStatus: 'succeeded',
+    hasScript: true,
+    planStatus: 'draft',
     totalPages: 2,
-    completedPages: 1,
+    passedPages: 0,
     failedPages: 0,
-    manualPendingPages: 1,
-    pendingReviewPages: 1,
-    canContinue: false,
-    canReview: true,
-    canGenerate: true,
-    isActiveJob: false,
-    staleDownstreamPageNos: [2],
-    recompileTo: { path: '/image-specs', query: { project_id: '1', script_task_id: '101' } },
-    onOpenConfig: () => {},
-    onFilterFailed: () => {},
-    onReviewManual: () => {},
-    onReviewPending: () => {},
-    onContinue: () => {},
+    outdatedPages: 0,
+    staleDownstreamPageNos: [],
+    recompileTo: null,
+    onCreateScript: () => {},
+    onGoPlan: () => {},
+    onGoWrite: () => {},
     t,
   })
+  assert.equal(draftPlanItems.find((item) => item.key === 'plan')?.status, 'pending')
+  assert.equal(draftPlanItems.find((item) => item.key === 'write')?.status, 'notStarted')
+
+  const staleItems = scriptUi.buildScriptStageItems({
+    projectId: 1,
+    hasConfirmedOutline: true,
+    outlineVersionNo: 1,
+    hasScript: true,
+    planStatus: 'confirmed',
+    totalPages: 2,
+    passedPages: 1,
+    failedPages: 0,
+    outdatedPages: 1,
+    staleDownstreamPageNos: [2],
+    recompileTo: { path: '/image-specs', query: { project_id: '1', script_id: '101' } },
+    onCreateScript: () => {},
+    onGoPlan: () => {},
+    onGoWrite: () => {},
+    t,
+  })
+  assert.equal(staleItems.find((item) => item.key === 'write')?.status, 'stale')
   const downstream = staleItems.find((item) => item.key === 'downstream')
   assert.equal(downstream?.status, 'stale')
   assert.equal(downstream?.actionLabel, 'scripts.actions.goRecompile')
@@ -261,7 +264,7 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
 
   const form = vue.reactive({
     scene_id: 301,
-    character_ids: [401],
+    section_character_ids: [401],
     scene_conditions: { time_of_day: '清晨', weather: '薄雾', lighting: '暖灯', atmosphere: '' },
     summary: '原摘要',
     characters: '林夏',
@@ -274,9 +277,6 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
 
   const props = vue.reactive({
     visible: true,
-    mode: 'edit',
-    pageNo: 2,
-    maxPageNo: 4,
     page: {
       id: 1002,
       page_no: 2,
@@ -356,29 +356,28 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
   }
 })
 
-test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_task_id 缓存、复审已修改页、下游过期提示与双确认清空', async () => {
+test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + 页面脚本写作/复审/人工编辑/清空）与 URL 同步', async () => {
   const { FakeEventSource } = createFakeEventSource()
   const originalEventSource = global.EventSource
   global.EventSource = FakeEventSource
 
   const route = vue.reactive({
     path: '/scripts',
-    fullPath: '/scripts?project_id=1&script_task_id=999&tab=sections&status=failed',
-    query: { project_id: '1', script_task_id: '999', tab: 'sections', status: 'failed' },
+    fullPath: '/scripts?project_id=1&script_id=101',
+    query: { project_id: '1', script_id: '101' },
   })
   const selectedProjectId = vue.ref(1)
-  const projects = vue.ref([{ id: 1, title: '雾港故事' }])
   const loadingProjects = vue.ref(false)
-  const cachedTaskByProject = new Map([[1, 999]])
-  const clearedProjectIds = []
-  const reviewedPayloads = []
-  const savedPayloads = []
-  let deleteAllCalls = 0
+  const cachedScriptByProject = new Map([[1, 101]])
+  const planPayloads = []
+  const writePayloads = []
+  const reviewPayloads = []
+  const savedPagePayloads = []
+  const clearedPageIds = []
+  const deletedScriptIds = []
   const notifications = []
 
-  let confirmImpl = async () => {}
-  let promptImpl = async () => ({ value: '错误名字' })
-
+  let jobsSingleton = null
   const loader = createSrcLoader({
     '@/api/jobs': {
       isActiveJobStatus: (status) => status === 'queued' || status === 'running',
@@ -389,48 +388,55 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
       suspendJob: async () => ({ id: 1, status: 'suspended' }),
     },
     pinia: {
-      defineStore: (_name, setup) => {
-        let singleton = null
-        return () => {
-          if (!singleton) singleton = setup()
-          return singleton
-        }
+      defineStore: (_name, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
       },
     },
   })
   const jobsStoreMod = loader.load('stores/jobs.ts')
   const useJobMod = loader.load('composables/useJob.ts')
-  const scriptRunMod = loader.load('runs/scriptGeneration.ts')
+  const planRunMod = loader.load('runs/scriptPlanning.ts')
+  const writeRunMod = loader.load('runs/scriptWriting.ts')
   const workspaceActivityMod = loader.load('utils/workspaceActivity.ts')
   const scriptUiMod = loader.load('components/scripts/scriptUi.ts')
   const outlineUiMod = loader.load('components/outline/outlineUi.ts')
-  const shellNavigationMod = loader.load('components/layout/shellNavigation.ts')
 
-  const task101 = {
+  let script101 = {
     id: 101,
     project_id: 1,
     outline_version_id: 21,
-    status: 'succeeded',
-    mode: 'batch',
+    outline_version_no: 1,
+    title: '第 1 话',
     total_pages: 2,
-    target_page_no: null,
     user_requirement: null,
-    section_plan: null,
-    error_code: null,
-    error_message: null,
+    plan_status: 'confirmed',
+    plan_confirmed_at: '2026-10-01T00:00:00Z',
+    section_count: 1,
+    ready_page_count: 2,
+    passed_page_count: 1,
     created_at: '2026-10-01T00:00:00Z',
     updated_at: '2026-10-01T00:00:00Z',
   }
   const page1 = {
     id: 1001,
     project_id: 1,
-    task_id: 101,
+    script_id: 101,
     section_id: 201,
     section_no: 1,
+    page_no: 1,
+    planned_scene_id: 301,
+    planned_scene_key: 'harbor',
+    planned_scene_name: '雾港维修店',
+    plan_beat: '开场检查机器',
+    plan_version: 1,
+    plan_outdated: false,
     scene_id: 301,
     scene_key: 'harbor',
+    scene_name: '雾港维修店',
     character_keys: ['hero'],
-    page_no: 1,
+    character_bindings: [{ id: 401, character_id: 11, character_key: 'hero', name: '林夏', outfit_variant_id: null }],
+    scene_conditions: { time_of_day: '清晨', weather: '薄雾', lighting: '暖灯', atmosphere: '' },
     summary: '第 1 页',
     characters: '林夏',
     clothing: '蓝工装',
@@ -440,6 +446,7 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
     dialogue: '无',
     status: 'spec_ready',
     script_source: 'generated',
+    script_plan_version: 1,
     script_review_status: 'passed',
     script_review_error: null,
     script_review_annotations: [],
@@ -451,30 +458,20 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
     id: 1002,
     page_no: 2,
     summary: '第 2 页',
+    status: 'script_ready',
     script_source: 'manual',
     script_review_status: 'failed',
     script_review_error: '动作链',
-    script_review_annotations: [
-      {
-        rule_id: 'single_moment',
-        rule_name: '单一瞬间',
-        reason: '动作链',
-        source_path: '/pages/2/character_action',
-        target_field: 'character_action',
-        quote: '检查机器',
-        revision_suggestions: ['改为单一动作'],
-      },
-    ],
+    script_review_annotations: [],
   }
 
   let mountedHook = null
-  let unmountedHook = null
 
   const comp = compileSfcSetup('views/ScriptWorkspaceView.vue', {
     vue: {
       ...vue,
       onMounted: (fn) => { mountedHook = fn },
-      onBeforeUnmount: (fn) => { unmountedHook = fn },
+      onBeforeUnmount: () => {},
     },
     'vue-router': {
       useRoute: () => route,
@@ -492,50 +489,127 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
         success: (msg) => notifications.push({ type: 'success', msg }),
         info: (msg) => notifications.push({ type: 'info', msg }),
       },
-      ElMessageBox: {
-        confirm: (...args) => confirmImpl(...args),
-        prompt: (...args) => promptImpl(...args),
-      },
+      ElMessageBox: { confirm: async () => {} },
     },
     '@/api/errors': { ApiError: Error, apiErrorMessage: (e, _t, fb) => e?.message || fb },
-    '@/api/imageSpecs': { listImageSpecs: async () => [{ page_id: 1001, page_no: 1, spec_stale: false }] },
-    '@/api/jobs': {
-      isActiveJobStatus: (s) => s === 'queued' || s === 'running',
-      isTerminalJobStatus: (s) => ['succeeded', 'failed', 'suspended'].includes(s),
-    },
+    '@/api/imageSpecs': { listImageSpecs: async () => [{ page_id: 1001, page_no: 1, spec_stale: true }] },
     '@/api/outline': {
-      resolveOutlineSession: async () => ({
-        outline_versions: [{ version_id: 21, version_no: 1, confirmed_at: '2026-10-01T00:00:00Z', status: 'active', created_at: '2026-10-01T00:00:00Z', characters: [] }],
-      }),
+      listOutlineVersions: async () => [
+        { version_id: 21, project_id: 1, version_no: 1, confirmed_at: '2026-10-01T00:00:00Z', status: 'active' },
+      ],
+      listProjectCharacters: async () => [{ id: 11, project_id: 1, character_key: 'hero', name: '林夏', status: 'active' }],
+    },
+    '@/api/visualSettings': {
+      listProjectScenes: async () => [{ id: 301, project_id: 1, scene_key: 'harbor', name: '雾港维修店', status: 'approved' }],
+      createProjectScene: async (_pid, payload) => ({ id: 302, project_id: 1, scene_key: 'dock', status: 'draft', ...payload }),
     },
     '@/api/scripts': {
-      listProjectScriptTasks: async () => [task101],
-      listScriptTaskPages: async () => [page1, page2],
-      listScriptTaskSections: async () => [
-        { id: 201, task_id: 101, section_no: 1, page_start: 1, page_end: 2, title: '段一', description: '内容', status: 'completed', error_message: null, pages: [] },
-      ],
-      listScriptTaskScenes: async () => [{ id: 301, task_id: 101, scene_key: 'harbor', name: '雾港维修店' }],
-      listScriptTaskCharacters: async () => [{ id: 401, task_id: 101, section_id: 201, section_no: 1, character_key: 'hero', name: '林夏' }],
-      reviewScriptPages: async (taskId, payload) => {
-        reviewedPayloads.push({ taskId, payload })
+      listProjectScripts: async () => [script101],
+      createProjectScript: async (_pid, payload) => ({ ...script101, id: 102, title: payload.title || '新剧本', plan_status: 'empty' }),
+      updateScript: async (id, payload) => ({ ...script101, id, ...payload }),
+      deleteScript: async (id) => { deletedScriptIds.push(id) },
+      generateScriptPlan: async (scriptId, payload) => {
+        planPayloads.push({ scriptId, payload })
         return {
-          task: task101,
-          job: { id: 8801, kind: 'script_review', lane: 'llm', project_id: 1, target_type: 'script_generation_task', target_id: taskId, status: 'succeeded', cancel_requested: false, error_code: null, error_params: {}, attempt: 1, created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' },
+          script: script101,
+          job: {
+            id: 7701,
+            kind: 'script_planning',
+            lane: 'llm',
+            project_id: 1,
+            target_type: 'comic_script',
+            target_id: scriptId,
+            status: 'queued',
+            cancel_requested: false,
+            error_code: null,
+            error_params: {},
+            attempt: 0,
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:00:00Z',
+          },
         }
       },
-      updatePageScript: async (projectId, pageNo, payload) => {
-        savedPayloads.push({ projectId, pageNo, payload })
-        return { ...page1, ...payload, page_no: pageNo, status: 'script_ready', script_source: 'manual', script_review_status: 'unreviewed', script_review_annotations: [] }
+      saveScriptPlan: async (_scriptId, _payload) => {
+        script101 = { ...script101, plan_status: 'draft' }
+        return { script: script101, sections: [] }
       },
-      createPageScript: async () => page1,
-      clearPageScript: async () => page1,
-      deleteAllProjectPages: async () => {
-        deleteAllCalls += 1
-        return []
+      confirmScriptPlan: async () => {
+        script101 = { ...script101, plan_status: 'confirmed', plan_confirmed_at: '2026-10-01T01:00:00Z' }
+        return { script: script101, created_outfits: 1, reused_outfits: 0, preserved_outfits: 0, skipped_characters: 0 }
       },
-      deleteScriptTaskSections: async () => undefined,
-      startBatchScriptGeneration: async () => ({ task: task101, job: { id: 1, status: 'running' } }),
-      continueScriptGeneration: async () => ({ task: task101, job: { id: 1, status: 'running' } }),
+      unlockScriptPlan: async () => {
+        script101 = { ...script101, plan_status: 'draft', plan_confirmed_at: null }
+        return script101
+      },
+      listScriptSections: async () => [
+        {
+          id: 201,
+          script_id: 101,
+          section_no: 1,
+          page_start: 1,
+          page_end: 2,
+          title: '段一',
+          description: '内容',
+          writing_status: 'succeeded',
+          error_code: null,
+          scenes: [{ id: 301, project_id: 1, scene_key: 'harbor', name: '雾港维修店' }],
+          characters: [{ id: 401, script_id: 101, section_id: 201, section_no: 1, character_id: 11, character_key: 'hero', name: '林夏' }],
+          pages: [page1, page2],
+        },
+      ],
+      listScriptPages: async () => [page1, page2],
+      listScriptScenes: async () => [{ id: 301, project_id: 1, scene_key: 'harbor', name: '雾港维修店' }],
+      listScriptCharacters: async () => [{ id: 401, script_id: 101, section_id: 201, section_no: 1, character_id: 11, character_key: 'hero', name: '林夏' }],
+      writeScriptPages: async (scriptId, payload) => {
+        writePayloads.push({ scriptId, payload })
+        return {
+          script: script101,
+          job: {
+            id: 7702,
+            kind: 'script_writing',
+            lane: 'llm',
+            project_id: 1,
+            target_type: 'comic_script',
+            target_id: scriptId,
+            status: 'succeeded',
+            cancel_requested: false,
+            error_code: null,
+            error_params: {},
+            attempt: 1,
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:00:00Z',
+          },
+        }
+      },
+      reviewScriptPages: async (scriptId, payload) => {
+        reviewPayloads.push({ scriptId, payload })
+        return {
+          script: script101,
+          job: {
+            id: 7703,
+            kind: 'script_review',
+            lane: 'llm',
+            project_id: 1,
+            target_type: 'comic_script',
+            target_id: scriptId,
+            status: 'succeeded',
+            cancel_requested: false,
+            error_code: null,
+            error_params: {},
+            attempt: 1,
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:00:00Z',
+          },
+        }
+      },
+      updatePageScript: async (pageId, payload) => {
+        savedPagePayloads.push({ pageId, payload })
+        return { ...page1, ...payload, id: pageId, script_source: 'manual' }
+      },
+      clearPageScript: async (pageId) => {
+        clearedPageIds.push(pageId)
+        return { ...page1, id: pageId, summary: null }
+      },
     },
     '@/api/settings': {
       listLLMConfigs: async () => ({
@@ -545,37 +619,31 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
     },
     '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/layout/ProjectManagerDialog.vue': {},
-    '@/components/layout/shellNavigation': shellNavigationMod,
     '@/components/outline/outlineUi': outlineUiMod,
+    '@/components/scripts/ScriptCreateDialog.vue': {},
     '@/components/scripts/ScriptPageDetailDrawer.vue': {},
     '@/components/scripts/ScriptPageEditorDrawer.vue': {},
+    '@/components/scripts/ScriptPlanStep.vue': {},
     '@/components/scripts/ScriptProgressDrawer.vue': {},
-    '@/components/scripts/ScriptRunConfigDrawer.vue': {},
+    '@/components/scripts/ScriptWritingStep.vue': {},
     '@/components/scripts/scriptUi': scriptUiMod,
     '@/components/workspace/EmptyGuidance.vue': {},
-    '@/components/workspace/OutputLanguageSelect.vue': {},
-    '@/components/workspace/PageFolioBadge.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
     '@/composables/useJob': useJobMod,
-    '@/runs/scriptGeneration': scriptRunMod,
+    '@/runs/scriptPlanning': planRunMod,
+    '@/runs/scriptWriting': writeRunMod,
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: () => {} }) },
     '@/stores/jobs': jobsStoreMod,
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
         selectedProjectId,
-        projects,
         loadingProjects,
         refreshProjects: async () => {},
-        getLastScriptTaskId: (pid) => cachedTaskByProject.get(pid) ?? null,
-        setLastScriptTaskId: (pid, tid) => cachedTaskByProject.set(pid, tid),
-        clearLastScriptTaskId: (pid) => {
-          clearedProjectIds.push(pid)
-          cachedTaskByProject.delete(pid)
-        },
+        getLastScriptId: (pid) => cachedScriptByProject.get(pid) ?? null,
+        setLastScriptId: (pid, sid) => cachedScriptByProject.set(pid, sid),
       }),
     },
-    '@/utils/datetime': { formatLocalDateTime: () => '10-01 09:00', formatLocalNowTime: () => '09:00' },
     '@/utils/workspaceActivity': workspaceActivityMod,
   })
 
@@ -585,64 +653,67 @@ test('ScriptWorkspaceView 同步 3 页签/筛选到 URL、清理失效 script_ta
     await mountedHook()
     await flush()
 
-    // 1. 失效深链 script_task_id=999 必须清理 projectContext 中的过期缓存，且同步 URL 的 tab/status
-    assert.equal(state.unavailableTaskId.value, 999)
-    assert.ok(clearedProjectIds.includes(1))
-    assert.equal(cachedTaskByProject.has(1), false)
-    assert.equal(state.activeScriptTab.value, 'sections')
-    assert.equal(state.pageStatusFilter.value, 'failed')
-
-    // 2. 切回有效任务 101 并跳到分段 1 的页面脚本，URL 同步 ?section=1（默认 tab=pages 省略）
-    state.selectedTaskId.value = 101
-    await flush()
-    state.viewSectionPages(1)
-    await flush()
-    assert.equal(state.activeScriptTab.value, 'pages')
-    assert.equal(state.selectedSectionNo.value, 1)
-    assert.equal(route.query.section, '1')
-    assert.equal(route.query.tab, undefined)
-
-    // 切到 cast-scenes 同步 ?tab=cast-scenes
-    state.activeScriptTab.value = 'cast-scenes'
-    await flush()
-    assert.equal(route.query.tab, 'cast-scenes')
-
-    // 3. 快捷操作「复审已修改页」仅提交人工已改待审页 [2]
-    await state.reviewEditedPages()
-    assert.equal(reviewedPayloads.length, 1)
-    assert.deepEqual(reviewedPayloads[0], { taskId: 101, payload: { page_nos: [2] } })
-
-    // 4. 编辑已有下游规格（spec_ready）的 P01：去除硬编码 '无' 哨兵，保存后触发下游生图准备过期提示
-    state.openEditScript(page1)
-    assert.equal(state.scriptForm.dialogue, '')
-    state.scriptForm.summary = '人工更新第 1 页摘要'
-    await state.saveManualScript()
-    assert.equal(savedPayloads[0].payload.dialogue, '')
-    assert.deepEqual(state.editedDownstreamStalePageNos.value, [1])
-    assert.deepEqual(state.imageSpecsRecompileLocation.value, {
+    // 1. 已确认规划默认落在 Step 2（write），并记录 script_id 与检测过期规格页
+    assert.equal(state.selectedScriptId.value, 101)
+    assert.equal(state.activeStep.value, 'write')
+    assert.deepEqual(state.staleDownstreamPageNos.value, [1])
+    assert.deepEqual(state.imageSpecsTo.value, {
       path: '/image-specs',
-      query: { project_id: '1', script_task_id: '101' },
+      query: { project_id: '1', script_id: '101' },
     })
 
-    // 5. 清空全项目脚本必须通过二次确认且核对项目名称
-    await state.deleteAllScripts()
-    assert.equal(deleteAllCalls, 0)
-    assert.ok(notifications.some((n) => n.msg === 'scripts.messages.deleteAllStep2Mismatch'))
+    // 2. 切换步进同步 ?tab=plan，支持解锁规划、快速新建场景并重新确认
+    state.setStep('plan')
+    assert.equal(state.activeStep.value, 'plan')
+    assert.equal(route.query.tab, 'plan')
 
-    promptImpl = async () => ({ value: '雾港故事' })
-    await state.deleteAllScripts()
-    assert.equal(deleteAllCalls, 1)
+    await state.handleUnlockPlan()
+    assert.equal(state.currentScript.value?.plan_status, 'draft')
+    await state.handleQuickCreateScene({ name: '老码头', location_type: 'outdoor' })
+    assert.equal(state.projectScenes.value.length, 2)
+    await state.handleConfirmPlan()
+    assert.equal(state.currentScript.value?.plan_status, 'confirmed')
+
+    // 3. Step 2 写作与复审接口参数正确透传
+    await state.handleWriteSections([201], false)
+    assert.deepEqual(writePayloads[0], {
+      scriptId: 101,
+      payload: { section_ids: [201], overwrite_passed: false, output_language: null },
+    })
+    await state.handleReviewPages([2])
+    assert.deepEqual(reviewPayloads[0], {
+      scriptId: 101,
+      payload: { page_nos: [2], output_language: null },
+    })
+
+    // 4. 编辑已有下游规格的 P01：去除硬编码 '无' 哨兵，保存后提示下游过期
+    state.openEditPage(page1)
+    assert.equal(state.editorForm.dialogue, '')
+    state.editorForm.summary = '人工更新第 1 页摘要'
+    await state.handleSavePageScript()
+    assert.equal(savedPagePayloads.length, 1)
+    assert.equal(savedPagePayloads[0].pageId, 1001)
+    assert.equal(savedPagePayloads[0].payload.dialogue, '')
+    assert.ok(notifications.some((n) => n.msg === 'scripts.editor.savedWithDownstreamHint'))
+
+    // 5. 清空单页脚本与删除剧本
+    await state.handleClearPage(page2)
+    assert.deepEqual(clearedPageIds, [1002])
+    await state.handleDeleteScript()
+    assert.deepEqual(deletedScriptIds, [101])
   } finally {
-    unmountedHook?.()
     scope.stop()
+    jobsStoreMod.useJobsStore().disposeAll()
     global.EventSource = originalEventSource
   }
 })
 
-test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、无红色 el-badge、无系统 Emoji、英文不与 Visual Settings 撞名', () => {
+test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、无红色 el-badge、无系统 Emoji、两步结构完整', () => {
   const phase3bFiles = [
     'views/ScriptWorkspaceView.vue',
-    'components/scripts/ScriptRunConfigDrawer.vue',
+    'components/scripts/ScriptCreateDialog.vue',
+    'components/scripts/ScriptPlanStep.vue',
+    'components/scripts/ScriptWritingStep.vue',
     'components/scripts/ScriptProgressDrawer.vue',
     'components/scripts/ScriptPageEditorDrawer.vue',
     'components/scripts/ScriptPageDetailDrawer.vue',
@@ -662,27 +733,10 @@ test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、
   }
 
   const scriptViewSource = fs.readFileSync(path.join(SRC_ROOT, 'views/ScriptWorkspaceView.vue'), 'utf8')
-  const batchDialogSource = fs.readFileSync(
-    path.join(SRC_ROOT, 'components/scripts/ScriptRunConfigDrawer.vue'),
-    'utf8',
-  )
-  assert.doesNotMatch(
-    scriptViewSource,
-    /\.script-context__select--(?:outline|task)\s*\{[^}]*width:\s*min\([^)]*100%/,
-    'ScriptWorkspaceView context selects must use definite pixel widths instead of width: min(100%, ...) inside inline-flex',
-  )
-  assert.equal(
-    scriptViewSource.includes('scripts.actions.openConfig'),
-    false,
-    'ScriptWorkspaceView must not render standalone Generation Setup button',
-  )
-  assert.match(
-    batchDialogSource,
-    /<el-dialog\b/,
-    'ScriptRunConfigDrawer must present batch script configuration as a modal dialog',
-  )
+  assert.match(scriptViewSource, /<ScriptPlanStep\b/)
+  assert.match(scriptViewSource, /<ScriptWritingStep\b/)
+  assert.match(scriptViewSource, /<ScriptCreateDialog\b/)
 
-  // 确认英文页签不与 Visual Settings 撞名
   const messagesSrc = fs.readFileSync(path.join(SRC_ROOT, 'i18n/messages.ts'), 'utf8')
   const exportsObj = {}
   const transpiled = ts.transpileModule(messagesSrc, {
@@ -690,9 +744,8 @@ test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、
   }).outputText
   const vm = require('node:vm')
   vm.runInNewContext(transpiled, { exports: exportsObj })
+  assert.equal(exportsObj.messages.zh.scripts.steps.planTitle, '第 1 步：分段规划')
+  assert.equal(exportsObj.messages.zh.scripts.steps.writeTitle, '第 2 步：页面脚本')
   assert.equal(exportsObj.messages.en.scripts.tabs.castScenes, 'Section Cast & Scenes')
   assert.notEqual(exportsObj.messages.en.scripts.tabs.castScenes, exportsObj.messages.en.nav.visualSettings)
-  assert.equal(exportsObj.messages.zh.scripts.tabs.pages, '页面脚本')
-  assert.equal(exportsObj.messages.zh.scripts.tabs.sections, '分段规划')
-  assert.equal(exportsObj.messages.zh.scripts.tabs.castScenes, '分段角色与场景')
 })

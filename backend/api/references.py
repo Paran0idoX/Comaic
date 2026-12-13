@@ -1,4 +1,4 @@
-"""统一参考图 API：合并人物、场景、物品目录、视觉摘要、提示词预览与参考图生成任务。"""
+"""统一参考图 API：提供目录、视觉摘要、提示词预览与参考图生成任务。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.api.schemas.jobs import job_to_response
 from backend.api.schemas.references import (
-    AssignReferenceSubjectRequest,
     CreateReferenceBatchRequest,
     CreateReferenceTaskRequest,
     ReferenceCandidateSetResponse,
@@ -22,10 +21,6 @@ from backend.api.schemas.references import (
     ReferencePromptPreviewRequest,
     ReferencePromptPreviewResponse,
     ReferenceRunResponse,
-    ReferenceSubjectCreate,
-    ReferenceSubjectListResponse,
-    ReferenceSubjectResponse,
-    ReferenceSubjectUpdate,
     ReferenceTaskBatchJobResponse,
     ReferenceTaskJobResponse,
     ReferenceTaskListResponse,
@@ -48,28 +43,20 @@ from backend.models.enums import (
     JobLane,
     VisualEntityType,
 )
-from backend.models.reference_visual import ReferenceProfileResponse, ReferenceProfileUpdate
+from backend.models.reference_visual import (
+    ReferenceProfileResponse,
+    ReferenceProfileUpdate,
+)
 from backend.repositories.reference_generation_repository import (
     ReferenceGenerationRepository,
 )
-from backend.repositories.reference_subject_repository import ReferenceSubjectRepository
-from backend.services.references.catalog import (
-    REFERENCE_CATALOG,
-    ReferenceSubjectService,
-    selected_task_roles,
-)
+from backend.services.references.catalog import REFERENCE_CATALOG, selected_task_roles
 from backend.services.references.generation_service import ReferenceGenerationService
 from backend.services.references.profiles import ReferenceVisualProfileService
 from backend.storage import object_url
 
 
 router = APIRouter(prefix="/api/references", tags=["references"])
-
-
-def subject_response(subject) -> ReferenceSubjectResponse:
-    return ReferenceSubjectResponse(
-        **{field: getattr(subject, field) for field in ReferenceSubjectResponse.model_fields}
-    )
 
 
 def image_response(image: ReferenceImage) -> ReferenceImageResponse:
@@ -82,7 +69,9 @@ def image_response(image: ReferenceImage) -> ReferenceImageResponse:
         width=image.width,
         height=image.height,
         promoted_asset_id=image.promoted_asset_id,
-        promoted_asset_status=image.promoted_asset.status if image.promoted_asset else None,
+        promoted_asset_status=(
+            image.promoted_asset.status if image.promoted_asset else None
+        ),
     )
 
 
@@ -163,29 +152,36 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
     prompts = task.prompt_snapshot if isinstance(task.prompt_snapshot, dict) else {}
     progress = task.progress if isinstance(task.progress, dict) else {}
     snapshot = task.subject_snapshot if isinstance(task.subject_snapshot, dict) else {}
-    character_name = (
-        (task.outline_character.name or task.outline_character.character_key)
-        if task.outline_character is not None
-        else snapshot.get("name", "")
-    )
+    fallback_name = ""
+    if task.character is not None:
+        fallback_name = task.character.name or task.character.character_key
+    elif task.scene is not None:
+        fallback_name = task.scene.name or task.scene.scene_key
+    elif task.prop is not None:
+        fallback_name = task.prop.name or task.prop.prop_key
     sizes = {}
     for run in task.runs:
-        render = (run.applied_spec or {}).get("render", {}) if isinstance(run.applied_spec, dict) else {}
+        render = (
+            (run.applied_spec or {}).get("render", {})
+            if isinstance(run.applied_spec, dict)
+            else {}
+        )
         if render.get("width") and render.get("height"):
-            sizes[run.role.value] = {"width": render["width"], "height": render["height"]}
+            sizes[run.role.value] = {
+                "width": render["width"],
+                "height": render["height"],
+            }
     roles = selected_task_roles(task)
     return ReferenceTaskResponse(
         visual_profiles=snapshot.get("visual_profiles", []),
         id=task.id,
         project_id=task.project_id,
-        outline_character_id=task.outline_character_id,
         entity_type=task.entity_type,
-        entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
-        entity_key=task.entity_key,
-        reference_subject_id=task.reference_subject_id,
+        character_id=task.character_id,
+        scene_id=task.scene_id,
+        prop_id=task.prop_id,
         outfit_variant_id=task.outfit_variant_id,
-        character_name=character_name,
-        subject_name=snapshot.get("name") or character_name,
+        subject_name=snapshot.get("name") or fallback_name,
         tool_preset_id=task.tool_preset_id,
         tool_name=task.tool_preset.name,
         status=task.status,
@@ -205,7 +201,9 @@ def reference_task_response(task: ReferenceGenerationTask) -> ReferenceTaskRespo
         finished_at=task.finished_at,
         created_at=task.created_at,
         updated_at=task.updated_at,
-        candidates=[candidate_response(grouped[index], roles) for index in sorted(grouped)],
+        candidates=[
+            candidate_response(grouped[index], roles) for index in sorted(grouped)
+        ],
     )
 
 
@@ -217,7 +215,7 @@ def service(session: Session) -> ReferenceGenerationService:
 
 
 # ----------------------------------------------------------------------
-# Catalog & subjects & characters
+# Catalog & characters
 # ----------------------------------------------------------------------
 
 
@@ -228,7 +226,10 @@ def catalog():
             {
                 "entity_type": category.value,
                 "roles": [
-                    {"role": role.value, "label_key": f"visualSettings.roleLabels.{role.value}"}
+                    {
+                        "role": role.value,
+                        "label_key": f"visualSettings.roleLabels.{role.value}",
+                    }
                     for role in roles
                 ],
             }
@@ -237,114 +238,25 @@ def catalog():
     }
 
 
-@router.get("/projects/{project_id}/subjects", response_model=ReferenceSubjectListResponse)
-def list_subjects(
-    project_id: int,
-    request: Request,
-    entity_type: VisualEntityType | None = None,
-    session: Session = Depends(get_session),
-):
-    try:
-        subjects = ReferenceSubjectService(ReferenceSubjectRepository(session)).list(
-            project_id, entity_type
-        )
-        return ReferenceSubjectListResponse(items=[subject_response(item) for item in subjects])
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-
-
-@router.post("/projects/{project_id}/subjects", response_model=ReferenceSubjectResponse, status_code=201)
-def create_subject(
-    project_id: int,
-    payload: ReferenceSubjectCreate,
-    request: Request,
-    session: Session = Depends(get_session),
-):
-    try:
-        subject = ReferenceSubjectService(ReferenceSubjectRepository(session)).create(
-            project_id=project_id, **payload.model_dump()
-        )
-        return subject_response(subject)
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-
-
-@router.put("/subjects/{subject_id}", response_model=ReferenceSubjectResponse)
-def update_subject(
-    subject_id: int,
-    payload: ReferenceSubjectUpdate,
-    request: Request,
-    session: Session = Depends(get_session),
-):
-    try:
-        subject = ReferenceSubjectService(ReferenceSubjectRepository(session)).update(
-            subject_id, **payload.model_dump()
-        )
-        return subject_response(subject)
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-
-
-@router.put("/script-scenes/{scene_id}/subject")
-def assign_subject(
-    scene_id: int,
-    payload: AssignReferenceSubjectRequest,
-    request: Request,
-    session: Session = Depends(get_session),
-):
-    try:
-        scene = ReferenceSubjectService(ReferenceSubjectRepository(session)).assign_scene(
-            scene_id, payload.reference_subject_id
-        )
-        return {"id": scene.id, "reference_subject_id": scene.reference_subject_id}
-    except Exception as exc:
-        raise http_exception(exc, request_locale(request)) from exc
-
-
-@router.get("/projects/{project_id}/characters", response_model=ReferenceCharacterListResponse)
+@router.get(
+    "/projects/{project_id}/characters",
+    response_model=ReferenceCharacterListResponse,
+)
 def list_project_characters(
     project_id: int,
     http_request: Request,
     session: Session = Depends(get_session),
 ) -> ReferenceCharacterListResponse:
-    """无脚本任务时也可展示项目当前已确认大纲里的全部角色。"""
+    """列出项目下全部启用角色，无脚本时也可直接准备参考原图。"""
     try:
-        characters = service(session).list_project_outline_characters(project_id)
+        characters = service(session).list_project_characters(project_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return ReferenceCharacterListResponse(
         items=[
             ReferenceCharacterResponse(
                 id=character.id,
-                outline_version_id=character.outline_version_id,
-                character_key=character.character_key,
-                name=character.name,
-                visual_type=character.visual_type,
-            )
-            for character in characters
-        ]
-    )
-
-
-@router.get(
-    "/outline-versions/{outline_version_id}/characters",
-    response_model=ReferenceCharacterListResponse,
-)
-def list_outline_characters(
-    outline_version_id: int,
-    http_request: Request,
-    session: Session = Depends(get_session),
-) -> ReferenceCharacterListResponse:
-    """返回大纲版本的完整角色集合，避免只显示当前脚本中已出场角色。"""
-    try:
-        characters = service(session).list_outline_characters(outline_version_id)
-    except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
-    return ReferenceCharacterListResponse(
-        items=[
-            ReferenceCharacterResponse(
-                id=character.id,
-                outline_version_id=character.outline_version_id,
+                project_id=character.project_id,
                 character_key=character.character_key,
                 name=character.name,
                 visual_type=character.visual_type,
@@ -410,7 +322,10 @@ async def prepare_preview(
     return ReferencePromptPreviewResponse.model_validate(preview_payload)
 
 
-@router.post("/projects/{project_id}/prompt-preview", response_model=ReferencePromptPreviewResponse)
+@router.post(
+    "/projects/{project_id}/prompt-preview",
+    response_model=ReferencePromptPreviewResponse,
+)
 async def preview(
     project_id: int,
     payload: ReferencePromptPreviewRequest,
@@ -441,7 +356,6 @@ def preview_batch(
     session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
 ) -> ReferencePromptBatchJobResponse:
-    """同步校验批次请求并提交 llm 通道后台 Job，进度通过 /api/jobs/{id}/events 订阅。"""
     locale = request_locale(request)
     try:
         job = service(session).submit_reference_prompt_batch(
@@ -464,7 +378,6 @@ def update_visual_profile(
     request: Request,
     session: Session = Depends(get_session),
 ):
-    """人工修正只保存摘要；客户端用缓存重新编译，修订冲突要求重新准备。"""
     try:
         return ReferenceVisualProfileService(session).update(
             profile_id, payload.expected_revision, payload.data
@@ -474,27 +387,34 @@ def update_visual_profile(
 
 
 # ----------------------------------------------------------------------
-# Generation tasks & approval & files
+# Generation tasks & approval
 # ----------------------------------------------------------------------
 
 
-@router.get("/projects/{project_id}/generation-tasks", response_model=ReferenceTaskListResponse)
+@router.get(
+    "/projects/{project_id}/generation-tasks",
+    response_model=ReferenceTaskListResponse,
+)
 def list_tasks(
     project_id: int,
     request: Request,
     entity_type: VisualEntityType | None = None,
-    entity_id: int | None = None,
-    reference_subject_id: int | None = None,
+    character_id: int | None = None,
+    scene_id: int | None = None,
+    prop_id: int | None = None,
     session: Session = Depends(get_session),
 ):
     try:
         tasks = service(session).list_project_tasks(
             project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
         )
-        return ReferenceTaskListResponse(items=[reference_task_response(item) for item in tasks])
+        return ReferenceTaskListResponse(
+            items=[reference_task_response(item) for item in tasks]
+        )
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
 
@@ -540,7 +460,6 @@ def create_batch(
     session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
 ):
-    """整批单事务冻结任务并提交后台 Job，关闭页面不会中断后续对象的生成。"""
     locale = request_locale(request)
     try:
         pairs = service(session).submit_reference_tasks(

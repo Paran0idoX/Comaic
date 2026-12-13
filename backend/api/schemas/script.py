@@ -1,3 +1,7 @@
+"""剧本、分段规划（Step 1）与分页脚本（Step 2）API Schema。"""
+
+from __future__ import annotations
+
 from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
@@ -8,30 +12,114 @@ from backend.models.scene_conditions import SceneConditions
 from backend.models.script_review_rules import ScriptReviewEvidence
 
 
-class GenerateSinglePageScriptRequest(BaseModel):
-    """单页脚本生成请求体。"""
+# ---------------------------------------------------------------------------
+# 剧本容器（ComicScript）
+# ---------------------------------------------------------------------------
 
-    project_id: int = Field(gt=0)
+
+class CreateComicScriptRequest(BaseModel):
+    outline_version_id: int | None = Field(default=None, gt=0)
+    title: str = Field(default="", max_length=255)
+    total_pages: int = Field(gt=0, le=500)
+    user_requirement: str | None = None
+
+
+class UpdateComicScriptRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    total_pages: int | None = Field(default=None, gt=0, le=500)
+    user_requirement: str | None = None
+
+
+class ComicScriptResponse(BaseModel):
+    id: int
+    project_id: int
+    outline_version_id: int | None
+    outline_version_no: int | None = None
+    title: str
+    total_pages: int
+    user_requirement: str | None = None
+    plan_status: str
+    plan_confirmed_at: datetime | None = None
+    section_count: int = 0
+    ready_page_count: int = 0
+    passed_page_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class ComicScriptJobResponse(BaseModel):
+    """规划/写稿/复审启动接口统一 202 响应：包含后台 Job 与剧本摘要。"""
+
+    job: JobResponse
+    script: ComicScriptResponse
+
+
+# ---------------------------------------------------------------------------
+# Step 1：分段规划生成、人工编辑与确认
+# ---------------------------------------------------------------------------
+
+
+class GenerateScriptPlanRequest(BaseModel):
+    user_requirement: str | None = None
+    output_language: AIOutputLanguage | None = None
+
+
+class SectionCharacterPlanInput(BaseModel):
+    id: int | None = Field(default=None, gt=0)
+    character_id: int = Field(gt=0)
+    outfit_variant_id: int | None = Field(default=None, gt=0)
+    section_role: str = ""
+    current_hairstyle: str = ""
+    current_clothing: str = ""
+    current_accessories: str = ""
+    current_state: str = ""
+    emotion: str = ""
+    temporary_changes: str = ""
+    negative_constraints: str = ""
+
+
+class PagePlanInput(BaseModel):
     page_no: int = Field(gt=0)
-    total_pages: int = Field(gt=0)
-    outline_version_id: int | None = Field(default=None, gt=0)
-    user_requirement: str | None = None
-    output_language: AIOutputLanguage | None = None
+    planned_scene_id: int = Field(gt=0)
+    plan_beat: str = Field(min_length=1)
 
 
-class GenerateBatchScriptRequest(BaseModel):
-    """批量脚本生成请求体。"""
+class SectionPlanInput(BaseModel):
+    id: int | None = Field(default=None, gt=0)
+    section_no: int = Field(gt=0)
+    page_start: int = Field(gt=0)
+    page_end: int = Field(gt=0)
+    title: str = Field(default="", max_length=255)
+    description: str = ""
+    scene_ids: list[int] = Field(min_length=1)
+    characters: list[SectionCharacterPlanInput] = Field(default_factory=list)
+    page_plans: list[PagePlanInput] = Field(min_length=1)
 
-    project_id: int = Field(gt=0)
-    total_pages: int = Field(gt=0)
-    outline_version_id: int | None = Field(default=None, gt=0)
-    user_requirement: str | None = None
-    output_language: AIOutputLanguage | None = None
+
+class SaveScriptPlanRequest(BaseModel):
+    total_pages: int | None = Field(default=None, gt=0, le=500)
+    sections: list[SectionPlanInput] = Field(min_length=1)
 
 
-class ContinueBatchScriptRequest(BaseModel):
-    """继续批量脚本生成请求体。"""
+class ConfirmScriptPlanResponse(BaseModel):
+    script: ComicScriptResponse
+    created_outfits: int = 0
+    reused_outfits: int = 0
+    preserved_outfits: int = 0
+    skipped_characters: int = 0
 
+
+# ---------------------------------------------------------------------------
+# Step 2：页面脚本写作、复审与人工编辑
+# ---------------------------------------------------------------------------
+
+
+class WriteScriptPagesRequest(BaseModel):
+    """基于已确认规划生成页面脚本；可指定分段、指定页码或覆盖已通过页。"""
+
+    section_ids: list[int] | None = None
+    page_nos: list[int] | None = None
+    overwrite_passed: bool = False
     user_requirement: str | None = None
     output_language: AIOutputLanguage | None = None
 
@@ -43,58 +131,42 @@ class ReviewScriptPagesRequest(BaseModel):
     output_language: AIOutputLanguage | None = None
 
 
-class PageVisualBindingsRequest(BaseModel):
-    """省略表示保留；场景和条件不能用 null 清空，空人物列表允许。"""
+class UpdatePageScriptRequest(BaseModel):
+    """人工编辑单页结构化脚本与绑定；省略绑定保留原值，空人物列表允许。"""
 
     scene_id: int | None = Field(default=None, gt=0)
-    character_ids: list[int] | None = None
+    section_character_ids: list[int] | None = None
     scene_conditions: SceneConditions | None = None
+    summary: str
+    characters: str
+    clothing: str
+    scene: str
+    composition: str
+    character_action: str
+    dialogue: str
 
     @model_validator(mode="after")
     def validate_explicit_bindings(self):
-        for name in ("scene_id", "character_ids", "scene_conditions"):
+        for name in ("scene_id", "section_character_ids", "scene_conditions"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null")
         return self
 
 
-class CreatePageScriptRequest(PageVisualBindingsRequest):
-    """人工新增页面脚本请求体。"""
-
-    page_no: int = Field(gt=0)
-    task_id: int | None = Field(default=None, gt=0)
-    summary: str
-    characters: str
-    clothing: str
-    scene: str
-    composition: str
-    character_action: str
-    dialogue: str
-
-
-class UpdatePageScriptRequest(PageVisualBindingsRequest):
-    """人工更新页面脚本请求体。"""
-
-    task_id: int | None = Field(default=None, gt=0)
-    summary: str
-    characters: str
-    clothing: str
-    scene: str
-    composition: str
-    character_action: str
-    dialogue: str
+# ---------------------------------------------------------------------------
+# 响应 DTO
+# ---------------------------------------------------------------------------
 
 
 class PageCharacterBinding(BaseModel):
     id: int
+    character_id: int
+    character_key: str
     name: str
-    outline_character_id: int | None = None
     outfit_variant_id: int | None = None
 
 
 class ScriptPageReviewAnnotation(BaseModel):
-    """单页逐规则 blocked 监督批注（只读增量透出，来源于最近一次未通过审查结果）。"""
-
     rule_id: str
     rule_name: str
     reason: str
@@ -106,126 +178,65 @@ class ScriptPageReviewAnnotation(BaseModel):
 
 
 class ScriptPageResponse(BaseModel):
-    """页面脚本响应体。"""
-
     id: int
     project_id: int
-    section_id: int | None = None
+    script_id: int
+    section_id: int
     section_no: int | None = None
-    task_id: int | None = None
+    page_no: int
+
+    # Step 1 逐页规划
+    planned_scene_id: int | None = None
+    planned_scene_key: str | None = None
+    planned_scene_name: str | None = None
+    plan_beat: str = ""
+    plan_version: int = 1
+    plan_outdated: bool = False
+
+    # Step 2 页面脚本与绑定
     scene_id: int | None = None
     scene_key: str | None = None
-    character_keys: list[str] = Field(default_factory=list)
     scene_name: str | None = None
-    reference_subject_id: int | None = None
-    reference_subject_name: str | None = None
+    character_keys: list[str] = Field(default_factory=list)
     character_bindings: list[PageCharacterBinding] = Field(default_factory=list)
     scene_conditions: SceneConditions = Field(default_factory=SceneConditions)
-    page_no: int
-    summary: str | None
-    characters: str | None
-    clothing: str | None
-    scene: str | None
-    composition: str | None
-    character_action: str | None
-    dialogue: str | None
+    summary: str | None = None
+    characters: str | None = None
+    clothing: str | None = None
+    scene: str | None = None
+    composition: str | None = None
+    character_action: str | None = None
+    dialogue: str | None = None
     status: str
     script_source: str = "generated"
+    script_plan_version: int | None = None
     script_review_status: str
     script_review_error: str | None = None
-    script_review_annotations: list[ScriptPageReviewAnnotation] = Field(default_factory=list)
+    script_review_annotations: list[ScriptPageReviewAnnotation] = Field(
+        default_factory=list
+    )
     created_at: datetime
     updated_at: datetime
 
 
-class ScriptSectionResponse(BaseModel):
-    """脚本分段响应体。"""
-
-    id: int
-    task_id: int
-    section_no: int
-    page_start: int
-    page_end: int
-    title: str
-    description: str
-    status: str
-    error_message: str | None = None
-    created_at: datetime
-    updated_at: datetime
-    pages: list[ScriptPageResponse] = Field(default_factory=list)
-
-
-class ScriptTaskResponse(BaseModel):
-    """分页脚本生成任务响应体。"""
-
+class ScriptSectionSceneItem(BaseModel):
     id: int
     project_id: int
-    outline_version_id: int | None
-    status: str
-    mode: str
-    total_pages: int
-    target_page_no: int | None
-    user_requirement: str | None
-    section_plan: str | None
-    error_code: str | None = None
-    error_message: str | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class ScriptTaskJobResponse(BaseModel):
-    """分页脚本生成/续跑/复审启动接口统一 202 响应：包含后台 Job 与脚本任务记录。"""
-
-    job: JobResponse
-    task: ScriptTaskResponse
-
-
-class ScriptPageListResponse(BaseModel):
-    """项目页面脚本列表响应体。"""
-
-    items: list[ScriptPageResponse]
-
-
-class ScriptSectionListResponse(BaseModel):
-    """脚本任务分段列表响应体。"""
-
-    items: list[ScriptSectionResponse]
-
-
-class ScriptSceneResponse(BaseModel):
-    """脚本任务内的中心化场景设定响应体。"""
-
-    id: int
-    task_id: int
     scene_key: str
     name: str
     location_type: str
-    time_of_day: str
-    lighting: str
-    weather: str
     environment_details: str
     color_palette: str
     negative_constraints: str
-    selected_visual_version_id: int | None = None
-    reference_subject_id: int | None = None
-    created_at: datetime
-    updated_at: datetime
+    status: str
 
 
-class ScriptSceneListResponse(BaseModel):
-    """脚本任务场景设定列表响应体。"""
-
-    items: list[ScriptSceneResponse]
-
-
-class ScriptCharacterResponse(BaseModel):
-    """脚本分段内的角色细化设定响应体。"""
-
+class ScriptSectionCharacterResponse(BaseModel):
     id: int
-    task_id: int | None
+    script_id: int | None = None
     section_id: int
     section_no: int | None = None
-    outline_character_id: int | None = None
+    character_id: int
     outfit_variant_id: int | None = None
     character_key: str
     name: str
@@ -237,12 +248,44 @@ class ScriptCharacterResponse(BaseModel):
     emotion: str
     temporary_changes: str
     negative_constraints: str
-    outline_character: dict | None = None
+    baseline_character: dict | None = None
     created_at: datetime
     updated_at: datetime
 
 
-class ScriptCharacterListResponse(BaseModel):
-    """脚本任务角色设定列表响应体。"""
+class ScriptSectionResponse(BaseModel):
+    id: int
+    script_id: int
+    section_no: int
+    page_start: int
+    page_end: int
+    title: str
+    description: str
+    writing_status: str
+    error_code: str | None = None
+    scenes: list[ScriptSectionSceneItem] = Field(default_factory=list)
+    characters: list[ScriptSectionCharacterResponse] = Field(default_factory=list)
+    pages: list[ScriptPageResponse] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
 
-    items: list[ScriptCharacterResponse]
+
+class ScriptPageListResponse(BaseModel):
+    items: list[ScriptPageResponse]
+
+
+class ScriptSectionListResponse(BaseModel):
+    items: list[ScriptSectionResponse]
+
+
+class SaveScriptPlanResponse(BaseModel):
+    script: ComicScriptResponse
+    sections: list[ScriptSectionResponse]
+
+
+class ScriptSectionCharacterListResponse(BaseModel):
+    items: list[ScriptSectionCharacterResponse]
+
+
+class ScriptSceneListResponse(BaseModel):
+    items: list[ScriptSectionSceneItem]

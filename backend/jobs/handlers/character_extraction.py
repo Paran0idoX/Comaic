@@ -1,4 +1,4 @@
-"""大纲版本快照后台 Job 编排器：解耦对话流与角色提取落库，支持协作暂停与租约围栏。"""
+"""大纲角色显式提取后台 Job 编排器：提取角色并落库为待审 Diff 草案，不直接覆写角色表。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from backend.api.serializers.outline import serialize_outline_version
+from backend.api.serializers.outline import build_character_extraction_proposal_response
 from backend.i18n.errors import app_error_from_exception
 from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
@@ -24,8 +24,6 @@ def _default_service_factory(session: Session) -> OutlineService:
 
 
 async def _await_cancellable(coro, cancel_token: asyncio.Event, job_id: int):
-    """在当前事件循环等待异步角色提取，并在收到暂停/失租信号时立即取消。"""
-
     if cancel_token.is_set():
         coro.close()
         raise JobCancelledError(f"Job {job_id} was cancelled")
@@ -48,10 +46,10 @@ async def _await_cancellable(coro, cancel_token: asyncio.Event, job_id: int):
             await cancel_task
 
 
-class OutlineSnapshotHandler:
-    """编排 llm 通道上的大纲角色提取与版本落库任务，避免客户端断连丢失新大纲。"""
+class CharacterExtractionHandler:
+    """编排 llm 通道上的显式角色提取任务，结果写入待人工确认的 Diff 草案表。"""
 
-    kind = JobKind.OUTLINE_SNAPSHOT
+    kind = JobKind.CHARACTER_EXTRACTION
     lane = JobLane.LLM
 
     def __init__(
@@ -79,10 +77,9 @@ class OutlineSnapshotHandler:
         del session, job
 
     async def run(self, ctx: JobContext) -> JobRunOutcome:
-        session_id = int(ctx.params.get("session_id", ctx.target_id))
-        thread_id = str(ctx.params.get("thread_id", ""))
+        project_id = int(ctx.params.get("project_id", ctx.target_id))
+        outline_version_id = ctx.params.get("outline_version_id")
         outline = str(ctx.params.get("outline", ""))
-        user_message = str(ctx.params.get("user_message", ""))
         llm_config_id = ctx.params.get("llm_config_id")
         output_language = coerce_resolved_output_language(ctx.params.get("output_language"))
 
@@ -90,20 +87,19 @@ class OutlineSnapshotHandler:
         await ctx.progress(
             {
                 "kind": "extracting_characters",
-                "session_id": session_id,
-                "project_id": ctx.project_id,
-                "thread_id": thread_id,
+                "project_id": project_id,
+                "outline_version_id": outline_version_id,
             }
         )
 
         try:
             inputs = await ctx.db(
-                lambda session: self._service_factory(session).load_snapshot_extraction_inputs(
-                    session_id=session_id,
+                lambda session: self._service_factory(session).load_extraction_inputs(
+                    project_id=project_id,
                     llm_config_id=llm_config_id,
                 )
             )
-        except Exception as exc:  # noqa: BLE001 - 会话或配置异常映射为稳定错误码
+        except Exception as exc:  # noqa: BLE001
             error = app_error_from_exception(exc)
             return JobRunOutcome(
                 status=JobStatus.FAILED,
@@ -114,11 +110,10 @@ class OutlineSnapshotHandler:
         ctx.raise_if_cancelled()
 
         try:
-            normalized_characters = await _await_cancellable(
-                OutlineService.extract_outline_characters(
+            extracted_characters = await _await_cancellable(
+                OutlineService.extract_characters_from_outline(
                     outline=outline,
-                    previous_characters=inputs["previous_characters"],
-                    user_message=user_message,
+                    existing_characters=inputs["existing_characters"],
                     llm_config=inputs["llm_config"],
                     output_language=output_language,
                 ),
@@ -127,7 +122,7 @@ class OutlineSnapshotHandler:
             )
         except JobCancelledError:
             return JobRunOutcome(status=JobStatus.SUSPENDED)
-        except Exception as exc:  # noqa: BLE001 - 分类或模型配置异常映射为稳定错误码
+        except Exception as exc:  # noqa: BLE001
             error = app_error_from_exception(exc)
             return JobRunOutcome(
                 status=JobStatus.FAILED,
@@ -137,19 +132,27 @@ class OutlineSnapshotHandler:
 
         ctx.raise_if_cancelled()
 
-        try:
-            serialized_version = await ctx.db_if_lease_active(
-                lambda session: serialize_outline_version(
-                    self._service_factory(session).persist_outline_snapshot(
-                        session_id=session_id,
-                        outline=outline,
-                        characters=normalized_characters,
-                    )
-                )
+        def _persist(session: Session) -> dict[str, Any]:
+            service = self._service_factory(session)
+            proposal = service.save_extraction_proposal(
+                project_id=project_id,
+                outline_version_id=(
+                    int(outline_version_id) if outline_version_id is not None else None
+                ),
+                job_id=ctx.job_id,
+                extracted_characters=extracted_characters,
+                commit=True,
             )
+            current_characters = service.list_project_characters(project_id=project_id)
+            return build_character_extraction_proposal_response(
+                proposal, current_characters
+            ).model_dump(mode="json")
+
+        try:
+            proposal_payload = await ctx.db_if_lease_active(_persist)
         except JobCancelledError:
             return JobRunOutcome(status=JobStatus.SUSPENDED)
-        except Exception as exc:  # noqa: BLE001 - 落库失败映射为稳定错误码
+        except Exception as exc:  # noqa: BLE001
             error = app_error_from_exception(exc)
             return JobRunOutcome(
                 status=JobStatus.FAILED,
@@ -157,23 +160,18 @@ class OutlineSnapshotHandler:
                 error_params=dict(error.params),
             )
 
-        resolved_thread_id = str(inputs["thread_id"] or thread_id)
         await ctx.progress(
             {
-                "kind": "outline_saved",
-                "session_id": session_id,
-                "project_id": ctx.project_id,
-                "thread_id": resolved_thread_id,
-                "outline": serialized_version,
+                "kind": "extraction_ready",
+                "project_id": project_id,
+                "proposal": proposal_payload,
             }
         )
         return JobRunOutcome(
             status=JobStatus.SUCCEEDED,
             result={
-                "session_id": session_id,
-                "project_id": ctx.project_id,
-                "thread_id": resolved_thread_id,
-                "version_id": serialized_version["version_id"],
-                "outline": serialized_version,
+                "project_id": project_id,
+                "proposal_id": proposal_payload["id"],
+                "proposal": proposal_payload,
             },
         )

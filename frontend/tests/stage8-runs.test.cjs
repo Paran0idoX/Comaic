@@ -4,7 +4,7 @@ const { createSrcLoader } = require('./helpers/ts-runtime.cjs')
 
 const loader = createSrcLoader({})
 const promptBatchRun = loader.load('runs/referencePromptBatch.ts')
-const outlineSnapshotRun = loader.load('runs/outlineSnapshot.ts')
+const extractionRun = loader.load('runs/characterExtraction.ts')
 const activityHelpers = loader.load('utils/workspaceActivity.ts')
 
 const makeJob = (overrides = {}) => ({
@@ -98,39 +98,61 @@ test('referencePromptBatch reducer handles accepted, running/succeeded/failed it
   assert.equal(state.errorCode, 'reference.owner_invalid')
 })
 
-test('outlineSnapshot reducer captures extracting phase, saved outline, status result fallback, and errors', () => {
-  let state = outlineSnapshotRun.createOutlineSnapshotRunState(7, 1)
+test('characterExtraction reducer captures extracting phase, diff proposal, status result fallback, replay idempotency, and errors', () => {
+  let state = extractionRun.createCharacterExtractionRunState(1)
   assert.equal(state.phase, 'idle')
 
-  state = outlineSnapshotRun.reduceOutlineSnapshotEvent(state, {
+  state = extractionRun.reduceCharacterExtractionEvent(state, {
     type: 'progress',
     seq: 1,
-    data: { kind: 'extracting_characters', session_id: 7, project_id: 1, thread_id: 'th-1' },
+    data: { kind: 'extracting_characters', project_id: 1, outline_version_id: 42 },
   })
   assert.equal(state.status, 'running')
   assert.equal(state.phase, 'extracting_characters')
-  assert.equal(state.threadId, 'th-1')
+  assert.equal(state.outlineVersionId, 42)
 
-  const outline = {
-    version_id: 42,
-    version_no: 2,
-    outline: '# 更新后的故事',
-    status: 'active',
+  const proposal = {
+    id: 77,
+    project_id: 1,
+    outline_version_id: 42,
+    job_id: 911,
+    status: 'pending',
+    items: [
+      {
+        change_type: 'added',
+        character_key: 'lin_xia',
+        existing_character_id: null,
+        current: null,
+        extracted: {
+          character_key: 'lin_xia',
+          name: '林夏',
+          role: '主角',
+          background: '机械师',
+          appearance: '黑色短发',
+          negative_constraints: '',
+          default_hairstyle: '短发',
+          default_clothing: '蓝工装',
+          default_accessories: '',
+          default_color_palette: '冷蓝',
+        },
+        changed_fields: [],
+      },
+    ],
     created_at: '2026-12-12T00:00:00Z',
-    confirmed_at: null,
-    characters: [],
+    updated_at: '2026-12-12T00:00:00Z',
   }
-  state = outlineSnapshotRun.reduceOutlineSnapshotEvent(state, {
+  state = extractionRun.reduceCharacterExtractionEvent(state, {
     type: 'progress',
     seq: 2,
-    data: { kind: 'outline_saved', session_id: 7, project_id: 1, thread_id: 'th-1', outline },
+    data: { kind: 'extraction_ready', project_id: 1, outline_version_id: 42, proposal },
   })
-  assert.equal(state.phase, 'saved')
-  assert.equal(state.savedOutline.version_id, 42)
+  assert.equal(state.phase, 'ready')
+  assert.equal(state.proposal?.id, 77)
+  assert.equal(state.proposal?.items.length, 1)
 
   // 重复 seq 重放保持引用不变
   assert.strictEqual(
-    outlineSnapshotRun.reduceOutlineSnapshotEvent(state, {
+    extractionRun.reduceCharacterExtractionEvent(state, {
       type: 'progress',
       seq: 2,
       data: { kind: 'extracting_characters' },
@@ -138,13 +160,14 @@ test('outlineSnapshot reducer captures extracting phase, saved outline, status r
     state,
   )
 
-  state = outlineSnapshotRun.reduceOutlineSnapshotEvent(state, {
+  state = extractionRun.reduceCharacterExtractionEvent(state, {
     type: 'done',
     seq: 3,
     data: makeJob({
-      kind: 'outline_snapshot',
-      target_type: 'conversation_session',
-      target_id: 7,
+      id: 911,
+      kind: 'character_extraction',
+      target_type: 'comic_project',
+      target_id: 1,
       status: 'succeeded',
     }),
   })
@@ -152,18 +175,41 @@ test('outlineSnapshot reducer captures extracting phase, saved outline, status r
   assert.equal(state.status, 'succeeded')
   assert.equal(state.errorCode, null)
 
-  // 若只收到终态 status 里的 result.outline（跳过中间 progress），也能还原 savedOutline
-  let fallbackState = outlineSnapshotRun.createOutlineSnapshotRunState(7, 1)
-  fallbackState = outlineSnapshotRun.reduceOutlineSnapshotEvent(fallbackState, {
+  // 若只收到终态 status 里的 result.proposal（跳过中间 progress），也能还原 proposal
+  let fallbackState = extractionRun.createCharacterExtractionRunState(1)
+  fallbackState = extractionRun.reduceCharacterExtractionEvent(fallbackState, {
     type: 'status',
     seq: 1,
-    data: { status: 'succeeded', result: { session_id: 7, project_id: 1, thread_id: 'th-1', outline } },
+    data: { status: 'succeeded', result: { project_id: 1, proposal } },
   })
-  assert.equal(fallbackState.savedOutline.version_id, 42)
-  assert.equal(fallbackState.phase, 'saved')
+  assert.equal(fallbackState.proposal?.id, 77)
+  assert.equal(fallbackState.phase, 'ready')
+
+  // 失败时保留错误码与参数
+  let failedState = extractionRun.createCharacterExtractionRunState(1)
+  failedState = extractionRun.reduceCharacterExtractionEvent(failedState, {
+    type: 'error',
+    seq: 1,
+    data: { error_code: 'outline.characters_invalid', error_params: { field: 'name' } },
+  })
+  failedState = extractionRun.reduceCharacterExtractionEvent(failedState, {
+    type: 'done',
+    seq: 2,
+    data: makeJob({
+      id: 912,
+      kind: 'character_extraction',
+      target_type: 'comic_project',
+      target_id: 1,
+      status: 'failed',
+      error_code: 'outline.characters_invalid',
+    }),
+  })
+  assert.equal(failedState.status, 'failed')
+  assert.equal(failedState.errorCode, 'outline.characters_invalid')
+  assert.deepEqual(failedState.errorParams, { field: 'name' })
 })
 
-test('workspaceActivity maps reference_prompt_batch and outline_snapshot to routes and activityCenter kinds', () => {
+test('workspaceActivity maps reference_prompt_batch and character_extraction to routes and activityCenter kinds', () => {
   const promptBatchJob = makeJob({
     id: 910,
     kind: 'reference_prompt_batch',
@@ -183,24 +229,23 @@ test('workspaceActivity maps reference_prompt_batch and outline_snapshot to rout
   assert.equal(activityHelpers.hasExactActivityLocation(promptActivity), true)
   assert.equal(activityHelpers.activityRoute(promptActivity), '/visual-settings?project_id=3&tab=references')
 
-  const outlineJob = makeJob({
+  const extractJob = makeJob({
     id: 911,
-    kind: 'outline_snapshot',
+    kind: 'character_extraction',
     project_id: 3,
-    target_type: 'conversation_session',
-    target_id: 15,
+    target_type: 'comic_project',
+    target_id: 3,
     status: 'queued',
   })
-  const outlineActivity = activityHelpers.deriveActivityFromJob(outlineJob, null)
-  assert.equal(outlineActivity.kind, 'outlineSnapshot')
-  assert.equal(outlineActivity.id, 'outline-snapshot-15')
-  assert.equal(outlineActivity.sessionId, 15)
-  assert.equal(outlineActivity.status, 'pending')
-  assert.equal(activityHelpers.hasExactActivityLocation(outlineActivity), true)
-  assert.equal(activityHelpers.activityRoute(outlineActivity), '/outline?project_id=3&session_id=15')
+  const extractActivity = activityHelpers.deriveActivityFromJob(extractJob, null)
+  assert.equal(extractActivity.kind, 'characterExtraction')
+  assert.equal(extractActivity.id, 'character-extraction-3')
+  assert.equal(extractActivity.status, 'pending')
+  assert.equal(activityHelpers.hasExactActivityLocation(extractActivity), true)
+  assert.equal(activityHelpers.activityRoute(extractActivity), '/outline?project_id=3&tab=characters')
 })
 
-test('activityCenter refreshes referencePromptBatch and outlineSnapshot jobs via jobsStore.refreshJob', async () => {
+test('activityCenter refreshes referencePromptBatch and characterExtraction jobs via jobsStore.refreshJob', async () => {
   const vue = require('vue')
   let jobsSingleton = null
   const jobSnapshots = {
@@ -215,10 +260,10 @@ test('activityCenter refreshes referencePromptBatch and outlineSnapshot jobs via
     }),
     911: makeJob({
       id: 911,
-      kind: 'outline_snapshot',
+      kind: 'character_extraction',
       project_id: 3,
-      target_type: 'conversation_session',
-      target_id: 15,
+      target_type: 'comic_project',
+      target_id: 3,
       status: 'failed',
       error_code: 'outline.characters_invalid',
       updated_at: '2026-12-12T00:06:00Z',
@@ -235,7 +280,7 @@ test('activityCenter refreshes referencePromptBatch and outlineSnapshot jobs via
         suspendJob: async () => { throw new Error('unused') },
         jobEventsUrl: (id) => `/api/jobs/${id}/events`,
       },
-      '@/api/scripts': { getScriptTask: async () => { throw new Error('unused') } },
+      '@/api/scripts': { getScript: async () => { throw new Error('unused') } },
       '@/api/references': { getReferenceTask: async () => { throw new Error('unused') } },
       '@/api/imageGeneration': {
         listGenerationBatches: async () => { throw new Error('unused') },
@@ -274,11 +319,11 @@ test('activityCenter refreshes referencePromptBatch and outlineSnapshot jobs via
   const byId = Object.fromEntries(activityStore.activities.value.map((item) => [item.id, item]))
   assert.equal(byId['reference-prompt-batch-3'].status, 'succeeded')
   assert.equal(byId['reference-prompt-batch-3'].progress, 100)
-  assert.equal(byId['outline-snapshot-15'].status, 'failed')
+  assert.equal(byId['character-extraction-3'].status, 'failed')
   assert.equal(vue.isRef(activityStore.activities), true)
 })
 
-test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and appends saved version', async () => {
+test('OutlineWorkspaceView saves outline synchronously from chat and runs explicit character extraction with Diff drawer', async () => {
   const fs = require('node:fs')
   const path = require('node:path')
   const Module = require('node:module')
@@ -295,25 +340,59 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
   const attachedJobs = []
   const activities = []
   const errorMessages = []
-  let useJobOptions = null
+  const appliedPayloads = []
+  let useJobArgs = null
   const isActiveRef = vue.ref(false)
-  const snapshotJobPayload = makeJob({
+  const extractionJobPayload = makeJob({
     id: 950,
-    kind: 'outline_snapshot',
+    kind: 'character_extraction',
     project_id: 1,
-    target_type: 'conversation_session',
-    target_id: 12,
+    target_type: 'comic_project',
+    target_id: 1,
     status: 'queued',
   })
   const savedVersion = {
     version_id: 55,
+    project_id: 1,
     version_no: 2,
     outline: '# 新版本大纲',
+    source: 'ai',
     status: 'active',
     created_at: '2026-12-12T00:02:00Z',
+    updated_at: '2026-12-12T00:02:00Z',
     confirmed_at: null,
-    characters: [],
   }
+  const proposal = {
+    id: 88,
+    project_id: 1,
+    outline_version_id: 55,
+    job_id: 950,
+    status: 'pending',
+    items: [
+      {
+        change_type: 'added',
+        character_key: 'hero',
+        existing_character_id: null,
+        current: null,
+        extracted: {
+          character_key: 'hero',
+          name: '林夏',
+          role: '主角',
+          background: '',
+          appearance: '黑发',
+          negative_constraints: '',
+          default_hairstyle: '',
+          default_clothing: '',
+          default_accessories: '',
+          default_color_palette: '',
+        },
+        changed_fields: [],
+      },
+    ],
+    created_at: '2026-12-12T00:02:00Z',
+    updated_at: '2026-12-12T00:02:00Z',
+  }
+  const charactersData = []
 
   const selectedProjectId = vue.ref(1)
   const projects = vue.ref([{ id: 1, title: '雾港故事' }])
@@ -329,12 +408,17 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
         onMounted: (fn) => { mountedHook = fn },
         onBeforeUnmount: (fn) => { unmountedHook = fn },
       },
-      'element-plus': { ElMessage: { success() {}, error(msg) { errorMessages.push(msg) } } },
+      'element-plus': {
+        ElMessage: { success() {}, info() {}, error(msg) { errorMessages.push(msg) } },
+        ElMessageBox: { confirm: async () => {} },
+      },
       pinia: { storeToRefs: (s) => s },
       'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
       'vue-router': { useRoute: () => ({ query: { project_id: '1' } }), useRouter: () => ({ replace: async () => {} }) },
+      '@/components/outline/CharacterExtractionDiffDrawer.vue': {},
       '@/components/outline/ConversationPanel.vue': {},
       '@/components/outline/OutlinePanel.vue': {},
+      '@/components/outline/ProjectCharacterDialog.vue': {},
       '@/components/outline/outlineUi': loader.load('components/outline/outlineUi.ts'),
       '@/components/jobs/JobInlineBanner.vue': {},
       '@/components/layout/ProjectManagerDialog.vue': {},
@@ -368,16 +452,34 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
           thread_id: 'thread-12',
           purpose: 'outline',
           outline_versions: [],
+          characters: [],
+          pending_extraction: null,
           messages: [],
         }),
+        listOutlineVersions: async () => [savedVersion],
+        listProjectCharacters: async () => [...charactersData],
+        getPendingCharacterExtraction: async () => null,
+        createOutlineVersion: async () => savedVersion,
+        updateOutlineVersion: async () => savedVersion,
+        activateOutlineVersion: async () => savedVersion,
         confirmOutlineVersion: async () => savedVersion,
-        streamOutlineChat: async ({ onToken, onSnapshotJob, onDone }) => {
+        createProjectCharacter: async () => ({}),
+        updateProjectCharacter: async () => ({}),
+        deleteProjectCharacter: async () => undefined,
+        extractCharactersFromOutline: async () => ({ job: extractionJobPayload }),
+        applyCharacterExtraction: async (proposalId, payload) => {
+          appliedPayloads.push({ proposalId, payload })
+          charactersData.push({ id: 301, project_id: 1, character_key: 'hero', name: '林夏', status: 'active' })
+          return { proposal: { ...proposal, status: 'applied' }, characters: [...charactersData] }
+        },
+        discardCharacterExtraction: async () => ({ ...proposal, status: 'discarded' }),
+        streamOutlineChat: async ({ onToken, onOutlineSaved, onDone }) => {
           onToken('已更新大纲')
-          onSnapshotJob(snapshotJobPayload)
-          onDone('thread-12', snapshotJobPayload)
+          onOutlineSaved(savedVersion)
+          onDone('thread-12', savedVersion)
         },
       },
-      '@/runs/outlineSnapshot': outlineSnapshotRun,
+      '@/runs/characterExtraction': extractionRun,
       '@/utils/workspaceActivity': activityHelpers,
       '@/stores/projectContext': {
         useProjectContextStore: () => ({ selectedProjectId, projects, loadingProjects, refreshProjects: async () => {} }),
@@ -389,9 +491,12 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
         useActivityCenterStore: () => ({ upsertActivity: (item) => activities.push(item) }),
       },
       '@/composables/useJob': {
-        useJob: (_targetType, _targetId, options) => {
-          useJobOptions = options
+        useJob: (targetType, _targetId, options) => {
+          useJobArgs = { targetType, options }
           return {
+            job: vue.ref(null),
+            status: vue.ref(null),
+            state: vue.ref(extractionRun.createCharacterExtractionRunState(1)),
             isActive: isActiveRef,
             attach: (job) => {
               attachedJobs.push(job)
@@ -408,30 +513,44 @@ test('OutlineWorkspaceView attaches snapshot_job from streamOutlineChat once and
   const state = scope.run(() => runtime.exports.default.setup({}, { emit() {}, expose() {} }))
   try {
     await mountedHook()
-    assert.equal(state.sessionId.value, 12)
-    await state.sendMessage('新增主角设定')
-    // 即使 snapshot_job 事件与 done 帧同时携带同一个 job，attach 也只触发一次
-    assert.equal(attachedJobs.length, 1)
-    assert.equal(attachedJobs[0].id, 950)
-    assert.equal(activities.length, 1)
-    assert.equal(activities[0].kind, 'outlineSnapshot')
-    assert.equal(state.snapshotSaving.value, true)
-    assert.equal(state.isDisabled.value, true)
+    assert.equal(useJobArgs.targetType, 'comic_project')
+    assert.equal(useJobArgs.options.kind, 'character_extraction')
 
-    // 模拟后台 outline_snapshot 推送 outline_saved 并完成
-    useJobOptions.onEvent(
-      {
-        type: 'progress',
-        seq: 1,
-        data: { kind: 'outline_saved', session_id: 12, project_id: 1, outline: savedVersion },
-      },
-      snapshotJobPayload,
-    )
-    isActiveRef.value = false
-    useJobOptions.onDone({ ...snapshotJobPayload, status: 'succeeded' }, { savedOutline: savedVersion })
+    // 1. 大纲对话直接同步保存新版本，不自动触动角色表
+    await state.sendMessage('新增主角设定')
     assert.equal(state.versions.value.length, 1)
     assert.equal(state.versions.value[0].version_id, 55)
     assert.equal(state.versions.value[0].outline, '# 新版本大纲')
+    assert.equal(state.characters.value.length, 0)
+
+    // 2. 显式触发角色提取 Job，绑定活动并弹出 Diff 抽屉
+    await state.handleTriggerExtraction()
+    assert.equal(attachedJobs.length, 1)
+    assert.equal(attachedJobs[0].id, 950)
+    assert.equal(activities.length, 1)
+    assert.equal(activities[0].kind, 'characterExtraction')
+    assert.equal(state.extracting.value, true)
+
+    useJobArgs.options.onEvent(
+      {
+        type: 'progress',
+        seq: 1,
+        data: { kind: 'extraction_ready', project_id: 1, proposal },
+      },
+      extractionJobPayload,
+    )
+    isActiveRef.value = false
+    await useJobArgs.options.onDone({ ...extractionJobPayload, status: 'succeeded' }, { proposal })
+    assert.equal(state.pendingExtraction.value?.id, 88)
+    assert.equal(state.activeOutlineTab.value, 'characters')
+    assert.equal(state.diffDrawerVisible.value, true)
+
+    // 3. 确认应用变更后更新角色列表并关闭 Diff 抽屉
+    await state.handleApplyProposal(88, { upserts: [proposal.items[0].extracted], archive_character_ids: [] })
+    assert.equal(appliedPayloads.length, 1)
+    assert.equal(state.diffDrawerVisible.value, false)
+    assert.equal(state.characters.value.length, 1)
+    assert.equal(state.characters.value[0].name, '林夏')
     assert.equal(errorMessages.length, 0)
   } finally {
     unmountedHook?.()
@@ -477,6 +596,7 @@ test('useJob.attach replays persisted job_event stream even when submitted job i
   try {
     const handle = scope.run(() =>
       useJob('comic_project', () => 1, {
+        kind: 'reference_prompt_batch',
         reducer: promptBatchRun.reduceReferencePromptBatchEvent,
         initialState: () => promptBatchRun.createReferencePromptBatchRunState(1),
         autoDiscover: true,
@@ -487,9 +607,10 @@ test('useJob.attach replays persisted job_event stream even when submitted job i
     )
     await Promise.resolve()
     await Promise.resolve()
-    // discoverActiveOnly=true 只查询 active=true，不会因历史失败任务误触发 onDone
+    // discoverActiveOnly=true 只查询 active=true，并透传 kind 隔离同项目异类 Job
     assert.equal(listCalls.length, 1)
     assert.equal(listCalls[0].active, true)
+    assert.equal(listCalls[0].kind, 'reference_prompt_batch')
     assert.equal(doneJobs.length, 0)
 
     // 模拟 mock_workspace_api / 缓存秒完场景：202 返回时 job.status 已是 succeeded

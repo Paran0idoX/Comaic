@@ -1,10 +1,11 @@
-"""大纲业务服务：负责会话管理、流式对话编排、大纲版本快照 Job 提交与角色提取落库。"""
+"""大纲与项目角色服务：负责会话管理、大纲人工编辑与对话流、项目角色 CRUD 及显式提取 Diff 合并。"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
 import logging
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -16,20 +17,24 @@ from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
 from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository
-from backend.jobs.runner import JobRuntime
 from backend.llm_clients.factory import (
     LLMConfigInput,
     build_llm_config_input,
     get_active_chat_config_snapshot,
 )
 from backend.models.comic import (
+    CharacterExtractionProposal,
     ComicProject,
     ConversationSession,
-    OutlineCharacter,
     OutlineVersion,
+    ProjectCharacter,
 )
 from backend.models.enums import (
     AIOutputLanguage,
+    CharacterExtractionProposalStatus,
+    CharacterVisualType,
+    EntityLifecycleStatus,
+    EntitySource,
     JobKind,
     JobLane,
     JobTargetType,
@@ -37,7 +42,7 @@ from backend.models.enums import (
     ResolvedOutputLanguage,
     SessionPurpose,
 )
-from backend.repositories.comic_repository import ComicRepository
+from backend.repositories.comic_repository import CHARACTER_EDITABLE_FIELDS, ComicRepository
 from backend.utils.output_language import (
     coerce_resolved_output_language,
     resolve_app_output_language,
@@ -45,19 +50,24 @@ from backend.utils.output_language import (
 
 
 logger = logging.getLogger(__name__)
+_KEY_CLEAN_RE = re.compile(r"[^a-z0-9_]+")
+
+
+def make_character_extraction_active_key(project_id: int) -> str:
+    return f"character_extraction:project:{project_id}"
 
 
 class OutlineService:
-    """大纲业务服务，负责会话创建、大纲流式对话编排、版本读取与后台快照提交。"""
+    """大纲与项目级角色基准服务。"""
 
     def __init__(self, repository: ComicRepository):
-        """注入 Repository，保持大纲业务流程和数据库实现解耦。"""
-
         self.repository = repository
 
-    def create_outline_session(self, *, project_id: int) -> ConversationSession:
-        """为项目创建大纲业务会话，并生成 LangGraph 使用的 thread_id。"""
+    # ------------------------------------------------------------------
+    # 会话与大纲对话
+    # ------------------------------------------------------------------
 
+    def create_outline_session(self, *, project_id: int) -> ConversationSession:
         self._get_project(project_id)
         return self.repository.create_session(
             project_id=project_id,
@@ -66,8 +76,6 @@ class OutlineService:
         )
 
     def get_or_create_outline_session(self, *, project_id: int) -> ConversationSession:
-        """复用项目最近的大纲会话；没有会话时再创建新的会话。"""
-
         self._get_project(project_id)
         session = self.repository.get_latest_session(
             project_id=project_id,
@@ -79,28 +87,7 @@ class OutlineService:
 
     @staticmethod
     async def load_conversation_messages(*, thread_id: str) -> list[dict[str, str]]:
-        """通过 OutlineAgent 的 checkpointer 工厂恢复大纲会话历史消息。"""
-
         return await OutlineAgent.load_conversation_messages(thread_id=thread_id)
-
-    def list_outline_versions(self, *, session_id: int) -> list[OutlineVersion]:
-        """读取某个会话下保留的大纲版本，供前端刷新后恢复右侧快照。"""
-
-        return self.repository.list_outline_versions(session_id)
-
-    def list_outline_characters(self, *, outline_version_id: int) -> list[OutlineCharacter]:
-        """读取某个大纲版本下的角色基准设定。"""
-
-        return self.repository.list_outline_characters(outline_version_id)
-
-    def get_current_outline(self, *, session_id: int) -> str:
-        """读取当前 active 大纲文本；没有版本时返回空字符串。"""
-
-        versions = self.repository.list_outline_versions(session_id)
-        for version in reversed(versions):
-            if version.status == OutlineVersionStatus.ACTIVE:
-                return version.content
-        return versions[-1].content if versions else ""
 
     def prepare_chat_context(
         self,
@@ -109,29 +96,20 @@ class OutlineService:
         output_language: AIOutputLanguage | str | None = None,
         ui_locale: str | None = None,
     ) -> dict[str, Any]:
-        """同步校验会话并冻结流式对话所需的上下文、输出语言与模型配置快照，绝不在流式对话期间持有 Session。"""
+        """同步校验会话并冻结本轮对话上下文（大纲 + 项目角色基准 + 模型配置），不长持 Session。"""
 
         session = self.repository.get_session_by_thread_id(thread_id)
         if session is None:
             raise AppError("session.not_found", status_code=404)
         if session.purpose != SessionPurpose.OUTLINE:
             raise AppError("outline.session_invalid", status_code=400)
-        if (
-            JobRepository(self.repository.session).get_active_job(
-                JobTargetType.CONVERSATION_SESSION.value,
-                session.id,
-            )
-            is not None
-        ):
-            raise AppError(
-                code="job.already_active",
-                status_code=409,
-                debug_message=f"Active outline_snapshot job already exists for session {session.id}",
-            )
 
-        current_outline = self.get_current_outline(session_id=session.id)
+        current_outline = self.get_current_outline(project_id=session.project_id)
+        characters = [
+            self.character_to_payload(item)
+            for item in self.repository.list_project_characters(session.project_id)
+        ]
         llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=True)
-        active_llm = self.repository.get_active_llm_config()
         resolved_language = resolve_app_output_language(
             self.repository,
             requested=output_language,
@@ -142,81 +120,30 @@ class OutlineService:
             "project_id": session.project_id,
             "thread_id": session.thread_id,
             "current_outline": current_outline,
+            "current_characters": characters,
             "llm_config": llm_config,
-            "llm_config_id": active_llm.id if active_llm is not None else None,
             "output_language": resolved_language.value,
         }
 
-    def submit_outline_snapshot(
-        self,
-        *,
-        thread_id: str,
-        outline: str,
-        user_message: str = "",
-        llm_config_id: int | None = None,
-        output_language: ResolvedOutputLanguage | str | None = None,
-    ) -> BackgroundJob:
-        """单事务提交 llm 通道的 outline_snapshot 后台 Job；参数快照不含 API Key。"""
-
-        session = self.repository.get_session_by_thread_id(thread_id)
-        if session is None:
-            raise AppError("session.not_found", status_code=404)
-        if session.purpose != SessionPurpose.OUTLINE:
-            raise AppError("outline.session_invalid", status_code=400)
-
-        resolved_config_id = llm_config_id
-        if resolved_config_id is None:
-            active_llm = self.repository.get_active_llm_config()
-            resolved_config_id = active_llm.id if active_llm is not None else None
-        resolved_language = (
-            coerce_resolved_output_language(output_language)
-            if output_language is not None
-            else resolve_app_output_language(self.repository)
-        )
-
-        job_repo = JobRepository(self.repository.session)
-        return job_repo.create_job(
-            kind=JobKind.OUTLINE_SNAPSHOT,
-            lane=JobLane.LLM,
-            project_id=session.project_id,
-            target_type=JobTargetType.CONVERSATION_SESSION.value,
-            target_id=session.id,
-            params={
-                "session_id": session.id,
-                "project_id": session.project_id,
-                "thread_id": session.thread_id,
-                "outline": outline,
-                "user_message": user_message,
-                "llm_config_id": resolved_config_id,
-                "output_language": resolved_language.value,
-            },
-            commit=True,
-        )
-
     @staticmethod
-    def _submit_snapshot_in_new_session(
+    def _save_ai_outline_in_new_session(
         session_factory: sessionmaker[Session],
         *,
-        thread_id: str,
-        outline: str,
-        user_message: str,
-        llm_config_id: int | None,
-        output_language: str | None = None,
-    ) -> BackgroundJob:
-        """使用独立短会话提交大纲快照 Job，并分离标量对象供上层序列化。"""
-
+        project_id: int,
+        session_id: int,
+        content: str,
+    ) -> OutlineVersion:
         with session_factory() as db_session:
-            service = OutlineService(ComicRepository(db_session))
-            job = service.submit_outline_snapshot(
-                thread_id=thread_id,
-                outline=outline,
-                user_message=user_message,
-                llm_config_id=llm_config_id,
-                output_language=output_language,
+            repo = ComicRepository(db_session)
+            version = repo.create_outline_version(
+                project_id=project_id,
+                session_id=session_id,
+                content=content,
+                source=EntitySource.AI,
             )
-            db_session.refresh(job)
-            db_session.expunge(job)
-            return job
+            db_session.refresh(version)
+            db_session.expunge(version)
+            return version
 
     @classmethod
     async def stream_chat(
@@ -225,37 +152,33 @@ class OutlineService:
         session_factory: sessionmaker[Session],
         chat_context: dict[str, Any],
         message: str,
-        runtime: JobRuntime | None = None,
     ) -> AsyncIterator[tuple[str, Any]]:
-        """执行逐 token 交互式大纲对话；若本轮更新了大纲则入队 outline_snapshot 后台 Job。"""
+        """逐 token 流式对话；若大纲更新则直接落库新版本，不自动修改角色基准表。"""
 
+        project_id = int(chat_context["project_id"])
+        session_id = int(chat_context["session_id"])
         thread_id = str(chat_context["thread_id"])
         current_outline = str(chat_context["current_outline"])
+        current_characters = list(chat_context.get("current_characters") or [])
         llm_config: LLMConfigInput = chat_context["llm_config"]
-        llm_config_id: int | None = chat_context.get("llm_config_id")
         output_language = coerce_resolved_output_language(chat_context.get("output_language"))
 
-        enqueued = False
+        saved = False
         pending_outline: str | None = None
         agent_ref: Any = None
 
-        async def _enqueue_snapshot(outline_text: str) -> BackgroundJob:
-            nonlocal enqueued
-            # sse_starlette 断连时会取消 anyio.CancelScope；必须用 shield 保护短会话落库与唤醒。
+        async def _persist_outline(outline_text: str) -> OutlineVersion:
+            nonlocal saved
             with anyio.CancelScope(shield=True):
-                job = await asyncio.to_thread(
-                    cls._submit_snapshot_in_new_session,
+                version = await asyncio.to_thread(
+                    cls._save_ai_outline_in_new_session,
                     session_factory,
-                    thread_id=thread_id,
-                    outline=outline_text,
-                    user_message=message,
-                    llm_config_id=llm_config_id,
-                    output_language=output_language.value,
+                    project_id=project_id,
+                    session_id=session_id,
+                    content=outline_text,
                 )
-                enqueued = True
-                if runtime is not None:
-                    runtime.wake_lane(JobLane.LLM)
-                return job
+                saved = True
+                return version
 
         try:
             async with OutlineAgent(
@@ -267,69 +190,269 @@ class OutlineService:
                     thread_id=thread_id,
                     user_message=message,
                     current_outline=current_outline,
+                    current_characters=current_characters,
                     output_language=output_language,
                 ):
                     yield ("token", {"text": token})
                 pending_outline = agent.consume_updated_outline()
 
-            snapshot_job: BackgroundJob | None = None
-            if pending_outline:
-                snapshot_job = await _enqueue_snapshot(pending_outline)
-                yield ("snapshot_job", snapshot_job)
+            saved_version: OutlineVersion | None = None
+            if pending_outline and pending_outline.strip():
+                saved_version = await _persist_outline(pending_outline.strip())
+                yield ("outline_saved", saved_version)
 
-            yield ("done", {"thread_id": thread_id, "snapshot_job": snapshot_job})
+            yield ("done", {"thread_id": thread_id, "outline": saved_version})
         finally:
-            # 若工具已产出新大纲而客户端在流结束前断开，仍要把快照 Job 落库并唤醒 llm 通道完成保存。
-            if not enqueued:
+            if not saved:
                 if pending_outline is None and agent_ref is not None:
                     pending_outline = agent_ref.consume_updated_outline()
-                if pending_outline:
+                if pending_outline and pending_outline.strip():
                     try:
-                        await _enqueue_snapshot(pending_outline)
-                    except Exception:  # noqa: BLE001 - 断连兜底异常只记日志，不覆盖调用方取消信号
+                        await _persist_outline(pending_outline.strip())
+                    except Exception:  # noqa: BLE001
                         logger.exception(
-                            "Failed to enqueue outline_snapshot job during stream cleanup thread_id=%s",
+                            "Failed to persist AI outline during stream cleanup thread_id=%s",
                             thread_id,
                         )
 
-    def save_outline_snapshot(self, *, thread_id: str, outline: str) -> OutlineVersion:
-        """把本轮对话生成的大纲快照保存为新的 active 版本。"""
+    # ------------------------------------------------------------------
+    # 大纲版本 CRUD / 人工编辑 / 激活 / 确认
+    # ------------------------------------------------------------------
 
-        session = self.repository.get_session_by_thread_id(thread_id)
-        if session is None:
-            raise ValueError(f"Session not found: {thread_id}")
-        if session.purpose != SessionPurpose.OUTLINE:
-            raise ValueError(f"Session is not an outline session: {thread_id}")
+    def list_outline_versions(self, *, project_id: int) -> list[OutlineVersion]:
+        self._get_project(project_id)
+        return self.repository.list_outline_versions(project_id)
 
-        return self.repository.create_outline_version(
-            session_id=session.id,
-            content=outline,
-        )
+    def get_current_outline(self, *, project_id: int) -> str:
+        active = self.repository.get_active_outline_version_for_project(project_id)
+        if active is not None:
+            return active.content
+        versions = self.repository.list_outline_versions(project_id)
+        return versions[0].content if versions else ""
 
-    def load_snapshot_extraction_inputs(
+    def create_manual_outline_version(
         self,
         *,
-        session_id: int,
-        llm_config_id: int | None = None,
+        project_id: int,
+        content: str,
+        confirm: bool = False,
+    ) -> OutlineVersion:
+        self._get_project(project_id)
+        cleaned = content.strip()
+        if not cleaned:
+            raise AppError("outline.empty", status_code=422)
+        version = self.repository.create_outline_version(
+            project_id=project_id,
+            content=cleaned,
+            source=EntitySource.MANUAL,
+        )
+        if confirm:
+            version = self.repository.confirm_outline_version(version.id)
+        return version
+
+    def update_outline_version(
+        self,
+        *,
+        outline_version_id: int,
+        content: str,
+        save_as_new: bool = False,
+    ) -> OutlineVersion:
+        """人工编辑大纲：已确认或已被剧本引用的版本自动生成新版本，未确认草稿支持原地保存。"""
+
+        version = self.repository.get_outline_version(outline_version_id)
+        if version is None:
+            raise AppError("outline.version_not_found", status_code=404)
+        cleaned = content.strip()
+        if not cleaned:
+            raise AppError("outline.empty", status_code=422)
+
+        must_fork = (
+            save_as_new
+            or version.confirmed_at is not None
+            or version.status != OutlineVersionStatus.ACTIVE
+            or self.repository.is_outline_version_referenced(version.id)
+        )
+        if must_fork:
+            return self.repository.create_outline_version(
+                project_id=version.project_id,
+                session_id=version.session_id,
+                content=cleaned,
+                source=EntitySource.MANUAL,
+            )
+        return self.repository.update_outline_version_content(
+            outline_version_id=version.id,
+            content=cleaned,
+            source=EntitySource.MANUAL,
+        )
+
+    def activate_outline_version(self, *, outline_version_id: int) -> OutlineVersion:
+        version = self.repository.get_outline_version(outline_version_id)
+        if version is None:
+            raise AppError("outline.version_not_found", status_code=404)
+        return self.repository.activate_outline_version(outline_version_id)
+
+    def confirm_outline_version(self, *, outline_version_id: int) -> OutlineVersion:
+        version = self.repository.get_outline_version(outline_version_id)
+        if version is None:
+            raise AppError("outline.version_not_found", status_code=404)
+        if not version.content.strip():
+            raise AppError("outline.empty", status_code=422)
+        if version.status != OutlineVersionStatus.ACTIVE:
+            self.repository.activate_outline_version(outline_version_id, commit=False)
+        return self.repository.confirm_outline_version(outline_version_id)
+
+    # ------------------------------------------------------------------
+    # 项目级角色基准 CRUD
+    # ------------------------------------------------------------------
+
+    def list_project_characters(
+        self, *, project_id: int, include_archived: bool = False
+    ) -> list[ProjectCharacter]:
+        self._get_project(project_id)
+        return self.repository.list_project_characters(
+            project_id, include_archived=include_archived
+        )
+
+    def create_project_character(
+        self,
+        *,
+        project_id: int,
+        name: str,
+        appearance: str,
+        character_key: str | None = None,
+        role: str = "",
+        background: str = "",
+        negative_constraints: str = "",
+        default_hairstyle: str = "",
+        default_clothing: str = "",
+        default_accessories: str = "",
+        default_color_palette: str = "",
+        visual_type: CharacterVisualType = CharacterVisualType.STYLIZED_HUMAN,
+    ) -> ProjectCharacter:
+        self._get_project(project_id)
+        cleaned_name = name.strip()
+        cleaned_appearance = appearance.strip()
+        if not cleaned_name or not cleaned_appearance:
+            raise AppError("outline.character_invalid", status_code=422)
+
+        resolved_key = self._resolve_new_character_key(
+            project_id=project_id,
+            requested_key=character_key,
+            name=cleaned_name,
+        )
+        return self.repository.create_project_character(
+            project_id=project_id,
+            character_key=resolved_key,
+            name=cleaned_name,
+            role=role.strip(),
+            background=background.strip(),
+            appearance=cleaned_appearance,
+            negative_constraints=negative_constraints.strip(),
+            default_hairstyle=default_hairstyle.strip(),
+            default_clothing=default_clothing.strip(),
+            default_accessories=default_accessories.strip(),
+            default_color_palette=default_color_palette.strip(),
+            visual_type=visual_type,
+            source=EntitySource.MANUAL,
+        )
+
+    def update_project_character(
+        self,
+        *,
+        character_id: int,
+        updates: dict[str, Any],
+    ) -> ProjectCharacter:
+        character = self.repository.get_project_character(character_id)
+        if character is None:
+            raise AppError("outline.character_not_found", status_code=404)
+
+        values: dict[str, Any] = {}
+        for field_name in CHARACTER_EDITABLE_FIELDS:
+            if field_name in updates and updates[field_name] is not None:
+                cleaned = str(updates[field_name]).strip()
+                if field_name in ("name", "appearance") and not cleaned:
+                    raise AppError("outline.character_invalid", status_code=422)
+                values[field_name] = cleaned
+        if "visual_type" in updates and updates["visual_type"] is not None:
+            values["visual_type"] = CharacterVisualType(updates["visual_type"])
+        if "status" in updates and updates["status"] is not None:
+            values["status"] = EntityLifecycleStatus(updates["status"])
+        if values:
+            values["source"] = EntitySource.MANUAL
+        return self.repository.update_project_character(character_id, values=values)
+
+    def delete_project_character(self, *, character_id: int) -> None:
+        character = self.repository.get_project_character(character_id)
+        if character is None:
+            raise AppError("outline.character_not_found", status_code=404)
+        if self.repository.is_project_character_referenced(character_id):
+            raise AppError("outline.character_in_use", status_code=409)
+        self.repository.delete_project_character(character_id)
+
+    # ------------------------------------------------------------------
+    # 显式大纲角色提取与 Diff 人工确认合并
+    # ------------------------------------------------------------------
+
+    def submit_character_extraction(
+        self,
+        *,
+        project_id: int,
+        outline_version_id: int | None = None,
+        output_language: AIOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
+    ) -> BackgroundJob:
+        """显式提交大纲角色提取后台 Job；不改动当前角色表，提取结果落入待审草案。"""
+
+        self._get_project(project_id)
+        if outline_version_id is not None:
+            version = self.repository.get_outline_version(outline_version_id)
+            if version is None or version.project_id != project_id:
+                raise AppError("outline.version_not_found", status_code=404)
+        else:
+            version = self.repository.get_active_outline_version_for_project(project_id)
+            if version is None:
+                raise AppError("outline.empty", status_code=400)
+        if not version.content.strip():
+            raise AppError("outline.empty", status_code=400)
+
+        active_key = make_character_extraction_active_key(project_id)
+        job_repo = JobRepository(self.repository.session)
+        if job_repo.get_active_job_by_key(active_key) is not None:
+            raise AppError("job.already_active", status_code=409)
+
+        # 校验 LLM 可用性并冻结非敏感配置 ID 与输出语言。
+        get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
+        active_llm = self.repository.get_active_llm_config()
+        resolved_language = resolve_app_output_language(
+            self.repository,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
+        return job_repo.create_job(
+            kind=JobKind.CHARACTER_EXTRACTION,
+            lane=JobLane.LLM,
+            project_id=project_id,
+            target_type=JobTargetType.COMIC_PROJECT.value,
+            target_id=project_id,
+            active_key=active_key,
+            params={
+                "project_id": project_id,
+                "outline_version_id": version.id,
+                "outline": version.content,
+                "llm_config_id": active_llm.id if active_llm is not None else None,
+                "output_language": resolved_language.value,
+            },
+            commit=True,
+        )
+
+    def load_extraction_inputs(
+        self, *, project_id: int, llm_config_id: int | None = None
     ) -> dict[str, Any]:
-        """在短会话内读取历史最近版本角色与模型配置快照，供后台快照提取使用。"""
-
-        session = self.repository.get_session(session_id)
-        if session is None:
-            raise AppError("session.not_found", status_code=404)
-        if session.purpose != SessionPurpose.OUTLINE:
-            raise AppError("outline.session_invalid", status_code=400)
-
-        previous_characters = []
-        versions = self.repository.list_outline_versions(session.id)
-        if versions:
-            # 最近版本没有角色也是合法结果，不能回退到更旧版本复活已移除的角色。
-            version = versions[-1]
-            previous_characters = [
-                self.outline_character_to_payload(character)
-                for character in self.repository.list_outline_characters(version.id)
-            ]
-
+        self._get_project(project_id)
+        existing_characters = [
+            self.character_to_payload(item)
+            for item in self.repository.list_project_characters(project_id)
+        ]
         llm_config: LLMConfigInput | None = None
         if llm_config_id is not None:
             config = self.repository.get_llm_config(int(llm_config_id))
@@ -341,134 +464,213 @@ class OutlineService:
                 thinking_enabled=False,
                 read_only=True,
             )
-
         return {
-            "session_id": session.id,
-            "project_id": session.project_id,
-            "thread_id": session.thread_id,
-            "previous_characters": previous_characters,
+            "project_id": project_id,
+            "existing_characters": existing_characters,
             "llm_config": llm_config,
         }
 
     @classmethod
-    async def extract_outline_characters(
+    async def extract_characters_from_outline(
         cls,
         *,
         outline: str,
-        previous_characters: list[dict[str, Any]],
-        user_message: str = "",
+        existing_characters: list[dict[str, Any]],
         llm_config: LLMConfigInput,
         output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
     ) -> list[dict[str, Any]]:
-        """在无数据库事务状态下执行角色分类提取与规范化；模型配置错误保持原错误类型。"""
-
-        # 模型配置错误仍由已有错误映射处理，不能伪装成角色分类失败。
         agent = OutlineCharacterAgent(
             llm_config=llm_config,
             output_language=output_language,
         )
         try:
-            characters = await agent.generate_characters(
+            raw_characters = await agent.generate_characters(
                 outline=outline,
-                previous_characters=previous_characters,
-                user_message=user_message,
+                previous_characters=existing_characters,
+                user_message="",
             )
             return [
-                cls._normalize_outline_character_payload(character)
-                for character in characters
+                cls._normalize_character_payload(item) for item in raw_characters
             ]
         except ValueError as exc:
             raise AppError("outline.characters_invalid", status_code=502) from exc
 
-    def persist_outline_snapshot(
+    def save_extraction_proposal(
         self,
         *,
-        session_id: int,
-        outline: str,
-        characters: list[dict[str, Any]],
-    ) -> OutlineVersion:
-        """在单事务内保存新的活动大纲版本及其角色基准设定。"""
-
-        session = self.repository.get_session(session_id)
-        if session is None:
-            raise AppError("session.not_found", status_code=404)
-        if session.purpose != SessionPurpose.OUTLINE:
-            raise AppError("outline.session_invalid", status_code=400)
-        return self.repository.create_outline_version(
-            session_id=session.id,
-            content=outline,
-            characters=characters,
+        project_id: int,
+        outline_version_id: int | None,
+        job_id: int | None,
+        extracted_characters: list[dict[str, Any]],
+        commit: bool = True,
+    ) -> CharacterExtractionProposal:
+        return self.repository.create_character_extraction_proposal(
+            project_id=project_id,
+            outline_version_id=outline_version_id,
+            job_id=job_id,
+            extracted_characters=extracted_characters,
+            commit=commit,
         )
 
-    async def generate_and_save_outline_snapshot(
+    def get_pending_extraction(
+        self, *, project_id: int
+    ) -> tuple[CharacterExtractionProposal | None, list[ProjectCharacter]]:
+        self._get_project(project_id)
+        proposal = self.repository.get_pending_character_extraction_proposal(project_id)
+        characters = self.repository.list_project_characters(project_id)
+        return proposal, characters
+
+    def get_extraction_proposal(
+        self, *, proposal_id: int
+    ) -> tuple[CharacterExtractionProposal, list[ProjectCharacter]]:
+        proposal = self.repository.get_character_extraction_proposal(proposal_id)
+        if proposal is None:
+            raise AppError("outline.extraction_not_found", status_code=404)
+        characters = self.repository.list_project_characters(proposal.project_id)
+        return proposal, characters
+
+    def apply_character_extraction(
         self,
         *,
-        thread_id: str,
-        outline: str,
-        user_message: str = "",
-        output_language: ResolvedOutputLanguage | str | None = None,
-    ) -> OutlineVersion:
-        """角色提取通过后才切换活动大纲，失败不留下空角色版本。"""
+        proposal_id: int,
+        upserts: list[dict[str, Any]],
+        archive_character_ids: list[int],
+    ) -> tuple[CharacterExtractionProposal, list[ProjectCharacter]]:
+        """单事务应用人工审阅并编辑后的角色 Diff 合并决策。"""
 
-        session = self.repository.get_session_by_thread_id(thread_id)
-        if session is None:
-            raise AppError("session.not_found", status_code=404)
-        if session.purpose != SessionPurpose.OUTLINE:
-            raise AppError("outline.session_invalid")
+        proposal = self.repository.get_character_extraction_proposal(proposal_id)
+        if proposal is None:
+            raise AppError("outline.extraction_not_found", status_code=404)
+        if proposal.status != CharacterExtractionProposalStatus.PENDING:
+            raise AppError("outline.extraction_state_invalid", status_code=409)
 
-        previous_characters = []
-        versions = self.repository.list_outline_versions(session.id)
-        if versions:
-            # 最近版本没有角色也是合法结果，不能回退到更旧版本复活已移除的角色。
-            version = versions[-1]
-            previous_characters = [
-                self.outline_character_to_payload(character)
-                for character in self.repository.list_outline_characters(version.id)
-            ]
+        project_id = proposal.project_id
+        seen_keys: set[str] = set()
+        for item in upserts:
+            normalized = self._normalize_character_payload(item)
+            key = normalized["character_key"]
+            if key in seen_keys:
+                raise AppError("outline.character_key_duplicate", status_code=422)
+            seen_keys.add(key)
 
-        llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
-        resolved_language = (
-            coerce_resolved_output_language(output_language)
-            if output_language is not None
-            else resolve_app_output_language(self.repository)
+            existing_id = item.get("existing_character_id")
+            target: ProjectCharacter | None = None
+            if existing_id is not None:
+                target = self.repository.get_project_character(int(existing_id))
+                if target is None or target.project_id != project_id:
+                    raise AppError("outline.character_not_found", status_code=404)
+            else:
+                target = self.repository.get_project_character_by_key(
+                    project_id=project_id, character_key=key
+                )
+
+            if target is not None:
+                update_values: dict[str, Any] = {
+                    field: normalized[field] for field in CHARACTER_EDITABLE_FIELDS
+                }
+                update_values["status"] = EntityLifecycleStatus.ACTIVE
+                if item.get("visual_type") is not None:
+                    update_values["visual_type"] = CharacterVisualType(
+                        item["visual_type"]
+                    )
+                self.repository.update_project_character(
+                    target.id, values=update_values, commit=False
+                )
+            else:
+                visual_type = (
+                    CharacterVisualType(item["visual_type"])
+                    if item.get("visual_type") is not None
+                    else CharacterVisualType.STYLIZED_HUMAN
+                )
+                self.repository.create_project_character(
+                    project_id=project_id,
+                    character_key=key,
+                    name=normalized["name"],
+                    role=normalized["role"],
+                    background=normalized["background"],
+                    appearance=normalized["appearance"],
+                    negative_constraints=normalized["negative_constraints"],
+                    default_hairstyle=normalized["default_hairstyle"],
+                    default_clothing=normalized["default_clothing"],
+                    default_accessories=normalized["default_accessories"],
+                    default_color_palette=normalized["default_color_palette"],
+                    visual_type=visual_type,
+                    source=EntitySource.AI,
+                    commit=False,
+                )
+
+        for char_id in set(archive_character_ids):
+            target = self.repository.get_project_character(int(char_id))
+            if target is None or target.project_id != project_id:
+                raise AppError("outline.character_not_found", status_code=404)
+            self.repository.update_project_character(
+                target.id,
+                values={"status": EntityLifecycleStatus.ARCHIVED},
+                commit=False,
+            )
+
+        self.repository.update_character_extraction_proposal_status(
+            proposal.id,
+            CharacterExtractionProposalStatus.APPLIED,
+            commit=False,
         )
-        normalized = await self.extract_outline_characters(
-            outline=outline,
-            previous_characters=previous_characters,
-            user_message=user_message,
-            llm_config=llm_config,
-            output_language=resolved_language,
+        self.repository.commit()
+        refreshed_proposal = self.repository.get_character_extraction_proposal(proposal.id)
+        characters = self.repository.list_project_characters(project_id)
+        return refreshed_proposal, characters  # type: ignore[return-value]
+
+    def discard_character_extraction(
+        self, *, proposal_id: int
+    ) -> tuple[CharacterExtractionProposal, list[ProjectCharacter]]:
+        proposal = self.repository.get_character_extraction_proposal(proposal_id)
+        if proposal is None:
+            raise AppError("outline.extraction_not_found", status_code=404)
+        if proposal.status != CharacterExtractionProposalStatus.PENDING:
+            raise AppError("outline.extraction_state_invalid", status_code=409)
+        updated = self.repository.update_character_extraction_proposal_status(
+            proposal.id,
+            CharacterExtractionProposalStatus.DISCARDED,
         )
+        characters = self.repository.list_project_characters(proposal.project_id)
+        return updated, characters
 
-        return self.repository.create_outline_version(
-            session_id=session.id,
-            content=outline,
-            characters=normalized,
-        )
-
-    def confirm_outline_version(self, *, outline_version_id: int) -> OutlineVersion:
-        """确认大纲版本及其角色基准设定。"""
-
-        outline_version = self.repository.get_outline_version(outline_version_id)
-        if outline_version is None:
-            raise ValueError(f"OutlineVersion not found: {outline_version_id}")
-        return self.repository.confirm_outline_version(outline_version_id)
+    # ------------------------------------------------------------------
+    # 辅助方法
+    # ------------------------------------------------------------------
 
     def _get_project(self, project_id: int) -> ComicProject:
-        """校验项目存在；大纲会话必须挂在已有项目下。"""
-
         project = self.repository.get_project(project_id)
         if project is None:
-            raise ValueError(f"ComicProject not found: {project_id}")
+            raise AppError("project.not_found", status_code=404)
         return project
 
-    @staticmethod
-    def outline_character_to_payload(character: OutlineCharacter) -> dict:
-        """把大纲角色基准设定转成 Agent/API 共用字典。"""
+    def _resolve_new_character_key(
+        self,
+        *,
+        project_id: int,
+        requested_key: str | None,
+        name: str,
+    ) -> str:
+        if requested_key and requested_key.strip():
+            key = requested_key.strip()
+            if self.repository.get_project_character_by_key(
+                project_id=project_id, character_key=key
+            ):
+                raise AppError("outline.character_key_exists", status_code=409)
+            return key
+        base = _KEY_CLEAN_RE.sub("_", name.lower()).strip("_")[:64] or "char"
+        candidate = base
+        while self.repository.get_project_character_by_key(
+            project_id=project_id, character_key=candidate
+        ):
+            candidate = f"{base}_{uuid4().hex[:6]}"
+        return candidate
 
+    @staticmethod
+    def character_to_payload(character: ProjectCharacter) -> dict[str, Any]:
         return {
             "id": character.id,
-            "outline_version_id": character.outline_version_id,
+            "project_id": character.project_id,
             "character_key": character.character_key,
             "name": character.name,
             "role": character.role,
@@ -479,25 +681,19 @@ class OutlineService:
             "default_clothing": character.default_clothing,
             "default_accessories": character.default_accessories,
             "default_color_palette": character.default_color_palette,
+            "visual_type": character.visual_type.value,
         }
 
     @staticmethod
-    def _normalize_outline_character_payload(raw_character: dict) -> dict:
-        """规范化大纲角色基准设定，避免空 key 或空名称进入数据库。"""
-
+    def _normalize_character_payload(raw_character: dict[str, Any]) -> dict[str, str]:
         payload = {
             "character_key": str(raw_character.get("character_key", "")).strip(),
-            "name": str(raw_character.get("name", "")).strip(),
-            "role": str(raw_character.get("role", "")).strip(),
-            "background": str(raw_character.get("background", "")).strip(),
-            "appearance": str(raw_character.get("appearance", "")).strip(),
-            "negative_constraints": str(raw_character.get("negative_constraints", "")).strip(),
-            "default_hairstyle": str(raw_character.get("default_hairstyle", "")).strip(),
-            "default_clothing": str(raw_character.get("default_clothing", "")).strip(),
-            "default_accessories": str(raw_character.get("default_accessories", "")).strip(),
-            "default_color_palette": str(raw_character.get("default_color_palette", "")).strip(),
+            **{
+                field: str(raw_character.get(field, "") or "").strip()
+                for field in CHARACTER_EDITABLE_FIELDS
+            },
         }
         for field_name in ("character_key", "name", "appearance"):
             if not payload[field_name]:
-                raise ValueError(f"outline character missing required field: {field_name}")
+                raise ValueError(f"character missing required field: {field_name}")
         return payload

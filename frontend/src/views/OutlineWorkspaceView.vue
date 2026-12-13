@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -8,19 +8,38 @@ import { useRoute, useRouter, type LocationQueryRaw, type RouteLocationRaw } fro
 import { ApiError, apiErrorMessage } from '@/api/errors'
 import type { BackgroundJob, JobStatus } from '@/api/jobs'
 import {
+  activateOutlineVersion,
+  applyCharacterExtraction,
   confirmOutlineVersion,
+  createOutlineVersion,
+  createProjectCharacter,
+  deleteProjectCharacter,
+  discardCharacterExtraction,
+  extractCharactersFromOutline,
+  getPendingCharacterExtraction,
+  listOutlineVersions,
+  listProjectCharacters,
   resolveOutlineSession,
   streamOutlineChat,
+  updateOutlineVersion,
+  updateProjectCharacter,
+  type ApplyCharacterExtractionPayload,
+  type CharacterExtractionProposal,
+  type CreateProjectCharacterPayload,
   type OutlineVersion,
+  type ProjectCharacter,
+  type UpdateProjectCharacterPayload,
 } from '@/api/outline'
 import type { Project } from '@/api/projects'
 import { listLLMConfigs, type AIOutputLanguageOverride } from '@/api/settings'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
+import CharacterExtractionDiffDrawer from '@/components/outline/CharacterExtractionDiffDrawer.vue'
 import ConversationPanel, {
   type ConversationMessage,
 } from '@/components/outline/ConversationPanel.vue'
-import OutlinePanel, { type OutlineVersionItem } from '@/components/outline/OutlinePanel.vue'
+import OutlinePanel from '@/components/outline/OutlinePanel.vue'
+import ProjectCharacterDialog from '@/components/outline/ProjectCharacterDialog.vue'
 import {
   buildOutlineStageItems,
   isActiveLlmConfigReady,
@@ -32,10 +51,10 @@ import StageStatusStrip from '@/components/workspace/StageStatusStrip.vue'
 import WorkspaceContextBar from '@/components/workspace/WorkspaceContextBar.vue'
 import { useJob } from '@/composables/useJob'
 import {
-  createOutlineSnapshotRunState,
-  reduceOutlineSnapshotEvent,
-  type OutlineSnapshotRunState,
-} from '@/runs/outlineSnapshot'
+  createCharacterExtractionRunState,
+  reduceCharacterExtractionEvent,
+  type CharacterExtractionRunState,
+} from '@/runs/characterExtraction'
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
@@ -52,15 +71,25 @@ const { selectedProjectId, projects, loadingProjects } = storeToRefs(projectCont
 const loading = ref(false)
 const streaming = ref(false)
 const confirming = ref(false)
+const savingOutline = ref(false)
+const activatingVersionId = ref<number | null>(null)
+const savingCharacter = ref(false)
+const applyingProposal = ref(false)
+const discardingProposal = ref(false)
+const pausingExtraction = ref(false)
 const outputLanguage = ref<AIOutputLanguageOverride>(null)
-const pausingSnapshot = ref(false)
 const llmConfigMissing = ref(false)
 const projectManagerVisible = ref(false)
-const dismissedSnapshotJobId = ref<number | null>(null)
-const sessionId = ref<number | null>(null)
+const characterDialogVisible = ref(false)
+const editingCharacter = ref<ProjectCharacter | null>(null)
+const diffDrawerVisible = ref(false)
+const dismissedExtractionJobId = ref<number | null>(null)
+
 const threadId = ref('')
 const messages = ref<ConversationMessage[]>([])
-const versions = ref<OutlineVersionItem[]>([])
+const versions = ref<OutlineVersion[]>([])
+const characters = ref<ProjectCharacter[]>([])
+const pendingExtraction = ref<CharacterExtractionProposal | null>(null)
 const messageId = ref(1)
 const activeOutlineTab = ref<OutlinePanelTab>(parseOutlineTab(route.query.tab))
 const mobilePane = ref<'chat' | 'outline'>(activeOutlineTab.value === 'outline' ? 'chat' : 'outline')
@@ -75,13 +104,14 @@ const routeProjectId = computed(() => {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null
 })
 
-const currentOutline = computed(() => versions.value[0]?.outline ?? '')
-const currentOutlineVersion = computed(() => versions.value[0] ?? null)
-const currentCharacterCount = computed(() => currentOutlineVersion.value?.characters.length ?? 0)
-const isOutlineConfirmed = computed(() => Boolean(currentOutlineVersion.value?.confirmed_at))
-const hasWorkspaceContent = computed(
-  () => messages.value.length > 0 || currentOutline.value.trim().length > 0,
+const currentOutlineVersion = computed(
+  () => versions.value.find((v) => v.status === 'active') ?? versions.value[0] ?? null,
 )
+const currentOutline = computed(() => currentOutlineVersion.value?.outline ?? '')
+const activeCharacterCount = computed(
+  () => characters.value.filter((item) => item.status !== 'archived').length,
+)
+const isOutlineConfirmed = computed(() => Boolean(currentOutlineVersion.value?.confirmed_at))
 
 const scriptsHandoffLocation = computed<RouteLocationRaw | null>(() => {
   if (!isOutlineConfirmed.value || selectedProjectId.value === null || !currentOutlineVersion.value) {
@@ -109,61 +139,48 @@ const contextStatusTag = computed<{
   return { type: 'warning', label: t('outline.context.statusPending') }
 })
 
-const toOutlineVersionItem = (version: OutlineVersion): OutlineVersionItem => ({
-  version_id: version.version_id,
-  version_no: version.version_no,
-  outline: version.outline,
-  status: version.status,
-  created_at: version.created_at,
-  confirmed_at: version.confirmed_at,
-  characters: version.characters,
-})
-
-const appendVersion = (version: OutlineVersion) => {
-  const nextVersion = toOutlineVersionItem(version)
-  versions.value = [
-    nextVersion,
-    ...versions.value
-      .filter((item) => item.version_id !== nextVersion.version_id)
-      .map((item) => ({
-        ...item,
-        status: 'archived',
-      })),
-  ].slice(0, 5)
+const refreshVersionsAndCharacters = async (projectId: number) => {
+  const [nextVersions, nextCharacters, nextPending] = await Promise.all([
+    listOutlineVersions(projectId),
+    listProjectCharacters(projectId, { includeArchived: true }),
+    getPendingCharacterExtraction(projectId),
+  ])
+  if (projectId !== selectedProjectId.value) return
+  versions.value = nextVersions
+  characters.value = nextCharacters
+  pendingExtraction.value = nextPending
 }
 
-const refreshOutlineVersions = async (projectId: number, expectedSessionId: number) => {
-  try {
-    const session = await resolveOutlineSession(projectId)
-    if (projectId !== selectedProjectId.value || sessionId.value !== expectedSessionId) return
-    versions.value = session.outline_versions.map(toOutlineVersionItem)
-  } catch {
-    // 版本补拉失败不影响当前对话内容；用户刷新或再次进入会重新同步。
-  }
-}
-
-const snapshotJob = useJob<OutlineSnapshotRunState>('conversation_session', sessionId, {
-  reducer: reduceOutlineSnapshotEvent,
-  initialState: () => createOutlineSnapshotRunState(sessionId.value, selectedProjectId.value),
+const extractionJob = useJob<CharacterExtractionRunState>('comic_project', selectedProjectId, {
+  kind: 'character_extraction',
+  reducer: reduceCharacterExtractionEvent,
+  initialState: () => createCharacterExtractionRunState(selectedProjectId.value),
   autoDiscover: true,
   discoverActiveOnly: true,
-  enabled: () => sessionId.value !== null,
+  enabled: () => selectedProjectId.value !== null,
   onEvent: (event, currentJob) => {
     if (currentJob && currentJob.project_id !== null && currentJob.project_id !== selectedProjectId.value) {
       return
     }
-    if (event.type === 'progress' && event.data.kind === 'outline_saved' && event.data.outline) {
-      appendVersion(event.data.outline as OutlineVersion)
+    if (event.type === 'progress' && event.data.kind === 'extraction_ready' && event.data.proposal) {
+      pendingExtraction.value = event.data.proposal as CharacterExtractionProposal
     }
   },
-  onDone: (job, runState) => {
+  onDone: async (job, runState) => {
     if (job.project_id !== null && job.project_id !== selectedProjectId.value) return
     if (job.status === 'succeeded') {
-      if (runState.savedOutline) {
-        appendVersion(runState.savedOutline)
-      } else if (selectedProjectId.value !== null && sessionId.value !== null) {
-        void refreshOutlineVersions(selectedProjectId.value, sessionId.value)
+      if (runState.proposal) {
+        pendingExtraction.value = runState.proposal
+      } else if (selectedProjectId.value !== null) {
+        pendingExtraction.value = await getPendingCharacterExtraction(selectedProjectId.value).catch(
+          () => pendingExtraction.value,
+        )
       }
+      if (pendingExtraction.value) {
+        activeOutlineTab.value = 'characters'
+        diffDrawerVisible.value = true
+      }
+      ElMessage.success(t('outline.extraction.readySuccess'))
       return
     }
     if (job.status === 'failed' || (job.status === 'suspended' && job.error_code)) {
@@ -174,69 +191,44 @@ const snapshotJob = useJob<OutlineSnapshotRunState>('conversation_session', sess
             payload: { code: job.error_code, params: job.error_params },
           }),
           t,
-          t('outline.errors.stream'),
+          t('outline.extraction.failed'),
         ),
       )
     }
   },
 })
 
-const snapshotSaving = computed(() => snapshotJob.isActive.value)
-const currentSnapshotJob = computed<BackgroundJob | null>(() => snapshotJob.job?.value ?? null)
-const currentSnapshotRunState = computed<OutlineSnapshotRunState | null>(
-  () => snapshotJob.state?.value ?? null,
+const extracting = computed(() => extractionJob.isActive.value)
+const currentExtractionJob = computed<BackgroundJob | null>(() => extractionJob.job?.value ?? null)
+const currentExtractionRunState = computed<CharacterExtractionRunState | null>(
+  () => extractionJob.state?.value ?? null,
 )
-const snapshotBannerStatus = computed<JobStatus | null>(() => {
-  const status = snapshotJob.status?.value ?? currentSnapshotJob.value?.status ?? null
+const extractionBannerStatus = computed<JobStatus | null>(() => {
+  const status = extractionJob.status?.value ?? currentExtractionJob.value?.status ?? null
   if (status) return status
-  return snapshotSaving.value ? 'running' : null
+  return extracting.value ? 'running' : null
 })
-const showSnapshotBanner = computed(() => {
-  if (snapshotSaving.value) return true
-  const job = currentSnapshotJob.value
+const showExtractionBanner = computed(() => {
+  if (extracting.value) return true
+  const job = currentExtractionJob.value
   if (!job) return false
-  if (dismissedSnapshotJobId.value === job.id) return false
+  if (dismissedExtractionJobId.value === job.id) return false
   return job.status === 'failed' || job.status === 'suspended'
 })
-const snapshotBannerTitle = computed(() => {
-  if (snapshotBannerStatus.value === 'failed') return t('outline.snapshot.failed')
-  if (snapshotBannerStatus.value === 'suspended') return t('outline.snapshot.paused')
-  return t('outline.snapshot.savingLabel')
-})
-const snapshotBannerSummary = computed<string | null>(() => {
-  if (!snapshotSaving.value) return null
-  if (currentSnapshotRunState.value?.phase === 'extracting_characters') {
-    return t('outline.snapshot.extractingCharacters')
-  }
-  return t('outline.snapshot.saving')
-})
-const snapshotBannerErrorCode = computed(
-  () => currentSnapshotJob.value?.error_code ?? currentSnapshotRunState.value?.errorCode ?? null,
-)
-const snapshotBannerErrorParams = computed(
-  () => currentSnapshotJob.value?.error_params ?? currentSnapshotRunState.value?.errorParams ?? null,
-)
 
-const isDisabled = computed(
-  () =>
-    loading.value ||
-    selectedProjectId.value === null ||
-    !threadId.value ||
-    snapshotSaving.value ||
-    llmConfigMissing.value,
+const isChatDisabled = computed(
+  () => loading.value || selectedProjectId.value === null || !threadId.value || llmConfigMissing.value,
 )
 
 const confirmCurrentOutline = async () => {
   const projectId = selectedProjectId.value
-  const currentVersion = versions.value[0]
-  if (!currentVersion || confirming.value) {
-    return
-  }
+  const currentVersion = currentOutlineVersion.value
+  if (!currentVersion || confirming.value) return
   confirming.value = true
   try {
-    const confirmed = await confirmOutlineVersion(currentVersion.version_id)
-    if (projectId !== selectedProjectId.value) return
-    appendVersion(confirmed)
+    await confirmOutlineVersion(currentVersion.version_id)
+    if (projectId !== selectedProjectId.value || projectId === null) return
+    versions.value = await listOutlineVersions(projectId)
     ElMessage.success(t('outline.panel.confirmSuccess'))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('outline.errors.confirm')))
@@ -245,10 +237,202 @@ const confirmCurrentOutline = async () => {
   }
 }
 
+const handleSaveOutline = async (payload: { content: string; saveAsNew: boolean }) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || savingOutline.value) return
+  savingOutline.value = true
+  try {
+    if (!currentOutlineVersion.value) {
+      await createOutlineVersion(projectId, { content: payload.content })
+    } else {
+      await updateOutlineVersion(currentOutlineVersion.value.version_id, {
+        content: payload.content,
+        save_as_new: payload.saveAsNew,
+      })
+    }
+    if (projectId !== selectedProjectId.value) return
+    versions.value = await listOutlineVersions(projectId)
+    ElMessage.success(t('outline.panel.saveSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.errors.save')))
+  } finally {
+    savingOutline.value = false
+  }
+}
+
+const handleActivateVersion = async (versionId: number) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || activatingVersionId.value !== null) return
+  activatingVersionId.value = versionId
+  try {
+    await activateOutlineVersion(versionId)
+    if (projectId !== selectedProjectId.value) return
+    versions.value = await listOutlineVersions(projectId)
+    ElMessage.success(t('outline.panel.restoreSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.errors.restore')))
+  } finally {
+    activatingVersionId.value = null
+  }
+}
+
+const handleTriggerExtraction = async () => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || extracting.value) return
+  try {
+    const { job } = await extractCharactersFromOutline(projectId, {
+      outline_version_id: currentOutlineVersion.value?.version_id ?? null,
+      output_language: outputLanguage.value,
+    })
+    dismissedExtractionJobId.value = null
+    jobsStore.upsertJob(job)
+    activityCenter.upsertActivity({
+      id: `character-extraction-${job.target_id}`,
+      kind: 'characterExtraction',
+      label: t('outline.extraction.activityLabel'),
+      status: normalizeActivityStatus(job.status),
+      progress: null,
+      route: `/outline?project_id=${projectId}&tab=characters`,
+      projectId,
+      jobId: job.id,
+    })
+    extractionJob.attach(job)
+    ElMessage.info(t('outline.extraction.started'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.extraction.failed')))
+  }
+}
+
+const pauseExtraction = async () => {
+  if (pausingExtraction.value) return
+  pausingExtraction.value = true
+  try {
+    await extractionJob.suspend()
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.extraction.failed')))
+  } finally {
+    pausingExtraction.value = false
+  }
+}
+
+const openCreateCharacter = () => {
+  editingCharacter.value = null
+  characterDialogVisible.value = true
+}
+
+const openEditCharacter = (character: ProjectCharacter) => {
+  editingCharacter.value = character
+  characterDialogVisible.value = true
+}
+
+const handleCreateCharacter = async (payload: CreateProjectCharacterPayload) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || savingCharacter.value) return
+  savingCharacter.value = true
+  try {
+    await createProjectCharacter(projectId, payload)
+    characterDialogVisible.value = false
+    await refreshVersionsAndCharacters(projectId)
+    ElMessage.success(t('outline.characters.saveSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.characters.saveError')))
+  } finally {
+    savingCharacter.value = false
+  }
+}
+
+const handleUpdateCharacter = async (
+  characterId: number,
+  payload: UpdateProjectCharacterPayload,
+) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || savingCharacter.value) return
+  savingCharacter.value = true
+  try {
+    await updateProjectCharacter(characterId, payload)
+    characterDialogVisible.value = false
+    await refreshVersionsAndCharacters(projectId)
+    ElMessage.success(t('outline.characters.saveSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.characters.saveError')))
+  } finally {
+    savingCharacter.value = false
+  }
+}
+
+const handleToggleCharacterStatus = async (character: ProjectCharacter) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null) return
+  const nextStatus = character.status === 'archived' ? 'active' : 'archived'
+  try {
+    await updateProjectCharacter(character.id, { status: nextStatus })
+    await refreshVersionsAndCharacters(projectId)
+    ElMessage.success(t('outline.characters.saveSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.characters.saveError')))
+  }
+}
+
+const handleDeleteCharacter = async (character: ProjectCharacter) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null) return
+  try {
+    await ElMessageBox.confirm(
+      t('outline.characters.deleteConfirm', { name: character.name }),
+      t('outline.characters.deleteTitle'),
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await deleteProjectCharacter(character.id)
+    await refreshVersionsAndCharacters(projectId)
+    ElMessage.success(t('outline.characters.deleteSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.characters.deleteError')))
+  }
+}
+
+const handleApplyProposal = async (
+  proposalId: number,
+  payload: ApplyCharacterExtractionPayload,
+) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || applyingProposal.value) return
+  applyingProposal.value = true
+  try {
+    await applyCharacterExtraction(proposalId, payload)
+    diffDrawerVisible.value = false
+    await refreshVersionsAndCharacters(projectId)
+    ElMessage.success(t('outline.extraction.applySuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.extraction.applyError')))
+  } finally {
+    applyingProposal.value = false
+  }
+}
+
+const handleDiscardProposal = async (proposalId: number) => {
+  const projectId = selectedProjectId.value
+  if (projectId === null || discardingProposal.value) return
+  discardingProposal.value = true
+  try {
+    await discardCharacterExtraction(proposalId)
+    diffDrawerVisible.value = false
+    pendingExtraction.value = null
+    ElMessage.info(t('outline.extraction.discardSuccess'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('outline.extraction.discardError')))
+  } finally {
+    discardingProposal.value = false
+  }
+}
+
 const outlineStageItems = computed(() =>
   buildOutlineStageItems({
     hasOutline: Boolean(currentOutline.value),
-    characterCount: currentCharacterCount.value,
+    characterCount: activeCharacterCount.value,
     isConfirmed: isOutlineConfirmed.value,
     confirming: confirming.value,
     onConfirm: () => {
@@ -262,7 +446,6 @@ const updateMessage = (
   targetMessageId: number,
   update: (message: ConversationMessage) => ConversationMessage,
 ) => {
-  // token 流式到达时必须更新响应式数组里的对象，避免外部原始对象变更不触发渲染。
   messages.value = messages.value.map((message) =>
     message.id === targetMessageId ? update(message) : message,
   )
@@ -286,17 +469,14 @@ const abortActiveChat = (markCancelled = false) => {
   }
 }
 
-const cancelActiveChat = () => {
-  abortActiveChat(true)
-}
-
 const resetSessionState = () => {
   abortActiveChat(false)
-  dismissedSnapshotJobId.value = null
-  sessionId.value = null
+  dismissedExtractionJobId.value = null
   threadId.value = ''
   messages.value = []
   versions.value = []
+  characters.value = []
+  pendingExtraction.value = null
 }
 
 const setOutlineTab = (nextTab: OutlinePanelTab) => {
@@ -313,7 +493,6 @@ const checkLlmConfig = async () => {
     const result = await listLLMConfigs()
     llmConfigMissing.value = !isActiveLlmConfigReady(result)
   } catch {
-    // 读取 LLM 配置列表失败时不阻断既有会话操作。
     llmConfigMissing.value = false
   }
 }
@@ -321,18 +500,22 @@ const checkLlmConfig = async () => {
 const loadOutlineSession = async () => {
   const projectId = selectedProjectId.value
   const token = ++sessionLoadToken
-  if (selectedProjectId.value === null) {
+  if (projectId === null) {
     resetSessionState()
     return
   }
 
   loading.value = true
   try {
-    const session = await resolveOutlineSession(projectId!)
+    const [session, allCharacters] = await Promise.all([
+      resolveOutlineSession(projectId),
+      listProjectCharacters(projectId, { includeArchived: true }).catch(() => null),
+    ])
     if (token !== sessionLoadToken || projectId !== selectedProjectId.value) return
-    sessionId.value = session.session_id
     threadId.value = session.thread_id
-    versions.value = session.outline_versions.map(toOutlineVersionItem)
+    versions.value = session.outline_versions
+    characters.value = allCharacters ?? session.characters
+    pendingExtraction.value = session.pending_extraction
     messages.value = session.messages.map((message) => ({
       id: messageId.value++,
       role: message.role,
@@ -365,51 +548,8 @@ const handleProjectSelected = async (projectId: number) => {
   await router.replace({ query: { project_id: String(projectId) } })
 }
 
-const pauseOutlineSnapshot = async () => {
-  if (pausingSnapshot.value) return
-  pausingSnapshot.value = true
-  try {
-    await snapshotJob.suspend()
-  } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('outline.errors.stream')))
-  } finally {
-    pausingSnapshot.value = false
-  }
-}
-
-const dismissSnapshotBanner = () => {
-  if (currentSnapshotJob.value) {
-    dismissedSnapshotJobId.value = currentSnapshotJob.value.id
-  }
-}
-
-const attachSnapshotJob = (
-  job: BackgroundJob,
-  projectId: number | null,
-  isCurrent: () => boolean,
-) => {
-  dismissedSnapshotJobId.value = null
-  jobsStore.upsertJob(job)
-  activityCenter.upsertActivity({
-    id: `outline-snapshot-${job.target_id}`,
-    kind: 'outlineSnapshot',
-    label: t('outline.snapshot.savingLabel'),
-    status: normalizeActivityStatus(job.status),
-    progress: null,
-    route: `/outline?project_id=${projectId ?? ''}&session_id=${job.target_id}`,
-    projectId,
-    jobId: job.id,
-    sessionId: job.target_id,
-  })
-  if (isCurrent()) {
-    snapshotJob.attach(job)
-  }
-}
-
 const sendMessage = async (content: string) => {
-  if (!threadId.value || streaming.value || snapshotSaving.value || llmConfigMissing.value) {
-    return
-  }
+  if (!threadId.value || streaming.value || llmConfigMissing.value) return
 
   const userMessage: ConversationMessage = {
     id: messageId.value++,
@@ -434,12 +574,16 @@ const sendMessage = async (content: string) => {
   chatAbortController = controller
   streamingAgentMessageId = agentMessageId
   streaming.value = true
-  let attachedSnapshotJobId: number | null = null
-  const ensureSnapshotJobAttached = (job: BackgroundJob) => {
-    if (attachedSnapshotJobId === job.id) return
-    attachedSnapshotJobId = job.id
-    attachSnapshotJob(job, projectId, isCurrentConversation)
+
+  const mergeSavedVersion = (saved: OutlineVersion) => {
+    versions.value = [
+      saved,
+      ...versions.value
+        .filter((item) => item.version_id !== saved.version_id)
+        .map((item) => ({ ...item, status: 'archived' })),
+    ]
   }
+
   try {
     await streamOutlineChat({
       threadId: conversationThread,
@@ -453,18 +597,13 @@ const sendMessage = async (content: string) => {
           content: message.content + text,
         }))
       },
-      onOutline: (outline) => {
+      onOutlineSaved: (saved) => {
         if (!isCurrentConversation()) return
-        appendVersion(outline)
+        mergeSavedVersion(saved)
       },
-      onSnapshotJob: (job) => {
-        ensureSnapshotJobAttached(job)
-      },
-      onDone: (_doneThreadId, doneSnapshotJob) => {
-        if (doneSnapshotJob) {
-          ensureSnapshotJobAttached(doneSnapshotJob)
-        }
+      onDone: (_doneThreadId, saved) => {
         if (!isCurrentConversation()) return
+        if (saved) mergeSavedVersion(saved)
         updateMessage(agentMessageId, (message) => ({
           ...message,
           streaming: false,
@@ -528,23 +667,16 @@ watch(
 )
 
 watch(selectedProjectId, (nextProjectId, previousProjectId) => {
-  if (nextProjectId === previousProjectId) {
-    return
-  }
+  if (nextProjectId === previousProjectId) return
   resetSessionState()
   const isProjectSwitch = previousProjectId !== null
   if (isProjectSwitch) {
-    // 切换项目后右栏自动重置回「当前大纲」，并清理旧项目的 ?tab= 查询参数。
     activeOutlineTab.value = 'outline'
     mobilePane.value = 'chat'
   }
-  if (nextProjectId === null) {
-    return
-  }
+  if (nextProjectId === null) return
   const nextQuery: LocationQueryRaw = { ...route.query, project_id: String(nextProjectId) }
-  if (isProjectSwitch) {
-    delete nextQuery.tab
-  }
+  if (isProjectSwitch) delete nextQuery.tab
   if (routeProjectId.value !== nextProjectId || (isProjectSwitch && route.query.tab !== undefined)) {
     void router.replace({ query: nextQuery })
   }
@@ -552,9 +684,7 @@ watch(selectedProjectId, (nextProjectId, previousProjectId) => {
 })
 
 watch(routeProjectId, (nextProjectId) => {
-  if (nextProjectId === selectedProjectId.value) {
-    return
-  }
+  if (nextProjectId === selectedProjectId.value) return
   const matchedProject = projects.value.find((project) => project.id === nextProjectId)
   if (matchedProject !== undefined) {
     selectedProjectId.value = matchedProject.id
@@ -581,43 +711,37 @@ watch(routeProjectId, (nextProjectId) => {
         <el-tag :type="contextStatusTag.type" effect="plain" size="small">
           {{ contextStatusTag.label }}
         </el-tag>
-        <span v-if="currentCharacterCount > 0" class="outline-context__meta tabular">
-          {{ t('outline.readiness.characterCount', { count: currentCharacterCount }, currentCharacterCount) }}
+        <span v-if="activeCharacterCount > 0" class="outline-context__meta tabular">
+          {{ t('outline.readiness.characterCount', { count: activeCharacterCount }, activeCharacterCount) }}
         </span>
       </WorkspaceContextBar>
 
-      <StageStatusStrip
-        class="outline-page__strip"
-        :items="outlineStageItems"
-      />
+      <StageStatusStrip class="outline-page__strip" :items="outlineStageItems" />
 
       <JobInlineBanner
-        v-if="showSnapshotBanner && snapshotBannerStatus"
+        v-if="showExtractionBanner && extractionBannerStatus"
         class="outline-page__banner"
-        :status="snapshotBannerStatus"
-        :title="snapshotBannerTitle"
-        :summary="snapshotBannerSummary"
+        :status="extractionBannerStatus"
+        :title="t('outline.extraction.bannerTitle')"
+        :summary="extracting ? t('outline.extraction.runningSummary') : null"
         lane="llm"
-        :show-progress="snapshotSaving"
+        :show-progress="extracting"
         :show-percentage="false"
-        :locked="snapshotSaving"
-        :read-only-lock-note="t('outline.snapshot.lockNote')"
-        :error-code="snapshotBannerErrorCode"
-        :error-params="snapshotBannerErrorParams"
-        :can-pause="snapshotSaving"
-        :pausing="pausingSnapshot"
-        :cancel-requested="Boolean(currentSnapshotJob?.cancel_requested)"
-        :pause-label="t('outline.snapshot.pause')"
-        :dismissible="!snapshotSaving"
-        @pause="pauseOutlineSnapshot"
-        @dismiss="dismissSnapshotBanner"
+        :error-code="currentExtractionJob?.error_code ?? currentExtractionRunState?.errorCode ?? null"
+        :error-params="currentExtractionJob?.error_params ?? currentExtractionRunState?.errorParams ?? null"
+        :can-pause="extracting"
+        :pausing="pausingExtraction"
+        :cancel-requested="Boolean(currentExtractionJob?.cancel_requested)"
+        :dismissible="!extracting"
+        @pause="pauseExtraction"
+        @dismiss="currentExtractionJob && (dismissedExtractionJobId = currentExtractionJob.id)"
       />
 
       <EmptyGuidance
         v-if="llmConfigMissing"
         class="outline-page__llm-guidance"
         kind="missing-llm"
-        :compact="hasWorkspaceContent"
+        compact
       />
     </template>
 
@@ -638,7 +762,7 @@ watch(routeProjectId, (nextProjectId) => {
       @action="projectManagerVisible = true"
     />
 
-    <template v-else-if="!llmConfigMissing || hasWorkspaceContent">
+    <template v-else>
       <div
         class="outline-mobile-tabs sheet"
         role="tablist"
@@ -670,10 +794,7 @@ watch(routeProjectId, (nextProjectId) => {
         </button>
       </div>
 
-      <div
-        class="outline-workspace"
-        :class="`outline-workspace--pane-${mobilePane}`"
-      >
+      <div class="outline-workspace" :class="`outline-workspace--pane-${mobilePane}`">
         <div class="outline-workspace__chat-col">
           <ConversationPanel
             v-model:output-language="outputLanguage"
@@ -681,24 +802,55 @@ watch(routeProjectId, (nextProjectId) => {
             :thread-id="threadId"
             :loading="loading"
             :streaming="streaming"
-            :disabled="isDisabled"
+            :disabled="isChatDisabled"
             @send="sendMessage"
-            @cancel="cancelActiveChat"
+            @cancel="abortActiveChat(true)"
           />
         </div>
         <div class="outline-workspace__outline-col">
           <OutlinePanel
             :outline="currentOutline"
             :versions="versions"
+            :characters="characters"
+            :pending-extraction="pendingExtraction"
             :loading="loading"
             :confirming="confirming"
+            :saving-outline="savingOutline"
+            :extracting="extracting"
+            :activating-version-id="activatingVersionId"
             :active-tab="activeOutlineTab"
+            :llm-config-missing="llmConfigMissing"
             @update:active-tab="setOutlineTab"
             @confirm="confirmCurrentOutline"
+            @save-outline="handleSaveOutline"
+            @activate-version="handleActivateVersion"
+            @extract-characters="handleTriggerExtraction"
+            @open-extraction-diff="diffDrawerVisible = true"
+            @create-character="openCreateCharacter"
+            @edit-character="openEditCharacter"
+            @toggle-character-status="handleToggleCharacterStatus"
+            @delete-character="handleDeleteCharacter"
           />
         </div>
       </div>
     </template>
+
+    <ProjectCharacterDialog
+      v-model="characterDialogVisible"
+      :character="editingCharacter"
+      :saving="savingCharacter"
+      @create="handleCreateCharacter"
+      @update="handleUpdateCharacter"
+    />
+
+    <CharacterExtractionDiffDrawer
+      v-model="diffDrawerVisible"
+      :proposal="pendingExtraction"
+      :applying="applyingProposal"
+      :discarding="discardingProposal"
+      @apply="handleApplyProposal"
+      @discard="handleDiscardProposal"
+    />
 
     <ProjectManagerDialog
       v-model="projectManagerVisible"
@@ -709,7 +861,6 @@ watch(routeProjectId, (nextProjectId) => {
 </template>
 
 <style scoped>
-/* 纯 CSS 锁高工作台：常态占据顶栏下剩余视口、双栏各自内部滚动；顶部横幅叠加时保留最低可用高度不压塌聊天区。 */
 .outline-page {
   display: flex;
   flex-direction: column;
@@ -760,11 +911,6 @@ watch(routeProjectId, (nextProjectId) => {
   cursor: pointer;
 }
 
-.outline-mobile-tabs__btn:hover {
-  background: var(--c-surface-subtle);
-  color: var(--c-ink-primary);
-}
-
 .outline-mobile-tabs__btn.is-active {
   border-color: var(--c-accent-border);
   background: var(--c-accent-soft);
@@ -774,7 +920,7 @@ watch(routeProjectId, (nextProjectId) => {
 
 .outline-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 52fr) minmax(0, 48fr);
+  grid-template-columns: minmax(0, 48fr) minmax(0, 52fr);
   gap: 16px;
   flex: 1 1 0;
   min-height: 460px;
@@ -787,7 +933,6 @@ watch(routeProjectId, (nextProjectId) => {
   min-height: 0;
 }
 
-/* 子面板以绝对定位贴满网格单元格，避免长对话或长大纲撑破锁高视口，同时保留 min-height 兜底。 */
 .outline-workspace__chat-col > :deep(*),
 .outline-workspace__outline-col > :deep(*) {
   position: absolute;
@@ -798,40 +943,18 @@ watch(routeProjectId, (nextProjectId) => {
   margin-top: 8px;
 }
 
-.outline-workspace__loading {
-  flex: 1;
-  min-height: 420px;
-  padding: 28px;
-}
-
 @media (max-width: 1023.98px) {
-  .outline-page {
-    min-height: calc(100dvh - var(--topbar-height) - 32px);
-  }
-
   .outline-mobile-tabs {
     display: flex;
   }
 
   .outline-workspace {
     grid-template-columns: minmax(0, 1fr);
-    min-height: 440px;
   }
 
   .outline-workspace--pane-chat .outline-workspace__outline-col,
   .outline-workspace--pane-outline .outline-workspace__chat-col {
     display: none;
-  }
-}
-
-@media (max-width: 767.98px) {
-  .outline-page {
-    min-height: calc(100dvh - var(--topbar-height) - 24px);
-    gap: 10px;
-  }
-
-  .outline-workspace {
-    min-height: 400px;
   }
 }
 </style>

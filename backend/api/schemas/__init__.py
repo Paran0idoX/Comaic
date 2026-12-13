@@ -2,11 +2,11 @@
 
 from backend.api.schemas.outline import (
     CreateOutlineSessionRequest,
-    OutlineCharacterResponse,
-    OutlineMessageResponse,
     OutlineChatStreamRequest,
+    OutlineMessageResponse,
     OutlineSessionResponse,
     OutlineVersionResponse,
+    ProjectCharacterResponse,
     ResolveOutlineSessionResponse,
 )
 from backend.api.schemas.project import (
@@ -16,30 +16,32 @@ from backend.api.schemas.project import (
     UpdateProjectRequest,
 )
 from backend.api.schemas.script import (
-    GenerateBatchScriptRequest,
-    GenerateSinglePageScriptRequest,
+    ComicScriptJobResponse,
+    ComicScriptResponse,
+    CreateComicScriptRequest,
     ScriptPageListResponse,
     ScriptPageResponse,
-    ScriptTaskJobResponse,
-    ScriptTaskResponse,
+    ScriptSectionListResponse,
+    ScriptSectionResponse,
 )
 
 __all__ = [
+    "ComicScriptJobResponse",
+    "ComicScriptResponse",
+    "CreateComicScriptRequest",
     "CreateOutlineSessionRequest",
-    "OutlineCharacterResponse",
-    "OutlineMessageResponse",
+    "CreateProjectRequest",
     "OutlineChatStreamRequest",
+    "OutlineMessageResponse",
     "OutlineSessionResponse",
     "OutlineVersionResponse",
-    "ResolveOutlineSessionResponse",
-    "CreateProjectRequest",
+    "ProjectCharacterResponse",
     "ProjectListResponse",
     "ProjectResponse",
-    "UpdateProjectRequest",
-    "GenerateBatchScriptRequest",
-    "GenerateSinglePageScriptRequest",
+    "ResolveOutlineSessionResponse",
     "ScriptPageListResponse",
     "ScriptPageResponse",
-    "ScriptTaskJobResponse",
-    "ScriptTaskResponse",
+    "ScriptSectionListResponse",
+    "ScriptSectionResponse",
+    "UpdateProjectRequest",
 ]

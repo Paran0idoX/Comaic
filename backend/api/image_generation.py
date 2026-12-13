@@ -32,7 +32,7 @@ from backend.models.comic import (
     ImageGenerationToolPreset,
     ImageSpec,
 )
-from backend.models.enums import ImagePromptType, JobLane
+from backend.models.enums import ImagePromptType, ImageSpecSource, JobLane
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -253,9 +253,13 @@ def page_to_response(
         status=page.status.value,
         selected_image_id=page.selected_image_id,
         latest_spec_id=spec.id if spec else None,
+        spec_source=spec.source if spec else None,
         spec_stale=bool(spec is not None and current_context_hash is not None and (
             spec.context_hash != current_context_hash
-            or spec.source_hash != ImageSpecService(ImageSpecRepository(repo.session)).current_image_spec_source_hash(spec)
+            or (
+                spec.source != ImageSpecSource.MANUAL
+                and spec.source_hash != ImageSpecService(ImageSpecRepository(repo.session)).current_image_spec_source_hash(spec)
+            )
         )),
         spec_warnings=list(spec.warnings or []) if spec else [],
         completed_candidates=completed_candidates,
@@ -276,7 +280,7 @@ def task_to_response(
         id=task.id,
         project_id=task.project_id,
         page_id=task.page_id,
-        script_task_id=task.script_task_id,
+        script_id=task.script_id,
         tool_preset_id=task.tool_preset_id,
         parent_task_id=task.parent_task_id,
         task_kind=task.task_kind.value,
@@ -383,28 +387,34 @@ def delete_tool(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/script-tasks/{task_id}/pages", response_model=ImageGenerationPageListResponse)
+@router.get("/scripts/{script_id}/pages", response_model=ImageGenerationPageListResponse)
 def list_generation_pages(
-    task_id: int,
+    script_id: int,
     http_request: Request,
     prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
     db_session: Session = Depends(get_session),
 ) -> ImageGenerationPageListResponse:
-    """读取脚本任务下的图片生成页面状态和已有图片。"""
+    """读取剧本下的图片生成页面状态和已有图片。"""
 
     repo = ComicRepository(db_session)
     service = ImageGenerationService(repo)
     try:
-        pages = service.list_script_task_pages(task_id)
-        # 只检查当前来源，让就绪度与生成前校验一致；不调用模型或重新准备。
-        current_hashes = ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
-            task_id, page_ids=[page.id for page in pages],
-        ) if pages else {}
-    except ValueError as exc:
+        pages = service.list_script_pages(script_id)
+        written_ids = [page.id for page in pages if (page.summary or "").strip()]
+        current_hashes = (
+            ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
+                script_id,
+                page_ids=written_ids,
+            )
+            if written_ids
+            else {}
+        )
+    except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    project_id = pages[0].project_id if pages else 0
+    script = repo.get_script(script_id)
+    project_id = script.project_id if script is not None else (pages[0].project_id if pages else 0)
     return ImageGenerationPageListResponse(
-        task_id=task_id,
+        script_id=script_id,
         project_id=project_id,
         items=[
             page_to_response(
@@ -419,23 +429,23 @@ def list_generation_pages(
 
 
 @router.get(
-    "/script-tasks/{task_id}/batches",
+    "/scripts/{script_id}/batches",
     response_model=GenerationBatchListResponse,
 )
 def list_generation_batches(
-    task_id: int,
+    script_id: int,
     http_request: Request,
     db_session: Session = Depends(get_session),
 ) -> GenerationBatchListResponse:
-    """读取脚本任务下具有明确轨道身份的新式生成批次。"""
+    """读取剧本下具有明确轨道身份的生成批次。"""
 
     repo = ComicRepository(db_session)
-    if not repo.script_task_exists(task_id):
+    if repo.get_script(script_id) is None:
         raise http_exception(
-            ValueError(f"ScriptGenerationTask not found: {task_id}"),
+            AppError(code="script.not_found", status_code=404),
             request_locale(http_request),
         )
-    batches = repo.list_generation_batches(task_id)
+    batches = repo.list_generation_batches(script_id)
     progress = GenerationRepository(db_session).batch_progress([item.id for item in batches])
     return GenerationBatchListResponse(
         items=[task_to_response(item, progress=progress[item.id]) for item in batches]
@@ -463,12 +473,12 @@ def get_generation_batch(
 
 
 @router.post(
-    "/script-tasks/{task_id}/generate",
+    "/scripts/{script_id}/generate",
     response_model=GenerationTaskJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def generate_for_script_task(
-    task_id: int,
+def generate_for_script(
+    script_id: int,
     request: GenerateImagesRequest,
     http_request: Request,
     db_session: Session = Depends(get_session),
@@ -478,8 +488,8 @@ def generate_for_script_task(
 
     service = ImageGenerationService(ComicRepository(db_session))
     try:
-        batch, job = service.submit_generate_for_script_task(
-            task_id=task_id,
+        batch, job = service.submit_generate_for_script(
+            script_id=script_id,
             page_ids=request.page_ids,
             width=request.width,
             height=request.height,
@@ -501,23 +511,23 @@ def generate_for_script_task(
 
 
 @router.post(
-    "/script-tasks/{task_id}/continue",
+    "/scripts/{script_id}/continue",
     response_model=GenerationTaskJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def continue_for_script_task(
-    task_id: int,
+def continue_for_script(
+    script_id: int,
     request: GenerateImagesRequest,
     http_request: Request,
     db_session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
 ) -> GenerationTaskJobResponse:
-    """继续脚本任务最近批次的缺失候选，单事务新建 render 通道后台 Job 并返回 202。"""
+    """继续剧本最近批次的缺失候选，单事务新建 render 通道后台 Job 并返回 202。"""
 
     service = ImageGenerationService(ComicRepository(db_session))
     try:
-        batch, job = service.submit_continue_for_script_task(
-            task_id=task_id,
+        batch, job = service.submit_continue_for_script(
+            script_id=script_id,
             tool_preset_id=request.tool_preset_id,
             poll_interval_seconds=request.poll_interval_seconds,
             wait_timeout_seconds=request.wait_timeout_seconds,
@@ -632,10 +642,10 @@ def select_image(
             if selected_run is not None:
                 resolved_prompt_type = selected_run.prompt_type
     current_context_hash: str | None = None
-    if page.section is not None:
+    if page.script_id is not None:
         try:
             current_hashes = ImageSpecService(ImageSpecRepository(db_session)).current_page_context_hashes(
-                page.section.task_id,
+                page.script_id,
                 page_ids=[page.id],
             )
             current_context_hash = current_hashes.get(page.id)

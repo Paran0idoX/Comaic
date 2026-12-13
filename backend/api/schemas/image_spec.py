@@ -1,5 +1,9 @@
+"""ImageSpec 编译、单页人工微调与预设配置 API Schema。"""
+
+from __future__ import annotations
+
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
@@ -8,6 +12,7 @@ from backend.models.enums import (
     AIOutputLanguage,
     ImagePromptPresetKind,
     ImagePromptType,
+    ImageSpecSource,
     ImageSpecStaleReason,
 )
 
@@ -18,6 +23,18 @@ class CompileImageSpecsRequest(BaseModel):
     output_language: AIOutputLanguage | None = None
     concurrency: int = Field(default=8, ge=1, le=20)
     resume_existing: bool = True
+    overwrite_manual: bool = False
+    page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(
+        default=None, min_length=1
+    )
+
+
+class UpdateImageSpecRequest(BaseModel):
+    """单页 ImageSpec 人工编辑请求：支持微调正向/负向提示词与自定义参考图顺序。"""
+
+    positive_prompt: str = Field(min_length=1)
+    negative_prompt: str = ""
+    reference_asset_ids: list[Annotated[int, Field(gt=0)]] | None = None
 
 
 class ImageSpecPresetRequest(BaseModel):
@@ -38,7 +55,7 @@ class ImageSpecPresetResponse(ImageSpecPresetRequest):
 
 class ImageSpecCompilationResponse(BaseModel):
     id: int
-    task_id: int
+    script_id: int
     source_hash: str
     status: str
     total_pages: int
@@ -65,6 +82,7 @@ class ImageSpecResponse(BaseModel):
     page_no: int
     shot_plan_id: int
     prompt_type: ImagePromptType
+    source: ImageSpecSource = ImageSpecSource.COMPILED
     spec: dict[str, Any]
     positive_prompt: str
     negative_prompt: str
@@ -75,5 +93,6 @@ class ImageSpecResponse(BaseModel):
     compiler_key: str
     compiler_version: str
     created_at: datetime
+    updated_at: datetime
     spec_stale: bool = False
     stale_reasons: list[ImageSpecStaleReason] = Field(default_factory=list)

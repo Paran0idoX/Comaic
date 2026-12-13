@@ -276,10 +276,10 @@ test('ConversationPanel 距底超过 80px 暂停自动跟底并显示回到底�
   }
 })
 
-test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 LLM 诊断与 AbortController 取消流式对话', async () => {
+test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 LLM 诊断、大纲手动编辑与 AbortController 取消流式对话', async () => {
   const loader = createSrcLoader()
   const outlineUi = loader.load('components/outline/outlineUi.ts')
-  const outlineSnapshotRun = loader.load('runs/outlineSnapshot.ts')
+  const extractionRun = loader.load('runs/characterExtraction.ts')
   const activityHelpers = loader.load('utils/workspaceActivity.ts')
 
   const route = vue.reactive({
@@ -299,6 +299,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     active_config_id: 1,
     items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
   }
+  let storedVersions = []
 
   let activeSignal = null
   let rejectStream = null
@@ -314,8 +315,10 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     'element-plus': {
       ElMessage: {
         success() {},
+        info() {},
         error(msg) { errorMessages.push(msg) },
       },
+      ElMessageBox: { confirm: async () => {} },
     },
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
     'vue-router': {
@@ -335,17 +338,65 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
         thread_id: `thread-${pid}`,
         purpose: 'outline',
         outline_versions: [],
+        characters: [],
+        pending_extraction: null,
         messages: [],
       }),
-      confirmOutlineVersion: async (versionId) => ({
-        version_id: versionId,
-        version_no: 1,
-        outline: '# 大纲',
-        status: 'active',
-        created_at: '2026-12-12T00:00:00Z',
-        confirmed_at: '2026-12-12T00:05:00Z',
-        characters: [],
-      }),
+      listOutlineVersions: async () => [...storedVersions],
+      listProjectCharacters: async () => [],
+      getPendingCharacterExtraction: async () => null,
+      createOutlineVersion: async (projectId, payload) => {
+        const created = {
+          version_id: 99,
+          project_id: projectId,
+          version_no: 1,
+          outline: payload.content,
+          source: 'manual',
+          status: 'active',
+          created_at: '2026-12-12T00:00:00Z',
+          updated_at: '2026-12-12T00:00:00Z',
+          confirmed_at: null,
+        }
+        storedVersions = [created]
+        return created
+      },
+      updateOutlineVersion: async (versionId, payload) => {
+        const updated = {
+          version_id: versionId,
+          project_id: 1,
+          version_no: 1,
+          outline: payload.content,
+          source: 'manual',
+          status: 'active',
+          created_at: '2026-12-12T00:00:00Z',
+          updated_at: '2026-12-12T00:01:00Z',
+          confirmed_at: null,
+        }
+        storedVersions = [updated]
+        return updated
+      },
+      activateOutlineVersion: async (versionId) => storedVersions.find((v) => v.version_id === versionId),
+      confirmOutlineVersion: async (versionId) => {
+        const confirmed = {
+          version_id: versionId,
+          project_id: 1,
+          version_no: 1,
+          outline: '# 大纲',
+          source: 'manual',
+          status: 'active',
+          created_at: '2026-12-12T00:00:00Z',
+          updated_at: '2026-12-12T00:05:00Z',
+          confirmed_at: '2026-12-12T00:05:00Z',
+        }
+        storedVersions = [confirmed]
+        return confirmed
+      },
+      createProjectCharacter: async () => ({}),
+      updateProjectCharacter: async () => ({}),
+      deleteProjectCharacter: async () => undefined,
+      extractCharactersFromOutline: async () => ({ job: { id: 1, target_id: 1, status: 'queued' } }),
+      applyCharacterExtraction: async () => ({ proposal: {}, characters: [] }),
+      discardCharacterExtraction: async () => ({}),
       streamOutlineChat: ({ signal, onToken }) =>
         new Promise((_resolve, reject) => {
           activeSignal = signal
@@ -361,13 +412,15 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     '@/api/settings': { listLLMConfigs: async () => llmResponse },
     '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/outline/CharacterExtractionDiffDrawer.vue': {},
     '@/components/outline/ConversationPanel.vue': {},
     '@/components/outline/OutlinePanel.vue': {},
+    '@/components/outline/ProjectCharacterDialog.vue': {},
     '@/components/outline/outlineUi': outlineUi,
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
-    '@/runs/outlineSnapshot': outlineSnapshotRun,
+    '@/runs/characterExtraction': extractionRun,
     '@/utils/workspaceActivity': activityHelpers,
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
@@ -383,7 +436,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
       useJob: () => ({
         job: vue.ref(null),
         status: vue.ref(null),
-        state: vue.ref(outlineSnapshotRun.createOutlineSnapshotRunState()),
+        state: vue.ref(extractionRun.createCharacterExtractionRunState()),
         isActive: vue.ref(false),
         attach: () => {},
         suspend: async () => {},
@@ -410,7 +463,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     await flush()
     assert.equal(state.streaming.value, true)
     assert.equal(activeSignal.aborted, false)
-    state.cancelActiveChat()
+    state.abortActiveChat(true)
     await pendingSend
     assert.equal(activeSignal.aborted, true)
     assert.equal(state.streaming.value, false)
@@ -418,18 +471,10 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     assert.equal(state.messages.value[1].streaming, false)
     assert.equal(errorMessages.length, 0)
 
-    // 确认大纲后出现「进入分页脚本」交接目标
-    state.versions.value = [
-      {
-        version_id: 99,
-        version_no: 1,
-        outline: '# 大纲',
-        status: 'active',
-        created_at: '2026-12-12T00:00:00Z',
-        confirmed_at: null,
-        characters: [],
-      },
-    ]
+    // 手动创建并确认大纲后出现「进入分页脚本」交接目标
+    await state.handleSaveOutline({ content: '# 大纲', saveAsNew: false })
+    assert.equal(state.versions.value.length, 1)
+    assert.equal(state.versions.value[0].version_id, 99)
     await state.confirmCurrentOutline()
     assert.deepEqual(state.scriptsHandoffLocation.value, {
       path: '/scripts',
@@ -459,13 +504,133 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     llmResponse = { active_config_id: null, items: [] }
     await state.checkLlmConfig()
     assert.equal(state.llmConfigMissing.value, true)
-    assert.equal(state.isDisabled.value, true)
+    assert.equal(state.isChatDisabled.value, true)
     const beforeCount = state.messages.value.length
     await state.sendMessage('缺配置不可发送')
     assert.equal(state.messages.value.length, beforeCount)
     void rejectStream
   } finally {
     unmountedHook?.()
+    scope.stop()
+  }
+})
+
+test('CharacterExtractionDiffDrawer 默认勾选新增/更新且不自动归档未提及角色，支持保留现值/采用提取值并提交合并载荷', async () => {
+  const emitted = []
+  const comp = compileSfcSetup('components/outline/CharacterExtractionDiffDrawer.vue', {
+    '@element-plus/icons-vue': {},
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+  })
+  const props = vue.reactive({
+    modelValue: true,
+    applying: false,
+    discarding: false,
+    proposal: {
+      id: 42,
+      project_id: 1,
+      outline_version_id: 10,
+      job_id: 900,
+      status: 'pending',
+      items: [
+        {
+          change_type: 'added',
+          character_key: 'new_char',
+          existing_character_id: null,
+          current: null,
+          extracted: {
+            character_key: 'new_char',
+            name: '新角色',
+            role: '配角',
+            background: '背景',
+            appearance: '银发',
+            negative_constraints: '',
+            default_hairstyle: '长发',
+            default_clothing: '披风',
+            default_accessories: '',
+            default_color_palette: '银灰',
+          },
+          changed_fields: [],
+        },
+        {
+          change_type: 'updated',
+          character_key: 'hero',
+          existing_character_id: 11,
+          current: {
+            id: 11,
+            project_id: 1,
+            character_key: 'hero',
+            name: '林夏',
+            role: '主角',
+            background: '旧背景',
+            appearance: '旧样貌',
+            negative_constraints: '',
+            default_hairstyle: '',
+            default_clothing: '',
+            default_accessories: '',
+            default_color_palette: '',
+            visual_type: 'realistic_human',
+            source: 'manual',
+            status: 'active',
+          },
+          extracted: {
+            character_key: 'hero',
+            name: '林夏',
+            role: '主角',
+            background: '新背景',
+            appearance: '新样貌',
+            negative_constraints: '',
+            default_hairstyle: '短发',
+            default_clothing: '工装',
+            default_accessories: '',
+            default_color_palette: '',
+          },
+          changed_fields: [{ field: 'appearance', current: '旧样貌', extracted: '新样貌' }],
+        },
+        {
+          change_type: 'missing',
+          character_key: 'old_npc',
+          existing_character_id: 12,
+          current: { id: 12, character_key: 'old_npc', name: '旧配角', appearance: '灰衣', visual_type: 'stylized_human' },
+          extracted: null,
+          changed_fields: [],
+        },
+      ],
+    },
+  })
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (...args) => emitted.push(args),
+      expose() {},
+    }),
+  )
+  try {
+    assert.deepEqual(state.counts.value, { added: 1, updated: 1, unchanged: 0, missing: 1 })
+    assert.equal(state.selectedUpsertCount.value, 2)
+    assert.equal(state.selectedArchiveCount.value, 0, '缺失角色默认保留不自动归档')
+
+    // 对 updated 条目点击「保留现值」恢复旧字段，同时保留 visual_type
+    const updatedItem = state.editableItems.value[1]
+    assert.equal(updatedItem.draft.appearance, '新样貌')
+    assert.equal(updatedItem.draft.visual_type, 'realistic_human')
+    state.useCurrentValues(updatedItem)
+    assert.equal(updatedItem.draft.appearance, '旧样貌')
+    state.useExtractedValues(updatedItem)
+    assert.equal(updatedItem.draft.appearance, '新样貌')
+
+    // 勾选归档缺失角色并提交
+    state.editableItems.value[2].archive = true
+    assert.equal(state.selectedArchiveCount.value, 1)
+    state.handleApply()
+    assert.equal(emitted.length, 1)
+    assert.equal(emitted[0][0], 'apply')
+    assert.equal(emitted[0][1], 42)
+    assert.equal(emitted[0][2].upserts.length, 2)
+    assert.deepEqual(emitted[0][2].archive_character_ids, [12])
+
+    state.handleDiscard()
+    assert.deepEqual(emitted[1], ['discard', 42])
+  } finally {
     scope.stop()
   }
 })
@@ -1055,6 +1220,8 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
     'views/OutlineWorkspaceView.vue',
     'components/outline/ConversationPanel.vue',
     'components/outline/OutlinePanel.vue',
+    'components/outline/CharacterExtractionDiffDrawer.vue',
+    'components/outline/ProjectCharacterDialog.vue',
   ]
   const settingsFiles = [
     'views/SettingsView.vue',
@@ -1104,7 +1271,7 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
   assert.match(outlineViewSource, /StageStatusStrip/)
   assert.match(outlineViewSource, /JobInlineBanner/)
   assert.match(outlineViewSource, /EmptyGuidance/)
-  assert.match(outlineViewSource, /52fr.*48fr/)
+  assert.match(outlineViewSource, /48fr.*52fr/)
 
   // /settings 专项检查：全页零渐变、零手写 tabindex="0" icon，InfoTip 严禁嵌套进 button 或 collapse #title
   for (const rel of settingsFiles) {

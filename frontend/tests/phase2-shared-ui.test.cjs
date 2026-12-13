@@ -287,8 +287,8 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
   const nav = loader.load('components/layout/shellNavigation.ts')
 
   // 合法工作台路径保留完整查询参数并解析标题键
-  assert.deepEqual(nav.resolveReturnToLocation('/scripts?project_id=2&script_task_id=14'), {
-    fullPath: '/scripts?project_id=2&script_task_id=14',
+  assert.deepEqual(nav.resolveReturnToLocation('/scripts?project_id=2&script_id=14'), {
+    fullPath: '/scripts?project_id=2&script_id=14',
     path: '/scripts',
     titleKey: 'routeTitles.scripts',
   })
@@ -1261,12 +1261,12 @@ test('EmptyGuidance 针对缺 LLM 与缺生图工具自动直链对应设置页�
     })
 
     route.path = '/image-generation'
-    route.fullPath = '/image-generation?project_id=7&script_task_id=12'
+    route.fullPath = '/image-generation?project_id=7&script_id=12'
     props.kind = 'missing-image-tool'
     await state.handleAction()
     assert.deepEqual(pushed[1], {
       path: '/settings',
-      query: { tab: 'image-tools', return_to: '/image-generation?project_id=7&script_task_id=12' },
+      query: { tab: 'image-tools', return_to: '/image-generation?project_id=7&script_id=12' },
     })
 
     await state.handleSecondaryAction()
@@ -1436,7 +1436,7 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
   assert.equal(en.imageGeneration.consistency.statuses.suspended, 'Paused')
   assert.equal(en.imageSpecs.compilationStatus.statuses.suspended, 'Paused')
 
-  // 3. 禁止旧术语残留、ASCII ...、直引号/不统一「」以及任何系统 Emoji
+  // 3. 禁止旧术语残留、ASCII ...、不统一「」以及任何系统 Emoji
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
   for (const [key, value] of zhEntries) {
     if (typeof value !== 'string') continue

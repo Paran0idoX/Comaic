@@ -8,7 +8,10 @@ from pydantic import ValidationError
 
 from backend.agents.reference_visual_agent import ReferenceVisualAgent
 from backend.models.enums import ImagePromptType, VisualAssetRole
-from backend.models.reference_visual import FixedSceneVisualExtraction, ReferenceVisualExtraction
+from backend.models.reference_visual import (
+    FixedSceneVisualExtraction,
+    ReferenceVisualExtraction,
+)
 from backend.services.references.profiles import validate_data, validate_extraction
 from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.tests.reference_visual_fakes import fact, profile
@@ -16,10 +19,15 @@ from backend.tests.reference_visual_fakes import fact, profile
 
 @pytest.fixture
 def scene_source():
-    return {"kind": "scene_subject", "owner_id": 1,
-            "fields": {"description": "木制桌面有固定刻痕；天花板为日光灯管支架。",
-                       "negative_constraints": "禁止固化时段、天气、光照和氛围；禁止包含任何角色；不得增加现代显示屏。"},
-            "bindings": {}}
+    return {
+        "kind": "scene",
+        "owner_id": 1,
+        "fields": {
+            "environment_details": "木制桌面有固定刻痕；天花板为日光灯管支架。",
+            "negative_constraints": "禁止固化时段、天气、光照和氛围；禁止包含任何角色；不得增加现代显示屏。",
+        },
+        "bindings": {},
+    }
 
 
 def scene_fact(field, excerpt, natural, kind, attribute, polarity="required"):
@@ -29,22 +37,61 @@ def scene_fact(field, excerpt, natural, kind, attribute, polarity="required"):
 
 
 def scene_output():
-    return {"profiles": [{"kind": "scene_subject", "owner_id": 1,
-                          "data": {"human": False, "facts": [
-        scene_fact("description", "木制桌面有固定刻痕", "Carved marks on wooden desk tops.", "material", "desk_surface_marks"),
-        scene_fact("description", "日光灯管支架", "Ceiling-mounted fluorescent tube fixtures.", "environment", "ceiling_fixtures"),
-        scene_fact("negative_constraints", "不得增加现代显示屏", "Modern display screens.", "environment", "modern_screens", "forbidden"),
-    ]}}]}
+    return {
+        "profiles": [
+            {
+                "kind": "scene",
+                "owner_id": 1,
+                "data": {
+                    "human": False,
+                    "facts": [
+                        scene_fact(
+                            "environment_details",
+                            "木制桌面有固定刻痕",
+                            "Carved marks on wooden desk tops.",
+                            "material",
+                            "desk_surface_marks",
+                        ),
+                        scene_fact(
+                            "environment_details",
+                            "日光灯管支架",
+                            "Ceiling-mounted fluorescent tube fixtures.",
+                            "environment",
+                            "ceiling_fixtures",
+                        ),
+                        scene_fact(
+                            "negative_constraints",
+                            "不得增加现代显示屏",
+                            "Modern display screens.",
+                            "environment",
+                            "modern_screens",
+                            "forbidden",
+                        ),
+                    ],
+                },
+            }
+        ]
+    }
 
 
 @pytest.mark.parametrize("prompt_type", list(ImagePromptType))
-def test_fixed_details_and_real_exclusions_compile_without_page_conditions(scene_source, prompt_type):
+def test_fixed_details_and_real_exclusions_compile_without_page_conditions(
+    scene_source, prompt_type
+):
     """灯具与旧刻痕保留，定义范围说明不进入任何正负 Prompt。"""
     result = FixedSceneVisualExtraction.model_validate(scene_output())
     validate_extraction(result, [scene_source])
     pair = ReferencePromptCompiler().compile(
-        profiles=[profile("scene_subject", result.profiles[0].data.model_dump(mode="json")["facts"], human=False)],
-        roles=[VisualAssetRole.SCENE_MASTER], prompt_type=prompt_type)["scene_master"]
+        profiles=[
+            profile(
+                "scene",
+                result.profiles[0].data.model_dump(mode="json")["facts"],
+                human=False,
+            )
+        ],
+        roles=[VisualAssetRole.SCENE_MASTER],
+        prompt_type=prompt_type,
+    )["scene_master"]
     assert "Carved marks" in pair["positive"]
     assert "fluorescent tube fixtures" in pair["positive"]
     assert "Modern display screens" in pair["negative"]
@@ -55,15 +102,21 @@ def test_fixed_details_and_real_exclusions_compile_without_page_conditions(scene
 
 @pytest.mark.parametrize("polarity", ["required", "forbidden"])
 @pytest.mark.parametrize("kind", ["object_state", "identity", "lighting"])
-def test_v2_rejects_nonfixed_types_in_schema_and_business_validation(scene_source, polarity, kind):
+def test_v2_rejects_nonfixed_types_in_schema_and_business_validation(
+    scene_source, polarity, kind
+):
     output = scene_output()
     item = output["profiles"][0]["data"]["facts"][0]
     item.update(kind=kind, polarity=polarity)
     with pytest.raises(ValidationError):
         FixedSceneVisualExtraction.model_validate(output)
     # 人工编辑与非模型入口仍经过相同业务边界，不能绕过 schema。
-    with pytest.raises(ValueError, match=r"scene_subject/1: invalid fixed-scene facts:.*desk_surface_marks"):
-        validate_extraction(ReferenceVisualExtraction.model_validate(output), [scene_source])
+    with pytest.raises(
+        ValueError, match=r"scene/1: invalid fixed-scene facts:.*desk_surface_marks"
+    ):
+        validate_extraction(
+            ReferenceVisualExtraction.model_validate(output), [scene_source]
+        )
 
 
 def test_feedback_reports_all_invalid_facts_with_source_and_correction(scene_source):
@@ -72,17 +125,36 @@ def test_feedback_reports_all_invalid_facts_with_source_and_correction(scene_sou
     facts = output["profiles"][0]["data"]["facts"]
     facts[0]["kind"] = "object_state"
     facts[1]["kind"] = "lighting"
-    facts.append(scene_fact("negative_constraints", "禁止包含任何角色", "Any characters.",
-                            "identity", "character_presence", "forbidden"))
+    facts.append(
+        scene_fact(
+            "negative_constraints",
+            "禁止包含任何角色",
+            "Any characters.",
+            "identity",
+            "character_presence",
+            "forbidden",
+        )
+    )
     with pytest.raises(ValueError) as error:
-        validate_extraction(ReferenceVisualExtraction.model_validate(output), [scene_source])
+        validate_extraction(
+            ReferenceVisualExtraction.model_validate(output), [scene_source]
+        )
     message = str(error.value)
-    for value in ["object_state.desk_surface_marks", "lighting.ceiling_fixtures", "identity.character_presence",
-                  "source_field=description", "禁止包含任何角色", "both required and forbidden", "definition-scope"]:
+    for value in [
+        "object_state.desk_surface_marks",
+        "lighting.ceiling_fixtures",
+        "identity.character_presence",
+        "source_field=environment_details",
+        "禁止包含任何角色",
+        "both required and forbidden",
+        "definition-scope",
+    ]:
         assert value in message
 
 
-def test_fixed_scene_agent_uses_restricted_schema_and_corrects_failed_output(scene_source, monkeypatch):
+def test_fixed_scene_agent_uses_restricted_schema_and_corrects_failed_output(
+    scene_source, monkeypatch
+):
     import backend.agents.reference_visual_agent as module
 
     class Stub:
@@ -101,7 +173,11 @@ def test_fixed_scene_agent_uses_restricted_schema_and_corrects_failed_output(sce
 
     def factory(**kwargs):
         schemas.append(kwargs["response_model"])
-        return fixed if kwargs["response_model"] is FixedSceneVisualExtraction else generic
+        return (
+            fixed
+            if kwargs["response_model"] is FixedSceneVisualExtraction
+            else generic
+        )
 
     monkeypatch.setattr(module, "create_structured_agent", factory)
     agent = ReferenceVisualAgent(llm=object())
@@ -116,8 +192,11 @@ def test_fixed_scene_agent_uses_restricted_schema_and_corrects_failed_output(sce
     validate_extraction(result, [scene_source])
 
 
-def test_fixed_scene_extraction_always_uses_restricted_schema(scene_source, monkeypatch):
+def test_fixed_scene_extraction_always_uses_restricted_schema(
+    scene_source, monkeypatch
+):
     import backend.agents.reference_visual_agent as module
+
     source = deepcopy(scene_source)
     output = scene_output()
     schemas = []
@@ -140,4 +219,6 @@ def test_fixed_scene_schema_keeps_source_evidence_validation(scene_source):
     output = scene_output()
     output["profiles"][0]["data"]["facts"][0]["source_excerpt"] = "fabricated evidence"
     with pytest.raises(ValueError, match="exact source field and excerpt"):
-        validate_extraction(FixedSceneVisualExtraction.model_validate(output), [scene_source])
+        validate_extraction(
+            FixedSceneVisualExtraction.model_validate(output), [scene_source]
+        )

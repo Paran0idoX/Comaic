@@ -14,10 +14,10 @@ from backend.api.serializers.scripts import (
     parse_page_pointer_target_field,
 )
 from backend.db.session import get_session
-from backend.models.comic import AppSettings
+from backend.models.comic import AppSettings, ComicPage
 from backend.models.enums import JobStatus, PageScriptReviewStatus, ScriptReviewDecision
 from backend.repositories.comic_repository import ComicRepository
-from backend.services.script_service import ScriptService
+from backend.services.script_writing_service import ScriptWritingService
 from backend.tests.job_test_helpers import run_script_review_job
 from backend.tests.test_script_review_service import _seed_review_task
 from backend.utils.script_review_rule_loader import default_script_review_rules
@@ -125,15 +125,15 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
     with db_session_factory() as session:
         session.add(AppSettings(id=1, script_section_max_concurrency=3, script_review_rules=base_rules))
         session.commit()
-        task, pages = _seed_review_task(
+        script, pages = _seed_review_task(
             session,
             page_specs=[
                 (1, PageScriptReviewStatus.UNREVIEWED, "主角", ["hero"]),
                 (2, PageScriptReviewStatus.PASSED, "主角", ["hero"]),
             ],
         )
-        project_id = task.project_id
-        task_id = task.id
+        script_id = script.id
+        page1_id = pages[0].id
         scene_id = pages[0].scene_id
         hero_id = pages[0].visual_characters[0].id
 
@@ -191,13 +191,13 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
             return {"reviews": [review]}
 
     monkeypatch.setattr(
-        "backend.services.script_service.ScriptSupervisorAgent",
+        "backend.services.script_writing_service.ScriptSupervisorAgent",
         lambda **kwargs: BlockingSupervisor(),
     )
 
     with db_session_factory() as session:
-        service = ScriptService(ComicRepository(session))
-        _task, job = service.submit_review_script_pages(task_id=task_id)
+        service = ScriptWritingService(ComicRepository(session))
+        _script, job = service.submit_review_job(script_id=script_id)
         final_job, events = await run_script_review_job(session, job.id)
         assert final_job.status == JobStatus.SUCCEEDED
 
@@ -218,14 +218,14 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
     ]
 
     with _build_scripts_client(db_session_factory) as client:
-        # 三个脚本只读 HTTP 接口返回一致的逐规则 blocked 批注
-        task_pages_resp = client.get(f"/api/scripts/tasks/{task_id}/pages")
-        assert task_pages_resp.status_code == 200
-        task_pages = {item["page_no"]: item for item in task_pages_resp.json()["items"]}
-        assert task_pages[1]["script_review_annotations"] == live_annotations
-        assert task_pages[2]["script_review_annotations"] == []
+        # 两个脚本只读 HTTP 接口返回一致的逐规则 blocked 批注
+        script_pages_resp = client.get(f"/api/scripts/{script_id}/pages")
+        assert script_pages_resp.status_code == 200
+        script_pages = {item["page_no"]: item for item in script_pages_resp.json()["items"]}
+        assert script_pages[1]["script_review_annotations"] == live_annotations
+        assert script_pages[2]["script_review_annotations"] == []
 
-        sections_resp = client.get(f"/api/scripts/tasks/{task_id}/sections")
+        sections_resp = client.get(f"/api/scripts/{script_id}/sections")
         assert sections_resp.status_code == 200
         section_pages = {
             item["page_no"]: item
@@ -234,18 +234,12 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
         assert section_pages[1]["script_review_annotations"] == live_annotations
         assert section_pages[2]["script_review_annotations"] == []
 
-        project_pages_resp = client.get(f"/api/projects/{project_id}/pages")
-        assert project_pages_resp.status_code == 200
-        project_pages = {item["page_no"]: item for item in project_pages_resp.json()["items"]}
-        assert project_pages[1]["script_review_annotations"] == live_annotations
-
         # 人工编辑保存后状态重置为 unreviewed，批注立即清空
         edit_resp = client.put(
-            f"/api/projects/{project_id}/pages/1/script",
+            f"/api/scripts/pages/{page1_id}",
             json={
-                "task_id": task_id,
                 "scene_id": scene_id,
-                "character_ids": [hero_id],
+                "section_character_ids": [hero_id],
                 "scene_conditions": {
                     "time_of_day": "day",
                     "weather": "clear",
@@ -265,35 +259,25 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
         assert edit_resp.json()["script_review_status"] == "unreviewed"
         assert edit_resp.json()["script_review_annotations"] == []
 
-        after_edit_resp = client.get(f"/api/scripts/tasks/{task_id}/pages")
+        after_edit_resp = client.get(f"/api/scripts/{script_id}/pages")
         after_edit_pages = {item["page_no"]: item for item in after_edit_resp.json()["items"]}
         assert after_edit_pages[1]["script_review_annotations"] == []
 
         # 第二轮复审：若改为结构校验失败（无 LLM rule_results），不得把第一轮旧批注重新带回来
         with db_session_factory() as session:
-            service = ScriptService(ComicRepository(session))
-            service.upsert_manual_page_script(
-                project_id=project_id,
-                page_no=1,
-                task_id=task_id,
-                scene_id=scene_id,
-                character_ids=[],
-                scene_conditions={"time_of_day": "day", "weather": "clear", "lighting": "", "atmosphere": ""},
-                summary="主角独自站在房间",
-                characters="主角",
-                clothing="日常装",
-                scene="房间",
-                composition="中景",
-                character_action="站立",
-                dialogue="",
-            )
-            _task, structural_job = service.submit_review_script_pages(task_id=task_id, page_nos=[1])
+            page = session.get(ComicPage, page1_id)
+            assert page is not None
+            page.scene_id = None
+            session.commit()
+
+            service = ScriptWritingService(ComicRepository(session))
+            _script, structural_job = service.submit_review_job(script_id=script_id, page_nos=[1])
             final_structural_job, _ = await run_script_review_job(session, structural_job.id)
             assert final_structural_job.status == JobStatus.SUCCEEDED
 
         after_structural = {
             item["page_no"]: item
-            for item in client.get(f"/api/scripts/tasks/{task_id}/pages").json()["items"]
+            for item in client.get(f"/api/scripts/{script_id}/pages").json()["items"]
         }
         assert after_structural[1]["script_review_status"] == "failed"
         assert after_structural[1]["script_review_error"]

@@ -1,6 +1,7 @@
-import type { ScriptTask } from './scripts'
 import { request } from './http'
+import type { ImageSpecSource } from './imageSpecs'
 import type { BackgroundJob } from './jobs'
+import type { ComicScript } from './scripts'
 
 export type ImageGenerationTool = {
   id: number
@@ -101,6 +102,7 @@ export type ImageGenerationPage = {
   status: string
   selected_image_id: number | null
   latest_spec_id: number | null
+  spec_source?: ImageSpecSource | null
   spec_stale?: boolean
   spec_warnings: Array<{ code?: string; message?: string }>
   completed_candidates: number
@@ -154,10 +156,10 @@ export type GenerationTask = {
   id: number
   project_id: number
   page_id: number | null
-  script_task_id: number | null
+  script_id: number | null
   tool_preset_id: number | null
   parent_task_id: number | null
-  task_kind: 'legacy' | 'batch' | 'page'
+  task_kind: 'batch' | 'page'
   seed_strategy: 'per_page' | 'shared_candidate' | null
   candidate_count: number
   comfy_prompt_id: string | null
@@ -208,21 +210,21 @@ export const deleteImageGenerationTool = (toolId: number): Promise<void> =>
   })
 
 export const listImageGenerationPages = async (
-  taskId: number,
+  scriptId: number,
   options: {
     promptType?: 'tag' | 'natural_language' | 'hybrid'
   } = {},
 ): Promise<ImageGenerationPage[]> => {
   const result = await request<{ items: ImageGenerationPage[] }>(
-    `/api/image-generation/script-tasks/${taskId}/pages`,
+    `/api/image-generation/scripts/${scriptId}/pages`,
     { query: { prompt_type: options.promptType } },
   )
   return result.items
 }
 
-export const listGenerationBatches = async (taskId: number): Promise<GenerationTask[]> => {
+export const listGenerationBatches = async (scriptId: number): Promise<GenerationTask[]> => {
   const result = await request<{ items: GenerationTask[] }>(
-    `/api/image-generation/script-tasks/${taskId}/batches`,
+    `/api/image-generation/scripts/${scriptId}/batches`,
   )
   return result.items
 }
@@ -245,20 +247,20 @@ export const selectGeneratedImage = (
 export const getGenerationRun = (runId: number): Promise<GenerationRun> =>
   request<GenerationRun>(`/api/image-generation/runs/${runId}`)
 
-export const generateImagesForTask = (
-  taskId: number,
+export const generateImagesForScript = (
+  scriptId: number,
   payload: GenerateImagesPayload,
 ): Promise<GenerationTaskJobResponse> =>
-  request<GenerationTaskJobResponse>(`/api/image-generation/script-tasks/${taskId}/generate`, {
+  request<GenerationTaskJobResponse>(`/api/image-generation/scripts/${scriptId}/generate`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
-export const continueImagesForTask = (
-  taskId: number,
+export const continueImagesForScript = (
+  scriptId: number,
   payload: GenerateImagesPayload,
 ): Promise<GenerationTaskJobResponse> =>
-  request<GenerationTaskJobResponse>(`/api/image-generation/script-tasks/${taskId}/continue`, {
+  request<GenerationTaskJobResponse>(`/api/image-generation/scripts/${scriptId}/continue`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -281,4 +283,4 @@ export const generateImagesForPage = (
     body: JSON.stringify(payload),
   })
 
-export type { ScriptTask }
+export type { ComicScript }

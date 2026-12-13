@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { MagicStick, Refresh, Search, Setting, View } from '@element-plus/icons-vue'
+import { EditPen, MagicStick, Refresh, RefreshLeft, Search, Setting, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -15,6 +15,8 @@ import {
   listImageSpecCompilations,
   listImageSpecPresets,
   listImageSpecs,
+  resetImageSpec,
+  updateImageSpec,
   updateImageSpecPreset,
   type ImagePromptType,
   type ImageSpec,
@@ -23,9 +25,19 @@ import {
   type ImageSpecPresetKind,
 } from '@/api/imageSpecs'
 import { isTerminalJobStatus, type JobStatus } from '@/api/jobs'
-import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
+import { listProjectCharacters, type ProjectCharacter } from '@/api/outline'
+import { listProjectScripts, type ComicScript } from '@/api/scripts'
 import { listLLMConfigs } from '@/api/settings'
+import {
+  listProjectProps,
+  listProjectScenes,
+  listVisualAssets,
+  type ProjectProp,
+  type ProjectScene,
+  type VisualAsset,
+} from '@/api/visualSettings'
 import ImageSpecConfigDrawer from '@/components/imageSpecs/ImageSpecConfigDrawer.vue'
+import ImageSpecEditorDrawer from '@/components/imageSpecs/ImageSpecEditorDrawer.vue'
 import {
   buildImageSpecStageItems,
   IMAGE_SPEC_PROMPT_TYPE_ORDER,
@@ -73,15 +85,20 @@ const activityCenter = useActivityCenterStore()
 const jobsStore = useJobsStore()
 const { selectedProjectId, projects } = storeToRefs(projectContext)
 
-const tasks = ref<ScriptTask[]>([])
+const tasks = ref<ComicScript[]>([])
 const presets = ref<ImageSpecPreset[]>([])
 const specs = ref<ImageSpec[]>([])
 const specCompilations = ref<ImageSpecCompilation[]>([])
+const approvedAssets = ref<VisualAsset[]>([])
+const projectCharacters = ref<ProjectCharacter[]>([])
+const projectScenes = ref<ProjectScene[]>([])
+const projectProps = ref<ProjectProp[]>([])
 const selectedTaskId = ref<number | null>(null)
 const shotPresetId = ref<number | null>(null)
 const negativePresetId = ref<number | null>(null)
 const promptLanguage = usePromptLanguage(selectedTaskId)
 const concurrency = ref(8)
+const overwriteManual = ref(false)
 const compileSubmitting = ref(false)
 const compileSuspending = ref(false)
 const selectedCompilationId = ref<number | null>(null)
@@ -171,6 +188,10 @@ const specListPageSize = ref(10)
 
 const detailSpec = ref<ImageSpec | null>(null)
 const detailVisible = ref(false)
+const editingSpec = ref<ImageSpec | null>(null)
+const editorVisible = ref(false)
+const specSaving = ref(false)
+const specResetting = ref(false)
 const presetDialogVisible = ref(false)
 const presetSaving = ref(false)
 const editingPresetId = ref<number | null>(null)
@@ -298,14 +319,14 @@ const compileJob = useJob(
         }
         if (!viewMounted || token !== taskLoadToken) return
         const finalComp = refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
-        if (finalComp === null || finalComp.task_id !== selectedTaskId.value) return
+        if (finalComp === null || finalComp.script_id !== selectedTaskId.value) return
         replaceCompilation(finalComp, { updateBaseline: true })
         try {
           const [specItems, compilationItems] = await Promise.all([
-            listImageSpecs(finalComp.task_id),
-            listImageSpecCompilations(finalComp.task_id),
+            listImageSpecs(finalComp.script_id),
+            listImageSpecCompilations(finalComp.script_id),
           ])
-          if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.task_id) {
+          if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.script_id) {
             specs.value = specItems
             specCompilations.value = compilationItems
             syncCompileBaseline(compilationItems, selectedCompilationId.value)
@@ -315,7 +336,7 @@ const compileJob = useJob(
             ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
           }
         }
-        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.task_id) return
+        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.script_id) return
         if (doneJob.status === 'suspended' || finalComp.status === 'suspended') {
           compileFailure.value = null
           if (lastNotifiedTerminalJobId !== doneJob.id) {
@@ -378,7 +399,7 @@ const visibleCompilation = computed(() => {
   const startedAt = Number.isFinite(parsedCreated) ? parsedCreated : compileClockStartedAt.value
   return {
     projectId: selectedProjectId.value,
-    scriptTaskId: comp.task_id,
+    scriptId: comp.script_id,
     compilationId: comp.id,
     phase: 'specs' as const,
     startedAt,
@@ -590,8 +611,8 @@ const paginatedPageEntries = computed(() =>
   }),
 )
 
-const taskOptionLabel = (task: ScriptTask) =>
-  `#${task.id} · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
+const taskOptionLabel = (task: ComicScript) =>
+  `${task.title || `#${task.id}`} (#${task.id}) · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
 
 const scriptsLocation = computed<RouteLocationRaw>(() => ({
   path: '/scripts',
@@ -606,7 +627,7 @@ const imageGenerationLocation = computed<RouteLocationRaw>(() => ({
   path: '/image-generation',
   query: {
     project_id: selectedProjectId.value?.toString(),
-    script_task_id: selectedTaskId.value?.toString(),
+    script_id: selectedTaskId.value?.toString(),
   },
 }))
 
@@ -757,6 +778,46 @@ const loadPresets = async () => {
   selectPresetDefaults()
 }
 
+const loadProjectVisualReferences = async (projectId: number, token: number) => {
+  try {
+    const [assets, characters, scenes, propsList] = await Promise.all([
+      listVisualAssets(projectId, { approvalStatus: 'approved' }),
+      listProjectCharacters(projectId, { includeArchived: true }),
+      listProjectScenes(projectId, { includeArchived: true }),
+      listProjectProps(projectId, { includeArchived: true }),
+    ])
+    if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
+    approvedAssets.value = assets
+    projectCharacters.value = characters
+    projectScenes.value = scenes
+    projectProps.value = propsList
+  } catch {
+    if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
+    approvedAssets.value = []
+    projectCharacters.value = []
+    projectScenes.value = []
+    projectProps.value = []
+  }
+}
+
+const assetOwnerLabel = (asset: VisualAsset): string => {
+  if (asset.entity_type === 'character' && asset.character_id !== null) {
+    return (
+      projectCharacters.value.find((item) => item.id === asset.character_id)?.name ??
+      `#${asset.character_id}`
+    )
+  }
+  if (asset.entity_type === 'scene' && asset.scene_id !== null) {
+    return (
+      projectScenes.value.find((item) => item.id === asset.scene_id)?.name ?? `#${asset.scene_id}`
+    )
+  }
+  if (asset.entity_type === 'prop' && asset.prop_id !== null) {
+    return projectProps.value.find((item) => item.id === asset.prop_id)?.name ?? `#${asset.prop_id}`
+  }
+  return `#${asset.id}`
+}
+
 const loadProject = async () => {
   const projectId = selectedProjectId.value
   const token = ++projectLoadToken
@@ -764,38 +825,43 @@ const loadProject = async () => {
   tasks.value = []
   specs.value = []
   specCompilations.value = []
+  approvedAssets.value = []
+  projectCharacters.value = []
+  projectScenes.value = []
+  projectProps.value = []
   if (projectId === null) {
     selectedTaskId.value = null
     return
   }
   loadingTasks.value = true
+  void loadProjectVisualReferences(projectId, token)
   try {
-    const taskItems = await listProjectScriptTasks(projectId, { status: 'succeeded' })
+    const taskItems = await listProjectScripts(projectId)
     if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
     tasks.value = taskItems
     const queryProjectId = queryId(route.query.project_id)
     const requestedTaskId =
       queryProjectId === null || queryProjectId === projectId
-        ? queryId(route.query.script_task_id)
+        ? queryId(route.query.script_id)
         : null
     taskLocationUnavailable.value =
       !legacyActivityLocation.value &&
       requestedTaskId !== null &&
       !tasks.value.some((item) => item.id === requestedTaskId)
     if (taskLocationUnavailable.value) {
-      projectContext.clearLastScriptTaskId?.(projectId)
+      projectContext.clearLastScriptId?.(projectId)
       selectedTaskId.value = null
     } else if (legacyActivityLocation.value) {
       selectedTaskId.value = null
     } else if (requestedTaskId !== null && tasks.value.some((item) => item.id === requestedTaskId)) {
       selectedTaskId.value = requestedTaskId
     } else {
-      const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
+      const cachedTaskId = projectContext.getLastScriptId?.(projectId) ?? null
       if (cachedTaskId !== null && tasks.value.some((item) => item.id === cachedTaskId)) {
         selectedTaskId.value = cachedTaskId
       } else {
         if (cachedTaskId !== null) {
-          projectContext.clearLastScriptTaskId?.(projectId)
+          projectContext.clearLastScriptId?.(projectId)
         }
         if (!tasks.value.some((item) => item.id === selectedTaskId.value)) {
           selectedTaskId.value = tasks.value[0]?.id ?? null
@@ -803,7 +869,7 @@ const loadProject = async () => {
       }
     }
     if (selectedTaskId.value !== null && tasks.value.some((item) => item.id === selectedTaskId.value)) {
-      projectContext.setLastScriptTaskId?.(projectId, selectedTaskId.value)
+      projectContext.setLastScriptId?.(projectId, selectedTaskId.value)
     }
     await loadTask()
   } catch (error) {
@@ -903,6 +969,7 @@ const compile = async () => {
       ...(promptLanguage.value ? { output_language: promptLanguage.value } : {}),
       concurrency: concurrency.value,
       resume_existing: true,
+      overwrite_manual: overwriteManual.value,
     })
     jobsStore.upsertJob(job)
     syncCompilationActivity(compilation, projectId, job.id)
@@ -998,6 +1065,78 @@ const openDetail = (spec: ImageSpec) => {
   detailVisible.value = true
 }
 
+const replacePageSpecInList = (updated: ImageSpec) => {
+  const index = specs.value.findIndex(
+    (item) => item.page_id === updated.page_id && item.prompt_type === updated.prompt_type,
+  )
+  if (index >= 0) {
+    const next = [...specs.value]
+    next.splice(index, 1, updated)
+    specs.value = next
+  } else {
+    specs.value = [...specs.value, updated]
+  }
+  if (
+    detailSpec.value &&
+    detailSpec.value.page_id === updated.page_id &&
+    detailSpec.value.prompt_type === updated.prompt_type
+  ) {
+    detailSpec.value = updated
+  }
+  if (
+    editingSpec.value &&
+    editingSpec.value.page_id === updated.page_id &&
+    editingSpec.value.prompt_type === updated.prompt_type
+  ) {
+    editingSpec.value = updated
+  }
+}
+
+const openSpecEditor = (spec: ImageSpec) => {
+  editingSpec.value = spec
+  editorVisible.value = true
+}
+
+const saveEditedSpec = async (
+  specId: number,
+  payload: { positive_prompt: string; negative_prompt: string; reference_asset_ids: number[] },
+) => {
+  specSaving.value = true
+  try {
+    const updated = await updateImageSpec(specId, payload)
+    replacePageSpecInList(updated)
+    editorVisible.value = false
+    ElMessage.success(t('imageSpecs.editor.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.saveFailed')))
+  } finally {
+    specSaving.value = false
+  }
+}
+
+const resetEditedSpec = async (spec: ImageSpec) => {
+  try {
+    await ElMessageBox.confirm(
+      t('imageSpecs.editor.resetConfirm', { page: spec.page_no }),
+      t('imageSpecs.editor.resetTitle'),
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  specResetting.value = true
+  try {
+    const restored = await resetImageSpec(spec.id)
+    replacePageSpecInList(restored)
+    editorVisible.value = false
+    ElMessage.success(t('imageSpecs.editor.resetDone'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.resetFailed')))
+  } finally {
+    specResetting.value = false
+  }
+}
+
 const resetPresetForm = (kind: ImageSpecPresetKind) => {
   editingPresetId.value = null
   presetForm.name = ''
@@ -1084,11 +1223,11 @@ const syncCompilationActivity = (
         ? 'failed'
         : normalizeActivityStatus(compilation.status),
     progress: (compilation.completed_specs / total) * 100,
-    route: `/image-specs?project_id=${projectId}&script_task_id=${compilation.task_id}&compilation_id=${compilation.id}&tab=results`,
+    route: `/image-specs?project_id=${projectId}&script_id=${compilation.script_id}&compilation_id=${compilation.id}&tab=results`,
     projectId,
     jobId:
       jobId ?? (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
-    scriptTaskId: compilation.task_id,
+    scriptId: compilation.script_id,
     compilationId: compilation.id,
     updatedAt: compilation.updated_at,
   })
@@ -1099,8 +1238,8 @@ const syncContextQuery = () => {
   const query = {
     ...route.query,
     project_id: selectedProjectId.value?.toString(),
-    script_task_id: taskLocationUnavailable.value
-      ? route.query.script_task_id
+    script_id: taskLocationUnavailable.value
+      ? route.query.script_id
       : selectedTaskId.value?.toString(),
     compilation_id:
       targetUnavailable.value && selectedCompilationId.value === null
@@ -1121,7 +1260,7 @@ const applyRouteContext = async () => {
     selectedProjectId.value = projectId
     return
   }
-  const taskId = queryId(route.query.script_task_id)
+  const taskId = queryId(route.query.script_id)
   if (legacyActivityLocation.value) {
     taskLocationUnavailable.value = false
     compilationLocationUnavailable.value = false
@@ -1137,7 +1276,7 @@ const applyRouteContext = async () => {
   if (taskId !== null && !loadingTasks.value && !tasks.value.some((item) => item.id === taskId)) {
     taskLocationUnavailable.value = true
     if (selectedProjectId.value !== null) {
-      projectContext.clearLastScriptTaskId?.(selectedProjectId.value)
+      projectContext.clearLastScriptId?.(selectedProjectId.value)
     }
     selectedTaskId.value = null
     specs.value = []
@@ -1189,7 +1328,7 @@ watch(selectedProjectId, () => {
       query: {
         ...route.query,
         project_id: selectedProjectId.value?.toString(),
-        script_task_id: undefined,
+        script_id: undefined,
         compilation_id: undefined,
       },
     })
@@ -1201,7 +1340,7 @@ watch(selectedTaskId, () => {
   compileFailure.value = null
   compileRunBaseline = null
   dismissedAutoDrawerTaskId.value = null
-  if (selectedTaskId.value !== null && queryId(route.query.script_task_id) !== selectedTaskId.value) {
+  if (selectedTaskId.value !== null && queryId(route.query.script_id) !== selectedTaskId.value) {
     taskLocationUnavailable.value = false
   }
   if (
@@ -1209,11 +1348,11 @@ watch(selectedTaskId, () => {
     selectedTaskId.value !== null &&
     tasks.value.some((item) => item.id === selectedTaskId.value)
   ) {
-    projectContext.setLastScriptTaskId?.(selectedProjectId.value, selectedTaskId.value)
+    projectContext.setLastScriptId?.(selectedProjectId.value, selectedTaskId.value)
   }
   compilationLocationUnavailable.value = false
   selectedCompilationId.value =
-    queryId(route.query.script_task_id) === selectedTaskId.value
+    queryId(route.query.script_id) === selectedTaskId.value
       ? queryId(route.query.compilation_id)
       : null
   specs.value = []
@@ -1511,6 +1650,14 @@ onBeforeUnmount(() => {
                   }}
                 </el-tag>
                 <el-tag
+                  v-if="entry.activeSpec?.source === 'manual'"
+                  size="small"
+                  type="primary"
+                  effect="plain"
+                >
+                  {{ t('imageSpecs.source.manual') }}
+                </el-tag>
+                <el-tag
                   v-if="entry.activeSpec?.warnings.length"
                   size="small"
                   type="warning"
@@ -1526,15 +1673,33 @@ onBeforeUnmount(() => {
                 </el-tag>
               </div>
 
-              <el-button
-                v-if="entry.activeSpec"
-                link
-                type="primary"
-                :icon="View"
-                @click="openDetail(entry.activeSpec)"
-              >
-                {{ t('imageSpecs.detail') }}
-              </el-button>
+              <div v-if="entry.activeSpec" class="spec-card__actions">
+                <el-button
+                  link
+                  type="primary"
+                  :icon="EditPen"
+                  @click="openSpecEditor(entry.activeSpec)"
+                >
+                  {{ t('imageSpecs.actions.editSpec') }}
+                </el-button>
+                <el-button
+                  v-if="entry.activeSpec.source === 'manual'"
+                  link
+                  type="warning"
+                  :icon="RefreshLeft"
+                  @click="resetEditedSpec(entry.activeSpec)"
+                >
+                  {{ t('imageSpecs.actions.resetSpec') }}
+                </el-button>
+                <el-button
+                  link
+                  type="primary"
+                  :icon="View"
+                  @click="openDetail(entry.activeSpec)"
+                >
+                  {{ t('imageSpecs.detail') }}
+                </el-button>
+              </div>
             </header>
 
             <el-alert
@@ -1607,6 +1772,7 @@ onBeforeUnmount(() => {
       :shot-preset-id="shotPresetId"
       :negative-preset-id="negativePresetId"
       :concurrency="concurrency"
+      :overwrite-manual="overwriteManual"
       :shot-presets="shotPresets"
       :negative-presets="negativePresets"
       :presets="presets"
@@ -1620,6 +1786,7 @@ onBeforeUnmount(() => {
       @update:shot-preset-id="shotPresetId = $event"
       @update:negative-preset-id="negativePresetId = $event"
       @update:concurrency="concurrency = $event"
+      @update:overwrite-manual="overwriteManual = $event"
       @compile="compile"
       @create-preset="openCreatePreset"
       @edit-preset="openEditPreset"
@@ -1640,6 +1807,18 @@ onBeforeUnmount(() => {
             <el-tag size="small" effect="plain">
               {{ t(`ux.promptLanguages.${detailSpec.spec?.prompt_language || 'original'}`) }}
             </el-tag>
+            <el-tag v-if="detailSpec.source === 'manual'" size="small" type="primary" effect="plain">
+              {{ t('imageSpecs.source.manual') }}
+            </el-tag>
+            <el-button
+              size="small"
+              plain
+              type="primary"
+              :icon="EditPen"
+              @click="openSpecEditor(detailSpec)"
+            >
+              {{ t('imageSpecs.actions.editSpec') }}
+            </el-button>
           </div>
           <el-alert
             v-if="detailSpec.spec_stale"
@@ -1731,6 +1910,18 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
+    <ImageSpecEditorDrawer
+      :visible="editorVisible"
+      :spec="editingSpec"
+      :approved-assets="approvedAssets"
+      :asset-owner-label="assetOwnerLabel"
+      :saving="specSaving"
+      :resetting="specResetting"
+      @update:visible="editorVisible = $event"
+      @save="saveEditedSpec"
+      @reset="editingSpec && resetEditedSpec(editingSpec)"
+    />
+
     <ProjectManagerDialog v-model="projectManagerVisible" />
   </div>
 </template>
@@ -1819,6 +2010,13 @@ onBeforeUnmount(() => {
   font-size: 15px;
   font-weight: 600;
   line-height: 1.4;
+}
+
+.spec-card__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .spec-card__stale-alert {

@@ -41,16 +41,40 @@ class FakeVisualAgent:
                     if values:
                         facts.append(fact(field, fields[field], ", ".join(str(value) for value in values), fact_kind, VIEWS[1:]))
             else:
-                views = ["prop_reference" if kind == "prop_subject" else "scene_master"]
-                exclusions = {"no numerals replaced": "replacement numerals", "no modern screens": "modern screens",
-                    "no clock replaced": "altered clock design"}
+                views = ["prop_reference" if kind == "prop" else "scene_master"]
+                exclusions = {
+                    "no numerals replaced": "replacement numerals",
+                    "no modern screens": "modern screens",
+                    "no clock replaced": "altered clock design",
+                }
                 negative = fields.get("negative_constraints", "")
                 if negative in exclusions:
-                    facts.append(fact("negative_constraints", negative, exclusions[negative], "shape" if kind == "prop_subject" else "environment", views, "forbidden"))
+                    facts.append(
+                        fact(
+                            "negative_constraints",
+                            negative,
+                            exclusions[negative],
+                            "shape" if kind == "prop" else "environment",
+                            views,
+                            "forbidden",
+                        )
+                    )
                 for field, value in fields.items():
-                    if value and field not in {"negative_constraints", "reference_subject_id"}:
-                        item = fact(field, value, value, {"color_palette": "color", "lighting_state": "lighting",
-                            "object_states": "object_state", "camera_presets": "layout"}.get(field, "shape" if kind == "prop_subject" else "environment"), views)
+                    if value and field != "negative_constraints":
+                        item = fact(
+                            field,
+                            value,
+                            value,
+                            {
+                                "color_palette": "color",
+                                "camera_presets": "layout",
+                                "spatial_relations": "layout",
+                            }.get(
+                                field,
+                                "shape" if kind == "prop" else "environment",
+                            ),
+                            views,
+                        )
                         item["attribute"] = field
                         facts.append(item)
             result.append({"kind": kind, "owner_id": source["owner_id"], "data": {"human": kind == "character", "facts": facts}})

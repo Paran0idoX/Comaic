@@ -48,9 +48,20 @@ async function waitFor(fn) {
 }
 async function runScriptJob(url, body) {
   const accepted = await api(url, body)
-  assert.ok(accepted.job && accepted.task, `Expected 202 { job, task } from ${url}`)
+  assert.ok(accepted.job && (accepted.script || accepted.task), `Expected 202 { job, script } from ${url}`)
   const events = await api(`/api/jobs/${accepted.job.id}/events`)
-  return { ...accepted, events }
+  return { ...accepted, task: accepted.script ?? accepted.task, events }
+}
+async function createAndConfirmPlannedScript(projectId, outlineVersionId, totalPages, title) {
+  const script = await api(`/api/projects/${projectId}/scripts`, {
+    outline_version_id: outlineVersionId,
+    title: title || `E2E 剧本 (${totalPages}P)`,
+    total_pages: totalPages,
+  })
+  const planned = await runScriptJob(`/api/scripts/${script.id}/plan/generate`, {})
+  assert.equal(planned.events.at(-1).data.status, 'succeeded')
+  await api(`/api/scripts/${script.id}/plan/confirm`, {})
+  return script
 }
 const progressEvents = (events, kind) =>
   events.filter(item => item.event === 'progress' && item.data?.kind === kind)
@@ -153,17 +164,17 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.deepEqual(await api('/api/settings/llm'), initialLlm)
   })
   const fixture = await api('/__e2e/state')
-  const request = { project_id: fixture.project_id, outline_version_id: fixture.outline_id, total_pages: 2 }
   let taskId
   await check('Batch mixed review, local Writer revision and complete SSE sync', async () => {
-    const { task, events } = await runScriptJob('/api/scripts/batch', request)
+    const script = await createAndConfirmPlannedScript(fixture.project_id, fixture.outline_id, 2, '混合复审剧本')
+    const { events } = await runScriptJob(`/api/scripts/${script.id}/write`, { overwrite_passed: true })
     assert.equal(events.at(-1).event, 'done', JSON.stringify(events.at(-1)))
     assert.equal(events.at(-1).data.status, 'succeeded')
     const reviews = progressEvents(events, 'review')
     assert.ok(reviews.some(item => item.data.review_source === 'jev'))
     assert.ok(reviews.some(item => item.data.review_source === 'llm' && !item.data.passed))
     const state = await api('/__e2e/state')
-    taskId = task.id
+    taskId = script.id
     assert.deepEqual(state.pages.map(page => page.script_review_status), ['passed', 'passed'])
     assert.equal(state.counts.writer, 3)
     assert.ok(state.llm_pages.every(numbers => numbers.length === 1 && numbers[0] === 2))
@@ -173,9 +184,9 @@ async function check(name, action) { await action(); checks.push(name); console.
     const before = await api('/__e2e/state'), original = before.pages[0]
     const fields = ['summary', 'characters', 'clothing', 'scene', 'composition', 'character_action', 'dialogue']
     const edited = Object.fromEntries(fields.map(key => [key, original[key]]))
-    await api(`/api/projects/${fixture.project_id}/pages/1/script`, { ...edited, task_id: taskId }, 'PUT')
+    await api(`/api/scripts/pages/${original.id}`, { ...edited, scene_id: original.scene_id }, 'PUT')
     await api('/__e2e/control', { force_error: true })
-    const { events } = await runScriptJob(`/api/scripts/tasks/${taskId}/review`, { page_nos: [1] })
+    const { events } = await runScriptJob(`/api/scripts/${taskId}/review`, { page_nos: [1] })
     assert.equal(events.at(-1).event, 'done')
     assert.equal(progressEvents(events, 'review')[0].data.review_source, 'llm')
     const after = await api('/__e2e/state')
@@ -183,17 +194,19 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.deepEqual(fields.map(key => after.pages[0][key]), fields.map(key => edited[key]))
     await api('/__e2e/control', { force_error: false })
   })
-  await check('Single page uses Jev and keeps existing state transitions', async () => {
-    const { task, events } = await runScriptJob('/api/scripts/pages/generate', { ...request, page_no: 3, total_pages: 3 })
+  await check('Single page write uses Jev and keeps existing state transitions', async () => {
+    const script = await createAndConfirmPlannedScript(fixture.project_id, fixture.outline_id, 3, '单页写作剧本')
+    const { events } = await runScriptJob(`/api/scripts/${script.id}/write`, { page_nos: [3], overwrite_passed: true })
     assert.equal(events.at(-1).data.status, 'succeeded')
-    const page = (await api(`/api/scripts/tasks/${task.id}/pages`)).items[0]
-    assert.equal(page.script_review_status, 'passed')
-    assert.equal((await api(`/api/scripts/tasks/${task.id}`)).status, 'succeeded')
+    const targetPage = (await api(`/api/scripts/${script.id}/pages`)).items.find(item => item.page_no === 3)
+    assert.equal(targetPage.script_review_status, 'passed')
+    assert.equal((await api(`/api/scripts/${script.id}`)).plan_status, 'confirmed')
   })
-  await check('Pause cancels decision immediately and continue completes', async () => {
+  await check('Pause cancels decision immediately and re-writing completes', async () => {
+    const pausedScript = await createAndConfirmPlannedScript(fixture.project_id, fixture.outline_id, 1, '暂停续跑剧本')
     await api('/__e2e/control', { slow: true, entered: false })
-    const accepted = await api('/api/scripts/batch', { ...request, total_pages: 1 })
-    const pausedId = accepted.task.id
+    const accepted = await api(`/api/scripts/${pausedScript.id}/write`, { overwrite_passed: false })
+    const pausedId = pausedScript.id
     const jobId = accepted.job.id
     await waitFor(async () => (await api('/__e2e/state')).control.entered)
     await api(`/api/jobs/${jobId}/suspend`, {})
@@ -202,10 +215,9 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.equal(events.at(-1).data.status, 'suspended')
     assert.ok((await api('/__e2e/state')).counts.cancelled > 0)
     await api('/__e2e/control', { slow: false })
-    const resumed = await runScriptJob(`/api/scripts/tasks/${pausedId}/continue`, {})
+    const resumed = await runScriptJob(`/api/scripts/${pausedId}/write`, { overwrite_passed: false })
     assert.equal(resumed.events.at(-1).event, 'done')
     assert.equal(resumed.events.at(-1).data.status, 'succeeded')
-    assert.equal((await api('/__e2e/state')).tasks.at(-1).status, 'succeeded')
   })
   const ruleCard = page.getByTestId('script-review-rules')
   const trialDrawer = page.getByTestId('rule-trial-drawer')
@@ -236,7 +248,7 @@ async function check(name, action) { await action(); checks.push(name); console.
   const pick = async (id, label) => {
     await ensureTrialDrawerOpen()
     await trialDrawer.getByTestId(id).click()
-    await page.getByRole('option', { name: label, exact: true }).click()
+    await page.getByRole('option', { name: label, exact: typeof label === 'string' }).click()
   }
   const runTrial = async () => {
     await ensureTrialDrawerOpen()
@@ -290,9 +302,9 @@ async function check(name, action) { await action(); checks.push(name); console.
     await ruleCard.getByTestId('contexts-page-only').click()
     await ruleInput('rule-name').fill('合成对白规则'); await ruleInput('rule-criterion').fill('对白必须为无。')
     const savedBefore = await api('/api/settings/script-review-rules'), before = await api('/__e2e/state')
-    trialTaskId = before.tasks.at(-1).id
-    trialPageId = before.pages.find(page => page.task_id === trialTaskId).id
-    await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', `脚本任务 #${trialTaskId}`); await pick('trial-page', '第 1 页')
+    trialTaskId = (before.scripts ?? before.tasks).at(-1).id
+    trialPageId = before.pages.find(page => (page.script_id ?? page.task_id) === trialTaskId).id
+    await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', new RegExp(`\\(#${trialTaskId}\\)$`)); await pick('trial-page', '第 1 页')
     const result = await runTrial()
     assert.equal(result.review.review_source, 'llm'); assert.equal(result.review.passed, false)
     assert.ok(result.jev.rule_results.some(rule => rule.choice === 'blocked'))
@@ -341,7 +353,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     await trialDrawer.locator('.trial-heading').getByText('未发现明确违规', { exact: true }).waitFor()
     await trialDrawer.getByText('依据不足：必要依据不足', { exact: true }).waitFor()
     assert.deepEqual((await api('/__e2e/state')).pages, before.pages)
-    const review = await runScriptJob(`/api/scripts/tasks/${trialTaskId}/review`, { page_nos: [1] })
+    const review = await runScriptJob(`/api/scripts/${trialTaskId}/review`, { page_nos: [1] })
     assert.equal(progressEvents(review.events, 'review')[0].data.summary_code, 'script.review.llm_uncertain')
     assert.equal((await api('/__e2e/state')).counts.writer, before.counts.writer)
     await api('/__e2e/control', { uncertain: false })
@@ -355,14 +367,15 @@ async function check(name, action) { await action(); checks.push(name); console.
     await saveRules(); const before = await api('/__e2e/state')
     assert.equal((await runTrial()).review.review_source, 'structural')
     await trialDrawer.getByText('语义监督已关闭，结构校验通过', { exact: true }).waitFor()
-    const review = await runScriptJob(`/api/scripts/tasks/${trialTaskId}/review`, { page_nos: [1] })
+    const review = await runScriptJob(`/api/scripts/${trialTaskId}/review`, { page_nos: [1] })
     assert.equal(progressEvents(review.events, 'review')[0].data.review_source, 'structural')
-    await runScriptJob('/api/scripts/pages/generate', { ...request, page_no: 4, total_pages: 4 })
+    const singleScript = await createAndConfirmPlannedScript(fixture.project_id, fixture.outline_id, 4, '结构校验单页')
+    await runScriptJob(`/api/scripts/${singleScript.id}/write`, { page_nos: [4], overwrite_passed: true })
     const after = await api('/__e2e/state')
     assert.equal(after.counts.jev, before.counts.jev); assert.equal(after.counts.llm, before.counts.llm)
     const original = before.pages.find(page => page.id === trialPageId)
     const fields = ['summary','characters','clothing','scene','composition','character_action','dialogue']
-    await api(`/api/projects/${fixture.project_id}/pages/1/script`, { task_id: trialTaskId, character_ids: [], ...Object.fromEntries(fields.map(key => [key, original[key]])) }, 'PUT')
+    await api(`/api/scripts/pages/${original.id}`, { scene_id: original.scene_id, section_character_ids: [], ...Object.fromEntries(fields.map(key => [key, original[key]])) }, 'PUT')
     const invalidBefore = await api('/__e2e/state'), result = await runTrial()
     assert.equal(result.structural.status, 'failed'); assert.equal(result.review.passed, false)
     assert.deepEqual((await api('/__e2e/state')).pages, invalidBefore.pages)
@@ -371,7 +384,8 @@ async function check(name, action) { await action(); checks.push(name); console.
     await api('/api/settings/script-review-rules', { rules: defaultRules }, 'PUT')
     await api('/__e2e/control', { slow: true, entered: false, multi_sections: true })
     const before = await api('/__e2e/state')
-    const accepted = await api('/api/scripts/batch', { ...request, total_pages: 4 })
+    const parallelScript = await createAndConfirmPlannedScript(fixture.project_id, fixture.outline_id, 4, '并发规则快照')
+    const accepted = await api(`/api/scripts/${parallelScript.id}/write`, { overwrite_passed: false })
     const running = await waitFor(async () => { const state = await api('/__e2e/state'); return state.control.entered && state.rule_instances.length >= before.rule_instances.length + 4 ? state : false })
     const instances = running.rule_instances.slice(before.rule_instances.length)
     assert.equal(instances.length, 4); assert.equal(new Set(instances.map(item => item.snapshot)).size, 1)
@@ -383,13 +397,13 @@ async function check(name, action) { await action(); checks.push(name); console.
       jev_context_sources: rule.id === 'single_space' ? ['outline'] : rule.jev_context_sources }))
     await api('/api/settings/script-review-rules', { rules: changedRules }, 'PUT')
     assert.ok(instances.filter(item => item.role === 'supervisor').every(item => item.contexts.single_space.length === 0))
-    const pausedId = accepted.task.id
+    const pausedId = parallelScript.id
     await api(`/api/jobs/${accepted.job.id}/suspend`, {})
     const pausedEvents = await api(`/api/jobs/${accepted.job.id}/events`)
     assert.equal(pausedEvents.at(-1).data.status, 'suspended')
     await api('/__e2e/control', { slow: false, multi_sections: false })
     const paused = await api('/__e2e/state')
-    const resumed = await runScriptJob(`/api/scripts/tasks/${pausedId}/continue`, {})
+    const resumed = await runScriptJob(`/api/scripts/${pausedId}/write`, { overwrite_passed: false })
     assert.equal(resumed.events.at(-1).event, 'done')
     assert.equal(resumed.events.at(-1).data.status, 'succeeded')
     assert.ok(progressEvents(resumed.events, 'review').every(item => item.data.review_source === 'structural'))
@@ -403,7 +417,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     await api('/api/settings/script-review-rules', { rules: defaultRules }, 'PUT')
     await page.reload(); await ruleInput('rule-criterion').waitFor()
     await waitFor(async () => (await ruleCard.locator('.rule-row').first().getByRole('switch').getAttribute('aria-checked')) === 'true')
-    await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', `脚本任务 #${trialTaskId}`); await pick('trial-page', '第 1 页')
+    await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', new RegExp(`\\(#${trialTaskId}\\)$`)); await pick('trial-page', '第 1 页')
     await api('/__e2e/control', { slow: true, entered: false })
     const before = await api('/__e2e/state')
     await trialDrawer.getByTestId('rules-test').click()
@@ -435,7 +449,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     const config = await api('/api/settings/jev')
     await api('/api/settings/jev', { ...config, api_key: '', script_supervisor_enabled: false }, 'PUT')
     await api('/__e2e/control', { uncertain: true })
-    await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', `Script task #${trialTaskId}`); await pick('trial-page', 'Page 1')
+    await pick('trial-project', 'Jev 合成验收'); await pick('trial-task', new RegExp(`\\(#${trialTaskId}\\)$`)); await pick('trial-page', 'Page 1')
     const before = await api('/__e2e/state'), uncertain = await runTrial()
     assert.equal(uncertain.review.summary_code, 'script.review.llm_uncertain')
     await trialDrawer.locator('.trial-heading').getByText('No clear violation', { exact: true }).waitFor()

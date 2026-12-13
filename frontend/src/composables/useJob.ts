@@ -12,6 +12,7 @@ import {
   isActiveJobStatus,
   isTerminalJobStatus,
   type BackgroundJob,
+  type JobKind,
   type JobStatus,
   type JobStreamEvent,
   type JobTargetType,
@@ -20,6 +21,8 @@ import { reduceJobEvents, type JobReducer } from '@/runs/types'
 import { useJobsStore, type JobConnectionState, type JobRecord } from '@/stores/jobs'
 
 export type UseJobOptions<State> = {
+  /** 限定监听的 JobKind（同 target_type 下有多种任务时必须指定，避免互相串线）。 */
+  kind?: JobKind | readonly JobKind[]
   reducer?: JobReducer<State>
   initialState?: () => State
   /** 是否在当前目标处于活跃状态但本地尚无 Job 记录时自动查询 /api/jobs 续接。 */
@@ -66,14 +69,26 @@ export function useJob<State = JobStreamEvent[]>(
   let doneNotifiedJobId: number | null = null
   let discoveredTargetKey: string | null = null
 
+  const matchesKind = (jobKind: JobKind): boolean => {
+    if (!options.kind) return true
+    return typeof options.kind === 'string'
+      ? jobKind === options.kind
+      : options.kind.includes(jobKind)
+  }
+
   const job = computed<BackgroundJob | null>(() => {
     const type = resolvedTargetType.value
     const id = resolvedTargetId.value
     if (id === null) return null
-    const latest = jobsStore.getLatestJobForTarget(type, id)
+    const latest = jobsStore.getLatestJobForTarget(type, id, options.kind)
     if (attachedJobId.value !== null) {
       const explicit = jobsStore.getJobRecord(attachedJobId.value)?.job ?? null
-      if (explicit && explicit.target_type === type && explicit.target_id === id) {
+      if (
+        explicit &&
+        explicit.target_type === type &&
+        explicit.target_id === id &&
+        matchesKind(explicit.kind)
+      ) {
         // 同目标出现新的活跃任务或更高 id 的续跑任务时，不能被旧附着句柄遮蔽。
         if (
           latest &&
@@ -170,7 +185,11 @@ export function useJob<State = JobStreamEvent[]>(
     const token = ++discoverSequence
     discovering.value = true
     try {
-      const items = await jobsStore.fetchTargetJobs(type, id, { activeOnly, limit: 1 })
+      const items = await jobsStore.fetchTargetJobs(type, id, {
+        activeOnly,
+        limit: Array.isArray(options.kind) ? 5 : 1,
+        kind: options.kind,
+      })
       if (token !== discoverSequence || resolvedTargetType.value !== type || resolvedTargetId.value !== id) {
         return null
       }
@@ -210,7 +229,8 @@ export function useJob<State = JobStreamEvent[]>(
     if (
       !isEnabled.value ||
       resolvedTargetType.value !== upserted.job.target_type ||
-      resolvedTargetId.value !== upserted.job.target_id
+      resolvedTargetId.value !== upserted.job.target_id ||
+      !matchesKind(upserted.job.kind)
     ) {
       return
     }
@@ -236,7 +256,7 @@ export function useJob<State = JobStreamEvent[]>(
     }
     const id = resolvedTargetId.value
     if (id === null) return null
-    return jobsStore.suspendTarget(resolvedTargetType.value, id)
+    return jobsStore.suspendTarget(resolvedTargetType.value, id, options.kind)
   }
 
   watch(
@@ -274,7 +294,7 @@ export function useJob<State = JobStreamEvent[]>(
       const active =
         currentJobId !== null
           ? jobsStore.getJobRecord(currentJobId)?.job ?? null
-          : jobsStore.getActiveJobForTarget(type, id)
+          : jobsStore.getActiveJobForTarget(type, id, options.kind)
 
       if (active && isActiveJobStatus(active.status)) {
         subscribeToJob(active)

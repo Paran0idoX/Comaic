@@ -22,7 +22,6 @@ from backend.models.comic import (
     ImageSpecCompilation,
     OutfitVariant,
     PageShotPlan,
-    ScriptScene,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -31,13 +30,15 @@ from backend.models.enums import (
     CompilationStatus,
     ImagePromptPresetKind,
     ImagePromptType,
+    ImageSpecSource,
     ImageSpecStaleReason,
     JobKind,
     JobLane,
     JobTargetType,
     PageScriptReviewStatus,
+    ReferencePurpose,
     ResolvedOutputLanguage,
-    ScriptGenerationTaskStatus,
+    ScriptPlanStatus,
     SystemPromptKey,
     VisualAssetRole,
     VisualEntityType,
@@ -58,17 +59,17 @@ from backend.utils.system_prompt_catalog import default_model_system_prompt, mod
 
 
 CONTROL_ROLES = {
-    VisualAssetRole.POSE.value: "pose",
-    VisualAssetRole.DEPTH.value: "depth",
-    VisualAssetRole.CANNY.value: "canny",
-    VisualAssetRole.LINEART.value: "lineart",
+    "pose": "pose",
+    "depth": "depth",
+    "canny": "canny",
+    "lineart": "lineart",
 }
 
 
-def make_image_spec_compile_active_key(script_task_id: int) -> str:
-    """同一脚本任务同时只允许一个活跃 ImageSpec 编译后台 Job。"""
+def make_image_spec_compile_active_key(script_id: int) -> str:
+    """同一剧本同时只允许一个活跃 ImageSpec 编译后台 Job。"""
 
-    return f"image_spec_compile:script_task:{script_task_id}"
+    return f"image_spec_compile:script:{script_id}"
 
 
 class ImageSpecService:
@@ -187,11 +188,12 @@ class ImageSpecService:
     def submit_compile_task(
         self,
         *,
-        task_id: int,
+        script_id: int,
         shot_planner_preset_id: int | None,
         negative_prompt_preset_id: int | None,
         concurrency: int = 8,
         resume_existing: bool = True,
+        overwrite_manual: bool = False,
         page_ids: list[int] | None = None,
         output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
         ui_locale: str | None = None,
@@ -199,7 +201,7 @@ class ImageSpecService:
         """单事务完成校验、冻结页面与规则快照、创建编译记录及 llm 通道后台 Job。"""
 
         context = self._prepare_context(
-            task_id=task_id,
+            script_id=script_id,
             shot_planner_preset_id=shot_planner_preset_id,
             negative_prompt_preset_id=negative_prompt_preset_id,
             page_ids=page_ids,
@@ -211,7 +213,7 @@ class ImageSpecService:
         )
         context["output_language"] = resolved_language
         pages: list[ComicPage] = context["pages"]
-        project_id = int(context["task"].project_id)
+        project_id = int(context["script"].project_id)
         page_contexts = self._build_page_contexts(context)
         contexts_by_page = {
             value["page_id"]: (value, canonical_hash(value))
@@ -228,13 +230,11 @@ class ImageSpecService:
         total_pages = len(pages)
         total_specs = total_pages * len(ImagePromptType)
         normalized_concurrency = max(1, min(int(concurrency), 20))
-        reusable = (
-            self._reusable_specs_by_page(
-                context=context,
-                contexts_by_page=contexts_by_page,
-            )
-            if resume_existing
-            else {}
+        reusable = self._reusable_specs_by_page(
+            context=context,
+            contexts_by_page=contexts_by_page,
+            resume_existing=resume_existing,
+            overwrite_manual=overwrite_manual,
         )
         completed_pages = len(reusable)
         completed_specs = completed_pages * len(ImagePromptType)
@@ -291,7 +291,7 @@ class ImageSpecService:
 
         # 冻结参数仅包含不可变快照与配置主键，绝不写入任何模型 API Key。
         base_params: dict[str, Any] = {
-            "task_id": task_id,
+            "script_id": script_id,
             "project_id": project_id,
             "shot_planner_preset_id": planner_preset.id,
             "negative_prompt_preset_id": (
@@ -307,6 +307,7 @@ class ImageSpecService:
             "output_language": resolved_language.value,
             "concurrency": normalized_concurrency,
             "resume_existing": resume_existing,
+            "overwrite_manual": overwrite_manual,
             "total_pages": total_pages,
             "total_specs": total_specs,
             "initial_completed_pages": completed_pages,
@@ -315,7 +316,7 @@ class ImageSpecService:
             "pending_pages": pending_pages_snapshot,
         }
 
-        active_key = make_image_spec_compile_active_key(task_id)
+        active_key = make_image_spec_compile_active_key(script_id)
         job_repo = JobRepository(self.repository.session)
         # 结束校验阶段留下的只读快照，避免 SQLite WAL 读转写升级触发 SQLITE_BUSY_SNAPSHOT。
         self.repository.rollback()
@@ -326,11 +327,11 @@ class ImageSpecService:
                     raise AppError(
                         code="job.already_active",
                         status_code=409,
-                        debug_message=f"Active image_spec_compile job already exists for script_task:{task_id}",
+                        debug_message=f"Active image_spec_compile job already exists for script:{script_id}",
                     )
                 self.repository.rollback()
                 compilation = self.repository.create_image_spec_compilation(
-                    task_id=task_id,
+                    script_id=script_id,
                     source_hash=compilation_source_hash,
                     total_pages=total_pages,
                     total_specs=total_specs,
@@ -372,7 +373,7 @@ class ImageSpecService:
             except Exception:
                 self.repository.rollback()
                 raise
-        raise RuntimeError(f"Failed to submit image_spec_compile job for script task {task_id}")
+        raise RuntimeError(f"Failed to submit image_spec_compile job for script {script_id}")
 
     def load_llm_config_for_compilation(
         self,
@@ -465,6 +466,7 @@ class ImageSpecService:
         completed_pages: int,
         completed_specs: int,
         failed_pages: list[dict[str, Any]],
+        overwrite_manual: bool = False,
         commit: bool = False,
     ) -> dict[str, Any]:
         """在独立短会话中原子持久化单页 ShotPlan、三类 ImageSpec 及编译进度。"""
@@ -512,8 +514,23 @@ class ImageSpecService:
             if negative_preset_snapshot is not None
             else None
         )
+        compilation = self.repository.get_image_spec_compilation(compilation_id)
+        existing_latest_by_type: dict[ImagePromptType, ImageSpec] = {}
+        if not overwrite_manual and compilation is not None:
+            for item in self.repository.list_latest_specs(script_id=compilation.script_id):
+                if item.page_id == page_id:
+                    existing_latest_by_type[item.prompt_type] = item
+
         spec_ids: list[int] = []
         for prompt_type in ImagePromptType:
+            existing_latest = existing_latest_by_type.get(prompt_type)
+            if (
+                not overwrite_manual
+                and existing_latest is not None
+                and existing_latest.source == ImageSpecSource.MANUAL
+            ):
+                spec_ids.append(existing_latest.id)
+                continue
             combined_source_hash = self._image_spec_source_hash(
                 context_hash=page_context_hash,
                 plan_hash=shot_plan_hash,
@@ -547,12 +564,12 @@ class ImageSpecService:
                 spec_hash=compiled.spec_hash,
                 compiler_key=compiler.compiler_key,
                 compiler_version=compiler.compiler_version,
+                source=ImageSpecSource.COMPILED,
                 commit=False,
             )
             spec_ids.append(spec.id)
 
         self.repository.mark_pages_spec_ready([page_id], commit=False)
-        compilation = self.repository.get_image_spec_compilation(compilation_id)
         if compilation is not None:
             self.repository.update_image_spec_compilation_progress(
                 compilation,
@@ -651,10 +668,12 @@ class ImageSpecService:
         *,
         context: dict[str, Any],
         contexts_by_page: dict[int, tuple[dict[str, Any], str]],
+        resume_existing: bool = True,
+        overwrite_manual: bool = False,
     ) -> dict[int, list[ImageSpec]]:
-        """只复用来源仍完全一致、且三种 Prompt 共用同一 ShotPlan 的页面。"""
+        """复用未过期页，以及未开启 overwrite_manual 时三类均已被人工锁定的页。"""
 
-        latest = self.repository.list_latest_specs(task_id=context["task"].id)
+        latest = self.repository.list_latest_specs(script_id=context["script"].id)
         by_key = {
             (item.page_id, item.prompt_type): item
             for item in latest
@@ -673,9 +692,25 @@ class ImageSpecService:
             if any(item is None for item in specs):
                 continue
             typed_specs = [item for item in specs if item is not None]
-            if len({item.shot_plan_id for item in typed_specs}) != 1:
+            if not overwrite_manual and all(
+                item.source == ImageSpecSource.MANUAL for item in typed_specs
+            ):
+                reusable[page.id] = typed_specs
                 continue
-            shot_plan = typed_specs[0].shot_plan
+            if overwrite_manual and any(
+                item.source == ImageSpecSource.MANUAL for item in typed_specs
+            ):
+                continue
+            if not resume_existing:
+                continue
+            compiled_specs = [
+                item
+                for item in typed_specs
+                if overwrite_manual or item.source != ImageSpecSource.MANUAL
+            ]
+            if len({item.shot_plan_id for item in compiled_specs}) != 1:
+                continue
+            shot_plan = compiled_specs[0].shot_plan
             if (
                 shot_plan.context_hash != page_context_hash
                 or shot_plan.planner_preset_id != expected_planner_id
@@ -692,7 +727,7 @@ class ImageSpecService:
             if shot_plan.plan_hash != current_plan_hash:
                 continue
             valid = True
-            for spec in typed_specs:
+            for spec in compiled_specs:
                 if (
                     spec.context_hash != page_context_hash
                     or spec.negative_prompt_preset_id != expected_negative_id
@@ -797,7 +832,7 @@ class ImageSpecService:
     def _image_spec_compilation_payload(item: ImageSpecCompilation) -> dict[str, Any]:
         return {
             "id": item.id,
-            "task_id": item.script_task_id,
+            "script_id": item.script_id,
             "source_hash": item.source_hash,
             "status": item.status.value,
             "total_pages": item.total_pages,
@@ -811,45 +846,238 @@ class ImageSpecService:
             "updated_at": item.updated_at.isoformat(),
         }
 
-    def list_image_spec_compilations(self, task_id: int) -> list[dict[str, Any]]:
-        if self.repository.get_script_task(task_id) is None:
-            raise ValueError(f"ScriptGenerationTask not found: {task_id}")
+    def list_image_spec_compilations(self, script_id: int) -> list[dict[str, Any]]:
+        if self.repository.get_script(script_id) is None:
+            raise AppError(
+                code="script.not_found",
+                status_code=404,
+                debug_message=f"ComicScript not found: {script_id}",
+            )
         return [
             self._image_spec_compilation_payload(item)
-            for item in self.repository.list_image_spec_compilations(task_id)
+            for item in self.repository.list_image_spec_compilations(script_id)
         ]
 
-    def list_task_specs(
+    def list_script_specs(
         self,
         *,
-        task_id: int,
+        script_id: int,
         prompt_type: ImagePromptType | None = None,
     ) -> list[dict[str, Any]]:
-        task = self.repository.get_script_task(task_id)
-        if task is None:
-            raise ValueError(f"ScriptGenerationTask not found: {task_id}")
-        pages = {page.id: page for page in self.repository.list_task_pages(task_id)}
-        specs = self.repository.list_latest_specs(task_id=task_id, prompt_type=prompt_type)
+        script = self.repository.get_script(script_id)
+        if script is None:
+            raise AppError(
+                code="script.not_found",
+                status_code=404,
+                debug_message=f"ComicScript not found: {script_id}",
+            )
+        pages = {page.id: page for page in self.repository.list_script_pages(script_id)}
+        specs = self.repository.list_latest_specs(
+            script_id=script_id, prompt_type=prompt_type
+        )
         if not specs:
             return []
-        # 与出图前校验使用相同的实时输入和 Hash；历史完成数不代表当前可用数。
         context = self._prepare_context(
-            task_id=task_id, shot_planner_preset_id=None,
-            negative_prompt_preset_id=None, require_review=False,
+            script_id=script_id,
+            shot_planner_preset_id=None,
+            negative_prompt_preset_id=None,
+            require_review=False,
         )
         current = {item["page_id"]: item for item in self._build_page_contexts(context)}
         result = []
         for spec in specs:
-            payload = self._spec_payload(spec, pages[spec.page_id])
-            reasons = self.spec_stale_reasons(spec, current[spec.page_id])
+            page = pages.get(spec.page_id)
+            if page is None:
+                continue
+            payload = self._spec_payload(spec, page)
+            page_ctx = current.get(spec.page_id)
+            reasons = (
+                self.spec_stale_reasons(spec, page_ctx) if page_ctx is not None else []
+            )
             payload.update(spec_stale=bool(reasons), stale_reasons=reasons)
             result.append(payload)
         return result
 
+    def update_image_spec(
+        self,
+        *,
+        spec_id: int,
+        positive_prompt: str,
+        negative_prompt: str = "",
+        reference_asset_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """人工微调单页 ImageSpec 的正向/负向提示词与参考图选择，并追加保存为 manual 版本。"""
+
+        spec = self.repository.get_image_spec(spec_id)
+        if spec is None or spec.page is None:
+            raise AppError(
+                code="image_spec.not_found",
+                status_code=404,
+                debug_message=f"ImageSpec not found: {spec_id}",
+            )
+        normalized_positive = positive_prompt.strip()
+        normalized_negative = negative_prompt.strip()
+        if not normalized_positive:
+            raise AppError("image_spec.prompt_invalid", status_code=422)
+
+        spec_data = deepcopy(spec.spec or {})
+        prompt_block = dict(spec_data.get("prompt") or {})
+        prompt_block["positive"] = normalized_positive
+        prompt_block["negative"] = normalized_negative
+        if spec.prompt_type == ImagePromptType.TAG:
+            prompt_block["tag_text"] = normalized_positive
+            prompt_block["negative_tag_text"] = normalized_negative
+            prompt_block["combined_text"] = "\n".join(
+                part
+                for part in (
+                    str(prompt_block.get("natural_language_text") or "").strip(),
+                    normalized_positive,
+                )
+                if part
+            )
+        elif spec.prompt_type == ImagePromptType.NATURAL_LANGUAGE:
+            prompt_block["natural_language_text"] = normalized_positive
+            prompt_block["negative_natural_language_text"] = normalized_negative
+            prompt_block["combined_text"] = "\n".join(
+                part
+                for part in (
+                    normalized_positive,
+                    str(prompt_block.get("tag_text") or "").strip(),
+                )
+                if part
+            )
+        else:
+            prompt_block["natural_language_text"] = normalized_positive
+            prompt_block["tag_text"] = ""
+            prompt_block["combined_text"] = normalized_positive
+            prompt_block["negative_natural_language_text"] = normalized_negative
+            prompt_block["negative_tag_text"] = ""
+            prompt_block["negative_combined_text"] = normalized_negative
+        spec_data["prompt"] = prompt_block
+        spec_data["manual_edited"] = True
+
+        required_capabilities = list(spec.required_capabilities or ["txt2img"])
+        if reference_asset_ids is not None:
+            deduped_ids = list(dict.fromkeys(int(item) for item in reference_asset_ids))
+            items: list[dict[str, Any]] = []
+            for order, asset_id in enumerate(deduped_ids, start=1):
+                asset = self.repository.get_asset(asset_id)
+                if (
+                    asset is None
+                    or asset.project_id != spec.page.project_id
+                    or asset.status != ApprovalStatus.APPROVED
+                    or asset.stored_object is None
+                ):
+                    raise AppError("image_spec.asset_invalid", status_code=422)
+                items.append(self._manual_reference_plan_item(asset, order))
+            spec_data["reference_plan"] = {
+                "schema_version": 1,
+                "selector_version": "manual",
+                "items": items,
+                "omitted": [],
+                "fallbacks": [],
+                "warnings": [],
+            }
+            required_capabilities = [
+                cap for cap in required_capabilities if cap != "reference_image"
+            ]
+            if items:
+                required_capabilities.append("reference_image")
+            required_capabilities = sorted(set(required_capabilities))
+            spec_data["required_capabilities"] = required_capabilities
+
+        # 人工编辑后对齐当前页面实时 context_hash，避免刚保存就误报过期。
+        resolved_context_hash = spec.context_hash
+        try:
+            current_hashes = self.current_page_context_hashes(
+                spec.page.script_id,
+                page_ids=[spec.page_id],
+            )
+            if spec.page_id in current_hashes:
+                resolved_context_hash = current_hashes[spec.page_id]
+        except (ValueError, AppError):
+            pass
+
+        saved = self.repository.add_image_spec(
+            page_id=spec.page_id,
+            shot_plan_id=spec.shot_plan_id,
+            context_hash=resolved_context_hash,
+            prompt_type=spec.prompt_type,
+            negative_prompt_preset_id=spec.negative_prompt_preset_id,
+            spec=spec_data,
+            positive_prompt=normalized_positive,
+            negative_prompt=normalized_negative,
+            required_capabilities=required_capabilities,
+            warnings=list(spec.warnings or []),
+            source_hash=spec.source_hash,
+            spec_hash=canonical_hash(spec_data),
+            compiler_key=spec.compiler_key,
+            compiler_version=spec.compiler_version,
+            source=ImageSpecSource.MANUAL,
+            commit=True,
+        )
+        payload = self._spec_payload(saved, spec.page)
+        payload.update(spec_stale=False, stale_reasons=[])
+        return payload
+
+    def reset_image_spec(self, *, spec_id: int) -> dict[str, Any]:
+        """放弃手工微调，基于同页同类型最近一次自动编译规格恢复为 compiled 版本。"""
+
+        spec = self.repository.get_image_spec(spec_id)
+        if spec is None or spec.page is None:
+            raise AppError(
+                code="image_spec.not_found",
+                status_code=404,
+                debug_message=f"ImageSpec not found: {spec_id}",
+            )
+        target = spec
+        if spec.source == ImageSpecSource.MANUAL:
+            compiled = self.repository.get_latest_compiled_spec(
+                page_id=spec.page_id,
+                prompt_type=spec.prompt_type,
+            )
+            if compiled is None:
+                raise AppError("image_spec.no_compiled_version", status_code=409)
+            target = self.repository.add_image_spec(
+                page_id=compiled.page_id,
+                shot_plan_id=compiled.shot_plan_id,
+                context_hash=compiled.context_hash,
+                prompt_type=compiled.prompt_type,
+                negative_prompt_preset_id=compiled.negative_prompt_preset_id,
+                spec=deepcopy(compiled.spec or {}),
+                positive_prompt=compiled.positive_prompt,
+                negative_prompt=compiled.negative_prompt,
+                required_capabilities=list(compiled.required_capabilities or []),
+                warnings=deepcopy(compiled.warnings or []),
+                source_hash=compiled.source_hash,
+                spec_hash=compiled.spec_hash,
+                compiler_key=compiled.compiler_key,
+                compiler_version=compiled.compiler_version,
+                source=ImageSpecSource.COMPILED,
+                commit=True,
+            )
+        payload = self._spec_payload(target, spec.page)
+        reasons: list[ImageSpecStaleReason] = []
+        try:
+            context = self._prepare_context(
+                script_id=spec.page.script_id,
+                shot_planner_preset_id=None,
+                negative_prompt_preset_id=None,
+                page_ids=[spec.page_id],
+                require_review=False,
+            )
+            current_list = self._build_page_contexts(context)
+            if current_list:
+                reasons = self.spec_stale_reasons(target, current_list[0])
+        except (ValueError, AppError):
+            pass
+        payload.update(spec_stale=bool(reasons), stale_reasons=reasons)
+        return payload
+
     def spec_stale_reasons(
         self, spec: ImageSpec, current_context: dict[str, Any],
     ) -> list[ImageSpecStaleReason]:
-        """只读比较来源，按用户可处理的输入分类解释过期。"""
+        """只读比较来源，按用户可处理的输入分类解释过期；手工编辑页不受预设规则变更影响。"""
 
         reasons = []
         if spec.context_hash != canonical_hash(current_context):
@@ -864,28 +1092,32 @@ class ImageSpecService:
                     reasons.append(reason)
             if not reasons:
                 reasons.append(ImageSpecStaleReason.INPUTS_CHANGED)
-        if spec.source_hash != self.current_image_spec_source_hash(spec):
+        if (
+            spec.source != ImageSpecSource.MANUAL
+            and spec.source_hash != self.current_image_spec_source_hash(spec)
+        ):
             reasons.append(ImageSpecStaleReason.PROMPT_RULES_CHANGED)
         return reasons
 
-    def current_page_context_source_hash(self, task_id: int) -> str:
+    def current_page_context_source_hash(self, script_id: int) -> str:
         """保留整批输入 Hash 用于审计，生成过期校验使用逐页 Hash。"""
 
         context = self._prepare_context(
-            task_id=task_id,
+            script_id=script_id,
             shot_planner_preset_id=None,
             negative_prompt_preset_id=None,
         )
         return canonical_hash(self._page_context_source_payload(context))
 
     def current_page_context_hashes(
-        self, task_id: int, page_ids: list[int] | None = None,
+        self, script_id: int, page_ids: list[int] | None = None,
     ) -> dict[int, str]:
         """从实时绑定重新构建页面来源；其它页修改不使本页规格过期。"""
 
         context = self._prepare_context(
-            task_id=task_id,
-            shot_planner_preset_id=None, negative_prompt_preset_id=None,
+            script_id=script_id,
+            shot_planner_preset_id=None,
+            negative_prompt_preset_id=None,
             page_ids=page_ids,
             require_review=False,
         )
@@ -931,33 +1163,43 @@ class ImageSpecService:
     def _prepare_context(
         self,
         *,
-        task_id: int,
+        script_id: int,
         shot_planner_preset_id: int | None,
         negative_prompt_preset_id: int | None,
         page_ids: list[int] | None = None,
         require_review: bool = True,
     ) -> dict[str, Any]:
-        """编译要求已审查；只读来源 Hash 查询允许包含待审查页，避免阻塞其它页的有效性展示。"""
+        """编译要求规划已确认且目标页面已审查通过；只读来源 Hash 查询允许待审查页。"""
         self.ensure_default_presets()
-        task = self.repository.get_script_task(task_id)
-        if task is None:
-            raise ValueError(f"ScriptGenerationTask not found: {task_id}")
-        if task.status != ScriptGenerationTaskStatus.SUCCEEDED:
+        script = self.repository.get_script(script_id)
+        if script is None:
             raise AppError(
-                "script.task_not_succeeded",
-                status_code=409,
-                debug_message=(
-                    f"ScriptGenerationTask {task_id} has status {task.status.value}."
-                ),
+                code="script.not_found",
+                status_code=404,
+                debug_message=f"ComicScript not found: {script_id}",
             )
-        pages = [page for page in self.repository.list_task_pages(task_id) if page.summary]
+        if require_review and script.plan_status != ScriptPlanStatus.CONFIRMED:
+            raise AppError(
+                "script.plan_not_confirmed",
+                status_code=409,
+                debug_message=f"ComicScript {script_id} plan is not confirmed.",
+            )
+        pages = [
+            page
+            for page in self.repository.list_script_pages(script_id)
+            if (page.summary or "").strip()
+        ]
         if page_ids is not None:
             requested = set(page_ids)
             if not requested or requested - {page.id for page in pages}:
                 raise AppError("image_generation.page_scope_invalid", status_code=400)
             pages = [page for page in pages if page.id in requested]
         if not pages:
-            raise ValueError(f"Script pages not found for task: {task_id}")
+            raise AppError(
+                "script.pages_not_ready",
+                status_code=409,
+                debug_message=f"Script pages not found for script: {script_id}",
+            )
         unreviewed_page_nos = [
             page.page_no
             for page in pages
@@ -970,7 +1212,7 @@ class ImageSpecService:
                 status_code=409,
                 params={"pages": page_list},
                 debug_message=(
-                    f"Script task {task_id} contains pages without passed supervisor "
+                    f"Script {script_id} contains pages without passed supervisor "
                     f"review: {page_list}."
                 ),
             )
@@ -996,49 +1238,37 @@ class ImageSpecService:
         )
         if planner_preset is None:
             raise ValueError("ShotPlanner prompt preset is required.")
-        assets = self.repository.list_project_assets(task.project_id, approved_only=True)
+        assets = self.repository.list_project_assets(script.project_id, approved_only=True)
         asset_payloads = [self._asset_payload(asset) for asset in assets]
         assets_by_owner: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
         for asset in asset_payloads:
-            if asset["entity_id"] is not None:
-                assets_by_owner[(asset["entity_type"], int(asset["entity_id"]))].append(asset)
-        assets_by_subject: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for asset in asset_payloads:
-            if asset.get("reference_subject_id") is not None:
-                assets_by_subject[int(asset["reference_subject_id"])].append(asset)
-        reference_subjects = self.repository.list_project_reference_subjects(task.project_id)
-        subject_payloads = {
-            subject.id: {
-                "id": subject.id, "entity_type": subject.entity_type.value,
-                "key": subject.key, "name": subject.name,
-                "description": subject.description,
-                "negative_constraints": subject.negative_constraints,
-            }
-            for subject in reference_subjects
-        }
+            owner_id = (
+                asset["character_id"]
+                if asset["entity_type"] == VisualEntityType.CHARACTER.value
+                else (
+                    asset["scene_id"]
+                    if asset["entity_type"] == VisualEntityType.SCENE.value
+                    else asset["prop_id"]
+                )
+            )
+            if owner_id is not None:
+                assets_by_owner[(asset["entity_type"], int(owner_id))].append(asset)
+        props = self.repository.list_project_props(script.project_id)
         prop_catalog = [
             {
-                "id": subject.id, "key": subject.key, "name": subject.name,
-                "description": subject.description,
-                "negative_constraints": subject.negative_constraints,
-                "assets": assets_by_subject.get(subject.id, []),
+                "id": prop.id,
+                "key": prop.prop_key,
+                "name": prop.name,
+                "description": prop.description,
+                "negative_constraints": prop.negative_constraints,
+                "assets": assets_by_owner.get((VisualEntityType.PROP.value, prop.id), []),
             }
-            for subject in reference_subjects
-            if subject.entity_type == VisualEntityType.PROP
+            for prop in props
+            if prop.status != ApprovalStatus.ARCHIVED
         ]
-        # 没有目录的历史物品仍可依据准确的 entity_key 关联，不模糊匹配名称。
-        props_by_key = {item["key"]: item for item in prop_catalog}
-        for asset in asset_payloads:
-            if asset["entity_type"] != VisualEntityType.PROP.value or not asset.get("entity_key"):
-                continue
-            key = str(asset["entity_key"])
-            prop = props_by_key.setdefault(key, {"id": None, "key": key, "name": key, "description": "", "negative_constraints": "", "assets": []})
-            if not any(value["id"] == asset["id"] for value in prop["assets"]):
-                prop["assets"].append(asset)
-        prop_catalog = [props_by_key[key] for key in sorted(props_by_key)]
         active_llm = self.repository.get_active_llm_config()
         return {
-            "task": task,
+            "script": script,
             "pages": pages,
             "planner_preset": planner_preset,
             "planner_system_prompt": self._planner_system_prompt(planner_preset),
@@ -1048,137 +1278,154 @@ class ImageSpecService:
             "assets": assets,
             "asset_payloads": asset_payloads,
             "assets_by_owner": assets_by_owner,
-            "assets_by_reference_subject": assets_by_subject,
-            "reference_subjects": subject_payloads,
             "prop_catalog": prop_catalog,
-            "scenes": self.repository.list_task_scenes(task_id),
+            "scenes": self.repository.list_project_scenes(script.project_id),
             "llm_config_id": active_llm.id if active_llm else None,
             "llm_model": active_llm.default_model if active_llm else None,
         }
 
     def _build_page_contexts(self, context: dict[str, Any]) -> list[dict[str, Any]]:
-        """逐页读取实际绑定，不按角色 key 缓存造型，也不继承上一页临时状态。"""
+        """逐页读取项目级角色、场景与服装绑定，不继承上一页临时状态。"""
 
-        scenes = self._scene_baselines(context)
+        scenes_by_id = self._scene_baselines(context)
         page_contexts = []
         for page in context["pages"]:
-            if page.script_scene is None or page.script_scene.scene_key not in scenes:
+            bound_scene = page.bound_scene or page.planned_scene
+            if bound_scene is None or bound_scene.id not in scenes_by_id:
                 raise ValueError(f"Page {page.page_no} has no bound scene.")
             characters = []
             bindings = []
-            for character in sorted(page.visual_characters, key=lambda value: value.character_key):
-                outline = character.outline_character
-                if outline is None:
-                    raise ValueError(f"ScriptCharacter has no outline baseline: {character.character_key}")
-                selected_outfit = character.outfit_variant
-                outfit = (selected_outfit if selected_outfit is not None
-                          and selected_outfit.status == ApprovalStatus.APPROVED else None)
-                if outfit is not None:
-                    outfit_state = self._outfit_state_payload(
-                        outfit, context["assets_by_owner"].get((VisualEntityType.OUTFIT.value, outfit.id), []),
+            for section_char in sorted(
+                page.visual_characters,
+                key=lambda value: value.character.character_key if value.character else str(value.id),
+            ):
+                project_char = section_char.character
+                if project_char is None:
+                    raise ValueError(
+                        f"ScriptSectionCharacter has no project character: {section_char.id}"
                     )
-                    accessories = ", ".join(str(value) for value in outfit_state["accessories"])
+                selected_outfit = section_char.outfit_variant
+                outfit = (
+                    selected_outfit
+                    if selected_outfit is not None
+                    and selected_outfit.status == ApprovalStatus.APPROVED
+                    else None
+                )
+                if outfit is not None:
+                    outfit_state = self._outfit_state_payload(outfit, [])
+                    accessories = ", ".join(
+                        str(value) for value in outfit_state["accessories"]
+                    )
                 else:
                     outfit_state = {
-                        "variant_id": None, "key": "", "name": "",
-                        "description": character.current_clothing.strip() or outline.default_clothing.strip(),
-                        "garment_components": [], "layer_order": [], "colors": [],
-                        "materials": [], "patterns": [], "accessories": [],
-                        "trigger_tokens": [], "negative_constraints": "", "assets": [],
-                        "garment_states": {}, "conditions": {},
+                        "variant_id": None,
+                        "key": "",
+                        "name": "",
+                        "description": (
+                            section_char.current_clothing.strip()
+                            or project_char.default_clothing.strip()
+                        ),
+                        "garment_components": [],
+                        "layer_order": [],
+                        "colors": [],
+                        "materials": [],
+                        "patterns": [],
+                        "accessories": [],
+                        "trigger_tokens": [],
+                        "negative_constraints": "",
+                        "assets": [],
+                        "garment_states": {},
+                        "conditions": {},
                     }
-                    accessories = character.current_accessories.strip() or outline.default_accessories.strip()
-                characters.append({
-                    "character_key": character.character_key,
-                    "outline_character_id": outline.id,
-                    "name": character.name or outline.name,
-                    "identity": {
-                        "role": outline.role, "background": outline.background,
-                        "appearance": outline.appearance,
-                        "negative_constraints": outline.negative_constraints,
+                    accessories = (
+                        section_char.current_accessories.strip()
+                        or project_char.default_accessories.strip()
+                    )
+                characters.append(
+                    {
+                        "character_key": project_char.character_key,
+                        "character_id": project_char.id,
+                        "name": project_char.name or project_char.character_key,
+                        "identity": {
+                            "role": project_char.role,
+                            "background": project_char.background,
+                            "appearance": project_char.appearance,
+                            "negative_constraints": project_char.negative_constraints,
+                        },
+                        "hairstyle": (
+                            section_char.current_hairstyle.strip()
+                            or project_char.default_hairstyle.strip()
+                        ),
+                        "outfit": outfit_state,
+                        "accessories": {"description": accessories, "states": {}},
+                        "negative_constraints": section_char.negative_constraints,
+                        "identity_assets": context["assets_by_owner"].get(
+                            (VisualEntityType.CHARACTER.value, project_char.id), []
+                        ),
+                        "conditions": {},
+                        "held_props": [],
+                        "held_prop_assets": [],
+                        "section_context": {
+                            "current_state": section_char.current_state,
+                            "emotion": section_char.emotion,
+                            "temporary_changes": section_char.temporary_changes,
+                        },
+                    }
+                )
+                bindings.append(
+                    {
+                        "section_character_id": section_char.id,
+                        "character_id": project_char.id,
+                        "outfit_variant_id": selected_outfit.id if selected_outfit else None,
+                        "outfit_status": selected_outfit.status.value if selected_outfit else None,
+                        "outfit_version": selected_outfit.version if selected_outfit else None,
+                    }
+                )
+            page_scene = deepcopy(scenes_by_id[bound_scene.id])
+            page_contexts.append(
+                {
+                    "schema_version": 3,
+                    "context_builder_version": self.PAGE_CONTEXT_VERSION,
+                    "page_id": page.id,
+                    "page_no": page.page_no,
+                    "page_script": self._page_payload(page),
+                    "characters": characters,
+                    "scene": page_scene,
+                    "scene_conditions": page_scene_conditions(page),
+                    "prop_catalog": deepcopy(context["prop_catalog"]),
+                    "source_bindings": {
+                        "section_id": page.section_id,
+                        "scene_id": bound_scene.id,
+                        "scene_status": bound_scene.status.value,
+                        "characters": bindings,
                     },
-                    "hairstyle": character.current_hairstyle.strip() or outline.default_hairstyle.strip(),
-                    "outfit": outfit_state,
-                    "accessories": {"description": accessories, "states": {}},
-                    "negative_constraints": character.negative_constraints,
-                    "identity_assets": context["assets_by_owner"].get((VisualEntityType.CHARACTER.value, outline.id), []),
-                    # 保留旧 JSON 读取形状，但新流程不维护持有者或持久状态。
-                    "conditions": {}, "held_props": [], "held_prop_assets": [],
-                    "section_context": {
-                        "current_state": character.current_state,
-                        "emotion": character.emotion,
-                        "temporary_changes": character.temporary_changes,
-                    },
-                })
-                bindings.append({
-                    "script_character_id": character.id,
-                    "outline_character_id": outline.id,
-                    "outfit_variant_id": selected_outfit.id if selected_outfit else None,
-                    "outfit_status": selected_outfit.status.value if selected_outfit else None,
-                    "outfit_version": selected_outfit.version if selected_outfit else None,
-                })
-            selected_scene = page.script_scene.selected_visual_version
-            page_scene = deepcopy(scenes[page.script_scene.scene_key])
-            page_contexts.append({
-                "schema_version": 2,
-                "context_builder_version": self.PAGE_CONTEXT_VERSION,
-                "page_id": page.id, "page_no": page.page_no,
-                "page_script": self._page_payload(page),
-                "characters": characters,
-                "scene": page_scene,
-                "scene_conditions": page_scene_conditions(page),
-                "prop_catalog": deepcopy(context["prop_catalog"]),
-                "source_bindings": {
-                    "section_id": page.section_id, "scene_id": page.scene_id,
-                    "scene_visual_version_id": selected_scene.id if selected_scene else None,
-                    "scene_visual_status": selected_scene.status.value if selected_scene else None,
-                    "scene_visual_version": selected_scene.version if selected_scene else None,
-                    "characters": bindings,
-                },
-            })
+                }
+            )
         return page_contexts
 
-    def _scene_baselines(self, context: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        result: dict[str, dict[str, Any]] = {}
+    def _scene_baselines(self, context: dict[str, Any]) -> dict[int, dict[str, Any]]:
+        result: dict[int, dict[str, Any]] = {}
         for scene in context["scenes"]:
-            reference_subject = context["reference_subjects"].get(scene.reference_subject_id) or {}
-            version = scene.selected_visual_version
-            approved_version = (
-                version if version is not None and version.status == ApprovalStatus.APPROVED else None
-            )
-            result[scene.scene_key] = {
+            approved = scene.status == ApprovalStatus.APPROVED
+            result[scene.id] = {
+                "scene_id": scene.id,
                 "scene_key": scene.scene_key,
-                "script_scene_id": scene.id,
                 "name": scene.name,
                 "location_type": scene.location_type,
                 "time": "",
                 "lighting": "",
                 "weather": "",
                 "environment_details": scene.environment_details,
-                "color_palette": list(approved_version.color_palette or [])
-                if approved_version
-                else scene.color_palette,
+                "color_palette": scene.color_palette,
                 "negative_constraints": scene.negative_constraints,
-                "visual_version_id": approved_version.id if approved_version else None,
-                "visual_version": approved_version.version if approved_version else None,
-                "reference_subject_id": scene.reference_subject_id,
-                "reference_subject_key": reference_subject.get("key", ""),
-                "reference_subject_name": reference_subject.get("name", ""),
-                "reference_description": reference_subject.get("description", ""),
-                "reference_negative_constraints": reference_subject.get("negative_constraints", ""),
-                "catalog_assets": [asset for asset in context["assets_by_reference_subject"].get(scene.reference_subject_id, []) if asset.get("entity_id") is None],
-                "landmarks": list(approved_version.landmarks or [])
-                if approved_version
-                else [],
-                "spatial_relations": deepcopy(approved_version.spatial_relations or {})
-                if approved_version
-                else {},
+                "landmarks": list(scene.landmarks or []) if approved else [],
+                "spatial_relations": deepcopy(scene.spatial_relations or {}) if approved else {},
                 "object_states": {},
                 "light_states": {},
-                "camera_presets": list(approved_version.camera_presets or [])
-                if approved_version
-                else [],
-                "assets": [],
+                "camera_presets": list(scene.camera_presets or []) if approved else [],
+                "assets": context["assets_by_owner"].get(
+                    (VisualEntityType.SCENE.value, scene.id), []
+                ),
             }
         return result
 
@@ -1366,25 +1613,28 @@ class ImageSpecService:
     def _page_context_source_payload(
         self, context: dict[str, Any], page_contexts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """来源包含真实页设定和参考资产；独立版本让旧事件规格要求重新准备。"""
+        """来源包含真实页设定和参考资产。"""
 
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "context_builder_version": self.PAGE_CONTEXT_VERSION,
-            "task_id": context["task"].id,
+            "script_id": context["script"].id,
             "pages": page_contexts if page_contexts is not None else self._build_page_contexts(context),
         }
 
     @staticmethod
     def _page_payload(page: ComicPage) -> dict[str, Any]:
+        bound_scene = page.bound_scene or page.planned_scene
         return {
             "scene_conditions": page_scene_conditions(page),
             "page_id": page.id,
             "page_no": page.page_no,
             "section_no": page.section.section_no if page.section else None,
-            "scene_key": page.script_scene.scene_key if page.script_scene else "",
+            "scene_key": bound_scene.scene_key if bound_scene else "",
             "character_keys": sorted(
-                character.character_key for character in page.visual_characters
+                section_char.character.character_key
+                for section_char in page.visual_characters
+                if section_char.character is not None
             ),
             "summary": page.summary or "",
             "characters": page.characters or "",
@@ -1403,7 +1653,7 @@ class ImageSpecService:
     ) -> dict[str, Any]:
         return {
             "id": item.id,
-            "outline_character_id": item.outline_character_id,
+            "character_id": item.character_id,
             "key": item.key,
             "version": item.version,
             "name": item.name,
@@ -1460,25 +1710,64 @@ class ImageSpecService:
         return {
             "id": asset.id,
             "entity_type": asset.entity_type.value,
-            "entity_id": asset.entity_id,
-            "entity_key": asset.entity_key,
-            "role": asset.role.value,
-            "reference_subject_id": asset.reference_subject_id,
+            "character_id": asset.character_id,
+            "scene_id": asset.scene_id,
+            "prop_id": asset.prop_id,
             "outfit_variant_id": asset.outfit_variant_id,
-            "storage_kind": asset.storage_kind.value,
+            "role": asset.role.value,
             "object_id": asset.object_id,
             "object_key": asset.stored_object.key if asset.stored_object else None,
             "object_url": object_url(asset.object_id),
-            "renderer_locator": asset.renderer_locator,
             "sha256": asset.sha256,
             "version": asset.version,
             "mime_type": asset.mime_type,
             "width": asset.width,
             "height": asset.height,
-            "crop_metadata": deepcopy(asset.crop_metadata or {}),
-            "mask_asset_id": asset.mask_asset_id,
             "derived_from_asset_id": asset.derived_from_asset_id,
         }
+
+    @classmethod
+    def _manual_reference_plan_item(
+        cls, asset: VisualAsset, order: int
+    ) -> dict[str, Any]:
+        category = asset.entity_type.value
+        owner_id = asset.character_id or asset.scene_id or asset.prop_id
+        owner_key = str(owner_id or "")
+        owner_name = owner_key
+        if asset.entity_type == VisualEntityType.CHARACTER and asset.character is not None:
+            owner_key = asset.character.character_key
+            owner_name = asset.character.name or owner_key
+        elif asset.entity_type == VisualEntityType.SCENE and asset.scene is not None:
+            owner_key = asset.scene.scene_key
+            owner_name = asset.scene.name or owner_key
+        elif asset.entity_type == VisualEntityType.PROP and asset.prop is not None:
+            owner_key = asset.prop.prop_key
+            owner_name = asset.prop.name or owner_key
+        purpose = {
+            VisualEntityType.CHARACTER: ReferencePurpose.IDENTITY,
+            VisualEntityType.SCENE: ReferencePurpose.SCENE,
+            VisualEntityType.PROP: ReferencePurpose.PROP,
+        }[asset.entity_type]
+        payload = cls._asset_payload(asset)
+        payload.update(
+            {
+                "asset_id": asset.id,
+                "order": order,
+                "owner": {
+                    "category": category,
+                    "id": owner_id,
+                    "key": owner_key,
+                    "name": owner_name,
+                },
+                "purpose": purpose.value,
+                "reason": "Use this manually selected reference image.",
+                "reason_code": "reference.selection.manual",
+                "priority": order,
+                "is_primary": True,
+                "is_required": True,
+            }
+        )
+        return payload
 
     @staticmethod
     def _negative_prompt_payload(item: ImagePromptPreset | dict[str, Any] | None) -> dict[str, str]:
@@ -1530,6 +1819,7 @@ class ImageSpecService:
             "shot_plan_id": spec.shot_plan_id,
             "context_hash": spec.context_hash,
             "prompt_type": spec.prompt_type.value,
+            "source": spec.source.value,
             "spec": deepcopy(spec.spec or {}),
             "positive_prompt": spec.positive_prompt,
             "negative_prompt": spec.negative_prompt,
@@ -1540,4 +1830,5 @@ class ImageSpecService:
             "compiler_key": spec.compiler_key,
             "compiler_version": spec.compiler_version,
             "created_at": spec.created_at.isoformat(),
+            "updated_at": spec.updated_at.isoformat(),
         }

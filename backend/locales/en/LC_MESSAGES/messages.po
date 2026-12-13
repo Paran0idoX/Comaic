@@ -397,3 +397,87 @@ msgstr "No trackable generation batch exists for this script task; start a new b
 
 msgid "image_spec.compilation_not_found"
 msgstr "ImageSpec compilation record not found."
+
+msgid "outline.empty"
+msgstr "Outline content cannot be empty."
+
+msgid "outline.not_confirmed"
+msgstr "Confirm the outline version first."
+
+msgid "outline.character_not_found"
+msgstr "Project character baseline not found."
+
+msgid "outline.character_invalid"
+msgstr "Character key and name must be non-empty and valid."
+
+msgid "outline.character_key_exists"
+msgstr "Character key already exists."
+
+msgid "outline.character_key_duplicate"
+msgstr "Duplicate character keys found in request."
+
+msgid "outline.character_in_use"
+msgstr "This character is referenced by script sections and cannot be deleted; archive it instead."
+
+msgid "outline.extraction_not_found"
+msgstr "Character extraction proposal not found."
+
+msgid "outline.extraction_state_invalid"
+msgstr "This character extraction proposal has already been resolved."
+
+msgid "script.not_found"
+msgstr "Comic script not found."
+
+msgid "script.plan_empty"
+msgstr "Generate or create a section plan first."
+
+msgid "script.plan_invalid"
+msgstr "The section plan is invalid or incomplete."
+
+msgid "script.plan_not_confirmed"
+msgstr "Confirm the section plan before proceeding."
+
+msgid "script.plan_page_range_invalid"
+msgstr "Section page ranges must continuously cover pages 1 to total_pages without overlap."
+
+msgid "script.plan_beat_required"
+msgstr "Every planned page requires a core beat."
+
+msgid "script.total_pages_change_via_plan"
+msgstr "Adjust total pages in the section plan editor once a plan exists."
+
+msgid "script.pages_not_ready"
+msgstr "This script has no written page scripts yet."
+
+msgid "visual.owner_invalid"
+msgstr "Target owner is invalid or does not belong to this project."
+
+msgid "visual.scene_not_found"
+msgstr "Project scene not found."
+
+msgid "visual.scene_invalid"
+msgstr "Scene name and key must be non-empty and valid."
+
+msgid "visual.scene_key_exists"
+msgstr "Scene key already exists."
+
+msgid "visual.scene_in_use"
+msgstr "This scene is referenced by script sections or pages and cannot be deleted; archive it instead."
+
+msgid "visual.prop_not_found"
+msgstr "Project prop not found."
+
+msgid "visual.prop_invalid"
+msgstr "Prop name and key must be non-empty and valid."
+
+msgid "visual.prop_key_exists"
+msgstr "Prop key already exists."
+
+msgid "image_spec.prompt_invalid"
+msgstr "Positive prompt cannot be empty."
+
+msgid "image_spec.asset_invalid"
+msgstr "Selected reference assets must belong to this project and be approved."
+
+msgid "image_spec.no_compiled_version"
+msgstr "No compiled ImageSpec version is available to restore."

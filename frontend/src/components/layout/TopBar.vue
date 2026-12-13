@@ -47,12 +47,12 @@ let lastFocusRefreshAt = 0
 const FOCUS_REFRESH_THROTTLE_MS = 2000
 
 const switchProject = async (projectId: number | null) => {
-  const rememberedTaskId = projectContext.getLastScriptTaskId(projectId)
+  const rememberedScriptId = projectContext.getLastScriptId(projectId)
   const query = buildProjectSwitchQuery(
     route.path,
     route.query as Record<string, unknown>,
     projectId,
-    rememberedTaskId,
+    rememberedScriptId,
   )
   await router.replace({ query })
   selectedProjectId.value = projectId

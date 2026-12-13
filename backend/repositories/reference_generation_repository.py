@@ -11,21 +11,20 @@ from sqlalchemy.orm import Session, selectinload
 from backend.models.comic import (
     ComicProject,
     ImageGenerationToolPreset,
-    OutlineCharacter,
-    OutlineVersion,
     OutfitVariant,
+    ProjectCharacter,
+    ProjectProp,
+    ProjectScene,
     ReferenceGenerationRun,
     ReferenceGenerationTask,
     ReferenceImage,
-    ReferenceSubject,
-    SceneVisualVersion,
     VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
+    EntityLifecycleStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
-    OutlineVersionStatus,
     VisualAssetRole,
     VisualEntityType,
 )
@@ -41,43 +40,32 @@ class ReferenceGenerationRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    def get_character(self, character_id: int) -> OutlineCharacter | None:
-        return self.session.scalar(
-            select(OutlineCharacter)
-            .where(OutlineCharacter.id == character_id)
-            .options(selectinload(OutlineCharacter.outline_version))
-        )
-
-    def get_outline_version(self, outline_version_id: int) -> OutlineVersion | None:
-        return self.session.get(OutlineVersion, outline_version_id)
-
     def get_project(self, project_id: int) -> ComicProject | None:
         return self.session.get(ComicProject, project_id)
 
-    def get_active_confirmed_outline_version(
-        self, project_id: int
-    ) -> OutlineVersion | None:
-        return self.session.scalar(
-            select(OutlineVersion)
-            .where(
-                OutlineVersion.project_id == project_id,
-                OutlineVersion.status == OutlineVersionStatus.ACTIVE,
-                OutlineVersion.confirmed_at.is_not(None),
-            )
-            .order_by(OutlineVersion.created_at.desc(), OutlineVersion.id.desc())
-            .limit(1)
-        )
+    def get_character(self, character_id: int) -> ProjectCharacter | None:
+        return self.session.get(ProjectCharacter, character_id)
 
-    def list_outline_characters(
-        self, outline_version_id: int
-    ) -> list[OutlineCharacter]:
+    def list_project_characters(self, project_id: int) -> list[ProjectCharacter]:
         return list(
             self.session.scalars(
-                select(OutlineCharacter)
-                .where(OutlineCharacter.outline_version_id == outline_version_id)
-                .order_by(OutlineCharacter.character_key, OutlineCharacter.id)
+                select(ProjectCharacter)
+                .where(
+                    ProjectCharacter.project_id == project_id,
+                    ProjectCharacter.status == EntityLifecycleStatus.ACTIVE,
+                )
+                .order_by(ProjectCharacter.character_key, ProjectCharacter.id)
             )
         )
+
+    def get_scene(self, scene_id: int) -> ProjectScene | None:
+        return self.session.get(ProjectScene, scene_id)
+
+    def get_prop(self, prop_id: int) -> ProjectProp | None:
+        return self.session.get(ProjectProp, prop_id)
+
+    def get_outfit_variant(self, outfit_variant_id: int) -> OutfitVariant | None:
+        return self.session.get(OutfitVariant, outfit_variant_id)
 
     def get_tool(self, tool_id: int) -> ImageGenerationToolPreset | None:
         return self.session.get(ImageGenerationToolPreset, tool_id)
@@ -86,15 +74,14 @@ class ReferenceGenerationRepository:
         self,
         *,
         project_id: int,
-        character_id: int | None,
         tool: ImageGenerationToolPreset,
         candidate_count: int,
         prompts: dict[str, dict[str, str]],
         seeds: list[int],
         entity_type: VisualEntityType = VisualEntityType.CHARACTER,
-        entity_id: int | None = None,
-        entity_key: str | None = None,
-        reference_subject_id: int | None = None,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
         outfit_variant_id: int | None = None,
         roles: tuple[VisualAssetRole, ...] | None = None,
         source_asset_ids: list[int] | None = None,
@@ -102,15 +89,15 @@ class ReferenceGenerationRepository:
         specs: dict[str, dict] | None = None,
         commit: bool = True,
     ) -> ReferenceGenerationTask:
+        selected = roles or REFERENCE_ROLES
         task = ReferenceGenerationTask(
             project_id=project_id,
-            outline_character_id=character_id,
             entity_type=entity_type,
-            entity_id=entity_id if entity_id is not None else character_id,
-            entity_key=entity_key,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
-            selected_roles=[role.value for role in roles or REFERENCE_ROLES],
+            selected_roles=[role.value for role in selected],
             source_asset_ids=list(source_asset_ids or []),
             subject_snapshot=deepcopy(subject_snapshot or {}),
             tool_preset_id=tool.id,
@@ -121,13 +108,13 @@ class ReferenceGenerationRepository:
             progress={
                 "completed": 0,
                 "failed": 0,
-                "total": candidate_count * len(roles or REFERENCE_ROLES),
+                "total": candidate_count * len(selected),
             },
         )
         self.session.add(task)
         self.session.flush()
         for candidate_index, seed in enumerate(seeds, start=1):
-            for role in roles or REFERENCE_ROLES:
+            for role in selected:
                 prompt = prompts[role.value]
                 spec = {
                     "prompt": {
@@ -151,7 +138,6 @@ class ReferenceGenerationRepository:
                         seed=seed,
                         provider=tool.provider,
                         prompt_type=tool.prompt_type,
-                        # 候选详情展示实际冻结 Prompt，任务表仍保留用户编辑的原始输入。
                         positive_prompt=spec["prompt"]["positive"],
                         negative_prompt=spec["prompt"]["negative"],
                         status=GenerationRunStatus.PENDING,
@@ -161,7 +147,6 @@ class ReferenceGenerationRepository:
                         applied_spec=deepcopy(spec),
                     )
                 )
-        # 批量创建由 Service 一次提交，任何输入错误都不能留下半批收费任务。
         if commit:
             self.session.commit()
         else:
@@ -173,26 +158,27 @@ class ReferenceGenerationRepository:
             select(ReferenceGenerationTask)
             .where(ReferenceGenerationTask.id == task_id)
             .options(
-                selectinload(ReferenceGenerationTask.outline_character),
+                selectinload(ReferenceGenerationTask.character),
+                selectinload(ReferenceGenerationTask.scene),
+                selectinload(ReferenceGenerationTask.prop),
+                selectinload(ReferenceGenerationTask.outfit_variant),
                 selectinload(ReferenceGenerationTask.tool_preset),
-                selectinload(ReferenceGenerationTask.runs).selectinload(
-                    ReferenceGenerationRun.images
-                ).selectinload(ReferenceImage.stored_object),
+                selectinload(ReferenceGenerationTask.runs)
+                .selectinload(ReferenceGenerationRun.images)
+                .selectinload(ReferenceImage.stored_object),
             )
         )
 
-    def list_character_tasks(
-        self, character_id: int
-    ) -> list[ReferenceGenerationTask]:
+    def list_character_tasks(self, character_id: int) -> list[ReferenceGenerationTask]:
         statement = (
             select(ReferenceGenerationTask)
-            .where(ReferenceGenerationTask.outline_character_id == character_id)
+            .where(ReferenceGenerationTask.character_id == character_id)
             .options(
-                selectinload(ReferenceGenerationTask.outline_character),
+                selectinload(ReferenceGenerationTask.character),
                 selectinload(ReferenceGenerationTask.tool_preset),
-                selectinload(ReferenceGenerationTask.runs).selectinload(
-                    ReferenceGenerationRun.images
-                ).selectinload(ReferenceImage.stored_object),
+                selectinload(ReferenceGenerationTask.runs)
+                .selectinload(ReferenceGenerationRun.images)
+                .selectinload(ReferenceImage.stored_object),
             )
             .order_by(
                 ReferenceGenerationTask.created_at.desc(),
@@ -219,11 +205,7 @@ class ReferenceGenerationRepository:
             self.session.flush()
         return self.get_task(task_id)  # type: ignore[return-value]
 
-    def update_run(
-        self,
-        run_id: int,
-        **values: Any,
-    ) -> ReferenceGenerationRun:
+    def update_run(self, run_id: int, **values: Any) -> ReferenceGenerationRun:
         run = self.session.get(ReferenceGenerationRun, run_id)
         if run is None:
             raise ValueError(f"ReferenceGenerationRun not found: {run_id}")
@@ -277,15 +259,6 @@ class ReferenceGenerationRepository:
             )
         )
 
-    def get_outfit_variant(self, outfit_variant_id: int) -> OutfitVariant | None:
-        return self.session.get(OutfitVariant, outfit_variant_id)
-
-    def get_reference_subject(self, subject_id: int) -> ReferenceSubject | None:
-        return self.session.get(ReferenceSubject, subject_id)
-
-    def get_scene_visual_version(self, version_id: int) -> SceneVisualVersion | None:
-        return self.session.get(SceneVisualVersion, version_id)
-
     def get_visual_asset(self, asset_id: int) -> VisualAsset | None:
         return self.session.scalar(
             select(VisualAsset)
@@ -294,21 +267,16 @@ class ReferenceGenerationRepository:
         )
 
     def get_latest_approved_character_face_asset(
-        self,
-        *,
-        project_id: int,
-        entity_type: VisualEntityType,
-        entity_id: int | None,
+        self, *, project_id: int, character_id: int
     ) -> VisualAsset | None:
         return self.session.scalar(
             select(VisualAsset)
             .where(
                 VisualAsset.project_id == project_id,
-                VisualAsset.entity_type == entity_type,
-                VisualAsset.entity_id == entity_id,
+                VisualAsset.entity_type == VisualEntityType.CHARACTER,
+                VisualAsset.character_id == character_id,
                 VisualAsset.role == VisualAssetRole.IDENTITY_FACE,
                 VisualAsset.status == ApprovalStatus.APPROVED,
-                VisualAsset.object_id.is_not(None),
             )
             .options(selectinload(VisualAsset.stored_object))
             .order_by(VisualAsset.version.desc(), VisualAsset.id.desc())
@@ -320,8 +288,9 @@ class ReferenceGenerationRepository:
         project_id: int,
         *,
         entity_type: VisualEntityType | None = None,
-        entity_id: int | None = None,
-        reference_subject_id: int | None = None,
+        character_id: int | None = None,
+        scene_id: int | None = None,
+        prop_id: int | None = None,
         limit: int = 200,
     ) -> list[int]:
         query = select(ReferenceGenerationTask.id).where(
@@ -329,12 +298,12 @@ class ReferenceGenerationRepository:
         )
         if entity_type is not None:
             query = query.where(ReferenceGenerationTask.entity_type == entity_type)
-        if entity_id is not None:
-            query = query.where(ReferenceGenerationTask.entity_id == entity_id)
-        if reference_subject_id is not None:
-            query = query.where(
-                ReferenceGenerationTask.reference_subject_id == reference_subject_id
-            )
+        if character_id is not None:
+            query = query.where(ReferenceGenerationTask.character_id == character_id)
+        if scene_id is not None:
+            query = query.where(ReferenceGenerationTask.scene_id == scene_id)
+        if prop_id is not None:
+            query = query.where(ReferenceGenerationTask.prop_id == prop_id)
         return list(
             self.session.scalars(
                 query.order_by(ReferenceGenerationTask.id.desc()).limit(limit)
