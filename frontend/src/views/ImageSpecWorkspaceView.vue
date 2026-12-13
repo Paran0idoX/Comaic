@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import InfoTip from '@/components/workspace/InfoTip.vue'
-import { Delete, EditPen, MagicStick, MoreFilled, Plus, Refresh, Search, Setting, VideoPause, View } from '@element-plus/icons-vue'
+import { MagicStick, Refresh, Search, Setting, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import { apiErrorMessage } from '@/api/errors'
 import {
@@ -23,23 +22,48 @@ import {
   type ImageSpecPreset,
   type ImageSpecPresetKind,
 } from '@/api/imageSpecs'
-import { isTerminalJobStatus } from '@/api/jobs'
+import { isTerminalJobStatus, type JobStatus } from '@/api/jobs'
 import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
+import { listLLMConfigs } from '@/api/settings'
+import ImageSpecConfigDrawer from '@/components/imageSpecs/ImageSpecConfigDrawer.vue'
+import {
+  buildImageSpecStageItems,
+  IMAGE_SPEC_PROMPT_TYPE_ORDER,
+  parsePromptType,
+  resolvePageSpecForType,
+  shouldAutoOpenSpecConfigDrawer,
+  type ImageSpecDrawerSection,
+} from '@/components/imageSpecs/imageSpecUi'
+import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
+import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
+import { buildSettingsTabLocation } from '@/components/layout/shellNavigation'
+import { isActiveLlmConfigReady } from '@/components/outline/outlineUi'
+import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
+import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import ReferenceImagePlan from '@/components/workspace/ReferenceImagePlan.vue'
+import type { StageStatusItem } from '@/components/workspace/stageStatus'
+import StageStatusStrip from '@/components/workspace/StageStatusStrip.vue'
+import WorkspaceContextBar from '@/components/workspace/WorkspaceContextBar.vue'
 import { useJob } from '@/composables/useJob'
-import { useProjectContextStore } from '@/stores/projectContext'
 import { usePromptLanguage } from '@/composables/usePromptLanguage'
-import { useActivityCenterStore } from '@/stores/activityCenter'
-import { useJobsStore } from '@/stores/jobs'
 import {
   applyImageSpecCompileRunToCompilation,
   createImageSpecCompileRunState,
   reduceImageSpecCompileEvent,
 } from '@/runs/imageSpecCompile'
+import { useActivityCenterStore } from '@/stores/activityCenter'
+import { useJobsStore } from '@/stores/jobs'
+import { useProjectContextStore } from '@/stores/projectContext'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
-import WorkflowReadiness, {
-  type ReadinessItem,
-} from '@/components/workspace/WorkflowReadiness.vue'
+
+type LegacyReadinessItem = {
+  key: string
+  label: string
+  detail: string
+  status: 'ready' | 'pending' | 'blocked' | 'info'
+  to?: RouteLocationRaw
+  actionLabel?: string
+}
 
 const { t } = useI18n()
 const route = useRoute()
@@ -61,19 +85,42 @@ const concurrency = ref(8)
 const compileSubmitting = ref(false)
 const compileSuspending = ref(false)
 const selectedCompilationId = ref<number | null>(null)
-const configurationOpen = ref(true)
+const loadingTasks = ref(false)
+const llmConfigMissing = ref(false)
+const projectManagerVisible = ref(false)
+const configDrawerVisible = ref(false)
+const configDrawerSection = ref<ImageSpecDrawerSection>('config')
+const dismissedAutoDrawerTaskId = ref<number | null>(null)
+const selectedPromptType = ref<ImagePromptType>(
+  parsePromptType(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('comaic-image-spec-prompt-type') : null,
+  ),
+)
 const taskLocationUnavailable = ref(false)
 const compilationLocationUnavailable = ref(false)
-const targetUnavailable = computed(() => taskLocationUnavailable.value || compilationLocationUnavailable.value)
+const targetUnavailable = computed(
+  () => taskLocationUnavailable.value || compilationLocationUnavailable.value,
+)
 let projectLoadToken = 0
 let taskLoadToken = 0
 let viewMounted = true
 let compileFinalizing = false
 let lastNotifiedTerminalJobId: number | null = null
 let compileRunBaseline: ImageSpecCompilation | null = null
-type CompilationFailure = { code: string | null; message: string; completedSpecs: number; failedPages: number[] }
+
+type CompilationFailure = {
+  code: string | null
+  message: string
+  completedSpecs: number
+  failedPages: number[]
+}
+
 const sortedFailedPageNumbers = (items: ReadonlyArray<{ page_no: unknown }>) =>
-  items.map(item => Number(item.page_no)).filter(page => Number.isInteger(page) && page > 0).sort((left, right) => left - right)
+  items
+    .map((item) => Number(item.page_no))
+    .filter((page) => Number.isInteger(page) && page > 0)
+    .sort((left, right) => left - right)
+
 // 准备失败可能尚未创建编译记录；保留本次请求错误，不能只依赖结果面板或短暂 toast。
 const compileFailure = ref<CompilationFailure | null>(null)
 const compileFailureMessage = computed(() => {
@@ -86,6 +133,7 @@ const compileFailureMessage = computed(() => {
   }
   return failure.message || t('imageSpecs.errors.compile')
 })
+
 const compileClock = ref(Date.now())
 const compileClockStartedAt = ref(Date.now())
 let compileClockTimer: ReturnType<typeof setInterval> | null = null
@@ -103,15 +151,18 @@ const startCompileClock = (startedAt?: number) => {
     }, 1000)
   }
 }
+
 const queryId = (value: unknown) => {
   const id = Number(value)
   return Number.isInteger(id) && id > 0 ? id : null
 }
 const legacyActivityLocation = computed(() => route.query.activity_legacy === '1')
+
+// 默认直达逐页提示词结果列表；兼容历史 URL query tab=compile / presets。
 const activeSpecTab = ref<'compile' | 'presets' | 'results'>(
-  (['compile', 'presets', 'results'].includes(String(route.query.tab)) ? String(route.query.tab) as 'compile' | 'presets' | 'results' : null) ||
-  (localStorage.getItem('comaic-image-spec-tab') as 'compile' | 'presets' | 'results') ||
-    'compile',
+  ['compile', 'presets', 'results'].includes(String(route.query.tab))
+    ? (String(route.query.tab) as 'compile' | 'presets' | 'results')
+    : 'results',
 )
 const specPageSearch = ref('')
 const specListPage = ref(1)
@@ -132,12 +183,23 @@ const presetForm = reactive({
   is_default: false,
 })
 
-const promptTypeOrder: ImagePromptType[] = ['tag', 'natural_language', 'hybrid']
-const latestSpecCompilation = computed(() =>
-  compilationLocationUnavailable.value ? null : specCompilations.value.find((item) => item.id === selectedCompilationId.value) ?? specCompilations.value[0] ?? null,
+const promptTypeOrder: ImagePromptType[] = [...IMAGE_SPEC_PROMPT_TYPE_ORDER]
+const promptTypeSegmentOptions = computed(() =>
+  promptTypeOrder.map((type) => ({
+    label: t(`imageSpecs.promptTypes.${type}`),
+    value: type,
+  })),
 )
-const activeTaskCompilation = computed(() =>
-  specCompilations.value.find((item) => ['pending', 'running'].includes(item.status)) ?? null,
+
+const latestSpecCompilation = computed(() =>
+  compilationLocationUnavailable.value
+    ? null
+    : specCompilations.value.find((item) => item.id === selectedCompilationId.value) ??
+      specCompilations.value[0] ??
+      null,
+)
+const activeTaskCompilation = computed(
+  () => specCompilations.value.find((item) => ['pending', 'running'].includes(item.status)) ?? null,
 )
 const compilationActive = computed(() =>
   ['pending', 'running'].includes(latestSpecCompilation.value?.status ?? ''),
@@ -285,7 +347,7 @@ const compileJob = useJob(
         }
         compileFailure.value = null
         activeSpecTab.value = 'results'
-        configurationOpen.value = false
+        configDrawerVisible.value = false
         if (lastNotifiedTerminalJobId !== doneJob.id) {
           lastNotifiedTerminalJobId = doneJob.id
           ElMessage.success(t('imageSpecs.messages.compiled'))
@@ -325,39 +387,132 @@ const visibleCompilation = computed(() => {
     totalSpecs,
   }
 })
+
 const compilationElapsedSeconds = computed(() => {
   const context = visibleCompilation.value
   return context === null
     ? 0
-    : Math.max(context.reportedElapsedSeconds, Math.floor((compileClock.value - context.startedAt) / 1000), 0)
+    : Math.max(
+        context.reportedElapsedSeconds,
+        Math.floor((compileClock.value - context.startedAt) / 1000),
+        0,
+      )
 })
 const compilationElapsedTime = computed(
-  () => `${Math.floor(compilationElapsedSeconds.value / 60)}:${String(compilationElapsedSeconds.value % 60).padStart(2, '0')}`,
+  () =>
+    `${Math.floor(compilationElapsedSeconds.value / 60)}:${String(compilationElapsedSeconds.value % 60).padStart(2, '0')}`,
 )
+
+const activeCompilePercentage = computed<number | null>(() => {
+  const ctx = visibleCompilation.value
+  if (!ctx || ctx.totalSpecs <= 0) return null
+  return Math.min(100, Math.round((ctx.completedSpecs * 100) / ctx.totalSpecs))
+})
+
+const activeCompileBannerStatus = computed<JobStatus>(() => {
+  const jobStatus = compileJob.job.value?.status
+  if (jobStatus === 'queued' || jobStatus === 'running') return jobStatus
+  return latestSpecCompilation.value?.status === 'pending' ? 'queued' : 'running'
+})
+
+const activeCompileSummary = computed(() => {
+  const ctx = visibleCompilation.value
+  if (!ctx) return ''
+  const total = ctx.totalSpecs || ctx.totalPages * promptTypeOrder.length
+  const progress = t(
+    'imageSpecs.runtime.specProgress',
+    { completed: ctx.completedSpecs, total },
+    total,
+  )
+  return `${progress} · ${t('imageSpecs.runtime.elapsed', { time: compilationElapsedTime.value })}`
+})
+
+const historicalCompileBanner = computed<{
+  status: JobStatus
+  title: string
+  summary: string
+  percentage: number | null
+  errorCode: string | null
+  errorMessage: string | null
+  failedPages: number[]
+} | null>(() => {
+  if (visibleCompilation.value !== null) return null
+  if (compileFailure.value !== null) {
+    const failure = compileFailure.value
+    const comp = latestSpecCompilation.value
+    const totalSpecs = comp?.total_specs ?? 0
+    return {
+      status: 'failed',
+      title:
+        failure.completedSpecs > 0
+          ? t('imageSpecs.compilationStatus.statuses.failed')
+          : t('imageSpecs.errors.compile'),
+      summary:
+        failure.completedSpecs > 0
+          ? t('imageSpecs.messages.compiledWithFailures')
+          : t('imageSpecs.runtime.retryAfterFix'),
+      percentage:
+        totalSpecs > 0 ? Math.min(100, Math.round((failure.completedSpecs * 100) / totalSpecs)) : null,
+      errorCode: failure.code,
+      errorMessage: compileFailureMessage.value,
+      failedPages: failure.failedPages,
+    }
+  }
+  const comp = latestSpecCompilation.value
+  if (!comp || comp.status === 'succeeded') return null
+  const percentage =
+    comp.total_specs > 0 ? Math.min(100, Math.round((comp.completed_specs * 100) / comp.total_specs)) : null
+  const summary = t('imageSpecs.compilationStatus.summary', {
+    pages: t(
+      'imageSpecs.compilationStatus.pageProgress',
+      { pages: comp.completed_pages, total: comp.total_pages },
+      comp.total_pages,
+    ),
+    specs: t(
+      'imageSpecs.compilationStatus.specProgress',
+      { specs: comp.completed_specs, total: comp.total_specs },
+      comp.total_specs,
+    ),
+  })
+  return {
+    status: comp.status === 'suspended' ? 'suspended' : 'failed',
+    title: t(`imageSpecs.compilationStatus.statuses.${comp.status}`),
+    summary,
+    percentage,
+    errorCode: comp.error_code ?? null,
+    errorMessage: latestCompilationErrorMessage.value || null,
+    failedPages: sortedFailedPageNumbers(comp.failed_pages),
+  }
+})
+
 const shotPresets = computed(() =>
   presets.value.filter((item) => item.kind === 'shot_planner_system_prompt'),
 )
 const negativePresets = computed(() =>
   presets.value.filter((item) => item.kind === 'negative_prompt'),
 )
-const presetsReady = computed(() =>
-  shotPresets.value.some((item) => item.id === shotPresetId.value) &&
-  negativePresets.value.some((item) => item.id === negativePresetId.value),
-)
-const canCompile = computed(
-  () => selectedTask.value !== null && presetsReady.value && !compiling.value && activeTaskCompilation.value === null,
+const presetsReady = computed(
+  () =>
+    shotPresets.value.some((item) => item.id === shotPresetId.value) &&
+    negativePresets.value.some((item) => item.id === negativePresetId.value),
 )
 const selectedTask = computed(
   () => tasks.value.find((item) => item.id === selectedTaskId.value) ?? null,
+)
+const canCompile = computed(
+  () =>
+    selectedTask.value !== null &&
+    presetsReady.value &&
+    !compiling.value &&
+    activeTaskCompilation.value === null,
 )
 const expectedSpecCount = computed(() => (selectedTask.value?.total_pages ?? 0) * 3)
 const canSavePreset = computed(() => {
   if (!presetForm.name.trim()) return false
   if (presetForm.kind === 'shot_planner_system_prompt') return Boolean(presetForm.content.trim())
-  return Boolean(
-    presetForm.tag_content.trim() && presetForm.natural_language_content.trim(),
-  )
+  return Boolean(presetForm.tag_content.trim() && presetForm.natural_language_content.trim())
 })
+
 const specsByPage = computed(() => {
   const result = new Map<number, ImageSpec[]>()
   for (const spec of specs.value) {
@@ -367,25 +522,38 @@ const specsByPage = computed(() => {
   }
   return [...result.entries()]
     .sort(([left], [right]) => left - right)
-    .map(([pageNo, values]) => [
-      pageNo,
-      [...values].sort(
-        (left, right) =>
-          promptTypeOrder.indexOf(left.prompt_type) - promptTypeOrder.indexOf(right.prompt_type),
-      ),
-    ] as const)
+    .map(
+      ([pageNo, values]) =>
+        [
+          pageNo,
+          [...values].sort(
+            (left, right) =>
+              promptTypeOrder.indexOf(left.prompt_type) - promptTypeOrder.indexOf(right.prompt_type),
+          ),
+        ] as const,
+    )
 })
+
 // 一页三种格式都有效才计入准备完成，过期结果仍保留供用户查看。
-const pageSpecsReady = (values: ImageSpec[]) => promptTypeOrder.every(type =>
-  values.some(spec => spec.prompt_type === type && spec.spec_stale === false))
-const validSpecPageCount = computed(() => specsByPage.value.filter(([, values]) => pageSpecsReady(values)).length)
-const staleSpecPageCount = computed(() => specsByPage.value.filter(([, values]) => values.some(spec => spec.spec_stale)).length)
-const staleReasonsForPage = (values: ImageSpec[]) => [...new Set(values.flatMap(spec => spec.stale_reasons ?? []))]
+const pageSpecsReady = (values: readonly ImageSpec[]) =>
+  promptTypeOrder.every((type) =>
+    values.some((spec) => spec.prompt_type === type && spec.spec_stale === false),
+  )
+const validSpecPageCount = computed(
+  () => specsByPage.value.filter(([, values]) => pageSpecsReady(values)).length,
+)
+const staleSpecPageCount = computed(
+  () => specsByPage.value.filter(([, values]) => values.some((spec) => spec.spec_stale)).length,
+)
+const staleReasonsForPage = (values: readonly ImageSpec[]) => [
+  ...new Set(values.flatMap((spec) => spec.stale_reasons ?? [])),
+]
 const staleReasonText = (reason: string) => {
   const key = `imageSpecs.freshness.reasons.${reason}`
   const translated = t(key)
   return translated === key ? t('imageSpecs.freshness.reasons.inputs_changed') : translated
 }
+
 const filteredSpecsByPage = computed(() => {
   const query = specPageSearch.value.trim().toLowerCase()
   if (!query) return specsByPage.value
@@ -399,15 +567,52 @@ const paginatedSpecsByPage = computed(() => {
   const start = (specListPage.value - 1) * specListPageSize.value
   return filteredSpecsByPage.value.slice(start, start + specListPageSize.value)
 })
-const imageSpecReadinessItems = computed<ReadinessItem[]>(() => [
+
+const taskOptionLabel = (task: ScriptTask) =>
+  `#${task.id} · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
+
+const scriptsLocation = computed<RouteLocationRaw>(() => ({
+  path: '/scripts',
+  query: { project_id: selectedProjectId.value?.toString() },
+}))
+
+const settingsLlmLocation = computed<RouteLocationRaw>(() =>
+  buildSettingsTabLocation('api', route.path, route.fullPath, route.query.return_to),
+)
+
+const imageGenerationLocation = computed<RouteLocationRaw>(() => ({
+  path: '/image-generation',
+  query: {
+    project_id: selectedProjectId.value?.toString(),
+    script_task_id: selectedTaskId.value?.toString(),
+  },
+}))
+
+const canHandoffToGeneration = computed(
+  () => selectedTask.value !== null && validSpecPageCount.value > 0 && !targetUnavailable.value,
+)
+
+const openConfigDrawer = (section: ImageSpecDrawerSection = 'config') => {
+  configDrawerSection.value = section
+  configDrawerVisible.value = true
+}
+
+const handleConfigDrawerVisibleChange = (visible: boolean) => {
+  configDrawerVisible.value = visible
+  if (!visible && selectedTaskId.value !== null) {
+    dismissedAutoDrawerTaskId.value = selectedTaskId.value
+  }
+}
+
+const imageSpecReadinessItems = computed<LegacyReadinessItem[]>(() => [
   {
     key: 'task',
     label: t('imageSpecs.readiness.task'),
     detail: selectedTask.value
-      ? `#${selectedTask.value.id} · ${selectedTask.value.total_pages}p`
+      ? taskOptionLabel(selectedTask.value)
       : t('imageSpecs.readiness.taskMissing'),
     status: selectedTask.value ? 'ready' : 'blocked',
-    to: selectedTask.value ? undefined : { path: '/scripts', query: { project_id: selectedProjectId.value ?? undefined } },
+    to: selectedTask.value ? undefined : scriptsLocation.value,
     actionLabel: selectedTask.value ? undefined : t('imageSpecs.readiness.openScripts'),
   },
   {
@@ -418,15 +623,25 @@ const imageSpecReadinessItems = computed<ReadinessItem[]>(() => [
       negative: negativePresets.value.length,
     }),
     status: presetsReady.value ? 'ready' : 'blocked',
-    to: presetsReady.value ? undefined : { path: '/image-specs', query: { ...route.query, tab: 'presets' } },
+    to: presetsReady.value
+      ? undefined
+      : { path: '/image-specs', query: { ...route.query, tab: 'presets' } },
     actionLabel: presetsReady.value ? undefined : t('imageSpecs.presets.manage'),
   },
   {
     key: 'scope',
     label: t('imageSpecs.readiness.scope'),
     detail: t('imageSpecs.readiness.scopeDetail', {
-      pages: t('imageSpecs.readiness.pageCount', { count: selectedTask.value?.total_pages ?? 0 }),
-      specs: t('imageSpecs.readiness.specCount', { count: expectedSpecCount.value }),
+      pages: t(
+        'imageSpecs.readiness.pageCount',
+        { count: selectedTask.value?.total_pages ?? 0 },
+        selectedTask.value?.total_pages ?? 0,
+      ),
+      specs: t(
+        'imageSpecs.readiness.specCount',
+        { count: expectedSpecCount.value },
+        expectedSpecCount.value,
+      ),
     }),
     status: selectedTask.value ? 'info' : 'pending',
   },
@@ -441,10 +656,51 @@ const imageSpecReadinessItems = computed<ReadinessItem[]>(() => [
       },
       selectedTask.value?.total_pages ?? 0,
     ),
-    status: selectedTask.value && validSpecPageCount.value === selectedTask.value.total_pages
-      ? 'ready' : staleSpecPageCount.value > 0 ? 'blocked' : 'pending',
+    status:
+      selectedTask.value && validSpecPageCount.value === selectedTask.value.total_pages
+        ? 'ready'
+        : staleSpecPageCount.value > 0
+          ? 'blocked'
+          : 'pending',
   },
 ])
+
+const stageStatusItems = computed<StageStatusItem[]>(() => {
+  const byKey = new Map(imageSpecReadinessItems.value.map((item) => [item.key, item]))
+  return buildImageSpecStageItems({
+    hasTask: selectedTask.value !== null,
+    taskLabel: t('imageSpecs.readiness.task'),
+    taskDetail: byKey.get('task')?.detail ?? t('imageSpecs.readiness.taskMissing'),
+    openScriptsLabel: t('imageSpecs.readiness.openScripts'),
+    scriptsLocation: scriptsLocation.value,
+    llmMissing: llmConfigMissing.value,
+    llmLabel: t('imageSpecs.readiness.llm'),
+    llmMissingDetail: t('imageSpecs.readiness.llmMissing'),
+    openSettingsLabel: t('imageSpecs.readiness.openSettings'),
+    settingsLlmLocation: settingsLlmLocation.value,
+    presetsReady: presetsReady.value,
+    presetsLabel: t('imageSpecs.readiness.presets'),
+    presetsDetail: byKey.get('presets')?.detail ?? '',
+    managePresetsLabel: t('imageSpecs.presets.manage'),
+    onManagePresets: () => openConfigDrawer('presets'),
+    totalPages: selectedTask.value?.total_pages ?? 0,
+    validSpecPageCount: validSpecPageCount.value,
+    staleSpecPageCount: staleSpecPageCount.value,
+    staleLabel: t('imageSpecs.readiness.staleItem'),
+    staleDetail: t(
+      'imageSpecs.freshness.staleSummary',
+      { count: staleSpecPageCount.value },
+      staleSpecPageCount.value,
+    ),
+    recompileStaleLabel: t('imageSpecs.actions.recompileStale'),
+    canCompile: canCompile.value,
+    onRecompileStale: () => {
+      void recompileStalePages()
+    },
+    resultLabel: t('imageSpecs.readiness.result'),
+    resultDetail: byKey.get('result')?.detail ?? '',
+  })
+})
 
 const selectPresetDefaults = () => {
   if (!shotPresets.value.some((item) => item.id === shotPresetId.value)) {
@@ -453,8 +709,17 @@ const selectPresetDefaults = () => {
   }
   if (!negativePresets.value.some((item) => item.id === negativePresetId.value)) {
     negativePresetId.value =
-      (negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0])?.id ??
-      null
+      (negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0])?.id ?? null
+  }
+}
+
+const loadLlmReadiness = async () => {
+  try {
+    const response = await listLLMConfigs()
+    llmConfigMissing.value = !isActiveLlmConfigReady(response)
+  } catch {
+    // 离线测试或配置接口暂不可用时不阻塞现有流程。
+    llmConfigMissing.value = false
   }
 }
 
@@ -474,23 +739,45 @@ const loadProject = async () => {
     selectedTaskId.value = null
     return
   }
+  loadingTasks.value = true
   try {
     const taskItems = await listProjectScriptTasks(projectId, { status: 'succeeded' })
     if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
     tasks.value = taskItems
-    const requestedTaskId = queryId(route.query.project_id) === projectId ? queryId(route.query.script_task_id) : null
-    taskLocationUnavailable.value = !legacyActivityLocation.value && requestedTaskId !== null && !tasks.value.some((item) => item.id === requestedTaskId)
-    if (legacyActivityLocation.value || taskLocationUnavailable.value) {
+    const requestedTaskId =
+      queryId(route.query.project_id) === projectId ? queryId(route.query.script_task_id) : null
+    taskLocationUnavailable.value =
+      !legacyActivityLocation.value &&
+      requestedTaskId !== null &&
+      !tasks.value.some((item) => item.id === requestedTaskId)
+    if (taskLocationUnavailable.value) {
+      projectContext.clearLastScriptTaskId?.(projectId)
+      selectedTaskId.value = null
+    } else if (legacyActivityLocation.value) {
       selectedTaskId.value = null
     } else if (requestedTaskId !== null && tasks.value.some((item) => item.id === requestedTaskId)) {
       selectedTaskId.value = requestedTaskId
+    } else {
+      const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
+      if (cachedTaskId !== null && tasks.value.some((item) => item.id === cachedTaskId)) {
+        selectedTaskId.value = cachedTaskId
+      } else {
+        if (cachedTaskId !== null) {
+          projectContext.clearLastScriptTaskId?.(projectId)
+        }
+        if (!tasks.value.some((item) => item.id === selectedTaskId.value)) {
+          selectedTaskId.value = tasks.value[0]?.id ?? null
+        }
+      }
     }
-    if (!legacyActivityLocation.value && !taskLocationUnavailable.value && !tasks.value.some((item) => item.id === selectedTaskId.value)) {
-      selectedTaskId.value = tasks.value[0]?.id ?? null
+    if (selectedTaskId.value !== null && tasks.value.some((item) => item.id === selectedTaskId.value)) {
+      projectContext.setLastScriptTaskId?.(projectId, selectedTaskId.value)
     }
     await loadTask()
   } catch (error) {
     if (token === projectLoadToken) ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+  } finally {
+    if (token === projectLoadToken) loadingTasks.value = false
   }
 }
 
@@ -515,7 +802,13 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
             .catch(() => [])
         : Promise.resolve([]),
     ])
-    if (token !== taskLoadToken || taskId !== selectedTaskId.value || projectId !== selectedProjectId.value) return
+    if (
+      token !== taskLoadToken ||
+      taskId !== selectedTaskId.value ||
+      projectId !== selectedProjectId.value
+    ) {
+      return
+    }
     specs.value = specItems
     specCompilations.value = compilationItems
     const requested = queryId(route.query.compilation_id)
@@ -523,7 +816,9 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
       ? compilationItems.find((item) => ['pending', 'running'].includes(item.status)) ?? null
       : null
     compilationLocationUnavailable.value =
-      activeItem === null && requested !== null && !compilationItems.some((item) => item.id === requested)
+      activeItem === null &&
+      requested !== null &&
+      !compilationItems.some((item) => item.id === requested)
     selectedCompilationId.value = activeItem
       ? activeItem.id
       : compilationLocationUnavailable.value
@@ -533,7 +828,22 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
           : compilationItems[0]?.id ?? null
     syncCompileBaseline(compilationItems, selectedCompilationId.value)
     if (compilationLocationUnavailable.value) specs.value = []
-    configurationOpen.value = latestSpecCompilation.value?.status !== 'succeeded'
+    if (
+      shouldAutoOpenSpecConfigDrawer({
+        specsCount: specs.value.length,
+        compilationActive: compilationActive.value,
+        submitting: compileSubmitting.value,
+        hasValidTask: selectedTask.value !== null,
+        targetUnavailable: targetUnavailable.value,
+        legacyLocation: legacyActivityLocation.value,
+        dismissedForTask: dismissedAutoDrawerTaskId.value === taskId,
+      })
+    ) {
+      configDrawerSection.value = 'config'
+      configDrawerVisible.value = true
+    } else if (specs.value.length > 0 && activeSpecTab.value !== 'presets') {
+      configDrawerVisible.value = false
+    }
     syncContextQuery()
     for (const compilation of compilationItems) {
       const activeJob = jobsStore.getActiveJobForTarget('image_spec_compilation', compilation.id)
@@ -561,18 +871,31 @@ const compile = async () => {
     })
     jobsStore.upsertJob(job)
     syncCompilationActivity(compilation, projectId, job.id)
-    if (!viewMounted || token !== taskLoadToken || projectId !== selectedProjectId.value || scriptTaskId !== selectedTaskId.value) {
+    if (
+      !viewMounted ||
+      token !== taskLoadToken ||
+      projectId !== selectedProjectId.value ||
+      scriptTaskId !== selectedTaskId.value
+    ) {
       return
     }
     compilationLocationUnavailable.value = false
     selectedCompilationId.value = compilation.id
     replaceCompilation(compilation, { updateBaseline: true })
+    configDrawerVisible.value = false
     syncContextQuery()
     compileJob.attach(job)
   } catch (error) {
-    if (viewMounted && projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
+    if (
+      viewMounted &&
+      projectId === selectedProjectId.value &&
+      scriptTaskId === selectedTaskId.value
+    ) {
       const code =
-        error !== null && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+        error !== null &&
+        typeof error === 'object' &&
+        'code' in error &&
+        typeof error.code === 'string'
           ? error.code
           : null
       compileFailure.value = {
@@ -586,6 +909,11 @@ const compile = async () => {
   } finally {
     compileSubmitting.value = false
   }
+}
+
+/** 仅重编过期或缺失页：底层固定提交 resume_existing=true，保留所有仍有效的页面规格。 */
+const recompileStalePages = async () => {
+  await compile()
 }
 
 const suspendCompile = async () => {
@@ -604,7 +932,11 @@ const suspendCompile = async () => {
     if (updatedJob && updatedJob.status === 'suspended') {
       const refreshed = await getImageSpecCompilation(compilation.id)
       syncCompilationActivity(refreshed, projectId, updatedJob.id)
-      if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === compilation.id) {
+      if (
+        viewMounted &&
+        token === taskLoadToken &&
+        latestSpecCompilation.value?.id === compilation.id
+      ) {
         replaceCompilation(refreshed, { updateBaseline: true })
         if (lastNotifiedTerminalJobId !== updatedJob.id) {
           lastNotifiedTerminalJobId = updatedJob.id
@@ -613,7 +945,9 @@ const suspendCompile = async () => {
       }
       return
     }
-    if (viewMounted && token === taskLoadToken) ElMessage.info(t('imageSpecs.messages.suspendRequested'))
+    if (viewMounted && token === taskLoadToken) {
+      ElMessage.info(t('imageSpecs.messages.suspendRequested'))
+    }
   } catch (error) {
     if (viewMounted) {
       ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.suspend')))
@@ -709,11 +1043,15 @@ const syncCompilationActivity = (
     id: `image-spec-${compilation.id}`,
     kind: 'imageSpec',
     label: `#${compilation.id} · ${compilation.completed_specs}/${compilation.total_specs}`,
-    status: compilation.status === 'succeeded' && compilation.failed_pages.length > 0 ? 'failed' : normalizeActivityStatus(compilation.status),
+    status:
+      compilation.status === 'succeeded' && compilation.failed_pages.length > 0
+        ? 'failed'
+        : normalizeActivityStatus(compilation.status),
     progress: (compilation.completed_specs / total) * 100,
     route: `/image-specs?project_id=${projectId}&script_task_id=${compilation.task_id}&compilation_id=${compilation.id}&tab=results`,
     projectId,
-    jobId: jobId ?? (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
+    jobId:
+      jobId ?? (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
     scriptTaskId: compilation.task_id,
     compilationId: compilation.id,
     updatedAt: compilation.updated_at,
@@ -722,8 +1060,22 @@ const syncCompilationActivity = (
 
 const syncContextQuery = () => {
   if (route.path !== '/image-specs') return
-  const query = { ...route.query, project_id: selectedProjectId.value?.toString(), script_task_id: taskLocationUnavailable.value ? route.query.script_task_id : selectedTaskId.value?.toString(), compilation_id: targetUnavailable.value && selectedCompilationId.value === null ? route.query.compilation_id : selectedCompilationId.value?.toString(), tab: activeSpecTab.value, activity_legacy: selectedTaskId.value === null ? route.query.activity_legacy : undefined }
-  if (Object.entries(query).some(([key, value]) => route.query[key] !== value)) void router.replace({ query })
+  const query = {
+    ...route.query,
+    project_id: selectedProjectId.value?.toString(),
+    script_task_id: taskLocationUnavailable.value
+      ? route.query.script_task_id
+      : selectedTaskId.value?.toString(),
+    compilation_id:
+      targetUnavailable.value && selectedCompilationId.value === null
+        ? route.query.compilation_id
+        : selectedCompilationId.value?.toString(),
+    tab: activeSpecTab.value,
+    activity_legacy: selectedTaskId.value === null ? route.query.activity_legacy : undefined,
+  }
+  if (Object.entries(query).some(([key, value]) => route.query[key] !== value)) {
+    void router.replace({ query })
+  }
 }
 
 const applyRouteContext = async () => {
@@ -741,21 +1093,34 @@ const applyRouteContext = async () => {
     selectedCompilationId.value = null
     specs.value = []
     specCompilations.value = []
-    if (['compile', 'presets', 'results'].includes(String(route.query.tab))) activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
+    if (['compile', 'presets', 'results'].includes(String(route.query.tab))) {
+      activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
+    }
     return
   }
-  if (taskId !== null && !tasks.value.some((item) => item.id === taskId)) {
+  if (taskId !== null && !loadingTasks.value && !tasks.value.some((item) => item.id === taskId)) {
     taskLocationUnavailable.value = true
+    if (selectedProjectId.value !== null) {
+      projectContext.clearLastScriptTaskId?.(selectedProjectId.value)
+    }
     selectedTaskId.value = null
     specs.value = []
     return
   }
-  if (taskId !== null && tasks.value.some((item) => item.id === taskId) && taskId !== selectedTaskId.value) {
+  if (
+    taskId !== null &&
+    tasks.value.some((item) => item.id === taskId) &&
+    taskId !== selectedTaskId.value
+  ) {
     taskLocationUnavailable.value = false
     selectedTaskId.value = taskId
   }
   const compilationId = queryId(route.query.compilation_id)
-  if (compilationId !== null && selectedTaskId.value !== null && !specCompilations.value.some((item) => item.id === compilationId)) {
+  if (
+    compilationId !== null &&
+    selectedTaskId.value !== null &&
+    !specCompilations.value.some((item) => item.id === compilationId)
+  ) {
     compilationLocationUnavailable.value = true
     selectedCompilationId.value = null
     specs.value = []
@@ -768,7 +1133,12 @@ const applyRouteContext = async () => {
     syncCompileBaseline(specCompilations.value, compilationId)
     if (previouslyUnavailable) void loadTask()
   }
-  if (['compile', 'presets', 'results'].includes(String(route.query.tab))) activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
+  if (['compile', 'presets', 'results'].includes(String(route.query.tab))) {
+    activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
+    if (route.query.tab === 'presets') {
+      openConfigDrawer('presets')
+    }
+  }
 }
 
 watch(selectedProjectId, () => {
@@ -777,26 +1147,64 @@ watch(selectedProjectId, () => {
   taskLocationUnavailable.value = false
   compilationLocationUnavailable.value = false
   selectedCompilationId.value = null
+  dismissedAutoDrawerTaskId.value = null
   if (queryId(route.query.project_id) !== selectedProjectId.value) {
-    void router.replace({ query: { ...route.query, project_id: selectedProjectId.value?.toString(), script_task_id: undefined, compilation_id: undefined } })
+    void router.replace({
+      query: {
+        ...route.query,
+        project_id: selectedProjectId.value?.toString(),
+        script_task_id: undefined,
+        compilation_id: undefined,
+      },
+    })
   }
   void loadProject()
 })
+
 watch(selectedTaskId, () => {
   compileFailure.value = null
   compileRunBaseline = null
-  if (selectedTaskId.value !== null && queryId(route.query.script_task_id) !== selectedTaskId.value) taskLocationUnavailable.value = false
+  dismissedAutoDrawerTaskId.value = null
+  if (selectedTaskId.value !== null && queryId(route.query.script_task_id) !== selectedTaskId.value) {
+    taskLocationUnavailable.value = false
+  }
+  if (
+    selectedProjectId.value !== null &&
+    selectedTaskId.value !== null &&
+    tasks.value.some((item) => item.id === selectedTaskId.value)
+  ) {
+    projectContext.setLastScriptTaskId?.(selectedProjectId.value, selectedTaskId.value)
+  }
   compilationLocationUnavailable.value = false
-  selectedCompilationId.value = queryId(route.query.script_task_id) === selectedTaskId.value ? queryId(route.query.compilation_id) : null
+  selectedCompilationId.value =
+    queryId(route.query.script_task_id) === selectedTaskId.value
+      ? queryId(route.query.compilation_id)
+      : null
   specs.value = []
   specCompilations.value = []
   syncContextQuery()
   void loadTask()
 })
+
 watch(presets, selectPresetDefaults)
-watch(activeSpecTab, (value) => { localStorage.setItem('comaic-image-spec-tab', value); syncContextQuery() })
+watch(activeSpecTab, () => {
+  syncContextQuery()
+})
+watch(selectedPromptType, (value) => {
+  try {
+    localStorage.setItem('comaic-image-spec-prompt-type', value)
+  } catch {
+    // 忽略禁用本地存储时的写入失败。
+  }
+})
 watch(specPageSearch, () => {
   specListPage.value = 1
+})
+watch([() => filteredSpecsByPage.value.length, specListPageSize], () => {
+  specListPage.value = Math.min(
+    specListPage.value,
+    Math.max(1, Math.ceil(filteredSpecsByPage.value.length / specListPageSize.value)),
+  )
 })
 watch(() => route.query, applyRouteContext, { deep: true })
 
@@ -822,9 +1230,11 @@ const refreshOnFocus = () => {
 onMounted(async () => {
   try {
     const previousProjectId = selectedProjectId.value
-    await Promise.all([projectContext.refreshProjects(), loadPresets()])
+    await Promise.all([projectContext.refreshProjects(), loadPresets(), loadLlmReadiness()])
     const requestedProject = queryId(route.query.project_id)
-    if (projects.value.some((item) => item.id === requestedProject)) selectedProjectId.value = requestedProject
+    if (projects.value.some((item) => item.id === requestedProject)) {
+      selectedProjectId.value = requestedProject
+    }
     if (selectedProjectId.value !== null && selectedProjectId.value === previousProjectId) {
       await loadProject()
     }
@@ -860,298 +1270,422 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="image-spec-page">
-    <el-alert v-if="legacyActivityLocation" type="info" :closable="false" :title="t('activityCenter.legacyLocation')" />
-    <el-alert v-if="targetUnavailable" type="warning" :closable="false" :title="t('activityCenter.targetUnavailable')" />
-    <div class="page-header">
-      <el-select v-model="selectedTaskId" class="context-task-select" :placeholder="t('imageSpecs.task')" :aria-label="t('imageSpecs.task')" filterable>
-        <el-option v-for="item in tasks" :key="item.id" :label="`#${item.id} · ${item.total_pages}p`" :value="item.id" />
-      </el-select>
-      <el-button :icon="Refresh" @click="() => loadTask({ preferActive: true })">{{ t('imageSpecs.refresh') }}</el-button>
-      <el-button :icon="Setting" @click="activeSpecTab = 'presets'">
-        {{ t('imageSpecs.presets.manage') }}
-      </el-button>
-      <el-button v-if="activeSpecTab === 'compile'" class="ai-gradient-button" type="primary" :icon="MagicStick" :loading="compiling" :disabled="!canCompile" @click="compile">
-        {{ t('imageSpecs.compileAllTypes') }}
-      </el-button>
-      <el-button v-if="activeSpecTab === 'compile' && compilationActive" type="warning" :icon="VideoPause" :loading="compileSuspending" :disabled="compileSuspending" @click="suspendCompile">
-        {{ t('imageSpecs.actions.suspend') }}
-      </el-button>
-    </div>
-
-    <WorkflowReadiness
-      :title="t('imageSpecs.readiness.title')"
-      :description="t('imageSpecs.readiness.description')"
-      :items="imageSpecReadinessItems"
+    <el-alert
+      v-if="legacyActivityLocation"
+      type="info"
+      :closable="false"
+      :title="t('activityCenter.legacyLocation')"
+    />
+    <el-alert
+      v-if="targetUnavailable"
+      type="warning"
+      :closable="false"
+      :title="t('activityCenter.targetUnavailable')"
     />
 
-    <el-alert v-if="staleSpecPageCount > 0" type="warning" :closable="false" show-icon
-      :title="t('imageSpecs.freshness.staleSummary', { count: staleSpecPageCount })">
-      <el-button link type="primary" @click="activeSpecTab = 'compile'">{{ t('imageSpecs.compileAllTypes') }}</el-button>
-    </el-alert>
-
-    <el-tabs v-model="activeSpecTab" class="workspace-tabs image-spec-tabs">
-      <el-tab-pane :label="t('imageSpecs.tabs.compile')" name="compile" />
-      <el-tab-pane name="presets">
-        <template #label>{{ t('imageSpecs.tabs.presets') }}<el-badge :value="presets.length" /></template>
-      </el-tab-pane>
-      <el-tab-pane name="results">
-        <template #label>{{ t('imageSpecs.tabs.results') }}<el-badge :value="specsByPage.length" :hidden="specsByPage.length === 0" /></template>
-      </el-tab-pane>
-    </el-tabs>
-
-    <el-alert
-      v-if="compileFailure"
-      :type="compileFailure.completedSpecs > 0 ? 'warning' : 'error'"
-      :title="compileFailure.completedSpecs > 0 ? t('imageSpecs.compilationStatus.statuses.failed') : t('imageSpecs.errors.compile')"
-      :closable="false"
-      show-icon
+    <WorkspaceContextBar
+      :aria-label="t('imageSpecs.title')"
+      :next-label="t('imageSpecs.actions.goToGeneration')"
+      :next-to="imageGenerationLocation"
+      :next-disabled="!canHandoffToGeneration"
     >
-      <p>{{ compileFailureMessage }}</p>
-      <p v-if="compileFailure.failedPages.length">{{ t('imageSpecs.compilationStatus.failedPages', { pages: compileFailure.failedPages.join(', ') }) }}</p>
-      <p>{{ compileFailure.completedSpecs > 0 ? t('imageSpecs.messages.compiledWithFailures') : t('imageSpecs.runtime.retryAfterFix') }}</p>
-    </el-alert>
+      <el-select
+        v-model="selectedTaskId"
+        class="context-task-select"
+        :loading="loadingTasks"
+        :placeholder="t('imageSpecs.task')"
+        :aria-label="t('imageSpecs.task')"
+        filterable
+      >
+        <el-option
+          v-for="item in tasks"
+          :key="item.id"
+          :label="taskOptionLabel(item)"
+          :value="item.id"
+        />
+      </el-select>
 
-    <section v-if="visibleCompilation && activeSpecTab === 'compile'" class="panel compile-runtime" aria-live="polite">
-      <div class="compile-runtime__heading">
-        <strong>{{ t('imageSpecs.runtime.specs') }}</strong>
-        <span>{{ t('imageSpecs.runtime.elapsed', { time: compilationElapsedTime }) }}</span>
-      </div>
-      <p>{{ t('imageSpecs.runtime.specProgress', { completed: visibleCompilation.completedSpecs, total: visibleCompilation.totalSpecs || visibleCompilation.totalPages * promptTypeOrder.length }, visibleCompilation.totalSpecs || visibleCompilation.totalPages * promptTypeOrder.length) }}</p>
-      <el-progress v-if="visibleCompilation.totalSpecs > 0" :percentage="Math.min(100, Math.round(visibleCompilation.completedSpecs * 100 / visibleCompilation.totalSpecs))" />
-    </section>
+      <span v-if="selectedTask" class="count-pill tabular">
+        {{
+          t(
+            'imageSpecs.readiness.resultDetail',
+            { pages: validSpecPageCount, total: selectedTask.total_pages },
+            selectedTask.total_pages,
+          )
+        }}
+      </span>
 
-    <section v-show="activeSpecTab === 'compile'" class="panel controls">
-      <header class="panel-heading">
-        <div>
-          <div class="title-with-info"><h2>{{ t('imageSpecs.configTitle') }}</h2><InfoTip :content="t('imageSpecs.promptTypeHint')" :label="t('imageSpecs.configTitle')" /></div>
-        </div>
-        <el-button link type="primary" @click="configurationOpen = !configurationOpen">{{ t(configurationOpen ? 'ux.hideConfiguration' : 'ux.showConfiguration') }}</el-button>
-      </header>
-      <div v-show="configurationOpen" class="panel-body controls-body">
-        <el-form label-position="top">
-          <div class="control-grid">
-            <el-form-item :label="t('ux.promptLanguage')">
-              <template #label><span class="field-with-info">{{ t('ux.promptLanguage') }}<InfoTip :content="t('ux.promptLanguageHelp')" :label="t('ux.promptLanguage')" /></span></template>
-              <el-select v-model="promptLanguage" :disabled="compiling" :aria-label="t('ux.promptLanguage')">
-                <el-option v-for="value in ['original', 'zh', 'en']" :key="value" :label="t(`ux.promptLanguages.${value}`)" :value="value" />
-              </el-select>
-            </el-form-item>
-          </div>
-          <el-collapse class="advanced-settings">
-            <el-collapse-item :title="t('ux.advancedSettings')" name="advanced">
-          <div class="control-grid secondary">
-            <el-form-item :label="t('imageSpecs.shotPlanner')">
-              <el-select v-model="shotPresetId">
-                <el-option v-for="item in shotPresets" :key="item.id" :label="item.name" :value="item.id" />
-              </el-select>
-            </el-form-item>
-            <el-form-item :label="t('imageSpecs.negativePrompt')">
-              <el-select v-model="negativePresetId">
-                <el-option v-for="item in negativePresets" :key="item.id" :label="item.name" :value="item.id" />
-              </el-select>
-            </el-form-item>
-            <el-form-item :label="t('imageSpecs.concurrency')">
-              <el-input-number v-model="concurrency" :min="1" :max="20" />
-            </el-form-item>
-          </div>
-          <div class="prompt-type-strip">
-            <div v-for="type in promptTypeOrder" :key="type" class="prompt-type-card">
-              <strong>{{ t(`imageSpecs.promptTypes.${type}`) }}</strong>
-              <span>{{ t(`imageSpecs.promptTypes.${type}Hint`) }}</span>
-            </div>
-          </div>
-            </el-collapse-item>
-          </el-collapse>
-        </el-form>
-      </div>
-    </section>
-
-    <section v-show="activeSpecTab === 'compile'" v-if="latestSpecCompilation && latestSpecCompilation.status !== 'succeeded' && !visibleCompilation && !compileFailure" class="panel compilation-status">
-      <header class="panel-heading">
-        <div>
-          <h2>{{ t(`imageSpecs.compilationStatus.statuses.${latestSpecCompilation.status}`) }}</h2>
-        </div>
-        <el-tag
-          :type="latestSpecCompilation.status === 'failed' ? 'danger' : 'warning'"
+      <template #actions>
+        <el-button
+          :icon="Refresh"
+          :aria-label="t('imageSpecs.refresh')"
+          @click="() => loadTask({ preferActive: true })"
         >
-          {{ t(`imageSpecs.compilationStatus.statuses.${latestSpecCompilation.status}`) }}
-        </el-tag>
-      </header>
-      <div class="compilation-status__body">
-        <p>
+          {{ t('imageSpecs.refresh') }}
+        </el-button>
+        <el-button :icon="Setting" @click="openConfigDrawer('config')">
+          {{ t('imageSpecs.openConfig') }}
+        </el-button>
+        <el-button @click="openConfigDrawer('presets')">
+          <span>{{ t('imageSpecs.drawerTabs.presets') }}</span>
+          <span v-if="presets.length > 0" class="count-pill tabular context-btn-count">
+            {{ presets.length }}
+          </span>
+        </el-button>
+        <el-button
+          :class="{ 'ai-gradient-button': canCompile && !configDrawerVisible }"
+          type="primary"
+          :icon="MagicStick"
+          :loading="compiling"
+          :disabled="!canCompile"
+          @click="compile"
+        >
+          {{ t('imageSpecs.compileAllTypes') }}
+        </el-button>
+      </template>
+    </WorkspaceContextBar>
+
+    <EmptyGuidance
+      v-if="projects.length === 0 || selectedProjectId === null"
+      kind="missing-project"
+      @action="projectManagerVisible = true"
+    />
+
+    <template v-else>
+      <StageStatusStrip :items="stageStatusItems" />
+
+      <EmptyGuidance v-if="llmConfigMissing" kind="missing-llm" compact />
+
+      <EmptyGuidance
+        v-else-if="
+          !loadingTasks && tasks.length === 0 && !legacyActivityLocation && !taskLocationUnavailable
+        "
+        kind="missing-script"
+      />
+
+      <JobInlineBanner
+        v-if="visibleCompilation"
+        :status="activeCompileBannerStatus"
+        lane="llm"
+        :title="t('imageSpecs.runtime.specs')"
+        :summary="activeCompileSummary"
+        :percentage="activeCompilePercentage"
+        :can-pause="true"
+        :pausing="compileSuspending"
+        :cancel-requested="Boolean(compileJob.job.value?.cancel_requested)"
+        :pause-label="t('imageSpecs.actions.suspend')"
+        @pause="suspendCompile"
+      />
+
+      <JobInlineBanner
+        v-else-if="historicalCompileBanner"
+        :status="historicalCompileBanner.status"
+        lane="llm"
+        :title="historicalCompileBanner.title"
+        :summary="historicalCompileBanner.summary"
+        :percentage="historicalCompileBanner.percentage"
+        :error-code="historicalCompileBanner.errorCode"
+        :error-message="historicalCompileBanner.errorMessage"
+        :can-pause="false"
+      >
+        <template #actions>
+          <el-button
+            size="small"
+            plain
+            type="primary"
+            :disabled="!canCompile"
+            @click="compile"
+          >
+            {{ t('imageSpecs.actions.retryCompile') }}
+          </el-button>
+        </template>
+        <p v-if="historicalCompileBanner.failedPages.length > 0" class="compile-banner-failed-pages tabular">
           {{
-            t('imageSpecs.compilationStatus.summary', {
-              pages: t(
-                'imageSpecs.compilationStatus.pageProgress',
-                {
-                  pages: latestSpecCompilation.completed_pages,
-                  total: latestSpecCompilation.total_pages,
-                },
-                latestSpecCompilation.total_pages,
-              ),
-              specs: t(
-                'imageSpecs.compilationStatus.specProgress',
-                {
-                  specs: latestSpecCompilation.completed_specs,
-                  total: latestSpecCompilation.total_specs,
-                },
-                latestSpecCompilation.total_specs,
-              ),
+            t('imageSpecs.compilationStatus.failedPages', {
+              pages: historicalCompileBanner.failedPages.join(', '),
             })
           }}
         </p>
-        <el-progress
-          :percentage="latestSpecCompilation.total_specs ? Math.round(latestSpecCompilation.completed_specs * 100 / latestSpecCompilation.total_specs) : 0"
-        />
-        <el-alert
-          v-if="latestCompilationErrorMessage"
-          :type="latestSpecCompilation.status === 'suspended' ? 'warning' : 'error'"
-          :closable="false"
-          :title="latestCompilationErrorMessage"
-        />
-        <el-alert
-          v-if="latestSpecCompilation.failed_pages.length"
-          type="error"
-          :closable="false"
-          :title="t('imageSpecs.compilationStatus.failedPages', {
-            pages: sortedFailedPageNumbers(latestSpecCompilation.failed_pages).join(', '),
-          })"
-        />
-      </div>
-    </section>
+      </JobInlineBanner>
 
-    <section v-show="activeSpecTab === 'presets'" class="panel preset-panel">
-      <header class="panel-heading">
-        <div>
-          <div class="title-with-info"><h2>{{ t('imageSpecs.presets.title') }}</h2><InfoTip :content="t('imageSpecs.presets.hint')" :label="t('imageSpecs.presets.title')" /></div>
-        </div>
-        <el-button :icon="Plus" @click="openCreatePreset()">{{ t('imageSpecs.presets.create') }}</el-button>
-      </header>
-      <div class="preset-grid">
-        <article v-for="preset in presets" :key="preset.id" class="preset-card">
-          <div>
-            <el-tag size="small">{{ t(`imageSpecs.presets.kinds.${preset.kind}`) }}</el-tag>
-            <el-tag v-if="preset.is_default" size="small" type="success">{{ t('imageSpecs.presets.default') }}</el-tag>
-          </div>
-          <strong>{{ preset.name }}</strong>
-          <p v-if="preset.description">{{ preset.description }}</p>
-          <div class="preset-actions">
-            <el-button link type="primary" :icon="EditPen" @click="openEditPreset(preset)">
-              {{ t('projects.edit') }}
-            </el-button>
-            <el-dropdown trigger="click">
-              <el-button link :icon="MoreFilled" :aria-label="t('imageSpecs.presets.more')" />
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item :icon="Delete" @click="removePreset(preset)">
-                    {{ t('projects.delete') }}
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-        </article>
-      </div>
-    </section>
-
-    <div v-show="activeSpecTab === 'results'" class="spec-result-toolbar panel workspace-toolbar">
-      <el-input
-        v-model="specPageSearch"
-        clearable
-        :prefix-icon="Search"
-        :placeholder="t('imageSpecs.search')"
-        :aria-label="t('imageSpecs.search')"
-      />
-      <span class="workspace-toolbar__spacer" />
-      <span>{{ t('imageSpecs.resultCount', { count: filteredSpecsByPage.length }) }}</span>
-    </div>
-
-    <section v-show="activeSpecTab === 'results'" class="spec-list">
-      <article v-for="[pageNo, pageSpecs] in paginatedSpecsByPage" :key="pageNo" class="panel spec-card">
-        <header class="panel-heading">
-          <h2>{{ t('imageSpecs.page', { page: pageNo }) }}</h2>
-          <el-tag :type="pageSpecsReady(pageSpecs) ? 'success' : 'warning'">
-            {{ t(pageSpecs.some(spec => spec.spec_stale) ? 'imageSpecs.freshness.stale' : pageSpecsReady(pageSpecs) ? 'imageSpecs.freshness.ready' : 'imageSpecs.freshness.incomplete') }}
-          </el-tag>
-        </header>
-        <el-alert v-if="pageSpecs.some(spec => spec.spec_stale)" type="warning" :closable="false"
-          :title="t('imageSpecs.freshness.staleHelp')">
-          <p v-for="reason in staleReasonsForPage(pageSpecs)" :key="reason">{{ staleReasonText(reason) }}</p>
-        </el-alert>
-        <ReferenceImagePlan :plan="pageSpecs[0]?.spec.reference_plan" />
-        <el-tabs class="spec-tabs">
-          <el-tab-pane
-            v-for="spec in pageSpecs"
-            :key="spec.id"
-            :label="t(`imageSpecs.promptTypes.${spec.prompt_type}`)"
+      <section v-if="selectedTask !== null && !targetUnavailable" class="spec-results-section">
+        <div class="spec-result-toolbar sheet workspace-toolbar">
+          <el-segmented
+            v-model="selectedPromptType"
+            :options="promptTypeSegmentOptions"
+            :aria-label="t('imageSpecs.promptTypeSwitchLabel')"
+          />
+          <el-input
+            v-model="specPageSearch"
+            clearable
+            :prefix-icon="Search"
+            :placeholder="t('imageSpecs.search')"
+            :aria-label="t('imageSpecs.search')"
+          />
+          <span class="workspace-toolbar__spacer" />
+          <el-button
+            v-if="staleSpecPageCount > 0"
+            size="small"
+            plain
+            type="warning"
+            :disabled="!canCompile"
+            @click="recompileStalePages"
           >
-            <div class="spec-content">
-              <div class="tags">
-                <el-tag>{{ t(`imageSpecs.promptTypes.${spec.prompt_type}`) }}</el-tag>
-                <el-tag v-if="spec.spec_stale" type="warning">{{ t('imageSpecs.freshness.stale') }}</el-tag>
-                <el-tag>{{ t(`ux.promptLanguages.${spec.spec.prompt_language || 'original'}`) }}</el-tag>
-                <el-tag v-if="spec.warnings.length" type="warning">
-                  {{ t('imageSpecs.warningCount', { count: spec.warnings.length }) }}
+            {{ t('imageSpecs.actions.recompileStale') }}
+          </el-button>
+          <span class="spec-result-toolbar__count tabular">
+            {{
+              t('imageSpecs.resultCount', { count: filteredSpecsByPage.length }, filteredSpecsByPage.length)
+            }}
+          </span>
+        </div>
+
+        <section v-if="paginatedSpecsByPage.length > 0" class="spec-list">
+          <article
+            v-for="[pageNo, pageSpecs] in paginatedSpecsByPage"
+            :key="pageNo"
+            class="sheet spec-card"
+          >
+            <header class="spec-card__header">
+              <div class="spec-card__title-group">
+                <PageFolioBadge
+                  :page-no="pageNo"
+                  :tone="
+                    pageSpecs.some((spec) => spec.spec_stale)
+                      ? 'warning'
+                      : pageSpecsReady(pageSpecs)
+                        ? 'success'
+                        : 'default'
+                  "
+                />
+                <h2>{{ t('imageSpecs.page', { page: pageNo }) }}</h2>
+                <el-tag
+                  size="small"
+                  :type="
+                    pageSpecs.some((spec) => spec.spec_stale)
+                      ? 'warning'
+                      : pageSpecsReady(pageSpecs)
+                        ? 'success'
+                        : 'info'
+                  "
+                >
+                  {{
+                    t(
+                      pageSpecs.some((spec) => spec.spec_stale)
+                        ? 'imageSpecs.freshness.stale'
+                        : pageSpecsReady(pageSpecs)
+                          ? 'imageSpecs.freshness.ready'
+                          : 'imageSpecs.freshness.incomplete',
+                    )
+                  }}
+                </el-tag>
+                <el-tag
+                  v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)"
+                  size="small"
+                  effect="plain"
+                >
+                  {{
+                    t(
+                      `ux.promptLanguages.${resolvePageSpecForType(pageSpecs, selectedPromptType)?.spec?.prompt_language || 'original'}`,
+                    )
+                  }}
+                </el-tag>
+                <el-tag
+                  v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)?.warnings.length"
+                  size="small"
+                  type="warning"
+                >
+                  {{
+                    t(
+                      'imageSpecs.warningCount',
+                      {
+                        count:
+                          resolvePageSpecForType(pageSpecs, selectedPromptType)?.warnings.length ?? 0,
+                      },
+                      resolvePageSpecForType(pageSpecs, selectedPromptType)?.warnings.length ?? 0,
+                    )
+                  }}
                 </el-tag>
               </div>
-              <p>{{ spec.positive_prompt }}</p>
-              <div class="spec-footer">
-                <el-button link type="primary" :icon="View" @click="openDetail(spec)">{{ t('imageSpecs.detail') }}</el-button>
+
+              <el-button
+                v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)"
+                link
+                type="primary"
+                :icon="View"
+                @click="openDetail(resolvePageSpecForType(pageSpecs, selectedPromptType)!)"
+              >
+                {{ t('imageSpecs.detail') }}
+              </el-button>
+            </header>
+
+            <el-alert
+              v-if="pageSpecs.some((spec) => spec.spec_stale)"
+              class="spec-card__stale-alert"
+              type="warning"
+              :closable="false"
+              :title="t('imageSpecs.freshness.staleHelp')"
+            >
+              <p
+                v-for="reason in staleReasonsForPage(pageSpecs)"
+                :key="reason"
+                class="spec-card__stale-reason"
+              >
+                {{ staleReasonText(reason) }}
+              </p>
+            </el-alert>
+
+            <div class="spec-card__body">
+              <div
+                v-if="resolvePageSpecForType(pageSpecs, selectedPromptType)"
+                class="spec-card__prompt-block"
+              >
+                <p class="spec-card__prompt-text">
+                  {{ resolvePageSpecForType(pageSpecs, selectedPromptType)?.positive_prompt }}
+                </p>
               </div>
+              <p v-else class="spec-card__missing-format">
+                {{ t('imageSpecs.missingFormat') }}
+              </p>
             </div>
-          </el-tab-pane>
-        </el-tabs>
-      </article>
-      <el-empty v-if="filteredSpecsByPage.length === 0" class="panel spec-list__empty" :description="t('imageSpecs.empty')" />
-    </section>
 
-    <div
-      v-show="activeSpecTab === 'results'"
-      v-if="filteredSpecsByPage.length > specListPageSize"
-      class="spec-pagination panel"
+            <div class="spec-card__references">
+              <ReferenceImagePlan
+                :plan="
+                  resolvePageSpecForType(pageSpecs, selectedPromptType)?.spec?.reference_plan ??
+                  pageSpecs[0]?.spec?.reference_plan
+                "
+              />
+            </div>
+          </article>
+        </section>
+
+        <section v-else class="sheet spec-list__empty">
+          <el-empty :description="t('imageSpecs.empty')">
+            <p class="spec-list__empty-hint">{{ t('imageSpecs.emptyHint') }}</p>
+            <el-button plain type="primary" :icon="Setting" @click="openConfigDrawer('config')">
+              {{ t('imageSpecs.openConfig') }}
+            </el-button>
+          </el-empty>
+        </section>
+
+        <div v-if="filteredSpecsByPage.length > specListPageSize" class="spec-pagination sheet">
+          <el-pagination
+            v-model:current-page="specListPage"
+            v-model:page-size="specListPageSize"
+            :total="filteredSpecsByPage.length"
+            :page-sizes="[5, 10, 20]"
+            layout="total, sizes, prev, pager, next, jumper"
+            background
+          />
+        </div>
+      </section>
+    </template>
+
+    <ImageSpecConfigDrawer
+      :visible="configDrawerVisible"
+      :section="configDrawerSection"
+      :prompt-language="promptLanguage"
+      :shot-preset-id="shotPresetId"
+      :negative-preset-id="negativePresetId"
+      :concurrency="concurrency"
+      :shot-presets="shotPresets"
+      :negative-presets="negativePresets"
+      :presets="presets"
+      :total-pages="selectedTask?.total_pages ?? 0"
+      :expected-spec-count="expectedSpecCount"
+      :compiling="compiling"
+      :can-compile="canCompile"
+      @update:visible="handleConfigDrawerVisibleChange"
+      @update:section="configDrawerSection = $event"
+      @update:prompt-language="promptLanguage = $event"
+      @update:shot-preset-id="shotPresetId = $event"
+      @update:negative-preset-id="negativePresetId = $event"
+      @update:concurrency="concurrency = $event"
+      @compile="compile"
+      @create-preset="openCreatePreset"
+      @edit-preset="openEditPreset"
+      @remove-preset="removePreset"
+    />
+
+    <el-drawer
+      v-model="detailVisible"
+      size="min(860px, 94vw)"
+      :title="t('imageSpecs.detail')"
+      append-to-body
     >
-      <el-pagination
-        v-model:current-page="specListPage"
-        v-model:page-size="specListPageSize"
-        :total="filteredSpecsByPage.length"
-        :page-sizes="[5, 10, 20]"
-        layout="total, sizes, prev, pager, next, jumper"
-        background
-      />
-    </div>
-
-    <el-drawer v-model="detailVisible" size="min(860px, 94vw)" :title="t('imageSpecs.detail')">
       <template v-if="detailSpec">
-        <el-alert v-if="detailSpec.spec_stale" type="warning" :closable="false" :title="t('imageSpecs.freshness.staleHelp')">
-          <p v-for="reason in detailSpec.stale_reasons" :key="reason">{{ staleReasonText(reason) }}</p>
-        </el-alert>
-        <ReferenceImagePlan :plan="detailSpec.spec.reference_plan" />
-        <el-alert
-          v-for="warning in detailSpec.warnings"
-          :key="warning.code"
-          type="warning"
-          :closable="false"
-          :title="warning.message"
-        />
-        <h3>{{ t('imageSpecs.positivePrompt') }}</h3><pre>{{ detailSpec.positive_prompt }}</pre>
-        <h3>{{ t('imageSpecs.negativePromptTitle') }}</h3><pre>{{ detailSpec.negative_prompt }}</pre>
-        <el-collapse><el-collapse-item :title="`${t('ux.advancedSettings')} · JSON`" name="json"><pre>{{ JSON.stringify(detailSpec.spec, null, 2) }}</pre></el-collapse-item></el-collapse>
+        <div class="spec-detail">
+          <div class="spec-detail__meta">
+            <PageFolioBadge :page-no="detailSpec.page_no" />
+            <el-tag size="small">{{ t(`imageSpecs.promptTypes.${detailSpec.prompt_type}`) }}</el-tag>
+            <el-tag size="small" effect="plain">
+              {{ t(`ux.promptLanguages.${detailSpec.spec?.prompt_language || 'original'}`) }}
+            </el-tag>
+          </div>
+          <el-alert
+            v-if="detailSpec.spec_stale"
+            type="warning"
+            :closable="false"
+            :title="t('imageSpecs.freshness.staleHelp')"
+          >
+            <p v-for="reason in detailSpec.stale_reasons" :key="reason">
+              {{ staleReasonText(reason) }}
+            </p>
+          </el-alert>
+          <ReferenceImagePlan :plan="detailSpec.spec?.reference_plan" />
+          <el-alert
+            v-for="warning in detailSpec.warnings"
+            :key="warning.code"
+            type="warning"
+            :closable="false"
+            :title="warning.message"
+          />
+          <h3>{{ t('imageSpecs.positivePrompt') }}</h3>
+          <pre class="spec-detail__code">{{ detailSpec.positive_prompt }}</pre>
+          <h3>{{ t('imageSpecs.negativePromptTitle') }}</h3>
+          <pre class="spec-detail__code">{{ detailSpec.negative_prompt }}</pre>
+          <el-collapse>
+            <el-collapse-item :title="`${t('ux.advancedSettings')} · ${t('imageSpecs.specJson')}`" name="json">
+              <pre class="spec-detail__code">{{ JSON.stringify(detailSpec.spec, null, 2) }}</pre>
+            </el-collapse-item>
+          </el-collapse>
+        </div>
       </template>
     </el-drawer>
 
-    <el-dialog v-model="presetDialogVisible" destroy-on-close :title="t('imageSpecs.presets.editorTitle')" width="min(760px, 94vw)">
+    <el-dialog
+      v-model="presetDialogVisible"
+      destroy-on-close
+      :title="t('imageSpecs.presets.editorTitle')"
+      width="min(760px, 94vw)"
+    >
       <el-form label-position="top">
         <div class="dialog-grid">
-          <el-form-item :label="t('imageSpecs.presets.name')" required><el-input v-model="presetForm.name" /></el-form-item>
+          <el-form-item :label="t('imageSpecs.presets.name')" required>
+            <el-input v-model="presetForm.name" />
+          </el-form-item>
           <el-form-item :label="t('imageSpecs.presets.kind')" required>
             <el-select v-model="presetForm.kind">
-              <el-option :label="t('imageSpecs.presets.kinds.shot_planner_system_prompt')" value="shot_planner_system_prompt" />
-              <el-option :label="t('imageSpecs.presets.kinds.negative_prompt')" value="negative_prompt" />
+              <el-option
+                :label="t('imageSpecs.presets.kinds.shot_planner_system_prompt')"
+                value="shot_planner_system_prompt"
+              />
+              <el-option
+                :label="t('imageSpecs.presets.kinds.negative_prompt')"
+                value="negative_prompt"
+              />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item :label="t('imageSpecs.presets.description')"><el-input v-model="presetForm.description" /></el-form-item>
-        <el-form-item v-if="presetForm.kind === 'shot_planner_system_prompt'" :label="t('imageSpecs.presets.shotContent')" required>
+        <el-form-item :label="t('imageSpecs.presets.description')">
+          <el-input v-model="presetForm.description" />
+        </el-form-item>
+        <el-form-item
+          v-if="presetForm.kind === 'shot_planner_system_prompt'"
+          :label="t('imageSpecs.presets.shotContent')"
+          required
+        >
           <el-input v-model="presetForm.content" type="textarea" :rows="14" />
         </el-form-item>
         <template v-else>
@@ -1162,70 +1696,253 @@ onBeforeUnmount(() => {
             <el-input v-model="presetForm.natural_language_content" type="textarea" :rows="6" />
           </el-form-item>
         </template>
-        <el-checkbox v-model="presetForm.is_default">{{ t('imageSpecs.presets.setDefault') }}</el-checkbox>
+        <el-checkbox v-model="presetForm.is_default">
+          {{ t('imageSpecs.presets.setDefault') }}
+        </el-checkbox>
       </el-form>
       <template #footer>
         <el-button @click="presetDialogVisible = false">{{ t('projects.cancel') }}</el-button>
-        <el-button type="primary" :loading="presetSaving" :disabled="!canSavePreset" @click="savePreset">{{ t('projects.save') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="presetSaving"
+          :disabled="!canSavePreset"
+          @click="savePreset"
+        >
+          {{ t('projects.save') }}
+        </el-button>
       </template>
     </el-dialog>
 
+    <ProjectManagerDialog v-model="projectManagerVisible" />
   </div>
 </template>
 
 <style scoped>
-.image-spec-page { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 18px; }
-.page-header { display: flex; align-items: center; flex-direction: row; flex-wrap: wrap; gap: 10px; margin-bottom: 0; }
-.workspace-context { display: grid; gap: 5px; margin-right: auto; min-width: 0; }
-.workspace-context span, .reference-help { color: var(--c-ink-secondary); font-size: 13px; }
-.context-task-select { width: min(230px, 100%); }
-.advanced-settings { margin-top: 12px; }
-.image-spec-tabs { margin-bottom: -2px; }
-.panel { min-width: 0; overflow: hidden; border: 1px solid var(--c-border); border-radius: 8px; background: #fff; box-shadow: var(--shadow-sheet); }
-.panel-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 20px 22px 16px; border-bottom: 1px solid var(--c-border); }
-.panel-heading h2, .panel-heading p { margin: 0; }
-.panel-heading { flex-wrap: wrap; }
-.panel-heading h2 { font-size: 18px; line-height: 1.4; }
-.spec-card > .panel-heading > span { color: var(--c-ink-muted); font-size: 13px; }
-.panel-heading p { margin-top: 6px; color: var(--c-ink-secondary); }
-.panel-body { padding: 20px 22px; }
-.compilation-status__body { display: grid; gap: 12px; padding: 18px 22px 22px; }
-.compilation-status__body p { margin: 0; color: var(--c-ink-secondary); }
-.compile-runtime { display: grid; gap: 12px; padding: 18px 22px; border-color: var(--el-color-primary-light-7); background: var(--el-color-primary-light-9); }
-.compile-runtime__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-.compile-runtime__heading span { color: var(--c-ink-muted); font-variant-numeric: tabular-nums; }
-.compile-runtime p { margin: 0; font-size: 13px; color: var(--c-ink-muted); line-height: 1.6; }
-.control-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.secondary { margin-top: 2px; }
-.controls-actions { display: flex; align-items: center; justify-content: flex-end; gap: 16px; margin-top: 18px; }
-.compile-scope { color: var(--c-ink-secondary); font-size: 13px; }
-.prompt-type-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
-.prompt-type-card { display: grid; gap: 6px; padding: 14px; border: 1px solid #dce8f8; border-radius: 8px; background: #f7fbff; }
-.prompt-type-card span { color: var(--c-ink-secondary); font-size: 12px; line-height: 1.5; }
-.preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; padding: 18px 22px 22px; }
-.preset-card { display: grid; gap: 10px; padding: 14px; border: 1px solid #e2eaf4; border-radius: 8px; }
-.preset-card p { min-height: 38px; margin: 0; color: var(--c-ink-secondary); font-size: 13px; }
-.preset-actions { display: flex; justify-content: flex-end; }
-.spec-result-toolbar { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
-.spec-result-toolbar :deep(.el-input) { width: min(320px, 100%); }
-.spec-list { display: grid; gap: 16px; }
-.spec-list__empty { padding: 36px 20px; }
-.spec-pagination { display: flex; justify-content: flex-end; padding: 14px 18px; }
-.spec-tabs { padding: 0 22px 18px; }
-.spec-content { display: grid; gap: 12px; }
-.spec-content p { max-height: 110px; overflow: auto; margin: 0; color: var(--c-ink-secondary); white-space: pre-wrap; }
-.spec-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.tags { display: flex; flex-wrap: wrap; gap: 8px; }
-pre { overflow: auto; padding: 14px; border-radius: 8px; background: #071426; color: #d8e7ff; white-space: pre-wrap; }
-.dialog-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-@media (max-width: 1100px) { .control-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 720px) {
-  .control-grid, .prompt-type-strip, .dialog-grid { grid-template-columns: 1fr; }
-  .page-header { align-items: stretch; }
-  .page-header :deep(.el-button) { margin-left: 0; }
-  .context-task-select { flex: 1 1 100%; width: 100%; }
-  .controls-actions, .spec-result-toolbar { align-items: stretch; flex-direction: column; }
-  .spec-result-toolbar :deep(.el-input) { width: 100%; }
-  .spec-pagination { overflow-x: auto; justify-content: flex-start; }
+.image-spec-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 14px;
+}
+
+.context-task-select {
+  width: min(260px, 100%);
+}
+
+.context-btn-count {
+  margin-left: 6px;
+}
+
+.compile-banner-failed-pages {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.spec-results-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+
+.spec-result-toolbar {
+  padding: 10px 14px;
+}
+
+.spec-result-toolbar :deep(.el-input) {
+  width: min(280px, 100%);
+}
+
+.spec-result-toolbar__count {
+  color: var(--c-ink-muted);
+  font-size: 13px;
+}
+
+.spec-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+
+.spec-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.spec-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
+}
+
+.spec-card__title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.spec-card__title-group h2 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.spec-card__stale-alert {
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+}
+
+.spec-card__stale-reason {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.spec-card__body {
+  padding: 16px 18px 8px;
+  min-width: 0;
+}
+
+.spec-card__prompt-block {
+  min-width: 0;
+}
+
+.spec-card__prompt-text {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.spec-card__missing-format {
+  margin: 0;
+  color: var(--c-ink-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.spec-card__references {
+  min-width: 0;
+  padding-bottom: 4px;
+}
+
+.spec-list__empty {
+  padding: 28px 20px;
+  text-align: center;
+}
+
+.spec-list__empty-hint {
+  margin: 0 0 12px;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+}
+
+.spec-pagination {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 16px;
+}
+
+.spec-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.spec-detail__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.spec-detail h3 {
+  margin: 4px 0 0;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.spec-detail__code {
+  margin: 0;
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid var(--c-lightbox-border);
+  border-radius: var(--radius-md);
+  background: var(--c-lightbox-surface);
+  color: var(--c-ink-inverse);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dialog-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1439.98px) {
+  .spec-card__header {
+    padding: 12px 16px;
+  }
+
+  .spec-card__body {
+    padding: 14px 16px 8px;
+  }
+}
+
+@media (max-width: 1023.98px) {
+  .spec-result-toolbar :deep(.el-input) {
+    width: min(240px, 100%);
+  }
+}
+
+@media (max-width: 767.98px) {
+  .context-task-select {
+    width: 100%;
+  }
+
+  .spec-result-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .spec-result-toolbar :deep(.el-input) {
+    width: 100%;
+  }
+
+  .spec-result-toolbar .workspace-toolbar__spacer {
+    display: none;
+  }
+
+  .spec-pagination {
+    justify-content: flex-start;
+    overflow-x: auto;
+  }
+
+  .dialog-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

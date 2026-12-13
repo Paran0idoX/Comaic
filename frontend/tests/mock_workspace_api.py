@@ -1169,10 +1169,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"detail": {"code": "image_generation.batch_not_found", "message": "Generation batch not found"}}, 404)
         if match := re.fullmatch(r"/api/image-generation/script-tasks/(\d+)/(batches|pages)", path):
             if match[2] == "batches": return self.send({"items": BATCHES})
-            return self.send({"items": [dict(page_id=p["id"], page_no=p["page_no"], prompt_type="natural_language",
-                                            positive_prompt="林夏检查机器", status="spec_ready", selected_image_id=None,
-                                            latest_spec_id=2000, spec_warnings=[], completed_candidates=1 if planned_references()["items"] else 0,
-                                            images=[mock_comic_image(p["id"])] if planned_references()["items"] else []) for p in PAGES]})
+            planned_items = planned_references()["items"]
+            default_refs = [
+                dict(object_id=1201, object_url="/api/objects/1201/content", label="林夏", role="identity_face", slot_label="<image1>"),
+                dict(object_id=1202, object_url="/api/objects/1202/content", label="雾港维修店", role="scene_master", slot_label="<image2>"),
+            ]
+            ref_items = [
+                dict(
+                    object_id=item.get("object_id"),
+                    object_url=item.get("object_url") or f"/api/objects/{item['object_id']}/content",
+                    label=(item.get("owner") or {}).get("name") or (item.get("owner") or {}).get("key") or "参考图",
+                    role=item.get("role"),
+                    slot_label=f"<image{idx}>" if len(planned_items) > 1 else f"#{idx}",
+                )
+                for idx, item in enumerate(planned_items, start=1)
+                if item.get("object_id") or item.get("object_url")
+            ] or default_refs
+            return self.send({"items": [dict(
+                page_id=p["id"],
+                page_no=p["page_no"],
+                prompt_type="natural_language",
+                positive_prompt="林夏检查机器",
+                status="spec_ready",
+                selected_image_id=None,
+                latest_spec_id=2000,
+                spec_warnings=[],
+                completed_candidates=1 if planned_items else 0,
+                images=[mock_comic_image(p["id"])] if planned_items else [],
+                script_summary=p.get("summary"),
+                script_character_action=p.get("character_action"),
+                script_dialogue=p.get("dialogue"),
+                reference_images=ref_items,
+            ) for p in PAGES]})
         if path == "/api/image-generation/runs/1901":
             # 模拟工具是纯文字接口，计划图不会谎称已发送；运行明确展示省略原因。
             inputs = {"schema_version": 1, "order_known": True, "capacity": 0, "items": [],

@@ -85,6 +85,14 @@ export type GeneratedImage = {
   created_at: string
 }
 
+export type ImageGenerationReferenceItem = {
+  object_id: number | null
+  object_url: string
+  label: string
+  role: string | null
+  slot_label: string | null
+}
+
 export type ImageGenerationPage = {
   page_id: number
   page_no: number
@@ -97,6 +105,10 @@ export type ImageGenerationPage = {
   spec_warnings: Array<{ code?: string; message?: string }>
   completed_candidates: number
   images: GeneratedImage[]
+  script_summary?: string | null
+  script_character_action?: string | null
+  script_dialogue?: string | null
+  reference_images?: ImageGenerationReferenceItem[]
 }
 
 export type GenerateImagesPayload = {

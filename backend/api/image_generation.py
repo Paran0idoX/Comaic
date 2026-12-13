@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session
@@ -12,6 +13,7 @@ from backend.api.schemas.image_generation import (
     GenerationTaskResponse,
     ImageGenerationPageListResponse,
     ImageGenerationPageResponse,
+    ImageGenerationReferenceItem,
     ImageGenerationToolPresetListResponse,
     ImageGenerationToolPresetRequest,
     ImageGenerationToolPresetResponse,
@@ -21,7 +23,14 @@ from backend.db.session import get_session
 from backend.i18n.errors import AppError, http_exception
 from backend.i18n.locale import request_locale
 from backend.jobs.runner import JobRuntime, get_job_runtime
-from backend.models.comic import ComicImage, ComicPage, GenerationRun, GenerationTask, ImageGenerationToolPreset
+from backend.models.comic import (
+    ComicImage,
+    ComicPage,
+    GenerationRun,
+    GenerationTask,
+    ImageGenerationToolPreset,
+    ImageSpec,
+)
 from backend.models.enums import ImagePromptType, JobLane
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
@@ -93,6 +102,109 @@ def image_to_response(image: ComicImage) -> ComicImageResponse:
     )
 
 
+_SAFE_REFERENCE_URL_PREFIXES = ("/api/objects/", "http://", "https://")
+
+
+def _safe_reference_object_url(
+    raw_object_id: Any,
+    raw_object_url: Any,
+) -> tuple[int | None, str | None]:
+    """仅解析对象存储 URL 或安全 API URL，绝不读取或透出 local_path。"""
+
+    valid_id = (
+        raw_object_id
+        if isinstance(raw_object_id, int) and not isinstance(raw_object_id, bool) and raw_object_id > 0
+        else None
+    )
+    if valid_id is not None:
+        resolved = object_url(valid_id)
+        if resolved:
+            return valid_id, resolved
+    if isinstance(raw_object_url, str):
+        candidate = raw_object_url.strip()
+        if candidate and candidate.startswith(_SAFE_REFERENCE_URL_PREFIXES):
+            return valid_id, candidate
+    return None, None
+
+
+def _reference_items_from_raw(raw_items: Any) -> list[ImageGenerationReferenceItem]:
+    """把 GenerationRun.resolved_assets 或 ImageSpec.spec 参考条目转换为只读展示 DTO。"""
+
+    if not isinstance(raw_items, list):
+        return []
+    items: list[ImageGenerationReferenceItem] = []
+    seen: set[tuple[int | None, str, str | None]] = set()
+    for index, raw in enumerate(raw_items, start=1):
+        if not isinstance(raw, dict):
+            continue
+        valid_id, resolved_url = _safe_reference_object_url(raw.get("object_id"), raw.get("object_url"))
+        if not resolved_url:
+            continue
+        owner = raw.get("owner") if isinstance(raw.get("owner"), dict) else {}
+        owner_name = str(owner.get("name") or owner.get("key") or "").strip()
+        raw_label = raw.get("label").strip() if isinstance(raw.get("label"), str) else ""
+        raw_slot = raw.get("slot_label").strip() if isinstance(raw.get("slot_label"), str) else ""
+        role = raw.get("role").strip() if isinstance(raw.get("role"), str) and raw.get("role").strip() else None
+        purpose = raw.get("purpose").strip() if isinstance(raw.get("purpose"), str) else ""
+
+        label = owner_name or raw_label or role or purpose or f"Ref #{index}"
+        slot_label: str | None = None
+        if raw_slot:
+            slot_label = raw_slot
+        elif raw_label and raw_label != label:
+            slot_label = raw_label
+        else:
+            raw_order = raw.get("order")
+            if isinstance(raw_order, int) and not isinstance(raw_order, bool) and raw_order > 0:
+                slot_label = f"#{raw_order}"
+
+        dedupe_key = (valid_id, resolved_url, slot_label)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        items.append(
+            ImageGenerationReferenceItem(
+                object_id=valid_id,
+                object_url=resolved_url,
+                label=label,
+                role=role,
+                slot_label=slot_label,
+            )
+        )
+    return items
+
+
+def _resolve_page_reference_images(
+    *,
+    latest_run: GenerationRun | None,
+    spec: ImageSpec | None,
+) -> list[ImageGenerationReferenceItem]:
+    """优先取最近一次出图运行的实际传图，尚无运行记录时回退到编译规格中的参考计划。"""
+
+    if latest_run is not None:
+        if isinstance(latest_run.resolved_assets, list) and latest_run.resolved_assets:
+            return _reference_items_from_raw(latest_run.resolved_assets)
+        applied_inputs = (
+            latest_run.applied_spec.get("reference_inputs")
+            if isinstance(latest_run.applied_spec, dict)
+            else None
+        )
+        if isinstance(applied_inputs, dict):
+            return _reference_items_from_raw(applied_inputs.get("items"))
+        return []
+    if spec is None or not isinstance(spec.spec, dict):
+        return []
+    for container_key in ("reference_inputs", "reference_plan"):
+        container = spec.spec.get(container_key)
+        if isinstance(container, dict) and isinstance(container.get("items"), list):
+            resolved = _reference_items_from_raw(container["items"])
+            if resolved:
+                return resolved
+    if isinstance(spec.spec.get("references"), list):
+        return _reference_items_from_raw(spec.spec["references"])
+    return []
+
+
 def page_to_response(
     page: ComicPage,
     repo: ComicRepository,
@@ -102,7 +214,8 @@ def page_to_response(
 ) -> ImageGenerationPageResponse:
     """把页面和其生成图片列表转换为图片生成页面响应。"""
 
-    spec = GenerationRepository(repo.session).latest_spec_for_page(
+    gen_repo = GenerationRepository(repo.session)
+    spec = gen_repo.latest_spec_for_page(
         page_id=page.id,
         prompt_type=prompt_type,
     )
@@ -111,7 +224,7 @@ def page_to_response(
         len(
             {
                 run.candidate_index
-                for run in GenerationRepository(repo.session).list_successful_runs(
+                for run in gen_repo.list_successful_runs(
                     page_id=page.id,
                     prompt_type=prompt_type,
                     image_spec_id=spec.id,
@@ -121,6 +234,12 @@ def page_to_response(
         if spec is not None
         else 0
     )
+    latest_run = gen_repo.latest_run_for_page(
+        page_id=page.id,
+        image_spec_id=spec.id if spec is not None else None,
+        prompt_type=prompt_type,
+    )
+    reference_images = _resolve_page_reference_images(latest_run=latest_run, spec=spec)
     return ImageGenerationPageResponse(
         page_id=page.id,
         page_no=page.page_no,
@@ -136,6 +255,10 @@ def page_to_response(
         spec_warnings=list(spec.warnings or []) if spec else [],
         completed_candidates=completed_candidates,
         images=[image_to_response(image) for image in images],
+        script_summary=page.summary,
+        script_character_action=page.character_action,
+        script_dialogue=page.dialogue,
+        reference_images=reference_images,
     )
 
 
@@ -494,7 +617,13 @@ def select_image(
         page = service.select_image(page_id=page_id, image_id=image_id)
     except ValueError as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return page_to_response(page, repo)
+    prompt_type = ImagePromptType.NATURAL_LANGUAGE
+    selected_image = next((img for img in repo.list_page_images(page.id) if img.id == image_id), None)
+    if selected_image is not None and selected_image.generation_run_id is not None:
+        selected_run = GenerationRepository(db_session).get_run(selected_image.generation_run_id)
+        if selected_run is not None:
+            prompt_type = selected_run.prompt_type
+    return page_to_response(page, repo, prompt_type=prompt_type)
 
 
 @router.get("/runs/{run_id}", response_model=GenerationRunResponse)

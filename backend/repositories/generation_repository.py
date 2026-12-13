@@ -210,6 +210,27 @@ class GenerationRepository:
             )
         )
 
+    def latest_run_for_page(
+        self,
+        *,
+        page_id: int,
+        image_spec_id: int | None = None,
+        prompt_type: ImagePromptType | None = None,
+    ) -> GenerationRun | None:
+        """读取页面最近一次出图运行，优先匹配已成功记录以展示实际传入参考图。"""
+
+        statement = select(GenerationRun).where(GenerationRun.page_id == page_id)
+        if image_spec_id is not None:
+            statement = statement.where(GenerationRun.image_spec_id == image_spec_id)
+        elif prompt_type is not None:
+            statement = statement.where(GenerationRun.prompt_type == prompt_type)
+        return self.session.scalar(
+            statement.order_by(
+                case((GenerationRun.status == GenerationRunStatus.SUCCEEDED, 0), else_=1),
+                GenerationRun.id.desc(),
+            ).limit(1)
+        )
+
     def list_batch_runs(self, batch_task_id: int) -> list[GenerationRun]:
         """读取一个明确批次中的全部候选运行，不混入其它生成历史。"""
 

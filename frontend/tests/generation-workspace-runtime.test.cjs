@@ -100,6 +100,10 @@ const harness = (kind = 'image', query = {}) => {
   const genRunMod = srcLoader.load('runs/imageGeneration.ts')
   const specRunMod = srcLoader.load('runs/imageSpecCompile.ts')
   const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const imageSpecUiMod = srcLoader.load('components/imageSpecs/imageSpecUi.ts')
+  const imageGenerationUiMod = srcLoader.load('components/imageGeneration/imageGenerationUi.ts')
+  const outlineUiMod = srcLoader.load('components/outline/outlineUi.ts')
+  const shellNavigationMod = srcLoader.load('components/layout/shellNavigation.ts')
   const jobsStore = jobsStoreMod.useJobsStore()
   let nextJobId = 8000
   let nextBatchId = 112
@@ -269,6 +273,12 @@ const harness = (kind = 'image', query = {}) => {
     '@/api/references': {},
     '@/api/visualSettings': {},
     '@/api/consistencyEvaluation': consistencyApi,
+    '@/api/settings': {
+      listLLMConfigs: async () => ({
+        active_config_id: 1,
+        items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
+      }),
+    },
     '@/utils/datetime': { formatLocalNowTime: () => '' },
     '@/utils/workspaceActivity': workspaceActivityMod,
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
@@ -278,6 +288,21 @@ const harness = (kind = 'image', query = {}) => {
     '@/runs/consistencyEvaluation': evalRunMod,
     '@/runs/imageGeneration': genRunMod,
     '@/runs/imageSpecCompile': specRunMod,
+    '@/components/imageSpecs/ImageSpecConfigDrawer.vue': {},
+    '@/components/imageSpecs/imageSpecUi': imageSpecUiMod,
+    '@/components/imageGeneration/ImageGenerationAdvancedDrawer.vue': {},
+    '@/components/imageGeneration/imageGenerationUi': imageGenerationUiMod,
+    '@/components/jobs/JobInlineBanner.vue': {},
+    '@/components/jobs/JobProgressBar.vue': {},
+    '@/components/jobs/JobStatusBadge.vue': {},
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/layout/shellNavigation': shellNavigationMod,
+    '@/components/outline/outlineUi': outlineUiMod,
+    '@/components/workspace/ComicStripPreviewModal.vue': {},
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/PageFolioBadge.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
     '@/components/workspace/WorkflowReadiness.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},

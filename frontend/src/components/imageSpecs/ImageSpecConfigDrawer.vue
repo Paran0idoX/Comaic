@@ -1,0 +1,460 @@
+<script setup lang="ts">
+import { Delete, EditPen, MagicStick, MoreFilled, Plus } from '@element-plus/icons-vue'
+import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
+
+import type { ImageSpecPreset, ImageSpecPresetKind } from '@/api/imageSpecs'
+import {
+  IMAGE_SPEC_PROMPT_TYPE_ORDER,
+  type ImageSpecDrawerSection,
+} from '@/components/imageSpecs/imageSpecUi'
+import InfoTip from '@/components/workspace/InfoTip.vue'
+import type { PromptLanguage } from '@/composables/usePromptLanguage'
+
+// 编译配置与提示词规则右侧抽屉：收敛全部准备参数与规则管理，默认让主画布直接展示逐页提示词结果。
+const props = defineProps<{
+  visible: boolean
+  section: ImageSpecDrawerSection
+  promptLanguage: PromptLanguage
+  shotPresetId: number | null
+  negativePresetId: number | null
+  concurrency: number
+  shotPresets: ImageSpecPreset[]
+  negativePresets: ImageSpecPreset[]
+  presets: ImageSpecPreset[]
+  totalPages: number
+  expectedSpecCount: number
+  compiling: boolean
+  canCompile: boolean
+}>()
+
+const emit = defineEmits<{
+  'update:visible': [value: boolean]
+  'update:section': [value: ImageSpecDrawerSection]
+  'update:promptLanguage': [value: PromptLanguage]
+  'update:shotPresetId': [value: number | null]
+  'update:negativePresetId': [value: number | null]
+  'update:concurrency': [value: number]
+  compile: []
+  createPreset: [kind: ImageSpecPresetKind]
+  editPreset: [preset: ImageSpecPreset]
+  removePreset: [preset: ImageSpecPreset]
+}>()
+
+const { t } = useI18n()
+
+const drawerVisible = computed({
+  get: () => props.visible,
+  set: (value: boolean) => emit('update:visible', value),
+})
+
+const activeSection = computed<ImageSpecDrawerSection>({
+  get: () => props.section,
+  set: (value: ImageSpecDrawerSection) => emit('update:section', value),
+})
+
+const localPromptLanguage = computed<PromptLanguage>({
+  get: () => props.promptLanguage,
+  set: (value: PromptLanguage) => emit('update:promptLanguage', value),
+})
+
+const localShotPresetId = computed<number | null>({
+  get: () => props.shotPresetId,
+  set: (value: number | null) => emit('update:shotPresetId', value),
+})
+
+const localNegativePresetId = computed<number | null>({
+  get: () => props.negativePresetId,
+  set: (value: number | null) => emit('update:negativePresetId', value),
+})
+
+const localConcurrency = computed<number>({
+  get: () => props.concurrency,
+  set: (value: number | undefined) => {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      emit('update:concurrency', Math.max(1, Math.min(20, Math.trunc(value))))
+    }
+  },
+})
+
+const scopeText = computed(() =>
+  t('imageSpecs.readiness.scopeDetail', {
+    pages: t('imageSpecs.readiness.pageCount', { count: props.totalPages }, props.totalPages),
+    specs: t(
+      'imageSpecs.readiness.specCount',
+      { count: props.expectedSpecCount },
+      props.expectedSpecCount,
+    ),
+  }),
+)
+</script>
+
+<template>
+  <el-drawer
+    v-model="drawerVisible"
+    direction="rtl"
+    size="min(520px, 100vw)"
+    class="spec-config-drawer"
+    append-to-body
+  >
+    <template #header>
+      <div class="spec-config-drawer__header">
+        <h2 class="spec-config-drawer__title">{{ t('imageSpecs.configDrawerTitle') }}</h2>
+        <p class="spec-config-drawer__subtitle">{{ t('imageSpecs.configDrawerSubtitle') }}</p>
+      </div>
+    </template>
+
+    <div class="spec-config-drawer__body">
+      <div
+        class="spec-config-drawer__switch"
+        role="tablist"
+        :aria-label="t('imageSpecs.configDrawerTitle')"
+      >
+        <button
+          type="button"
+          role="tab"
+          class="spec-config-drawer__tab"
+          :class="{ 'is-active': activeSection === 'config' }"
+          :aria-selected="activeSection === 'config'"
+          @click="activeSection = 'config'"
+        >
+          <span>{{ t('imageSpecs.drawerTabs.config') }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="spec-config-drawer__tab"
+          :class="{ 'is-active': activeSection === 'presets' }"
+          :aria-selected="activeSection === 'presets'"
+          @click="activeSection = 'presets'"
+        >
+          <span>{{ t('imageSpecs.drawerTabs.presets') }}</span>
+          <span v-if="presets.length > 0" class="count-pill tabular">{{ presets.length }}</span>
+        </button>
+      </div>
+
+      <section v-if="activeSection === 'config'" class="spec-config-drawer__section">
+        <el-form label-position="top" class="spec-config-drawer__form">
+          <el-form-item :label="t('ux.promptLanguage')">
+            <template #label>
+              <span class="field-with-info">
+                {{ t('ux.promptLanguage') }}
+                <InfoTip :content="t('ux.promptLanguageHelp')" :label="t('ux.promptLanguage')" />
+              </span>
+            </template>
+            <el-select
+              v-model="localPromptLanguage"
+              :disabled="compiling"
+              :aria-label="t('ux.promptLanguage')"
+            >
+              <el-option
+                v-for="value in ['original', 'zh', 'en'] as const"
+                :key="value"
+                :label="t(`ux.promptLanguages.${value}`)"
+                :value="value"
+              />
+            </el-select>
+          </el-form-item>
+
+          <el-form-item :label="t('imageSpecs.shotPlanner')">
+            <el-select v-model="localShotPresetId" :disabled="compiling">
+              <el-option
+                v-for="item in shotPresets"
+                :key="item.id"
+                :label="item.name"
+                :value="item.id"
+              />
+            </el-select>
+          </el-form-item>
+
+          <el-form-item :label="t('imageSpecs.negativePrompt')">
+            <el-select v-model="localNegativePresetId" :disabled="compiling">
+              <el-option
+                v-for="item in negativePresets"
+                :key="item.id"
+                :label="item.name"
+                :value="item.id"
+              />
+            </el-select>
+          </el-form-item>
+
+          <el-form-item :label="t('imageSpecs.concurrency')">
+            <el-input-number
+              v-model="localConcurrency"
+              class="tabular"
+              :min="1"
+              :max="20"
+              :disabled="compiling"
+            />
+          </el-form-item>
+        </el-form>
+
+        <div class="spec-config-drawer__scope">
+          <span class="spec-config-drawer__scope-label">{{ t('imageSpecs.readiness.scope') }}</span>
+          <strong class="tabular">{{ scopeText }}</strong>
+        </div>
+
+        <div class="spec-config-drawer__formats">
+          <p class="spec-config-drawer__formats-hint">{{ t('imageSpecs.promptTypeHint') }}</p>
+          <div class="spec-config-drawer__format-list">
+            <div
+              v-for="type in IMAGE_SPEC_PROMPT_TYPE_ORDER"
+              :key="type"
+              class="spec-config-drawer__format-item"
+            >
+              <strong>{{ t(`imageSpecs.promptTypes.${type}`) }}</strong>
+              <span>{{ t(`imageSpecs.promptTypes.${type}Hint`) }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="spec-config-drawer__submit">
+          <el-button
+            :class="{ 'ai-gradient-button': canCompile }"
+            type="primary"
+            :icon="MagicStick"
+            :loading="compiling"
+            :disabled="!canCompile"
+            @click="emit('compile')"
+          >
+            {{ t('imageSpecs.compileAllTypes') }}
+          </el-button>
+        </div>
+      </section>
+
+      <section v-else class="spec-config-drawer__section">
+        <div class="spec-config-drawer__presets-bar">
+          <div class="title-with-info">
+            <h3>{{ t('imageSpecs.presets.title') }}</h3>
+            <InfoTip :content="t('imageSpecs.presets.hint')" :label="t('imageSpecs.presets.title')" />
+          </div>
+          <el-button
+            size="small"
+            :icon="Plus"
+            @click="emit('createPreset', 'shot_planner_system_prompt')"
+          >
+            {{ t('imageSpecs.presets.create') }}
+          </el-button>
+        </div>
+
+        <div class="spec-config-drawer__preset-list">
+          <article v-for="preset in presets" :key="preset.id" class="spec-config-drawer__preset-card">
+            <div class="spec-config-drawer__preset-tags">
+              <el-tag size="small">{{ t(`imageSpecs.presets.kinds.${preset.kind}`) }}</el-tag>
+              <el-tag v-if="preset.is_default" size="small" type="success">
+                {{ t('imageSpecs.presets.default') }}
+              </el-tag>
+            </div>
+            <strong class="spec-config-drawer__preset-name">{{ preset.name }}</strong>
+            <p class="spec-config-drawer__preset-desc">
+              {{ preset.description || t('imageSpecs.presets.noDescription') }}
+            </p>
+            <div class="spec-config-drawer__preset-actions">
+              <el-button link type="primary" :icon="EditPen" @click="emit('editPreset', preset)">
+                {{ t('projects.edit') }}
+              </el-button>
+              <el-dropdown trigger="click">
+                <el-button link :icon="MoreFilled" :aria-label="t('imageSpecs.presets.more')" />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item :icon="Delete" @click="emit('removePreset', preset)">
+                      {{ t('projects.delete') }}
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+  </el-drawer>
+</template>
+
+<style scoped>
+.spec-config-drawer__header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.spec-config-drawer__title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.spec-config-drawer__subtitle {
+  margin: 0;
+  color: var(--c-ink-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.spec-config-drawer__body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.spec-config-drawer__switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.spec-config-drawer__tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.spec-config-drawer__tab.is-active {
+  border-color: var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-ink-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-sheet);
+}
+
+.spec-config-drawer__section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.spec-config-drawer__form :deep(.el-select) {
+  width: 100%;
+}
+
+.spec-config-drawer__form :deep(.el-form-item:last-child) {
+  margin-bottom: 0;
+}
+
+.spec-config-drawer__scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  font-size: 13px;
+}
+
+.spec-config-drawer__scope-label {
+  color: var(--c-ink-secondary);
+}
+
+.spec-config-drawer__formats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spec-config-drawer__formats-hint {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.spec-config-drawer__format-list {
+  display: grid;
+  gap: 8px;
+}
+
+.spec-config-drawer__format-item {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+}
+
+.spec-config-drawer__format-item strong {
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.spec-config-drawer__format-item span {
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.spec-config-drawer__submit :deep(.el-button) {
+  width: 100%;
+}
+
+.spec-config-drawer__presets-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.spec-config-drawer__preset-list {
+  display: grid;
+  gap: 10px;
+}
+
+.spec-config-drawer__preset-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+}
+
+.spec-config-drawer__preset-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spec-config-drawer__preset-name {
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.spec-config-drawer__preset-desc {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.spec-config-drawer__preset-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+</style>

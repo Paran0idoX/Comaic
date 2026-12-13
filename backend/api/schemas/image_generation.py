@@ -91,6 +91,16 @@ class ComicImageResponse(BaseModel):
     created_at: datetime
 
 
+class ImageGenerationReferenceItem(BaseModel):
+    """漫画出图页面实际传入或计划使用的只读参考图上下文条目。"""
+
+    object_id: int | None = None
+    object_url: str
+    label: str
+    role: str | None = None
+    slot_label: str | None = None
+
+
 class ImageGenerationPageResponse(BaseModel):
     """图片生成页面列表中的单页状态。"""
 
@@ -105,6 +115,10 @@ class ImageGenerationPageResponse(BaseModel):
     spec_warnings: list[dict] = Field(default_factory=list)
     completed_candidates: int = 0
     images: list[ComicImageResponse]
+    script_summary: str | None = None
+    script_character_action: str | None = None
+    script_dialogue: str | None = None
+    reference_images: list[ImageGenerationReferenceItem] = Field(default_factory=list)
 
 
 class ImageGenerationPageListResponse(BaseModel):
