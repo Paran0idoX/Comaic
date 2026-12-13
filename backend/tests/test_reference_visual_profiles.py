@@ -255,7 +255,7 @@ def test_structured_agent_retries_invalid_output_without_text_json_fallback(cata
     source = service.source(f["project"].id, K.CHARACTER, f["character"].id)
     valid = asyncio.run(FakeVisualAgent().extract([source], []))
     invalid = deepcopy(valid.model_dump())
-    invalid["profiles"][0]["data"]["facts"][0]["options"][0]["natural"] = "中文未翻译"
+    invalid["profiles"][0]["data"]["facts"][0]["source_excerpt"] = "fabricated evidence"
     class StructuredStub:
         calls = 0
         async def ainvoke(self, state, config=None):

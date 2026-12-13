@@ -45,14 +45,7 @@ def _visible_character_page(**changes):
     }
 
 
-def test_visible_character_missing_binding_rejected_before_save() -> None:
-    with pytest.raises(ValueError, match="入镜人物缺少 character_keys：chen_yan"):
-        ScriptService._validate_page_visual_references(
-            pages=[_visible_character_page()], visual_context=_visible_character_context()
-        )
-
-
-def test_locked_database_validation_also_rejects_missing_character_binding() -> None:
+def test_locked_database_validation_checks_character_keys_without_text_regex() -> None:
     repository = SimpleNamespace(
         list_script_scenes=lambda _task_id: [SimpleNamespace(id=10, scene_key="bookshop")],
         list_script_section_characters=lambda _section_id: [
@@ -61,81 +54,44 @@ def test_locked_database_validation_also_rejects_missing_character_binding() -> 
         ],
     )
     service = ScriptService(repository)
-    with pytest.raises(ValueError, match="chen_yan"):
-        service._visual_settings_for_section(
-            task_id=2, section_id=3, outline_version_id=2, pages=[_visible_character_page()]
-        )
     settings = service._visual_settings_for_section(
         task_id=2, section_id=3, outline_version_id=2,
         pages=[_visible_character_page(character_keys=["lin_cheng", "chen_yan"])],
     )
     assert settings["character_ids_by_key"] == {"lin_cheng": 1, "chen_yan": 2}
+    # 文本中提及未绑定角色不再触发正则硬拦截；仅校验 key 是否属于当前分段。
+    allowed_settings = service._visual_settings_for_section(
+        task_id=2, section_id=3, outline_version_id=2,
+        pages=[_visible_character_page(character_keys=["lin_cheng"])],
+    )
+    assert allowed_settings["character_ids_by_key"] == {"lin_cheng": 1, "chen_yan": 2}
+    with pytest.raises(ValueError, match="character_key not found: ghost"):
+        service._visual_settings_for_section(
+            task_id=2, section_id=3, outline_version_id=2,
+            pages=[_visible_character_page(character_keys=["ghost"])],
+        )
 
 
-@pytest.mark.parametrize("characters", [
-    "林澄，站在书店门口。",
-    "林澄，站在书店门口；陈砚不入镜。",
-    "林澄，站在书店门口；陈砚（画外音，不入镜）。",
-    "林澄，站在书店门口；陈砚，画外音。",
-    "林澄，站在书店门口；陈砚本页未在画面中出现。",
-    "林澄看向画面外的陈砚。",
-    "林澄凝望未入镜的陈砚。",
-])
-def test_offscreen_or_dialogue_mentions_do_not_require_binding(characters) -> None:
+def test_characters_mentioning_unlisted_name_does_not_fail_regex_check() -> None:
     ScriptService._validate_page_visual_references(
         pages=[_visible_character_page(
-            characters=characters,
-            summary="陈砚曾经告诉林澄一段旧事。",
-            composition="林澄独自站在门口。",
-            character_action="林澄听见陈砚的声音。",
-            dialogue="陈砚（画外音）：欢迎。",
+            characters="苏晚站在玄关，与陈砚隔着一堵薄墙。",
+            character_keys=["lin_cheng"],
         )],
         visual_context=_visible_character_context(),
     )
 
 
-@pytest.mark.parametrize("characters", ["无", "无角色出场", "无人物入镜。", "无人", "陈砚（画外音）"])
-def test_empty_visible_cast_is_allowed(characters) -> None:
-    ScriptService._validate_page_visual_references(
-        pages=[_visible_character_page(characters=characters, character_keys=[])],
-        visual_context=_visible_character_context(),
-    )
-
-
-@pytest.mark.parametrize("characters, keys", [
-    ("林澄站在门口；陈砚不入镜。", ["lin_cheng", "chen_yan"]),
-    ("无角色出场", ["lin_cheng"]),
-])
-def test_explicitly_offscreen_characters_cannot_be_bound(characters, keys) -> None:
-    with pytest.raises(ValueError):
-        ScriptService._validate_page_visual_references(
-            pages=[_visible_character_page(characters=characters, character_keys=keys)],
-            visual_context=_visible_character_context(),
-        )
-
-
-def test_similar_names_are_not_matched_as_substrings() -> None:
-    ScriptService._validate_page_visual_references(
-        pages=[_visible_character_page(characters="林澄，站在门口。")],
-        visual_context={
-            "scenes": [{"scene_key": "bookshop"}],
-            "characters": _visible_character_context()["characters"] + [
-                {"character_key": "lin", "name": "林"},
-            ],
-        },
-    )
-
-
 @pytest.mark.asyncio
-async def test_writer_retries_only_invalid_page_with_missing_character_feedback() -> None:
-    """缺失绑定进入现有单页重试闭环，不生成其它页，也不静默补入猜测的角色。"""
+async def test_writer_retries_only_invalid_page_with_invalid_character_key_feedback() -> None:
+    """非法 character_key 进入现有单页重试闭环，不生成其它页。"""
 
     calls = []
 
     class Writer:
         async def generate_page(self, **kwargs):
             calls.append(kwargs)
-            keys = ["lin_cheng"] if len(calls) == 1 else ["lin_cheng", "chen_yan"]
+            keys = ["unknown_char"] if len(calls) == 1 else ["lin_cheng", "chen_yan"]
             return [_visible_character_page(character_keys=keys)]
 
     section = SectionSnapshot(
@@ -167,7 +123,7 @@ async def test_writer_retries_only_invalid_page_with_missing_character_feedback(
     assert page is not None and page["character_keys"] == ["lin_cheng", "chen_yan"]
     assert len(calls) == 2
     assert all(call["target_page_no"] == 1 for call in calls)
-    assert "chen_yan" in calls[1]["feedback"]
+    assert "unknown_char" in calls[1]["feedback"]
     assert any(payload.get("code") == "script.page.validation_failed" for _name, payload in events)
 
 

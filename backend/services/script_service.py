@@ -3,7 +3,6 @@ from contextlib import suppress
 from copy import deepcopy
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -2397,74 +2396,6 @@ class ScriptService:
                         f"第 {page_no} 页 character_key={character_key} 不属于当前分段；"
                         f"只能逐字选择以下 character_key：{allowed}。"
                     )
-            ScriptService._validate_visible_character_bindings(
-                page=page, characters=visual_context.get("characters", [])
-            )
-
-    @staticmethod
-    def _validate_visible_character_bindings(*, page: dict, characters: list[dict]) -> None:
-        """校验人物字段的明确列举，避免漏绑身份；剧情和对白提名不代表入镜。"""
-
-        text = str(page.get("characters", "")).strip()
-        keys = set(page.get("character_keys", []))
-        aliases: dict[str, set[str]] = {}
-        for character in characters:
-            if not isinstance(character, dict):
-                continue
-            key = str(character.get("character_key", "")).strip()
-            if key:
-                for alias in (key, str(character.get("name", "")).strip()):
-                    if alias:
-                        aliases.setdefault(alias, set()).add(key)
-        # 同名角色无法仅凭文字确定归属，留给 Supervisor；较长名字优先避免子串误认。
-        names = sorted(aliases, key=lambda name: (-len(name), name))
-        occurrences: dict[str, list[bool]] = {}
-        if names:
-            name_pattern = "|".join(
-                (r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])")
-                if re.fullmatch(r"[A-Za-z0-9_]+", name)
-                else re.escape(name)
-                for name in names
-            )
-            matches = list(re.finditer(name_pattern, text))
-            for index, match in enumerate(matches):
-                matching_keys = aliases[match.group()]
-                if len(matching_keys) != 1:
-                    continue
-                # 只解释紧邻姓名的声明，不让另一人物的“不入镜”污染当前人物。
-                before = re.split(r"[，,；;。\n]", text[:match.start()])[-1]
-                end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-                after = re.split(r"[；;。\n]", text[match.end():end])[0]
-                offscreen = bool(
-                    re.search(r"(?:画外|镜头外|画面外|不入镜|未入镜|未出场)(?:音|声音)?的?\s*$", before)
-                    or re.match(
-                        r"[\s，,:：（(]*(?:(?:本页|此页|本人|仅|只|作为|以)\s*)*"
-                        r"(?:(?:不|未|没有)(?:在画面中?)?(?:入镜|出镜|出场|出现)|"
-                        r"不在画面|画面外|镜头外|画外音|只闻其声|"
-                        r"(?:仅|只有|只)[^，,；;。\n]{0,8}(?:声音|话音))",
-                        after,
-                    )
-                )
-                occurrences.setdefault(next(iter(matching_keys)), []).append(not offscreen)
-        visible = {key for key, flags in occurrences.items() if any(flags)}
-        offscreen_only = set(occurrences) - visible
-        missing = visible - keys
-        if missing:
-            raise ValueError(
-                f"第 {page.get('page_no')} 页 characters 明确列出的入镜人物缺少 character_keys："
-                f"{'、'.join(sorted(missing))}。请补齐所有入镜人物的 key；"
-                "画外音或仅被提及的人物不要列入 characters。"
-            )
-        if keys & offscreen_only:
-            raise ValueError(
-                f"第 {page.get('page_no')} 页 character_keys 包含明确不入镜的人物："
-                f"{'、'.join(sorted(keys & offscreen_only))}。仅绑定本页实际可见人物。"
-            )
-        no_characters = bool(re.fullmatch(r"(?:无|无人|无(?:可见)?(?:角色|人物)(?:出场|入镜|出镜)?)[。.!！]?", text))
-        if no_characters and keys:
-            raise ValueError(f"第 {page.get('page_no')} 页声明无角色出场，character_keys 必须为空。")
-        if text and not no_characters and not keys and not offscreen_only:
-            raise ValueError(f"page {page.get('page_no')} has characters text but no character_keys")
 
 
     @staticmethod
@@ -2781,13 +2712,6 @@ class ScriptService:
                     raise ValueError(
                         f"page {page.get('page_no')} character_key not found: {character_key}"
                     )
-            self._validate_visible_character_bindings(
-                page=page,
-                characters=[
-                    {"character_key": character.character_key, "name": character.name}
-                    for character in section_characters
-                ],
-            )
 
         return {
             "scene_ids_by_key": scene_ids_by_key,

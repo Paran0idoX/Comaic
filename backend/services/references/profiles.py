@@ -1,7 +1,6 @@
 """按来源缓存视觉提炼；外部模型调用前释放数据库事务。"""
 
 import hashlib
-import re
 
 from backend.i18n.errors import AppError
 from backend.models.comic import OutlineCharacter, OutfitVariant, ReferenceSubject, SceneVisualVersion
@@ -88,16 +87,8 @@ def validate_data(data, source, *, extracted=False):
         if extracted and fact.selected != fact.default_index:
             raise ValueError("Initial selection must use the explicit default or first option")
         for option in fact.options:
-            if fact.polarity == ReferenceFactPolarity.FORBIDDEN and re.match(
-                r"^(preserve|keep|maintain|do not (change|alter|remove)|never (change|alter|remove))\b",
-                option.natural.strip(),
-                re.I,
-            ):
-                raise ValueError("Preservation instructions must become required facts, not excluded objects")
-            if re.search(r"[\u3400-\u9fff]", option.natural + " ".join(option.tags)) or any(
-                not tag.strip() for tag in option.tags
-            ):
-                raise ValueError("Generated visual phrases and tags must be nonempty English")
+            if any(not tag.strip() for tag in option.tags):
+                raise ValueError("Generated visual tags must be nonempty")
             if option.natural.strip().lower() in {"not specified", "none", "n/a", "unspecified"}:
                 raise ValueError("Omit unknown visual facts rather than placeholders")
 

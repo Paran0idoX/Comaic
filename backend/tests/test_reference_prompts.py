@@ -128,13 +128,12 @@ def test_long_chinese_setting_uses_only_visual_evidence():
     assert source["fields"]["default_accessories"].startswith("深色硬皮记名册")
 
 
-@pytest.mark.parametrize("change", ["no_source", "chinese", "back_face", "face_body", "outfit_identity", "unknown", "default"])
+@pytest.mark.parametrize("change", ["no_source", "back_face", "face_body", "outfit_identity", "unknown", "default"])
 def test_invalid_extraction_rejected_instead_of_raw_fallback(change):
     data = character_profile()["data"]
     source = {"kind": "character", "fields": {"appearance": "woman eyes nose body", "default_hairstyle": "ponytail or bob; black or brown",
         "default_clothing": "coat", "default_accessories": "glasses", "negative_constraints": "never a necklace"}}
     if change == "no_source": data["facts"][0]["source_excerpt"] = "fabrication"
-    if change == "chinese": data["facts"][0]["options"][0]["natural"] = "成年女性"
     if change == "back_face": data["facts"][1]["views"].append("identity_back")
     if change == "face_body": data["facts"][3]["views"].append("identity_face")
     if change == "outfit_identity": source["kind"] = "outfit"
