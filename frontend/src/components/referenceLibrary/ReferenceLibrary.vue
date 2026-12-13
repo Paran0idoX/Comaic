@@ -342,6 +342,7 @@ const selectedTool = computed(() =>
 )
 const supportsSize = (tool: ImageGenerationTool) =>
   tool.provider === 'openai_images_compatible' ||
+  tool.provider === 'gemini_generate_content' ||
   ['render.width', 'render.height'].every((source) =>
     tool.bindings?.bindings?.some((binding) => binding.source === source),
   )

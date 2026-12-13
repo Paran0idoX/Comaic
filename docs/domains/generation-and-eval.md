@@ -6,7 +6,7 @@
 
 核心文件：`backend/services/image_generation_service.py`、`backend/jobs/handlers/image_generation.py`、`renderer_backends.py`、`workflow_compiler.py`、`reference_inputs.py`、`backend/tools/comfyui_client.py`。
 
-- **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui` 与 `openai_images_compatible`，**不得用具体图片模型定义项目级能力**。
+- **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui`、`openai_images_compatible` 与 `gemini_generate_content`，**不得用具体图片模型定义项目级能力**。
 - **统一配置入口**：生图工具（`image_generation_tool_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具。
 - **Prompt 类型对齐**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），出图时只读取页面下同类型且未过期的最新 `ImageSpec`。
 - **ComfyUI 约束**：
@@ -16,6 +16,10 @@
 - **OpenAI Images 兼容 Provider 约束**：
   - 允许在工具配置内保存具体 `model`，但该值不得反向影响 ImageSpec 编译或项目数据模型。
   - 仅按配置的 multipart 原图数组或 JSON data URL 数组及编辑接口传输，**不按模型名称写条件分支**。
+- **Gemini 原生 Provider（`gemini_generate_content`）约束**：
+  - 默认请求 `{api_base_url}/models/{model}:generateContent`（`endpoint_path` 支持 `{model}` 占位符），通过 `x-goog-api-key` 鉴权。
+  - 参考图直接以 `contents[0].parts[].inlineData`（base64）传输，解析响应时忽略 `thought: true` 中间图，从 `candidates[].content.parts[].inlineData`（或 `inline_data`）提取结果图片。
+  - 尺寸（`render.width`/`height` 或 `preset.size`）映射为最接近的标准 `generationConfig.imageConfig.aspectRatio`；`extra_body` 以递归合并方式传入（如 `generationConfig.imageConfig.imageSize`），禁止覆盖冻结的 `contents`。
 
 ## 2. 参考图传输能力与冻结快照（`input_snapshot`）
 

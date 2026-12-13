@@ -88,7 +88,7 @@ export type ImageToolValidationIssue = {
 
 export type ImageToolFormValidationInput = {
   name: string
-  provider: 'comfyui' | 'openai_images_compatible'
+  provider: 'comfyui' | 'openai_images_compatible' | 'gemini_generate_content'
   workflow_json: string
   positiveNodeId: string
   positiveInputName: string
@@ -141,7 +141,8 @@ export const validateImageToolForm = (
       tab: 'basic',
       section: null,
       messageKey:
-        form.provider === 'openai_images_compatible'
+        form.provider === 'openai_images_compatible' ||
+        form.provider === 'gemini_generate_content'
           ? 'imageGeneration.errors.emptyTool'
           : 'imageGeneration.errors.emptyWorkflow',
     }

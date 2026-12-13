@@ -36,7 +36,9 @@ const providerLabel = (provider: ImageGenerationTool['provider']) =>
   t(
     provider === 'openai_images_compatible'
       ? 'imageGeneration.workflows.kindOpenAIImagesCompatible'
-      : 'imageGeneration.workflows.kindComfyUI',
+      : provider === 'gemini_generate_content'
+        ? 'imageGeneration.workflows.kindGeminiGenerateContent'
+        : 'imageGeneration.workflows.kindComfyUI',
   )
 const loadWorkflows = async () => {
   workflows.value = await listImageGenerationTools()
@@ -82,7 +84,8 @@ const workflowDialogTabs = computed<Array<{ key: ImageToolDialogTab; label: stri
 ])
 
 const workflowEndpointSummary = (workflow: ImageGenerationTool) =>
-  workflow.provider === 'openai_images_compatible'
+  workflow.provider === 'openai_images_compatible' ||
+  workflow.provider === 'gemini_generate_content'
     ? [workflow.api_base_url, workflow.model].filter(Boolean).join(' · ')
     : workflow.comfy_base_url || t('imageGeneration.workflows.comfyBaseUrlDefault')
 
@@ -114,7 +117,7 @@ const fieldInputRefs: Record<ImageToolFieldKey, typeof nameInputRef> = {
 
 const workflowForm = reactive({
   name: '',
-  provider: 'comfyui' as 'comfyui' | 'openai_images_compatible',
+  provider: 'comfyui' as 'comfyui' | 'openai_images_compatible' | 'gemini_generate_content',
   prompt_type: 'natural_language' as 'tag' | 'natural_language' | 'hybrid',
   description: '',
   comfy_base_url: '',
@@ -656,7 +659,10 @@ const saveWorkflow = async (): Promise<boolean> => {
   }
 
   invalidFieldKey.value = null
-  if (workflowForm.provider === 'openai_images_compatible') {
+  if (
+    workflowForm.provider === 'openai_images_compatible' ||
+    workflowForm.provider === 'gemini_generate_content'
+  ) {
     formatExtraBodyJson()
   }
 
@@ -706,6 +712,25 @@ const removeWorkflow = async (workflow: ImageGenerationTool) => {
     }
   }
 }
+
+watch(
+  () => workflowForm.provider,
+  (nextProvider, prevProvider) => {
+    if (nextProvider === prevProvider || !workflowDialogVisible.value) return
+    if (nextProvider === 'gemini_generate_content') {
+      if (!workflowForm.api_base_url.trim()) {
+        workflowForm.api_base_url = 'https://generativelanguage.googleapis.com/v1beta'
+      }
+      if (!workflowForm.endpoint_path.trim() || workflowForm.endpoint_path === '/images/generations') {
+        workflowForm.endpoint_path = '/models/{model}:generateContent'
+      }
+    } else if (nextProvider === 'openai_images_compatible') {
+      if (workflowForm.endpoint_path === '/models/{model}:generateContent') {
+        workflowForm.endpoint_path = '/images/generations'
+      }
+    }
+  },
+)
 
 watch(workflowDialogDirty, (dirty) => {
   emit('dirty-change', dirty)
@@ -853,6 +878,10 @@ defineExpose({
                 <el-option
                   :label="t('imageGeneration.workflows.kindOpenAIImagesCompatible')"
                   value="openai_images_compatible"
+                />
+                <el-option
+                  :label="t('imageGeneration.workflows.kindGeminiGenerateContent')"
+                  value="gemini_generate_content"
                 />
               </el-select>
             </el-form-item>
@@ -1022,7 +1051,11 @@ defineExpose({
                   type="url"
                   :spellcheck="false"
                   :aria-invalid="invalidFieldKey === 'api_base_url'"
-                  placeholder="https://api.example.com/v1…"
+                  :placeholder="
+                    workflowForm.provider === 'gemini_generate_content'
+                      ? 'https://generativelanguage.googleapis.com/v1beta'
+                      : 'https://api.example.com/v1…'
+                  "
                 />
               </el-form-item>
               <el-form-item :label="t('imageGeneration.workflows.endpointPath')">
@@ -1059,7 +1092,10 @@ defineExpose({
                     placeholder="1024x1024"
                   />
                 </el-form-item>
-                <el-form-item :label="t('imageGeneration.workflows.responseFormat')">
+                <el-form-item
+                  v-if="workflowForm.provider !== 'gemini_generate_content'"
+                  :label="t('imageGeneration.workflows.responseFormat')"
+                >
                   <el-select v-model="workflowForm.response_format" allow-create filterable>
                     <el-option label="b64_json" value="b64_json" />
                     <el-option label="url" value="url" />
@@ -1084,7 +1120,10 @@ defineExpose({
           />
 
           <el-form-item
-            v-if="workflowForm.provider === 'openai_images_compatible'"
+            v-if="
+              workflowForm.provider === 'openai_images_compatible' ||
+              workflowForm.provider === 'gemini_generate_content'
+            "
             :label="t('imageGeneration.workflows.extraBodyJson')"
           >
             <el-input

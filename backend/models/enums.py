@@ -217,6 +217,7 @@ class ImageGenerationProvider(str, Enum):
 
     COMFYUI = "comfyui"
     OPENAI_IMAGES_COMPATIBLE = "openai_images_compatible"
+    GEMINI_GENERATE_CONTENT = "gemini_generate_content"
 
 
 class PromptLanguage(str, Enum):

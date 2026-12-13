@@ -593,7 +593,10 @@ class ImageGenerationService:
                     raise AppError("reference.size_unsupported", status_code=422)
                 spec_payload["render"] = {**(spec_payload.get("render") or {}), **render_size}
             prepared = prepare_renderer_spec(spec_payload, preset, store=self.store)
-            if render_size and preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
+            if render_size and preset.provider in {
+                ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+                ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+            }:
                 prepared["renderer_config"]["size"] = f"{render_size['width']}x{render_size['height']}"
             validate_renderer_spec(prepared, preset, store=self.store)
             prepared_pages[page.id] = prepared
@@ -1377,6 +1380,30 @@ class ImageGenerationService:
                 ),
                 "extra_body": extra_body,
             }
+        if provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT:
+            extra_body = None
+            if self._optional_text(extra_body_json):
+                extra_body = self._normalize_extra_body_json(extra_body_json or "")
+                if "contents" in extra_body:
+                    raise AppError("reference.input.configuration_invalid")
+            return {
+                "capabilities": capability_model.model_dump(mode="json"),
+                "bindings": WorkflowBindings.model_validate(binding_payload).model_dump(mode="json"),
+                "comfy_base_url": None,
+                "workflow": None,
+                "api_base_url": self._required_text(api_base_url, "Image API base URL"),
+                "endpoint_path": self._optional_text(endpoint_path) or "/models/{model}:generateContent",
+                "api_key": self._optional_text(api_key),
+                # 具体模型只属于 provider 工具，不进入项目、ImageSpec 或视觉资产。
+                "model": self._required_text(model, "Image API model"),
+                "size": self._optional_text(size) or "1024x1024",
+                "response_format": self._optional_text(response_format) or "b64_json",
+                "seed_field_name": self._optional_text(seed_field_name),
+                "negative_prompt_field_name": self._optional_text(
+                    negative_prompt_field_name
+                ),
+                "extra_body": extra_body,
+            }
         raise ValueError(f"Unsupported image generation provider: {provider.value}")
 
     def _ensure_generation_tool_ready(self, preset: ImageGenerationToolPreset) -> None:
@@ -1385,7 +1412,10 @@ class ImageGenerationService:
                 raise ValueError("Workflow JSON is required for ComfyUI image generation.")
             # seed 可不绑定；未绑定时编译器会记录降级。
             return
-        if preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
+        if preset.provider in {
+            ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+            ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+        }:
             self._required_text(preset.api_base_url, "Image API base URL")
             self._required_text(preset.model, "Image API model")
             return

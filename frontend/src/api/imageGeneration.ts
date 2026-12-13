@@ -5,7 +5,7 @@ import type { BackgroundJob } from './jobs'
 export type ImageGenerationTool = {
   id: number
   name: string
-  provider: 'comfyui' | 'openai_images_compatible'
+  provider: 'comfyui' | 'openai_images_compatible' | 'gemini_generate_content'
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
   description: string | null
   comfy_base_url: string | null
@@ -47,7 +47,7 @@ export type ImageGenerationTool = {
 
 export type ImageGenerationToolPayload = {
   name: string
-  provider: 'comfyui' | 'openai_images_compatible'
+  provider: 'comfyui' | 'openai_images_compatible' | 'gemini_generate_content'
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
   description?: string | null
   is_default: boolean
@@ -129,7 +129,7 @@ export type GenerationRun = {
   page_id: number
   image_spec_id: number
   tool_preset_id: number
-  provider: 'comfyui' | 'openai_images_compatible'
+  provider: 'comfyui' | 'openai_images_compatible' | 'gemini_generate_content'
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
   candidate_index: number
   seed: number | null

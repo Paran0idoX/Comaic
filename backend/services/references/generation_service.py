@@ -699,7 +699,10 @@ class ReferenceGenerationService:
                 spec["reference_canvas"] = self._reference_item(context["canvas"], 1)
             # 参考图任务显式选择的输入仍须完整冻结，不能悄悄省略人工选择的原图。
             spec = prepare_renderer_spec(spec, tool, strict_capacity=True, store=self.store)
-            if role.value in context["sizes"] and tool.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
+            if role.value in context["sizes"] and tool.provider in {
+                ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+                ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+            }:
                 size = context["sizes"][role.value]
                 spec["renderer_config"]["size"] = f"{size['width']}x{size['height']}"
             validate_renderer_spec(spec, tool, 0, store=self.store)
@@ -1590,13 +1593,16 @@ class ReferenceGenerationService:
                 status_code=409,
                 debug_message=f"ComfyUI tool {tool.id} has no workflow JSON.",
             )
-        if tool.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE and (
+        if tool.provider in {
+            ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+            ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+        } and (
             not tool.api_base_url or not tool.model
         ):
             raise AppError(
                 "reference_generation.tool_invalid",
                 status_code=409,
-                debug_message=f"OpenAI Images compatible tool {tool.id} is incomplete.",
+                debug_message=f"External image API tool {tool.id} is incomplete.",
             )
 
     @classmethod

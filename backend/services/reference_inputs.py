@@ -95,7 +95,11 @@ def prepare_renderer_spec(
         for item in result["reference_inputs"].get("items", []):
             read_verified_object_bytes(
                 item,
-                require_local=frozen.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+                require_local=frozen.provider
+                in {
+                    ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+                    ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+                },
                 store=resolved_store,
             )
         return result
@@ -107,9 +111,10 @@ def prepare_renderer_spec(
     capabilities = parse_capabilities(preset.capabilities)
     config = capabilities.reference_images
     is_comfy = preset.provider == ImageGenerationProvider.COMFYUI
+    is_gemini = preset.provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT
     slots = len(parse_bindings(preset.bindings).reference_slots) if is_comfy else config.max_images
     supported = bool({"reference_image", "img2img"}.intersection(item.value for item in capabilities.features))
-    if not is_comfy and config.transport == "none":
+    if not is_comfy and not is_gemini and config.transport == "none":
         supported = False
     capacity = min(config.max_images, slots) if supported else 0
     items = deepcopy(plan.get("items") or [])
@@ -170,7 +175,7 @@ def prepare_renderer_spec(
     result["reference_inputs"] = {
         "schema_version": 1,
         "order_known": True,
-        "transport": "comfyui" if is_comfy else config.transport.value,
+        "transport": "comfyui" if is_comfy else ("gemini_inline" if is_gemini else config.transport.value),
         "capacity": capacity,
         "items": selected,
         "omitted": omitted,
@@ -249,6 +254,13 @@ def validate_renderer_spec(
         )
         if any(item["code"] == "workflow.binding_source_missing" for item in compiled.degradations):
             raise AppError("reference.input.configuration_invalid")
+    elif preset.provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT:
+        if not preset.api_base_url or not preset.model:
+            raise AppError("reference.input.configuration_invalid")
+        if preset.extra_body is not None:
+            extra = preset.extra_body
+            if not isinstance(extra, dict) or "contents" in extra:
+                raise AppError("reference.input.configuration_invalid")
     else:
         if not preset.api_base_url or not preset.model:
             raise AppError("reference.input.configuration_invalid")

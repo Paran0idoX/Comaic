@@ -43,7 +43,7 @@ export type ReferenceRun = {
   candidate_index: number
   role: ReferenceRole
   seed: number
-  provider: 'comfyui' | 'openai_images_compatible'
+  provider: 'comfyui' | 'openai_images_compatible' | 'gemini_generate_content'
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
   positive_prompt: string
   negative_prompt: string

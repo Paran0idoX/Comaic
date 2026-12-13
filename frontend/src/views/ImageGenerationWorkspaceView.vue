@@ -685,7 +685,9 @@ const shortHash = (value: string | null) => (value ? `${value.slice(0, 12)}…` 
 const providerLabel = (provider: ImageGenerationTool['provider']) =>
   provider === 'openai_images_compatible'
     ? t('imageGeneration.workflows.kindOpenAIImagesCompatible')
-    : t('imageGeneration.workflows.kindComfyUI')
+    : provider === 'gemini_generate_content'
+      ? t('imageGeneration.workflows.kindGeminiGenerateContent')
+      : t('imageGeneration.workflows.kindComfyUI')
 
 // done 只表示流已结束；旧后端也可能携带 succeeded 状态和非零失败数。
 const generationHasFailures = (payload: Record<string, unknown>) =>

@@ -404,6 +404,207 @@ class OpenAIImagesBackend:
         raise ValueError("Image generation API item contains neither b64_json nor url.")
 
 
+_GEMINI_ASPECT_RATIOS: tuple[tuple[str, float], ...] = (
+    ("1:1", 1.0),
+    ("2:3", 2 / 3),
+    ("3:2", 3 / 2),
+    ("3:4", 3 / 4),
+    ("4:3", 4 / 3),
+    ("4:5", 4 / 5),
+    ("5:4", 5 / 4),
+    ("9:16", 9 / 16),
+    ("16:9", 16 / 9),
+    ("21:9", 21 / 9),
+)
+
+
+def _gemini_aspect_ratio(size: str | None) -> str | None:
+    """将 WIDTHxHEIGHT 映射到 Gemini imageConfig.aspectRatio 最接近的标准比例。"""
+
+    if not size or "x" not in size.lower():
+        return None
+    parts = size.lower().split("x", 1)
+    try:
+        width = int(parts[0].strip())
+        height = int(parts[1].strip())
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    ratio = width / height
+    return min(_GEMINI_ASPECT_RATIOS, key=lambda item: abs(item[1] - ratio))[0]
+
+
+def _deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """递归合并字典，避免 extra_body 覆盖 generationConfig 里已设置的基础项。"""
+
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_dict(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+class GeminiGenerateContentBackend:
+    """Google Gemini 原生 generateContent 多模态生图后端，支持 inlineData 参考图输入与输出。"""
+
+    def __init__(self, preset: ImageGenerationToolPreset, *, store: ObjectStore | None = None):
+        self.preset = preset
+        self.store = store or get_object_store()
+
+    async def submit(
+        self,
+        *,
+        spec: dict[str, Any],
+        seed: int,
+    ) -> RendererSubmission:
+        applied_spec = prepare_renderer_spec(spec, self.preset, store=self.store)
+        preset = frozen_preset(self.preset, applied_spec)
+        required = set(applied_spec.get("required_capabilities", []))
+        available = {"txt2img"}
+        if (applied_spec.get("reference_inputs") or {}).get("items"):
+            available.add("reference_image")
+            if any(item.get("purpose") == "canvas" for item in applied_spec["reference_inputs"]["items"]):
+                available.add("img2img")
+        missing = sorted(required - available)
+        degradations = [
+            {
+                "code": "workflow.capability_missing",
+                "message": f"Gemini generateContent backend cannot apply {item}.",
+            }
+            for item in missing
+        ]
+        degradations.extend((applied_spec.get("reference_inputs") or {}).get("degradations", []))
+        if not preset.seed_field_name:
+            degradations.append(
+                {
+                    "code": "workflow.seed_not_applied",
+                    "message": "Gemini API does not expose a seed field in this tool config.",
+                }
+            )
+        if (applied_spec.get("prompt") or {}).get("negative") and not preset.negative_prompt_field_name:
+            degradations.append(
+                {
+                    "code": "workflow.condition_unbound",
+                    "message": "Gemini generateContent API does not expose a negative prompt field.",
+                }
+            )
+        payload = await asyncio.to_thread(self._request, spec=applied_spec, seed=seed)
+        external_id = str(payload.get("responseId") or payload.get("id") or f"gemini-api-{uuid4().hex}")
+        return RendererSubmission(
+            external_id=external_id,
+            applied_spec=applied_spec,
+            workflow=None,
+            workflow_hash=None,
+            degradations=degradations,
+            seed_applied=bool(preset.seed_field_name),
+            context={"response": payload},
+        )
+
+    async def wait(
+        self,
+        submission: RendererSubmission,
+        *,
+        poll_interval_seconds: float,
+        timeout_seconds: float,
+    ) -> list[RenderedArtifact]:
+        del poll_interval_seconds, timeout_seconds
+        response = submission.context.get("response", {})
+        candidates = response.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError("Gemini API returned no candidates.")
+        result: list[RenderedArtifact] = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            content = candidate.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict) or part.get("thought") is True:
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if not isinstance(inline, dict):
+                    continue
+                raw_data = inline.get("data")
+                if not isinstance(raw_data, str) or not raw_data.strip():
+                    continue
+                mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png").lower()
+                suffix = {"image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime, ".png")
+                result.append(
+                    RenderedArtifact(
+                        content=base64.b64decode(raw_data),
+                        filename=f"{submission.external_id}_{len(result) + 1}{suffix}",
+                    )
+                )
+        if not result:
+            raise ValueError("Gemini API returned no images.")
+        return result
+
+    def _request(self, *, spec: dict[str, Any], seed: int) -> dict[str, Any]:
+        preset = frozen_preset(self.preset, spec)
+        if not preset.api_base_url or not preset.model:
+            raise ValueError("Gemini API base URL and model are required.")
+        parts: list[dict[str, Any]] = []
+        images = (spec.get("reference_inputs") or {}).get("items", [])
+        for item in images:
+            content = read_verified_object_bytes(item, require_local=True, store=self.store)
+            assert content is not None
+            mime = item.get("mime_type") or "image/png"
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": base64.b64encode(content).decode("ascii"),
+                    }
+                }
+            )
+        parts.append({"text": spec["prompt"]["positive"]})
+        generation_config: dict[str, Any] = {
+            "responseModalities": ["TEXT", "IMAGE"],
+        }
+        render = spec.get("render") or {}
+        size_value = (
+            f"{render['width']}x{render['height']}"
+            if render.get("width") and render.get("height")
+            else preset.size
+        )
+        aspect_ratio = _gemini_aspect_ratio(size_value)
+        if aspect_ratio:
+            generation_config["imageConfig"] = {"aspectRatio": aspect_ratio}
+        if preset.seed_field_name:
+            generation_config[preset.seed_field_name] = seed
+        negative = spec.get("prompt", {}).get("negative")
+        if negative and preset.negative_prompt_field_name:
+            generation_config[preset.negative_prompt_field_name] = negative
+        body: dict[str, Any] = {
+            "contents": [{"parts": parts}],
+            "generationConfig": generation_config,
+        }
+        if preset.extra_body is not None:
+            extra = preset.extra_body
+            if not isinstance(extra, dict):
+                raise ValueError("Extra body JSON must be an object.")
+            if "contents" in extra:
+                raise ValueError("Extra API body cannot override frozen contents")
+            body = _deep_merge_dict(body, extra)
+        headers = {"Content-Type": "application/json"}
+        if preset.api_key:
+            headers["x-goog-api-key"] = preset.api_key
+        raw_endpoint = preset.endpoint_path or "/models/{model}:generateContent"
+        endpoint = raw_endpoint.replace("{model}", preset.model).lstrip("/")
+        url = f"{preset.api_base_url.rstrip('/')}/{endpoint}"
+        response = requests.post(url, json=body, headers=headers, timeout=180)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Gemini API response must be a JSON object.")
+        return payload
+
+
 def backend_for_preset(
     preset: ImageGenerationToolPreset,
     *,
@@ -414,4 +615,6 @@ def backend_for_preset(
         return ComfyUIBackend(preset, default_comfy_client, store=store)
     if preset.provider == ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE:
         return OpenAIImagesBackend(preset, store=store)
+    if preset.provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT:
+        return GeminiGenerateContentBackend(preset, store=store)
     raise ValueError(f"Unsupported image generation provider: {preset.provider.value}")
