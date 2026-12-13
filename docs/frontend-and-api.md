@@ -7,12 +7,13 @@
 ```text
 frontend/src/
 ├── api/          # http.ts 统一 HTTP 请求、sse.ts 统一 POST-SSE（仅大纲交互流）、jobs.ts 后台任务契约、按业务域拆分的客户端与 errors.ts
-├── components/   # 布局壳 AppShell/SidebarNav/TopBar 与可复用业务组件/弹窗
-├── composables/  # 复用组合式函数（useJob.ts 后台 Job 订阅与多目标观察器、usePromptLanguage.ts）
-├── i18n/         # messages.ts 中英文 UI 文案与进度时间线文案
+├── assets/styles/# tokens.css（唯一变量源）、element-overrides.css（Element Plus 映射与无障碍焦点）、surfaces.css（纸面/页码签/计数胶囊/动效降级）
+├── components/   # 外壳 AppShell/SidebarNav/TopBar/ProjectManagerDialog/ReturnToWorkspaceBar、后台任务组件 jobs/*、共享工作台组件 workspace/* 与各域抽屉/子组件
+├── composables/  # 复用组合式函数（useJob.ts 后台 Job 订阅、usePromptLanguage.ts、useUnsavedGuard.ts 未保存拦截）
+├── i18n/         # messages.ts 中英文 UI 文案、vue-i18n 复数管道与进度时间线文案
 ├── router/       # index.ts 路由定义（/outline /scripts /visual-settings /image-specs /image-generation /settings）
 ├── runs/         # 后台 Job 事件流的纯函数 reducer（types.ts、referenceGeneration.ts、referencePromptBatch.ts、consistencyEvaluation.ts、imageSpecCompile.ts、imageGeneration.ts、scriptGeneration.ts、outlineSnapshot.ts）
-├── stores/       # Pinia 全局状态（projectContext.ts 当前项目、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
+├── stores/       # Pinia 全局状态（projectContext.ts 当前项目与按项目记忆的 script_task_id、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
 ├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动路由与唯一状态归一化入口
 └── views/        # 6 大工作台视图（Outline / Script / VisualSettings / ImageSpec / ImageGeneration / Settings）
 ```
@@ -27,6 +28,11 @@ frontend/src/
   - 应用启动、窗口获焦及切换项目时（[`frontend/src/components/layout/TopBar.vue`](../frontend/src/components/layout/TopBar.vue)）自动调用 `GET /api/jobs?active=true` 找回运行中任务，并对离页期间结束的任务拉取终态。
   - [`frontend/src/stores/activityCenter.ts`](../frontend/src/stores/activityCenter.ts) 由 `stores/jobs` 实时派生并与本地元数据快照合并（覆盖全部 8 类后台 `JobKind`）；所有工作台统一使用 [`frontend/src/utils/workspaceActivity.ts`](../frontend/src/utils/workspaceActivity.ts) 的 `normalizeActivityStatus()`，禁止在视图中重复定义状态归一化函数。
   - 视图侧通过 `useJob()` / `useTargetJobWatchers()` 搭配 `frontend/src/runs/*.ts` 纯函数 reducer 消费事件（参考图生成、参考图提示词批量准备、一致性评测、ImageSpec 编译、漫画出图、分页脚本生成与复审、大纲版本快照已全部接入；刷新或切页后自动恢复进度与终态）。
+- **设计体系与三层样式（[`DESIGN.md`](../DESIGN.md)）**：
+  - `frontend/src/main.ts` 按序加载 `tokens.css` → `element-overrides.css` → `surfaces.css`（已移除 `global.css` 与历史 `--color-*` 别名），采用浅色冷蓝灰侧栏（`#EEF2F8`）、纯纸面边框、最多 3 处渐变预算、`clip-path` 整轨定锚渐变进度条（`JobProgressBar.vue`）、`tabular-nums` 等宽数字、4 档响应式断点（`wide >=1440`、`desktop 1024-1439`、`tablet 768-1023`、`mobile <768`），并禁用系统 Emoji 与普通计数场景的红色 `el-badge`。
+- **外壳与共享业务组件**：
+  - `TopBar.vue` 仅保留页面唯一 `<h1>`、纯净项目切换（新建/重命名/删除收拢至独立 `ProjectManagerDialog.vue`）、后台任务聚合胶囊（点击打开 `JobActivityDrawer.vue`，无 5 秒定时轮询）和语言切换；`AppShell.vue` 同步 `<html lang>` 并移除 `<KeepAlive>`；`projectContext.ts` 按 `projectId` 记住最近操作的 `script_task_id`，切页自动继承并在深链目标失效时清理残留缓存。
+  - 各工作台统一复用 `WorkspaceContextBar.vue`（单行上下文与下一工序交接）、`StageStatusStrip.vue`（40px 单行状态条，替代已移除的 `WorkflowReadiness.vue`，全部就绪自动收折）、`JobInlineBanner.vue`、`PageFolioBadge.vue`、`UnifiedQuickPicker.vue`（暗室选图，统一承接 `ComicQuickPicker.vue` 与 `ReferenceQuickPicker.vue`）、`ComicStripPreviewModal.vue`（整本终稿暗室连看）、`EmptyGuidance.vue`（缺项目/大纲/LLM/生图工具前置引导，跳转 `/settings` 时带 `return_to` 供 `ReturnToWorkspaceBar.vue` 返回）及 `useUnsavedGuard.ts`（统一路由离开与关闭拦截）。
 - **无组件级 `KeepAlive`**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 不再缓存 `ScriptWorkspaceView` 实例；长任务状态与重放全部由后端 `background_job` / `job_event` 与前端 `stores/jobs` 接管。
 - **富文本安全渲染**：大纲、脚本等 LLM 输出按 Markdown 展示时使用 `markdown-it` 等成熟库，默认关闭原始 HTML 解析（`html: false`），禁止将模型输出当可执行 HTML 渲染。
 - **后台任务导航与流隔离**：切项目/切任务时避免旧流串写到新视图状态；任务变更需同步 `activityCenter` 状态，具体单测位于 `frontend/tests/*.test.cjs`。
@@ -47,6 +53,9 @@ frontend/src/
   ```
 - **SSE 错误事件**：通过 `sse_error_payload()` 输出稳定 `code` 与本地化 `message`。
 - **前端错误处理**：统一通过 [`frontend/src/api/errors.ts`](../frontend/src/api/errors.ts) 的 `parseApiErrorResponse()`、`normalizeBackendError()` 与 `apiErrorMessage()` 消费，优先用稳定 `code` 映射 `backendErrors.<code>`，**不得解析后端英文异常字符串**。
+- **只读增量透出字段（不改表结构）**：
+  - 分页脚本响应 `ScriptPageResponse` 附带 `script_review_annotations`（只读聚合自最近一次未通过审查的 `job_event` 逐规则 `blocked` 证据与修订建议，供双栏编辑抽屉按字段内联展示；人工编辑或后续通过/结构校验失败时返回空列表）。
+  - 漫画出图页面响应 `ImageGenerationPageResponse` 附带 `script_summary`、`script_character_action`、`script_dialogue` 与 `reference_images`（优先提取最近成功 `GenerationRun.resolved_assets` 实际传入参考图，回退至编译规格中的参考图，仅返回合法 `/api/objects/{id}/content` 地址，不暴露 `local_path`）；`POST /api/image-generation/pages/{page_id}/images/{image_id}/select` 支持可选 `prompt_type` 查询参数并重算 `spec_stale`，确保选图后与页面列表上下文一致。
 - **禁止泄漏原始外部错误**：Service/Repository 可以抛出业务异常，但 API 层不得把第三方原始异常栈或包含密钥的报文直接作为用户主文案暴露。
 
 ## 3. 国际化（i18n）约定

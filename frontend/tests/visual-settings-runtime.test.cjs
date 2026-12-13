@@ -151,7 +151,6 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     '@/stores/jobs': jobsStoreMod,
     '@/composables/useJob': useJobMod,
     '@/runs/referenceGeneration': refRunMod,
-    '@/components/workspace/WorkflowReadiness.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
     '@/components/referenceLibrary/ReferenceLibrary.vue': {},
     '@/utils/workspaceActivity': workspaceActivityMod,

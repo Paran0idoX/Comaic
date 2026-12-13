@@ -238,11 +238,38 @@ def planned_references():
         for index, (asset, owner, purpose, reason_code) in enumerate(selected, 1)], "omitted": [], "fallbacks": []}
 
 
-def mock_comic_image(page_id):
-    return dict(id=page_id+9000, page_id=page_id, generation_run_id=1901, artifact_index=1,
+def mock_comic_image(page_id, selected_image_id=None):
+    image_id = page_id + 9000
+    return dict(id=image_id, page_id=page_id, generation_run_id=1901, artifact_index=1,
         object_id=1200, object_url="/api/objects/1200/content", seed=1,
         workflow_name=TOOL["name"], prompt="模拟结果", negative_prompt="", score=None, sha256="mock",
-        width=1, height=1, is_selected=False, created_at=NOW)
+        width=1, height=1, is_selected=(selected_image_id == image_id), created_at=NOW)
+
+
+SELECTED_IMAGE_BY_PAGE = {}
+GENERATED_PAGE_IDS = set()
+
+
+def build_generation_page_payload(p, *, planned_items, ref_items):
+    selected_image_id = SELECTED_IMAGE_BY_PAGE.get(p["id"])
+    has_images = bool(planned_items) or selected_image_id is not None or p["id"] in GENERATED_PAGE_IDS
+    return dict(
+        page_id=p["id"],
+        page_no=p["page_no"],
+        prompt_type="natural_language",
+        positive_prompt="林夏检查机器",
+        status="image_selected" if selected_image_id is not None else "spec_ready",
+        selected_image_id=selected_image_id,
+        latest_spec_id=2000,
+        spec_stale=False,
+        spec_warnings=[],
+        completed_candidates=1 if has_images else 0,
+        images=[mock_comic_image(p["id"], selected_image_id)] if has_images else [],
+        script_summary=p.get("summary"),
+        script_character_action=p.get("character_action"),
+        script_dialogue=p.get("dialogue"),
+        reference_images=ref_items,
+    )
 
 
 def set_reference_asset_status(asset, status):
@@ -694,6 +721,7 @@ def create_image_generation_mock_task(*, script_task_id, payload, existing_batch
         ]
         completed_cand = 0
         for idx, page in enumerate(target_pages, start=1):
+            GENERATED_PAGE_IDS.add(page["id"])
             for _cand in range(candidates):
                 completed_cand += 1
                 img = mock_comic_image(page["id"])
@@ -747,6 +775,7 @@ def create_image_generation_mock_task(*, script_task_id, payload, existing_batch
                 completed_cand = 0
                 last_img_id = None
                 for idx, page in enumerate(target_pages, start=1):
+                    GENERATED_PAGE_IDS.add(page["id"])
                     for _cand in range(candidates):
                         completed_cand += 1
                         img = mock_comic_image(page["id"])
@@ -1104,6 +1133,78 @@ class Handler(BaseHTTPRequestHandler):
                     dict(value="deepseek", label="DeepSeek", requires_base_url=False, model_prefixes=[]),
                 ]
             )
+        if path == "/api/settings/jev":
+            return self.send(
+                dict(
+                    base_url="https://api.jev.example",
+                    model="jev-mock-v1",
+                    api_key=None,
+                    api_key_set=False,
+                    script_supervisor_enabled=False,
+                    pass_threshold=0.98,
+                    updated_at=NOW,
+                )
+            )
+        if path == "/api/settings/system-prompts":
+            return self.send(
+                [
+                    dict(
+                        key="outline_conversation",
+                        content="默认大纲对话系统提示词（模拟验收用）。",
+                        default_content="默认大纲对话系统提示词（模拟验收用）。",
+                        is_overridden=False,
+                        default_files=["backend/prompts/outline_conversation_prompt.md"],
+                    ),
+                    dict(
+                        key="script_writer",
+                        content="默认分页脚本撰写系统提示词（模拟验收用）。",
+                        default_content="默认分页脚本撰写系统提示词（模拟验收用）。",
+                        is_overridden=False,
+                        default_files=["backend/prompts/script_writer_prompt.md"],
+                    ),
+                ]
+            )
+        if re.fullmatch(r"/api/settings/llm/configs/\d+/system-prompts", path):
+            return self.send(
+                [
+                    dict(
+                        key="mock-local-llm",
+                        content="",
+                        default_content="",
+                        is_overridden=False,
+                        default_files=[],
+                    )
+                ]
+            )
+        if path == "/api/settings/script-review-rules":
+            default_rule = dict(
+                id="single_moment",
+                name="单一瞬间",
+                criterion="每页只表现同一空间的单个定格瞬间，不描写先后动作链。",
+                allowed_examples="角色伸手推开门并看向门外。",
+                blocked_examples="角色先坐下喝茶，随后站起身走出门外。",
+                enabled=True,
+                jev_context_sources=["page_conditions", "bound_scene"],
+            )
+            return self.send(
+                dict(
+                    rules=[default_rule],
+                    defaults=[default_rule],
+                    context_options=[
+                        "outline",
+                        "section_plan",
+                        "page_plan",
+                        "bound_scene",
+                        "bound_character_baselines",
+                        "bound_characters",
+                        "page_conditions",
+                        "section_scenes",
+                        "section_characters",
+                        "outline_characters",
+                    ],
+                    updated_at=NOW,
+                )
+            )
         if path == "/api/settings/consistency-evaluation":
             return self.send(dict(cids_cross_min=.5, cids_self_min=.5, csd_cross_min=.5, csd_self_min=.5, occm_min=.5, copy_paste_max=.5,
                 metric_version="mock", runtime=dict(ready=False, python_executable="mock-python", source_root="mock-source", pretrain_root="mock-weights",
@@ -1185,22 +1286,10 @@ class Handler(BaseHTTPRequestHandler):
                 for idx, item in enumerate(planned_items, start=1)
                 if item.get("object_id") or item.get("object_url")
             ] or default_refs
-            return self.send({"items": [dict(
-                page_id=p["id"],
-                page_no=p["page_no"],
-                prompt_type="natural_language",
-                positive_prompt="林夏检查机器",
-                status="spec_ready",
-                selected_image_id=None,
-                latest_spec_id=2000,
-                spec_warnings=[],
-                completed_candidates=1 if planned_items else 0,
-                images=[mock_comic_image(p["id"])] if planned_items else [],
-                script_summary=p.get("summary"),
-                script_character_action=p.get("character_action"),
-                script_dialogue=p.get("dialogue"),
-                reference_images=ref_items,
-            ) for p in PAGES]})
+            return self.send({"items": [
+                build_generation_page_payload(p, planned_items=planned_items, ref_items=ref_items)
+                for p in PAGES
+            ]})
         if path == "/api/image-generation/runs/1901":
             # 模拟工具是纯文字接口，计划图不会谎称已发送；运行明确展示省略原因。
             inputs = {"schema_version": 1, "order_known": True, "capacity": 0, "items": [],
@@ -1599,6 +1688,30 @@ class Handler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/api/image-generation/script-tasks/(\d+)/generate", path):
             batch, job = create_image_generation_mock_task(script_task_id=int(match[1]), payload=data, job_delay=getattr(self.server, "job_delay", 0.0))
             return self.send({"job": job, "task": batch}, 202)
+        if match := re.fullmatch(r"/api/image-generation/pages/(\d+)/images/(\d+)/select", path):
+            page_id = int(match[1])
+            image_id = int(match[2])
+            page = next((item for item in PAGES if item["id"] == page_id), None)
+            if page is None:
+                return self.send({"detail": {"code": "image_generation.page_not_found", "message": "Page not found"}}, 404)
+            SELECTED_IMAGE_BY_PAGE[page_id] = image_id
+            planned_items = planned_references()["items"]
+            default_refs = [
+                dict(object_id=1201, object_url="/api/objects/1201/content", label="林夏", role="identity_face", slot_label="<image1>"),
+                dict(object_id=1202, object_url="/api/objects/1202/content", label="雾港维修店", role="scene_master", slot_label="<image2>"),
+            ]
+            ref_items = [
+                dict(
+                    object_id=item.get("object_id"),
+                    object_url=item.get("object_url") or f"/api/objects/{item['object_id']}/content",
+                    label=(item.get("owner") or {}).get("name") or (item.get("owner") or {}).get("key") or "参考图",
+                    role=item.get("role"),
+                    slot_label=f"<image{idx}>" if len(planned_items) > 1 else f"#{idx}",
+                )
+                for idx, item in enumerate(planned_items, start=1)
+                if item.get("object_id") or item.get("object_url")
+            ] or default_refs
+            return self.send(build_generation_page_payload(page, planned_items=planned_items, ref_items=ref_items))
         if match := re.fullmatch(r"/api/image-generation/pages/(\d+)/generate", path):
             batch, job = create_image_generation_mock_task(script_task_id=101, payload=data, page_id=int(match[1]), job_delay=getattr(self.server, "job_delay", 0.0))
             return self.send({"job": job, "task": batch}, 202)

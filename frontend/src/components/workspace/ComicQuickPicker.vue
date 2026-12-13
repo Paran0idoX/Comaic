@@ -118,7 +118,7 @@ const handleConfirm = (key: string) => {
             v-for="page in pages"
             :key="page.page_id"
             :value="page.page_id"
-            :label="`${t('imageGeneration.pages.pageLabel', { page: page.page_no })} · ${t(page.selected_image_id !== null ? 'imageGeneration.pages.selected' : 'imageGeneration.quick.unselected')} · ${t('imageGeneration.quick.candidateCount', { count: page.images.length })}`"
+            :label="`${t('imageGeneration.pages.pageLabel', { page: page.page_no })} · ${t(page.selected_image_id !== null ? 'imageGeneration.pages.selected' : 'imageGeneration.quick.unselected')} · ${t('imageGeneration.quick.candidateCount', { count: page.images.length }, page.images.length)}`"
           />
         </el-select>
       </label>

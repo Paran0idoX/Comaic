@@ -60,10 +60,21 @@ const currentTab = computed<OutlinePanelTab>({
 })
 
 // 大纲由 LLM 生成，可能包含 Markdown；关闭 html 解析，避免把模型文本当成真实 HTML 执行。
+// 同步将 Markdown 标题整体降一级（h1→h2 … h5→h6），保证 TopBar 的页面主标题为文档唯一 h1。
 const markdown = new MarkdownIt({
   html: false,
   linkify: true,
   breaks: true,
+})
+markdown.core.ruler.push('demote_headings', (state) => {
+  for (const token of state.tokens) {
+    if (token.type === 'heading_open' || token.type === 'heading_close') {
+      const level = Number(token.tag.slice(1))
+      if (Number.isInteger(level) && level >= 1 && level < 6) {
+        token.tag = `h${level + 1}`
+      }
+    }
+  }
 })
 
 const renderedOutline = computed(() => markdown.render(props.outline))
@@ -294,27 +305,27 @@ const formatDate = (value: string) => {
   overflow-wrap: anywhere;
 }
 
-.markdown-body :deep(h1),
 .markdown-body :deep(h2),
-.markdown-body :deep(h3) {
+.markdown-body :deep(h3),
+.markdown-body :deep(h4) {
   margin: 0 0 10px;
   color: var(--c-ink-primary);
   font-weight: 600;
   line-height: 1.35;
 }
 
-.markdown-body :deep(h1) {
-  font-size: 18px;
-}
-
 .markdown-body :deep(h2) {
-  margin-top: 18px;
-  font-size: 16px;
+  font-size: 17px;
 }
 
 .markdown-body :deep(h3) {
-  margin-top: 14px;
+  margin-top: 16px;
   font-size: 15px;
+}
+
+.markdown-body :deep(h4) {
+  margin-top: 14px;
+  font-size: 14px;
 }
 
 .markdown-body :deep(p),

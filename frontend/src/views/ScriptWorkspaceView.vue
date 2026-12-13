@@ -2752,7 +2752,10 @@ onBeforeUnmount(() => {
               class="script-results__table"
               :aria-label="t('scripts.pages.title')"
             >
-              <el-table-column :label="t('scripts.pages.columns.pageNo')" width="78">
+              <el-table-column
+                :label="t('scripts.pages.columns.pageNo')"
+                :width="isCompactTableViewport ? 62 : 74"
+              >
                 <template #default="{ row }">
                   <div class="script-folio-cell">
                     <PageFolioBadge :page-no="row.page_no" size="sm" />
@@ -2763,7 +2766,10 @@ onBeforeUnmount(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column :label="t('scripts.pages.columns.status')" width="150">
+              <el-table-column
+                :label="t('scripts.pages.columns.status')"
+                :width="isCompactTableViewport ? 108 : 144"
+              >
                 <template #default="{ row }">
                   <div class="script-status-tags">
                     <el-tooltip
@@ -2807,7 +2813,10 @@ onBeforeUnmount(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column :label="t('scripts.pages.columns.summary')" min-width="180">
+              <el-table-column
+                :label="t('scripts.pages.columns.summary')"
+                :min-width="isCompactTableViewport ? 116 : 180"
+              >
                 <template #default="{ row }">
                   <div class="script-summary-cell">
                     <span class="script-results__summary prose-measure">
@@ -2823,7 +2832,10 @@ onBeforeUnmount(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column :label="t('scripts.bindings.characters')" min-width="104">
+              <el-table-column
+                :label="t('scripts.bindings.characters')"
+                :min-width="isCompactTableViewport ? 94 : 96"
+              >
                 <template #default="{ row }">
                   <span class="script-cell-text">
                     {{
@@ -2835,7 +2847,10 @@ onBeforeUnmount(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column :label="t('scripts.bindings.scene')" min-width="108">
+              <el-table-column
+                :label="t('scripts.bindings.scene')"
+                :min-width="isCompactTableViewport ? 76 : 100"
+              >
                 <template #default="{ row }">
                   <span class="script-cell-text">{{ pageSceneName(row) }}</span>
                 </template>
@@ -2851,7 +2866,10 @@ onBeforeUnmount(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column :label="t('scripts.pages.columns.actions')" width="144">
+              <el-table-column
+                :label="t('scripts.pages.columns.actions')"
+                width="172"
+              >
                 <template #default="{ row }">
                   <div class="table-actions">
                     <el-button link type="primary" :icon="View" @click="openDetail(row)">
@@ -3357,6 +3375,11 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
+.script-results__table :deep(th .cell) {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
 .script-folio-cell {
   display: flex;
   flex-direction: column;
@@ -3425,12 +3448,14 @@ onBeforeUnmount(() => {
 .table-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   white-space: nowrap;
 }
 
 .table-actions :deep(.el-button) {
   margin-left: 0;
+  padding-left: 4px;
+  padding-right: 4px;
 }
 
 .script-results__pagination {

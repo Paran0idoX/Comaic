@@ -348,7 +348,7 @@ async function check(name, action) { await action(); checks.push(name); console.
     assert.equal(instances.length, 4); assert.equal(new Set(instances.map(item => item.snapshot)).size, 1)
     assert.ok(instances.every(item => item.enabled.length === 8))
     assert.equal(new Set(instances.filter(item => item.role === 'supervisor').map(item => item.slots)).size, 1)
-    assert.equal(running.counts.maximum, 10)
+    assert.equal(running.counts.maximum, 50)
     assert.ok(running.requests.every(item => item.rules.length === 1))
     const changedRules = defaultRules.map(rule => ({ ...rule, enabled: false,
       jev_context_sources: rule.id === 'single_space' ? ['outline'] : rule.jev_context_sources }))

@@ -77,7 +77,7 @@
 - **可配置审查规则与逐规则协议**：
   - `Settings → Script review rules` 管理 Writer、Jev 与 LLM 监督共用的全局规则（内置 8 条可改文案/启停/恢复默认，可增删自定义规则），并可为每条规则配置 Jev 上下文类别（页面脚本始终必传；上下文选择仅影响 Jev，Writer 与 LLM 保留全量上下文）。
   - 同次运行所有 worker 共享不可变规则快照；全部规则关闭时跳过语义监督，记录审查来源为 `structural`。
-  - 生产复审与只读试审共用逐规则协议：`pass`（有充分证据满足）、`blocked`（明确违规，须附 JSON Pointer、原文引用与最小修订建议）、`uncertain`（信息不足或歧义）。**只有 `blocked` 触发 Writer 修订**，纯文字优化或 `uncertain` 不触发重试。
+  - 生产复审与只读试审共用逐规则协议：`pass`（有充分证据满足）、`blocked`（明确违规，须附 JSON Pointer、原文引用与最小修订建议）、`uncertain`（信息不足或歧义）。**只有 `blocked` 触发 Writer 修订**，纯文字优化或 `uncertain` 不触发重试。页面脚本 HTTP 响应（`/api/scripts/tasks/{id}/pages`、`/sections`、`/api/projects/{id}/pages`）及审查事件在不新增数据库表的前提下，通过 `ScriptPageResponse.script_review_annotations` 只读透出最近未通过审查的逐规则 `blocked` 批注，人工编辑或新审查通过/结构失败后自动清空。
   - **全局提示词隔离**：Supervisor 使用独立配置快照，**不注入模型的创意全局提示词**（其可配置任务提示词照常生效）；Writer 与其它生成调用保留全局提示词。
   - **只读试审**：读取未保存的规则表单与已保存的模型配置，不保存规则、不改写页面、不调用 Writer、不改变页面审查状态。
 - **LangSmith Tracing（可选）**：

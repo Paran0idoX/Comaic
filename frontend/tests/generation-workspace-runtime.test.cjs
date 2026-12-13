@@ -303,7 +303,6 @@ const harness = (kind = 'image', query = {}) => {
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
-    '@/components/workspace/WorkflowReadiness.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},
     '@/components/settings/settingsUi': srcLoader.load('components/settings/settingsUi.ts'),
