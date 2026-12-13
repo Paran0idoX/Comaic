@@ -143,9 +143,12 @@ const harness = (overrides = {}) => {
   const runtime = new Module(file, module)
   runtime.require = id => ({
     './VisualProfileEditor.vue': {},
+    '@/components/jobs/JobInlineBanner.vue': {},
+    '@/components/jobs/JobProgressBar.vue': {},
+    '@/components/jobs/JobStatusBadge.vue': {},
     vue: { ...vue, onBeforeUnmount: fn => { lifecycle.unmounted = fn } },
     '@/components/workspace/InfoTip.vue': {},
-    'vue-i18n': { useI18n: () => ({ t: key => key }) },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
     '@/api/errors': { ApiError: TestApiError, apiErrorMessage: (error, _t, fallback) => error?.code || error?.message || fallback },
     '@/api/references': api,

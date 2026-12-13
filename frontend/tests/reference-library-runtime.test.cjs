@@ -85,6 +85,8 @@ const harness = (query = {}) => {
   const jobsStoreMod = srcLoader.load('stores/jobs.ts')
   const useJobMod = srcLoader.load('composables/useJob.ts')
   const refRunMod = srcLoader.load('runs/referenceGeneration.ts')
+  const visualSettingsUiMod = srcLoader.load('components/visualSettings/visualSettingsUi.ts')
+  const datetimeMod = srcLoader.load('utils/datetime.ts')
   const jobsStore = jobsStoreMod.useJobsStore()
   const api = {
     visualProfileRefs: profiles => profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash })),
@@ -132,7 +134,12 @@ const harness = (query = {}) => {
   const stubs = {
     vue: { ...vue, onMounted: fn => { lifecycle.mounted = fn }, onBeforeUnmount: fn => { lifecycle.unmounted = fn } },
     '@/components/workspace/InfoTip.vue': {},
-    'vue-i18n': { useI18n: () => ({ t: key => key }) },
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/jobs/JobProgressBar.vue': {},
+    '@/components/jobs/JobStatusBadge.vue': {},
+    '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/utils/datetime': datetimeMod,
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: key => key }) },
     'vue-router': { useRoute: () => route, useRouter: () => ({ replace: async next => { route.query = { ...next.query } } }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async () => {} } }, '@element-plus/icons-vue': {},
     '@/api/errors': srcLoader.load('api/errors.ts'),

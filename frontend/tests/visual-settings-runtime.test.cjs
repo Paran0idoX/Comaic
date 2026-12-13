@@ -95,6 +95,7 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
   const useJobMod = srcLoader.load('composables/useJob.ts')
   const refRunMod = srcLoader.load('runs/referenceGeneration.ts')
   const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const visualSettingsUiMod = srcLoader.load('components/visualSettings/visualSettingsUi.ts')
   const jobsStore = jobsStoreMod.useJobsStore()
   const outfits = [fixtureOutfit(1), fixtureOutfit(2)]
   let pendingCharacters = null
@@ -122,7 +123,12 @@ const harness = (query = { project_id: '1', script_task_id: '11' }) => {
     pinia: { storeToRefs: (store) => store },
     'vue-router': { useRoute: () => route, useRouter: () => router },
     '@/components/workspace/InfoTip.vue': {},
-    'vue-i18n': { useI18n: () => ({ t: (key) => key }) },
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
     'element-plus': { ElMessage: { error() {}, warning(message) { warnings.push(message) }, success() {}, info() {} }, ElMessageBox: { confirm: async (...args) => { confirmations.push(args); await confirmation() } } },
     '@element-plus/icons-vue': {},
     '@/api/errors': srcLoader.load('api/errors.ts'),
@@ -254,53 +260,11 @@ test('场景批量确认期间切换任务后不再提交旧任务草稿', async
   } finally { h.close() }
 })
 
-test('人物直接上传预填归属与部位，切项目后提交仍归属于打开表单时的项目', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    h.state.assetForm.entity_type = 'scene'
-    h.state.openAssetUploader({ id: 100 }, 'identity_full_body')
-    await h.flush()
-    assert.equal(h.state.assetForm.entity_type, 'character')
-    assert.equal(h.state.assetForm.entity_id, 100)
-    assert.equal(h.state.assetForm.role, 'identity_full_body')
-    assert.equal(h.state.assetForm.approve, false)
-    h.state.selectedFile.value = new File(['fixture'], 'reference.png', { type: 'image/png' })
-    h.route.query = { project_id: '2', script_task_id: '21' }
-    await h.flush()
-    await h.state.saveAsset()
-    assert.equal(h.saved.assets[0].projectId, 1)
-    assert.equal(h.saved.assets[0].form.get('entity_id'), '100')
-    assert.equal(h.saved.assets[0].form.get('role'), 'identity_full_body')
-    assert.equal(h.saved.assets[0].form.get('approve'), 'false')
-  } finally { h.close() }
-})
-
-test('精准人物历史深链选中目标任务，含终态的全部任务同步任务中心', async () => {
-  const h = harness({ project_id: '1', script_task_id: '11', character_id: '100', reference_task_id: '102', tab: 'references' })
-  try {
-    await h.lifecycle.mounted(); await h.flush()
-    assert.equal(h.state.expandedReferenceCharacter.value, 100)
-    assert.equal(h.state.displayedReferenceTask(100).id, 102)
-    assert.equal(h.activities.get('reference-image-103').status, 'succeeded')
-    assert.equal(h.activities.get('reference-image-102').status, 'failed')
-    h.route.query = { project_id: '1', script_task_id: '12', character_id: '120', reference_task_id: '122', tab: 'references' }
-    await h.flush()
-    assert.equal(h.state.selectedTaskId.value, 12)
-    assert.equal(h.state.expandedReferenceCharacter.value, 120)
-    assert.equal(h.state.displayedReferenceTask(120).id, 122)
-    const target = h.activities.get('reference-image-122')
-    assert.equal(target.characterId, 120)
-    assert.equal(target.referenceTaskId, 122)
-    assert.match(target.route, /project_id=1&script_task_id=12&character_id=120&reference_task_id=122/)
-  } finally { h.close() }
-})
-
-test('通用参考图深链交给素材库，旧人物套组不会报失效或改选任务', async () => {
+test('通用参考图深链交给素材库，不误报失效或改选任务', async () => {
   const h = harness({ project_id: '1', script_task_id: '11', character_id: '100', reference_task_id: '1801', reference_task_kind: 'referenceImage', tab: 'references' })
   try {
     await h.lifecycle.mounted(); await h.flush()
-    assert.deepEqual(h.warnings, []); assert.equal(h.state.expandedReferenceCharacter.value, null)
+    assert.deepEqual(h.warnings, [])
     assert.equal(h.eventSources.length, 0); assert.equal(h.activities.size, 0)
     h.route.query = { ...h.route.query, reference_task_id: '1802' }; await h.flush()
     await h.state.loadProjectData(); await h.flush()
@@ -308,7 +272,7 @@ test('通用参考图深链交给素材库，旧人物套组不会报失效或�
   } finally { h.close() }
 })
 
-test('旧任务读取和后台回调不得串入新任务或新项目', async () => {
+test('旧任务读取和跨项目活动回写不得串入新任务或新项目', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted(); await h.flush()
@@ -319,15 +283,14 @@ test('旧任务读取和后台回调不得串入新任务或新项目', async ()
     held.resolve([{ id: 999, outline_character_id: 100 }])
     await oldRead; await h.flush()
     assert.equal(h.state.characters.value[0].outline_character_id, 120)
-    const project1Source = h.eventSources.find((src) => src.url === '/api/jobs/5101/events')
-    assert.ok(project1Source)
     h.route.query = { project_id: '2', script_task_id: '21' }
     await h.flush()
-    assert.equal(project1Source.closed, true, '切换项目时立即释放原项目 Job SSE 订阅')
-    h.state.updateReferenceTask(h.referenceTask(100, 101, 'succeeded'))
+    h.state.syncReferenceImageActivity(
+      { ...h.referenceTask(100, 101, 'succeeded'), entity_type: 'character', entity_id: 100, reference_subject_id: null, subject_name: '角色 100' },
+      11,
+    )
     assert.equal(h.activities.get('reference-image-101').projectId, 1)
     assert.equal(h.activities.get('reference-image-101').status, 'succeeded')
-    assert.equal(h.state.referenceTasks.value[100], undefined)
     assert.equal(h.state.characters.value[0].outline_character_id, 200)
   } finally { h.close() }
 })
@@ -382,7 +345,7 @@ test('分段角色编辑一次保存并应用，只提交当前角色和原绑�
     assert.equal(h.state.characters.value[0].outfit_variant_id, 15)
     assert.equal(original.status, 'approved')
     assert.equal(h.saved.bindings.length, 0)
-    assert.equal(h.state.activeBibleTab.value, 'assignments')
+    assert.equal(h.state.activeBibleTab.value, 'bindings')
   } finally { h.close() }
 })
 

@@ -62,3 +62,35 @@ export const validReferenceRoles = (category: ReferenceCategory, roles: Referenc
 export const defaultReferenceSize = (role: string) => role === 'identity_face' ? { width: 768, height: 768 }
   : ['identity_full_body', 'identity_side', 'identity_back'].includes(role) ? { width: 512, height: 768 }
   : { width: 1024, height: 1024 }
+
+/** 判断确认或直接入库某参考图是否会替换同槽已确认参考图，用于触发下游生图准备过期提示。 */
+export const willReplaceApprovedReference = (
+  existingAssets: readonly VisualAsset[],
+  candidate: VisualAsset,
+): boolean =>
+  existingAssets.some(
+    (asset) =>
+      asset.id !== candidate.id &&
+      asset.status === 'approved' &&
+      sameReferenceSlot(asset, candidate),
+  )
+
+/** 预计算当前对象按视角分组的已确认参考图，避免槽位卡片渲染期反复 filter。 */
+export const buildApprovedSlotMap = (
+  assets: readonly VisualAsset[],
+  roles: readonly ReferenceRole[],
+  matchesScope: (role: string, outfitId: number | null | undefined) => boolean,
+): Map<ReferenceRole, VisualAsset[]> => {
+  const map = new Map<ReferenceRole, VisualAsset[]>()
+  for (const role of roles) {
+    map.set(role, [])
+  }
+  for (const asset of assets) {
+    if (asset.status !== 'approved') continue
+    const bucket = map.get(asset.role as ReferenceRole)
+    if (!bucket) continue
+    if (!matchesScope(asset.role, asset.outfit_variant_id)) continue
+    bucket.push(asset)
+  }
+  return map
+}
