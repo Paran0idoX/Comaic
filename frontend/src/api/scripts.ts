@@ -49,6 +49,9 @@ export type ComicScript = {
   section_count: number
   ready_page_count: number
   passed_page_count: number
+  last_output_language?: 'zh' | 'en' | null
+  generated_image_count?: number
+  selected_image_count?: number
   created_at: string
   updated_at: string
 }
@@ -56,6 +59,7 @@ export type ComicScript = {
 export type ComicScriptJobResponse = {
   job: BackgroundJob
   script: ComicScript
+  skipped_manual_page_nos?: number[]
 }
 
 export type CreateComicScriptPayload = {
@@ -88,8 +92,9 @@ export type SectionCharacterPlanInput = {
 }
 
 export type PagePlanInput = {
+  page_id?: number | null
   page_no: number
-  planned_scene_id: number
+  planned_scene_id: number | null
   plan_beat: string
 }
 
@@ -122,6 +127,7 @@ export type WriteScriptPagesPayload = {
   section_ids?: number[] | null
   page_nos?: number[] | null
   overwrite_passed?: boolean
+  outdated_only?: boolean
   user_requirement?: string | null
   output_language?: AIOutputLanguage | null
 }
@@ -221,9 +227,36 @@ export type ScriptSection = {
   updated_at: string
 }
 
+export type SaveScriptPlanImpactSummary = {
+  outdated_page_nos: number[]
+  stale_spec_page_nos: number[]
+}
+
 export type SaveScriptPlanResponse = {
   script: ComicScript
   sections: ScriptSection[]
+  impact_summary?: SaveScriptPlanImpactSummary
+}
+
+export type DeletedPageImpact = {
+  page_id: number
+  page_no: number
+  has_script: boolean
+  image_count: number
+  has_selected_image: boolean
+}
+
+export type DroppedCharacterBindingImpact = {
+  page_no: number
+  character_id: number
+  character_name: string
+}
+
+export type PlanImpactPreviewResponse = {
+  deleted_pages: DeletedPageImpact[]
+  outdated_page_nos: number[]
+  stale_spec_page_nos: number[]
+  dropped_character_bindings: DroppedCharacterBindingImpact[]
 }
 
 export const listProjectScripts = (
@@ -277,6 +310,15 @@ export const saveScriptPlan = (
 ): Promise<SaveScriptPlanResponse> =>
   request<SaveScriptPlanResponse>(`/api/scripts/${scriptId}/plan`, {
     method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+
+export const previewScriptPlanImpact = (
+  scriptId: number,
+  payload: SaveScriptPlanPayload,
+): Promise<PlanImpactPreviewResponse> =>
+  request<PlanImpactPreviewResponse>(`/api/scripts/${scriptId}/plan/preview-impact`, {
+    method: 'POST',
     body: JSON.stringify(payload),
   })
 
@@ -344,4 +386,9 @@ export const updatePageScript = (
 export const clearPageScript = (pageId: number): Promise<ScriptPage> =>
   request<ScriptPage>(`/api/scripts/pages/${pageId}/script`, {
     method: 'DELETE',
+  })
+
+export const approvePageScriptManual = (pageId: number): Promise<ScriptPage> =>
+  request<ScriptPage>(`/api/scripts/pages/${pageId}/approve-manual`, {
+    method: 'POST',
   })

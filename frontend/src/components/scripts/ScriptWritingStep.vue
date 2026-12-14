@@ -1,31 +1,66 @@
 <script setup lang="ts">
-import { Check, Delete, EditPen, List, MagicStick, Refresh, View } from '@element-plus/icons-vue'
+import {
+  Check,
+  CircleCheck,
+  Delete,
+  EditPen,
+  List,
+  MagicStick,
+  MoreFilled,
+  Refresh,
+  View,
+  WarningFilled,
+} from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { ComicScript, ScriptPage, ScriptSection } from '@/api/scripts'
 import type { AIOutputLanguageOverride } from '@/api/settings'
-import type { ScriptPageStatusFilter } from '@/components/scripts/scriptUi'
+import {
+  countScriptPagesByFilter,
+  matchesScriptPageStatusFilter,
+  type ScriptPageStatusFilter,
+} from '@/components/scripts/scriptUi'
 import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 
-const props = defineProps<{
-  script: ComicScript
-  sections: ScriptSection[]
-  pages: ScriptPage[]
-  writingActive: boolean
-  llmConfigMissing: boolean
-  outputLanguage: AIOutputLanguageOverride
-  timelineCount: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    script: ComicScript
+    sections: ScriptSection[]
+    pages: ScriptPage[]
+    writingActive: boolean
+    llmConfigMissing: boolean
+    outputLanguage: AIOutputLanguageOverride
+    inheritedLanguage?: 'zh' | 'en' | null
+    timelineCount: number
+    approvingPageId?: number | null
+    statusFilter?: ScriptPageStatusFilter
+    sectionFilter?: number | null
+    searchQuery?: string
+  }>(),
+  {
+    inheritedLanguage: null,
+    approvingPageId: null,
+    statusFilter: undefined,
+    sectionFilter: undefined,
+    searchQuery: undefined,
+  },
+)
 
 const emit = defineEmits<{
   'update:outputLanguage': [value: AIOutputLanguageOverride]
+  'update:statusFilter': [value: ScriptPageStatusFilter]
+  'update:sectionFilter': [value: number | null]
+  'update:searchQuery': [value: string]
   'go-plan': []
   'write-all': [overwritePassed: boolean]
+  'write-outdated': []
   'write-sections': [sectionIds: number[], overwritePassed: boolean]
   'write-page': [pageNo: number]
   'review-pages': [pageNos?: number[]]
+  'approve-manual': [page: ScriptPage]
   'open-progress': []
   'view-page': [page: ScriptPage]
   'edit-page': [page: ScriptPage]
@@ -39,27 +74,58 @@ const localOutputLanguage = computed<AIOutputLanguageOverride>({
   set: (value) => emit('update:outputLanguage', value),
 })
 
+const internalStatusFilter = ref<ScriptPageStatusFilter>('all')
+const internalSectionFilter = ref<number | null>(null)
+const internalSearchQuery = ref('')
+
+const statusFilter = computed<ScriptPageStatusFilter>({
+  get: () => props.statusFilter ?? internalStatusFilter.value,
+  set: (value) => {
+    internalStatusFilter.value = value
+    emit('update:statusFilter', value)
+  },
+})
+
+const sectionFilter = computed<number | null>({
+  get: () => (props.sectionFilter !== undefined ? props.sectionFilter : internalSectionFilter.value),
+  set: (value) => {
+    const normalized = typeof value === 'number' ? value : null
+    internalSectionFilter.value = normalized
+    emit('update:sectionFilter', normalized)
+  },
+})
+
+const searchQuery = computed<string>({
+  get: () => (props.searchQuery !== undefined ? props.searchQuery : internalSearchQuery.value),
+  set: (value) => {
+    internalSearchQuery.value = value
+    emit('update:searchQuery', value)
+  },
+})
+
 const isPlanConfirmed = computed(() => props.script.plan_status === 'confirmed')
-const statusFilter = ref<ScriptPageStatusFilter>('all')
-const sectionFilter = ref<number | null>(null)
-const searchQuery = ref('')
 const selectedSectionIds = ref<number[]>([])
+
+const STATUS_FILTER_KEYS: readonly ScriptPageStatusFilter[] = [
+  'all',
+  'passed',
+  'pending',
+  'failed',
+  'manual',
+  'outdated',
+]
+
+const pagesInSelectedSection = computed(() => {
+  if (sectionFilter.value === null) return props.pages
+  return props.pages.filter((page) => page.section_id === sectionFilter.value)
+})
+
+const filterCounts = computed(() => countScriptPagesByFilter(pagesInSelectedSection.value))
 
 const filteredPages = computed(() => {
   const kw = searchQuery.value.trim().toLowerCase()
-  return props.pages.filter((page) => {
-    if (sectionFilter.value !== null && page.section_id !== sectionFilter.value) return false
-    if (statusFilter.value === 'passed' && page.script_review_status !== 'passed') return false
-    if (statusFilter.value === 'failed' && page.script_review_status !== 'failed') return false
-    if (
-      statusFilter.value === 'pending' &&
-      page.script_review_status !== 'pending' &&
-      page.script_review_status !== 'reviewing'
-    ) {
-      return false
-    }
-    if (statusFilter.value === 'manual' && page.script_source !== 'manual') return false
-    if (statusFilter.value === 'outdated' && !page.plan_outdated) return false
+  return pagesInSelectedSection.value.filter((page) => {
+    if (!matchesScriptPageStatusFilter(page, statusFilter.value)) return false
     if (kw) {
       const hay = [
         `p${page.page_no}`,
@@ -92,6 +158,81 @@ const unpassedWrittenPages = computed(() =>
 )
 
 const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).length)
+
+const isManualProtected = (page: ScriptPage): boolean =>
+  page.script_source === 'manual' && Boolean(page.visual_description)
+
+const canApproveManual = (page: ScriptPage): boolean =>
+  page.script_source === 'manual' &&
+  Boolean(page.visual_description) &&
+  page.script_review_status === 'unreviewed'
+
+const failedInlineSummary = (page: ScriptPage): string | null => {
+  if (page.script_review_status !== 'failed') return null
+  const annotations = page.script_review_annotations ?? []
+  if (annotations.length > 0) {
+    const first = annotations[0]!
+    const ruleLabel = first.rule_name || first.rule_id
+    const head = t(
+      'scripts.annotations.cardSummary',
+      { count: annotations.length, rule: ruleLabel },
+      annotations.length,
+    )
+    return first.reason ? `${head}${t('reviewRules.labelSeparator')}${first.reason}` : head
+  }
+  return page.script_review_error?.trim() || null
+}
+
+const handleWriteSinglePage = async (page: ScriptPage) => {
+  if (props.writingActive || props.llmConfigMissing || isManualProtected(page)) return
+  if (page.script_review_status === 'passed') {
+    try {
+      await ElMessageBox.confirm(
+        t('scripts.write.overwritePassedConfirm', { pageNo: page.page_no }),
+        t('scripts.write.overwritePassedTitle'),
+        {
+          type: 'warning',
+          confirmButtonText: t('scripts.write.rewritePage'),
+          cancelButtonText: t('projects.cancel'),
+        },
+      )
+    } catch {
+      return
+    }
+  }
+  emit('write-page', page.page_no)
+}
+
+type CardMenuCommand = 'view' | 'rewrite' | 'review' | 'clear'
+
+const handleCardMenuCommand = (command: CardMenuCommand, page: ScriptPage) => {
+  if (command === 'view') {
+    emit('view-page', page)
+  } else if (command === 'rewrite') {
+    void handleWriteSinglePage(page)
+  } else if (command === 'review') {
+    if (!props.writingActive && !props.llmConfigMissing) {
+      emit('review-pages', [page.page_no])
+    }
+  } else if (command === 'clear') {
+    if (!props.writingActive) {
+      emit('clear-page', page)
+    }
+  }
+}
+
+defineExpose({
+  statusFilter,
+  sectionFilter,
+  searchQuery,
+  filterCounts,
+  filteredPages,
+  outdatedCount,
+  isManualProtected,
+  canApproveManual,
+  failedInlineSummary,
+  handleWriteSinglePage,
+})
 </script>
 
 <template>
@@ -111,6 +252,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
         <div class="write-step__toolbar-left">
           <OutputLanguageSelect
             v-model="localOutputLanguage"
+            :inherited-language="inheritedLanguage"
             variant="compact"
             :disabled="writingActive || llmConfigMissing"
           />
@@ -125,14 +267,26 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
           >
             {{ t('scripts.write.writeUnpassed') }}
           </el-button>
+          <el-button
+            v-if="outdatedCount > 0"
+            size="small"
+            type="warning"
+            plain
+            :icon="Refresh"
+            :disabled="writingActive || llmConfigMissing"
+            @click="emit('write-outdated')"
+          >
+            {{ t('scripts.write.rewriteOutdated', { count: outdatedCount }) }}
+          </el-button>
           <el-select
             v-model="selectedSectionIds"
             multiple
             collapse-tags
             size="small"
+            class="write-step__sections-select"
             :disabled="writingActive"
+            :aria-label="t('scripts.write.selectSectionsPlaceholder')"
             :placeholder="t('scripts.write.selectSectionsPlaceholder')"
-            style="width: 210px"
           >
             <el-option
               v-for="sec in sections"
@@ -171,19 +325,18 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
 
       <!-- 筛选栏 -->
       <div class="write-step__filters sheet">
-        <div class="write-step__filter-pills">
+        <div class="write-step__filter-pills" role="group" :aria-label="t('scripts.filters.status')">
           <el-button
-            v-for="filterKey in ['all', 'passed', 'pending', 'failed', 'manual', 'outdated'] as const"
+            v-for="filterKey in STATUS_FILTER_KEYS"
             :key="filterKey"
             size="small"
             :type="statusFilter === filterKey ? 'primary' : undefined"
             :plain="statusFilter !== filterKey"
+            :aria-pressed="statusFilter === filterKey"
             @click="statusFilter = filterKey"
           >
             {{ t(`scripts.filters.${filterKey}`) }}
-            <span v-if="filterKey === 'outdated' && outdatedCount > 0" class="tabular">
-              ({{ outdatedCount }})
-            </span>
+            <span class="write-step__pill-count tabular">({{ filterCounts[filterKey] }})</span>
           </el-button>
         </div>
         <div class="write-step__filter-controls">
@@ -191,8 +344,9 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
             v-model="sectionFilter"
             clearable
             size="small"
+            class="write-step__section-filter"
+            :aria-label="t('scripts.filters.allSections')"
             :placeholder="t('scripts.filters.allSections')"
-            style="width: 170px"
           >
             <el-option
               v-for="sec in sections"
@@ -205,8 +359,9 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
             v-model="searchQuery"
             clearable
             size="small"
+            class="write-step__search"
+            :aria-label="t('scripts.filters.search')"
             :placeholder="t('scripts.filters.searchPlaceholder')"
-            style="width: 200px"
           />
         </div>
       </div>
@@ -226,7 +381,12 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
               >
                 {{ t(`scripts.reviewStatus.${page.script_review_status}`) }}
               </el-tag>
-              <el-tag v-if="page.script_source === 'manual' && page.visual_description" size="small" type="info" effect="plain">
+              <el-tag
+                v-if="page.script_source === 'manual' && page.visual_description"
+                size="small"
+                type="info"
+                effect="plain"
+              >
                 {{ t('scripts.scriptSource.manual') }}
               </el-tag>
               <el-tag v-if="page.plan_outdated" size="small" type="warning" effect="plain">
@@ -239,7 +399,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
 
             <div class="page-row__body">
               <p v-if="page.plan_beat" class="page-row__beat">
-                <strong>{{ t('scripts.plan.pageBeatShort') }}:</strong>
+                <strong>{{ t('scripts.plan.pageBeatShort') }}{{ t('reviewRules.labelSeparator') }}</strong>
                 {{ page.plan_beat }}
               </p>
               <p v-if="page.visual_description" class="page-row__summary">
@@ -248,18 +408,31 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
               <p v-else class="page-row__empty-script">
                 {{ t('scripts.pages.noScript') }}
               </p>
+              <div
+                v-if="failedInlineSummary(page)"
+                class="page-row__failed-summary"
+                role="alert"
+              >
+                <el-icon aria-hidden="true"><WarningFilled /></el-icon>
+                <span>{{ failedInlineSummary(page) }}</span>
+              </div>
             </div>
 
+            <!-- 每张卡片至多 3 个可见按钮，次要操作收纳至“更多操作”菜单，零无标签图标按钮 -->
             <div class="page-row__actions">
               <el-button
-                v-if="page.visual_description"
+                v-if="canApproveManual(page)"
                 size="small"
-                text
-                :icon="View"
-                @click="emit('view-page', page)"
+                type="success"
+                plain
+                :icon="CircleCheck"
+                :loading="approvingPageId === page.id"
+                :disabled="writingActive || (approvingPageId !== null && approvingPageId !== page.id)"
+                @click="emit('approve-manual', page)"
               >
-                {{ t('scripts.actions.view') }}
+                {{ t('scripts.actions.approveManual') }}
               </el-button>
+
               <el-button
                 size="small"
                 text
@@ -270,34 +443,80 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
               >
                 {{ t('scripts.actions.editPage') }}
               </el-button>
-              <el-button
-                size="small"
-                text
-                :icon="Refresh"
-                :disabled="writingActive || llmConfigMissing"
-                @click="emit('write-page', page.page_no)"
-              >
-                {{ page.visual_description ? t('scripts.write.rewritePage') : t('scripts.write.writePage') }}
-              </el-button>
-              <el-button
+
+              <template v-if="!canApproveManual(page)">
+                <el-tooltip
+                  v-if="isManualProtected(page)"
+                  :content="t('scripts.write.manualRewriteProtectedTooltip')"
+                  placement="top"
+                >
+                  <span class="page-row__tooltip-wrap">
+                    <el-button
+                      size="small"
+                      text
+                      :icon="Refresh"
+                      disabled
+                    >
+                      {{ t('scripts.write.rewritePage') }}
+                    </el-button>
+                  </span>
+                </el-tooltip>
+                <el-button
+                  v-else
+                  size="small"
+                  text
+                  :icon="Refresh"
+                  :disabled="writingActive || llmConfigMissing"
+                  @click="handleWriteSinglePage(page)"
+                >
+                  {{
+                    page.visual_description
+                      ? t('scripts.write.rewritePage')
+                      : t('scripts.write.writePage')
+                  }}
+                </el-button>
+              </template>
+
+              <el-dropdown
                 v-if="page.visual_description"
-                size="small"
-                text
-                :icon="Check"
-                :disabled="writingActive || llmConfigMissing"
-                @click="emit('review-pages', [page.page_no])"
+                trigger="click"
+                @command="(cmd: CardMenuCommand) => handleCardMenuCommand(cmd, page)"
               >
-                {{ t('scripts.actions.reviewPage') }}
-              </el-button>
-              <el-button
-                v-if="page.visual_description"
-                size="small"
-                text
-                type="danger"
-                :icon="Delete"
-                :disabled="writingActive"
-                @click="emit('clear-page', page)"
-              />
+                <el-button size="small" text :icon="MoreFilled">
+                  {{ t('scripts.actions.more') }}
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="view" :icon="View">
+                      {{ t('scripts.actions.view') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="canApproveManual(page)"
+                      command="rewrite"
+                      :icon="Refresh"
+                      disabled
+                      :title="t('scripts.write.manualRewriteProtectedTooltip')"
+                    >
+                      {{ t('scripts.write.rewritePage') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      command="review"
+                      :icon="Check"
+                      :disabled="writingActive || llmConfigMissing"
+                    >
+                      {{ t('scripts.actions.reviewPage') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      command="clear"
+                      :icon="Delete"
+                      divided
+                      :disabled="writingActive"
+                    >
+                      {{ t('scripts.actions.clearScript') }}
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
           </article>
         </div>
@@ -311,6 +530,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .write-step__locked {
@@ -325,6 +545,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   flex-wrap: wrap;
   gap: 10px;
   padding: 12px 16px;
+  min-width: 0;
 }
 
 .write-step__toolbar-left,
@@ -335,6 +556,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .write-step__toolbar-left :deep(.el-button + .el-button),
@@ -343,14 +565,33 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   margin-left: 0;
 }
 
+.write-step__pill-count {
+  margin-left: 2px;
+  opacity: 0.85;
+}
+
+.write-step__sections-select {
+  width: min(220px, 100%);
+}
+
+.write-step__section-filter {
+  width: min(180px, 100%);
+}
+
+.write-step__search {
+  width: min(300px, 100%);
+}
+
 .write-step__list {
   padding: 14px 16px;
+  min-width: 0;
 }
 
 .page-cards {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .page-row {
@@ -361,6 +602,9 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+  min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 136px;
 }
 
 .page-row__meta {
@@ -368,6 +612,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .page-row__sec {
@@ -380,18 +625,21 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
 .page-row__scene {
   font-size: 12px;
   color: var(--c-ink-secondary);
+  overflow-wrap: anywhere;
 }
 
 .page-row__body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .page-row__beat {
   margin: 0;
   font-size: 12px;
   color: var(--c-ink-secondary);
+  overflow-wrap: anywhere;
 }
 
 .page-row__summary {
@@ -400,6 +648,7 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   color: var(--c-ink-primary);
   line-height: 1.55;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .page-row__empty-script {
@@ -409,11 +658,65 @@ const outdatedCount = computed(() => props.pages.filter((p) => p.plan_outdated).
   font-style: italic;
 }
 
+.page-row__failed-summary {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--c-job-failed-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.page-row__failed-summary .el-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  font-size: 14px;
+}
+
 .page-row__actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   justify-content: flex-end;
+}
+
+.page-row__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.page-row__tooltip-wrap {
+  display: inline-flex;
+}
+
+@media (max-width: 767.98px) {
+  .write-step__toolbar,
+  .write-step__filters,
+  .write-step__list {
+    padding: 10px 12px;
+  }
+
+  .write-step__filter-controls {
+    width: 100%;
+  }
+
+  .write-step__sections-select,
+  .write-step__section-filter,
+  .write-step__search {
+    width: 100%;
+  }
+
+  .page-row {
+    padding: 10px 12px;
+  }
+
+  .page-row__actions {
+    justify-content: flex-start;
+  }
 }
 </style>

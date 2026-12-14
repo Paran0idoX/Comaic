@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Delete, EditPen, Plus } from '@element-plus/icons-vue'
+import { Delete, EditPen, Plus, VideoPause } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
@@ -16,6 +16,7 @@ import {
   type ProjectCharacter,
 } from '@/api/outline'
 import {
+  approvePageScriptManual,
   clearPageScript,
   confirmScriptPlan,
   createProjectScript,
@@ -62,10 +63,18 @@ import ScriptProgressDrawer, {
 import ScriptWritingStep from '@/components/scripts/ScriptWritingStep.vue'
 import {
   buildScriptStageItems,
+  extractScriptActiveJobConflict,
+  formatFolioList,
+  formatScriptTimelineEvent,
   isPageDownstreamAffected,
   normalizeDialogueForEditor,
+  parsePositiveQueryInt,
+  parseScriptStatusFilter,
   parseScriptStep,
+  parseSearchQuery,
+  type ActiveJobConflictInfo,
   type ScriptEditorFormState,
+  type ScriptPageStatusFilter,
   type ScriptWorkspaceStep,
 } from '@/components/scripts/scriptUi'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
@@ -108,9 +117,14 @@ const confirmingPlan = ref(false)
 const unlockingPlan = ref(false)
 const creatingScene = ref(false)
 const pausingJob = ref(false)
+const approvingPageId = ref<number | null>(null)
 const outputLanguage = ref<AIOutputLanguageOverride>(null)
 
 const activeStep = ref<ScriptWorkspaceStep>(parseScriptStep(route.query.tab))
+const statusFilter = ref<ScriptPageStatusFilter>(parseScriptStatusFilter(route.query.status))
+const sectionFilter = ref<number | null>(parsePositiveQueryInt(route.query.section_id))
+const searchQuery = ref<string>(parseSearchQuery(route.query.q))
+
 const outlineVersions = ref<OutlineVersion[]>([])
 const projectCharacters = ref<ProjectCharacter[]>([])
 const projectScenes = ref<ProjectScene[]>([])
@@ -121,6 +135,16 @@ const pages = ref<ScriptPage[]>([])
 const scriptScenes = ref<ScriptSectionSceneItem[]>([])
 const scriptCharacters = ref<ScriptSectionCharacter[]>([])
 const imageSpecs = ref<ImageSpec[]>([])
+
+// 子组件与页签焦点引用
+const planStepRef = ref<InstanceType<typeof ScriptPlanStep> | null>(null)
+const planTabRef = ref<HTMLButtonElement | null>(null)
+const writeTabRef = ref<HTMLButtonElement | null>(null)
+
+// 横幅关闭与 409 占用任务冲突状态
+const dismissedBannerKey = ref<string | null>(null)
+const blockingJobConflict = ref<ActiveJobConflictInfo | null>(null)
+const pausingConflictJob = ref(false)
 
 // 详情 / 编辑 / 进度抽屉
 const detailDrawerVisible = ref(false)
@@ -158,6 +182,21 @@ const confirmedOutlines = computed(() =>
 )
 const activeConfirmedOutline = computed(() => confirmedOutlines.value[0] ?? null)
 
+const outlineTo = computed<RouteLocationRaw>(() => ({
+  path: '/outline',
+  query: selectedProjectId.value !== null ? { project_id: String(selectedProjectId.value) } : undefined,
+}))
+
+const formatScriptOptionLabel = (item: ComicScript): string => {
+  const parts: string[] = [item.title]
+  if (item.outline_version_no !== null && item.outline_version_no !== undefined) {
+    parts.push(t('scripts.config.outlineLabelShort', { versionNo: item.outline_version_no }))
+  }
+  parts.push(t(`scripts.plan.status.${item.plan_status}`))
+  parts.push(`${item.passed_page_count ?? 0}/${item.total_pages}P`)
+  return parts.join(' · ')
+}
+
 const planningJob = useJob<ScriptPlanningRunState>('comic_script', selectedScriptId, {
   kind: 'script_planning',
   reducer: reduceScriptPlanningEvent,
@@ -167,6 +206,7 @@ const planningJob = useJob<ScriptPlanningRunState>('comic_script', selectedScrip
   enabled: () => selectedScriptId.value !== null,
   onDone: async (job) => {
     if (job.target_id !== selectedScriptId.value) return
+    dismissedBannerKey.value = null
     if (job.status === 'succeeded') {
       await Promise.all([
         refreshProjectScenes(),
@@ -198,6 +238,7 @@ const writingJob = useJob<ScriptWritingRunState>('comic_script', selectedScriptI
   enabled: () => selectedScriptId.value !== null,
   onDone: async (job) => {
     if (job.target_id !== selectedScriptId.value) return
+    dismissedBannerKey.value = null
     await loadScriptDetails(job.target_id)
     await refreshProjectScriptsList()
     if (job.status === 'succeeded') {
@@ -279,6 +320,7 @@ const nextWorkspaceTo = computed<RouteLocationRaw | null>(() => {
 const stageItems = computed(() =>
   buildScriptStageItems({
     projectId: selectedProjectId.value,
+    activeStep: activeStep.value,
     hasConfirmedOutline: Boolean(activeConfirmedOutline.value),
     outlineVersionNo: activeConfirmedOutline.value?.version_no ?? null,
     hasScript: Boolean(currentScript.value),
@@ -296,30 +338,69 @@ const stageItems = computed(() =>
   }),
 )
 
+const bannerKeyFor = (kind: 'plan' | 'write', job: BackgroundJob | null, status: JobStatus | null) =>
+  `${kind}:${job?.id ?? 0}:${status ?? ''}`
+
 const activeJobBanner = computed<{
+  key: string
   job: BackgroundJob | null
   status: JobStatus | null
   title: string
   percentage: number | null
   kind: 'plan' | 'write'
 } | null>(() => {
-  if (planningActive.value || planningJob.job.value?.status === 'failed') {
+  const planJob = planningJob.job.value
+  const planStatus = planningJob.status.value
+  if (
+    planningActive.value ||
+    planJob?.status === 'failed' ||
+    planJob?.status === 'suspended'
+  ) {
+    const key = bannerKeyFor('plan', planJob, planStatus)
+    if (!planningActive.value && dismissedBannerKey.value === key) return null
+    const title =
+      planStatus === 'suspended'
+        ? t('scripts.plan.suspendedBannerTitle')
+        : planStatus === 'failed'
+          ? t('scripts.plan.failedBannerTitle')
+          : t('scripts.plan.bannerTitle')
     return {
-      job: planningJob.job.value,
-      status: planningJob.status.value,
-      title: t('scripts.plan.bannerTitle'),
+      key,
+      job: planJob,
+      status: planStatus,
+      title,
       percentage: null,
       kind: 'plan',
     }
   }
-  if (writingActive.value || writingJob.job.value?.status === 'failed') {
+
+  const writeJob = writingJob.job.value
+  const writeStatus = writingJob.status.value
+  if (
+    writingActive.value ||
+    writeJob?.status === 'failed' ||
+    writeJob?.status === 'suspended'
+  ) {
+    const key = bannerKeyFor('write', writeJob, writeStatus)
+    if (!writingActive.value && dismissedBannerKey.value === key) return null
+    const isReview = writeJob?.kind === 'script_review'
+    const title =
+      writeStatus === 'suspended'
+        ? isReview
+          ? t('scripts.write.reviewSuspendedBannerTitle')
+          : t('scripts.write.suspendedBannerTitle')
+        : writeStatus === 'failed'
+          ? isReview
+            ? t('scripts.write.reviewFailedBannerTitle')
+            : t('scripts.write.failedBannerTitle')
+          : isReview
+            ? t('scripts.write.reviewBannerTitle')
+            : t('scripts.write.bannerTitle')
     return {
-      job: writingJob.job.value,
-      status: writingJob.status.value,
-      title:
-        writingJob.job.value?.kind === 'script_review'
-          ? t('scripts.write.reviewBannerTitle')
-          : t('scripts.write.bannerTitle'),
+      key,
+      job: writeJob,
+      status: writeStatus,
+      title,
       percentage: writingJob.state.value.percentage,
       kind: 'write',
     }
@@ -327,24 +408,17 @@ const activeJobBanner = computed<{
   return null
 })
 
+const handleDismissBanner = () => {
+  if (activeJobBanner.value) {
+    dismissedBannerKey.value = activeJobBanner.value.key
+  }
+}
+
 const timelineEvents = computed<ScriptTimelineEvent[]>(() =>
-  writingJob.state.value.timeline.map((entry, idx) => ({
-    id: entry.seq || idx + 1,
-    title: entry.kind,
-    content: JSON.stringify(entry.payload),
-    timestamp: `#${entry.seq}`,
-    type:
-      entry.kind === 'error'
-        ? 'danger'
-        : entry.kind === 'done'
-          ? 'success'
-          : entry.kind === 'suspended'
-            ? 'warning'
-            : 'primary',
-  })),
+  writingJob.state.value.timeline.map((entry, idx) => formatScriptTimelineEvent(entry, idx, t)),
 )
 
-const setStep = (step: ScriptWorkspaceStep) => {
+const applyStep = (step: ScriptWorkspaceStep) => {
   activeStep.value = step
   const nextQuery: LocationQueryRaw = { ...route.query, tab: step }
   if (route.query.tab !== step) {
@@ -352,7 +426,69 @@ const setStep = (step: ScriptWorkspaceStep) => {
   }
 }
 
-const syncScriptQuery = (scriptId: number | null) => {
+const setStep = (step: ScriptWorkspaceStep) => {
+  if (step === activeStep.value) return
+  if (activeStep.value === 'plan' && planStepRef.value?.isDirty) {
+    void planStepRef.value.confirmDiscard().then((ok) => {
+      if (!ok) return
+      applyStep(step)
+    })
+    return
+  }
+  applyStep(step)
+}
+
+const handleStepTabKeydown = (event: KeyboardEvent) => {
+  const key = event.key
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return
+  event.preventDefault()
+  const targetStep: ScriptWorkspaceStep =
+    key === 'Home'
+      ? 'plan'
+      : key === 'End'
+        ? 'write'
+        : activeStep.value === 'plan'
+          ? 'write'
+          : 'plan'
+  setStep(targetStep)
+  if (targetStep === 'plan') {
+    planTabRef.value?.focus()
+  } else {
+    writeTabRef.value?.focus()
+  }
+}
+
+const syncFilterQuery = () => {
+  const nextQuery: LocationQueryRaw = { ...route.query }
+  if (statusFilter.value !== 'all') {
+    nextQuery.status = statusFilter.value
+  } else {
+    delete nextQuery.status
+  }
+  if (sectionFilter.value !== null) {
+    nextQuery.section_id = String(sectionFilter.value)
+  } else {
+    delete nextQuery.section_id
+  }
+  const trimmedSearch = searchQuery.value.trim()
+  if (trimmedSearch) {
+    nextQuery.q = trimmedSearch
+  } else {
+    delete nextQuery.q
+  }
+  const sameStatus = (route.query.status ?? undefined) === (nextQuery.status ?? undefined)
+  const sameSection = (route.query.section_id ?? undefined) === (nextQuery.section_id ?? undefined)
+  const sameQ = (route.query.q ?? undefined) === (nextQuery.q ?? undefined)
+  if (!sameStatus || !sameSection || !sameQ) {
+    void router.replace({ query: nextQuery })
+  }
+}
+
+watch([statusFilter, sectionFilter, searchQuery], () => {
+  syncFilterQuery()
+})
+
+const syncScriptQuery = (scriptId: number | null, stepOverride?: ScriptWorkspaceStep) => {
   const nextQuery: LocationQueryRaw = { ...route.query }
   if (selectedProjectId.value !== null) {
     nextQuery.project_id = String(selectedProjectId.value)
@@ -363,7 +499,34 @@ const syncScriptQuery = (scriptId: number | null) => {
   } else {
     delete nextQuery.script_id
   }
+  if (stepOverride) {
+    nextQuery.tab = stepOverride
+  }
   void router.replace({ query: nextQuery })
+}
+
+const handleScriptApiError = (error: unknown, fallback: string) => {
+  ElMessage.error(apiErrorMessage(error, t, fallback))
+  const conflict = extractScriptActiveJobConflict(error)
+  if (conflict) {
+    blockingJobConflict.value = conflict
+    void jobsStore.refreshJob?.(conflict.jobId).catch(() => undefined)
+  }
+}
+
+const handleSuspendConflictJob = async () => {
+  const conflict = blockingJobConflict.value
+  if (!conflict || pausingConflictJob.value) return
+  pausingConflictJob.value = true
+  try {
+    await jobsStore.suspend(conflict.jobId)
+    blockingJobConflict.value = null
+    ElMessage.info(t('scripts.banner.conflictSuspended'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('jobs.messages.suspendFailed')))
+  } finally {
+    pausingConflictJob.value = false
+  }
 }
 
 const checkLlmConfig = async () => {
@@ -416,6 +579,7 @@ const loadScriptDetails = async (scriptId: number) => {
 const loadProjectData = async () => {
   const projectId = selectedProjectId.value
   const token = ++projectLoadToken
+  blockingJobConflict.value = null
   if (projectId === null) {
     outlineVersions.value = []
     projectCharacters.value = []
@@ -450,10 +614,12 @@ const loadProjectData = async () => {
       null
     selectedScriptId.value = targetId
     if (targetId !== null) {
-      syncScriptQuery(targetId)
       const matched = projectScripts.find((s) => s.id === targetId)
       if (!route.query.tab && matched?.plan_status === 'confirmed') {
         activeStep.value = 'write'
+        syncScriptQuery(targetId, 'write')
+      } else {
+        syncScriptQuery(targetId)
       }
       await loadScriptDetails(targetId)
     } else {
@@ -471,6 +637,12 @@ const loadProjectData = async () => {
 
 const handleSelectScript = async (scriptId: number) => {
   if (scriptId === selectedScriptId.value) return
+  if (activeStep.value === 'plan' && planStepRef.value?.isDirty) {
+    const confirmed = await planStepRef.value.confirmDiscard()
+    if (!confirmed) return
+  }
+  blockingJobConflict.value = null
+  dismissedBannerKey.value = null
   selectedScriptId.value = scriptId
   syncScriptQuery(scriptId)
   await loadScriptDetails(scriptId)
@@ -496,12 +668,12 @@ const handleCreateScript = async (payload: CreateComicScriptPayload) => {
     scriptDialogVisible.value = false
     await refreshProjectScriptsList()
     selectedScriptId.value = created.id
-    syncScriptQuery(created.id)
-    setStep('plan')
+    syncScriptQuery(created.id, 'plan')
+    activeStep.value = 'plan'
     await loadScriptDetails(created.id)
     ElMessage.success(t('scripts.dialog.createSuccess'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.dialog.saveError')))
+    handleScriptApiError(error, t('scripts.dialog.saveError'))
   } finally {
     savingScriptMeta.value = false
   }
@@ -516,7 +688,7 @@ const handleUpdateScriptMeta = async (scriptId: number, payload: UpdateComicScri
     await refreshProjectScriptsList()
     ElMessage.success(t('scripts.dialog.updateSuccess'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.dialog.saveError')))
+    handleScriptApiError(error, t('scripts.dialog.saveError'))
   } finally {
     savingScriptMeta.value = false
   }
@@ -525,9 +697,20 @@ const handleUpdateScriptMeta = async (scriptId: number, payload: UpdateComicScri
 const handleDeleteScript = async () => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
+  const writtenCount = Math.max(
+    script.ready_page_count ?? 0,
+    pages.value.filter((p) => p.script_id === script.id && Boolean(p.visual_description)).length,
+  )
+  const imageCount = script.generated_image_count ?? 0
+  const selectedImageCount = script.selected_image_count ?? 0
   try {
     await ElMessageBox.confirm(
-      t('scripts.dialog.deleteConfirm', { title: script.title }),
+      t('scripts.dialog.deleteConfirm', {
+        title: script.title,
+        written: writtenCount,
+        images: imageCount,
+        selected: selectedImageCount,
+      }),
       t('scripts.dialog.deleteTitle'),
       { type: 'warning' },
     )
@@ -536,10 +719,11 @@ const handleDeleteScript = async () => {
   }
   try {
     await deleteScript(script.id)
+    blockingJobConflict.value = null
     ElMessage.success(t('scripts.dialog.deleteSuccess'))
     await loadProjectData()
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.dialog.deleteError')))
+    handleScriptApiError(error, t('scripts.dialog.deleteError'))
   }
 }
 
@@ -552,6 +736,8 @@ const handleGeneratePlan = async (requirement: string) => {
       user_requirement: requirement.trim() || null,
       output_language: outputLanguage.value,
     })
+    blockingJobConflict.value = null
+    dismissedBannerKey.value = null
     scripts.value = scripts.value.map((item) => (item.id === updated.id ? updated : item))
     jobsStore.upsertJob(job)
     activityCenter.upsertActivity({
@@ -568,24 +754,40 @@ const handleGeneratePlan = async (requirement: string) => {
     planningJob.attach(job)
     ElMessage.info(t('scripts.plan.generateStarted'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.plan.generateError')))
+    handleScriptApiError(error, t('scripts.plan.generateError'))
   }
 }
 
-const handleSavePlan = async (payload: SaveScriptPlanPayload) => {
+const handleSavePlan = async (
+  payload: SaveScriptPlanPayload,
+  options?: { onDone?: (ok: boolean) => void },
+): Promise<boolean> => {
   const script = currentScript.value
-  if (!script || savingPlan.value) return
+  if (!script || savingPlan.value) {
+    options?.onDone?.(false)
+    return false
+  }
   savingPlan.value = true
   try {
     const result = await saveScriptPlan(script.id, payload)
+    blockingJobConflict.value = null
     scripts.value = scripts.value.map((item) =>
       item.id === result.script.id ? result.script : item,
     )
     sections.value = result.sections
+    options?.onDone?.(true)
     await loadScriptDetails(script.id)
-    ElMessage.success(t('scripts.plan.saveSuccess'))
+    const outdatedCount = result.impact_summary?.outdated_page_nos?.length ?? 0
+    if (outdatedCount > 0) {
+      ElMessage.warning(t('scripts.plan.saveSuccessWithImpact', { outdated: outdatedCount }))
+    } else {
+      ElMessage.success(t('scripts.plan.saveSuccess'))
+    }
+    return true
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.plan.saveError')))
+    options?.onDone?.(false)
+    handleScriptApiError(error, t('scripts.plan.saveError'))
+    return false
   } finally {
     savingPlan.value = false
   }
@@ -597,6 +799,7 @@ const handleConfirmPlan = async () => {
   confirmingPlan.value = true
   try {
     const result = await confirmScriptPlan(script.id)
+    blockingJobConflict.value = null
     scripts.value = scripts.value.map((item) =>
       item.id === result.script.id ? result.script : item,
     )
@@ -608,7 +811,7 @@ const handleConfirmPlan = async () => {
       }),
     )
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.plan.confirmError')))
+    handleScriptApiError(error, t('scripts.plan.confirmError'))
   } finally {
     confirmingPlan.value = false
   }
@@ -620,24 +823,33 @@ const handleUnlockPlan = async () => {
   unlockingPlan.value = true
   try {
     const updated = await unlockScriptPlan(script.id)
+    blockingJobConflict.value = null
     scripts.value = scripts.value.map((item) => (item.id === updated.id ? updated : item))
     ElMessage.info(t('scripts.plan.unlockSuccess'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.plan.unlockError')))
+    handleScriptApiError(error, t('scripts.plan.unlockError'))
   } finally {
     unlockingPlan.value = false
   }
 }
 
-const handleQuickCreateScene = async (payload: ProjectSceneCreatePayload) => {
+const handleQuickCreateScene = async (
+  payload: ProjectSceneCreatePayload,
+  onDone?: (created: ProjectScene | null) => void,
+) => {
   const projectId = selectedProjectId.value
-  if (projectId === null || creatingScene.value) return
+  if (projectId === null || creatingScene.value) {
+    onDone?.(null)
+    return
+  }
   creatingScene.value = true
   try {
     const created = await createProjectScene(projectId, payload)
     projectScenes.value = [...projectScenes.value, created]
+    onDone?.(created)
     ElMessage.success(t('visualSettings.scenes.createSuccess'))
   } catch (error) {
+    onDone?.(null)
     ElMessage.error(apiErrorMessage(error, t, t('visualSettings.scenes.saveError')))
   } finally {
     creatingScene.value = false
@@ -646,6 +858,9 @@ const handleQuickCreateScene = async (payload: ProjectSceneCreatePayload) => {
 
 // Step 2 Actions
 const attachWritingJob = (job: BackgroundJob, script: ComicScript) => {
+  blockingJobConflict.value = null
+  dismissedBannerKey.value = null
+  scripts.value = scripts.value.map((item) => (item.id === script.id ? script : item))
   jobsStore.upsertJob(job)
   activityCenter.upsertActivity({
     id: `script-write-${script.id}`,
@@ -661,18 +876,43 @@ const attachWritingJob = (job: BackgroundJob, script: ComicScript) => {
   writingJob.attach(job)
 }
 
+const notifySkippedManualPages = (skipped?: number[]) => {
+  if (skipped && skipped.length > 0) {
+    ElMessage.warning(
+      t('scripts.write.skippedManualNotice', { pages: formatFolioList(skipped) }),
+    )
+  }
+}
+
 const handleWriteAll = async (overwritePassed: boolean) => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
   try {
-    const { job, script: updated } = await writeScriptPages(script.id, {
+    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       overwrite_passed: overwritePassed,
       output_language: outputLanguage.value,
     })
     attachWritingJob(job, updated)
     ElMessage.info(t('scripts.write.started'))
+    notifySkippedManualPages(skipped_manual_page_nos)
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.messages.generationFailed')))
+    handleScriptApiError(error, t('scripts.messages.generationFailed'))
+  }
+}
+
+const handleWriteOutdated = async () => {
+  const script = currentScript.value
+  if (!script || anyJobActive.value) return
+  try {
+    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
+      outdated_only: true,
+      output_language: outputLanguage.value,
+    })
+    attachWritingJob(job, updated)
+    ElMessage.info(t('scripts.write.started'))
+    notifySkippedManualPages(skipped_manual_page_nos)
+  } catch (error) {
+    handleScriptApiError(error, t('scripts.messages.generationFailed'))
   }
 }
 
@@ -680,15 +920,16 @@ const handleWriteSections = async (sectionIds: number[], overwritePassed: boolea
   const script = currentScript.value
   if (!script || anyJobActive.value || sectionIds.length === 0) return
   try {
-    const { job, script: updated } = await writeScriptPages(script.id, {
+    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       section_ids: sectionIds,
       overwrite_passed: overwritePassed,
       output_language: outputLanguage.value,
     })
     attachWritingJob(job, updated)
     ElMessage.info(t('scripts.write.started'))
+    notifySkippedManualPages(skipped_manual_page_nos)
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.messages.generationFailed')))
+    handleScriptApiError(error, t('scripts.messages.generationFailed'))
   }
 }
 
@@ -696,15 +937,16 @@ const handleWriteSinglePage = async (pageNo: number) => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
   try {
-    const { job, script: updated } = await writeScriptPages(script.id, {
+    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       page_nos: [pageNo],
       overwrite_passed: true,
       output_language: outputLanguage.value,
     })
     attachWritingJob(job, updated)
     ElMessage.info(t('scripts.write.started'))
+    notifySkippedManualPages(skipped_manual_page_nos)
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.messages.generationFailed')))
+    handleScriptApiError(error, t('scripts.messages.generationFailed'))
   }
 }
 
@@ -719,7 +961,35 @@ const handleReviewPages = async (pageNos?: number[]) => {
     attachWritingJob(job, updated)
     ElMessage.info(t('scripts.messages.reviewStarted'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.messages.reviewFailed')))
+    handleScriptApiError(error, t('scripts.messages.reviewFailed'))
+  }
+}
+
+const handleApproveManualPage = async (page: ScriptPage) => {
+  if (anyJobActive.value || approvingPageId.value !== null) return
+  approvingPageId.value = page.id
+  try {
+    await approvePageScriptManual(page.id)
+    blockingJobConflict.value = null
+    if (selectedScriptId.value !== null) {
+      await Promise.all([loadScriptDetails(selectedScriptId.value), refreshProjectScriptsList()])
+    }
+    ElMessage.success(t('scripts.actions.approveManualSuccess', { pageNo: page.page_no }))
+  } catch (error) {
+    handleScriptApiError(error, t('scripts.actions.approveManualError'))
+  } finally {
+    approvingPageId.value = null
+  }
+}
+
+const handleResumeFromBanner = () => {
+  if (!activeJobBanner.value) return
+  if (activeJobBanner.value.kind === 'plan') {
+    void handleGeneratePlan(currentScript.value?.user_requirement ?? '')
+  } else if (activeJobBanner.value.job?.kind === 'script_review') {
+    void handleReviewPages()
+  } else {
+    void handleWriteAll(false)
   }
 }
 
@@ -797,6 +1067,7 @@ const handleSavePageScript = async () => {
       temporary_state: editorForm.temporary_state.trim(),
       dialogue: editorForm.dialogue.trim(),
     })
+    blockingJobConflict.value = null
     editorDrawerVisible.value = false
     if (selectedScriptId.value !== null) {
       await loadScriptDetails(selectedScriptId.value)
@@ -805,7 +1076,7 @@ const handleSavePageScript = async () => {
       affected ? t('scripts.editor.savedWithDownstreamHint') : t('scripts.editor.saveSuccess'),
     )
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.editor.saveError')))
+    handleScriptApiError(error, t('scripts.editor.saveError'))
   } finally {
     savingPage.value = false
   }
@@ -823,12 +1094,13 @@ const handleClearPage = async (page: ScriptPage) => {
   }
   try {
     await clearPageScript(page.id)
+    blockingJobConflict.value = null
     if (selectedScriptId.value !== null) {
       await loadScriptDetails(selectedScriptId.value)
     }
     ElMessage.success(t('scripts.actions.clearPageSuccess'))
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('scripts.editor.saveError')))
+    handleScriptApiError(error, t('scripts.editor.saveError'))
   }
 }
 
@@ -837,13 +1109,6 @@ const detailSceneObj = computed(() =>
     ? scriptScenes.value.find((s) => s.id === detailPage.value?.scene_id) ?? null
     : null,
 )
-
-const goOutline = () => {
-  void router.push({
-    path: '/outline',
-    query: selectedProjectId.value ? { project_id: String(selectedProjectId.value) } : undefined,
-  })
-}
 
 onMounted(async () => {
   await Promise.all([projectContext.refreshProjects().catch(() => undefined), checkLlmConfig()])
@@ -861,6 +1126,18 @@ watch(
     if (raw !== undefined) {
       activeStep.value = parseScriptStep(raw)
     }
+  },
+)
+
+watch(
+  () => [route.query.status, route.query.section_id, route.query.q] as const,
+  ([rawStatus, rawSection, rawQ]) => {
+    const nextStatus = parseScriptStatusFilter(rawStatus)
+    const nextSection = parsePositiveQueryInt(rawSection)
+    const nextQ = parseSearchQuery(rawQ)
+    if (statusFilter.value !== nextStatus) statusFilter.value = nextStatus
+    if (sectionFilter.value !== nextSection) sectionFilter.value = nextSection
+    if (searchQuery.value !== nextQ) searchQuery.value = nextQ
   },
 )
 
@@ -898,13 +1175,14 @@ watch(
           :model-value="selectedScriptId"
           size="small"
           class="scripts-page__selector"
+          :aria-label="t('scripts.config.scriptSelectorAria')"
           @change="handleSelectScript"
         >
           <el-option
             v-for="item in scripts"
             :key="item.id"
             :value="item.id"
-            :label="`${item.title} (${item.total_pages}P)`"
+            :label="formatScriptOptionLabel(item)"
           />
         </el-select>
         <el-button
@@ -927,15 +1205,21 @@ watch(
         >
           {{ t('scripts.actions.editScriptMeta') }}
         </el-button>
-        <el-button
+        <el-tooltip
           v-if="currentScript"
-          size="small"
-          text
-          type="danger"
-          :icon="Delete"
-          :disabled="anyJobActive"
-          @click="handleDeleteScript"
-        />
+          :content="t('scripts.actions.deleteScript')"
+          placement="top"
+        >
+          <el-button
+            size="small"
+            text
+            type="danger"
+            :icon="Delete"
+            :aria-label="t('scripts.actions.deleteScript')"
+            :disabled="anyJobActive"
+            @click="handleDeleteScript"
+          />
+        </el-tooltip>
       </WorkspaceContextBar>
 
       <StageStatusStrip :items="stageItems" />
@@ -952,105 +1236,196 @@ watch(
         :can-pause="activeJobBanner.status === 'running' || activeJobBanner.status === 'queued'"
         :pausing="pausingJob"
         :cancel-requested="Boolean(activeJobBanner.job?.cancel_requested)"
+        :dismissible="activeJobBanner.status !== 'running' && activeJobBanner.status !== 'queued'"
         @pause="handlePauseActiveJob"
-      />
+        @dismiss="handleDismissBanner"
+      >
+        <template v-if="activeJobBanner.status === 'suspended'" #actions>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :disabled="llmConfigMissing"
+            @click="handleResumeFromBanner"
+          >
+            {{
+              activeJobBanner.kind === 'plan'
+                ? t('scripts.banner.replan')
+                : activeJobBanner.job?.kind === 'script_review'
+                  ? t('scripts.banner.retryReview')
+                  : t('scripts.banner.resumeUnfinished')
+            }}
+          </el-button>
+        </template>
+      </JobInlineBanner>
+
+      <el-alert
+        v-if="blockingJobConflict"
+        type="warning"
+        role="alert"
+        show-icon
+        :title="t('scripts.banner.conflictTitle', { jobId: blockingJobConflict.jobId })"
+        @close="blockingJobConflict = null"
+      >
+        <template #default>
+          <div class="scripts-page__conflict-actions">
+            <el-button
+              size="small"
+              plain
+              :icon="VideoPause"
+              :loading="pausingConflictJob"
+              @click="handleSuspendConflictJob"
+            >
+              {{ t('scripts.banner.conflictSuspend') }}
+            </el-button>
+            <el-button size="small" text @click="progressDrawerVisible = true">
+              {{ t('scripts.banner.conflictViewLog') }}
+            </el-button>
+          </div>
+        </template>
+      </el-alert>
 
       <EmptyGuidance v-if="llmConfigMissing" kind="missing-llm" compact />
 
       <div v-if="!currentScript" class="scripts-page__empty sheet">
         <el-empty :description="t('scripts.plan.noScriptYet')">
-          <el-button
-            type="primary"
-            :icon="Plus"
-            :disabled="!activeConfirmedOutline"
-            @click="openCreateScriptDialog"
-          >
-            {{ t('scripts.actions.createScript') }}
-          </el-button>
-          <el-button v-if="!activeConfirmedOutline" plain @click="goOutline">
-            {{ t('scripts.needsOutline.action') }}
-          </el-button>
+          <div class="scripts-page__empty-actions">
+            <el-button
+              type="primary"
+              :icon="Plus"
+              :disabled="!activeConfirmedOutline"
+              @click="openCreateScriptDialog"
+            >
+              {{ t('scripts.actions.createScript') }}
+            </el-button>
+            <RouterLink
+              v-if="!activeConfirmedOutline"
+              :to="outlineTo"
+              class="scripts-page__outline-link"
+            >
+              {{ t('scripts.needsOutline.action') }}
+            </RouterLink>
+          </div>
         </el-empty>
       </div>
 
       <template v-else>
-        <!-- 显式两步切换栏：Step 1 分段规划 -> Step 2 页面脚本 -->
-        <nav class="step-switcher sheet" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            class="step-switcher__btn"
-            :class="{ 'is-active': activeStep === 'plan' }"
-            :aria-selected="activeStep === 'plan'"
-            @click="setStep('plan')"
+        <!-- 显式两步切换栏：nav 包裹内层 role="tablist"，支持键盘方向键切换 -->
+        <nav class="step-switcher sheet" :aria-label="t('scripts.steps.tablistLabel')">
+          <div
+            class="step-switcher__list"
+            role="tablist"
+            @keydown="handleStepTabKeydown"
           >
-            <span class="step-switcher__num tabular">01</span>
-            <span>{{ t('scripts.steps.planTitle') }}</span>
-            <el-tag
-              size="small"
-              :type="currentScript.plan_status === 'confirmed' ? 'success' : 'warning'"
-              effect="plain"
+            <button
+              id="script-tab-plan"
+              ref="planTabRef"
+              type="button"
+              role="tab"
+              class="step-switcher__btn"
+              :class="{ 'is-active': activeStep === 'plan' }"
+              :aria-selected="activeStep === 'plan'"
+              aria-controls="script-panel-plan"
+              :tabindex="activeStep === 'plan' ? 0 : -1"
+              @click="setStep('plan')"
             >
-              {{ t(`scripts.plan.status.${currentScript.plan_status}`) }}
-            </el-tag>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="step-switcher__btn"
-            :class="{ 'is-active': activeStep === 'write' }"
-            :aria-selected="activeStep === 'write'"
-            @click="setStep('write')"
-          >
-            <span class="step-switcher__num tabular">02</span>
-            <span>{{ t('scripts.steps.writeTitle') }}</span>
-            <span class="count-pill tabular">
-              {{ passedPageCount }}/{{ currentScript.total_pages }}
-            </span>
-          </button>
+              <span class="step-switcher__num tabular">01</span>
+              <span>{{ t('scripts.steps.planTitle') }}</span>
+              <el-tag
+                size="small"
+                :type="currentScript.plan_status === 'confirmed' ? 'success' : 'warning'"
+                effect="plain"
+              >
+                {{ t(`scripts.plan.status.${currentScript.plan_status}`) }}
+              </el-tag>
+            </button>
+            <button
+              id="script-tab-write"
+              ref="writeTabRef"
+              type="button"
+              role="tab"
+              class="step-switcher__btn"
+              :class="{ 'is-active': activeStep === 'write' }"
+              :aria-selected="activeStep === 'write'"
+              aria-controls="script-panel-write"
+              :tabindex="activeStep === 'write' ? 0 : -1"
+              @click="setStep('write')"
+            >
+              <span class="step-switcher__num tabular">02</span>
+              <span>{{ t('scripts.steps.writeTitle') }}</span>
+              <span class="count-pill tabular">
+                {{ passedPageCount }}/{{ currentScript.total_pages }}
+              </span>
+            </button>
+          </div>
         </nav>
 
-        <ScriptPlanStep
+        <div
           v-if="activeStep === 'plan'"
-          v-model:output-language="outputLanguage"
-          :script="currentScript"
-          :sections="mergedSections"
-          :project-scenes="projectScenes"
-          :project-characters="projectCharacters"
-          :planning-active="planningActive"
-          :saving-plan="savingPlan"
-          :confirming-plan="confirmingPlan"
-          :unlocking-plan="unlockingPlan"
-          :creating-scene="creatingScene"
-          :llm-config-missing="llmConfigMissing"
-          :visual-settings-to="visualSettingsTo"
-          @generate-plan="handleGeneratePlan"
-          @save-plan="handleSavePlan"
-          @confirm-plan="handleConfirmPlan"
-          @unlock-plan="handleUnlockPlan"
-          @create-scene="handleQuickCreateScene"
-          @go-write="setStep('write')"
-        />
+          id="script-panel-plan"
+          role="tabpanel"
+          aria-labelledby="script-tab-plan"
+          class="scripts-page__tabpanel"
+        >
+          <h2 class="scripts-page__step-heading">{{ t('scripts.steps.planTitle') }}</h2>
+          <ScriptPlanStep
+            ref="planStepRef"
+            v-model:output-language="outputLanguage"
+            :inherited-language="currentScript.last_output_language ?? null"
+            :script="currentScript"
+            :sections="mergedSections"
+            :project-scenes="projectScenes"
+            :project-characters="projectCharacters"
+            :planning-active="planningActive"
+            :saving-plan="savingPlan"
+            :confirming-plan="confirmingPlan"
+            :unlocking-plan="unlockingPlan"
+            :creating-scene="creatingScene"
+            :llm-config-missing="llmConfigMissing"
+            :visual-settings-to="visualSettingsTo"
+            @generate-plan="handleGeneratePlan"
+            @save-plan="handleSavePlan"
+            @confirm-plan="handleConfirmPlan"
+            @unlock-plan="handleUnlockPlan"
+            @create-scene="handleQuickCreateScene"
+            @go-write="setStep('write')"
+          />
+        </div>
 
-        <ScriptWritingStep
+        <div
           v-else
-          v-model:output-language="outputLanguage"
-          :script="currentScript"
-          :sections="mergedSections"
-          :pages="mergedPages"
-          :writing-active="writingActive"
-          :llm-config-missing="llmConfigMissing"
-          :timeline-count="timelineEvents.length"
-          @go-plan="setStep('plan')"
-          @write-all="handleWriteAll"
-          @write-sections="handleWriteSections"
-          @write-page="handleWriteSinglePage"
-          @review-pages="handleReviewPages"
-          @open-progress="progressDrawerVisible = true"
-          @view-page="openViewPage"
-          @edit-page="openEditPage"
-          @clear-page="handleClearPage"
-        />
+          id="script-panel-write"
+          role="tabpanel"
+          aria-labelledby="script-tab-write"
+          class="scripts-page__tabpanel"
+        >
+          <h2 class="scripts-page__step-heading">{{ t('scripts.steps.writeTitle') }}</h2>
+          <ScriptWritingStep
+            v-model:output-language="outputLanguage"
+            v-model:status-filter="statusFilter"
+            v-model:section-filter="sectionFilter"
+            v-model:search-query="searchQuery"
+            :inherited-language="currentScript.last_output_language ?? null"
+            :script="currentScript"
+            :sections="mergedSections"
+            :pages="mergedPages"
+            :writing-active="writingActive"
+            :llm-config-missing="llmConfigMissing"
+            :timeline-count="timelineEvents.length"
+            :approving-page-id="approvingPageId"
+            @go-plan="setStep('plan')"
+            @write-all="handleWriteAll"
+            @write-outdated="handleWriteOutdated"
+            @write-sections="handleWriteSections"
+            @write-page="handleWriteSinglePage"
+            @review-pages="handleReviewPages"
+            @approve-manual="handleApproveManualPage"
+            @open-progress="progressDrawerVisible = true"
+            @view-page="openViewPage"
+            @edit-page="openEditPage"
+            @clear-page="handleClearPage"
+          />
+        </div>
       </template>
     </template>
 
@@ -1059,9 +1434,9 @@ watch(
       :editing-script="editingScriptMeta"
       :outline-versions="outlineVersions"
       :saving="savingScriptMeta"
+      :outline-to="outlineTo"
       @create="handleCreateScript"
       @update="handleUpdateScriptMeta"
-      @go-outline="goOutline"
     />
 
     <ScriptPageDetailDrawer
@@ -1126,25 +1501,64 @@ watch(
 }
 
 .scripts-page__selector {
-  width: min(260px, 60vw);
+  width: min(340px, 65vw);
 }
 
 .scripts-page__empty {
   padding: 36px 16px;
 }
 
+.scripts-page__empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.scripts-page__outline-link {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--c-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  color: var(--c-accent-text);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.scripts-page__outline-link:hover {
+  border-color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+
+.scripts-page__conflict-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 .step-switcher {
+  padding: 6px;
+}
+
+.step-switcher__list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
-  padding: 6px;
 }
 
 .step-switcher__btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-height: 40px;
   padding: 8px 14px;
   border: 1px solid transparent;
@@ -1174,5 +1588,45 @@ watch(
   font-size: 11px;
   font-weight: 700;
   opacity: 0.75;
+}
+
+.scripts-page__tabpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.scripts-page__step-heading {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--c-ink-primary);
+}
+
+@media (max-width: 767.98px) {
+  .scripts-page {
+    gap: 8px;
+  }
+
+  .scripts-page__selector {
+    width: 100%;
+  }
+
+  .step-switcher {
+    padding: 4px;
+  }
+
+  .step-switcher__btn {
+    min-height: 36px;
+    padding: 6px 8px;
+    font-size: 12px;
+    gap: 4px 6px;
+  }
+
+  .scripts-page__step-heading {
+    font-size: 14px;
+  }
 }
 </style>

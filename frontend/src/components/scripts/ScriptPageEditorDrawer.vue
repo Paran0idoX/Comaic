@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Lock, WarningFilled } from '@element-plus/icons-vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type {
@@ -57,9 +57,23 @@ const conditionFields: Array<keyof SceneConditions> = [
 ]
 
 const baselineForm = ref<ScriptEditorFormState>(cloneScriptEditorForm(props.form))
+const attemptedSave = ref(false)
+const touchedFields = reactive({
+  scene_id: false,
+  visual_description: false,
+  composition: false,
+})
+
+const resetValidationUi = () => {
+  attemptedSave.value = false
+  touchedFields.scene_id = false
+  touchedFields.visual_description = false
+  touchedFields.composition = false
+}
 
 const syncBaseline = () => {
   baselineForm.value = cloneScriptEditorForm(props.form)
+  resetValidationUi()
 }
 
 watch(
@@ -162,8 +176,36 @@ const handleBeforeClose = (done: () => void) => {
   })
 }
 
+const sceneError = computed(() =>
+  (attemptedSave.value || touchedFields.scene_id) && props.form.scene_id === null
+    ? t('scripts.bindings.sceneRequired')
+    : '',
+)
+
+const visualDescriptionError = computed(() =>
+  (attemptedSave.value || touchedFields.visual_description) &&
+  !props.form.visual_description.trim()
+    ? t('scripts.editor.visualDescriptionRequired')
+    : '',
+)
+
+const compositionError = computed(() =>
+  (attemptedSave.value || touchedFields.composition) && !props.form.composition.trim()
+    ? t('scripts.editor.compositionRequired')
+    : '',
+)
+
 const handleSave = () => {
-  if (!props.canSave || props.saving || props.isReadOnlyLocked) return
+  if (props.saving || props.isReadOnlyLocked) return
+  attemptedSave.value = true
+  if (
+    !props.canSave ||
+    props.form.scene_id === null ||
+    !props.form.visual_description.trim() ||
+    !props.form.composition.trim()
+  ) {
+    return
+  }
   emit('save')
 }
 
@@ -192,6 +234,10 @@ defineExpose({
   syncBaseline,
   requestClose,
   handleKeydown,
+  handleSave,
+  sceneError,
+  visualDescriptionError,
+  compositionError,
 })
 </script>
 
@@ -264,7 +310,7 @@ defineExpose({
             />
           </div>
 
-          <el-form-item :label="t('scripts.bindings.scene')" required>
+          <el-form-item :label="t('scripts.bindings.scene')" required :error="sceneError">
             <el-select
               v-model="sceneIdModel"
               filterable
@@ -272,6 +318,8 @@ defineExpose({
               :disabled="isReadOnlyLocked"
               :placeholder="t('scripts.bindings.selectScene')"
               class="script-editor-drawer__full"
+              @blur="touchedFields.scene_id = true"
+              @change="touchedFields.scene_id = true"
             >
               <el-option
                 v-for="sceneItem in scenes"
@@ -360,23 +408,34 @@ defineExpose({
             show-icon
           />
 
-          <el-form-item :label="t('scripts.fields.visualDescription')" required>
+          <el-form-item
+            :label="t('scripts.fields.visualDescription')"
+            required
+            :error="visualDescriptionError"
+          >
             <el-input
               v-model="visualDescriptionModel"
               type="textarea"
               :rows="5"
               :disabled="isReadOnlyLocked"
               :placeholder="t('scripts.editor.visualDescriptionPlaceholder')"
+              @blur="touchedFields.visual_description = true"
             />
             <ScriptReviewAnnotationBlock :annotations="annotationsForField('visual_description')" />
           </el-form-item>
 
-          <el-form-item :label="t('scripts.fields.composition')" required>
+          <el-form-item
+            :label="t('scripts.fields.composition')"
+            required
+            :error="compositionError"
+          >
             <el-input
               v-model="compositionModel"
               type="textarea"
               :rows="3"
               :disabled="isReadOnlyLocked"
+              :placeholder="t('scripts.editor.compositionPlaceholder')"
+              @blur="touchedFields.composition = true"
             />
             <ScriptReviewAnnotationBlock :annotations="annotationsForField('composition')" />
           </el-form-item>
@@ -416,7 +475,7 @@ defineExpose({
           <el-button
             type="primary"
             :loading="saving"
-            :disabled="!canSave || saving || isReadOnlyLocked"
+            :disabled="saving || isReadOnlyLocked"
             @click="handleSave"
           >
             {{ t('projects.save') }}

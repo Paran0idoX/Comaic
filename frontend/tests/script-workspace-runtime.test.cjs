@@ -46,6 +46,7 @@ const harness = (options = {}) => {
   const written = []
   const reviewed = []
   const cleared = []
+  const approvedManual = []
   const savedPages = []
   const createdScripts = []
   const updatedScripts = []
@@ -309,6 +310,7 @@ const harness = (options = {}) => {
     listScriptCharacters: async (scriptId) => charactersByScript.get(scriptId) ?? [],
     writeScriptPages: async (scriptId, payload) => {
       written.push({ scriptId, payload })
+      if (options.writeError) throw options.writeError
       const script = scripts.find((item) => item.id === scriptId)
       const job = makeJob({
         kind: 'script_writing',
@@ -317,7 +319,11 @@ const harness = (options = {}) => {
         status: 'running',
       })
       jobList.push(job)
-      return { job: { ...job }, script: { ...script } }
+      return {
+        job: { ...job },
+        script: { ...script },
+        skipped_manual_page_nos: options.skippedManualPageNos ?? [],
+      }
     },
     reviewScriptPages: async (scriptId, payload) => {
       reviewed.push({ scriptId, payload })
@@ -357,6 +363,10 @@ const harness = (options = {}) => {
     clearPageScript: async (pageId) => {
       cleared.push(pageId)
       return makePage(11, pageId, { summary: null, status: 'pending', script_source: 'generated' })
+    },
+    approvePageScriptManual: async (pageId) => {
+      approvedManual.push(pageId)
+      return makePage(11, pageId, { script_source: 'manual', script_review_status: 'passed' })
     },
   }
 
@@ -534,6 +544,7 @@ const harness = (options = {}) => {
     pushes,
     confirm,
     cleared,
+    approvedManual,
     savedPages,
     notifications,
     eventSources,
@@ -891,6 +902,73 @@ test('切项目隔离过期请求与清空确认，删除剧本遵守确认弹�
     assert.equal(h.state.selectedScriptId.value, null)
     assert.equal(h.state.scripts.value.length, 0)
     assert.equal(h.state.pages.value.length, 0)
+  } finally {
+    h.close()
+  }
+})
+
+test('暂停任务横幅支持一键继续与关闭，一键重写过期页提示跳过人工页，人工页支持本地校验通过，409 冲突可暂停占用任务', async () => {
+  const h = harness({ skippedManualPageNos: [2] })
+  try {
+    await h.lifecycle.mounted()
+    await h.flush()
+    // 确认规划的剧本自动落 Step 2 并同步 tab=write 到 URL
+    assert.equal(h.state.activeStep.value, 'write')
+    assert.equal(h.route.query.tab, 'write')
+
+    // 1. 筛选状态双向同步 URL
+    h.state.statusFilter.value = 'pending'
+    h.state.searchQuery.value = '雾港'
+    await h.flush()
+    assert.equal(h.route.query.status, 'pending')
+    assert.equal(h.route.query.q, '雾港')
+
+    // 2. 一键重写规划已更新页透传 outdated_only 并提示跳过人工页
+    await h.state.handleWriteOutdated()
+    await h.flush()
+    assert.deepEqual(h.written[0], {
+      scriptId: 11,
+      payload: { outdated_only: true, output_language: null },
+    })
+    assert.ok(h.notifications.some((n) => n.type === 'warning' && n.msg === 'scripts.write.skippedManualNotice'))
+
+    // 3. 任务转为 suspended 时，横幅仍可见并可一键继续或关闭（F9）
+    const activeJob = h.jobList[0]
+    const es = h.latestSourceForJob(activeJob.id)
+    activeJob.status = 'suspended'
+    es.emitEvent('done', { ...activeJob, status: 'suspended' }, 2)
+    await h.flush()
+    assert.equal(h.state.activeJobBanner.value?.status, 'suspended')
+    assert.equal(h.state.activeJobBanner.value?.title, 'scripts.write.suspendedBannerTitle')
+
+    h.state.handleDismissBanner()
+    assert.equal(h.state.activeJobBanner.value, null)
+
+    // 4. 人工页本地校验并通过（F28）
+    const manualPage = h.makePage(11, 118, { script_source: 'manual', script_review_status: 'unreviewed' })
+    await h.state.handleApproveManualPage(manualPage)
+    await h.flush()
+    assert.deepEqual(h.approvedManual, [118])
+    assert.ok(h.notifications.some((n) => n.type === 'success' && n.msg === 'scripts.actions.approveManualSuccess'))
+
+    // 5. 409 占用任务错误浮现冲突提示并可一键暂停占用任务
+    const { ApiError } = createSrcLoader().load('api/errors.ts')
+    const conflictError = new ApiError('already active', {
+      code: 'job.already_active',
+      status: 409,
+      payload: {
+        detail: {
+          code: 'job.already_active',
+          params: { active_job_id: 9999, active_job_kind: 'script_writing', active_job_status: 'running' },
+        },
+      },
+    })
+    h.jobList.push(h.makeJob({ id: 9999, status: 'running' }))
+    h.state.handleScriptApiError(conflictError, 'fallback')
+    assert.equal(h.state.blockingJobConflict.value?.jobId, 9999)
+    await h.state.handleSuspendConflictJob()
+    assert.equal(h.suspendedJobs.at(-1), 9999)
+    assert.equal(h.state.blockingJobConflict.value, null)
   } finally {
     h.close()
   }

@@ -63,14 +63,76 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
   assert.equal(scriptUi.parseScriptStep('pages'), 'write')
   assert.equal(scriptUi.parseScriptStep('bad'), 'plan')
 
-  // 筛选解析（含 outdated）
+  // 筛选解析（含 outdated、unreviewed 兼容）与状态匹配/计数（F7）
   assert.equal(scriptUi.parseScriptStatusFilter('failed'), 'failed')
   assert.equal(scriptUi.parseScriptStatusFilter('manual'), 'manual')
   assert.equal(scriptUi.parseScriptStatusFilter('outdated'), 'outdated')
+  assert.equal(scriptUi.parseScriptStatusFilter('unreviewed'), 'pending')
   assert.equal(scriptUi.parseScriptStatusFilter('other'), 'all')
   assert.equal(scriptUi.parsePositiveQueryInt('3'), 3)
   assert.equal(scriptUi.parsePositiveQueryInt('0'), null)
   assert.equal(scriptUi.parsePositiveQueryInt('abc'), null)
+
+  const samplePages = [
+    { script_review_status: 'passed', script_source: 'generated', plan_outdated: false },
+    { script_review_status: 'unreviewed', script_source: 'manual', plan_outdated: true },
+    { script_review_status: 'reviewing', script_source: 'generated', plan_outdated: false },
+    { script_review_status: 'failed', script_source: 'manual', plan_outdated: true },
+  ]
+  assert.equal(scriptUi.matchesScriptPageStatusFilter(samplePages[1], 'pending'), true)
+  assert.equal(scriptUi.matchesScriptPageStatusFilter(samplePages[2], 'pending'), true)
+  assert.equal(scriptUi.matchesScriptPageStatusFilter(samplePages[0], 'pending'), false)
+  assert.deepEqual(scriptUi.countScriptPagesByFilter(samplePages), {
+    all: 4,
+    passed: 1,
+    pending: 2,
+    failed: 1,
+    manual: 2,
+    outdated: 2,
+  })
+
+  // 时间线事件格式化与技术详情（F8）
+  const tFmt = (key, params) => (params ? `${key}:${JSON.stringify(params)}` : key)
+  const reviewEvent = scriptUi.formatScriptTimelineEvent(
+    {
+      seq: 5,
+      kind: 'review',
+      payload: {
+        section_no: 1,
+        page_no: 3,
+        passed: false,
+        review_source: 'llm',
+        summary: '动作链冲突',
+      },
+    },
+    0,
+    tFmt,
+  )
+  assert.equal(reviewEvent.type, 'danger')
+  assert.equal(reviewEvent.title, 'scripts.events.review')
+  assert.match(reviewEvent.content, /P03/)
+  assert.match(reviewEvent.content, /动作链冲突/)
+  assert.match(reviewEvent.rawJson, /"page_no": 3/)
+
+  // 409 占用任务冲突解析
+  const { ApiError } = loader.load('api/errors.ts')
+  const conflictErr = new ApiError('busy', {
+    code: 'job.already_active',
+    status: 409,
+    payload: {
+      detail: {
+        code: 'job.already_active',
+        params: { active_job_id: 88, active_job_kind: 'script_writing', active_job_status: 'running' },
+      },
+    },
+  })
+  assert.deepEqual(scriptUi.extractScriptActiveJobConflict(conflictErr), {
+    jobId: 88,
+    kind: 'script_writing',
+    status: 'running',
+    code: 'job.already_active',
+  })
+  assert.equal(scriptUi.extractScriptActiveJobConflict(new Error('other')), null)
 
   // 去除硬编码对白哨兵 '无'
   assert.equal(scriptUi.normalizeDialogueForEditor(null), '')
@@ -230,6 +292,27 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
   assert.equal(downstream?.status, 'stale')
   assert.equal(downstream?.actionLabel, 'scripts.actions.goRecompile')
   assert.equal(stageStatus.summarizeStageItems(staleItems).allReady, false)
+
+  // 已在 Step 2（write）时，隐藏重复的“进入页面脚本”动作按钮
+  const onStep2Items = scriptUi.buildScriptStageItems({
+    projectId: 1,
+    activeStep: 'write',
+    hasConfirmedOutline: true,
+    outlineVersionNo: 1,
+    hasScript: true,
+    planStatus: 'confirmed',
+    totalPages: 2,
+    passedPages: 1,
+    failedPages: 0,
+    outdatedPages: 1,
+    staleDownstreamPageNos: [],
+    recompileTo: null,
+    onCreateScript: () => {},
+    onGoPlan: () => {},
+    onGoWrite: () => {},
+    t,
+  })
+  assert.equal(onStep2Items.find((item) => item.key === 'write')?.actionLabel, undefined)
 })
 
 test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 blocked 批注映射', async () => {
@@ -345,6 +428,303 @@ test('ScriptPageEditorDrawer 接入 useUnsavedGuard、Ctrl/Cmd+S 与字段级 bl
     const allowedClose = await state.requestClose()
     assert.equal(allowedClose, true)
     assert.deepEqual(emitted.at(-1), ['update:visible', false])
+
+    // 空必填字段点击保存时给出内联必填提示且不派发 save
+    props.visible = true
+    form.scene_id = null
+    form.visual_description = ''
+    form.composition = ''
+    const beforeSaveCount = emitted.filter(([e]) => e === 'save').length
+    state.handleSave()
+    assert.equal(emitted.filter(([e]) => e === 'save').length, beforeSaveCount)
+    assert.equal(state.sceneError.value, 'scripts.bindings.sceneRequired')
+    assert.equal(state.visualDescriptionError.value, 'scripts.editor.visualDescriptionRequired')
+    assert.equal(state.compositionError.value, 'scripts.editor.compositionRequired')
+  } finally {
+    scope.stop()
+  }
+})
+
+test('ScriptPlanStep 保留 page_id、允许空情节点保存草稿、等待父保存成功再清脏态并在缩减页数时预览影响', async () => {
+  const loader = createSrcLoader()
+  const scriptUi = loader.load('components/scripts/scriptUi.ts')
+  const pageFolio = loader.load('components/workspace/pageFolio.ts')
+  const previewCalls = []
+  const confirmCalls = []
+  let nextSaveOk = false
+
+  const comp = compileSfcSetup('components/scripts/ScriptPlanStep.vue', {
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: { error() {}, warning() {}, success() {}, info() {} },
+      ElMessageBox: {
+        confirm: async (msg, title) => {
+          confirmCalls.push({ msg, title })
+        },
+      },
+    },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/scripts': {
+      previewScriptPlanImpact: async (scriptId, payload) => {
+        previewCalls.push({ scriptId, payload })
+        return {
+          deleted_pages: [
+            { page_id: 902, page_no: 2, has_script: true, image_count: 3, has_selected_image: true },
+          ],
+          outdated_page_nos: [1],
+          stale_spec_page_nos: [],
+          dropped_character_bindings: [],
+        }
+      },
+    },
+    '@/components/scripts/scriptUi': scriptUi,
+    '@/components/workspace/OutputLanguageSelect.vue': {},
+    '@/components/workspace/PageFolioBadge.vue': {},
+    '@/components/workspace/pageFolio': pageFolio,
+    '@/composables/useUnsavedGuard': {
+      useUnsavedGuard: ({ isDirty }) => ({
+        dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
+        confirmDiscard: async () => true,
+        bypassNextLeave: () => {},
+        dispose: () => {},
+      }),
+    },
+  })
+
+  const props = vue.reactive({
+    script: {
+      id: 101,
+      project_id: 1,
+      title: '测试剧本',
+      total_pages: 2,
+      user_requirement: '',
+      plan_status: 'draft',
+      ready_page_count: 1,
+      updated_at: '2026-10-01T00:00:00Z',
+    },
+    sections: [
+      {
+        id: 201,
+        script_id: 101,
+        section_no: 1,
+        page_start: 1,
+        page_end: 2,
+        title: '第一段',
+        description: '',
+        scenes: [{ id: 301, name: '雾港' }],
+        characters: [],
+        pages: [
+          { id: 901, page_no: 1, planned_scene_id: 301, plan_beat: '开场' },
+          { id: 902, page_no: 2, planned_scene_id: 301, plan_beat: '推进' },
+        ],
+      },
+    ],
+    projectScenes: [{ id: 301, name: '雾港', status: 'approved' }],
+    projectCharacters: [{ id: 11, name: '林夏', status: 'active' }],
+    planningActive: false,
+    savingPlan: false,
+    confirmingPlan: false,
+    unlockingPlan: false,
+    creatingScene: false,
+    llmConfigMissing: false,
+    outputLanguage: null,
+    inheritedLanguage: 'zh',
+  })
+
+  const emittedSaves = []
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (event, ...args) => {
+        if (event === 'save-plan') {
+          emittedSaves.push(args[0])
+          args[1]?.onDone?.(nextSaveOk)
+        }
+      },
+      expose() {},
+    }),
+  )
+
+  try {
+    // 1. 清空 plan_beat 且缩减页数：草稿校验通过（确认校验拦截）
+    state.draftSections.value[0].page_plans[0].plan_beat = ''
+    state.draftSections.value[0].page_plans.pop()
+    state.draftSections.value[0].page_end = 1
+    state.draftTotalPages.value = 1
+    state.planDirty.value = true
+
+    assert.equal(state.draftValidationError.value, null)
+    assert.equal(state.confirmValidationError.value, 'scripts.plan.validation.missingPageBeat')
+
+    // 2. 缩减页数触发 preview-impact；父保存失败时保持 planDirty=true
+    nextSaveOk = false
+    const failedSave = await state.handleSavePlan()
+    assert.equal(failedSave, false)
+    assert.equal(previewCalls.length, 1)
+    assert.equal(confirmCalls.length, 1)
+    assert.equal(emittedSaves[0].sections[0].page_plans[0].page_id, 901)
+    assert.equal(state.planDirty.value, true)
+
+    // 3. 父保存成功时才清除 planDirty
+    nextSaveOk = true
+    const okSave = await state.handleSavePlan()
+    assert.equal(okSave, true)
+    assert.equal(state.planDirty.value, false)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('ScriptWritingStep 修复待审查筛选为 unreviewed、提供人工页保护与本地校验并通过入口', async () => {
+  const loader = createSrcLoader()
+  const scriptUi = loader.load('components/scripts/scriptUi.ts')
+
+  const comp = compileSfcSetup('components/scripts/ScriptWritingStep.vue', {
+    '@element-plus/icons-vue': {},
+    'element-plus': { ElMessageBox: { confirm: async () => {} } },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/components/scripts/scriptUi': scriptUi,
+    '@/components/workspace/OutputLanguageSelect.vue': {},
+    '@/components/workspace/PageFolioBadge.vue': {},
+  })
+
+  const pages = [
+    {
+      id: 1,
+      section_id: 10,
+      page_no: 1,
+      plan_beat: '开场',
+      plan_outdated: false,
+      visual_description: '人工正文',
+      script_source: 'manual',
+      script_review_status: 'unreviewed',
+      script_review_annotations: [],
+    },
+    {
+      id: 2,
+      section_id: 10,
+      page_no: 2,
+      plan_beat: '冲突',
+      plan_outdated: true,
+      visual_description: '异常正文',
+      script_source: 'generated',
+      script_review_status: 'failed',
+      script_review_annotations: [
+        { rule_id: 'single_moment', rule_name: '单一瞬间', reason: '包含先后动作', revision_suggestions: [] },
+      ],
+    },
+  ]
+
+  const props = vue.reactive({
+    script: { id: 101, plan_status: 'confirmed', total_pages: 2 },
+    sections: [{ id: 10, section_no: 1, title: '段一', page_start: 1, page_end: 2 }],
+    pages,
+    writingActive: false,
+    llmConfigMissing: true,
+    outputLanguage: null,
+    timelineCount: 0,
+  })
+
+  const emitted = []
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (e, ...args) => emitted.push([e, ...args]),
+      expose() {},
+    }),
+  )
+
+  try {
+    state.statusFilter.value = 'pending'
+    assert.deepEqual(state.filteredPages.value.map((p) => p.id), [1])
+    assert.equal(state.filterCounts.value.pending, 1)
+    assert.equal(state.filterCounts.value.failed, 1)
+    assert.equal(state.filterCounts.value.outdated, 1)
+    assert.equal(state.isManualProtected(pages[0]), true)
+    assert.equal(state.canApproveManual(pages[0]), true)
+    assert.equal(state.canApproveManual(pages[1]), false)
+    assert.match(state.failedInlineSummary(pages[1]), /包含先后动作/)
+
+    // 人工受保护页不允许触发 AI 重写
+    await state.handleWriteSinglePage(pages[0])
+    assert.equal(emitted.filter(([e]) => e === 'write-page').length, 0)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('ScriptCreateDialog 在已有规划时锁定总页数、格式化大纲版本标签并校验空标题', async () => {
+  const loader = createSrcLoader()
+  const datetimeMod = loader.load('utils/datetime.ts')
+
+  const comp = compileSfcSetup('components/scripts/ScriptCreateDialog.vue', {
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    '@/composables/useUnsavedGuard': {
+      useUnsavedGuard: ({ isDirty }) => ({
+        dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
+        confirmDiscard: async () => false,
+        bypassNextLeave: () => {},
+        dispose: () => {},
+      }),
+    },
+    '@/utils/datetime': datetimeMod,
+  })
+
+  const props = vue.reactive({
+    visible: true,
+    editingScript: {
+      id: 101,
+      title: '第 1 话',
+      total_pages: 10,
+      outline_version_id: 21,
+      user_requirement: '',
+      plan_status: 'draft',
+    },
+    outlineVersions: [
+      {
+        version_id: 21,
+        version_no: 2,
+        source: 'manual',
+        status: 'confirmed',
+        confirmed_at: '2026-10-01T08:00:00Z',
+        created_at: '2026-10-01T07:00:00Z',
+        updated_at: '2026-10-01T08:00:00Z',
+      },
+    ],
+    saving: false,
+  })
+
+  const emitted = []
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (e, ...args) => emitted.push([e, ...args]),
+      expose() {},
+    }),
+  )
+
+  try {
+    assert.equal(state.totalPagesLocked.value, true)
+    const label = state.formatOutlineOptionLabel(props.outlineVersions[0])
+    assert.match(label, /^v2 · scripts\.config\.outlineConfirmed · scripts\.config\.outlineSourceManual · /)
+
+    // 空标题提交给出内联错误且不派发 update
+    state.form.title = '   '
+    state.submit()
+    assert.equal(state.titleError.value, 'scripts.dialog.titleRequired')
+    assert.equal(emitted.filter(([e]) => e === 'update').length, 0)
+
+    // 脏态关闭被 useUnsavedGuard 拦截
+    assert.equal(state.isDirty.value, true)
+    assert.equal(await state.requestClose(), false)
+
+    // 有效标题保存时，锁定状态下不提交 total_pages
+    state.form.title = '第 1 话修订'
+    state.submit()
+    const updateCall = emitted.find(([e]) => e === 'update')
+    assert.ok(updateCall)
+    assert.equal('total_pages' in updateCall[2], false)
   } finally {
     scope.stop()
   }
@@ -601,6 +981,13 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
         clearedPageIds.push(pageId)
         return { ...page1, id: pageId, summary: null }
       },
+      approvePageScriptManual: async (pageId) => ({
+        ...page2,
+        id: pageId,
+        script_review_status: 'passed',
+        script_review_error: null,
+        script_review_annotations: [],
+      }),
     },
     '@/api/settings': {
       listLLMConfigs: async () => ({
@@ -721,12 +1108,32 @@ test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、
     assert.equal(content.includes('script-sidebar'), false, `${rel} must not keep permanent sidebar`)
     assert.equal(emojiRe.test(content), false, `${rel} must not contain system emojis`)
     assert.equal(legacyVarRe.test(content), false, `${rel} must not use legacy CSS variables`)
+    assert.equal(
+      /<RouterLink[\s\S]{0,160}<el-button/m.test(content),
+      false,
+      `${rel} must not nest el-button inside RouterLink`,
+    )
   }
 
   const scriptViewSource = fs.readFileSync(path.join(SRC_ROOT, 'views/ScriptWorkspaceView.vue'), 'utf8')
   assert.match(scriptViewSource, /<ScriptPlanStep\b/)
   assert.match(scriptViewSource, /<ScriptWritingStep\b/)
   assert.match(scriptViewSource, /<ScriptCreateDialog\b/)
+  assert.doesNotMatch(scriptViewSource, /<nav[^>]*role="tablist"/)
+  assert.match(scriptViewSource, /role="tablist"/)
+  assert.match(scriptViewSource, /role="tabpanel"/)
+  assert.match(scriptViewSource, /<h2\b/)
+  assert.match(scriptViewSource, /:inherited-language=/)
+
+  const planStepSource = fs.readFileSync(path.join(SRC_ROOT, 'components/scripts/ScriptPlanStep.vue'), 'utf8')
+  assert.match(planStepSource, /current_accessories/)
+  assert.match(planStepSource, /grid-column:\s*1\s*\/\s*-1/)
+  assert.match(planStepSource, /role="alert"/)
+  assert.match(planStepSource, /content-visibility:\s*auto/)
+
+  const writeStepSource = fs.readFileSync(path.join(SRC_ROOT, 'components/scripts/ScriptWritingStep.vue'), 'utf8')
+  assert.match(writeStepSource, /content-visibility:\s*auto/)
+  assert.doesNotMatch(writeStepSource, /:<\s*\/strong>/)
 
   const messagesSrc = fs.readFileSync(path.join(SRC_ROOT, 'i18n/messages.ts'), 'utf8')
   const exportsObj = {}

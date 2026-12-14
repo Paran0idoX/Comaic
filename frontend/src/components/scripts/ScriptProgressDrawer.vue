@@ -13,6 +13,7 @@ export type ScriptTimelineEvent = {
   content: string
   timestamp: string
   type: 'primary' | 'success' | 'warning' | 'danger' | 'info'
+  rawJson?: string
 }
 
 const props = withDefaults(
@@ -117,6 +118,10 @@ const eventCountLabel = computed(() =>
             <div class="script-progress-drawer__item">
               <strong>{{ event.title }}</strong>
               <p class="prose-measure">{{ event.content }}</p>
+              <details v-if="event.rawJson" class="script-progress-drawer__raw">
+                <summary>{{ t('scripts.progress.technicalDetails') }}</summary>
+                <pre class="script-progress-drawer__json"><code>{{ event.rawJson }}</code></pre>
+              </details>
             </div>
           </el-timeline-item>
         </el-timeline>
@@ -216,6 +221,37 @@ const eventCountLabel = computed(() =>
   color: var(--c-ink-secondary);
   font-size: 13px;
   line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.script-progress-drawer__raw {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  font-size: 12px;
+  color: var(--c-ink-muted);
+}
+
+.script-progress-drawer__raw summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--c-ink-secondary);
+}
+
+.script-progress-drawer__json {
+  margin: 6px 0 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 </style>

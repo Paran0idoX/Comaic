@@ -117,6 +117,14 @@ const blockedAnnotations = computed(() =>
         >
           {{ reviewStatusLabel }}
         </el-tag>
+        <el-tag
+          v-if="page?.plan_outdated"
+          size="small"
+          type="warning"
+          effect="plain"
+        >
+          {{ t('scripts.write.planOutdatedBadge') }}
+        </el-tag>
         <span v-if="page?.script_source === 'manual'" class="field-with-info">
           <el-tag size="small" type="info" effect="plain">
             {{ t('scripts.scriptSource.manual') }}
@@ -129,7 +137,25 @@ const blockedAnnotations = computed(() =>
       </div>
     </template>
 
-    <div v-if="page?.visual_description" class="script-detail">
+    <div v-if="page" class="script-detail">
+      <el-alert
+        v-if="page.plan_outdated"
+        type="warning"
+        :title="t('scripts.detail.planOutdatedTitle')"
+        :description="t('scripts.detail.planOutdatedDesc')"
+        :closable="false"
+        show-icon
+      />
+
+      <section v-if="page.plan_beat" class="script-detail__block script-detail__block--plan">
+        <strong>{{ t('scripts.plan.pageBeatLabel') }}</strong>
+        <p class="prose-measure">{{ page.plan_beat }}</p>
+        <span v-if="page.planned_scene_name" class="script-detail__plan-scene">
+          {{ page.planned_scene_name }}
+        </span>
+      </section>
+
+      <template v-if="page.visual_description">
       <section v-if="blockedAnnotations.length > 0" class="script-detail__section">
         <h3 class="script-detail__heading">{{ t('scripts.annotations.sectionTitle') }}</h3>
         <ScriptReviewAnnotationBlock :annotations="blockedAnnotations" />
@@ -239,6 +265,9 @@ const blockedAnnotations = computed(() =>
           <p class="technical-detail">{{ page.character_keys.join(', ') || '-' }}</p>
         </div>
       </details>
+      </template>
+
+      <el-empty v-else :description="t('scripts.pages.noScript')" :image-size="96" />
     </div>
 
     <el-empty v-else :description="t('scripts.pages.noScript')" :image-size="96" />
@@ -315,6 +344,17 @@ const blockedAnnotations = computed(() =>
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+  min-width: 0;
+}
+
+.script-detail__block--plan {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+}
+
+.script-detail__plan-scene {
+  font-size: 12px;
+  color: var(--c-ink-muted);
 }
 
 .script-detail__block strong {
