@@ -496,6 +496,8 @@ defineExpose({
                     <img
                       :src="asset.object_url"
                       :alt="assetOptionLabel(asset)"
+                      width="28"
+                      height="28"
                       loading="lazy"
                       class="spec-editor-refs__option-thumb"
                     />

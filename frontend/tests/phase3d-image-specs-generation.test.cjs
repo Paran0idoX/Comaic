@@ -1314,24 +1314,52 @@ test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建
     assert.equal(state.validSpecPageCount.value, 1)
     assert.equal(state.canHandoffToGeneration.value, true)
 
-    // 3. 启用 LLM 后，勾选 overwriteManual 编译存在人工页时必须弹出列出页码的确认框；取消不提交，确认后提交并立即复位 overwriteManual
+    // 3. 启用 LLM 后，单页重编非人工页必须发送 resume_existing: false 且不误弹人工覆盖确认
     llmActive = true
     await state.loadLlmReadiness()
     assert.equal(state.canCompile.value, true)
-    state.overwriteManual.value = true
+    await state.compileSinglePage(1002)
+    assert.equal(confirmCalls.length, 0)
+    assert.equal(compilePayloads.length, 1)
+    assert.deepEqual(compilePayloads[0].payload.page_ids, [1002])
+    assert.equal(compilePayloads[0].payload.resume_existing, false)
+    assert.equal(compilePayloads[0].payload.overwrite_manual, false)
+
+    // 清除上一轮 pending 编译状态，模拟单页重编人工页（即使未勾 overwriteManual 也应弹出确认并提交 resume_existing: false + overwrite_manual: true）
+    state.specCompilations.value = []
+    state.selectedCompilationId.value = null
     confirmResult = false
     await state.compileSinglePage(1001)
     assert.equal(confirmCalls.length, 1)
     assert.match(confirmCalls[0].message, /P01/)
-    assert.equal(compilePayloads.length, 0)
-    assert.equal(state.overwriteManual.value, true)
+    assert.equal(compilePayloads.length, 1)
 
     confirmResult = true
     await state.compileSinglePage(1001)
     assert.equal(confirmCalls.length, 2)
-    assert.equal(compilePayloads.length, 1)
-    assert.deepEqual(compilePayloads[0].payload.page_ids, [1001])
-    assert.equal(compilePayloads[0].payload.overwrite_manual, true)
+    assert.equal(compilePayloads.length, 2)
+    assert.deepEqual(compilePayloads[1].payload.page_ids, [1001])
+    assert.equal(compilePayloads[1].payload.resume_existing, false)
+    assert.equal(compilePayloads[1].payload.overwrite_manual, true)
+
+    // 整本编译勾选 overwriteManual 时列出人工页码确认，提交 resume_existing: true 后立即复位 overwriteManual
+    state.specCompilations.value = []
+    state.selectedCompilationId.value = null
+    state.overwriteManual.value = true
+    confirmResult = false
+    await state.compile()
+    assert.equal(confirmCalls.length, 3)
+    assert.match(confirmCalls[2].message, /P01/)
+    assert.equal(compilePayloads.length, 2)
+    assert.equal(state.overwriteManual.value, true)
+
+    confirmResult = true
+    await state.compile()
+    assert.equal(confirmCalls.length, 4)
+    assert.equal(compilePayloads.length, 3)
+    assert.equal(compilePayloads[2].payload.page_ids, undefined)
+    assert.equal(compilePayloads[2].payload.resume_existing, true)
+    assert.equal(compilePayloads[2].payload.overwrite_manual, true)
     assert.equal(state.overwriteManual.value, false, '编译提交后必须立即复位 overwriteManual')
 
     // 4. 预设编辑弹窗脏数据拦截与内联必填校验

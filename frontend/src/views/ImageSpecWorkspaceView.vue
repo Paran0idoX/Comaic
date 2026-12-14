@@ -1072,11 +1072,18 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
   }
 }
 
-const compile = async (options: { pageIds?: number[] } = {}) => {
+const compile = async (
+  options: {
+    pageIds?: number[]
+    resumeExisting?: boolean
+    forceOverwriteManual?: boolean
+  } = {},
+) => {
   if (!canCompile.value || selectedTaskId.value === null || selectedProjectId.value === null) return
   const targetPageIds =
     options.pageIds && options.pageIds.length > 0 ? [...new Set(options.pageIds)] : null
-  const shouldOverwriteManual = overwriteManual.value
+  const resumeExisting = options.resumeExisting ?? true
+  const shouldOverwriteManual = options.forceOverwriteManual ?? overwriteManual.value
   if (shouldOverwriteManual) {
     const targetIdSet = targetPageIds ? new Set(targetPageIds) : null
     const manualPageNos = [
@@ -1120,7 +1127,7 @@ const compile = async (options: { pageIds?: number[] } = {}) => {
       shot_planner_preset_id: shotPresetId.value,
       ...(promptLanguage.value ? { output_language: promptLanguage.value } : {}),
       concurrency: concurrency.value,
-      resume_existing: true,
+      resume_existing: resumeExisting,
       overwrite_manual: shouldOverwriteManual,
       ...(targetPageIds ? { page_ids: targetPageIds } : {}),
     })
@@ -1184,10 +1191,20 @@ const recompileStalePages = async () => {
   await compile()
 }
 
-/** 按页触发单页重编，底层传递 page_ids=[pageId]。 */
+/** 按页触发单页重编：显式关闭 resume_existing 以避免复用当前页旧规格；若本页为人工版本则弹窗确认后覆盖。 */
 const compileSinglePage = async (pageId: number | null) => {
   if (pageId === null) return
-  await compile({ pageIds: [pageId] })
+  const hasManualSpec = specs.value.some(
+    (spec) =>
+      spec.page_id === pageId &&
+      spec.prompt_type === selectedPromptType.value &&
+      spec.source === 'manual',
+  )
+  await compile({
+    pageIds: [pageId],
+    resumeExisting: false,
+    forceOverwriteManual: hasManualSpec || overwriteManual.value,
+  })
 }
 
 const suspendCompile = async () => {
