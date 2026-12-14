@@ -13,7 +13,7 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
+import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import { apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
@@ -57,11 +57,15 @@ import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
+import ProjectSceneDialog, {
+  type ProjectSceneFormPayload,
+} from '@/components/visualSettings/ProjectSceneDialog.vue'
 import {
   createFocusThrottle,
   FOCUS_REFRESH_COOLDOWN_MS,
 } from '@/components/visualSettings/visualSettingsUi'
 import { useTargetJobWatchers } from '@/composables/useJob'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import {
   applyReferenceRunToTask,
   createReferenceGenerationRunState,
@@ -151,6 +155,10 @@ const batchContext = ref<{
   taskUpdates: ReferenceTask[]
 } | null>(null)
 const subjectDialog = ref(false)
+const sceneDialogVisible = ref(false)
+const editingScene = ref<ProjectScene | null>(null)
+const subjectInitialSnapshot = ref('')
+const advancedGeneratePanels = ref<string[]>([])
 const saving = ref(false)
 const promptLoading = ref(false)
 const submitting = ref(false)
@@ -178,10 +186,18 @@ const taskRefreshSequences = new Map<number, number>()
 const focusRefreshThrottle = createFocusThrottle(FOCUS_REFRESH_COOLDOWN_MS)
 
 const subjectForm = reactive({
-  entity_type: 'scene' as 'scene' | 'prop',
+  entity_type: 'prop' as 'scene' | 'prop',
   name: '',
   description: '',
 })
+const snapshotSubjectForm = () =>
+  JSON.stringify({
+    name: subjectForm.name,
+    description: subjectForm.description,
+  })
+const subjectDialogDirty = computed(
+  () => subjectDialog.value && snapshotSubjectForm() !== subjectInitialSnapshot.value,
+)
 const uploadForm = reactive({
   role: 'identity_face' as ReferenceRole,
   outfit_variant_id: null as number | null,
@@ -243,7 +259,6 @@ const owners = computed<ReferenceOwner[]>(() => {
 const selectedOwner = computed(
   () => owners.value.find((owner) => owner.key === selectedOwnerKey.value) ?? null,
 )
-const editingFixedScene = computed(() => subjectForm.entity_type === 'scene')
 const sceneScopeOptions = computed<Array<{ id: number; status: string; label: string }>>(() => [])
 const sceneScopeAvailable = computed(
   () =>
@@ -491,8 +506,64 @@ const recompileSpecsLocation = computed<RouteLocationRaw>(() => ({
 
 const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => ({
   path: '/settings',
-  query: { tab: 'image-tools', return_to: route.fullPath },
+  query: { tab: 'image-tools', section: 'negative-presets', return_to: route.fullPath },
+  hash: '#negative-presets',
 }))
+
+const isRolePromptReady = (role: ReferenceRole) => Boolean((generateForm.prompts[role] || '').trim())
+
+const hasUnsavedGenerateEdits = computed(() => {
+  if (!generateDialog.value) return false
+  if (negativePromptEdited.value) return true
+  if (promptBaseline.value && JSON.stringify(generateForm.prompts) !== promptBaseline.value) {
+    return true
+  }
+  return false
+})
+
+const hasAdvancedGenerateIssue = computed(
+  () =>
+    requiresCanvas.value ||
+    !toolSupportsSize.value ||
+    !sizesValid.value ||
+    !sourceSupported.value ||
+    !selectedSourcesAvailable.value ||
+    !withinCapacity.value,
+)
+
+const editorUnsavedGuard = useUnsavedGuard({
+  isDirty: () => subjectDialogDirty.value || hasUnsavedGenerateEdits.value,
+})
+
+const confirmDiscardEdit = async (dirty: boolean, busy: boolean): Promise<boolean> => {
+  if (busy) return false
+  if (!dirty) return true
+  return editorUnsavedGuard.confirmDiscard()
+}
+
+const handleSubjectDialogBeforeClose = async (done: () => void) => {
+  if (await confirmDiscardEdit(subjectDialogDirty.value, saving.value)) {
+    done()
+  }
+}
+
+const requestCloseSubjectDialog = async () => {
+  if (await confirmDiscardEdit(subjectDialogDirty.value, saving.value)) {
+    subjectDialog.value = false
+  }
+}
+
+const handleGenerateDialogBeforeClose = async (done: () => void) => {
+  if (await confirmDiscardEdit(hasUnsavedGenerateEdits.value, submitting.value)) {
+    done()
+  }
+}
+
+const requestCloseGenerateDialog = async () => {
+  if (await confirmDiscardEdit(hasUnsavedGenerateEdits.value, submitting.value)) {
+    generateDialog.value = false
+  }
+}
 
 const loadNegativePresets = async () => {
   try {
@@ -1070,26 +1141,48 @@ const openSubjectEditor = (edit = false) => {
   editorProjectId.value = props.projectId
   if (category.value === 'scene') {
     const scene = edit
-      ? props.scenes.find((item) => item.id === selectedOwner.value?.sceneId)
+      ? (props.scenes.find((item) => item.id === selectedOwner.value?.sceneId) ?? null)
       : null
+    editingScene.value = scene
     editedSubjectId.value = scene?.id ?? null
-    Object.assign(subjectForm, {
-      entity_type: 'scene',
-      name: scene?.name ?? '',
-      description: scene?.environment_details ?? '',
-    })
-  } else {
-    const prop = edit
-      ? props.propsList.find((item) => item.id === selectedOwner.value?.propId)
-      : null
-    editedSubjectId.value = prop?.id ?? null
-    Object.assign(subjectForm, {
-      entity_type: 'prop',
-      name: prop?.name ?? '',
-      description: prop?.description ?? '',
-    })
+    sceneDialogVisible.value = true
+    return
   }
+  const prop = edit
+    ? props.propsList.find((item) => item.id === selectedOwner.value?.propId)
+    : null
+  editedSubjectId.value = prop?.id ?? null
+  Object.assign(subjectForm, {
+    entity_type: 'prop',
+    name: prop?.name ?? '',
+    description: prop?.description ?? '',
+  })
+  subjectInitialSnapshot.value = snapshotSubjectForm()
   subjectDialog.value = true
+}
+
+const handleSceneDialogSubmit = async (payload: ProjectSceneFormPayload) => {
+  const projectId = editorProjectId.value
+  if (projectId === null || saving.value) return
+  saving.value = true
+  try {
+    const result =
+      editedSubjectId.value === null
+        ? await createProjectScene(projectId, payload)
+        : await updateProjectScene(editedSubjectId.value, payload)
+    sceneDialogVisible.value = false
+    if (projectId === props.projectId) {
+      emit('changed')
+      await refresh()
+      category.value = 'scene'
+      selectOwner(`scene:${result.id}`)
+    }
+    ElMessage.success(t('referenceLibrary.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.save')))
+  } finally {
+    saving.value = false
+  }
 }
 
 const saveSubject = async () => {
@@ -1097,38 +1190,22 @@ const saveSubject = async () => {
   if (projectId === null || !subjectForm.name.trim() || saving.value) return
   saving.value = true
   try {
-    let createdId: number
-    if (subjectForm.entity_type === 'scene') {
-      const result =
-        editedSubjectId.value === null
-          ? await createProjectScene(projectId, {
-              name: subjectForm.name.trim(),
-              environment_details: subjectForm.description,
-            })
-          : await updateProjectScene(editedSubjectId.value, {
-              name: subjectForm.name.trim(),
-              environment_details: subjectForm.description,
-            })
-      createdId = result.id
-    } else {
-      const result =
-        editedSubjectId.value === null
-          ? await createProjectProp(projectId, {
-              name: subjectForm.name.trim(),
-              description: subjectForm.description,
-            })
-          : await updateProjectProp(editedSubjectId.value, {
-              name: subjectForm.name.trim(),
-              description: subjectForm.description,
-            })
-      createdId = result.id
-    }
+    const result =
+      editedSubjectId.value === null
+        ? await createProjectProp(projectId, {
+            name: subjectForm.name.trim(),
+            description: subjectForm.description,
+          })
+        : await updateProjectProp(editedSubjectId.value, {
+            name: subjectForm.name.trim(),
+            description: subjectForm.description,
+          })
     subjectDialog.value = false
     if (projectId === props.projectId) {
       emit('changed')
       await refresh()
-      category.value = subjectForm.entity_type
-      selectOwner(`${subjectForm.entity_type}:${createdId}`)
+      category.value = 'prop'
+      selectOwner(`prop:${result.id}`)
     }
     ElMessage.success(t('referenceLibrary.saved'))
   } catch (error) {
@@ -1369,6 +1446,7 @@ const openGenerator = (role: ReferenceRole) => {
   previewReady.value = false
   negativePromptEdited.value = false
   syncGenerateNegativePromptFromPreset(true)
+  advancedGeneratePanels.value = hasAdvancedGenerateIssue.value ? ['advanced'] : []
   generateDialog.value = true
   void refreshPrompts(false)
 }
@@ -1734,6 +1812,11 @@ watch(generateDialog, (value) => {
     promptLoading.value = false
   }
 })
+watch(hasAdvancedGenerateIssue, (hasIssue) => {
+  if (generateDialog.value && hasIssue && !advancedGeneratePanels.value.includes('advanced')) {
+    advancedGeneratePanels.value = ['advanced']
+  }
+})
 
 const refreshLibrary = async () => {
   // 素材归属与确认状态由父页面加载，用户刷新时同步更新图片列表。
@@ -1813,10 +1896,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="downstream-stale-banner__actions">
-        <el-button type="primary" size="small" plain @click="router.push(recompileSpecsLocation)">
+        <RouterLink :to="recompileSpecsLocation" class="downstream-stale-banner__link">
           <span>{{ t('referenceLibrary.goRecompile') }}</span>
           <el-icon class="btn-trailing-icon" aria-hidden="true"><ArrowRight /></el-icon>
-        </el-button>
+        </RouterLink>
         <el-button link size="small" @click="dismissDownstreamStaleNotice">
           {{ t('referenceLibrary.dismissNotice') }}
         </el-button>
@@ -1834,6 +1917,7 @@ onBeforeUnmount(() => {
     <div class="library-filter-bar">
       <el-segmented
         :model-value="category"
+        :aria-label="t('referenceLibrary.categoriesLabel')"
         :options="
           categories.map((value) => ({
             value,
@@ -1995,6 +2079,7 @@ onBeforeUnmount(() => {
         <h3>{{ t('referenceLibrary.images') }}</h3>
         <el-segmented
           v-model="statusFilter"
+          :aria-label="t('referenceLibrary.statusFilterLabel')"
           :options="['all', 'draft', 'approved'].map((value) => ({ value, label: t(`visualSettings.review.${value}`) }))"
         />
       </div>
@@ -2166,32 +2251,37 @@ onBeforeUnmount(() => {
       @confirm="confirmQuickImage"
     />
 
+    <!-- 统一固定场景创建/编辑弹窗 -->
+    <ProjectSceneDialog
+      v-model="sceneDialogVisible"
+      :scene="editingScene"
+      :saving="saving"
+      @submit="handleSceneDialogSubmit"
+    />
+
+    <!-- 固定道具创建/编辑弹窗 -->
     <el-dialog
       v-model="subjectDialog"
-      :title="t(editedSubjectId === null ? 'referenceLibrary.newSubject' : 'referenceLibrary.editSubject')"
-      width="min(620px, 94vw)"
+      :title="t(editedSubjectId === null ? 'visualSettings.props.addButton' : 'visualSettings.props.editTitle')"
+      width="min(560px, 94vw)"
+      :close-on-click-modal="!saving"
+      :close-on-press-escape="!saving"
+      :show-close="!saving"
+      :before-close="handleSubjectDialogBeforeClose"
     >
-      <el-form label-position="top">
-        <el-form-item :label="t('referenceLibrary.name')" required>
+      <el-form label-position="top" @submit.prevent="saveSubject">
+        <el-form-item :label="t('visualSettings.props.name')" required>
           <el-input v-model="subjectForm.name" />
         </el-form-item>
-        <el-form-item
-          :label="t(editingFixedScene ? 'referenceLibrary.fixedSceneDescription' : 'referenceLibrary.appearance')"
-        >
-          <template v-if="editingFixedScene" #label>
-            <span class="field-with-info">
-              {{ t('referenceLibrary.fixedSceneDescription') }}
-              <InfoTip
-                :content="t('referenceLibrary.fixedSceneHelp')"
-                :label="t('referenceLibrary.fixedSceneDescription')"
-              />
-            </span>
-          </template>
+        <el-form-item :label="t('visualSettings.props.description')">
           <el-input v-model="subjectForm.description" type="textarea" :rows="4" />
         </el-form-item>
+        <button type="submit" class="dialog-hidden-submit" tabindex="-1" aria-hidden="true" />
       </el-form>
       <template #footer>
-        <el-button @click="subjectDialog = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="saving" @click="requestCloseSubjectDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :loading="saving"
@@ -2216,6 +2306,7 @@ onBeforeUnmount(() => {
         </el-form-item>
         <el-form-item
           v-if="editorOwner?.category === 'character' && uploadForm.role !== 'identity_face'"
+          for=""
           :label="t('referenceLibrary.applicability')"
         >
           <template #label>
@@ -2228,6 +2319,7 @@ onBeforeUnmount(() => {
             v-model="uploadForm.outfit_variant_id"
             clearable
             :value-on-clear="null"
+            :aria-label="t('referenceLibrary.applicability')"
             :placeholder="t('referenceLibrary.anyOutfit')"
           >
             <el-option
@@ -2238,7 +2330,7 @@ onBeforeUnmount(() => {
             />
           </el-select>
         </el-form-item>
-        <el-form-item>
+        <el-form-item for="">
           <template #label>
             <span class="field-with-info">
               {{ t('visualSettings.image') }}
@@ -2279,13 +2371,17 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
-    <!-- 单对象参考图生成弹窗：960px 双栏（左栏参数 + 紧凑 W×H，右栏视觉摘要 + 提示词） -->
+    <!-- 单对象参考图生成弹窗：960px 双栏（左栏参数 + 可折叠高级选项，右栏提示词 + 就绪指示） -->
     <el-dialog
       v-model="generateDialog"
       class="reference-generate-dialog"
       :title="t('referenceLibrary.generateTitle', { name: editorOwner?.name || '' })"
       width="min(960px, calc(100vw - 32px))"
       top="24px"
+      :close-on-click-modal="!submitting"
+      :close-on-press-escape="!submitting"
+      :show-close="!submitting"
+      :before-close="handleGenerateDialogBeforeClose"
       destroy-on-close
     >
       <el-form label-position="top" class="gen-dialog-split">
@@ -2313,7 +2409,7 @@ onBeforeUnmount(() => {
             </el-form-item>
           </div>
 
-          <el-form-item :label="t('aiOutputLanguage.label')">
+          <el-form-item for="" :label="t('aiOutputLanguage.label')">
             <template #label>
               <span class="field-with-info">
                 {{ t('aiOutputLanguage.label') }}
@@ -2323,6 +2419,7 @@ onBeforeUnmount(() => {
             <OutputLanguageSelect
               v-model="generateForm.output_language"
               variant="form"
+              :aria-label="t('aiOutputLanguage.label')"
               :disabled="promptLoading || submitting"
               test-id="reference-single-output-language"
               @change="configurationChanged"
@@ -2342,6 +2439,7 @@ onBeforeUnmount(() => {
               editorOwner?.category === 'character' &&
               generateForm.roles.some((role) => role !== 'identity_face')
             "
+            for=""
             :label="t('referenceLibrary.applicability')"
           >
             <template #label>
@@ -2354,6 +2452,7 @@ onBeforeUnmount(() => {
               v-model="generateForm.outfit_variant_id"
               clearable
               :value-on-clear="null"
+              :aria-label="t('referenceLibrary.applicability')"
               :placeholder="t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')"
               @change="configurationChanged"
             >
@@ -2369,173 +2468,185 @@ onBeforeUnmount(() => {
             </p>
           </el-form-item>
 
-          <el-form-item v-if="generateForm.roles.length" :label="t('referenceLibrary.sizeInlineLabel')">
-            <template #label>
-              <span class="field-with-info">
-                {{ t('referenceLibrary.sizeInlineLabel') }}
-                <InfoTip
-                  :content="t('referenceLibrary.sizeHelp')"
-                  :label="t('referenceLibrary.sizeInlineLabel')"
-                />
-              </span>
-            </template>
-            <div class="size-inline-list">
-              <div
-                v-for="role in generateForm.roles"
-                :key="role"
-                class="size-inline-row"
+          <el-collapse v-model="advancedGeneratePanels" class="gen-dialog-advanced">
+            <el-collapse-item name="advanced" :title="t('referenceLibrary.advancedOptionsTitle')">
+              <el-form-item
+                v-if="generateForm.roles.length"
+                for=""
+                :label="t('referenceLibrary.sizeInlineLabel')"
               >
-                <span class="size-inline-row__role">{{ roleLabel(role) }}</span>
-                <div v-if="generateForm.sizes[role]" class="size-inline-row__inputs">
-                  <el-input-number
-                    v-model="generateForm.sizes[role]!.width"
-                    class="tabular size-inline-input"
-                    size="small"
-                    controls-position="right"
-                    :min="256"
-                    :max="2048"
-                    :step="32"
-                    step-strictly
-                    :disabled="!toolSupportsSize"
-                    :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
-                  />
-                  <span class="size-inline-row__sep" aria-hidden="true">×</span>
-                  <el-input-number
-                    v-model="generateForm.sizes[role]!.height"
-                    class="tabular size-inline-input"
-                    size="small"
-                    controls-position="right"
-                    :min="256"
-                    :max="2048"
-                    :step="32"
-                    step-strictly
-                    :disabled="!toolSupportsSize"
-                    :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
-                  />
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('referenceLibrary.sizeInlineLabel') }}
+                    <InfoTip
+                      :content="t('referenceLibrary.sizeHelp')"
+                      :label="t('referenceLibrary.sizeInlineLabel')"
+                    />
+                  </span>
+                </template>
+                <div class="size-inline-list">
+                  <div
+                    v-for="role in generateForm.roles"
+                    :key="role"
+                    class="size-inline-row"
+                  >
+                    <span class="size-inline-row__role">{{ roleLabel(role) }}</span>
+                    <div v-if="generateForm.sizes[role]" class="size-inline-row__inputs">
+                      <el-input-number
+                        v-model="generateForm.sizes[role]!.width"
+                        class="tabular size-inline-input"
+                        size="small"
+                        controls-position="right"
+                        :min="256"
+                        :max="2048"
+                        :step="32"
+                        step-strictly
+                        :disabled="!toolSupportsSize"
+                        :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
+                      />
+                      <span class="size-inline-row__sep" aria-hidden="true">×</span>
+                      <el-input-number
+                        v-model="generateForm.sizes[role]!.height"
+                        class="tabular size-inline-input"
+                        size="small"
+                        controls-position="right"
+                        :min="256"
+                        :max="2048"
+                        :step="32"
+                        step-strictly
+                        :disabled="!toolSupportsSize"
+                        :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
+                      />
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-          </el-form-item>
-          <el-alert
-            v-if="!toolSupportsSize"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.sizeUnsupported')"
-          />
-
-          <el-form-item :label="t('referenceLibrary.inputImages')">
-            <template #label>
-              <span class="field-with-info">
-                {{ t('referenceLibrary.inputImages') }}
-                <InfoTip
-                  :content="t('referenceLibrary.batch.sourcesHelp')"
-                  :label="t('referenceLibrary.inputImages')"
-                />
-              </span>
-            </template>
-            <el-segmented
-              v-model="generateForm.source_mode"
-              :options="['auto', 'none', 'manual'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
-              @change="configurationChanged"
-            />
-            <p
-              v-if="
-                generateForm.source_mode === 'auto' &&
-                editorOwner?.category === 'character' &&
-                ((!toolSupportsImages && autoSource) || !autoSource)
-              "
-              class="help"
-            >
-              {{
-                t(
-                  !toolSupportsImages && autoSource
-                    ? 'referenceLibrary.autoTextFallback'
-                    : 'referenceLibrary.noAutoFace',
-                  { name: editorOwner?.name || '' },
-                )
-              }}
-            </p>
-            <el-select
-              v-if="generateForm.source_mode === 'manual'"
-              v-model="generateForm.source_asset_ids"
-              multiple
-              :placeholder="t('referenceLibrary.selectSources')"
-              @change="configurationChanged"
-            >
-              <el-option
-                v-for="asset in sourceOptions"
-                :key="asset.id"
-                :value="asset.id"
-                :label="assetLabel(asset)"
+              </el-form-item>
+              <el-alert
+                v-if="!toolSupportsSize"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.sizeUnsupported')"
               />
-            </el-select>
-            <div v-if="effectiveSourceIds.length" class="source-images">
-              <template v-for="id in effectiveSourceIds" :key="id">
-                <el-image
-                  v-if="sourcePreview(id)"
-                  :src="sourcePreview(id)!"
-                  :alt="sourcePreviewAlt(id)"
-                  fit="contain"
+
+              <el-form-item for="" :label="t('referenceLibrary.inputImages')">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('referenceLibrary.inputImages') }}
+                    <InfoTip
+                      :content="t('referenceLibrary.batch.sourcesHelp')"
+                      :label="t('referenceLibrary.inputImages')"
+                    />
+                  </span>
+                </template>
+                <el-segmented
+                  v-model="generateForm.source_mode"
+                  :aria-label="t('referenceLibrary.inputImages')"
+                  :options="['auto', 'none', 'manual'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
+                  @change="configurationChanged"
                 />
-                <span v-else class="help tabular">
-                  #{{ id }} · {{ t('visualSettings.assets.noLocalPreview') }}
-                </span>
-              </template>
-            </div>
-          </el-form-item>
+                <p
+                  v-if="
+                    generateForm.source_mode === 'auto' &&
+                    editorOwner?.category === 'character' &&
+                    ((!toolSupportsImages && autoSource) || !autoSource)
+                  "
+                  class="help"
+                >
+                  {{
+                    t(
+                      !toolSupportsImages && autoSource
+                        ? 'referenceLibrary.autoTextFallback'
+                        : 'referenceLibrary.noAutoFace',
+                      { name: editorOwner?.name || '' },
+                    )
+                  }}
+                </p>
+                <el-select
+                  v-if="generateForm.source_mode === 'manual'"
+                  v-model="generateForm.source_asset_ids"
+                  multiple
+                  :aria-label="t('referenceLibrary.selectSources')"
+                  :placeholder="t('referenceLibrary.selectSources')"
+                  @change="configurationChanged"
+                >
+                  <el-option
+                    v-for="asset in sourceOptions"
+                    :key="asset.id"
+                    :value="asset.id"
+                    :label="assetLabel(asset)"
+                  />
+                </el-select>
+                <div v-if="effectiveSourceIds.length" class="source-images">
+                  <template v-for="id in effectiveSourceIds" :key="id">
+                    <el-image
+                      v-if="sourcePreview(id)"
+                      :src="sourcePreview(id)!"
+                      :alt="sourcePreviewAlt(id)"
+                      fit="contain"
+                      lazy
+                    />
+                    <span v-else class="help tabular">
+                      #{{ id }} · {{ t('visualSettings.assets.noLocalPreview') }}
+                    </span>
+                  </template>
+                </div>
+              </el-form-item>
 
-          <el-alert
-            v-if="!sourceSupported"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.unsupportedSources')"
-          />
-          <el-alert
-            v-if="!selectedSourcesAvailable"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.unavailableSources')"
-          />
-
-          <el-form-item v-if="requiresCanvas" :label="t('referenceInputs.canvas')" required>
-            <template #label>
-              <span class="field-with-info">
-                {{ t('referenceInputs.canvas') }}
-                <InfoTip :content="t('referenceLibrary.canvasHelp')" :label="t('referenceInputs.canvas')" />
-              </span>
-            </template>
-            <el-select
-              v-model="generateForm.canvas_asset_id"
-              clearable
-              :value-on-clear="null"
-              :placeholder="t('referenceLibrary.selectCanvas')"
-              @change="configurationChanged"
-            >
-              <el-option
-                v-for="asset in sourceOptions"
-                :key="asset.id"
-                :value="asset.id"
-                :label="assetLabel(asset)"
+              <el-alert
+                v-if="!sourceSupported"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.unsupportedSources')"
               />
-            </el-select>
-          </el-form-item>
-          <el-alert
-            v-if="requiresCanvas && generateForm.canvas_asset_id == null"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.canvasRequired')"
-          />
-          <el-alert
-            v-if="!withinCapacity"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceInputs.capacity', { count: imageCapacity })"
-          />
+              <el-alert
+                v-if="!selectedSourcesAvailable"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.unavailableSources')"
+              />
+
+              <el-form-item v-if="requiresCanvas" for="" :label="t('referenceInputs.canvas')" required>
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('referenceInputs.canvas') }}
+                    <InfoTip :content="t('referenceLibrary.canvasHelp')" :label="t('referenceInputs.canvas')" />
+                  </span>
+                </template>
+                <el-select
+                  v-model="generateForm.canvas_asset_id"
+                  clearable
+                  :value-on-clear="null"
+                  :aria-label="t('referenceInputs.canvas')"
+                  :placeholder="t('referenceLibrary.selectCanvas')"
+                  @change="configurationChanged"
+                >
+                  <el-option
+                    v-for="asset in sourceOptions"
+                    :key="asset.id"
+                    :value="asset.id"
+                    :label="assetLabel(asset)"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-alert
+                v-if="requiresCanvas && generateForm.canvas_asset_id == null"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.canvasRequired')"
+              />
+              <el-alert
+                v-if="!withinCapacity"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceInputs.capacity', { count: imageCapacity })"
+              />
+            </el-collapse-item>
+          </el-collapse>
 
           <el-alert
             class="request-summary tabular"
@@ -2575,7 +2686,21 @@ onBeforeUnmount(() => {
 
           <div v-loading="promptLoading" class="gen-dialog-prompt-tabs">
             <el-tabs>
-              <el-tab-pane v-for="role in generateForm.roles" :key="role" :label="roleLabel(role)">
+              <el-tab-pane v-for="role in generateForm.roles" :key="role" :name="role">
+                <template #label>
+                  <span class="prompt-tab-label">
+                    <span>{{ roleLabel(role) }}</span>
+                    <span
+                      class="prompt-tab-indicator"
+                      :class="isRolePromptReady(role) ? 'is-ready' : 'is-missing'"
+                    >
+                      <span class="prompt-tab-dot" aria-hidden="true" />
+                      <span>
+                        {{ t(isRolePromptReady(role) ? 'referenceLibrary.promptTabReady' : 'referenceLibrary.promptTabMissing') }}
+                      </span>
+                    </span>
+                  </span>
+                </template>
                 <el-form-item :label="t('imageSpecs.positivePrompt')">
                   <el-input
                     :model-value="generateForm.prompts[role] || ''"
@@ -2591,9 +2716,14 @@ onBeforeUnmount(() => {
           <div class="gen-dialog-negative">
             <div class="gen-dialog-negative__header">
               <span>{{ t('negativePresets.runNegativeLabel') }}</span>
-              <router-link :to="settingsNegativePresetsLocation" class="gen-dialog-negative__link">
+              <RouterLink
+                :to="settingsNegativePresetsLocation"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="gen-dialog-negative__link"
+              >
                 {{ t('negativePresets.manageLink') }}
-              </router-link>
+              </RouterLink>
             </div>
             <el-select
               v-if="negativePresets.length > 0"
@@ -2601,6 +2731,7 @@ onBeforeUnmount(() => {
               size="small"
               clearable
               :value-on-clear="null"
+              :aria-label="t('negativePresets.selectPresetPlaceholder')"
               :placeholder="t('negativePresets.selectPresetPlaceholder')"
               @change="handleNegativePresetChange"
             >
@@ -2615,6 +2746,7 @@ onBeforeUnmount(() => {
               v-model="generateForm.negative_prompt"
               type="textarea"
               :rows="3"
+              :aria-label="t('negativePresets.runNegativeLabel')"
               :placeholder="t('negativePresets.runNegativePlaceholder')"
               @input="negativePromptEdited = true"
             />
@@ -2623,7 +2755,9 @@ onBeforeUnmount(() => {
         </div>
       </el-form>
       <template #footer>
-        <el-button @click="generateDialog = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="submitting" @click="requestCloseGenerateDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :class="{ 'ai-gradient-button': canCreate && !submitting }"
@@ -2736,6 +2870,24 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.downstream-stale-banner__link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.downstream-stale-banner__link:hover {
+  border-color: var(--c-accent);
+  background: var(--c-surface);
 }
 
 .btn-trailing-icon {
@@ -3243,6 +3395,50 @@ onBeforeUnmount(() => {
 
 .gen-dialog-prompt-tabs {
   margin-top: 12px;
+}
+
+.gen-dialog-advanced {
+  margin-bottom: 12px;
+}
+
+.prompt-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prompt-tab-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.prompt-tab-indicator.is-ready {
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
+  border: 1px solid var(--c-job-succeeded-border);
+}
+
+.prompt-tab-indicator.is-missing {
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  border: 1px solid var(--c-job-suspended-border);
+}
+
+.prompt-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.dialog-hidden-submit {
+  display: none;
 }
 
 @media (max-width: 1023.98px) {

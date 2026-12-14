@@ -145,6 +145,8 @@ const harness = (query = {}) => {
   const route = vue.reactive({ path: '/visual-settings', query: { project_id: '1', ...query } })
   const lifecycle = {}
   const events = []
+  const confirmations = []
+  let confirmationAllow = true
   const calls = {
     upload: [],
     previews: [],
@@ -221,6 +223,17 @@ const harness = (query = {}) => {
   })
   const jobsStoreMod = srcLoader.load('stores/jobs.ts')
   const useJobMod = srcLoader.load('composables/useJob.ts')
+  const useUnsavedGuardMod = createSrcLoader({
+    'element-plus': {
+      ElMessageBox: {
+        confirm: async (...args) => {
+          confirmations.push(args)
+          if (!confirmationAllow) throw new Error('cancel')
+        },
+      },
+    },
+    'vue-router': { onBeforeRouteLeave: () => {} },
+  }).load('composables/useUnsavedGuard.ts')
   const refRunMod = srcLoader.load('runs/referenceGeneration.ts')
   const visualSettingsUiMod = srcLoader.load('components/visualSettings/visualSettingsUi.ts')
   const datetimeMod = srcLoader.load('utils/datetime.ts')
@@ -352,11 +365,24 @@ const harness = (query = {}) => {
     '@/components/workspace/OutputLanguageSelect.vue': {},
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
+    '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/utils/datetime': datetimeMod,
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
-    'vue-router': { useRoute: () => route, useRouter: () => ({ replace: async (next) => { route.query = { ...next.query } } }) },
-    'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async () => {} } },
+    'vue-router': {
+      RouterLink: {},
+      useRoute: () => route,
+      useRouter: () => ({ replace: async (next) => { route.query = { ...next.query } } }),
+    },
+    'element-plus': {
+      ElMessage: { success() {}, error() {} },
+      ElMessageBox: {
+        confirm: async (...args) => {
+          confirmations.push(args)
+          if (!confirmationAllow) throw new Error('cancel')
+        },
+      },
+    },
     '@element-plus/icons-vue': {},
     '@/api/errors': srcLoader.load('api/errors.ts'),
     '@/api/imageSpecs': {
@@ -386,6 +412,7 @@ const harness = (query = {}) => {
     '@/api/visualSettings': visualApi,
     '@/stores/jobs': jobsStoreMod,
     '@/composables/useJob': useJobMod,
+    '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/runs/referenceGeneration': refRunMod,
     './referenceLibrary': helper.exports,
     './ReferenceBatchGenerator.vue': {},
@@ -409,6 +436,8 @@ const harness = (query = {}) => {
     state,
     calls,
     events,
+    confirmations,
+    setConfirmationAllow(value) { confirmationAllow = value },
     flush,
     api,
     visualApi,
@@ -654,17 +683,27 @@ test('上传编辑器固定原项目、人物、用途与适用服装，切项�
   }
 })
 
-test('参考库内可新建与编辑固定场景(ProjectScene)与固定物品(ProjectProp)并绑定强外键上传', async () => {
+test('参考库内复用 ProjectSceneDialog 新建与编辑固定场景，以及固定物品 CRUD 并绑定强外键上传', async () => {
   const h = harness()
   try {
     await h.flush()
     h.state.selectCategory('scene')
     h.state.openSubjectEditor(false)
-    Object.assign(h.state.subjectForm, { name: '仓库', description: '木墙', negative_constraints: '无霓虹' })
-    await h.state.saveSubject()
+    assert.equal(h.state.sceneDialogVisible.value, true)
+    assert.equal(h.state.editingScene.value, null)
+    await h.state.handleSceneDialogSubmit({
+      name: '仓库',
+      location_type: '室内',
+      environment_details: '木墙',
+      color_palette: '暖棕',
+      landmarks: ['木箱'],
+      spatial_relations: { door: 'east' },
+      camera_presets: [{ lens: 35 }],
+    })
     await h.flush()
     assert.equal(h.calls.scenesCreated[0].payload.name, '仓库')
     assert.equal(h.calls.scenesCreated[0].payload.environment_details, '木墙')
+    assert.deepEqual(h.calls.scenesCreated[0].payload.landmarks, ['木箱'])
     assert.equal(h.state.selectedOwnerKey.value, 'scene:31')
     h.state.openUpload('scene_master')
     h.state.selectedFiles.value = [new File(['fixture'], 'scene.png', { type: 'image/png' })]
@@ -674,7 +713,7 @@ test('参考库内可新建与编辑固定场景(ProjectScene)与固定物品(Pr
 
     h.state.selectCategory('prop')
     h.state.openSubjectEditor(false)
-    Object.assign(h.state.subjectForm, { name: '指南针', description: '黄铜指针', negative_constraints: '无数字屏' })
+    Object.assign(h.state.subjectForm, { name: '指南针', description: '黄铜指针' })
     await h.state.saveSubject()
     await h.flush()
     assert.equal(h.calls.propsCreated[0].payload.name, '指南针')
@@ -684,6 +723,41 @@ test('参考库内可新建与编辑固定场景(ProjectScene)与固定物品(Pr
     await h.state.saveUpload()
     assert.equal(h.calls.upload[1].form.get('prop_id'), '32')
     assert.equal(h.calls.upload[1].form.get('scene_id'), null)
+  } finally {
+    h.close()
+  }
+})
+
+test('单对象生成弹窗默认收起高级选项、遇画布要求自动展开、提供视角就绪判断与未保存关闭确认', async () => {
+  const h = harness()
+  try {
+    await h.flush()
+    h.state.openGenerator('identity_face')
+    await h.flush()
+    assert.deepEqual(h.state.advancedGeneratePanels.value, [])
+    assert.equal(h.state.isRolePromptReady('identity_face'), true)
+    assert.equal(h.state.settingsNegativePresetsLocation.value.hash, '#negative-presets')
+    assert.equal(h.state.settingsNegativePresetsLocation.value.query.section, 'negative-presets')
+
+    // 编辑提示词后关闭弹窗触发确认；取消保持打开，确认后关闭
+    h.state.generateForm.prompts.identity_face = '手改脸部提示词'
+    assert.equal(h.state.hasUnsavedGenerateEdits.value, true)
+    h.setConfirmationAllow(false)
+    let closed = false
+    await h.state.handleGenerateDialogBeforeClose(() => { closed = true })
+    assert.equal(closed, false)
+    assert.equal(h.confirmations.length, 1)
+
+    h.setConfirmationAllow(true)
+    await h.state.handleGenerateDialogBeforeClose(() => { closed = true })
+    assert.equal(closed, true)
+
+    // 需要编辑画布时自动展开高级选项
+    h.props.tools[1].capabilities.reference_images.requires_canvas = true
+    h.state.openGenerator('identity_face')
+    h.state.generateForm.tool_preset_id = 2
+    await h.flush()
+    assert.deepEqual(h.state.advancedGeneratePanels.value, ['advanced'])
   } finally {
     h.close()
   }

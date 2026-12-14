@@ -149,7 +149,7 @@ const harness = (overrides = {}) => {
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
     vue: { ...vue, onMounted: fn => { lifecycle.mounted = fn }, onBeforeUnmount: fn => { lifecycle.unmounted = fn } },
-    'vue-router': { useRoute: () => ({ fullPath: '/visual-settings?tab=references' }) },
+    'vue-router': { RouterLink: {}, useRoute: () => ({ fullPath: '/visual-settings?tab=references' }) },
     '@/components/workspace/InfoTip.vue': {},
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
@@ -176,6 +176,17 @@ const harness = (overrides = {}) => {
         upsertJobs: (jobs) => upsertedJobs.push(...jobs),
       }),
     },
+    '@/composables/useUnsavedGuard': createSrcLoader({
+      'element-plus': {
+        ElMessageBox: {
+          confirm: async (...args) => {
+            confirmation.calls.push(args)
+            if (!confirmation.allow) throw new Error('cancel')
+          },
+        },
+      },
+      'vue-router': { onBeforeRouteLeave: () => {} },
+    }).load('composables/useUnsavedGuard.ts'),
     '@/composables/useJob': {
       useJob: (targetType, _targetId, options) => {
         activeJobHandle = {
@@ -945,5 +956,45 @@ test('订阅流致命错误时解除 preparing 锁并标记未完成项失败，
     assert.equal(h.state.preparing.value, false)
     assert.equal(h.state.rows.value[0].states.identity_face.status, 'failed')
     assert.equal(h.state.rows.value[0].states.identity_face.error, 'stream lost')
+  } finally { h.close() }
+})
+
+test('仅重试失败项只重跑失败视角与失败行，保留同对象与其它对象已手改的提示词，并保护未保存关闭', async () => {
+  const h = harness()
+  try {
+    h.state.form.keys.character = ['character:11']
+    h.state.form.keys.prop = ['prop:22']
+    const original = h.api.previewReferencePrompts
+    h.api.previewReferencePrompts = async (id, request) => {
+      if (request.entity_type === 'prop') throw new Error('prop failed')
+      const result = await original(id, request)
+      delete result.prompts.identity_full_body
+      return result
+    }
+    await h.state.prepare()
+    assert.equal(h.state.progress.value.failed, 2)
+    const [charRow, propRow] = h.state.rows.value
+    charRow.request.prompts.identity_face = '手改保留的脸部提示词'
+    assert.equal(h.state.settingsNegativePresetsLocation.value.hash, '#negative-presets')
+    assert.equal(h.state.settingsNegativePresetsLocation.value.query.section, 'negative-presets')
+
+    // 未保存修改触发关闭拦截，取消不关闭
+    h.confirmation.allow = false
+    let closedByDialog = false
+    await h.state.handleBeforeClose(() => { closedByDialog = true })
+    assert.equal(closedByDialog, false)
+    assert.equal(h.confirmation.calls.length, 1)
+
+    // 仅重试失败项：角色仅请求失败的 identity_full_body，道具请求 prop_reference，已手改的 identity_face 不被覆盖
+    h.api.previewReferencePrompts = original
+    await h.state.retryFailedPrompts()
+    assert.equal(h.promptBatches.length, 2)
+    assert.deepEqual(h.promptBatches[1].items[0].roles, ['identity_full_body'])
+    assert.deepEqual(h.promptBatches[1].items[1].roles, ['prop_reference'])
+    assert.equal(charRow.request.prompts.identity_face, '手改保留的脸部提示词')
+    assert.equal(charRow.states.identity_full_body.status, 'ready')
+    assert.equal(propRow.states.prop_reference.status, 'ready')
+    assert.equal(h.state.progress.value.failed, 0)
+    assert.equal(h.state.ready.value, true)
   } finally { h.close() }
 })

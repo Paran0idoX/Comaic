@@ -47,7 +47,7 @@ export const createFocusThrottle = (
 
 export const splitCommaValues = (value: string): string[] =>
   value
-    .split(',')
+    .split(/[,，、]/)
     .map((item) => item.trim())
     .filter(Boolean)
 
@@ -55,15 +55,29 @@ export const formatArrayText = (values: unknown[]): string =>
   values.map((value) => (typeof value === 'string' ? value : JSON.stringify(value))).join(', ')
 
 export const parseJsonArray = (value: string, errorMessage: string): unknown[] => {
-  const parsed: unknown = JSON.parse(value || '[]')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value || '[]')
+  } catch {
+    throw new Error(errorMessage)
+  }
   if (!Array.isArray(parsed)) throw new Error(errorMessage)
   return parsed
 }
 
-export const parseJsonObject = (value: string, label: string): Record<string, unknown> => {
-  const parsed: unknown = JSON.parse(value || '{}')
+export const parseJsonObject = (
+  value: string,
+  label: string,
+  errorMessage?: string,
+): Record<string, unknown> => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value || '{}')
+  } catch {
+    throw new Error(errorMessage ?? `${label} must be a JSON object`)
+  }
   if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
-    throw new Error(`${label} must be a JSON object`)
+    throw new Error(errorMessage ?? `${label} must be a JSON object`)
   }
   return parsed as Record<string, unknown>
 }

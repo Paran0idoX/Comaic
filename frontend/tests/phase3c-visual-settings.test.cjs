@@ -74,12 +74,14 @@ test('visualSettingsUi 解析单层 2 页签与历史别名、构建 O(1) 服装
   assert.equal(ui.normalizeCharacterVisualType(null), 'stylized_human')
   assert.equal(ui.normalizeCharacterVisualType(''), 'stylized_human')
 
-  // JSON 解析校验
-  assert.deepEqual(ui.splitCommaValues('旧船坞, 铁桥 , '), ['旧船坞', '铁桥'])
+  // JSON 解析与分隔符校验（支持英文逗号、中文逗号与中文顿号）
+  assert.deepEqual(ui.splitCommaValues('旧船坞, 铁桥，灯塔、石桥 , '), ['旧船坞', '铁桥', '灯塔', '石桥'])
   assert.deepEqual(ui.parseJsonObject('{"pier":"south"}', 'spatial_relations'), { pier: 'south' })
   assert.throws(() => ui.parseJsonObject('[]', 'spatial_relations'), /spatial_relations must be a JSON object/)
+  assert.throws(() => ui.parseJsonObject('{broken', 'spatial_relations', '自定义错误'), /自定义错误/)
   assert.deepEqual(ui.parseJsonArray('[{"lens":35}]', 'err'), [{ lens: 35 }])
   assert.throws(() => ui.parseJsonArray('{}', 'camera_presets invalid'), /camera_presets invalid/)
+  assert.throws(() => ui.parseJsonArray('[broken', 'camera_presets invalid'), /camera_presets invalid/)
 
   // O(1) 服装绑定查找表预计算（基于强外键 character_id）
   const outfits = [
@@ -192,6 +194,10 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
   })
   const jobsStoreMod = loader.load('stores/jobs.ts')
   const useJobMod = loader.load('composables/useJob.ts')
+  const useUnsavedGuardMod = createSrcLoader({
+    'element-plus': { ElMessageBox: { confirm: async () => {} } },
+    'vue-router': { onBeforeRouteLeave: () => {} },
+  }).load('composables/useUnsavedGuard.ts')
   const refRunMod = loader.load('runs/referenceGeneration.ts')
   const refLibHelper = loader.load('components/referenceLibrary/referenceLibrary.ts')
   const visualSettingsUiMod = loader.load('components/visualSettings/visualSettingsUi.ts')
@@ -282,6 +288,7 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
     },
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
     'vue-router': {
+      RouterLink: {},
       useRoute: () => route,
       useRouter: () => ({
         replace: async (next) => { route.query = { ...next.query } },
@@ -338,8 +345,10 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/OutputLanguageSelect.vue': {},
+    '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/composables/useJob': useJobMod,
+    '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/runs/referenceGeneration': refRunMod,
     '@/stores/jobs': jobsStoreMod,
     '@/utils/datetime': datetimeMod,
@@ -454,6 +463,10 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
   const visualSettingsUiMod = loader.load('components/visualSettings/visualSettingsUi.ts')
   const refLibHelper = loader.load('components/referenceLibrary/referenceLibrary.ts')
   const workspaceActivityMod = loader.load('utils/workspaceActivity.ts')
+  const useUnsavedGuardMod = createSrcLoader({
+    'element-plus': { ElMessageBox: { confirm: async () => {} } },
+    'vue-router': { onBeforeRouteLeave: () => {} },
+  }).load('composables/useUnsavedGuard.ts')
 
   const script11 = { id: 11, project_id: 1, title: '第 1 话', total_pages: 4, plan_status: 'confirmed' }
   const draftOutfit = {
@@ -507,6 +520,7 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
     vue: { ...vue, onMounted: (fn) => { mountedHook = fn } },
     pinia: { storeToRefs: (store) => store },
     'vue-router': {
+      RouterLink: {},
       useRoute: () => route,
       useRouter: () => ({
         replace: async (next) => { route.query = { ...next.query } },
@@ -549,6 +563,7 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
         return scenesData.find((s) => s.id === id)
       },
       deleteProjectScene: async () => undefined,
+      getSceneUsage: async (id) => ({ id, binding_count: 0, asset_count: 0, scripts: [] }),
       listProjectProps: async () => [...propsData],
       createProjectProp: async (_pid, payload) => {
         createdProps.push(payload)
@@ -565,6 +580,7 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
         return propsData.find((p) => p.id === id)
       },
       deleteProjectProp: async () => undefined,
+      getPropUsage: async (id) => ({ id, asset_count: 0, task_count: 0 }),
       listOutfits: async () => [...outfitsData],
       createOutfit: async (_pid, payload) => ({ ...payload, id: 32, project_id: 1, version: 2, status: 'draft' }),
       setOutfitStatus: async (id, status) => {
@@ -572,6 +588,7 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
         outfitsData.find((o) => o.id === id).status = status
         return { id, status }
       },
+      getOutfitUsage: async (id) => ({ id, status: 'approved', binding_count: 0, bindings: [] }),
       deleteOutfitDraft: async () => ({ id: 31 }),
       assignOutfitVariant: async (scId, outfitId) => {
         savedOutfitBindings.push({ scId, outfitId })
@@ -583,10 +600,13 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
     '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/referenceLibrary/ReferenceLibrary.vue': {},
     '@/components/referenceLibrary/referenceLibrary': refLibHelper,
+    '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
+    '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (a) => activities.push(a) }) },
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
@@ -619,18 +639,33 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
     assert.deepEqual(savedOutfitStatuses, [{ id: 31, status: 'approved' }])
     assert.deepEqual(savedOutfitBindings, [{ scId: 1001, outfitId: 31 }])
 
-    // 3. 固定场景新增与编辑
+    // 3. 固定场景新增与编辑（经统一 ProjectSceneDialog 提交）
     state.openSceneDialog()
-    state.sceneForm.name = '旧船坞'
-    state.sceneForm.location_type = 'outdoor'
-    state.sceneForm.landmarks = '灯塔, 铁桥'
-    await state.submitScene()
+    assert.equal(state.sceneDialogVisible.value, true)
+    assert.equal(state.editingScene.value, null)
+    await state.submitScene({
+      name: '旧船坞',
+      location_type: 'outdoor',
+      environment_details: '',
+      color_palette: '',
+      landmarks: ['灯塔', '铁桥'],
+      spatial_relations: {},
+      camera_presets: [],
+    })
     assert.equal(createdScenes.length, 1)
     assert.deepEqual(createdScenes[0].landmarks, ['灯塔', '铁桥'])
 
     state.openSceneDialog(scenesData[0])
-    state.sceneForm.environment_details = '雨后的石板路'
-    await state.submitScene()
+    assert.equal(state.editingScene.value.id, 201)
+    await state.submitScene({
+      name: scenesData[0].name,
+      location_type: scenesData[0].location_type,
+      environment_details: '雨后的石板路',
+      color_palette: scenesData[0].color_palette,
+      landmarks: scenesData[0].landmarks,
+      spatial_relations: scenesData[0].spatial_relations,
+      camera_presets: scenesData[0].camera_presets,
+    })
     assert.equal(updatedScenes.length, 1)
     assert.equal(updatedScenes[0].id, 201)
 
@@ -686,6 +721,7 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
 test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy CSS、零 toLocaleString、单层 2 页签与无障碍完备', () => {
   const phase3cFiles = [
     'views/VisualSettingsWorkspaceView.vue',
+    'components/visualSettings/ProjectSceneDialog.vue',
     'components/referenceLibrary/ReferenceLibrary.vue',
     'components/referenceLibrary/ReferenceBatchGenerator.vue',
     'components/referenceLibrary/ReferenceQuickPicker.vue',
@@ -715,14 +751,31 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
         false,
         `${rel} must not nest InfoTip inside el-collapse-item #title`,
       )
+      // 所有含 InfoTip 的 el-form-item 必须显式传 for=""，防止 Element Plus 把 button 嵌进 <label for="...">
+      const formItemInfoMatches =
+        tplNoComments.match(/<el-form-item\b(?:"[^"]*"|'[^']*'|[^>"'])*>[\s\S]*?<\/el-form-item>/g) || []
+      for (const block of formItemInfoMatches) {
+        if (block.includes('<InfoTip')) {
+          const openTag = block.match(/^<el-form-item\b(?:"[^"]*"|'[^']*'|[^>"'])*>/)?.[0] || ''
+          assert.ok(
+            /\bfor=""/.test(openTag),
+            `${rel} el-form-item with InfoTip must set for="" to avoid button-in-label: ${openTag}`,
+          )
+        }
+      }
     }
   }
 
-  // VisualSettingsWorkspaceView 特定红线：单层 2 页签（settings 在 references 左侧）
+  // VisualSettingsWorkspaceView 特定红线：单层 2 页签（settings 在 references 左侧）、h2 层级、无障碍与对比度
   const viewSrc = fs.readFileSync(path.join(SRC_ROOT, 'views/VisualSettingsWorkspaceView.vue'), 'utf8')
   const viewTpl = parse(viewSrc).descriptor.template.content
   assert.equal(viewSrc.includes('WorkflowReadiness'), false)
   assert.equal(viewSrc.includes('ai-gradient-button'), false)
+  assert.ok(viewTpl.includes('<StageStatusStrip'))
+  assert.equal(/<h3\b/.test(viewTpl), false, 'VisualSettingsWorkspaceView must use h2 instead of skipping to h3')
+  assert.equal(/<span\s+@click=/.test(viewTpl), false, 'must not use clickable <span>; use semantic <button>')
+  assert.equal(viewTpl.includes('outfits.filter('), false, 'must precompute outfits-by-character map')
+  assert.equal(viewSrc.includes('opacity: 0.7'), false, 'archived items must not reduce contrast with opacity: 0.7')
   assert.equal((viewTpl.match(/<el-tabs\b/g) || []).length, 1, 'must flatten to single-layer el-tabs')
   assert.equal((viewTpl.match(/<el-tab-pane\b/g) || []).length, 2, 'must merge into 2 top-level tabs')
   assert.ok(
@@ -730,7 +783,16 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
     '画面设定（settings）页签须位于参考素材库（references）左侧',
   )
 
-  // ReferenceLibrary 特定红线：每个 el-image 均有 :alt，文件选择框有显式 id/label，960px 双栏拆分
+  // ProjectSceneDialog 特定红线：无硬编码英文 JSON 错误、带表单提交与未保存关闭保护
+  const sceneDlgSrc = fs.readFileSync(
+    path.join(SRC_ROOT, 'components/visualSettings/ProjectSceneDialog.vue'),
+    'utf8',
+  )
+  assert.equal(sceneDlgSrc.includes('camera_presets must be a JSON array'), false)
+  assert.ok(sceneDlgSrc.includes('@submit.prevent='))
+  assert.ok(sceneDlgSrc.includes(':before-close='))
+
+  // ReferenceLibrary 特定红线：每个 el-image 均有 :alt 与 lazy，文件选择框有显式 id/label，960px 双栏拆分，复用 ProjectSceneDialog
   const libSrc = fs.readFileSync(
     path.join(SRC_ROOT, 'components/referenceLibrary/ReferenceLibrary.vue'),
     'utf8',
@@ -740,6 +802,13 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.ok(imageTags.length >= 4)
   for (const tag of imageTags) {
     assert.ok(/\s:?alt=/.test(tag), `el-image missing alt attribute: ${tag}`)
+    assert.ok(/\blazy\b/.test(tag), `el-image missing lazy attribute: ${tag}`)
+  }
+  assert.ok(libTpl.includes('<ProjectSceneDialog'))
+  assert.ok(libTpl.includes('target="_blank"'))
+  assert.ok(libSrc.includes("hash: '#negative-presets'"))
+  for (const linkBlock of libTpl.match(/<RouterLink\b[^>]*>[\s\S]*?<\/RouterLink>/g) || []) {
+    assert.equal(linkBlock.includes('<el-button'), false, `must not nest el-button inside RouterLink: ${linkBlock}`)
   }
   assert.ok(libTpl.includes('type="file"'))
   assert.ok(libTpl.includes(':id="uploadFileInputId"'))
@@ -768,7 +837,11 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.ok(batchSrc.includes('v-if="stage === 0"'))
   assert.ok(batchSrc.includes('v-else-if="stage === 1"'))
   assert.ok(batchSrc.includes('content-visibility: auto'))
-  assert.ok(batchSrc.includes('scroll-padding-top: 84px'))
+  assert.ok(batchSrc.includes('scroll-padding-top: 148px'))
+  assert.equal(batchSrc.includes('--c-danger'), false, 'must replace undefined --c-danger with --c-job-failed-fg')
+  assert.ok(batchSrc.includes('minmax(0, 1.5fr) 120px minmax(0, 1fr)'))
+  assert.ok(batchSrc.includes('retryFailedPrompts'))
+  assert.ok(batchSrc.includes(':before-close='))
   assert.ok(batchSrc.includes('<JobStatusBadge'))
   assert.ok(batchSrc.includes('<JobProgressBar'))
   assert.ok(batchSrc.includes('<JobInlineBanner'))
@@ -815,6 +888,10 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
   })
   const jobsStoreMod = loader.load('stores/jobs.ts')
   const useJobMod = loader.load('composables/useJob.ts')
+  const useUnsavedGuardMod = createSrcLoader({
+    'element-plus': { ElMessageBox: { confirm: async () => {} } },
+    'vue-router': { onBeforeRouteLeave: () => {} },
+  }).load('composables/useUnsavedGuard.ts')
   const refRunMod = loader.load('runs/referenceGeneration.ts')
   const refLibHelper = loader.load('components/referenceLibrary/referenceLibrary.ts')
   const visualSettingsUiMod = loader.load('components/visualSettings/visualSettingsUi.ts')
@@ -883,6 +960,7 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
     vue: { ...vue, onMounted: () => {}, onBeforeUnmount: () => {} },
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
     'vue-router': {
+      RouterLink: {},
       useRoute: () => route,
       useRouter: () => ({ replace: async (next) => { route.query = { ...next.query } }, push: async () => {} }),
     },
@@ -926,8 +1004,10 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/OutputLanguageSelect.vue': {},
+    '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/composables/useJob': useJobMod,
+    '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/runs/referenceGeneration': refRunMod,
     '@/stores/jobs': jobsStoreMod,
     '@/utils/datetime': datetimeMod,
@@ -964,5 +1044,87 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
     jobsStoreMod.useJobsStore().disposeAll()
     global.EventSource = originalEventSource
     global.window = originalWindow
+  }
+})
+
+test('ProjectSceneDialog 统一场景表单支持中英文分隔地标、本地化 JSON 校验与未保存关闭保护', async () => {
+  const loader = createSrcLoader()
+  const visualSettingsUiMod = loader.load('components/visualSettings/visualSettingsUi.ts')
+  const errors = []
+  let confirmAllow = false
+  let confirmCalls = 0
+  const emitted = []
+  const props = vue.reactive({ modelValue: true, scene: null, saving: false })
+
+  const comp = compileSfcSetup('components/visualSettings/ProjectSceneDialog.vue', {
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
+    'element-plus': {
+      ElMessage: { error: (msg) => errors.push(msg), success() {}, warning() {} },
+      ElMessageBox: {
+        confirm: async () => {
+          confirmCalls += 1
+          if (!confirmAllow) throw new Error('cancel')
+        },
+      },
+    },
+    '@/components/workspace/InfoTip.vue': {},
+    '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/composables/useUnsavedGuard': createSrcLoader({
+      'element-plus': {
+        ElMessageBox: {
+          confirm: async () => {
+            confirmCalls += 1
+            if (!confirmAllow) throw new Error('cancel')
+          },
+        },
+      },
+      'vue-router': { onBeforeRouteLeave: () => {} },
+    }).load('composables/useUnsavedGuard.ts'),
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (...args) => emitted.push(args),
+      expose() {},
+    }),
+  )
+
+  try {
+    // 非法 JSON 展开高级区并抛出本地化错误键，禁止提交
+    state.form.name = '废弃车站'
+    state.form.spatial_relations = '{broken'
+    state.handleSubmit()
+    assert.equal(emitted.filter((e) => e[0] === 'submit').length, 0)
+    assert.deepEqual(state.advancedPanels.value, ['advanced'])
+    assert.equal(errors.at(-1), 'visualSettings.errors.spatialRelationsInvalid')
+
+    state.form.spatial_relations = '{"platform":"north"}'
+    state.form.camera_presets = '{"not":"array"}'
+    state.handleSubmit()
+    assert.equal(errors.at(-1), 'visualSettings.errors.cameraPresetsInvalid')
+
+    // 未保存修改触发关闭拦截，取消保留弹窗，确认放行
+    assert.equal(state.isDirty.value, true)
+    let doneCalled = false
+    await state.handleBeforeClose(() => { doneCalled = true })
+    assert.equal(confirmCalls, 1)
+    assert.equal(doneCalled, false)
+
+    confirmAllow = true
+    await state.handleBeforeClose(() => { doneCalled = true })
+    assert.equal(doneCalled, true)
+
+    // 合法 JSON + 混合中英文逗号与顿号地标正常派发 submit
+    state.form.camera_presets = '[{"lens":35}]'
+    state.form.landmarks = '月台, 铁轨，灯塔、石桥'
+    state.handleSubmit()
+    const submitted = emitted.find((e) => e[0] === 'submit')
+    assert.ok(submitted)
+    assert.deepEqual(submitted[1].landmarks, ['月台', '铁轨', '灯塔', '石桥'])
+    assert.deepEqual(submitted[1].spatial_relations, { platform: 'north' })
+    assert.deepEqual(submitted[1].camera_presets, [{ lens: 35 }])
+  } finally {
+    scope.stop()
   }
 })

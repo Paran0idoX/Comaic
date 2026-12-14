@@ -166,6 +166,43 @@ export const setProjectSceneStatus = (
     body: JSON.stringify({ status }),
   })
 
+export type OutfitUsageBinding = {
+  id: number
+  script_id?: number
+  section_no?: number
+  character_id?: number
+  name?: string
+}
+
+export type OutfitUsage = {
+  id: number
+  status: ApprovalStatus
+  binding_count: number
+  bindings: OutfitUsageBinding[]
+}
+
+export type SceneUsageScript = {
+  id: number
+  title: string
+  section_nos: number[]
+}
+
+export type SceneUsage = {
+  id: number
+  binding_count: number
+  asset_count: number
+  scripts: SceneUsageScript[]
+}
+
+export type PropUsage = {
+  id: number
+  asset_count: number
+  task_count: number
+}
+
+export const getSceneUsage = (sceneId: number): Promise<SceneUsage> =>
+  request(`/api/visual-settings/scenes/${sceneId}/usage`)
+
 export const deleteProjectScene = (sceneId: number): Promise<void> =>
   request(`/api/visual-settings/scenes/${sceneId}`, { method: 'DELETE' })
 
@@ -205,6 +242,9 @@ export const setProjectPropStatus = (
     method: 'POST',
     body: JSON.stringify({ status }),
   })
+
+export const getPropUsage = (propId: number): Promise<PropUsage> =>
+  request(`/api/visual-settings/props/${propId}/usage`)
 
 export const deleteProjectProp = (propId: number): Promise<void> =>
   request(`/api/visual-settings/props/${propId}`, { method: 'DELETE' })
@@ -246,14 +286,8 @@ export const setOutfitStatus = (
     body: JSON.stringify({ status }),
   })
 
-export const getOutfitUsage = (
-  outfitId: number,
-): Promise<{
-  id: number
-  status: ApprovalStatus
-  binding_count: number
-  bindings: { id: number; name: string }[]
-}> => request(`/api/visual-settings/outfits/${outfitId}/usage`)
+export const getOutfitUsage = (outfitId: number): Promise<OutfitUsage> =>
+  request(`/api/visual-settings/outfits/${outfitId}/usage`)
 
 export const deleteOutfitDraft = (outfitId: number): Promise<{ id: number }> =>
   request(`/api/visual-settings/outfits/${outfitId}`, { method: 'DELETE' })

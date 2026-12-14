@@ -125,6 +125,21 @@ const harness = (options = {}) => {
   const visualSettingsUiMod = srcLoader.load('components/visualSettings/visualSettingsUi.ts')
   const referenceLibraryMod = srcLoader.load('components/referenceLibrary/referenceLibrary.ts')
   const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
+  const useUnsavedGuardMod = createSrcLoader({
+    'element-plus': {
+      ElMessageBox: {
+        confirm: async (...args) => {
+          confirmations.push(args)
+          await confirmation()
+        },
+      },
+    },
+    'vue-router': { onBeforeRouteLeave: () => {} },
+  }).load('composables/useUnsavedGuard.ts')
+
+  const sceneUsageMap = new Map()
+  const propUsageMap = new Map()
+  const outfitUsageMap = new Map()
 
   const visualApi = {
     listOutfits: async (projectId) => outfits.filter((o) => o.project_id === projectId).map((o) => ({ ...o })),
@@ -151,6 +166,8 @@ const harness = (options = {}) => {
       if (found) found.status = status
       return { ...found }
     },
+    getOutfitUsage: async (outfitId) =>
+      outfitUsageMap.get(outfitId) ?? { id: outfitId, status: 'approved', binding_count: 0, bindings: [] },
     deleteOutfitDraft: async (outfitId) => {
       saved.outfitDeletes.push(outfitId)
       const idx = outfits.findIndex((o) => o.id === outfitId)
@@ -189,6 +206,8 @@ const harness = (options = {}) => {
       if (found) found.status = status
       return { ...found }
     },
+    getSceneUsage: async (sceneId) =>
+      sceneUsageMap.get(sceneId) ?? { id: sceneId, binding_count: 0, asset_count: 0, scripts: [] },
     deleteProjectScene: async (sceneId) => {
       saved.sceneDeletes.push(sceneId)
       const idx = scenes.findIndex((s) => s.id === sceneId)
@@ -213,6 +232,8 @@ const harness = (options = {}) => {
       if (found) found.status = status
       return { ...found }
     },
+    getPropUsage: async (propId) =>
+      propUsageMap.get(propId) ?? { id: propId, asset_count: 0, task_count: 0 },
     deleteProjectProp: async (propId) => {
       saved.propDeletes.push(propId)
       const idx = propsList.findIndex((p) => p.id === propId)
@@ -266,10 +287,13 @@ const harness = (options = {}) => {
     '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/referenceLibrary/ReferenceLibrary.vue': {},
     '@/components/referenceLibrary/referenceLibrary': referenceLibraryMod,
+    '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
+    '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
         selectedProjectId,
@@ -319,6 +343,10 @@ const harness = (options = {}) => {
     saved,
     lifecycle,
     visualApi,
+    errorsMod,
+    sceneUsageMap,
+    propUsageMap,
+    outfitUsageMap,
     flush,
     setConfirmation(fn) { confirmation = fn },
     holdCharacters(projectId) {
@@ -347,9 +375,11 @@ test('空项目与剧本切换正确维护 nextWorkspaceTo、记忆剧本及归�
 
     await h.state.handleSelectScript(11)
     assert.equal(h.lastScriptByProject.get(1), 11)
+    assert.equal(h.route.query.script_id, '11')
     assert.equal(h.state.sectionCharacters.value[0].id, 1100)
 
     await h.state.handleSelectScript(null)
+    assert.equal(h.route.query.script_id, undefined)
     assert.equal(h.state.sectionCharacters.value.length, 0)
     assert.equal(h.state.nextWorkspaceTo.value, null)
 
@@ -486,26 +516,25 @@ test('角色视觉类型与服装复制、新建绑定(apply_to)、草稿审批�
   }
 })
 
-test('固定场景 ProjectScene 创建、JSON 校验拦截、编辑、审批与删除', async () => {
+test('固定场景 ProjectScene 创建、编辑、归档使用量确认、引用删除引导归档与恢复启用', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted()
     await h.flush()
 
-    // 非法 JSON 阻止提交且不关闭弹窗
+    // 创建场景（经统一 ProjectSceneDialog 提交 payload）
     h.state.openSceneDialog()
-    h.state.sceneForm.name = '废弃车站'
-    h.state.sceneForm.spatial_relations = '{broken'
-    await h.state.submitScene()
-    assert.equal(h.saved.scenesCreated.length, 0)
     assert.equal(h.state.sceneDialogVisible.value, true)
-    assert.ok(h.notifications.some((n) => n.type === 'error'))
-
-    // 修正后创建场景
-    h.state.sceneForm.spatial_relations = '{"platform":"north"}'
-    h.state.sceneForm.camera_presets = '[{"lens":50}]'
-    h.state.sceneForm.landmarks = '月台, 铁轨'
-    await h.state.submitScene()
+    assert.equal(h.state.editingScene.value, null)
+    await h.state.submitScene({
+      name: '废弃车站',
+      location_type: '室外',
+      environment_details: '生锈站牌与月台',
+      color_palette: '冷灰',
+      landmarks: ['月台', '铁轨'],
+      spatial_relations: { platform: 'north' },
+      camera_presets: [{ lens: 50 }],
+    })
     await h.flush()
     assert.equal(h.saved.scenesCreated.length, 1)
     assert.deepEqual(h.saved.scenesCreated[0].payload.landmarks, ['月台', '铁轨'])
@@ -515,15 +544,49 @@ test('固定场景 ProjectScene 创建、JSON 校验拦截、编辑、审批与�
     // 编辑已有场景
     const existing = h.state.scenes.value.find((s) => s.id === 201)
     h.state.openSceneDialog(existing)
-    h.state.sceneForm.name = '港口码头（修订）'
-    await h.state.submitScene()
+    assert.equal(h.state.editingScene.value.id, 201)
+    await h.state.submitScene({
+      name: '港口码头（修订）',
+      location_type: existing.location_type,
+      environment_details: existing.environment_details,
+      color_palette: existing.color_palette,
+      landmarks: existing.landmarks,
+      spatial_relations: existing.spatial_relations,
+      camera_presets: existing.camera_presets,
+    })
     assert.equal(h.saved.scenesUpdated.length, 1)
     assert.equal(h.saved.scenesUpdated[0].sceneId, 201)
 
-    // 审批与删除场景
+    // 归档前查 usage 并二次确认；显示已归档开关控制可见性，支持恢复启用
+    h.sceneUsageMap.set(201, {
+      id: 201,
+      binding_count: 2,
+      asset_count: 1,
+      scripts: [{ id: 11, title: '第一话', section_nos: [1, 2] }],
+    })
+    h.setConfirmation(async () => { throw new Error('cancel') })
+    await h.state.handleSceneStatus(existing, 'archived')
+    assert.equal(h.saved.sceneStatuses.length, 0)
+
+    h.setConfirmation(async () => {})
     await h.state.handleSceneStatus(existing, 'archived')
     assert.deepEqual(h.saved.sceneStatuses, [{ sceneId: 201, status: 'archived' }])
+    assert.equal(h.state.visibleScenes.value.some((s) => s.id === 201), false)
+    h.state.showArchivedScenes.value = true
+    assert.equal(h.state.visibleScenes.value.some((s) => s.id === 201), true)
 
+    // 恢复启用
+    await h.state.handleSceneStatus(h.state.scenes.value.find((s) => s.id === 201), 'approved')
+    assert.equal(h.state.scenes.value.find((s) => s.id === 201).status, 'approved')
+
+    // 被剧本引用时删除引导改为归档，不调用 deleteProjectScene
+    h.setConfirmation(async () => {})
+    await h.state.handleDeleteScene(h.state.scenes.value.find((s) => s.id === 201))
+    assert.equal(h.saved.sceneDeletes.length, 0)
+    assert.equal(h.saved.sceneStatuses.at(-1).status, 'archived')
+
+    // 无引用时取消删除不提交，确认删除提交 deleteProjectScene
+    h.sceneUsageMap.set(201, { id: 201, binding_count: 0, asset_count: 0, scripts: [] })
     h.setConfirmation(async () => { throw new Error('cancel') })
     await h.state.handleDeleteScene(existing)
     assert.equal(h.saved.sceneDeletes.length, 0)
@@ -531,6 +594,91 @@ test('固定场景 ProjectScene 创建、JSON 校验拦截、编辑、审批与�
     h.setConfirmation(async () => {})
     await h.state.handleDeleteScene(existing)
     assert.deepEqual(h.saved.sceneDeletes, [201])
+  } finally {
+    h.close()
+  }
+})
+
+test('造型批量确认、归档用量确认与恢复、409 绑定冲突保留输入并可一键仅存草稿、道具 409 引导归档', async () => {
+  const h = harness()
+  try {
+    h.outfits.push(
+      fixtureOutfit(1, { id: 41, status: 'draft', name: '草稿一' }),
+      fixtureOutfit(1, { id: 42, status: 'draft', name: '草稿二' }),
+    )
+    await h.lifecycle.mounted()
+    await h.flush()
+
+    // 阶段状态条正确反映待确认造型草稿
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'outfits').status, 'pending')
+
+    // 一键全部确认可用
+    await h.state.handleApproveAllDraftOutfits()
+    await h.flush()
+    assert.equal(h.state.draftOutfits.value.length, 0)
+    assert.ok(h.saved.outfitStatuses.some((s) => s.outfitId === 41 && s.status === 'approved'))
+    assert.ok(h.saved.outfitStatuses.some((s) => s.outfitId === 42 && s.status === 'approved'))
+
+    // 归档服装前检查 usage 并支持恢复启用与显示已归档开关
+    h.outfitUsageMap.set(41, {
+      id: 41,
+      status: 'approved',
+      binding_count: 1,
+      bindings: [{ id: 1100, script_id: 11, section_no: 1, character_id: 100 }],
+    })
+    const beforeConfirms = h.confirmations.length
+    await h.state.handleArchiveOutfit(41)
+    assert.equal(h.confirmations.length, beforeConfirms + 1)
+    assert.equal(h.state.outfitsByCharacterId.value.get(100).some((o) => o.id === 41), false)
+    h.state.showArchivedOutfits.value = true
+    assert.equal(h.state.outfitsByCharacterId.value.get(100).some((o) => o.id === 41), true)
+    await h.state.handleRestoreOutfit(h.state.outfits.value.find((o) => o.id === 41))
+    assert.equal(h.state.outfits.value.find((o) => o.id === 41).status, 'approved')
+
+    // 绑定目标冲突 (409) 保持弹窗打开并保留输入，提供一键仅存草稿兜底
+    h.state.openCreateOutfit(100, {
+      section_character_id: 1100,
+      script_id: 11,
+      expected_outfit_variant_id: 10,
+    })
+    assert.equal(h.state.outfitApplyContextLabel.value, 'S1 · 角色 100')
+    h.state.outfitForm.name = '冲突兜底风衣'
+    const originalCreate = h.visualApi.createOutfit
+    h.visualApi.createOutfit = async (_pid, payload) => {
+      if (payload.apply_to) {
+        throw new h.errorsMod.ApiError('binding changed', {
+          status: 409,
+          code: 'visual.configuration_binding_changed',
+        })
+      }
+      return originalCreate(_pid, payload)
+    }
+    await h.state.submitOutfit('apply')
+    assert.equal(h.state.outfitDialogVisible.value, true)
+    assert.equal(h.state.outfitForm.name, '冲突兜底风衣')
+    assert.ok(h.state.outfitApplyConflict.value)
+
+    // 一键仅存草稿兜底成功提交且不带 apply_to
+    await h.state.submitOutfit('draft')
+    assert.equal(h.state.outfitDialogVisible.value, false)
+    assert.equal(h.saved.outfits.at(-1).payload.apply_to, undefined)
+    assert.equal(h.saved.outfits.at(-1).payload.name, '冲突兜底风衣')
+
+    // 道具存在引用时删除引导归档，且删除遇到 409 visual.prop_in_use 也引导归档
+    const prop = h.state.propsList.value.find((p) => p.id === 301)
+    h.propUsageMap.set(301, { id: 301, asset_count: 2, task_count: 1 })
+    await h.state.handleDeleteProp(prop)
+    assert.equal(h.saved.propDeletes.length, 0)
+    assert.equal(h.saved.propStatuses.at(-1).status, 'archived')
+
+    // 后端直接返回 409 visual.prop_in_use 时也自动引导归档
+    h.propUsageMap.set(301, { id: 301, asset_count: 0, task_count: 0 })
+    h.visualApi.deleteProjectProp = async () => {
+      throw new h.errorsMod.ApiError('in use', { status: 409, code: 'visual.prop_in_use' })
+    }
+    await h.state.handlePropStatus(h.state.propsList.value.find((p) => p.id === 301), 'approved')
+    await h.state.handleDeleteProp(h.state.propsList.value.find((p) => p.id === 301))
+    assert.equal(h.state.propsList.value.find((p) => p.id === 301).status, 'archived')
   } finally {
     h.close()
   }
