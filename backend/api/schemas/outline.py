@@ -73,6 +73,23 @@ class UpdateProjectCharacterRequest(BaseModel):
     status: EntityLifecycleStatus | None = None
 
 
+class OutlineReferencedScriptItem(BaseModel):
+    id: int
+    title: str
+
+
+class CharacterUsageScriptItem(BaseModel):
+    id: int
+    title: str
+    section_nos: list[int] = Field(default_factory=list)
+
+
+class ProjectCharacterUsageResponse(BaseModel):
+    id: int
+    binding_count: int
+    scripts: list[CharacterUsageScriptItem] = Field(default_factory=list)
+
+
 class OutlineVersionResponse(BaseModel):
     """项目级大纲版本响应体。"""
 
@@ -85,6 +102,7 @@ class OutlineVersionResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     confirmed_at: datetime | None = None
+    referenced_scripts: list[OutlineReferencedScriptItem] = Field(default_factory=list)
 
 
 class CreateOutlineVersionRequest(BaseModel):

@@ -29,6 +29,14 @@ class CompileImageSpecsRequest(BaseModel):
     )
 
 
+class CreateManualImageSpecRequest(BaseModel):
+    """单页从零手动创建 ImageSpec 请求（不依赖 LLM 配置或前置 ShotPlan）。"""
+
+    prompt_type: ImagePromptType
+    positive_prompt: str = Field(min_length=1)
+    reference_asset_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list)
+
+
 class UpdateImageSpecRequest(BaseModel):
     """单页 ImageSpec 人工编辑请求：支持微调正向提示词与自定义参考图顺序。"""
 
@@ -95,3 +103,8 @@ class ImageSpecResponse(BaseModel):
     updated_at: datetime
     spec_stale: bool = False
     stale_reasons: list[ImageSpecStaleReason] = Field(default_factory=list)
+    plan_beat: str | None = None
+    script_scene_name: str | None = None
+    script_visual_description: str | None = None
+    script_composition: str | None = None
+    script_dialogue: str | None = None

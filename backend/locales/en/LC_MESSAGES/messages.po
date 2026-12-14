@@ -605,3 +605,6 @@ msgstr ""
 #~ msgid "image_spec.no_compiled_version"
 #~ msgstr "No compiled ImageSpec version is available to restore."
 
+msgid "visual.prop_in_use"
+msgstr "This prop is referenced by reference assets or generation tasks and cannot be deleted; archive it instead."
+

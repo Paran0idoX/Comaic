@@ -12,7 +12,7 @@ from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.context import JobCancelledError
 from backend.jobs.models import BackgroundJob
-from backend.jobs.repository import JobRepository
+from backend.jobs.repository import JobRepository, active_job_error_params
 from backend.models.comic import (
     ComicImage,
     ComicPage,
@@ -380,13 +380,14 @@ class ImageGenerationService:
             )
 
         job_repo = JobRepository(self.repository.session)
-        if (
-            job_repo.get_active_job(JobTargetType.GENERATION_TASK.value, batch_task.id)
-            is not None
-        ):
+        active_job = job_repo.get_active_job(
+            JobTargetType.GENERATION_TASK.value, batch_task.id
+        )
+        if active_job is not None:
             raise AppError(
                 code="job.already_active",
                 status_code=409,
+                params=active_job_error_params(active_job),
                 debug_message=f"Active job already exists for generation_task:{batch_task.id}",
             )
 
@@ -598,7 +599,11 @@ class ImageGenerationService:
             spec_payload.setdefault("prompt", {})["negative"] = resolved_negative_prompt
             if render_size:
                 if not supports_reference_size(preset):
-                    raise AppError("reference.size_unsupported", status_code=422)
+                    raise AppError(
+                        "reference.size_unsupported",
+                        status_code=422,
+                        params={"tool_preset_id": preset.id},
+                    )
                 spec_payload["render"] = {**(spec_payload.get("render") or {}), **render_size}
             prepared = prepare_renderer_spec(spec_payload, preset, store=self.store)
             if render_size and preset.provider in {
@@ -1420,17 +1425,35 @@ class ImageGenerationService:
         raise ValueError(f"Unsupported image generation provider: {provider.value}")
 
     def _ensure_generation_tool_ready(self, preset: ImageGenerationToolPreset) -> None:
+        tool_params = {"tool_preset_id": preset.id} if preset.id is not None else {}
         if preset.provider == ImageGenerationProvider.COMFYUI:
             if not isinstance(preset.workflow, dict) or not preset.workflow:
-                raise ValueError("Workflow JSON is required for ComfyUI image generation.")
+                raise AppError(
+                    code="image_generation.workflow_json_object_required",
+                    status_code=400,
+                    params=tool_params,
+                    debug_message="Workflow JSON is required for ComfyUI image generation.",
+                )
             # seed 可不绑定；未绑定时编译器会记录降级。
             return
         if preset.provider in {
             ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
             ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
         }:
-            self._required_text(preset.api_base_url, "Image API base URL")
-            self._required_text(preset.model, "Image API model")
+            if not (preset.api_base_url or "").strip():
+                raise AppError(
+                    code="common.required_text",
+                    status_code=400,
+                    params={"field": "Image API base URL", **tool_params},
+                    debug_message="Image API base URL cannot be empty.",
+                )
+            if not (preset.model or "").strip():
+                raise AppError(
+                    code="common.required_text",
+                    status_code=400,
+                    params={"field": "Image API model", **tool_params},
+                    debug_message="Image API model cannot be empty.",
+                )
             return
         raise ValueError(
             f"Unsupported image generation provider: {preset.provider.value}"
@@ -1439,7 +1462,12 @@ class ImageGenerationService:
     def _get_tool_preset(self, preset_id: int) -> ImageGenerationToolPreset:
         preset = self.repository.get_image_generation_tool_preset(preset_id)
         if preset is None:
-            raise ValueError(f"ImageGenerationToolPreset not found: {preset_id}")
+            raise AppError(
+                code="image_generation.workflow_not_found",
+                status_code=404,
+                params={"tool_preset_id": preset_id},
+                debug_message=f"ImageGenerationToolPreset not found: {preset_id}",
+            )
         return preset
 
     def _get_script(self, script_id: int) -> ComicScript:

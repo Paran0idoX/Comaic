@@ -14,9 +14,11 @@ from backend.api.schemas.visual_settings import (
     ProjectPropCreateRequest,
     ProjectPropResponse,
     ProjectPropUpdateRequest,
+    ProjectPropUsageResponse,
     ProjectSceneCreateRequest,
     ProjectSceneResponse,
     ProjectSceneUpdateRequest,
+    ProjectSceneUsageResponse,
     PromoteImageRequest,
     UpdateCharacterVisualTypeRequest,
     VisualAssetResponse,
@@ -232,6 +234,21 @@ def set_scene_status(
     return scene_response(item)
 
 
+@router.get("/scenes/{scene_id}/usage", response_model=ProjectSceneUsageResponse)
+def scene_usage(
+    scene_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectSceneUsageResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        return ProjectSceneUsageResponse.model_validate(
+            service.scene_usage(scene_id=scene_id)
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+
+
 @router.delete("/scenes/{scene_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_scene(
     scene_id: int,
@@ -318,6 +335,21 @@ def set_prop_status(
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return prop_response(item)
+
+
+@router.get("/props/{prop_id}/usage", response_model=ProjectPropUsageResponse)
+def prop_usage(
+    prop_id: int,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ProjectPropUsageResponse:
+    service = VisualSettingsService(VisualSettingsRepository(session))
+    try:
+        return ProjectPropUsageResponse.model_validate(
+            service.prop_usage(prop_id=prop_id)
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
 
 
 @router.delete("/props/{prop_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -476,3 +476,6 @@ msgstr ""
 #~ msgid "image_spec.no_compiled_version"
 #~ msgstr "当前页面没有可恢复的自动编译规格。"
 
+msgid "visual.prop_in_use"
+msgstr "该物品已有参考素材或生成任务引用，无法删除；可改为归档。"
+

@@ -21,6 +21,7 @@ from backend.api.schemas.outline import (
     OutlineSessionResponse,
     OutlineVersionResponse,
     ProjectCharacterResponse,
+    ProjectCharacterUsageResponse,
     ResolveOutlineSessionResponse,
     UpdateOutlineVersionRequest,
     UpdateProjectCharacterRequest,
@@ -313,6 +314,23 @@ def update_project_character(
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return project_character_to_response(character)
+
+
+@router.get(
+    "/characters/{character_id}/usage",
+    response_model=ProjectCharacterUsageResponse,
+)
+def get_project_character_usage(
+    character_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ProjectCharacterUsageResponse:
+    service = OutlineService(ComicRepository(db_session))
+    try:
+        usage = service.get_project_character_usage(character_id=character_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return ProjectCharacterUsageResponse.model_validate(usage)
 
 
 @router.delete("/characters/{character_id}", status_code=status.HTTP_204_NO_CONTENT)

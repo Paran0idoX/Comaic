@@ -16,7 +16,7 @@ from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
 from backend.jobs.models import BackgroundJob
-from backend.jobs.repository import JobRepository
+from backend.jobs.repository import JobRepository, active_job_error_params
 from backend.llm_clients.factory import (
     LLMConfigInput,
     build_llm_config_input,
@@ -379,12 +379,26 @@ class OutlineService:
             values["source"] = EntitySource.MANUAL
         return self.repository.update_project_character(character_id, values=values)
 
+    def get_project_character_usage(self, *, character_id: int) -> dict[str, Any]:
+        character = self.repository.get_project_character(character_id)
+        if character is None:
+            raise AppError("outline.character_not_found", status_code=404)
+        return self.repository.get_project_character_usage(character_id)
+
     def delete_project_character(self, *, character_id: int) -> None:
         character = self.repository.get_project_character(character_id)
         if character is None:
             raise AppError("outline.character_not_found", status_code=404)
-        if self.repository.is_project_character_referenced(character_id):
-            raise AppError("outline.character_in_use", status_code=409)
+        usage = self.repository.get_project_character_usage(character_id)
+        if usage["binding_count"] > 0:
+            raise AppError(
+                "outline.character_in_use",
+                status_code=409,
+                params={
+                    "binding_count": usage["binding_count"],
+                    "script_titles": [item["title"] for item in usage["scripts"]],
+                },
+            )
         self.repository.delete_project_character(character_id)
 
     # ------------------------------------------------------------------
@@ -415,8 +429,13 @@ class OutlineService:
 
         active_key = make_character_extraction_active_key(project_id)
         job_repo = JobRepository(self.repository.session)
-        if job_repo.get_active_job_by_key(active_key) is not None:
-            raise AppError("job.already_active", status_code=409)
+        active_job = job_repo.get_active_job_by_key(active_key)
+        if active_job is not None:
+            raise AppError(
+                "job.already_active",
+                status_code=409,
+                params=active_job_error_params(active_job),
+            )
 
         # 校验 LLM 可用性并冻结非敏感配置 ID 与输出语言。
         get_active_chat_config_snapshot(self.repository, thinking_enabled=False)

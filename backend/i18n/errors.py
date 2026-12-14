@@ -383,6 +383,7 @@ _WORKFLOW_REFACTOR_MESSAGES = {
     "visual.prop_not_found": ("物品条目不存在。", "Project prop not found."),
     "visual.prop_invalid": ("物品名称和标识不能为空且长度需合法。", "Prop name and key must be non-empty and valid."),
     "visual.prop_key_exists": ("该物品标识已存在，请更换其他标识。", "Prop key already exists."),
+    "visual.prop_in_use": ("该物品已有参考素材或生成任务引用，无法删除；可改为归档。", "This prop is referenced by reference assets or generation tasks and cannot be deleted; archive it instead."),
     "image_spec.prompt_invalid": ("正向提示词不能为空。", "Positive prompt cannot be empty."),
     "image_spec.asset_invalid": ("所选参考图必须属于当前项目且已确认。", "Selected reference assets must belong to this project and be approved."),
     "image_spec.no_compiled_version": ("当前页面没有可恢复的自动编译规格。", "No compiled ImageSpec version is available to restore."),
@@ -428,13 +429,15 @@ def translate(message_key: str, locale: str, params: dict[str, Any] | None = Non
 
 
 def error_payload(error: AppError, locale: str) -> dict[str, Any]:
-    """生成统一错误响应；开发模式可附带 debug_message 方便定位。"""
+    """生成统一错误响应；附带结构化参数，开发模式可附带 debug_message 方便定位。"""
 
     message_key = error.message_key or error.code
     payload: dict[str, Any] = {
         "code": error.code,
         "message": translate(message_key, locale, error.params),
     }
+    if error.params:
+        payload["params"] = dict(error.params)
     if get_settings().comaic_debug_errors and error.debug_message:
         payload["debug_message"] = _redact_sensitive_text(error.debug_message)
     return payload

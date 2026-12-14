@@ -13,12 +13,15 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ComicScript,
     OutfitVariant,
     ProjectCharacter,
     ProjectProp,
     ProjectScene,
     ReferenceGenerationRun,
+    ReferenceGenerationTask,
     ReferenceImage,
+    ScriptSection,
     ScriptSectionCharacter,
     VisualAsset,
     script_section_scene_table,
@@ -285,6 +288,68 @@ class VisualSettingsRepository:
             is not None
         )
 
+    def scene_usage(self, scene_id: int) -> dict[str, Any]:
+        """统计固定场景的剧本分段/页面引用数、关联剧本列表与参考素材数。"""
+
+        section_rows = list(
+            self.session.execute(
+                select(
+                    ScriptSection.id,
+                    ComicScript.id,
+                    ComicScript.title,
+                    ScriptSection.section_no,
+                )
+                .join(
+                    script_section_scene_table,
+                    script_section_scene_table.c.section_id == ScriptSection.id,
+                )
+                .join(ComicScript, ScriptSection.script_id == ComicScript.id)
+                .where(script_section_scene_table.c.scene_id == scene_id)
+                .order_by(ComicScript.id, ScriptSection.section_no)
+            )
+        )
+        page_rows = list(
+            self.session.execute(
+                select(
+                    ComicPage.id,
+                    ComicScript.id,
+                    ComicScript.title,
+                    ScriptSection.section_no,
+                )
+                .join(ScriptSection, ComicPage.section_id == ScriptSection.id)
+                .join(ComicScript, ComicPage.script_id == ComicScript.id)
+                .where(
+                    (ComicPage.scene_id == scene_id)
+                    | (ComicPage.planned_scene_id == scene_id)
+                )
+                .order_by(ComicScript.id, ScriptSection.section_no, ComicPage.id)
+            )
+        )
+        scripts_map: dict[int, dict[str, Any]] = {}
+        for _row_id, script_id, script_title, section_no in (*section_rows, *page_rows):
+            entry = scripts_map.setdefault(
+                int(script_id),
+                {"id": int(script_id), "title": script_title, "section_nos": []},
+            )
+            if int(section_no) not in entry["section_nos"]:
+                entry["section_nos"].append(int(section_no))
+        for entry in scripts_map.values():
+            entry["section_nos"].sort()
+        asset_count = int(
+            self.session.scalar(
+                select(func.count(VisualAsset.id)).where(
+                    VisualAsset.scene_id == scene_id
+                )
+            )
+            or 0
+        )
+        return {
+            "id": scene_id,
+            "binding_count": len(section_rows) + len(page_rows),
+            "asset_count": asset_count,
+            "scripts": list(scripts_map.values()),
+        }
+
     def delete_scene(self, scene_id: int, *, commit: bool = True) -> None:
         scene = self.session.get(ProjectScene, scene_id)
         if scene is None:
@@ -352,6 +417,35 @@ class VisualSettingsRepository:
         else:
             self.session.flush()
         return prop
+
+    def prop_usage(self, prop_id: int) -> dict[str, Any]:
+        """统计固定物品关联的参考素材数量与参考图生成任务数量。"""
+
+        asset_count = int(
+            self.session.scalar(
+                select(func.count(VisualAsset.id)).where(
+                    VisualAsset.prop_id == prop_id
+                )
+            )
+            or 0
+        )
+        task_count = int(
+            self.session.scalar(
+                select(func.count(ReferenceGenerationTask.id)).where(
+                    ReferenceGenerationTask.prop_id == prop_id
+                )
+            )
+            or 0
+        )
+        return {
+            "id": prop_id,
+            "asset_count": asset_count,
+            "task_count": task_count,
+        }
+
+    def is_prop_referenced(self, prop_id: int) -> bool:
+        usage = self.prop_usage(prop_id)
+        return usage["asset_count"] > 0 or usage["task_count"] > 0
 
     def delete_prop(self, prop_id: int, *, commit: bool = True) -> None:
         prop = self.session.get(ProjectProp, prop_id)

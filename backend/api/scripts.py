@@ -12,11 +12,13 @@ from backend.api.schemas.script import (
     ConfirmScriptPlanResponse,
     CreateComicScriptRequest,
     GenerateScriptPlanRequest,
+    PreviewScriptPlanImpactResponse,
     ReviewScriptPagesRequest,
     SaveScriptPlanRequest,
     SaveScriptPlanResponse,
     ScriptPageListResponse,
     ScriptPageResponse,
+    ScriptPlanImpactSummary,
     ScriptSceneListResponse,
     ScriptSectionCharacterListResponse,
     ScriptSectionListResponse,
@@ -45,6 +47,25 @@ router = APIRouter(prefix="/api/scripts", tags=["scripts"])
 project_pages_router = APIRouter(prefix="/api/projects", tags=["scripts"])
 
 
+def _script_responses(db_session: Session, scripts: list) -> list[ComicScriptResponse]:
+    stats = ComicRepository(db_session).get_script_summary_stats(
+        [item.id for item in scripts]
+    )
+    return [
+        script_to_response(
+            item,
+            last_output_language=stats[item.id]["last_output_language"],
+            generated_image_count=stats[item.id]["generated_image_count"],
+            selected_image_count=stats[item.id]["selected_image_count"],
+        )
+        for item in scripts
+    ]
+
+
+def _script_response(db_session: Session, script) -> ComicScriptResponse:
+    return _script_responses(db_session, [script])[0]
+
+
 # ------------------------------------------------------------------
 # 剧本容器（ComicScript）CRUD
 # ------------------------------------------------------------------
@@ -67,7 +88,7 @@ def list_project_scripts(
         )
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return [script_to_response(item) for item in scripts]
+    return _script_responses(db_session, scripts)
 
 
 @project_pages_router.post(
@@ -92,7 +113,7 @@ def create_project_script(
         )
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return script_to_response(script)
+    return _script_response(db_session, script)
 
 
 @router.get("/{script_id}", response_model=ComicScriptResponse)
@@ -106,7 +127,7 @@ def get_script(
         script = service.get_script(script_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return script_to_response(script)
+    return _script_response(db_session, script)
 
 
 @router.put("/{script_id}", response_model=ComicScriptResponse)
@@ -127,7 +148,7 @@ def update_script(
         )
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return script_to_response(script)
+    return _script_response(db_session, script)
 
 
 @router.delete("/{script_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -172,12 +193,34 @@ def generate_script_plan(
         )
         result = ComicScriptJobResponse(
             job=job_to_response(job),
-            script=script_to_response(script),
+            script=_script_response(db_session, script),
         )
     except Exception as exc:
         raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
+
+
+@router.post(
+    "/{script_id}/plan/preview-impact",
+    response_model=PreviewScriptPlanImpactResponse,
+)
+def preview_script_plan_impact(
+    script_id: int,
+    request: SaveScriptPlanRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> PreviewScriptPlanImpactResponse:
+    service = ScriptPlanService(ComicRepository(db_session))
+    try:
+        impact = service.preview_plan_impact(
+            script_id=script_id,
+            total_pages=request.total_pages,
+            sections=[item.model_dump() for item in request.sections],
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return PreviewScriptPlanImpactResponse.model_validate(impact)
 
 
 @router.put("/{script_id}/plan", response_model=SaveScriptPlanResponse)
@@ -189,7 +232,7 @@ def save_script_plan(
 ) -> SaveScriptPlanResponse:
     service = ScriptPlanService(ComicRepository(db_session))
     try:
-        script, sections = service.save_manual_plan(
+        script, sections, impact_summary = service.save_manual_plan_with_impact(
             script_id=script_id,
             total_pages=request.total_pages,
             sections=[item.model_dump() for item in request.sections],
@@ -197,8 +240,9 @@ def save_script_plan(
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return SaveScriptPlanResponse(
-        script=script_to_response(script),
+        script=_script_response(db_session, script),
         sections=[section_to_response(sec, include_pages=True) for sec in sections],
+        impact_summary=ScriptPlanImpactSummary.model_validate(impact_summary),
     )
 
 
@@ -214,7 +258,7 @@ def confirm_script_plan(
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return ConfirmScriptPlanResponse(
-        script=script_to_response(script),
+        script=_script_response(db_session, script),
         created_outfits=int(drafts.get("created_outfits", 0)),
         reused_outfits=int(drafts.get("reused_outfits", 0)),
         preserved_outfits=int(drafts.get("preserved_outfits", 0)),
@@ -233,7 +277,7 @@ def unlock_script_plan(
         script = service.unlock_plan(script_id=script_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
-    return script_to_response(script)
+    return _script_response(db_session, script)
 
 
 # ------------------------------------------------------------------
@@ -336,13 +380,17 @@ def write_script_pages(
             section_ids=request.section_ids,
             page_nos=request.page_nos,
             overwrite_passed=request.overwrite_passed,
+            outdated_only=request.outdated_only,
             user_requirement=request.user_requirement,
             output_language=request.output_language,
             ui_locale=locale,
         )
         result = ComicScriptJobResponse(
             job=job_to_response(job),
-            script=script_to_response(script),
+            script=_script_response(db_session, script),
+            skipped_manual_page_nos=list(
+                (job.params or {}).get("skipped_manual_page_nos") or []
+            ),
         )
     except Exception as exc:
         raise http_exception(exc, locale) from exc
@@ -373,7 +421,7 @@ def review_script_pages(
         )
         result = ComicScriptJobResponse(
             job=job_to_response(job),
-            script=script_to_response(script),
+            script=_script_response(db_session, script),
         )
     except Exception as exc:
         raise http_exception(exc, locale) from exc
@@ -415,6 +463,22 @@ def clear_page_script(
     service = ScriptWritingService(ComicRepository(db_session))
     try:
         page = service.clear_page_script(page_id=page_id)
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+    return page_to_response(page)
+
+
+@router.post("/pages/{page_id}/approve-manual", response_model=ScriptPageResponse)
+def approve_manual_page_script(
+    page_id: int,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> ScriptPageResponse:
+    """对单页脚本执行本地结构校验并直接标记审查通过，不依赖 LLM 配置。"""
+
+    service = ScriptWritingService(ComicRepository(db_session))
+    try:
+        page = service.approve_manual_page(page_id=page_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return page_to_response(page)

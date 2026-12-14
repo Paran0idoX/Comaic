@@ -482,7 +482,7 @@ class ComicRepository:
         version.source = source
         if commit:
             self.session.commit()
-            self.session.refresh(version)
+            return self.get_outline_version(version.id)  # type: ignore[return-value]
         else:
             self.session.flush()
         return version
@@ -509,7 +509,7 @@ class ComicRepository:
         version.status = OutlineVersionStatus.ACTIVE
         if commit:
             self.session.commit()
-            self.session.refresh(version)
+            return self.get_outline_version(version.id)  # type: ignore[return-value]
         else:
             self.session.flush()
         return version
@@ -528,12 +528,17 @@ class ComicRepository:
         statement = (
             select(OutlineVersion)
             .where(OutlineVersion.project_id == project_id)
+            .options(selectinload(OutlineVersion.scripts))
             .order_by(OutlineVersion.version_no.desc())
         )
         return list(self.session.scalars(statement))
 
     def get_outline_version(self, outline_version_id: int) -> OutlineVersion | None:
-        return self.session.get(OutlineVersion, outline_version_id)
+        return self.session.scalar(
+            select(OutlineVersion)
+            .where(OutlineVersion.id == outline_version_id)
+            .options(selectinload(OutlineVersion.scripts))
+        )
 
     def get_active_outline_version_for_project(
         self, project_id: int
@@ -544,6 +549,7 @@ class ComicRepository:
                 OutlineVersion.project_id == project_id,
                 OutlineVersion.status == OutlineVersionStatus.ACTIVE,
             )
+            .options(selectinload(OutlineVersion.scripts))
             .order_by(OutlineVersion.version_no.desc(), OutlineVersion.id.desc())
             .limit(1)
         )
@@ -555,8 +561,7 @@ class ComicRepository:
             raise ValueError(f"OutlineVersion not found: {outline_version_id}")
         version.confirmed_at = utc_now()
         self.session.commit()
-        self.session.refresh(version)
-        return version
+        return self.get_outline_version(version.id)  # type: ignore[return-value]
 
     # ------------------------------------------------------------------
     # 项目级角色基准与大纲提取草案
@@ -660,6 +665,56 @@ class ComicRepository:
                 .limit(1)
             )
             is not None
+        )
+
+    def get_project_character_usage(self, character_id: int) -> dict[str, Any]:
+        """统计项目级角色在各剧本分段中的绑定次数及引用剧本列表。"""
+
+        rows = list(
+            self.session.execute(
+                select(
+                    ScriptSectionCharacter.id,
+                    ComicScript.id,
+                    ComicScript.title,
+                    ScriptSection.section_no,
+                )
+                .join(ScriptSection, ScriptSectionCharacter.section_id == ScriptSection.id)
+                .join(ComicScript, ScriptSection.script_id == ComicScript.id)
+                .where(ScriptSectionCharacter.character_id == character_id)
+                .order_by(ComicScript.id, ScriptSection.section_no, ScriptSectionCharacter.id)
+            )
+        )
+        scripts_map: dict[int, dict[str, Any]] = {}
+        for _binding_id, script_id, script_title, section_no in rows:
+            entry = scripts_map.setdefault(
+                int(script_id),
+                {"id": int(script_id), "title": script_title, "section_nos": []},
+            )
+            if int(section_no) not in entry["section_nos"]:
+                entry["section_nos"].append(int(section_no))
+        return {
+            "id": character_id,
+            "binding_count": len(rows),
+            "scripts": list(scripts_map.values()),
+        }
+
+    def list_project_ids_with_pending_character_extraction(
+        self, project_ids: list[int]
+    ) -> set[int]:
+        """批量查询存在 pending 角色提取草案的项目 ID 集合。"""
+
+        if not project_ids:
+            return set()
+        return set(
+            self.session.scalars(
+                select(CharacterExtractionProposal.project_id)
+                .where(
+                    CharacterExtractionProposal.project_id.in_(project_ids),
+                    CharacterExtractionProposal.status
+                    == CharacterExtractionProposalStatus.PENDING,
+                )
+                .distinct()
+            )
         )
 
     def delete_project_character(
@@ -800,6 +855,59 @@ class ComicRepository:
             )
         statement = statement.order_by(ComicScript.created_at.desc(), ComicScript.id.desc())
         return list(self.session.scalars(statement))
+
+    def get_script_summary_stats(
+        self, script_ids: list[int]
+    ) -> dict[int, dict[str, Any]]:
+        """批量聚合剧本的候选图总数、已选终稿页数以及最近一次 AI 输出语言。"""
+
+        stats: dict[int, dict[str, Any]] = {
+            int(sid): {
+                "generated_image_count": 0,
+                "selected_image_count": 0,
+                "last_output_language": None,
+            }
+            for sid in script_ids
+        }
+        if not script_ids:
+            return stats
+        for sid, count in self.session.execute(
+            select(ComicPage.script_id, func.count(ComicImage.id))
+            .join(ComicImage, ComicImage.page_id == ComicPage.id)
+            .where(ComicPage.script_id.in_(script_ids))
+            .group_by(ComicPage.script_id)
+        ):
+            stats[int(sid)]["generated_image_count"] = int(count or 0)
+        for sid, count in self.session.execute(
+            select(ComicPage.script_id, func.count(ComicPage.id))
+            .where(
+                ComicPage.script_id.in_(script_ids),
+                ComicPage.selected_image_id.is_not(None),
+            )
+            .group_by(ComicPage.script_id)
+        ):
+            stats[int(sid)]["selected_image_count"] = int(count or 0)
+        from backend.jobs.models import BackgroundJob
+        from backend.models.enums import JobTargetType
+
+        jobs = list(
+            self.session.scalars(
+                select(BackgroundJob)
+                .where(
+                    BackgroundJob.target_type == JobTargetType.COMIC_SCRIPT.value,
+                    BackgroundJob.target_id.in_(script_ids),
+                )
+                .order_by(BackgroundJob.created_at.desc(), BackgroundJob.id.desc())
+            )
+        )
+        for job in jobs:
+            entry = stats.get(int(job.target_id))
+            if entry is None or entry["last_output_language"] is not None:
+                continue
+            raw_lang = (job.params or {}).get("output_language")
+            if isinstance(raw_lang, str) and raw_lang.strip() in {"zh", "en"}:
+                entry["last_output_language"] = raw_lang.strip()
+        return stats
 
     def update_script(
         self,
@@ -1144,6 +1252,7 @@ class ComicRepository:
         page_id: int,
         status: PageScriptReviewStatus,
         error_message: str | None = None,
+        page_status: ComicPageStatus | None = None,
         commit: bool = True,
     ) -> ComicPage:
         page = self.session.get(ComicPage, page_id)
@@ -1151,6 +1260,34 @@ class ComicRepository:
             raise ValueError(f"ComicPage not found: {page_id}")
         page.script_review_status = status
         page.script_review_error = error_message
+        if page_status is not None:
+            page.status = page_status
+        if commit:
+            self.session.commit()
+            return self.get_page(page.id)  # type: ignore[return-value]
+        self.session.flush()
+        return page
+
+    def approve_page_script_manual(
+        self,
+        *,
+        page_id: int,
+        commit: bool = True,
+    ) -> ComicPage:
+        """单页人工本地校验通过后落库为 PASSED / SCRIPT_READY，并同步分段完成态。"""
+
+        page = self.session.get(ComicPage, page_id)
+        if page is None:
+            raise ValueError(f"ComicPage not found: {page_id}")
+        page.script_review_status = PageScriptReviewStatus.PASSED
+        page.script_review_error = None
+        page.status = ComicPageStatus.SCRIPT_READY
+        self.session.flush()
+        if self.is_section_completed(page.section_id):
+            section = self.session.get(ScriptSection, page.section_id)
+            if section is not None:
+                section.writing_status = ScriptSectionWritingStatus.COMPLETED
+                section.error_code = None
         if commit:
             self.session.commit()
             return self.get_page(page.id)  # type: ignore[return-value]

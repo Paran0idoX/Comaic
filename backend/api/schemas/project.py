@@ -20,6 +20,7 @@ class ProjectResponse(BaseModel):
 
     id: int
     title: str
+    has_pending_character_extraction: bool = False
     created_at: datetime
     updated_at: datetime
 

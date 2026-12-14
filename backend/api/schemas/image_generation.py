@@ -115,6 +115,7 @@ class ImageGenerationPageResponse(BaseModel):
     spec_source: ImageSpecSource | None = None
     spec_stale: bool = False
     spec_warnings: list[dict] = Field(default_factory=list)
+    available_prompt_types: list[ImagePromptType] = Field(default_factory=list)
     completed_candidates: int = 0
     images: list[ComicImageResponse]
     script_visual_description: str | None = None

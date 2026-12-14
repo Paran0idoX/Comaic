@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from backend.agents.shot_planner_agent import ShotPlannerAgent
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.models import BackgroundJob
-from backend.jobs.repository import JobRepository
+from backend.jobs.repository import JobRepository, active_job_error_params
 from backend.llm_clients.factory import (
     LLMConfigInput,
     build_llm_config_input,
@@ -316,10 +316,12 @@ class ImageSpecService:
 
         for attempt in range(5):
             try:
-                if job_repo.get_active_job_by_key(active_key) is not None:
+                active_job = job_repo.get_active_job_by_key(active_key)
+                if active_job is not None:
                     raise AppError(
                         code="job.already_active",
                         status_code=409,
+                        params=active_job_error_params(active_job),
                         debug_message=f"Active image_spec_compile job already exists for script:{script_id}",
                     )
                 self.repository.rollback()
@@ -806,12 +808,15 @@ class ImageSpecService:
         )
         if not specs:
             return []
-        context = self._prepare_context(
-            script_id=script_id,
-            shot_planner_preset_id=None,
-            require_review=False,
-        )
-        current = {item["page_id"]: item for item in self._build_page_contexts(context)}
+        try:
+            context = self._prepare_context(
+                script_id=script_id,
+                shot_planner_preset_id=None,
+                require_review=False,
+            )
+            current = {item["page_id"]: item for item in self._build_page_contexts(context)}
+        except (ValueError, AppError):
+            current = {}
         result = []
         for spec in specs:
             page = pages.get(spec.page_id)
@@ -825,6 +830,173 @@ class ImageSpecService:
             payload.update(spec_stale=bool(reasons), stale_reasons=reasons)
             result.append(payload)
         return result
+
+    def create_manual_image_spec(
+        self,
+        *,
+        page_id: int,
+        prompt_type: ImagePromptType,
+        positive_prompt: str,
+        reference_asset_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """不依赖 LLM 配置或前置 ShotPlan，为单页直接创建 manual ImageSpec 并推进为 SPEC_READY。"""
+
+        page = self.repository.get_page(page_id)
+        if page is None:
+            raise AppError(
+                code="script.page_not_found",
+                status_code=404,
+                debug_message=f"ComicPage not found: {page_id}",
+            )
+        resolved_prompt_type = ImagePromptType(prompt_type)
+        normalized_positive = positive_prompt.strip()
+        if not normalized_positive:
+            raise AppError("image_spec.prompt_invalid", status_code=422)
+
+        deduped_ids = list(
+            dict.fromkeys(int(item) for item in (reference_asset_ids or []))
+        )
+        items: list[dict[str, Any]] = []
+        for order, asset_id in enumerate(deduped_ids, start=1):
+            asset = self.repository.get_asset(asset_id)
+            if (
+                asset is None
+                or asset.project_id != page.project_id
+                or asset.status != ApprovalStatus.APPROVED
+                or asset.stored_object is None
+            ):
+                raise AppError(
+                    "image_spec.asset_invalid",
+                    status_code=422,
+                    params={"asset_id": asset_id},
+                )
+            items.append(self._manual_reference_plan_item(asset, order))
+
+        required_capabilities = ["txt2img"]
+        if items:
+            required_capabilities.append("reference_image")
+        required_capabilities = sorted(set(required_capabilities))
+
+        page_context: dict[str, Any] = {}
+        resolved_context_hash: str | None = None
+        try:
+            context = self._prepare_context(
+                script_id=page.script_id,
+                shot_planner_preset_id=None,
+                page_ids=[page.id],
+                require_review=False,
+            )
+            built = self._build_page_contexts(context)
+            if built:
+                page_context = built[0]
+                resolved_context_hash = canonical_hash(page_context)
+        except (ValueError, AppError):
+            pass
+
+        if resolved_context_hash is None:
+            bound_scene = page.bound_scene or page.planned_scene
+            page_context = {
+                "schema_version": 3,
+                "context_builder_version": self.PAGE_CONTEXT_VERSION,
+                "page_id": page.id,
+                "page_no": page.page_no,
+                "page_script": self._page_payload(page),
+                "characters": [],
+                "scene": {},
+                "scene_conditions": page_scene_conditions(page),
+                "prop_catalog": [],
+                "source_bindings": {
+                    "section_id": page.section_id,
+                    "scene_id": bound_scene.id if bound_scene is not None else None,
+                    "scene_status": (
+                        bound_scene.status.value if bound_scene is not None else None
+                    ),
+                    "characters": [],
+                },
+            }
+            resolved_context_hash = canonical_hash(page_context)
+
+        compiler = compiler_for_prompt_type(resolved_prompt_type)
+        manual_plan_data = {
+            "manual": True,
+            "positive_prompt": normalized_positive,
+        }
+        plan_hash = canonical_hash(
+            {
+                "manual": True,
+                "page_id": page.id,
+                "prompt_type": resolved_prompt_type.value,
+                "context_hash": resolved_context_hash,
+                "positive_prompt": normalized_positive,
+            }
+        )
+        source_hash = canonical_hash(
+            {
+                "manual": True,
+                "context_hash": resolved_context_hash,
+                "plan_hash": plan_hash,
+                "prompt_type": resolved_prompt_type.value,
+            }
+        )
+        spec_data: dict[str, Any] = {
+            "schema_version": 4,
+            "source_hash": source_hash,
+            "prompt_type": resolved_prompt_type.value,
+            "prompt": {"positive": normalized_positive},
+            "manual_edited": True,
+            "subjects": [],
+            "scene": deepcopy(page_context.get("scene") or {}),
+            "shot_plan": manual_plan_data,
+            "reference_plan": {
+                "schema_version": 1,
+                "selector_version": "manual",
+                "items": items,
+                "omitted": [],
+                "fallbacks": [],
+                "warnings": [],
+            },
+            "required_capabilities": required_capabilities,
+            "warnings": [],
+            "compiler": {
+                "key": compiler.compiler_key,
+                "version": compiler.compiler_version,
+            },
+        }
+        shot_plan = self.repository.add_shot_plan(
+            page_id=page.id,
+            prompt_type=resolved_prompt_type,
+            context=page_context,
+            context_hash=resolved_context_hash,
+            planner_preset_id=None,
+            plan=manual_plan_data,
+            plan_hash=plan_hash,
+            planner_model="manual",
+            prompt_version="manual",
+            commit=False,
+        )
+        saved = self.repository.add_image_spec(
+            page_id=page.id,
+            shot_plan_id=shot_plan.id,
+            context_hash=resolved_context_hash,
+            prompt_type=resolved_prompt_type,
+            spec=spec_data,
+            positive_prompt=normalized_positive,
+            required_capabilities=required_capabilities,
+            warnings=[],
+            source_hash=source_hash,
+            spec_hash=canonical_hash(spec_data),
+            compiler_key=compiler.compiler_key,
+            compiler_version=compiler.compiler_version,
+            source=ImageSpecSource.MANUAL,
+            commit=False,
+        )
+        self.repository.mark_pages_spec_ready([page.id], commit=False)
+        self.repository.commit()
+        refreshed_page = self.repository.get_page(page.id) or page
+        refreshed_spec = self.repository.get_image_spec(saved.id) or saved
+        payload = self._spec_payload(refreshed_spec, refreshed_page)
+        payload.update(spec_stale=False, stale_reasons=[])
+        return payload
 
     def update_image_spec(
         self,
@@ -862,7 +1034,11 @@ class ImageSpecService:
                     or asset.status != ApprovalStatus.APPROVED
                     or asset.stored_object is None
                 ):
-                    raise AppError("image_spec.asset_invalid", status_code=422)
+                    raise AppError(
+                        "image_spec.asset_invalid",
+                        status_code=422,
+                        params={"asset_id": asset_id},
+                    )
                 items.append(self._manual_reference_plan_item(asset, order))
             spec_data["reference_plan"] = {
                 "schema_version": 1,
@@ -1610,6 +1786,7 @@ class ImageSpecService:
 
     @staticmethod
     def _spec_payload(spec: ImageSpec, page: ComicPage) -> dict[str, Any]:
+        bound_scene = page.bound_scene or page.planned_scene
         return {
             "id": spec.id,
             "page_id": page.id,
@@ -1628,4 +1805,9 @@ class ImageSpecService:
             "compiler_version": spec.compiler_version,
             "created_at": spec.created_at.isoformat(),
             "updated_at": spec.updated_at.isoformat(),
+            "plan_beat": page.plan_beat or "",
+            "script_scene_name": bound_scene.name if bound_scene is not None else None,
+            "script_visual_description": page.visual_description,
+            "script_composition": page.composition,
+            "script_dialogue": page.dialogue,
         }

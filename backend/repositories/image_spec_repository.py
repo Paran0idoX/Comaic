@@ -49,6 +49,23 @@ class ImageSpecRepository:
             )
         )
 
+    def get_page(self, page_id: int) -> ComicPage | None:
+        return self.session.scalar(
+            select(ComicPage)
+            .where(ComicPage.id == page_id)
+            .options(
+                selectinload(ComicPage.section),
+                selectinload(ComicPage.planned_scene),
+                selectinload(ComicPage.bound_scene),
+                selectinload(ComicPage.visual_characters).selectinload(
+                    ScriptSectionCharacter.character
+                ),
+                selectinload(ComicPage.visual_characters).selectinload(
+                    ScriptSectionCharacter.outfit_variant
+                ),
+            )
+        )
+
     def list_script_pages(self, script_id: int) -> list[ComicPage]:
         statement = (
             select(ComicPage)
@@ -369,7 +386,8 @@ class ImageSpecRepository:
             .where(ImageSpec.id == spec_id)
             .options(
                 selectinload(ImageSpec.shot_plan),
-                selectinload(ImageSpec.page),
+                selectinload(ImageSpec.page).selectinload(ComicPage.bound_scene),
+                selectinload(ImageSpec.page).selectinload(ComicPage.planned_scene),
             )
         )
 

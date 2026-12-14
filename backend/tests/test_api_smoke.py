@@ -24,6 +24,7 @@ paths = {route.path for route in app.routes}
 assert '/api/outline/projects/{project_id}/versions' in paths
 assert '/api/outline/versions/{version_id}/confirm' in paths
 assert '/api/outline/projects/{project_id}/characters' in paths
+assert '/api/outline/characters/{character_id}/usage' in paths
 assert '/api/outline/projects/{project_id}/characters/extract' in paths
 assert '/api/outline/projects/{project_id}/character-extractions/pending' in paths
 assert '/api/outline/character-extractions/{proposal_id}/apply' in paths
@@ -31,6 +32,7 @@ assert '/api/outline/character-extractions/{proposal_id}/discard' in paths
 assert '/api/projects/{project_id}/scripts' in paths
 assert '/api/scripts/{script_id}/plan/generate' in paths
 assert '/api/scripts/{script_id}/plan' in paths
+assert '/api/scripts/{script_id}/plan/preview-impact' in paths
 assert '/api/scripts/{script_id}/plan/confirm' in paths
 assert '/api/scripts/{script_id}/plan/unlock' in paths
 assert '/api/scripts/{script_id}/write' in paths
@@ -39,13 +41,17 @@ assert '/api/scripts/{script_id}/sections' in paths
 assert '/api/scripts/{script_id}/pages' in paths
 assert '/api/scripts/pages/{page_id}' in paths
 assert '/api/scripts/pages/{page_id}/script' in paths
+assert '/api/scripts/pages/{page_id}/approve-manual' in paths
+assert '/api/image-specs/pages/{page_id}' in paths
 assert '/api/image-specs/scripts/{script_id}/compile' in paths
 assert '/api/image-specs/script-tasks/{task_id}/compile' not in paths
 assert '/api/image-specs/compilations/{compilation_id}' in paths
 assert '/api/image-specs/presets' in paths
 assert '/api/visual-settings/projects/{project_id}/assets/upload' in paths
 assert '/api/visual-settings/projects/{project_id}/scenes' in paths
+assert '/api/visual-settings/scenes/{scene_id}/usage' in paths
 assert '/api/visual-settings/projects/{project_id}/props' in paths
+assert '/api/visual-settings/props/{prop_id}/usage' in paths
 assert '/api/visual-settings/projects/{project_id}/outfits' in paths
 assert '/api/visual-settings/assets/{asset_id}/status' in paths
 assert '/api/visual-settings/characters/{character_id}/visual-type' in paths

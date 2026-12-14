@@ -157,19 +157,40 @@ def script_to_response(
     section_count: int | None = None,
     ready_page_count: int | None = None,
     passed_page_count: int | None = None,
+    last_output_language: str | None = None,
+    generated_image_count: int | None = None,
+    selected_image_count: int | None = None,
 ) -> ComicScriptResponse:
     if section_count is None:
         section_count = len(script.sections)
-    if ready_page_count is None or passed_page_count is None:
+    pages: list[ComicPage] | None = None
+    if (
+        ready_page_count is None
+        or passed_page_count is None
+        or generated_image_count is None
+        or selected_image_count is None
+    ):
         pages = list(script.pages)
+    if ready_page_count is None:
+        assert pages is not None
         ready_page_count = sum(
             1 for page in pages if bool((page.visual_description or "").strip())
         )
+    if passed_page_count is None:
+        assert pages is not None
         passed_page_count = sum(
             1
             for page in pages
             if bool((page.visual_description or "").strip())
             and page.script_review_status == PageScriptReviewStatus.PASSED
+        )
+    if generated_image_count is None:
+        assert pages is not None
+        generated_image_count = sum(len(page.images) for page in pages)
+    if selected_image_count is None:
+        assert pages is not None
+        selected_image_count = sum(
+            1 for page in pages if page.selected_image_id is not None
         )
     return ComicScriptResponse(
         id=script.id,
@@ -188,6 +209,9 @@ def script_to_response(
         section_count=section_count,
         ready_page_count=ready_page_count,
         passed_page_count=passed_page_count,
+        last_output_language=last_output_language,
+        generated_image_count=generated_image_count,
+        selected_image_count=selected_image_count,
         created_at=script.created_at,
         updated_at=script.updated_at,
     )

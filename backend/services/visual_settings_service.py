@@ -300,12 +300,26 @@ class VisualSettingsService:
             raise AppError("visual.configuration_deleted", status_code=409)
         return self.repository.set_approval_status(scene, status)
 
+    def scene_usage(self, *, scene_id: int) -> dict[str, Any]:
+        scene = self.repository.get_scene(scene_id)
+        if scene is None:
+            raise AppError("visual.scene_not_found", status_code=404)
+        return self.repository.scene_usage(scene_id)
+
     def delete_scene(self, *, scene_id: int) -> None:
         scene = self.repository.get_scene(scene_id)
         if scene is None:
             raise AppError("visual.scene_not_found", status_code=404)
-        if self.repository.is_scene_referenced(scene_id):
-            raise AppError("visual.scene_in_use", status_code=409)
+        usage = self.repository.scene_usage(scene_id)
+        if usage["binding_count"] > 0:
+            raise AppError(
+                "visual.scene_in_use",
+                status_code=409,
+                params={
+                    "binding_count": usage["binding_count"],
+                    "asset_count": usage["asset_count"],
+                },
+            )
         self.repository.delete_scene(scene_id)
 
     # ------------------------------------------------------------------
@@ -378,10 +392,26 @@ class VisualSettingsService:
             raise AppError("visual.configuration_deleted", status_code=409)
         return self.repository.set_approval_status(prop, status)
 
+    def prop_usage(self, *, prop_id: int) -> dict[str, Any]:
+        prop = self.repository.get_prop(prop_id)
+        if prop is None:
+            raise AppError("visual.prop_not_found", status_code=404)
+        return self.repository.prop_usage(prop_id)
+
     def delete_prop(self, *, prop_id: int) -> None:
         prop = self.repository.get_prop(prop_id)
         if prop is None:
             raise AppError("visual.prop_not_found", status_code=404)
+        usage = self.repository.prop_usage(prop_id)
+        if self.repository.is_prop_referenced(prop_id):
+            raise AppError(
+                "visual.prop_in_use",
+                status_code=409,
+                params={
+                    "asset_count": usage["asset_count"],
+                    "task_count": usage["task_count"],
+                },
+            )
         self.repository.delete_prop(prop_id)
 
     # ------------------------------------------------------------------

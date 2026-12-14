@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.models import BackgroundJob
-from backend.jobs.repository import JobRepository
+from backend.jobs.repository import JobRepository, active_job_error_params
 from backend.models.comic import (
     ImageGenerationToolPreset,
     ProjectCharacter,
@@ -762,7 +762,11 @@ class ReferenceGenerationService:
                 required_feature == WorkflowCapability.REFERENCE_IMAGE
                 and WorkflowCapability.IMG2IMG in capabilities.features
             ):
-                raise AppError("reference.tool_capability_missing", status_code=409)
+                raise AppError(
+                    "reference.tool_capability_missing",
+                    status_code=409,
+                    params={"tool_preset_id": tool.id},
+                )
             items = [self._reference_item(asset, index) for index, asset in enumerate(sources, start=1)]
             spec = {
                 "prompt_language": resolved_language.value,
@@ -790,7 +794,11 @@ class ReferenceGenerationService:
             }
             if context["canvas"] is not None:
                 if not capabilities.reference_images.requires_canvas:
-                    raise AppError("reference.input.configuration_invalid", status_code=422)
+                    raise AppError(
+                        "reference.input.configuration_invalid",
+                        status_code=422,
+                        params={"tool_preset_id": tool.id},
+                    )
                 spec["reference_canvas"] = self._reference_item(context["canvas"], 1)
             # 参考图任务显式选择的输入仍须完整冻结，不能悄悄省略人工选择的原图。
             spec = prepare_renderer_spec(spec, tool, strict_capacity=True, store=self.store)
@@ -941,16 +949,15 @@ class ReferenceGenerationService:
         job_repo = JobRepository(self.repository.session)
         for attempt in range(5):
             try:
-                if (
-                    job_repo.get_active_job(
-                        JobTargetType.REFERENCE_GENERATION_TASK.value,
-                        task_id,
-                    )
-                    is not None
-                ):
+                active_job = job_repo.get_active_job(
+                    JobTargetType.REFERENCE_GENERATION_TASK.value,
+                    task_id,
+                )
+                if active_job is not None:
                     raise AppError(
                         code="job.already_active",
                         status_code=409,
+                        params=active_job_error_params(active_job),
                         debug_message=f"Active job already exists for reference_generation_task:{task_id}",
                     )
                 existing = self.get_task(task_id)
@@ -1413,7 +1420,12 @@ class ReferenceGenerationService:
         except (ObjectStorageError, OSError) as exc:
             raise AppError("reference_generation.image_missing", status_code=404) from exc
         if image.sha256 and hashlib.sha256(content).hexdigest() != image.sha256:
-            raise AppError("reference.input.file_changed", status_code=409)
+            params = (
+                {"asset_id": image.promoted_asset_id}
+                if image.promoted_asset_id is not None
+                else {}
+            )
+            raise AppError("reference.input.file_changed", status_code=409, params=params)
         service = VisualSettingsService(
             VisualSettingsRepository(self.repository.session),
             store=self.store,
@@ -1660,6 +1672,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.tool_not_found",
                 status_code=404,
+                params={"tool_preset_id": tool_id},
                 debug_message=f"ImageGenerationToolPreset not found: {tool_id}",
             )
         return tool
@@ -1671,6 +1684,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.tool_invalid",
                 status_code=409,
+                params={"tool_preset_id": tool.id},
                 debug_message=f"ComfyUI tool {tool.id} has no workflow JSON.",
             )
         if tool.provider in {
@@ -1682,6 +1696,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.tool_invalid",
                 status_code=409,
+                params={"tool_preset_id": tool.id},
                 debug_message=f"External image API tool {tool.id} is incomplete.",
             )
 
@@ -1692,6 +1707,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.txt2img_required",
                 status_code=409,
+                params={"tool_preset_id": tool.id},
                 debug_message=f"Tool {tool.id} does not declare txt2img.",
             )
         cls._ensure_tool_configured(tool)

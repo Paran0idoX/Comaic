@@ -43,6 +43,9 @@ class ComicScriptResponse(BaseModel):
     section_count: int = 0
     ready_page_count: int = 0
     passed_page_count: int = 0
+    last_output_language: str | None = None
+    generated_image_count: int = 0
+    selected_image_count: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -52,6 +55,7 @@ class ComicScriptJobResponse(BaseModel):
 
     job: JobResponse
     script: ComicScriptResponse
+    skipped_manual_page_nos: list[int] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -76,9 +80,10 @@ class SectionCharacterPlanInput(BaseModel):
 
 
 class PagePlanInput(BaseModel):
+    page_id: int | None = Field(default=None, gt=0)
     page_no: int = Field(gt=0)
-    planned_scene_id: int = Field(gt=0)
-    plan_beat: str = Field(min_length=1)
+    planned_scene_id: int | None = Field(default=None, gt=0)
+    plan_beat: str = ""
 
 
 class SectionPlanInput(BaseModel):
@@ -88,14 +93,42 @@ class SectionPlanInput(BaseModel):
     page_end: int = Field(gt=0)
     title: str = Field(default="", max_length=255)
     description: str = ""
-    scene_ids: list[int] = Field(min_length=1)
+    scene_ids: list[int] = Field(default_factory=list)
     characters: list[SectionCharacterPlanInput] = Field(default_factory=list)
-    page_plans: list[PagePlanInput] = Field(min_length=1)
+    page_plans: list[PagePlanInput] = Field(default_factory=list)
 
 
 class SaveScriptPlanRequest(BaseModel):
     total_pages: int | None = Field(default=None, gt=0, le=500)
-    sections: list[SectionPlanInput] = Field(min_length=1)
+    sections: list[SectionPlanInput] = Field(default_factory=list)
+
+
+class DeletedPageImpactItem(BaseModel):
+    page_id: int
+    page_no: int
+    has_script: bool
+    image_count: int
+    has_selected_image: bool
+
+
+class DroppedCharacterBindingItem(BaseModel):
+    page_no: int
+    character_id: int
+    character_name: str
+
+
+class PreviewScriptPlanImpactResponse(BaseModel):
+    deleted_pages: list[DeletedPageImpactItem] = Field(default_factory=list)
+    outdated_page_nos: list[int] = Field(default_factory=list)
+    stale_spec_page_nos: list[int] = Field(default_factory=list)
+    dropped_character_bindings: list[DroppedCharacterBindingItem] = Field(
+        default_factory=list
+    )
+
+
+class ScriptPlanImpactSummary(BaseModel):
+    outdated_page_nos: list[int] = Field(default_factory=list)
+    stale_spec_page_nos: list[int] = Field(default_factory=list)
 
 
 class ConfirmScriptPlanResponse(BaseModel):
@@ -112,11 +145,12 @@ class ConfirmScriptPlanResponse(BaseModel):
 
 
 class WriteScriptPagesRequest(BaseModel):
-    """基于已确认规划生成页面脚本；可指定分段、指定页码或覆盖已通过页。"""
+    """基于已确认规划生成页面脚本；可指定分段、指定页码、仅重写已过期页或覆盖已通过页。"""
 
     section_ids: list[int] | None = None
     page_nos: list[int] | None = None
     overwrite_passed: bool = False
+    outdated_only: bool = False
     user_requirement: str | None = None
     output_language: AIOutputLanguage | None = None
 
@@ -268,6 +302,9 @@ class ScriptSectionListResponse(BaseModel):
 class SaveScriptPlanResponse(BaseModel):
     script: ComicScriptResponse
     sections: list[ScriptSectionResponse]
+    impact_summary: ScriptPlanImpactSummary = Field(
+        default_factory=ScriptPlanImpactSummary
+    )
 
 
 class ScriptSectionCharacterListResponse(BaseModel):

@@ -25,10 +25,10 @@
 
 - **剧本实体与两步分离**：
   - 一个项目可创建多份 `comic_script`（关联所选 `outline_version_id`、自定义 `title` 与 `total_pages`），彻底移除原 `SINGLE` 模式与 `section_plan` JSON 冗余真源。
-  - **第 1 步（分段规划）**：可提交 AI 规划 Job（`POST /api/scripts/{id}/plan/generate`，`JobKind.SCRIPT_PLANNING`），也可全程人工编辑/新增分段、绑定项目固定场景 `project_scene`、调整分段角色造型与逐页 `planned_scene_id` + `plan_beat`（`PUT /api/scripts/{id}/plan`）。
-  - **规划确认与解锁**：`POST /api/scripts/{id}/plan/confirm` 校验页码连续覆盖 `1..total_pages`、每段至少绑定 1 个场景、每页均填写 `planned_scene_id` 与 `plan_beat`，确认后置 `plan_status=confirmed`、自动派生分段角色造型草稿 `OutfitVariant(DRAFT)`，同时解锁第 2 步写作与并行画面设定准备；如需修改结构可调用 `POST /api/scripts/{id}/plan/unlock` 解锁重编。
-  - **第 2 步（页面脚本写作与复审）**：仅允许在 `plan_status=confirmed` 后执行。支持整本写未完成/未通过页、按所选分段写作或单页写作（`POST /api/scripts/{id}/write`，`JobKind.SCRIPT_WRITING`），以及只读复审（`POST /api/scripts/{id}/review`，`JobKind.SCRIPT_REVIEW`）。
-  - 同一 `comic_script` 下 `script_planning` / `script_writing` / `script_review` 按作用域互斥（且活跃期间禁止人工修改规划或脚本正文，返回 `409 script.edit_running`）；暂停统一走 `POST /api/jobs/{id}/suspend`，经 `ctx.cancel_token` 即时取消在途调用。
+  - **第 1 步（分段规划）**：可提交 AI 规划 Job（`POST /api/scripts/{id}/plan/generate`，`JobKind.SCRIPT_PLANNING`），也可全程人工编辑/新增分段、绑定项目固定场景 `project_scene`、调整分段角色造型与逐页 `planned_scene_id` + `plan_beat`（`PUT /api/scripts/{id}/plan`）。草稿保存支持空 `plan_beat`、可空 `planned_scene_id` 与局部页覆盖，并通过 `page_id` 优先匹配与临时页码偏移避免中段插页错位后续页脚本、规格与候选图；配套 `POST /api/scripts/{id}/plan/preview-impact` 只读预演删除页、过期脚本页、失效规格页与丢失角色绑定，保存响应同步返回 `impact_summary`。
+  - **规划确认与解锁**：`POST /api/scripts/{id}/plan/confirm` 严格校验页码连续覆盖 `1..total_pages`、每段至少绑定 1 个场景、每页均填写非空 `planned_scene_id` 与 `plan_beat`（并在错误 `params` 中返回 `section_no` / `page_no`），确认后置 `plan_status=confirmed`、自动派生分段角色造型草稿 `OutfitVariant(DRAFT)`，同时解锁第 2 步写作与并行画面设定准备；如需修改结构可调用 `POST /api/scripts/{id}/plan/unlock` 解锁重编。
+  - **第 2 步（页面脚本写作与复审）**：仅允许在 `plan_status=confirmed` 后执行。支持整本写未完成/未通过页、按所选分段写作、单页写作或仅重写 `plan_outdated=True` 页面（`POST /api/scripts/{id}/write`，`JobKind.SCRIPT_WRITING`，`outdated_only=True` 自动跳过已有正文的人工页并返回 `skipped_manual_page_nos`），以及只读复审（`POST /api/scripts/{id}/review`，`JobKind.SCRIPT_REVIEW`，全部语义规则关闭时跳过 LLM 配置依赖并执行本地 `structural` 复审）。另提供不依赖 LLM 的单页人工本地结构校验并直接通过接口（`POST /api/scripts/pages/{page_id}/approve-manual`）。
+  - 同一 `comic_script` 下 `script_planning` / `script_writing` / `script_review` 按作用域互斥（且活跃期间禁止人工修改规划或脚本正文，返回 `409 script.edit_running` 并在 `params` 中携带 `active_job_id` / `active_job_kind` / `active_job_status`）；暂停统一走 `POST /api/jobs/{id}/suspend`，经 `ctx.cancel_token` 即时取消在途调用。
 - **规划版本与 `plan_outdated` 追踪**：
   - 每次编辑某页规划（`planned_scene_id` 或 `plan_beat`）递增 `comic_page.plan_version`；写作或人工保存正文同步记录 `comic_page.script_plan_version = plan_version`。若解锁修改规划后旧页面尚未重写，`plan_outdated = (script_plan_version < plan_version)` 自动提示人工按需重写。
 - **页面脚本撰写（`PageScriptWriterAgent`）**：

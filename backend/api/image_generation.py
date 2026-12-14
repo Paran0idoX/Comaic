@@ -216,14 +216,41 @@ def page_to_response(
     *,
     prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
     current_context_hash: str | None = None,
+    latest_specs_by_type: dict[ImagePromptType, ImageSpec] | None = None,
 ) -> ImageGenerationPageResponse:
     """把页面和其生成图片列表转换为图片生成页面响应。"""
 
     gen_repo = GenerationRepository(repo.session)
-    spec = gen_repo.latest_spec_for_page(
-        page_id=page.id,
-        prompt_type=prompt_type,
+    specs_by_type = (
+        latest_specs_by_type
+        if latest_specs_by_type is not None
+        else gen_repo.latest_specs_for_page(page_id=page.id)
     )
+    spec = specs_by_type.get(prompt_type)
+    spec_service = ImageSpecService(ImageSpecRepository(repo.session))
+
+    def _is_spec_stale(candidate: ImageSpec) -> bool:
+        if current_context_hash is None:
+            return False
+        if candidate.context_hash != current_context_hash:
+            return True
+        if (
+            candidate.source != ImageSpecSource.MANUAL
+            and candidate.source_hash
+            != spec_service.current_image_spec_source_hash(candidate)
+        ):
+            return True
+        return False
+
+    available_prompt_types = [
+        pt
+        for pt in (
+            ImagePromptType.TAG,
+            ImagePromptType.NATURAL_LANGUAGE,
+            ImagePromptType.HYBRID,
+        )
+        if pt in specs_by_type and not _is_spec_stale(specs_by_type[pt])
+    ]
     images = repo.list_page_images(page.id)
     completed_candidates = (
         len(
@@ -254,14 +281,9 @@ def page_to_response(
         selected_image_id=page.selected_image_id,
         latest_spec_id=spec.id if spec else None,
         spec_source=spec.source if spec else None,
-        spec_stale=bool(spec is not None and current_context_hash is not None and (
-            spec.context_hash != current_context_hash
-            or (
-                spec.source != ImageSpecSource.MANUAL
-                and spec.source_hash != ImageSpecService(ImageSpecRepository(repo.session)).current_image_spec_source_hash(spec)
-            )
-        )),
+        spec_stale=bool(spec is not None and _is_spec_stale(spec)),
         spec_warnings=list(spec.warnings or []) if spec else [],
+        available_prompt_types=available_prompt_types,
         completed_candidates=completed_candidates,
         images=[image_to_response(image) for image in images],
         script_visual_description=page.visual_description,
@@ -413,6 +435,9 @@ def list_generation_pages(
         raise http_exception(exc, request_locale(http_request)) from exc
     script = repo.get_script(script_id)
     project_id = script.project_id if script is not None else (pages[0].project_id if pages else 0)
+    specs_by_page = GenerationRepository(db_session).latest_specs_for_pages(
+        page_ids=[page.id for page in pages]
+    )
     return ImageGenerationPageListResponse(
         script_id=script_id,
         project_id=project_id,
@@ -422,6 +447,7 @@ def list_generation_pages(
                 repo,
                 prompt_type=prompt_type,
                 current_context_hash=current_hashes.get(page.id),
+                latest_specs_by_type=specs_by_page.get(page.id, {}),
             )
             for page in pages
         ],

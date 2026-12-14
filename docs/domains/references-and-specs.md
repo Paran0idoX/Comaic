@@ -6,7 +6,7 @@
 
 核心文件：`backend/services/visual_settings_service.py`、`backend/services/script_plan_service.py`。
 
-- **无脚本也可提前维护**：项目角色造型（`OutfitVariant`）、项目固定场景（`ProjectScene`）、项目固定物品（`ProjectProp`）及参考素材库均归属项目，可在创建剧本之前直接维护；选择具体剧本后可同步管理该剧本的分段角色造型绑定。
+- **无脚本也可提前维护与删除保护**：项目角色造型（`OutfitVariant`）、项目固定场景（`ProjectScene`）、项目固定物品（`ProjectProp`）及参考素材库均归属项目，可在创建剧本之前直接维护；选择具体剧本后可同步管理该剧本的分段角色造型绑定。场景与物品均提供 `/usage` 引用查询接口，已有参考素材或参考图生成任务引用的物品不允许硬删除（返回 `409 visual.prop_in_use`），引导改为归档。
 - **分段规划确认时自动派生造型草稿**：
   - 确认剧本分段规划（`POST /api/scripts/{id}/plan/confirm`）时，根据分段角色的当前服装、配件与项目角色默认色彩自动派生 `OutfitVariant(DRAFT)`；相同角色（`character_id`）的相同造型按内容 key 复用；已有人工绑定不得被自动派生覆盖。
   - **只有 `APPROVED` 状态的服装版本、固定场景和参考图才进入最终 ImageSpec**。
@@ -76,7 +76,8 @@
 - **确定性逐页上下文**：
   - 组合项目级 `project_character`、分段级 `script_section_character`、项目级 `project_scene`、已批准视觉资产、单页 4 字段脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
   - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由 `visual_description` 与 `temporary_state` 直接表达。
-- **单页人工微调与覆盖保护（`ImageSpecSource.MANUAL`）**：
+- **单页人工创建/微调与覆盖保护（`ImageSpecSource.MANUAL`）**：
+  - 支持不依赖 LLM 配置或前置 `ShotPlan`，直接为单页指定 `prompt_type` 从零创建手工规格（`POST /api/image-specs/pages/{page_id}`，返回 `201`，对齐当前页面 `context_hash` 并在页面为 `PLANNED` / `SCRIPT_READY` 时推进至 `SPEC_READY`）。
   - 支持对单页指定格式的 `ImageSpec` 进行人工微调（`PUT /api/image-specs/{spec_id}`）：修改 `positive_prompt` 并从本项目已确认的 `visual_asset` 中增删重排 `reference_asset_ids`，追加保存为 `source=manual` 版本并对齐当前页面 `context_hash`。
   - 重新编译（`POST /api/image-specs/scripts/{script_id}/compile`）默认 `overwrite_manual=False`，保护已手动微调的规格不被覆盖；显式传入 `overwrite_manual=True` 时允许 AI 重新编译覆盖。
   - 调用 `POST /api/image-specs/{spec_id}/reset` 可放弃人工微调，基于同页同类型最近一次 `compiled` 版本恢复为自动编译规格。

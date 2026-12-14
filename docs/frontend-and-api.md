@@ -47,15 +47,18 @@ frontend/src/
   {
     "detail": {
       "code": "domain.error_code",
-      "message": "面向用户的本地化文案"
+      "message": "面向用户的本地化文案",
+      "params": { "...": "存在结构化定位参数时返回，如 active_job_id / section_no / page_no / binding_count / asset_id / tool_preset_id" }
     }
   }
   ```
 - **SSE 错误事件**：通过 `sse_error_payload()` 输出稳定 `code` 与本地化 `message`。
 - **前端错误处理**：统一通过 [`frontend/src/api/errors.ts`](../frontend/src/api/errors.ts) 的 `parseApiErrorResponse()`、`normalizeBackendError()` 与 `apiErrorMessage()` 消费，优先用稳定 `code` 映射 `backendErrors.<code>`，**不得解析后端英文异常字符串**。
 - **只读增量透出字段（不改表结构）**：
-  - 分页脚本响应 `ScriptPageResponse` 附带 `script_review_annotations`（只读聚合自最近一次未通过审查的 `job_event` 逐规则 `blocked` 证据与修订建议，供双栏编辑抽屉按字段内联展示；人工编辑或后续通过/结构校验失败时返回空列表）。
-  - 漫画出图页面响应 `ImageGenerationPageResponse` 附带 `script_visual_description`、`script_composition`、`script_dialogue` 与 `reference_images`（优先提取最近成功 `GenerationRun.resolved_assets` 实际传入参考图，回退至编译规格中的参考图，仅返回合法 `/api/objects/{id}/content` 地址，不暴露 `local_path`）；`POST /api/image-generation/pages/{page_id}/images/{image_id}/select` 支持可选 `prompt_type` 查询参数并重算 `spec_stale`，确保选图后与页面列表上下文一致。
+  - 项目列表/详情 `ProjectResponse` 附带 `has_pending_character_extraction`；大纲版本 `OutlineVersionResponse` 附带 `referenced_scripts`；角色/场景/物品分别提供 `GET /api/outline/characters/{id}/usage`、`GET /api/visual-settings/scenes/{id}/usage` 与 `GET /api/visual-settings/props/{id}/usage` 供删除/归档前展示引用明细。
+  - 剧本响应 `ComicScriptResponse` 附带 `last_output_language`、`generated_image_count` 与 `selected_image_count`；分页脚本响应 `ScriptPageResponse` 附带 `script_review_annotations`（只读聚合自最近一次未通过审查的 `job_event` 逐规则 `blocked` 证据与修订建议，供双栏编辑抽屉按字段内联展示；人工编辑或后续通过/结构校验失败时返回空列表）。
+  - 生图规格响应 `ImageSpecResponse` 附带只读脚本参考字段（`plan_beat`、`script_scene_name`、`script_visual_description`、`script_composition`、`script_dialogue`）。
+  - 漫画出图页面响应 `ImageGenerationPageResponse` 附带 `available_prompt_types`（该页跨格式未过期的可用规格类型）、`script_visual_description`、`script_composition`、`script_dialogue` 与 `reference_images`（优先提取最近成功 `GenerationRun.resolved_assets` 实际传入参考图，回退至编译规格中的参考图，仅返回合法 `/api/objects/{id}/content` 地址，不暴露 `local_path`）；`POST /api/image-generation/pages/{page_id}/images/{image_id}/select` 支持可选 `prompt_type` 查询参数并重算 `spec_stale`，确保选图后与页面列表上下文一致。
 - **禁止泄漏原始外部错误**：Service/Repository 可以抛出业务异常，但 API 层不得把第三方原始异常栈或包含密钥的报文直接作为用户主文案暴露。
 
 ## 3. 国际化（i18n）约定

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import inspect as sa_inspect
+
 from backend.api.schemas.outline import (
     CharacterExtractionDiffItem,
     CharacterExtractionProposalResponse,
     CharacterFieldDiff,
     ExtractedCharacterPayload,
+    OutlineReferencedScriptItem,
     OutlineVersionResponse,
     ProjectCharacterResponse,
 )
@@ -54,7 +57,20 @@ def project_character_to_response(
     )
 
 
-def outline_version_to_response(version: OutlineVersion) -> OutlineVersionResponse:
+def outline_version_to_response(
+    version: OutlineVersion,
+    *,
+    referenced_scripts: list[OutlineReferencedScriptItem] | None = None,
+) -> OutlineVersionResponse:
+    if referenced_scripts is not None:
+        refs = list(referenced_scripts)
+    elif "scripts" not in sa_inspect(version).unloaded:
+        refs = [
+            OutlineReferencedScriptItem(id=script.id, title=script.title)
+            for script in sorted(version.scripts, key=lambda item: item.id)
+        ]
+    else:
+        refs = []
     return OutlineVersionResponse(
         version_id=version.id,
         project_id=version.project_id,
@@ -65,6 +81,7 @@ def outline_version_to_response(version: OutlineVersion) -> OutlineVersionRespon
         created_at=version.created_at,
         updated_at=version.updated_at,
         confirmed_at=version.confirmed_at,
+        referenced_scripts=refs,
     )
 
 

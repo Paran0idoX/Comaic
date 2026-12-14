@@ -59,6 +59,25 @@ class ProjectSceneUpdateRequest(BaseModel):
     camera_presets: list[Any] | None = None
 
 
+class SceneUsageScriptItem(BaseModel):
+    id: int
+    title: str
+    section_nos: list[int] = Field(default_factory=list)
+
+
+class ProjectSceneUsageResponse(BaseModel):
+    id: int
+    binding_count: int
+    asset_count: int
+    scripts: list[SceneUsageScriptItem] = Field(default_factory=list)
+
+
+class ProjectPropUsageResponse(BaseModel):
+    id: int
+    asset_count: int
+    task_count: int
+
+
 class ProjectSceneResponse(BaseModel):
     id: int
     project_id: int

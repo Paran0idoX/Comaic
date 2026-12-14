@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.api.schemas.image_spec import (
     CompileImageSpecsRequest,
+    CreateManualImageSpecRequest,
     ImageSpecCompilationJobResponse,
     ImageSpecCompilationResponse,
     ImageSpecPresetRequest,
@@ -190,6 +191,27 @@ def compile_script(
         raise http_exception(exc, locale) from exc
     runtime.wake_lane(JobLane.LLM)
     return result
+
+
+@router.post(
+    "/pages/{page_id}",
+    response_model=ImageSpecResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_manual_image_spec(
+    page_id: int,
+    payload: CreateManualImageSpecRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> ImageSpecResponse:
+    """不依赖 LLM 或前置编译，为单页直接创建 manual ImageSpec。"""
+
+    service = ImageSpecService(ImageSpecRepository(session))
+    try:
+        item = service.create_manual_image_spec(page_id=page_id, **payload.model_dump())
+    except Exception as exc:
+        raise http_exception(exc, request_locale(request)) from exc
+    return ImageSpecResponse.model_validate(item)
 
 
 @router.put("/{spec_id}", response_model=ImageSpecResponse)

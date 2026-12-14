@@ -22,7 +22,7 @@ from backend.api.serializers.scripts import (
 from backend.decision_clients.factory import JevConfigInput, get_jev_config_snapshot
 from backend.i18n.errors import AppError, translate
 from backend.jobs.models import BackgroundJob
-from backend.jobs.repository import JobRepository
+from backend.jobs.repository import JobRepository, active_job_error_params
 from backend.llm_clients.factory import (
     LLMConfigInput,
     build_llm_config_input,
@@ -294,6 +294,53 @@ class ScriptWritingService:
         self._require_no_active_script_job(page.script_id)
         return self.repository.clear_page_script_by_id(page.id)
 
+    def approve_manual_page(self, *, page_id: int) -> ComicPage:
+        """单页本地结构校验并标记审查通过，不依赖 LLM 配置。"""
+
+        page = self.repository.get_page(page_id)
+        if page is None:
+            raise AppError("script.page_not_found", status_code=404)
+        self._require_no_active_script_job(page.script_id)
+        section = self.repository.get_script_section(page.section_id)
+        if section is None:
+            raise AppError("script.section_not_found", status_code=404)
+
+        scenes_map = {
+            scene.scene_key: self._scene_to_payload(scene)
+            for scene in sorted(section.scenes, key=lambda item: (item.scene_key, item.id))
+        }
+        if page.bound_scene is not None:
+            scenes_map[page.bound_scene.scene_key] = self._scene_to_payload(
+                page.bound_scene
+            )
+        characters = [
+            self._section_character_to_payload(item)
+            for item in sorted(
+                section.characters,
+                key=lambda item: (
+                    item.character.character_key if item.character is not None else "",
+                    item.id,
+                ),
+            )
+        ]
+        visual = {"scenes": list(scenes_map.values()), "characters": characters}
+        payload = self._page_to_writer_payload(page)
+        try:
+            self._normalize_single_page(
+                pages=[payload], section=section, page_no=page.page_no
+            )
+            self._validate_page_visual_references(
+                pages=[payload], visual_context=visual
+            )
+        except ValueError as exc:
+            raise AppError(
+                "script.trial.structure_invalid",
+                status_code=422,
+                params={"page_no": page.page_no, "reason": str(exc)},
+                debug_message=str(exc),
+            ) from exc
+        return self.repository.approve_page_script_manual(page_id=page.id)
+
     # ------------------------------------------------------------------
     # 提交 Step 2 写稿与复审后台 Job
     # ------------------------------------------------------------------
@@ -305,6 +352,7 @@ class ScriptWritingService:
         section_ids: list[int] | None = None,
         page_nos: list[int] | None = None,
         overwrite_passed: bool = False,
+        outdated_only: bool = False,
         user_requirement: str | None = None,
         output_language: AIOutputLanguage | str | None = None,
         ui_locale: str | None = None,
@@ -340,10 +388,60 @@ class ScriptWritingService:
             ):
                 raise AppError("script.pages_not_found", status_code=404)
 
+        candidate_pages = [
+            page
+            for sec in sections
+            if normalized_section_ids is None or sec.id in normalized_section_ids
+            for page in sec.pages
+            if normalized_page_nos is None or page.page_no in normalized_page_nos
+        ]
+        effective_overwrite_passed = bool(overwrite_passed)
+        skipped_manual_page_nos: list[int] = []
+        if outdated_only:
+            outdated_pages = [
+                page
+                for page in candidate_pages
+                if bool((page.visual_description or "").strip())
+                and page.script_plan_version is not None
+                and page.script_plan_version < page.plan_version
+            ]
+            if not outdated_pages:
+                raise AppError("script.pages_not_found", status_code=404)
+            skipped_manual_page_nos = sorted(
+                page.page_no
+                for page in outdated_pages
+                if page.script_source == PageScriptSource.MANUAL
+            )
+            writable_outdated_nos = sorted(
+                page.page_no
+                for page in outdated_pages
+                if page.script_source != PageScriptSource.MANUAL
+            )
+            if not writable_outdated_nos:
+                raise AppError(
+                    "script.manual_page_protected",
+                    status_code=409,
+                    params={"skipped_manual_page_nos": skipped_manual_page_nos},
+                )
+            normalized_page_nos = writable_outdated_nos
+            effective_overwrite_passed = True
+        else:
+            skipped_manual_page_nos = sorted(
+                page.page_no
+                for page in candidate_pages
+                if page.script_source == PageScriptSource.MANUAL
+                and bool((page.visual_description or "").strip())
+                and (
+                    effective_overwrite_passed
+                    or page.script_review_status != PageScriptReviewStatus.PASSED
+                )
+            )
+
         frozen = self._freeze_common_job_params(
             output_language=output_language,
             ui_locale=ui_locale,
             fallback_resolved_language=self._previous_script_output_language(script.id),
+            require_llm=True,
         )
         effective_requirement = (
             user_requirement.strip()
@@ -361,7 +459,9 @@ class ScriptWritingService:
                 "script_id": script.id,
                 "section_ids": normalized_section_ids,
                 "page_nos": normalized_page_nos,
-                "overwrite_passed": bool(overwrite_passed),
+                "overwrite_passed": effective_overwrite_passed,
+                "outdated_only": bool(outdated_only),
+                "skipped_manual_page_nos": skipped_manual_page_nos,
                 "user_requirement": effective_requirement,
             },
             commit=True,
@@ -401,6 +501,7 @@ class ScriptWritingService:
             output_language=output_language,
             ui_locale=ui_locale,
             fallback_resolved_language=self._previous_script_output_language(script.id),
+            require_llm=False,
         )
         job = JobRepository(self.repository.session).create_job(
             kind=JobKind.SCRIPT_REVIEW,
@@ -652,6 +753,7 @@ class ScriptWritingService:
                 )
             )
 
+        rules_snapshot = self.rules_snapshot_from_params(params or {})
         return {
             "project_id": script.project_id,
             "outline_content": script.outline_version.content,
@@ -662,8 +764,12 @@ class ScriptWritingService:
             "page_id_by_no": {page.page_no: page.id for page in target_pages},
             "target_page_nos": [page.page_no for page in target_pages],
             "works": works,
-            "rules_snapshot": self.rules_snapshot_from_params(params or {}),
-            "llm_config": self.load_llm_config_for_job(llm_config_id),
+            "rules_snapshot": rules_snapshot,
+            "llm_config": (
+                self.load_llm_config_for_job(llm_config_id)
+                if rules_snapshot.enabled
+                else None
+            ),
             "jev_config": get_jev_config_snapshot(self.repository.session),
             "output_language": coerce_resolved_output_language(
                 (params or {}).get("output_language")
@@ -1414,6 +1520,9 @@ class ScriptWritingService:
                 valid_pages: list[dict[str, Any]] = []
                 for page in pages:
                     try:
+                        cls._normalize_single_page(
+                            pages=[page], section=section, page_no=int(page["page_no"])
+                        )
                         cls._validate_page_visual_references(
                             pages=[page], visual_context=visual
                         )
@@ -1461,13 +1570,15 @@ class ScriptWritingService:
     # ------------------------------------------------------------------
 
     def _require_no_active_script_job(self, script_id: int) -> None:
-        if (
-            JobRepository(self.repository.session).get_active_job(
-                JobTargetType.COMIC_SCRIPT.value, script_id
+        active_job = JobRepository(self.repository.session).get_active_job(
+            JobTargetType.COMIC_SCRIPT.value, script_id
+        )
+        if active_job is not None:
+            raise AppError(
+                "script.edit_running",
+                status_code=409,
+                params=active_job_error_params(active_job),
             )
-            is not None
-        ):
-            raise AppError("script.edit_running", status_code=409)
 
     def _freeze_common_job_params(
         self,
@@ -1475,11 +1586,14 @@ class ScriptWritingService:
         output_language: AIOutputLanguage | str | None,
         ui_locale: str | None,
         fallback_resolved_language: ResolvedOutputLanguage | None = None,
+        require_llm: bool = True,
     ) -> dict[str, Any]:
-        get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
-        active_llm = self.repository.get_active_llm_config()
         settings = self.repository.get_app_settings()
         rules_snapshot = get_script_review_rule_snapshot(session=self.repository.session)
+        needs_llm = require_llm or bool(rules_snapshot.enabled)
+        active_llm = self.repository.get_active_llm_config()
+        if needs_llm:
+            get_active_chat_config_snapshot(self.repository, thinking_enabled=False)
         resolved_language = (
             resolve_app_output_language(
                 self.repository,
@@ -1490,7 +1604,9 @@ class ScriptWritingService:
             else fallback_resolved_language
         )
         return {
-            "llm_config_id": active_llm.id if active_llm is not None else None,
+            "llm_config_id": (
+                active_llm.id if (needs_llm and active_llm is not None) else None
+            ),
             "section_max_concurrency": max(
                 1, min(20, int(settings.script_section_max_concurrency or 10))
             ),
