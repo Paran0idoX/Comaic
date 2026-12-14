@@ -6,7 +6,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorMessage, extractActiveJobConflict } from '@/api/errors'
 import { listImageGenerationTools } from '@/api/imageGeneration'
 import {
   compileImageSpecs,
@@ -896,29 +896,6 @@ const assetOwnerLabel = (asset: VisualAsset): string => {
   return `#${asset.id}`
 }
 
-const extractErrorParams = (error: unknown): Record<string, unknown> => {
-  if (error === null || typeof error !== 'object') return {}
-  const record = error as Record<string, unknown>
-  if (record.params && typeof record.params === 'object') {
-    return record.params as Record<string, unknown>
-  }
-  const payload = record.payload
-  if (payload && typeof payload === 'object') {
-    const payloadRecord = payload as Record<string, unknown>
-    const detail = payloadRecord.detail
-    if (detail && typeof detail === 'object' && 'params' in detail) {
-      const detailParams = (detail as Record<string, unknown>).params
-      if (detailParams && typeof detailParams === 'object') {
-        return detailParams as Record<string, unknown>
-      }
-    }
-    if (payloadRecord.params && typeof payloadRecord.params === 'object') {
-      return payloadRecord.params as Record<string, unknown>
-    }
-  }
-  return {}
-}
-
 const loadProject = async () => {
   const projectId = selectedProjectId.value
   const token = ++projectLoadToken
@@ -1163,13 +1140,10 @@ const compile = async (
         typeof error.code === 'string'
           ? error.code
           : null
-      const errorParams = extractErrorParams(error)
-      const activeJobId =
-        typeof errorParams.active_job_id === 'number' ? errorParams.active_job_id : null
-      const message =
-        code === 'job.already_active' && activeJobId !== null
-          ? t('imageSpecs.activeJobConflict', { id: activeJobId })
-          : apiErrorMessage(error, t, t('imageSpecs.errors.compile'))
+      const conflict = extractActiveJobConflict(error)
+      const message = conflict
+        ? t('imageSpecs.activeJobConflict', { id: conflict.jobId })
+        : apiErrorMessage(error, t, t('imageSpecs.errors.compile'))
       compileFailure.value = {
         code,
         message,

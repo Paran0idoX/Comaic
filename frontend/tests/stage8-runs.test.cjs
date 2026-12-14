@@ -423,6 +423,7 @@ test('OutlineWorkspaceView saves outline synchronously from chat and runs explic
       '@/components/jobs/JobInlineBanner.vue': {},
       '@/components/layout/ProjectManagerDialog.vue': {},
       '@/components/workspace/EmptyGuidance.vue': {},
+      '@/components/workspace/OutputLanguageSelect.vue': {},
       '@/components/workspace/StageStatusStrip.vue': {},
       '@/components/workspace/WorkspaceContextBar.vue': {},
       '@/api/settings': {
@@ -466,6 +467,7 @@ test('OutlineWorkspaceView saves outline synchronously from chat and runs explic
         createProjectCharacter: async () => ({}),
         updateProjectCharacter: async () => ({}),
         deleteProjectCharacter: async () => undefined,
+        getProjectCharacterUsage: async () => ({ id: 1, binding_count: 0, scripts: [] }),
         extractCharactersFromOutline: async () => ({ job: extractionJobPayload }),
         applyCharacterExtraction: async (proposalId, payload) => {
           appliedPayloads.push({ proposalId, payload })

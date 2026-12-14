@@ -7,6 +7,7 @@ const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
 const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
+const errorsMod = createSrcLoader().load('api/errors.ts')
 
 const sourcePath = path.resolve(__dirname, '../src/views/ScriptWorkspaceView.vue')
 const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
@@ -455,14 +456,7 @@ const harness = (options = {}) => {
       },
       '@element-plus/icons-vue': {},
       '@/api/errors': {
-        ApiError: class extends Error {
-          constructor(message, opts = {}) {
-            super(message)
-            this.code = opts.code
-            this.status = opts.status
-            this.payload = opts.payload
-          }
-        },
+        ...errorsMod,
         apiErrorMessage: (error, _t, fallback) => error?.code || fallback,
       },
       '@/api/jobs': jobsApi,

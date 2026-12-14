@@ -7,6 +7,7 @@ const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
 const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
+const errorsMod = createSrcLoader().load('api/errors.ts')
 
 const deferred = () => {
   let resolve
@@ -322,7 +323,7 @@ const harness = (kind = 'image', query = {}) => {
       listProjectScripts: async (projectId) => tasks.filter((item) => item.project_id === projectId),
       listScriptPages: async () => [],
     },
-    '@/api/errors': { apiErrorMessage: (error, translate, fallback) => {
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (error, translate, fallback) => {
       const key = `backendErrors.${error?.code}`
       return error?.code && translate(key) !== key ? translate(key) : fallback
     } },

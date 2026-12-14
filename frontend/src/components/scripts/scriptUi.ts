@@ -1,6 +1,6 @@
 import type { RouteLocationRaw } from 'vue-router'
 
-import { ApiError } from '@/api/errors'
+import { type ActiveJobConflict, extractActiveJobConflict } from '@/api/errors'
 import type { ImageSpec } from '@/api/imageSpecs'
 import type { SceneConditions, ScriptPage, ScriptPageReviewAnnotation } from '@/api/scripts'
 import { formatPageFolio } from '@/components/workspace/pageFolio'
@@ -19,12 +19,7 @@ export type ScriptTimelineItem = {
   rawJson?: string
 }
 
-export type ActiveJobConflictInfo = {
-  jobId: number
-  kind: string | null
-  status: string | null
-  code: string
-}
+export type ActiveJobConflictInfo = ActiveJobConflict
 
 export type ScriptEditorFormState = {
   scene_id: number | null
@@ -157,26 +152,8 @@ const safeTranslate = (
 }
 
 /** 将后端 job.already_active / script.edit_running 409 错误中的占用任务元数据提取为结构化对象。 */
-export const extractScriptActiveJobConflict = (error: unknown): ActiveJobConflictInfo | null => {
-  if (!error || typeof error !== 'object') return null
-  const candidate = error as Partial<ApiError> & { params?: unknown }
-  const code = typeof candidate.code === 'string' ? candidate.code : undefined
-  if (code !== 'job.already_active' && code !== 'script.edit_running') return null
-
-  const payload = asRecord(candidate.payload)
-  const detail = asRecord(payload?.detail)
-  const params =
-    asRecord(candidate.params) ?? asRecord(detail?.params) ?? asRecord(payload?.params)
-  const jobId = asPositiveInt(params?.active_job_id)
-  if (jobId === null) return null
-
-  return {
-    jobId,
-    kind: typeof params?.active_job_kind === 'string' ? params.active_job_kind : null,
-    status: typeof params?.active_job_status === 'string' ? params.active_job_status : null,
-    code,
-  }
-}
+export const extractScriptActiveJobConflict = (error: unknown): ActiveJobConflictInfo | null =>
+  extractActiveJobConflict(error)
 
 /** 将脚本后台 Job 原始事件格式化为可读时间线条目，原始 JSON 收纳至技术详情。 */
 export const formatScriptTimelineEvent = (

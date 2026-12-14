@@ -26,7 +26,7 @@ import {
   type ConsistencyReadiness,
   type ConsistencyTrack,
 } from '@/api/consistencyEvaluation'
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorMessage, extractActiveJobConflict, extractApiErrorParams } from '@/api/errors'
 import {
   continueImagesForBatch,
   generateImagesForPage,
@@ -766,29 +766,6 @@ const pagePreviewDataById = computed(() => {
   }
   return map
 })
-
-const extractErrorParams = (error: unknown): Record<string, unknown> => {
-  if (error === null || typeof error !== 'object') return {}
-  const record = error as Record<string, unknown>
-  if (record.params && typeof record.params === 'object') {
-    return record.params as Record<string, unknown>
-  }
-  const payload = record.payload
-  if (payload && typeof payload === 'object') {
-    const payloadRecord = payload as Record<string, unknown>
-    const detail = payloadRecord.detail
-    if (detail && typeof detail === 'object' && 'params' in detail) {
-      const detailParams = (detail as Record<string, unknown>).params
-      if (detailParams && typeof detailParams === 'object') {
-        return detailParams as Record<string, unknown>
-      }
-    }
-    if (payloadRecord.params && typeof payloadRecord.params === 'object') {
-      return payloadRecord.params as Record<string, unknown>
-    }
-  }
-  return {}
-}
 
 const taskLabel = (task: ComicScript) =>
   `${task.title || `#${task.id}`} (#${task.id}) · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
@@ -1678,12 +1655,13 @@ const submitGenerationJob = async (
         typeof error.code === 'string'
           ? error.code
           : null
-      const errorParams = extractErrorParams(error)
+      const errorParams = extractApiErrorParams(error) ?? {}
       const assetId = typeof errorParams.asset_id === 'number' ? errorParams.asset_id : null
       const toolPresetId =
         typeof errorParams.tool_preset_id === 'number' ? errorParams.tool_preset_id : null
       const activeJobId =
-        typeof errorParams.active_job_id === 'number' ? errorParams.active_job_id : null
+        extractActiveJobConflict(error)?.jobId ??
+        (typeof errorParams.active_job_id === 'number' ? errorParams.active_job_id : null)
       const message = apiErrorMessage(error, t, t(failureKey))
       const shouldShowPersistentAlert =
         assetId !== null ||

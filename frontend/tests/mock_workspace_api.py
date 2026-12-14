@@ -90,6 +90,9 @@ SCRIPT = dict(
     section_count=1,
     ready_page_count=2,
     passed_page_count=1,
+    last_output_language="zh",
+    generated_image_count=0,
+    selected_image_count=0,
     **STAMP,
 )
 SCRIPTS = [SCRIPT]
@@ -247,6 +250,7 @@ OUTFITS = [
 ]
 ASSETS = []
 SPEC_OVERRIDES = {}
+MANUAL_SPECS = {}
 REFERENCE_TASKS = []
 CONSISTENCY_TASKS = []
 JOBS = []
@@ -424,9 +428,113 @@ def mock_comic_image(page_id, selected_image_id=None):
     )
 
 
+def serialize_project(project):
+    has_pending = any(
+        item["project_id"] == project["id"] and item["status"] == "pending"
+        for item in CHARACTER_EXTRACTIONS
+    )
+    return dict(project, has_pending_character_extraction=has_pending)
+
+
+def serialize_outline_version(version):
+    referenced = [
+        {"id": script["id"], "title": script["title"]}
+        for script in SCRIPTS
+        if script.get("outline_version_id") == version["version_id"]
+    ]
+    return dict(version, referenced_scripts=referenced)
+
+
+def serialize_script(script):
+    script_pages = [p for p in PAGES if p["script_id"] == script["id"]]
+    planned_items = planned_references()["items"]
+    generated_count = sum(
+        1
+        for p in script_pages
+        if bool(planned_items)
+        or p["id"] in GENERATED_PAGE_IDS
+        or SELECTED_IMAGE_BY_PAGE.get(p["id"]) is not None
+    )
+    selected_count = sum(1 for p in script_pages if SELECTED_IMAGE_BY_PAGE.get(p["id"]) is not None)
+    passed_count = sum(1 for p in script_pages if p.get("script_review_status") == "passed")
+    ready_count = sum(1 for p in script_pages if bool((p.get("visual_description") or "").strip()))
+    return dict(
+        script,
+        section_count=sum(1 for s in SCRIPT_SECTIONS if s["script_id"] == script["id"]),
+        ready_page_count=ready_count,
+        passed_page_count=passed_count,
+        last_output_language=script.get("last_output_language"),
+        generated_image_count=generated_count,
+        selected_image_count=selected_count,
+    )
+
+
+def _preview_script_plan_impact(script_id, data):
+    existing_pages = [p for p in PAGES if p["script_id"] == script_id]
+    existing_by_id = {p["id"]: p for p in existing_pages}
+    existing_by_no = {p["page_no"]: p for p in existing_pages}
+    planned_items = planned_references()["items"]
+    matched_page_ids = set()
+    outdated_page_nos = []
+    stale_spec_page_nos = []
+    dropped_character_bindings = []
+
+    for section in data.get("sections") or []:
+        section_char_ids = {int(c["character_id"]) for c in (section.get("characters") or []) if c.get("character_id")}
+        for item in section.get("page_plans") or []:
+            page_id = item.get("page_id")
+            page_no = int(item.get("page_no", 0))
+            matched = existing_by_id.get(page_id) if page_id is not None else existing_by_no.get(page_no)
+            if matched is None:
+                continue
+            matched_page_ids.add(matched["id"])
+            has_script = bool((matched.get("visual_description") or "").strip())
+            beat_changed = (item.get("plan_beat") or "") != (matched.get("plan_beat") or "")
+            scene_changed = item.get("planned_scene_id") != matched.get("planned_scene_id")
+            if has_script and (beat_changed or scene_changed):
+                outdated_page_nos.append(page_no)
+                stale_spec_page_nos.append(page_no)
+            if has_script:
+                for binding in matched.get("character_bindings") or []:
+                    cid = binding.get("character_id")
+                    if cid is not None and cid not in section_char_ids:
+                        dropped_character_bindings.append(
+                            dict(page_no=page_no, character_id=cid, character_name=binding.get("name") or "")
+                        )
+
+    deleted_pages = []
+    for page in existing_pages:
+        if page["id"] in matched_page_ids:
+            continue
+        has_script = bool((page.get("visual_description") or "").strip())
+        selected_id = SELECTED_IMAGE_BY_PAGE.get(page["id"])
+        has_img = bool(planned_items) or selected_id is not None or page["id"] in GENERATED_PAGE_IDS
+        deleted_pages.append(
+            dict(
+                page_id=page["id"],
+                page_no=page["page_no"],
+                has_script=has_script,
+                image_count=1 if has_img else 0,
+                has_selected_image=selected_id is not None,
+            )
+        )
+    return dict(
+        deleted_pages=deleted_pages,
+        outdated_page_nos=sorted(set(outdated_page_nos)),
+        stale_spec_page_nos=sorted(set(stale_spec_page_nos)),
+        dropped_character_bindings=dropped_character_bindings,
+    )
+
+
 def build_generation_page_payload(p, *, planned_items, ref_items):
     selected_image_id = SELECTED_IMAGE_BY_PAGE.get(p["id"])
     has_images = bool(planned_items) or selected_image_id is not None or p["id"] in GENERATED_PAGE_IDS
+    page_specs = [
+        spec
+        for spec in _build_specs_for_script(p["script_id"])
+        if spec["page_id"] == p["id"] and not spec.get("spec_stale")
+    ]
+    available_prompt_types = [spec["prompt_type"] for spec in page_specs] or ["tag", "natural_language", "hybrid"]
     return dict(
         page_id=p["id"],
         page_no=p["page_no"],
@@ -438,6 +546,7 @@ def build_generation_page_payload(p, *, planned_items, ref_items):
         spec_source="compiled",
         spec_stale=False,
         spec_warnings=[],
+        available_prompt_types=available_prompt_types,
         completed_candidates=1 if has_images else 0,
         images=[mock_comic_image(p["id"], selected_image_id)] if has_images else [],
         script_visual_description=p.get("visual_description"),
@@ -860,27 +969,33 @@ def _build_specs_for_script(script_id):
     for idx, page in enumerate(p for p in PAGES if p["script_id"] == script_id):
         for i, prompt_type in enumerate(["tag", "natural_language", "hybrid"]):
             spec_id = 2000 + idx * 3 + i
+            manual = MANUAL_SPECS.get((page["id"], prompt_type))
             base = dict(
-                id=spec_id,
+                id=manual["id"] if manual else spec_id,
                 page_id=page["id"],
                 page_no=page["page_no"],
-                shot_plan_id=1,
+                shot_plan_id=None if manual else 1,
                 prompt_type=prompt_type,
-                source="compiled",
-                spec={"reference_plan": planned_references()},
-                positive_prompt="林夏在维修店检查机器，水彩漫画",
+                source="manual" if manual else "compiled",
+                spec=manual["spec"] if manual else {"reference_plan": planned_references()},
+                positive_prompt=manual["positive_prompt"] if manual else "林夏在维修店检查机器，水彩漫画",
                 required_capabilities=["txt2img"],
                 warnings=[],
                 source_hash="mock",
                 spec_hash="mock",
-                compiler_key="mock",
-                compiler_version="mock",
+                compiler_key="manual" if manual else "mock",
+                compiler_version="1" if manual else "mock",
                 spec_stale=False,
                 stale_reasons=[],
+                plan_beat=page.get("plan_beat") or "",
+                script_scene_name=page.get("scene_name") or page.get("planned_scene_name"),
+                script_visual_description=page.get("visual_description"),
+                script_composition=page.get("composition"),
+                script_dialogue=page.get("dialogue"),
                 **STAMP,
             )
-            if spec_id in SPEC_OVERRIDES:
-                base.update(SPEC_OVERRIDES[spec_id])
+            if base["id"] in SPEC_OVERRIDES:
+                base.update(SPEC_OVERRIDES[base["id"]])
             result.append(base)
     return result
 
@@ -1037,13 +1152,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({"detail": {"code": "common.validation_error"}}, 422)
             return self.stream_job_events(int(match[1]), last_seq)
         if path == "/api/projects":
-            return self.send({"items": PROJECTS})
+            return self.send({"items": [serialize_project(p) for p in PROJECTS]})
         if match := re.fullmatch(r"/api/outline/projects/(\d+)/versions", path):
             pid = int(match[1])
-            return self.send([v for v in OUTLINE_VERSIONS if v["project_id"] == pid])
+            return self.send([serialize_outline_version(v) for v in OUTLINE_VERSIONS if v["project_id"] == pid])
         if match := re.fullmatch(r"/api/outline/projects/(\d+)/characters", path):
             pid = int(match[1])
             return self.send([c for c in CHARACTERS if c["project_id"] == pid])
+        if match := re.fullmatch(r"/api/outline/characters/(\d+)/usage", path):
+            cid = int(match[1])
+            by_script = {}
+            binding_count = 0
+            for sc in SCRIPT_CHARACTERS:
+                if sc.get("character_id") == cid:
+                    binding_count += 1
+                    sid = sc.get("script_id")
+                    if sid is not None:
+                        by_script.setdefault(sid, set()).add(sc.get("section_no") or 1)
+            scripts = [
+                dict(
+                    id=sid,
+                    title=next((s["title"] for s in SCRIPTS if s["id"] == sid), f"#{sid}"),
+                    section_nos=sorted(sec_nos),
+                )
+                for sid, sec_nos in sorted(by_script.items())
+            ]
+            return self.send(dict(id=cid, binding_count=binding_count, scripts=scripts))
         if match := re.fullmatch(r"/api/outline/projects/(\d+)/character-extractions/pending", path):
             pid = int(match[1])
             pending = next((p for p in CHARACTER_EXTRACTIONS if p["project_id"] == pid and p["status"] == "pending"), None)
@@ -1053,10 +1187,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(found) if found else self.send({"detail": {"code": "common.not_found"}}, 404)
         if match := re.fullmatch(r"/api/projects/(\d+)/scripts", path):
             pid = int(match[1])
-            return self.send([s for s in SCRIPTS if s["project_id"] == pid])
+            return self.send([serialize_script(s) for s in SCRIPTS if s["project_id"] == pid])
         if match := re.fullmatch(r"/api/scripts/(\d+)", path):
             found = next((s for s in SCRIPTS if s["id"] == int(match[1])), None)
-            return self.send(found) if found else self.send({"detail": {"code": "script.not_found"}}, 404)
+            return self.send(serialize_script(found)) if found else self.send({"detail": {"code": "script.not_found"}}, 404)
         if match := re.fullmatch(r"/api/scripts/(\d+)/(pages|sections|characters|scenes)", path):
             sid = int(match[1])
             script_pages = sorted([dict(p) for p in PAGES if p["script_id"] == sid], key=lambda x: x["page_no"])
@@ -1080,6 +1214,46 @@ class Handler(BaseHTTPRequestHandler):
                 "assets": [a for a in ASSETS if a["project_id"] == pid],
             }[match[2]]
             return self.send(bucket)
+        if match := re.fullmatch(r"/api/visual-settings/outfits/(\d+)/usage", path):
+            oid = int(match[1])
+            outfit = next((o for o in OUTFITS if o["id"] == oid), None)
+            if outfit is None:
+                return self.send({"detail": {"code": "visual.outfit_not_found"}}, 404)
+            bindings = [
+                dict(
+                    id=sc["id"],
+                    script_id=sc.get("script_id"),
+                    section_no=sc.get("section_no"),
+                    character_id=sc.get("character_id"),
+                    name=sc.get("name"),
+                )
+                for sc in SCRIPT_CHARACTERS
+                if sc.get("outfit_variant_id") == oid
+            ]
+            return self.send(dict(id=oid, status=outfit["status"], binding_count=len(bindings), bindings=bindings))
+        if match := re.fullmatch(r"/api/visual-settings/scenes/(\d+)/usage", path):
+            sid_scene = int(match[1])
+            by_script = {}
+            binding_count = 0
+            for sec in SCRIPT_SECTIONS:
+                if any(s["id"] == sid_scene for s in sec.get("scenes") or []):
+                    binding_count += 1
+                    by_script.setdefault(sec["script_id"], set()).add(sec["section_no"])
+            asset_count = sum(1 for a in ASSETS if a.get("entity_type") == "scene" and a.get("scene_id") == sid_scene)
+            scripts = [
+                dict(
+                    id=sid,
+                    title=next((s["title"] for s in SCRIPTS if s["id"] == sid), f"#{sid}"),
+                    section_nos=sorted(sec_nos),
+                )
+                for sid, sec_nos in sorted(by_script.items())
+            ]
+            return self.send(dict(id=sid_scene, binding_count=binding_count, asset_count=asset_count, scripts=scripts))
+        if match := re.fullmatch(r"/api/visual-settings/props/(\d+)/usage", path):
+            prop_id = int(match[1])
+            asset_count = sum(1 for a in ASSETS if a.get("entity_type") == "prop" and a.get("prop_id") == prop_id)
+            task_count = sum(1 for t in REFERENCE_TASKS if t.get("entity_type") == "prop" and t.get("prop_id") == prop_id)
+            return self.send(dict(id=prop_id, asset_count=asset_count, task_count=task_count))
         if path == "/api/references/catalog":
             return self.send({"categories": [dict(entity_type=k, roles=[dict(role=r, label_key=f"visualSettings.roleLabels.{r}") for r in v]) for k, v in REFERENCE_ROLES.items()]})
         if match := re.fullmatch(r"/api/references/projects/(\d+)/characters", path):
@@ -1095,7 +1269,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/image-generation/tools":
             return self.send({"items": [TOOL]})
         if path == "/api/image-specs/presets":
-            return self.send(PRESETS)
+            kind_filter = query_map.get("kind")
+            filtered = [p for p in PRESETS if p["kind"] == kind_filter] if kind_filter else list(PRESETS)
+            return self.send(filtered)
         if match := re.fullmatch(r"/api/image-specs/compilations/(\d+)", path):
             comp = next((item for item in COMPILATIONS if item["id"] == int(match[1])), None)
             return self.send(comp) if comp else self.send({"detail": {"code": "image_spec.compilation_not_found"}}, 404)
@@ -1139,7 +1315,7 @@ class Handler(BaseHTTPRequestHandler):
             task = next((item for item in CONSISTENCY_TASKS if item["id"] == int(match[1])), None)
             return self.send(task) if task else self.send({"detail": {"code": "consistency.task_not_found"}}, 404)
         if path == "/api/settings/app":
-            return self.send({"script_section_max_concurrency": 2})
+            return self.send({"script_section_max_concurrency": 2, "ai_output_language": "follow_ui"})
         if path == "/api/settings/llm":
             if getattr(self.server, "no_llm", False):
                 return self.send({"items": [], "active_config_id": None})
@@ -1213,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(dict(job))
         if path == "/api/outline/sessions/resolve":
             pid = int(data["project_id"])
-            return self.send(dict(session_id=pid, project_id=pid, thread_id=f"mock-{pid}", purpose="outline", outline_versions=[v for v in OUTLINE_VERSIONS if v["project_id"] == pid], characters=[c for c in CHARACTERS if c["project_id"] == pid], pending_extraction=next((p for p in CHARACTER_EXTRACTIONS if p["project_id"] == pid and p["status"] == "pending"), None), messages=[]))
+            return self.send(dict(session_id=pid, project_id=pid, thread_id=f"mock-{pid}", purpose="outline", outline_versions=[serialize_outline_version(v) for v in OUTLINE_VERSIONS if v["project_id"] == pid], characters=[c for c in CHARACTERS if c["project_id"] == pid], pending_extraction=next((p for p in CHARACTER_EXTRACTIONS if p["project_id"] == pid and p["status"] == "pending"), None), messages=[]))
         if path == "/api/outline/chat/stream":
             return self.stream_outline_chat(data)
         if match := re.fullmatch(r"/api/outline/projects/(\d+)/characters/extract", path):
@@ -1225,33 +1401,54 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"job": dict(job)}, 202)
         if match := re.fullmatch(r"/api/projects/(\d+)/scripts", path):
             pid = int(match[1])
-            script = dict(id=max((s["id"] for s in SCRIPTS), default=100) + 1, project_id=pid, outline_version_id=data.get("outline_version_id"), outline_version_no=1, title=data.get("title") or "新剧本", total_pages=int(data.get("total_pages", 2)), user_requirement=data.get("user_requirement"), plan_status="empty", plan_confirmed_at=None, section_count=0, ready_page_count=0, passed_page_count=0, **STAMP)
+            script = dict(id=max((s["id"] for s in SCRIPTS), default=100) + 1, project_id=pid, outline_version_id=data.get("outline_version_id"), outline_version_no=1, title=data.get("title") or "新剧本", total_pages=int(data.get("total_pages", 2)), user_requirement=data.get("user_requirement"), plan_status="empty", plan_confirmed_at=None, section_count=0, ready_page_count=0, passed_page_count=0, last_output_language=None, generated_image_count=0, selected_image_count=0, **STAMP)
             SCRIPTS.insert(0, script)
-            return self.send(script)
+            return self.send(serialize_script(script))
+        if match := re.fullmatch(r"/api/scripts/(\d+)/plan/preview-impact", path):
+            sid = int(match[1])
+            return self.send(_preview_script_plan_impact(sid, data))
+        if match := re.fullmatch(r"/api/scripts/pages/(\d+)/approve-manual", path):
+            page_id = int(match[1])
+            target = next((p for p in PAGES if p["id"] == page_id), None)
+            if target is None:
+                return self.send({"detail": {"code": "script.page_not_found"}}, 404)
+            if not (target.get("visual_description") or "").strip():
+                return self.send({"detail": {"code": "script.trial.structure_invalid", "message": "画面描写不能为空"}}, 422)
+            target.update(
+                script_review_status="passed",
+                script_review_error=None,
+                script_review_annotations=[],
+                status="script_ready" if target.get("status") in {"draft", "planned"} else target.get("status", "script_ready"),
+            )
+            return self.send(dict(target))
         if match := re.fullmatch(r"/api/scripts/(\d+)/plan/generate", path):
             sid = int(match[1])
             script = next((s for s in SCRIPTS if s["id"] == sid), SCRIPT)
             script["plan_status"] = "draft"
+            if data.get("output_language") in {"zh", "en"}:
+                script["last_output_language"] = data["output_language"]
             job = create_mock_job(kind="script_planning", lane="llm", project_id=script["project_id"], target_type="comic_script", target_id=sid, status="succeeded")
-            return self.send({"job": dict(job), "script": dict(script)}, 202)
+            return self.send({"job": dict(job), "script": serialize_script(script)}, 202)
         if match := re.fullmatch(r"/api/scripts/(\d+)/plan/confirm", path):
             sid = int(match[1])
             script = next((s for s in SCRIPTS if s["id"] == sid), SCRIPT)
             script["plan_status"] = "confirmed"
             script["plan_confirmed_at"] = NOW
-            return self.send({"script": dict(script), "created_outfits": 0, "reused_outfits": 1, "preserved_outfits": 0, "skipped_characters": 0})
+            return self.send({"script": serialize_script(script), "created_outfits": 0, "reused_outfits": 1, "preserved_outfits": 0, "skipped_characters": 0})
         if match := re.fullmatch(r"/api/scripts/(\d+)/plan/unlock", path):
             sid = int(match[1])
             script = next((s for s in SCRIPTS if s["id"] == sid), SCRIPT)
             script["plan_status"] = "draft"
             script["plan_confirmed_at"] = None
-            return self.send(dict(script))
+            return self.send(serialize_script(script))
         if match := re.fullmatch(r"/api/scripts/(\d+)/(write|review)", path):
             sid = int(match[1])
             script = next((s for s in SCRIPTS if s["id"] == sid), SCRIPT)
             kind = "script_review" if match[2] == "review" else "script_writing"
+            if data.get("output_language") in {"zh", "en"}:
+                script["last_output_language"] = data["output_language"]
             job = create_mock_job(kind=kind, lane="llm", project_id=script["project_id"], target_type="comic_script", target_id=sid, status="succeeded")
-            return self.send({"job": dict(job), "script": dict(script)}, 202)
+            return self.send({"job": dict(job), "script": serialize_script(script), "skipped_manual_page_nos": []}, 202)
         if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/scenes", path):
             scene = dict(id=100 + len(PROJECT_SCENES), project_id=int(match[1]), scene_key=data.get("scene_key") or f"scene-{len(PROJECT_SCENES)}", name=data["name"], location_type=data.get("location_type", ""), environment_details=data.get("environment_details", ""), color_palette=data.get("color_palette", ""), landmarks=data.get("landmarks", []), spatial_relations=data.get("spatial_relations", {}), camera_presets=data.get("camera_presets", []), source="manual", status=data.get("status", "approved"), approved_at=NOW, **STAMP)
             PROJECT_SCENES.append(scene)
@@ -1341,12 +1538,64 @@ class Handler(BaseHTTPRequestHandler):
                             ASSETS.insert(0, asset)
                             set_reference_asset_status(asset, "approved")
                             return self.send(asset)
+        if path == "/api/image-specs/presets":
+            next_id = max((p["id"] for p in PRESETS), default=0) + 1
+            if data.get("is_default"):
+                for p in PRESETS:
+                    if p["kind"] == data.get("kind"):
+                        p["is_default"] = False
+            preset = dict(
+                id=next_id,
+                name=data.get("name", ""),
+                kind=data.get("kind", "negative_prompt"),
+                content=data.get("content", ""),
+                tag_content=data.get("tag_content", ""),
+                natural_language_content=data.get("natural_language_content", ""),
+                description=data.get("description", ""),
+                is_default=bool(data.get("is_default", False)),
+                **STAMP,
+            )
+            PRESETS.append(preset)
+            return self.send(preset, 201)
+        if match := re.fullmatch(r"/api/image-specs/pages/(\d+)", path):
+            page_id = int(match[1])
+            page = next((p for p in PAGES if p["id"] == page_id), None)
+            if page is None:
+                return self.send({"detail": {"code": "image_spec.page_not_found"}}, 404)
+            prompt_type = str(data.get("prompt_type") or "natural_language")
+            positive_prompt = str(data.get("positive_prompt") or "").strip()
+            if prompt_type not in {"tag", "natural_language", "hybrid"} or not positive_prompt:
+                return self.send({"detail": {"code": "common.validation_error"}}, 422)
+            ref_ids = data.get("reference_asset_ids") or []
+            ref_assets = [a for a in ASSETS if a["id"] in ref_ids]
+            ref_plan = {
+                "schema_version": 1,
+                "items": [
+                    dict(a, asset_id=a["id"], order=idx, purpose="manual", reason="manual", reason_code="reference.selection.manual", is_primary=True)
+                    for idx, a in enumerate(ref_assets, 1)
+                ],
+                "omitted": [],
+                "fallbacks": [],
+            }
+            spec_id = 3000 + len(MANUAL_SPECS) + 1
+            spec_entry = dict(id=spec_id, positive_prompt=positive_prompt, spec={"reference_plan": ref_plan})
+            MANUAL_SPECS[(page_id, prompt_type)] = spec_entry
+            if page.get("status") in {"draft", "planned", "script_ready"}:
+                page["status"] = "spec_ready"
+            built = next(
+                s for s in _build_specs_for_script(page["script_id"])
+                if s["page_id"] == page_id and s["prompt_type"] == prompt_type
+            )
+            return self.send(built, 201)
         if match := re.fullmatch(r"/api/image-specs/scripts/(\d+)/compile", path):
             comp, job = create_image_spec_compile_mock_task(int(match[1]), job_delay=getattr(self.server, "job_delay", 0.0))
             return self.send({"job": job, "task": comp}, 202)
         if match := re.fullmatch(r"/api/image-specs/(\d+)/reset", path):
             spec_id = int(match[1])
             SPEC_OVERRIDES.pop(spec_id, None)
+            for key, entry in list(MANUAL_SPECS.items()):
+                if entry["id"] == spec_id:
+                    MANUAL_SPECS.pop(key, None)
             found = next((s for s in _build_specs_for_script(101) if s["id"] == spec_id), None)
             return self.send(found) if found else self.send({"detail": {"code": "common.not_found"}}, 404)
         if match := re.fullmatch(r"/api/image-generation/scripts/(\d+)/generate", path):
@@ -1388,6 +1637,44 @@ class Handler(BaseHTTPRequestHandler):
                 target.update({k: v for k, v in data.items() if k in {"visual_description", "composition", "temporary_state", "dialogue", "scene_id", "scene_conditions"}})
                 target.update(status="script_ready", script_source="manual", script_review_status="unreviewed", script_review_error=None, script_review_annotations=[])
                 return self.send(target)
+        if match := re.fullmatch(r"/api/scripts/(\d+)/plan", path):
+            sid = int(match[1])
+            script = next((s for s in SCRIPTS if s["id"] == sid), None)
+            if script is None:
+                return self.send({"detail": {"code": "script.not_found"}}, 404)
+            impact = _preview_script_plan_impact(sid, data)
+            if data.get("total_pages"):
+                script["total_pages"] = int(data["total_pages"])
+            if script["plan_status"] == "empty":
+                script["plan_status"] = "draft"
+            script_pages = sorted([dict(p) for p in PAGES if p["script_id"] == sid], key=lambda x: x["page_no"])
+            script_sections = [
+                {**s, "pages": [p for p in script_pages if p["section_id"] == s["id"]]}
+                for s in sorted((x for x in SCRIPT_SECTIONS if x["script_id"] == sid), key=lambda x: x["section_no"])
+            ]
+            return self.send(
+                dict(
+                    script=serialize_script(script),
+                    sections=script_sections,
+                    impact_summary=dict(
+                        outdated_page_nos=impact["outdated_page_nos"],
+                        stale_spec_page_nos=impact["stale_spec_page_nos"],
+                    ),
+                )
+            )
+        if match := re.fullmatch(r"/api/image-specs/presets/(\d+)", path):
+            preset_id = int(match[1])
+            target = next((p for p in PRESETS if p["id"] == preset_id), None)
+            if target is None:
+                return self.send({"detail": {"code": "image_spec.preset_not_found"}}, 404)
+            if data.get("is_default"):
+                for p in PRESETS:
+                    if p["kind"] == target["kind"] and p["id"] != preset_id:
+                        p["is_default"] = False
+            for field in ("name", "content", "tag_content", "natural_language_content", "description", "is_default"):
+                if field in data:
+                    target[field] = data[field]
+            return self.send(dict(target))
         if match := re.fullmatch(r"/api/image-specs/(\d+)", path):
             spec_id = int(match[1])
             SPEC_OVERRIDES[spec_id] = dict(source="manual", positive_prompt=data.get("positive_prompt", ""))
@@ -1403,9 +1690,31 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({"detail": {"code": "script.page_not_found"}}, 404)
             target.update(visual_description=None, composition=None, temporary_state=None, dialogue=None, scene_id=None, status="draft", script_source="generated", script_review_status="unreviewed", script_review_error=None, script_review_annotations=[])
             return self.send(dict(target))
+        if match := re.fullmatch(r"/api/image-specs/presets/(\d+)", path):
+            preset_id = int(match[1])
+            PRESETS[:] = [item for item in PRESETS if item["id"] != preset_id]
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if match := re.fullmatch(r"/api/visual-settings/(scenes|props|outfits)/(\d+)", path):
-            bucket = {"scenes": PROJECT_SCENES, "props": PROJECT_PROPS, "outfits": OUTFITS}[match[1]]
+            kind_name = match[1]
             target_id = int(match[2])
+            if kind_name == "props":
+                asset_count = sum(1 for a in ASSETS if a.get("entity_type") == "prop" and a.get("prop_id") == target_id)
+                task_count = sum(1 for t in REFERENCE_TASKS if t.get("entity_type") == "prop" and t.get("prop_id") == target_id)
+                if asset_count > 0 or task_count > 0:
+                    return self.send(
+                        {
+                            "detail": {
+                                "code": "visual.prop_in_use",
+                                "message": "该道具已被参考素材或参考图任务引用，请改用归档。",
+                                "params": {"asset_count": asset_count, "task_count": task_count},
+                            }
+                        },
+                        409,
+                    )
+            bucket = {"scenes": PROJECT_SCENES, "props": PROJECT_PROPS, "outfits": OUTFITS}[kind_name]
             bucket[:] = [item for item in bucket if item["id"] != target_id]
             return self.send({"id": target_id})
         return self.send({"code": "common.not_found", "message": "Mock endpoint not configured"}, 404)

@@ -3469,7 +3469,7 @@ export const messages = {
         unsavedConfirm: 'Discard changes',
         unsavedCancel: 'Keep editing',
         listSeparator: ', ',
-        scriptTitleQuote: '"{title}"',
+        scriptTitleQuote: '“{title}”',
         referencedVersionNotice:
           'This version is referenced by {scripts}. Saving will create a new version v{nextVersion} without affecting existing scripts.',
         confirmedVersionNotice:

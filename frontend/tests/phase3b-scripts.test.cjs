@@ -7,6 +7,7 @@ const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
 const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
+const errorsMod = createSrcLoader().load('api/errors.ts')
 
 const SRC_ROOT = path.resolve(__dirname, '../src')
 
@@ -464,7 +465,7 @@ test('ScriptPlanStep 保留 page_id、允许空情节点保存草稿、等待父
       },
     },
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k }) },
-    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (_e, _t, fb) => fb },
     '@/api/scripts': {
       previewScriptPlanImpact: async (scriptId, payload) => {
         previewCalls.push({ scriptId, payload })
@@ -862,7 +863,7 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
       },
       ElMessageBox: { confirm: async () => {} },
     },
-    '@/api/errors': { ApiError: Error, apiErrorMessage: (e, _t, fb) => e?.message || fb },
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (e, _t, fb) => e?.message || fb },
     '@/api/imageSpecs': { listImageSpecs: async () => [{ page_id: 1001, page_no: 1, spec_stale: true }] },
     '@/api/outline': {
       listOutlineVersions: async () => [

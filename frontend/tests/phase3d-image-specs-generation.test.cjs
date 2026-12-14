@@ -8,6 +8,7 @@ const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
 const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
+const errorsMod = createSrcLoader().load('api/errors.ts')
 
 const SRC_ROOT = path.resolve(__dirname, '../src')
 
@@ -365,7 +366,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
       ElMessageBox: { confirm: async () => {} },
     },
     '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (_e, _t, fallback) => fallback },
     '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
     '@/api/jobs': jobsApi,
     '@/api/outline': {
@@ -734,7 +735,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
       },
     },
     '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (_e, _t, fallback) => fallback },
     '@/api/imageSpecs': {
       listImageSpecPresets: async () => [],
       renderNegativePresetForPromptType: () => '',
@@ -1192,7 +1193,7 @@ test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建
       },
     },
     '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (_e, _t, fallback) => fallback },
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [{ id: 1, name: '默认描述工具', prompt_type: 'natural_language', is_default: true }],
     },
@@ -1442,7 +1443,7 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
       ElMessageBox: { confirm: async () => {} },
     },
     '@element-plus/icons-vue': {},
-    '@/api/errors': { apiErrorMessage: (e, _t, fallback) => e?.message || fallback },
+    '@/api/errors': { ...errorsMod, apiErrorMessage: (e, _t, fallback) => e?.message || fallback },
     '@/api/imageSpecs': {
       listImageSpecPresets: async () => [
         { id: 10, name: '通用负向', kind: 'negative_prompt', is_default: true, tag_content: 'lowres, bad hands', natural_language_content: 'Avoid blurry artifacts.' },

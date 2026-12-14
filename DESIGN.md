@@ -33,15 +33,16 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
 | --- | --- | --- |
 | `--c-ink-primary` | `#0F172A` | 主标题、正文、重点数据 |
 | `--c-ink-secondary` | `#475569` | 次要正文、表单标签、非激活导航文字 |
-| `--c-ink-muted` | `#64748B` | 辅助说明、时间戳、弱化元信息 |
-| `--c-ink-inverse` | `#F8FAFC` | 深色底与主按钮上的反白文字 |
-| `--c-accent` | `#176DFF` | 常规主按钮底色、焦点轮廓、运行态脉动圆点 |
+| `--c-ink-muted` | `#526075` | 辅助说明、时间戳、弱化元信息（在 `#F1F5FA` 轻底上对比度 5.83:1） |
+| `--c-ink-placeholder` | `#64748B` | 输入框占位提示文字（在 `#FFFFFF` 纸面上对比度 4.76:1） |
+| `--c-ink-inverse` | `#FFFFFF` | 深色底与主按钮上的反白文字 |
+| `--c-accent` | `#1565F0` | 常规主按钮底色、焦点轮廓、运行态脉动圆点（与 `#FFFFFF` 对比度 5.06:1） |
 | `--c-accent-text` | `#145CE0` | 浅底品牌文字、链接、左侧激活导航文字 |
 | `--c-accent-hover` | `#1258D6` | 主按钮悬停底色 |
 | `--c-accent-soft` | `#EEF4FF` | 浅蓝高亮底色、选中背景 |
 | `--c-accent-border` | `#BFDBFE` | 浅蓝高亮边框 |
-| `--c-brand-gradient` | `linear-gradient(135deg, #10B5F4 0%, #176DFF 52%, #7C3AED 100%)` | 品牌斜向渐变（严格限 3 处） |
-| `--c-brand-gradient-h` | `linear-gradient(90deg, #10B5F4 0%, #176DFF 52%, #7C3AED 100%)` | 运行中进度条整轨横向渐变 |
+| `--c-brand-gradient` | `linear-gradient(135deg, #10B5F4 0%, #1565F0 52%, #7C3AED 100%)` | 品牌斜向渐变（严格限 3 处） |
+| `--c-brand-gradient-h` | `linear-gradient(90deg, #10B5F4 0%, #1565F0 52%, #7C3AED 100%)` | 运行中进度条整轨横向渐变 |
 | `--c-disabled-bg` | `#E2E8F0` | 禁用按钮纯灰底色（严禁使用渐变） |
 | `--c-disabled-fg` | `#94A3B8` | 禁用按钮纯灰文字 |
 
@@ -60,7 +61,7 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
 | `queued` | `#475569` (`--c-job-queued-fg`) | `#F1F5F9` (`--c-job-queued-bg`) | `#CBD5E1` (`--c-job-queued-border`) | `Clock` | 排队中 / `Queued` |
 | `running` | `#145CE0` (`--c-job-running-fg`) | `#EEF4FF` (`--c-job-running-bg`) | `#BFDBFE` (`--c-job-running-border`) | `8px` 蓝色脉动圆点（`prefers-reduced-motion` 下静态） | 运行中 / `Running` |
 | `succeeded` | `#15803D` (`--c-job-succeeded-fg`) | `#ECFDF5` (`--c-job-succeeded-bg`) | `#A7F3D0` (`--c-job-succeeded-border`) | `CircleCheck` | 已完成 / `Completed` |
-| `failed` | `#DC2626` (`--c-job-failed-fg`) | `#FEF2F2` (`--c-job-failed-bg`) | `#FECACA` (`--c-job-failed-border`) | `CircleClose` | 失败 / `Failed` |
+| `failed` | `#C81E1E` (`--c-job-failed-fg`) | `#FEF2F2` (`--c-job-failed-bg`) | `#FECACA` (`--c-job-failed-border`) | `CircleClose` | 失败 / `Failed` |
 | `suspended` | `#B45309` (`--c-job-suspended-fg`) | `#FFFBEB` (`--c-job-suspended-bg`) | `#FDE68A` (`--c-job-suspended-border`) | `VideoPause` | 已暂停 / `Paused` |
 
 ## 3. 六条硬视觉红线
@@ -74,7 +75,7 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
    - （c）每页至多 **1 个核心 AI 生成主按钮**（发送、批量生成脚本/继续生成、批量生成参考图、准备每页提示词、生成漫画），且**不加发光投影**。
    - 常规保存/新增/确认按钮、`/settings` 二级导航、禁用按钮（纯灰 `#E2E8F0` / `#94A3B8`）与已完成进度条（纯绿 `#15803D`）**严禁使用渐变**。
 3. **整轨定锚渐变进度条（`JobProgressBar`）**：
-   - 运行中内层填充条固定 `width: 100%; height: 100%`，背景为整轨横向渐变 `linear-gradient(90deg, #10B5F4 0%, #176DFF 52%, #7C3AED 100%)`。
+   - 运行中内层填充条固定 `width: 100%; height: 100%`，背景为整轨横向渐变 `linear-gradient(90deg, #10B5F4 0%, #1565F0 52%, #7C3AED 100%)`。
    - 通过 `clip-path: inset(0 calc(100% - var(--progress, 0%)) 0 0 round 9999px)` 随进度从左向右显露，严禁把三色渐变硬压缩进低进度短条。
    - 必须提供 `role="progressbar"`、`aria-valuemin="0"`、`aria-valuemax="100"` 与 `aria-valuenow`（确定进度时）；完成态（`succeeded`）切换为纯绿 `#15803D`。
 4. **严禁系统 Emoji**：
