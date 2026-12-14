@@ -536,6 +536,7 @@ test('OutlineWorkspaceView 支持移动端 tablist 键盘切换聚焦、删除/�
   const activityHelpers = loader.load('utils/workspaceActivity.ts')
 
   const route = vue.reactive({ path: '/outline', query: { project_id: '1' } })
+  const routeReplacements = []
   const selectedProjectId = vue.ref(1)
   const projects = vue.ref([
     { id: 1, title: '项目一' },
@@ -562,7 +563,12 @@ test('OutlineWorkspaceView 支持移动端 tablist 键盘切换聚焦、删除/�
     'vue-i18n': { useI18n: () => ({ t: makeTranslator() }) },
     'vue-router': {
       useRoute: () => route,
-      useRouter: () => ({ replace: async () => {} }),
+      useRouter: () => ({
+        replace: async (target) => {
+          routeReplacements.push(target)
+          route.query = { ...target.query }
+        },
+      }),
     },
     '@/api/errors': { ApiError: Error, apiErrorMessage: (e, _t, fb) => e?.message || fb },
     '@/api/outline': {
@@ -681,7 +687,8 @@ test('OutlineWorkspaceView 支持移动端 tablist 键盘切换聚焦、删除/�
     await state.handleDeleteCharacter({ id: 11, name: '路人甲', status: 'active' })
     assert.deepEqual(deletedCharacterIds, [11])
 
-    // 5. 大纲存在未保存手改时切换项目被拦截；取消后恢复原项目 ID
+    // 5. 大纲存在未保存手改时切换项目被拦截（模拟 TopBar 先更新 route.query.project_id 再切项目）：
+    // 取消后同时恢复 selectedProjectId 与 route.query.project_id，不污染 URL
     let closedEditor = false
     let allowSwitch = false
     state.outlineEditingDirty.value = true
@@ -691,15 +698,20 @@ test('OutlineWorkspaceView 支持移动端 tablist 键盘切换聚焦、删除/�
         closedEditor = true
       },
     }
+    route.query = { project_id: '2' }
     selectedProjectId.value = 2
     await flush()
     assert.equal(selectedProjectId.value, 1, '取消切项目后应恢复原项目')
+    assert.equal(route.query.project_id, '1', '取消切项目后应同步回退 URL 中的 project_id')
+    assert.equal(routeReplacements.at(-1)?.query?.project_id, '1')
     assert.equal(closedEditor, false)
 
     allowSwitch = true
+    route.query = { project_id: '2' }
     selectedProjectId.value = 2
     await flush()
     assert.equal(selectedProjectId.value, 2)
+    assert.equal(route.query.project_id, '2')
     assert.equal(closedEditor, true)
   } finally {
     scope.stop()

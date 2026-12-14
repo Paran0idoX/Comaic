@@ -876,6 +876,17 @@ watch(selectedProjectId, (nextProjectId, previousProjectId) => {
       if (!confirmed) {
         revertingProjectSwitch = true
         selectedProjectId.value = previousProjectId
+        // TopBar.switchProject 会先更新 URL 的 ?project_id=，取消切换时同步回退路由参数。
+        if (routeProjectId.value !== previousProjectId) {
+          const restoredQuery: LocationQueryRaw = {
+            ...route.query,
+            project_id: String(previousProjectId),
+          }
+          if (activeOutlineTab.value !== 'outline' && restoredQuery.tab === undefined) {
+            restoredQuery.tab = activeOutlineTab.value
+          }
+          void router.replace({ query: restoredQuery })
+        }
         return
       }
       outlinePanelRef.value?.closeOutlineEditor()
