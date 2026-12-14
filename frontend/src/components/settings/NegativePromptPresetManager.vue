@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Delete, Plus, Star } from '@element-plus/icons-vue'
+import { Delete, Plus } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -25,6 +25,7 @@ const saving = ref(false)
 const presets = ref<ImageSpecPreset[]>([])
 const selectedId = ref<number | null>(null)
 const isCreating = ref(false)
+const validationAttempted = ref(false)
 
 const form = reactive({
   name: '',
@@ -64,6 +65,18 @@ const dirty = computed(
     serializeForm() !== savedSnapshot.value,
 )
 
+const nameError = computed(() =>
+  validationAttempted.value && form.name.trim().length === 0
+    ? t('negativePresets.nameRequired')
+    : '',
+)
+
+const contentError = computed(() =>
+  (validationAttempted.value || dirty.value) && !hasContent.value
+    ? t('negativePresets.contentRequired')
+    : '',
+)
+
 const fillForm = (preset: ImageSpecPreset) => {
   form.name = preset.name
   form.description = preset.description ?? ''
@@ -82,16 +95,51 @@ const resetForm = () => {
   savedSnapshot.value = serializeForm()
 }
 
-const selectPreset = (preset: ImageSpecPreset) => {
+const confirmDiscardIfDirty = async (): Promise<boolean> => {
+  if (!dirty.value) return true
+  try {
+    await ElMessageBox.confirm(
+      t('unsavedGuard.message'),
+      t('unsavedGuard.title'),
+      {
+        type: 'warning',
+        confirmButtonText: t('unsavedGuard.confirm'),
+        cancelButtonText: t('unsavedGuard.cancel'),
+        distinguishCancelAndClose: true,
+      },
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+const applySelectPreset = (preset: ImageSpecPreset) => {
   isCreating.value = false
   selectedId.value = preset.id
+  validationAttempted.value = false
   fillForm(preset)
 }
 
-const startCreate = () => {
+const applyStartCreate = () => {
   isCreating.value = true
   selectedId.value = null
+  validationAttempted.value = false
   resetForm()
+}
+
+const selectPreset = async (preset: ImageSpecPreset): Promise<boolean> => {
+  if (!isCreating.value && selectedId.value === preset.id) return true
+  if (!(await confirmDiscardIfDirty())) return false
+  applySelectPreset(preset)
+  return true
+}
+
+const startCreate = async (): Promise<boolean> => {
+  if (isCreating.value) return true
+  if (!(await confirmDiscardIfDirty())) return false
+  applyStartCreate()
+  return true
 }
 
 const load = async () => {
@@ -102,15 +150,16 @@ const load = async () => {
     if (selectedId.value !== null) {
       const existing = items.find((item) => item.id === selectedId.value)
       if (existing) {
+        validationAttempted.value = false
         fillForm(existing)
         return
       }
     }
     const defaultItem = items.find((item) => item.is_default) ?? items[0] ?? null
     if (defaultItem) {
-      selectPreset(defaultItem)
+      applySelectPreset(defaultItem)
     } else {
-      startCreate()
+      applyStartCreate()
     }
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('negativePresets.loadFailed')))
@@ -120,6 +169,7 @@ const load = async () => {
 }
 
 const save = async (): Promise<boolean> => {
+  validationAttempted.value = true
   if (!canSave.value) return false
   saving.value = true
   try {
@@ -139,33 +189,12 @@ const save = async (): Promise<boolean> => {
     ElMessage.success(t('negativePresets.saved'))
     selectedId.value = saved.id
     isCreating.value = false
+    validationAttempted.value = false
     await load()
     return true
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('negativePresets.saveFailed')))
     return false
-  } finally {
-    saving.value = false
-  }
-}
-
-const setAsDefault = async (preset: ImageSpecPreset) => {
-  if (preset.is_default || saving.value) return
-  saving.value = true
-  try {
-    await updateImageSpecPreset(preset.id, {
-      name: preset.name,
-      kind: 'negative_prompt',
-      content: preset.content ?? '',
-      description: preset.description ?? null,
-      tag_content: preset.tag_content ?? '',
-      natural_language_content: preset.natural_language_content ?? '',
-      is_default: true,
-    })
-    ElMessage.success(t('negativePresets.defaultUpdated'))
-    await load()
-  } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('negativePresets.saveFailed')))
   } finally {
     saving.value = false
   }
@@ -202,6 +231,7 @@ const removePreset = async (preset: ImageSpecPreset) => {
 }
 
 const discard = () => {
+  validationAttempted.value = false
   if (selectedPreset.value) {
     isCreating.value = false
     fillForm(selectedPreset.value)
@@ -265,11 +295,19 @@ defineExpose({
           type="button"
           class="negative-presets__item"
           :class="{ 'is-selected': !isCreating && selectedId === item.id }"
+          :aria-pressed="!isCreating && selectedId === item.id"
+          :aria-current="!isCreating && selectedId === item.id ? 'true' : undefined"
           @click="selectPreset(item)"
         >
           <span class="negative-presets__item-head">
-            <strong>{{ item.name }}</strong>
-            <el-tag v-if="item.is_default" size="small" type="success" effect="plain">
+            <strong class="negative-presets__item-name" :title="item.name">{{ item.name }}</strong>
+            <el-tag
+              v-if="item.is_default"
+              size="small"
+              type="success"
+              effect="plain"
+              class="negative-presets__item-badge"
+            >
               {{ t('negativePresets.defaultBadge') }}
             </el-tag>
           </span>
@@ -282,7 +320,12 @@ defineExpose({
 
       <el-form label-position="top" class="negative-presets__editor" @submit.prevent="save">
         <div class="negative-presets__editor-top">
-          <el-form-item :label="t('negativePresets.name')" required class="negative-presets__name">
+          <el-form-item
+            :label="t('negativePresets.name')"
+            :error="nameError"
+            required
+            class="negative-presets__name"
+          >
             <el-input
               v-model="form.name"
               maxlength="255"
@@ -307,6 +350,7 @@ defineExpose({
             v-model="form.tag_content"
             type="textarea"
             :rows="3"
+            :spellcheck="false"
             :placeholder="t('negativePresets.tagPlaceholder')"
           />
         </el-form-item>
@@ -320,20 +364,13 @@ defineExpose({
           />
         </el-form-item>
 
-        <p class="negative-presets__hint">{{ t('negativePresets.atLeastOneHint') }}</p>
+        <p v-if="contentError" role="alert" class="negative-presets__error">
+          {{ contentError }}
+        </p>
+        <p v-else class="negative-presets__hint">{{ t('negativePresets.atLeastOneHint') }}</p>
 
         <div class="negative-presets__editor-actions">
           <div class="negative-presets__editor-left">
-            <el-button
-              v-if="selectedPreset && !selectedPreset.is_default"
-              size="small"
-              plain
-              :icon="Star"
-              :disabled="saving"
-              @click="setAsDefault(selectedPreset)"
-            >
-              {{ t('negativePresets.setDefault') }}
-            </el-button>
             <el-button
               v-if="selectedPreset"
               size="small"
@@ -354,7 +391,7 @@ defineExpose({
               size="small"
               type="primary"
               :loading="saving"
-              :disabled="!canSave || (!isCreating && !dirty)"
+              :disabled="saving || (!isCreating && !dirty)"
               @click="save"
             >
               {{ t('projects.save') }}
@@ -368,6 +405,7 @@ defineExpose({
 
 <style scoped>
 .negative-presets {
+  container-type: inline-size;
   min-width: 0;
   overflow: hidden;
 }
@@ -376,6 +414,7 @@ defineExpose({
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 16px 24px;
   border-bottom: 1px solid var(--c-border);
@@ -398,6 +437,7 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   padding: 14px 12px;
   background: var(--c-surface-subtle);
   border-right: 1px solid var(--c-border);
@@ -408,6 +448,7 @@ defineExpose({
   flex-direction: column;
   gap: 4px;
   width: 100%;
+  min-width: 0;
   padding: 10px 12px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
@@ -431,28 +472,44 @@ defineExpose({
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   font-size: 13px;
+}
+
+.negative-presets__item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.negative-presets__item-badge {
+  flex-shrink: 0;
 }
 
 .negative-presets__item-meta {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   font-size: 11px;
   color: var(--c-ink-muted);
 }
 
 .negative-presets__editor {
+  min-width: 0;
   padding: 18px 24px;
 }
 
 .negative-presets__editor-top {
   display: flex;
   align-items: flex-start;
+  flex-wrap: wrap;
   gap: 16px;
 }
 
 .negative-presets__name {
-  flex: 1;
+  flex: 1 1 220px;
+  min-width: 0;
 }
 
 .negative-presets__hint {
@@ -461,10 +518,18 @@ defineExpose({
   font-size: 12px;
 }
 
+.negative-presets__error {
+  margin: -6px 0 14px;
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .negative-presets__editor-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding-top: 8px;
   border-top: 1px solid var(--c-border);
@@ -474,10 +539,11 @@ defineExpose({
 .negative-presets__editor-right {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
-@media (max-width: 767.98px) {
+@container (max-width: 920px) {
   .negative-presets__body {
     grid-template-columns: minmax(0, 1fr);
   }

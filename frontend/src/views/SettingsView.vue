@@ -10,7 +10,7 @@ import {
   Star,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteUpdate, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 
@@ -74,13 +74,75 @@ const selectedConfigId = ref<number | null>(null)
 const isCreating = ref(false)
 const modelDraft = ref('')
 const providerManuallySelected = ref(false)
-const activeSettingsTab = ref<SettingsTabKey>(parseSettingsTab(route.query.tab))
+const isNegativePresetsDeepLink = (
+  query: typeof route.query,
+  hash: string | undefined,
+): boolean => {
+  const rawSection = Array.isArray(query.section) ? query.section[0] : query.section
+  return rawSection === 'negative-presets' || hash === '#negative-presets'
+}
+
+const activeSettingsTab = ref<SettingsTabKey>(
+  isNegativePresetsDeepLink(route.query, route.hash)
+    ? 'image-tools'
+    : parseSettingsTab(route.query.tab),
+)
 const isNarrowViewport = ref(false)
 let narrowViewportMedia: MediaQueryList | null = null
+
+const tabsListRef = ref<HTMLElement | null>(null)
+const canScrollTabsRight = ref(false)
+let tabsResizeObserver: ResizeObserver | null = null
+const tabButtonRefs = new Map<SettingsTabKey, HTMLElement>()
+const negativePresetsAnchorRef = ref<HTMLElement | null>(null)
+const highlightNegativePresets = ref(false)
+let highlightNegativePresetsTimer: ReturnType<typeof setTimeout> | null = null
+let pendingNegativePresetsFocus = false
+
+const setTabButtonRef = (key: SettingsTabKey, el: unknown) => {
+  if (el && typeof (el as { focus?: unknown }).focus === 'function') {
+    tabButtonRefs.set(key, el as HTMLElement)
+  } else {
+    tabButtonRefs.delete(key)
+  }
+}
+
+const syncTabsScrollState = () => {
+  const el = tabsListRef.value
+  if (!el) {
+    canScrollTabsRight.value = false
+    return
+  }
+  canScrollTabsRight.value = el.scrollWidth - (el.scrollLeft + el.clientWidth) > 2
+}
+
+const focusNegativePresetsSection = async () => {
+  pendingNegativePresetsFocus = false
+  await nextTick()
+  const el = negativePresetsAnchorRef.value
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+  highlightNegativePresets.value = true
+  if (highlightNegativePresetsTimer !== null) {
+    clearTimeout(highlightNegativePresetsTimer)
+  }
+  highlightNegativePresetsTimer = setTimeout(() => {
+    highlightNegativePresets.value = false
+    highlightNegativePresetsTimer = null
+  }, 2000)
+}
+
+const onSettingsPanelAfterEnter = () => {
+  if (pendingNegativePresetsFocus && activeSettingsTab.value === 'image-tools') {
+    void focusNegativePresetsSection()
+  }
+}
 
 const syncNarrowViewport = () => {
   if (!narrowViewportMedia) return
   isNarrowViewport.value = narrowViewportMedia.matches
+  void nextTick().then(syncTabsScrollState)
 }
 
 const runtimeDetailsExpanded = ref(false)
@@ -199,7 +261,9 @@ const unsavedGuard = useUnsavedGuard({
 
 // 拦截浏览器前进/后退引起的同路由 ?tab= 切换，防止未保存表单因切页卸载而静默丢失。
 onBeforeRouteUpdate(async (to) => {
-  const nextTab = parseSettingsTab(to.query.tab)
+  const nextTab = isNegativePresetsDeepLink(to.query, to.hash)
+    ? 'image-tools'
+    : parseSettingsTab(to.query.tab)
   if (nextTab === activeSettingsTab.value || !hasUnsavedChanges.value) {
     return true
   }
@@ -338,18 +402,49 @@ const discardActiveTabChanges = () => {
   discardConsistencySettings()
 }
 
-const selectSettingsTab = async (nextTab: SettingsTabKey) => {
-  if (nextTab === activeSettingsTab.value) return
+const selectSettingsTab = async (nextTab: SettingsTabKey): Promise<boolean> => {
+  if (nextTab === activeSettingsTab.value) return true
   if (hasUnsavedChanges.value) {
     const confirmed = await unsavedGuard.confirmDiscard()
-    if (!confirmed) return
+    if (!confirmed) return false
     discardActiveTabChanges()
     resetChildDirtyFlags()
   }
   activeSettingsTab.value = nextTab
   const nextQuery: LocationQueryRaw = { ...route.query, tab: nextTab }
-  if (route.query.tab !== nextTab) {
-    await router.replace({ query: nextQuery })
+  const hadNegativeSection = nextQuery.section !== undefined
+  if (hadNegativeSection) {
+    delete nextQuery.section
+  }
+  const hadNegativeHash = route.hash === '#negative-presets'
+  if (route.query.tab !== nextTab || hadNegativeSection || hadNegativeHash) {
+    await router.replace(hadNegativeHash ? { query: nextQuery, hash: '' } : { query: nextQuery })
+  }
+  return true
+}
+
+const handleSettingsTabKeydown = async (event: KeyboardEvent, index: number) => {
+  const items = settingsNavItems.value
+  if (items.length === 0) return
+  let targetIndex = -1
+  if (event.key === 'ArrowRight') {
+    targetIndex = (index + 1) % items.length
+  } else if (event.key === 'ArrowLeft') {
+    targetIndex = (index - 1 + items.length) % items.length
+  } else if (event.key === 'Home') {
+    targetIndex = 0
+  } else if (event.key === 'End') {
+    targetIndex = items.length - 1
+  } else {
+    return
+  }
+  event.preventDefault()
+  const nextItem = items[targetIndex]
+  if (!nextItem) return
+  const switched = await selectSettingsTab(nextItem.key)
+  if (switched) {
+    await nextTick()
+    tabButtonRefs.get(nextItem.key)?.focus()
   }
 }
 
@@ -677,15 +772,28 @@ const formatDate = (value: string | undefined) => {
 }
 
 watch(
-  () => route.query.tab,
-  (rawTab) => {
-    const parsed = parseSettingsTab(rawTab)
-    if (parsed !== activeSettingsTab.value) {
+  () => [route.query.tab, route.query.section, route.hash] as const,
+  ([rawTab, , rawHash]) => {
+    const wantsNegativePresets = isNegativePresetsDeepLink(route.query, rawHash)
+    const parsed = wantsNegativePresets ? 'image-tools' : parseSettingsTab(rawTab)
+    const tabChanged = parsed !== activeSettingsTab.value
+    if (tabChanged) {
       resetChildDirtyFlags()
       activeSettingsTab.value = parsed
     }
+    if (wantsNegativePresets) {
+      if (tabChanged) {
+        pendingNegativePresetsFocus = true
+      } else {
+        void focusNegativePresetsSection()
+      }
+    }
   },
 )
+
+watch(locale, () => {
+  void nextTick().then(syncTabsScrollState)
+})
 
 watch(activeSettingsTab, (tab) => {
   if (tab === 'evaluation' && consistencyRuntime.value === null && !loadingConsistencySettings.value) {
@@ -699,14 +807,34 @@ onMounted(() => {
     syncNarrowViewport()
     narrowViewportMedia.addEventListener('change', syncNarrowViewport)
   }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', syncTabsScrollState)
+  }
+  if (typeof ResizeObserver === 'function' && tabsListRef.value) {
+    tabsResizeObserver = new ResizeObserver(syncTabsScrollState)
+    tabsResizeObserver.observe(tabsListRef.value)
+  }
+  void nextTick().then(syncTabsScrollState)
   void loadConfigs()
   if (activeSettingsTab.value === 'evaluation') {
     void loadConsistencySettings()
+  }
+  if (isNegativePresetsDeepLink(route.query, route.hash)) {
+    void focusNegativePresetsSection()
   }
 })
 
 onBeforeUnmount(() => {
   narrowViewportMedia?.removeEventListener('change', syncNarrowViewport)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', syncTabsScrollState)
+  }
+  tabsResizeObserver?.disconnect()
+  tabsResizeObserver = null
+  if (highlightNegativePresetsTimer !== null) {
+    clearTimeout(highlightNegativePresetsTimer)
+    highlightNegativePresetsTimer = null
+  }
 })
 </script>
 
@@ -715,25 +843,49 @@ onBeforeUnmount(() => {
     <ReturnToWorkspaceBar />
 
     <!-- 顶部吸顶水平分段导航，释放左侧 238px 工作宽度，全页严格零渐变。 -->
-    <nav class="sheet settings-tabs" role="tablist" :aria-label="t('settings.title')">
-      <button
-        v-for="item in settingsNavItems"
-        :key="item.key"
-        type="button"
-        role="tab"
-        class="settings-tabs__item"
-        :class="{ 'is-active': activeSettingsTab === item.key }"
-        :aria-selected="activeSettingsTab === item.key"
-        :data-testid="`settings-tab-${item.key}`"
-        @click="selectSettingsTab(item.key)"
+    <nav
+      class="sheet settings-tabs"
+      :class="{ 'settings-tabs--can-scroll-right': canScrollTabsRight }"
+      :aria-label="t('settings.title')"
+    >
+      <div
+        ref="tabsListRef"
+        class="settings-tabs__list"
+        role="tablist"
+        :aria-label="t('settings.title')"
+        @scroll="syncTabsScrollState"
       >
-        {{ item.label }}
-      </button>
+        <button
+          v-for="(item, index) in settingsNavItems"
+          :id="`settings-tab-${item.key}`"
+          :key="item.key"
+          :ref="(el) => setTabButtonRef(item.key, el)"
+          type="button"
+          role="tab"
+          class="settings-tabs__item"
+          :class="{ 'is-active': activeSettingsTab === item.key }"
+          :aria-selected="activeSettingsTab === item.key"
+          :aria-controls="`settings-panel-${item.key}`"
+          :tabindex="activeSettingsTab === item.key ? 0 : -1"
+          :data-testid="`settings-tab-${item.key}`"
+          @click="selectSettingsTab(item.key)"
+          @keydown="handleSettingsTabKeydown($event, index)"
+        >
+          {{ item.label }}
+        </button>
+      </div>
     </nav>
 
     <div class="settings-content">
-      <Transition name="settings-panel" mode="out-in">
-        <div v-if="activeSettingsTab === 'api'" key="api" class="settings-panel-group">
+      <Transition name="settings-panel" mode="out-in" @after-enter="onSettingsPanelAfterEnter">
+        <div
+          v-if="activeSettingsTab === 'api'"
+          id="settings-panel-api"
+          key="api"
+          role="tabpanel"
+          aria-labelledby="settings-tab-api"
+          class="settings-panel-group"
+        >
         <section
           class="sheet api-workspace"
           :class="{ 'api-workspace--single': configs.length === 0 }"
@@ -826,7 +978,7 @@ onBeforeUnmount(() => {
               </div>
             </header>
 
-            <el-form label-position="top" class="settings-form">
+            <el-form label-position="top" class="settings-form" @submit.prevent="saveConfig">
               <div class="api-form-grid">
                 <el-form-item :label="t('settings.llm.name')">
                   <el-input v-model="form.name" :aria-label="t('settings.llm.name')" />
@@ -897,7 +1049,7 @@ onBeforeUnmount(() => {
                       :spellcheck="false"
                       :placeholder="t('settings.llm.modelPlaceholder')"
                       :aria-label="t('settings.llm.modelNames')"
-                      @keyup.enter="addModelName"
+                      @keydown.enter.prevent="addModelName"
                     />
                     <el-button :icon="Plus" @click="addModelName">
                       {{ t('settings.actions.addModel') }}
@@ -962,8 +1114,12 @@ onBeforeUnmount(() => {
             </div>
           </header>
           <div class="ai-language-card__body">
-            <el-form label-position="top" class="ai-language-card__form">
-              <el-form-item :label="t('aiOutputLanguage.defaultLabel')">
+            <el-form
+              label-position="top"
+              class="ai-language-card__form"
+              @submit.prevent="saveAiOutputLanguage"
+            >
+              <el-form-item for="" :label="t('aiOutputLanguage.defaultLabel')">
                 <template #label>
                   <span class="field-with-info">
                     {{ t('aiOutputLanguage.defaultLabel') }}
@@ -1014,29 +1170,49 @@ onBeforeUnmount(() => {
 
         <div
           v-else-if="activeSettingsTab === 'image-tools'"
+          id="settings-panel-image-tools"
           key="image-tools"
+          role="tabpanel"
+          aria-labelledby="settings-tab-image-tools"
           class="settings-panel-group"
         >
           <ImageToolManager
             ref="imageToolManagerRef"
             @dirty-change="imageToolDirty = $event"
           />
-          <NegativePromptPresetManager
-            ref="negativePresetManagerRef"
-            @dirty-change="negativePresetsDirty = $event"
+          <div
+            id="negative-presets"
+            ref="negativePresetsAnchorRef"
+            class="settings-anchor-target"
+            :class="{ 'is-highlighted': highlightNegativePresets }"
+          >
+            <NegativePromptPresetManager
+              ref="negativePresetManagerRef"
+              @dirty-change="negativePresetsDirty = $event"
+            />
+          </div>
+        </div>
+
+        <div
+          v-else-if="activeSettingsTab === 'prompts'"
+          id="settings-panel-prompts"
+          key="prompts"
+          role="tabpanel"
+          aria-labelledby="settings-tab-prompts"
+          class="settings-panel-group"
+        >
+          <SystemPromptManager
+            ref="systemPromptManagerRef"
+            @dirty-change="onSystemPromptsDirtyChange"
           />
         </div>
 
-        <SystemPromptManager
-          v-else-if="activeSettingsTab === 'prompts'"
-          key="prompts"
-          ref="systemPromptManagerRef"
-          @dirty-change="onSystemPromptsDirtyChange"
-        />
-
         <div
           v-else-if="activeSettingsTab === 'review-rules'"
+          id="settings-panel-review-rules"
           key="review-rules"
+          role="tabpanel"
+          aria-labelledby="settings-tab-review-rules"
           class="settings-panel-group"
         >
         <!-- 合并脚本并发数与 Jev 监督开关至一张单纸面双区面板，消除孤立稀疏大卡与嵌套边框。 -->
@@ -1045,8 +1221,12 @@ onBeforeUnmount(() => {
             <header class="runtime-pane-header">
               <h2>{{ t('settings.generation.title') }}</h2>
             </header>
-            <el-form label-position="top" class="runtime-pane-form">
-              <el-form-item :label="t('settings.generation.scriptSectionMaxConcurrency')">
+            <el-form
+              label-position="top"
+              class="runtime-pane-form"
+              @submit.prevent="saveAppSettings"
+            >
+              <el-form-item for="" :label="t('settings.generation.scriptSectionMaxConcurrency')">
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.generation.scriptSectionMaxConcurrency') }}
@@ -1095,7 +1275,10 @@ onBeforeUnmount(() => {
 
         <div
           v-else-if="activeSettingsTab === 'evaluation'"
+          id="settings-panel-evaluation"
           key="evaluation"
+          role="tabpanel"
+          aria-labelledby="settings-tab-evaluation"
           class="settings-panel-group"
         >
         <!-- 卡片 1，只读本地评测环境，与可编辑阈值彻底解耦。 -->
@@ -1218,8 +1401,16 @@ onBeforeUnmount(() => {
           </header>
 
           <div class="settings-form">
-            <el-form label-position="top" class="consistency-threshold-grid">
-              <el-form-item :label="t('settings.consistency.cidsCrossMin')" class="threshold-cell">
+            <el-form
+              label-position="top"
+              class="consistency-threshold-grid"
+              @submit.prevent="saveConsistencySettings"
+            >
+              <el-form-item
+                for=""
+                :label="t('settings.consistency.cidsCrossMin')"
+                class="threshold-cell"
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.consistency.cidsCrossMin') }}
@@ -1236,9 +1427,14 @@ onBeforeUnmount(() => {
                   :max="1"
                   :step="0.01"
                   :precision="2"
+                  :aria-label="t('settings.consistency.cidsCrossMin')"
                 />
               </el-form-item>
-              <el-form-item :label="t('settings.consistency.cidsSelfMin')" class="threshold-cell">
+              <el-form-item
+                for=""
+                :label="t('settings.consistency.cidsSelfMin')"
+                class="threshold-cell"
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.consistency.cidsSelfMin') }}
@@ -1255,9 +1451,14 @@ onBeforeUnmount(() => {
                   :max="1"
                   :step="0.01"
                   :precision="2"
+                  :aria-label="t('settings.consistency.cidsSelfMin')"
                 />
               </el-form-item>
-              <el-form-item :label="t('settings.consistency.csdCrossMin')" class="threshold-cell">
+              <el-form-item
+                for=""
+                :label="t('settings.consistency.csdCrossMin')"
+                class="threshold-cell"
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.consistency.csdCrossMin') }}
@@ -1274,9 +1475,14 @@ onBeforeUnmount(() => {
                   :max="1"
                   :step="0.01"
                   :precision="2"
+                  :aria-label="t('settings.consistency.csdCrossMin')"
                 />
               </el-form-item>
-              <el-form-item :label="t('settings.consistency.csdSelfMin')" class="threshold-cell">
+              <el-form-item
+                for=""
+                :label="t('settings.consistency.csdSelfMin')"
+                class="threshold-cell"
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.consistency.csdSelfMin') }}
@@ -1293,9 +1499,14 @@ onBeforeUnmount(() => {
                   :max="1"
                   :step="0.01"
                   :precision="2"
+                  :aria-label="t('settings.consistency.csdSelfMin')"
                 />
               </el-form-item>
-              <el-form-item :label="t('settings.consistency.occmMin')" class="threshold-cell">
+              <el-form-item
+                for=""
+                :label="t('settings.consistency.occmMin')"
+                class="threshold-cell"
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.consistency.occmMin') }}
@@ -1312,9 +1523,14 @@ onBeforeUnmount(() => {
                   :max="100"
                   :step="1"
                   :precision="1"
+                  :aria-label="t('settings.consistency.occmMin')"
                 />
               </el-form-item>
-              <el-form-item :label="t('settings.consistency.copyPasteMax')" class="threshold-cell">
+              <el-form-item
+                for=""
+                :label="t('settings.consistency.copyPasteMax')"
+                class="threshold-cell"
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('settings.consistency.copyPasteMax') }}
@@ -1331,6 +1547,7 @@ onBeforeUnmount(() => {
                   :max="1"
                   :step="0.01"
                   :precision="2"
+                  :aria-label="t('settings.consistency.copyPasteMax')"
                 />
               </el-form-item>
             </el-form>
@@ -1366,6 +1583,11 @@ onBeforeUnmount(() => {
   position: sticky;
   top: var(--topbar-height);
   z-index: 10;
+  min-height: 44px;
+  overflow: hidden;
+}
+
+.settings-tabs__list {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1375,7 +1597,7 @@ onBeforeUnmount(() => {
   scrollbar-width: none;
 }
 
-.settings-tabs::-webkit-scrollbar {
+.settings-tabs__list::-webkit-scrollbar {
   display: none;
 }
 
@@ -1429,6 +1651,19 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
+}
+
+.settings-anchor-target {
+  min-width: 0;
+  scroll-margin-top: calc(var(--topbar-height) + 60px);
+  border-radius: var(--radius-md);
+  transition: box-shadow 220ms ease;
+}
+
+.settings-anchor-target.is-highlighted {
+  box-shadow:
+    0 0 0 2px var(--c-accent),
+    0 0 0 6px var(--c-accent-ring);
 }
 
 /* 设置页二级页签切换，纯透明度轻淡过渡，零位移、零渐变。 */
@@ -1892,6 +2127,17 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 767.98px) {
+  .settings-tabs--can-scroll-right::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 32px;
+    pointer-events: none;
+    box-shadow: var(--shadow-scroll-fade-right);
+  }
+
   .panel-header,
   .settings-form,
   .settings-footer,

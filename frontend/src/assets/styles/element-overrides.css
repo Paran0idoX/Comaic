@@ -1,18 +1,21 @@
 /* Element Plus 主题变量映射，统一源自 tokens.css 的 --c-* 单一事实源。 */
 :root {
   --el-color-primary: var(--c-accent);
-  --el-color-primary-light-3: #5b98ff;
-  --el-color-primary-light-5: #8eb8ff;
+  --el-color-primary-light-3: var(--c-accent-light-3);
+  --el-color-primary-light-5: var(--c-accent-light-5);
   --el-color-primary-light-7: var(--c-accent-border);
-  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-8: var(--c-accent-light-8);
   --el-color-primary-light-9: var(--c-accent-soft);
   --el-color-primary-dark-2: var(--c-accent-hover);
 
   --el-color-success: var(--c-job-succeeded-fg);
+  --el-color-success-light-5: var(--c-job-succeeded-border);
   --el-color-success-light-9: var(--c-job-succeeded-bg);
   --el-color-warning: var(--c-job-suspended-fg);
+  --el-color-warning-light-5: var(--c-job-suspended-border);
   --el-color-warning-light-9: var(--c-job-suspended-bg);
   --el-color-danger: var(--c-job-failed-fg);
+  --el-color-danger-light-5: var(--c-job-failed-border);
   --el-color-danger-light-9: var(--c-job-failed-bg);
   --el-color-info: var(--c-ink-muted);
 
@@ -24,12 +27,12 @@
 
   --el-border-color: var(--c-border);
   --el-border-color-light: var(--c-border);
-  --el-border-color-lighter: #edf2f7;
+  --el-border-color-lighter: var(--c-border-subtle);
 
   --el-text-color-primary: var(--c-ink-primary);
   --el-text-color-regular: var(--c-ink-secondary);
   --el-text-color-secondary: var(--c-ink-muted);
-  --el-text-color-placeholder: #94a3b8;
+  --el-text-color-placeholder: var(--c-ink-placeholder);
 
   --el-disabled-bg-color: var(--c-disabled-bg);
   --el-disabled-text-color: var(--c-disabled-fg);
@@ -95,11 +98,11 @@
 }
 
 .el-input__wrapper.is-focus,
-.el-textarea__inner:focus,
+.el-textarea__inner:focus-visible,
 .el-select__wrapper.is-focused {
   box-shadow:
     0 0 0 1px var(--c-accent) inset,
-    0 0 0 3px rgba(23, 109, 255, 0.14);
+    0 0 0 3px var(--c-accent-ring);
 }
 
 .el-table {

@@ -394,6 +394,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
       createProjectCharacter: async () => ({}),
       updateProjectCharacter: async () => ({}),
       deleteProjectCharacter: async () => undefined,
+      getProjectCharacterUsage: async () => ({ id: 1, binding_count: 0, scripts: [] }),
       extractCharactersFromOutline: async () => ({ job: { id: 1, target_id: 1, status: 'queued' } }),
       applyCharacterExtraction: async () => ({ proposal: {}, characters: [] }),
       discardCharacterExtraction: async () => ({}),
@@ -418,6 +419,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     '@/components/outline/ProjectCharacterDialog.vue': {},
     '@/components/outline/outlineUi': outlineUi,
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/OutputLanguageSelect.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
     '@/runs/characterExtraction': extractionRun,
@@ -519,7 +521,19 @@ test('CharacterExtractionDiffDrawer 默认勾选新增/更新且不自动归档�
   const emitted = []
   const comp = compileSfcSetup('components/outline/CharacterExtractionDiffDrawer.vue', {
     '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: { success() {}, error() {}, warning() {}, info() {} },
+      ElMessageBox: { confirm: async () => 'confirm' },
+    },
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/composables/useUnsavedGuard': {
+      useUnsavedGuard: ({ isDirty }) => ({
+        dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
+        confirmDiscard: async () => true,
+        bypassNextLeave: () => {},
+        dispose: () => {},
+      }),
+    },
   })
   const props = vue.reactive({
     modelValue: true,
@@ -628,7 +642,7 @@ test('CharacterExtractionDiffDrawer 默认勾选新增/更新且不自动归档�
     assert.equal(emitted[0][2].upserts.length, 2)
     assert.deepEqual(emitted[0][2].archive_character_ids, [12])
 
-    state.handleDiscard()
+    await state.handleDiscard()
     assert.deepEqual(emitted[1], ['discard', 42])
   } finally {
     scope.stop()
@@ -1079,6 +1093,169 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     state.consistencySettings.occm_min = 80
     assert.equal(state.consistencySettingsDirty.value, true)
     assert.equal(state.hasUnsavedChanges.value, true)
+
+    // 恢复干净后测试键盘 Left/Right/Home/End 导航并聚焦激活标签
+    state.discardConsistencySettings()
+    assert.equal(state.hasUnsavedChanges.value, false)
+    const focusedTabs = []
+    for (const key of ['api', 'image-tools', 'prompts', 'review-rules', 'evaluation']) {
+      state.setTabButtonRef(key, { focus: () => focusedTabs.push(key) })
+    }
+    let keyPrevented = false
+    await state.handleSettingsTabKeydown({ key: 'ArrowRight', preventDefault: () => { keyPrevented = true } }, 4)
+    assert.equal(keyPrevented, true)
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.equal(focusedTabs.at(-1), 'api')
+    await state.handleSettingsTabKeydown({ key: 'ArrowLeft', preventDefault: () => {} }, 0)
+    assert.equal(state.activeSettingsTab.value, 'evaluation')
+    assert.equal(focusedTabs.at(-1), 'evaluation')
+    await state.handleSettingsTabKeydown({ key: 'Home', preventDefault: () => {} }, 4)
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.equal(focusedTabs.at(-1), 'api')
+
+    // 移动端横向可滚动检测控制右侧渐隐提示状态
+    state.tabsListRef.value = { scrollWidth: 500, clientWidth: 320, scrollLeft: 0 }
+    state.syncTabsScrollState()
+    assert.equal(state.canScrollTabsRight.value, true)
+    state.tabsListRef.value = { scrollWidth: 500, clientWidth: 320, scrollLeft: 180 }
+    state.syncTabsScrollState()
+    assert.equal(state.canScrollTabsRight.value, false)
+
+    // section=negative-presets 深链自动切到 image-tools、滚动定位并短暂高亮
+    let scrolledToNegative = false
+    state.negativePresetsAnchorRef.value = {
+      scrollIntoView: () => { scrolledToNegative = true },
+    }
+    route.query = { tab: 'image-tools', section: 'negative-presets', return_to: '/outline?project_id=3' }
+    await flush()
+    assert.equal(state.activeSettingsTab.value, 'image-tools')
+    state.onSettingsPanelAfterEnter()
+    await flush()
+    assert.equal(scrolledToNegative, true)
+    assert.equal(state.highlightNegativePresets.value, true)
+
+    // 从深链切走其他 tab 时清理 section 参数，不会弹回 image-tools
+    await state.selectSettingsTab('api')
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.equal(route.query.section, undefined)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('NegativePromptPresetManager 拦截未保存切换、显式内联校验且移除冲突的左下角设默认按钮', async () => {
+  let mountedHook = null
+  let confirmResult = false
+  let confirmCalls = 0
+  let createCalls = 0
+  let updateCalls = 0
+  const presetItems = [
+    {
+      id: 1,
+      name: '通用漫剧负向词',
+      kind: 'negative_prompt',
+      content: '',
+      description: '默认',
+      tag_content: 'lowres, bad hands',
+      natural_language_content: '',
+      is_default: true,
+    },
+    {
+      id: 2,
+      name: '厚涂画风负向词',
+      kind: 'negative_prompt',
+      content: '',
+      description: '',
+      tag_content: '',
+      natural_language_content: 'Avoid blurry strokes.',
+      is_default: false,
+    },
+  ]
+
+  const comp = compileSfcSetup('components/settings/NegativePromptPresetManager.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: () => {},
+    },
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: { success() {}, error() {} },
+      ElMessageBox: {
+        confirm: async () => {
+          confirmCalls += 1
+          if (!confirmResult) throw 'cancel'
+          return 'confirm'
+        },
+      },
+    },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => presetItems.map((p) => ({ ...p })),
+      createImageSpecPreset: async (payload) => {
+        createCalls += 1
+        return { id: 3, ...payload }
+      },
+      updateImageSpecPreset: async (id, payload) => {
+        updateCalls += 1
+        return { id, ...payload }
+      },
+      deleteImageSpecPreset: async () => {},
+    },
+    '@/components/workspace/InfoTip.vue': {},
+  })
+
+  const emitted = []
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup({}, { emit: (e, v) => emitted.push([e, v]), expose() {} }),
+  )
+  try {
+    mountedHook()
+    await flush()
+    assert.equal(state.selectedId.value, 1)
+    assert.equal(state.dirty.value, false)
+
+    // 修改表单产生脏态 -> 切预设或新建时弹窗确认，取消则保留当前编辑
+    state.form.tag_content = 'lowres, extra limbs'
+    await flush()
+    assert.equal(state.dirty.value, true)
+    assert.deepEqual(emitted.at(-1), ['dirty-change', true])
+
+    confirmResult = false
+    assert.equal(await state.selectPreset(presetItems[1]), false)
+    assert.equal(confirmCalls, 1)
+    assert.equal(state.selectedId.value, 1)
+    assert.equal(state.form.tag_content, 'lowres, extra limbs')
+
+    assert.equal(await state.startCreate(), false)
+    assert.equal(confirmCalls, 2)
+    assert.equal(state.isCreating.value, false)
+
+    // 清空两个负向词框立即展示内联校验错误且阻止保存
+    state.form.tag_content = '   '
+    state.form.natural_language_content = ''
+    assert.equal(state.contentError.value, 'negativePresets.contentRequired')
+    assert.equal(await state.save(), false)
+    assert.equal(updateCalls, 0)
+
+    // 确认放弃后可切换到新建模式；缺名称和内容时点击保存显示内联报错
+    confirmResult = true
+    assert.equal(await state.startCreate(), true)
+    assert.equal(state.isCreating.value, true)
+    assert.equal(await state.save(), false)
+    assert.equal(state.nameError.value, 'negativePresets.nameRequired')
+    assert.equal(state.contentError.value, 'negativePresets.contentRequired')
+    assert.equal(createCalls, 0)
+
+    // 补齐名称和描述式负向词后保存成功
+    state.form.name = '水墨负向词'
+    state.form.natural_language_content = 'Avoid neon plastic sheen.'
+    assert.equal(state.nameError.value, '')
+    assert.equal(state.contentError.value, '')
+    assert.equal(await state.save(), true)
+    assert.equal(createCalls, 1)
   } finally {
     scope.stop()
   }
@@ -1228,6 +1405,7 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
     'views/SettingsView.vue',
     'components/settings/ImageToolManager.vue',
     'components/settings/JevSettingsCard.vue',
+    'components/settings/NegativePromptPresetManager.vue',
     'components/settings/ScriptReviewRuleManager.vue',
     'components/settings/SystemPromptManager.vue',
     'components/settings/SystemPromptEditor.vue',
@@ -1299,10 +1477,36 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
   assert.match(settingsViewSource, /ReturnToWorkspaceBar/)
   assert.match(settingsViewSource, /useUnsavedGuard/)
   assert.equal(settingsViewSource.includes('settings-unsaved-bar'), false, 'SettingsView must not render competing bottom unsaved bar')
-  assert.match(settingsViewSource, /role="tablist"/)
+  assert.doesNotMatch(settingsViewSource, /<nav[^>]*role="tablist"/, 'SettingsView must keep <nav> landmark and put role="tablist" on inner container')
+  assert.match(settingsViewSource, /<div[\s\S]*?role="tablist"/)
+  assert.match(settingsViewSource, /aria-controls="`settings-panel-/)
+  assert.match(settingsViewSource, /role="tabpanel"/)
+  assert.match(settingsViewSource, /aria-labelledby="settings-tab-/)
+  assert.match(settingsViewSource, /id="negative-presets"/)
+  assert.match(settingsViewSource, /@submit\.prevent="saveConfig"/)
+  assert.match(settingsViewSource, /settings-tabs--can-scroll-right/)
   assert.match(settingsViewSource, /<button[\s\S]*class="config-item"/)
   assert.match(settingsViewSource, /autocomplete="off"/)
   assert.match(settingsViewSource, /:spellcheck="false"/)
+
+  // SettingsView 中凡在 #label 内包含 InfoTip 的 el-form-item 均须声明 for=""，防止 button 嵌套进 <label>
+  const formItemsWithInfoTip =
+    settingsViewSource.match(/<el-form-item\b[\s\S]*?<\/el-form-item>/g)?.filter((block) =>
+      /<template #label>[\s\S]*?<InfoTip[\s\S]*?<\/template>/.test(block),
+    ) ?? []
+  assert.equal(formItemsWithInfoTip.length, 8)
+  for (const block of formItemsWithInfoTip) {
+    assert.match(block, /<el-form-item\b[^>]*\bfor=""/, 'el-form-item with #label InfoTip must pass for=""')
+    assert.match(block, /:aria-label=/, 'Control inside el-form-item[for=""] must carry explicit :aria-label')
+  }
+
+  const negativePresetsSource = read('components/settings/NegativePromptPresetManager.vue')
+  assert.doesNotMatch(negativePresetsSource, /setAsDefault/, 'NegativePromptPresetManager must not keep conflicting setAsDefault button')
+  assert.match(negativePresetsSource, /:aria-pressed=/)
+  assert.match(negativePresetsSource, /:aria-current=/)
+  assert.match(negativePresetsSource, /:spellcheck="false"/)
+  assert.match(negativePresetsSource, /@container\s*\(max-width:\s*920px\)/)
+  assert.match(negativePresetsSource, /role="alert"/)
 
   const jevSource = read('components/settings/JevSettingsCard.vue')
   assert.equal(/:key="`?\$\{loaded\}/.test(jevSource), false, 'JevSettingsCard must not use dynamic :key on threshold input')
