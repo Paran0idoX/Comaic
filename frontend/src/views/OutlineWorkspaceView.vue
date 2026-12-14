@@ -17,6 +17,7 @@ import {
   discardCharacterExtraction,
   extractCharactersFromOutline,
   getPendingCharacterExtraction,
+  getProjectCharacterUsage,
   listOutlineVersions,
   listProjectCharacters,
   resolveOutlineSession,
@@ -28,6 +29,7 @@ import {
   type CreateProjectCharacterPayload,
   type OutlineVersion,
   type ProjectCharacter,
+  type ProjectCharacterUsage,
   type UpdateProjectCharacterPayload,
 } from '@/api/outline'
 import type { Project } from '@/api/projects'
@@ -38,15 +40,20 @@ import CharacterExtractionDiffDrawer from '@/components/outline/CharacterExtract
 import ConversationPanel, {
   type ConversationMessage,
 } from '@/components/outline/ConversationPanel.vue'
-import OutlinePanel from '@/components/outline/OutlinePanel.vue'
+import OutlinePanel, {
+  type SaveOutlineRequestPayload,
+} from '@/components/outline/OutlinePanel.vue'
 import ProjectCharacterDialog from '@/components/outline/ProjectCharacterDialog.vue'
 import {
   buildOutlineStageItems,
+  extractCharacterInUseParams,
+  formatCharacterUsageSummary,
   isActiveLlmConfigReady,
   parseOutlineTab,
   type OutlinePanelTab,
 } from '@/components/outline/outlineUi'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
+import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import StageStatusStrip from '@/components/workspace/StageStatusStrip.vue'
 import WorkspaceContextBar from '@/components/workspace/WorkspaceContextBar.vue'
 import { useJob } from '@/composables/useJob'
@@ -84,6 +91,11 @@ const characterDialogVisible = ref(false)
 const editingCharacter = ref<ProjectCharacter | null>(null)
 const diffDrawerVisible = ref(false)
 const dismissedExtractionJobId = ref<number | null>(null)
+const outlineEditingDirty = ref(false)
+
+const outlinePanelRef = ref<InstanceType<typeof OutlinePanel> | null>(null)
+const chatTabButtonRef = ref<HTMLButtonElement | null>(null)
+const outlineTabButtonRef = ref<HTMLButtonElement | null>(null)
 
 const threadId = ref('')
 const messages = ref<ConversationMessage[]>([])
@@ -96,6 +108,7 @@ const mobilePane = ref<'chat' | 'outline'>(activeOutlineTab.value === 'outline' 
 let sessionLoadToken = 0
 let chatAbortController: AbortController | null = null
 let streamingAgentMessageId: number | null = null
+let revertingProjectSwitch = false
 
 const routeProjectId = computed(() => {
   const rawProjectId = route.query.project_id
@@ -159,10 +172,18 @@ const extractionJob = useJob<CharacterExtractionRunState>('comic_project', selec
   discoverActiveOnly: true,
   enabled: () => selectedProjectId.value !== null,
   onEvent: (event, currentJob) => {
-    if (currentJob && currentJob.project_id !== null && currentJob.project_id !== selectedProjectId.value) {
+    if (
+      currentJob &&
+      currentJob.project_id !== null &&
+      currentJob.project_id !== selectedProjectId.value
+    ) {
       return
     }
-    if (event.type === 'progress' && event.data.kind === 'extraction_ready' && event.data.proposal) {
+    if (
+      event.type === 'progress' &&
+      event.data.kind === 'extraction_ready' &&
+      event.data.proposal
+    ) {
       pendingExtraction.value = event.data.proposal as CharacterExtractionProposal
     }
   },
@@ -172,9 +193,9 @@ const extractionJob = useJob<CharacterExtractionRunState>('comic_project', selec
       if (runState.proposal) {
         pendingExtraction.value = runState.proposal
       } else if (selectedProjectId.value !== null) {
-        pendingExtraction.value = await getPendingCharacterExtraction(selectedProjectId.value).catch(
-          () => pendingExtraction.value,
-        )
+        pendingExtraction.value = await getPendingCharacterExtraction(
+          selectedProjectId.value,
+        ).catch(() => pendingExtraction.value)
       }
       if (pendingExtraction.value) {
         activeOutlineTab.value = 'characters'
@@ -220,6 +241,47 @@ const isChatDisabled = computed(
   () => loading.value || selectedProjectId.value === null || !threadId.value || llmConfigMissing.value,
 )
 
+const selectMobilePane = (pane: 'chat' | 'outline', moveFocus = false) => {
+  mobilePane.value = pane
+  if (!moveFocus) return
+  if (pane === 'chat') {
+    chatTabButtonRef.value?.focus()
+  } else {
+    outlineTabButtonRef.value?.focus()
+  }
+}
+
+const handleMobileTabKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    selectMobilePane(mobilePane.value === 'chat' ? 'outline' : 'chat', true)
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    selectMobilePane('chat', true)
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    selectMobilePane('outline', true)
+  }
+}
+
+const confirmDiscardOutlineIfDirty = async (): Promise<boolean> => {
+  if (!outlineEditingDirty.value) return true
+  if (outlinePanelRef.value?.confirmDiscardOutlineEdit) {
+    return outlinePanelRef.value.confirmDiscardOutlineEdit()
+  }
+  try {
+    await ElMessageBox.confirm(t('outline.panel.unsavedMessage'), t('outline.panel.unsavedTitle'), {
+      type: 'warning',
+      confirmButtonText: t('outline.panel.unsavedConfirm'),
+      cancelButtonText: t('outline.panel.unsavedCancel'),
+      distinguishCancelAndClose: true,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
 const confirmCurrentOutline = async () => {
   const projectId = selectedProjectId.value
   const currentVersion = currentOutlineVersion.value
@@ -237,9 +299,12 @@ const confirmCurrentOutline = async () => {
   }
 }
 
-const handleSaveOutline = async (payload: { content: string; saveAsNew: boolean }) => {
+const handleSaveOutline = async (payload: SaveOutlineRequestPayload): Promise<boolean> => {
   const projectId = selectedProjectId.value
-  if (projectId === null || savingOutline.value) return
+  if (projectId === null || savingOutline.value) {
+    payload.onResult?.(false)
+    return false
+  }
   savingOutline.value = true
   try {
     if (!currentOutlineVersion.value) {
@@ -250,11 +315,24 @@ const handleSaveOutline = async (payload: { content: string; saveAsNew: boolean 
         save_as_new: payload.saveAsNew,
       })
     }
-    if (projectId !== selectedProjectId.value) return
-    versions.value = await listOutlineVersions(projectId)
+    if (projectId !== selectedProjectId.value) {
+      payload.onResult?.(false)
+      return false
+    }
+    const nextVersions = await listOutlineVersions(projectId)
+    if (projectId !== selectedProjectId.value) {
+      payload.onResult?.(false)
+      return false
+    }
+    // 先通知子组件退出编辑态，再刷新版本列表，避免误触发「后台产生新版本」冲突提示。
+    payload.onResult?.(true)
+    versions.value = nextVersions
     ElMessage.success(t('outline.panel.saveSuccess'))
+    return true
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('outline.errors.save')))
+    payload.onResult?.(false)
+    return false
   } finally {
     savingOutline.value = false
   }
@@ -360,14 +438,50 @@ const handleUpdateCharacter = async (
   }
 }
 
+const fetchCharacterUsageSafe = async (characterId: number): Promise<ProjectCharacterUsage> => {
+  if (typeof getProjectCharacterUsage !== 'function') {
+    return { id: characterId, binding_count: 0, scripts: [] }
+  }
+  try {
+    return await getProjectCharacterUsage(characterId)
+  } catch {
+    return { id: characterId, binding_count: 0, scripts: [] }
+  }
+}
+
 const handleToggleCharacterStatus = async (character: ProjectCharacter) => {
   const projectId = selectedProjectId.value
   if (projectId === null) return
   const nextStatus = character.status === 'archived' ? 'active' : 'archived'
+  if (nextStatus === 'archived') {
+    const usage = await fetchCharacterUsageSafe(character.id)
+    const confirmMessage =
+      usage.binding_count > 0
+        ? t('outline.characters.archiveConfirmInUse', {
+            name: character.name,
+            count: usage.binding_count,
+            scripts: formatCharacterUsageSummary(usage, t),
+          })
+        : t('outline.characters.archiveConfirm', { name: character.name })
+    try {
+      await ElMessageBox.confirm(confirmMessage, t('outline.characters.archiveTitle'), {
+        type: 'warning',
+        confirmButtonText: t('outline.characters.archiveButton'),
+        cancelButtonText: t('projects.cancel'),
+        distinguishCancelAndClose: true,
+      })
+    } catch {
+      return
+    }
+  }
   try {
     await updateProjectCharacter(character.id, { status: nextStatus })
     await refreshVersionsAndCharacters(projectId)
-    ElMessage.success(t('outline.characters.saveSuccess'))
+    ElMessage.success(
+      nextStatus === 'archived'
+        ? t('outline.characters.archiveSuccess')
+        : t('outline.characters.saveSuccess'),
+    )
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('outline.characters.saveError')))
   }
@@ -376,11 +490,46 @@ const handleToggleCharacterStatus = async (character: ProjectCharacter) => {
 const handleDeleteCharacter = async (character: ProjectCharacter) => {
   const projectId = selectedProjectId.value
   if (projectId === null) return
+  const usage = await fetchCharacterUsageSafe(character.id)
+  if (usage.binding_count > 0) {
+    try {
+      await ElMessageBox.confirm(
+        t('outline.characters.deleteInUseGuide', {
+          name: character.name,
+          count: usage.binding_count,
+          scripts: formatCharacterUsageSummary(usage, t),
+        }),
+        t('outline.characters.deleteInUseTitle'),
+        {
+          type: 'warning',
+          confirmButtonText: t('outline.characters.archiveInstead'),
+          cancelButtonText: t('projects.cancel'),
+          distinguishCancelAndClose: true,
+        },
+      )
+    } catch {
+      return
+    }
+    try {
+      await updateProjectCharacter(character.id, { status: 'archived' })
+      await refreshVersionsAndCharacters(projectId)
+      ElMessage.success(t('outline.characters.archiveSuccess'))
+    } catch (error) {
+      ElMessage.error(apiErrorMessage(error, t, t('outline.characters.saveError')))
+    }
+    return
+  }
+
   try {
     await ElMessageBox.confirm(
       t('outline.characters.deleteConfirm', { name: character.name }),
       t('outline.characters.deleteTitle'),
-      { type: 'warning' },
+      {
+        type: 'warning',
+        confirmButtonText: t('outline.characters.deleteButton'),
+        cancelButtonText: t('projects.cancel'),
+        distinguishCancelAndClose: true,
+      },
     )
   } catch {
     return
@@ -390,6 +539,20 @@ const handleDeleteCharacter = async (character: ProjectCharacter) => {
     await refreshVersionsAndCharacters(projectId)
     ElMessage.success(t('outline.characters.deleteSuccess'))
   } catch (error) {
+    const inUseParams = extractCharacterInUseParams(error)
+    if (error instanceof ApiError && error.code === 'outline.character_in_use' && inUseParams) {
+      const separator = t('outline.panel.listSeparator')
+      const scriptsText = inUseParams.scriptTitles
+        .map((title) => t('outline.panel.scriptTitleQuote', { title }))
+        .join(separator)
+      ElMessage.error(
+        t('outline.characters.deleteInUseErrorWithScripts', {
+          count: inUseParams.bindingCount,
+          scripts: scriptsText,
+        }),
+      )
+      return
+    }
     ElMessage.error(apiErrorMessage(error, t, t('outline.characters.deleteError')))
   }
 }
@@ -429,6 +592,20 @@ const handleDiscardProposal = async (proposalId: number) => {
   }
 }
 
+const setOutlineTab = (nextTab: OutlinePanelTab) => {
+  const normalized = parseOutlineTab(nextTab)
+  activeOutlineTab.value = normalized
+  const nextQuery: LocationQueryRaw = { ...route.query, tab: normalized }
+  if (route.query.tab !== normalized) {
+    void router.replace({ query: nextQuery })
+  }
+}
+
+const openCharactersTab = () => {
+  setOutlineTab('characters')
+  mobilePane.value = 'outline'
+}
+
 const outlineStageItems = computed(() =>
   buildOutlineStageItems({
     hasOutline: Boolean(currentOutline.value),
@@ -438,6 +615,7 @@ const outlineStageItems = computed(() =>
     onConfirm: () => {
       void confirmCurrentOutline()
     },
+    onOpenCharacters: openCharactersTab,
     t,
   }),
 )
@@ -477,15 +655,6 @@ const resetSessionState = () => {
   versions.value = []
   characters.value = []
   pendingExtraction.value = null
-}
-
-const setOutlineTab = (nextTab: OutlinePanelTab) => {
-  const normalized = parseOutlineTab(nextTab)
-  activeOutlineTab.value = normalized
-  const nextQuery: LocationQueryRaw = { ...route.query, tab: normalized }
-  if (route.query.tab !== normalized) {
-    void router.replace({ query: nextQuery })
-  }
 }
 
 const checkLlmConfig = async () => {
@@ -539,11 +708,23 @@ const loadProjects = async () => {
 }
 
 const handleProjectCreated = async (project: Project) => {
+  if (outlineEditingDirty.value) {
+    const confirmed = await confirmDiscardOutlineIfDirty()
+    if (!confirmed) return
+    outlinePanelRef.value?.closeOutlineEditor()
+    outlineEditingDirty.value = false
+  }
   selectedProjectId.value = project.id
   await router.replace({ query: { project_id: String(project.id) } })
 }
 
 const handleProjectSelected = async (projectId: number) => {
+  if (projectId !== selectedProjectId.value && outlineEditingDirty.value) {
+    const confirmed = await confirmDiscardOutlineIfDirty()
+    if (!confirmed) return
+    outlinePanelRef.value?.closeOutlineEditor()
+    outlineEditingDirty.value = false
+  }
   selectedProjectId.value = projectId
   await router.replace({ query: { project_id: String(projectId) } })
 }
@@ -642,6 +823,22 @@ const sendMessage = async (content: string) => {
   }
 }
 
+const applyProjectSwitch = (nextProjectId: number | null, previousProjectId: number | null) => {
+  resetSessionState()
+  const isProjectSwitch = previousProjectId !== null
+  if (isProjectSwitch) {
+    activeOutlineTab.value = 'outline'
+    mobilePane.value = 'chat'
+  }
+  if (nextProjectId === null) return
+  const nextQuery: LocationQueryRaw = { ...route.query, project_id: String(nextProjectId) }
+  if (isProjectSwitch) delete nextQuery.tab
+  if (routeProjectId.value !== nextProjectId || (isProjectSwitch && route.query.tab !== undefined)) {
+    void router.replace({ query: nextQuery })
+  }
+  void loadOutlineSession()
+}
+
 onMounted(async () => {
   const previousProjectId = selectedProjectId.value
   await Promise.all([loadProjects(), checkLlmConfig()])
@@ -667,20 +864,27 @@ watch(
 )
 
 watch(selectedProjectId, (nextProjectId, previousProjectId) => {
+  if (revertingProjectSwitch) {
+    revertingProjectSwitch = false
+    return
+  }
   if (nextProjectId === previousProjectId) return
-  resetSessionState()
-  const isProjectSwitch = previousProjectId !== null
-  if (isProjectSwitch) {
-    activeOutlineTab.value = 'outline'
-    mobilePane.value = 'chat'
+  // 存在未保存的大纲手改草稿时，拦截顶栏或外部切项目动作，确认放弃后才重置会话。
+  if (previousProjectId !== null && outlineEditingDirty.value) {
+    void (async () => {
+      const confirmed = await confirmDiscardOutlineIfDirty()
+      if (!confirmed) {
+        revertingProjectSwitch = true
+        selectedProjectId.value = previousProjectId
+        return
+      }
+      outlinePanelRef.value?.closeOutlineEditor()
+      outlineEditingDirty.value = false
+      applyProjectSwitch(nextProjectId, previousProjectId)
+    })()
+    return
   }
-  if (nextProjectId === null) return
-  const nextQuery: LocationQueryRaw = { ...route.query, project_id: String(nextProjectId) }
-  if (isProjectSwitch) delete nextQuery.tab
-  if (routeProjectId.value !== nextProjectId || (isProjectSwitch && route.query.tab !== undefined)) {
-    void router.replace({ query: nextQuery })
-  }
-  void loadOutlineSession()
+  applyProjectSwitch(nextProjectId, previousProjectId)
 })
 
 watch(routeProjectId, (nextProjectId) => {
@@ -712,8 +916,23 @@ watch(routeProjectId, (nextProjectId) => {
           {{ contextStatusTag.label }}
         </el-tag>
         <span v-if="activeCharacterCount > 0" class="outline-context__meta tabular">
-          {{ t('outline.readiness.characterCount', { count: activeCharacterCount }, activeCharacterCount) }}
+          {{
+            t(
+              'outline.readiness.characterCount',
+              { count: activeCharacterCount },
+              activeCharacterCount,
+            )
+          }}
         </span>
+
+        <template #actions>
+          <OutputLanguageSelect
+            v-model="outputLanguage"
+            variant="compact"
+            :disabled="loading || streaming || extracting"
+            test-id="outline-output-language"
+          />
+        </template>
       </WorkspaceContextBar>
 
       <StageStatusStrip class="outline-page__strip" :items="outlineStageItems" />
@@ -728,7 +947,9 @@ watch(routeProjectId, (nextProjectId) => {
         :show-progress="extracting"
         :show-percentage="false"
         :error-code="currentExtractionJob?.error_code ?? currentExtractionRunState?.errorCode ?? null"
-        :error-params="currentExtractionJob?.error_params ?? currentExtractionRunState?.errorParams ?? null"
+        :error-params="
+          currentExtractionJob?.error_params ?? currentExtractionRunState?.errorParams ?? null
+        "
         :can-pause="extracting"
         :pausing="pausingExtraction"
         :cancel-requested="Boolean(currentExtractionJob?.cancel_requested)"
@@ -769,23 +990,33 @@ watch(routeProjectId, (nextProjectId) => {
         :aria-label="t('outline.mobileTabs.ariaLabel')"
       >
         <button
+          id="outline-mobile-tab-chat"
+          ref="chatTabButtonRef"
           type="button"
           role="tab"
           class="outline-mobile-tabs__btn"
           :class="{ 'is-active': mobilePane === 'chat' }"
           :aria-selected="mobilePane === 'chat'"
-          @click="mobilePane = 'chat'"
+          aria-controls="outline-mobile-panel-chat"
+          :tabindex="mobilePane === 'chat' ? 0 : -1"
+          @click="selectMobilePane('chat')"
+          @keydown="handleMobileTabKeydown"
         >
           <span>{{ t('outline.mobileTabs.conversation') }}</span>
           <span v-if="messages.length > 0" class="count-pill tabular">{{ messages.length }}</span>
         </button>
         <button
+          id="outline-mobile-tab-outline"
+          ref="outlineTabButtonRef"
           type="button"
           role="tab"
           class="outline-mobile-tabs__btn"
           :class="{ 'is-active': mobilePane === 'outline' }"
           :aria-selected="mobilePane === 'outline'"
-          @click="mobilePane = 'outline'"
+          aria-controls="outline-mobile-panel-outline"
+          :tabindex="mobilePane === 'outline' ? 0 : -1"
+          @click="selectMobilePane('outline')"
+          @keydown="handleMobileTabKeydown"
         >
           <span>{{ t('outline.mobileTabs.outline') }}</span>
           <span v-if="versions.length > 0" class="count-pill tabular">
@@ -795,9 +1026,13 @@ watch(routeProjectId, (nextProjectId) => {
       </div>
 
       <div class="outline-workspace" :class="`outline-workspace--pane-${mobilePane}`">
-        <div class="outline-workspace__chat-col">
+        <div
+          id="outline-mobile-panel-chat"
+          role="tabpanel"
+          aria-labelledby="outline-mobile-tab-chat"
+          class="outline-workspace__chat-col"
+        >
           <ConversationPanel
-            v-model:output-language="outputLanguage"
             :messages="messages"
             :thread-id="threadId"
             :loading="loading"
@@ -807,8 +1042,14 @@ watch(routeProjectId, (nextProjectId) => {
             @cancel="abortActiveChat(true)"
           />
         </div>
-        <div class="outline-workspace__outline-col">
+        <div
+          id="outline-mobile-panel-outline"
+          role="tabpanel"
+          aria-labelledby="outline-mobile-tab-outline"
+          class="outline-workspace__outline-col"
+        >
           <OutlinePanel
+            ref="outlinePanelRef"
             :outline="currentOutline"
             :versions="versions"
             :characters="characters"
@@ -821,6 +1062,7 @@ watch(routeProjectId, (nextProjectId) => {
             :active-tab="activeOutlineTab"
             :llm-config-missing="llmConfigMissing"
             @update:active-tab="setOutlineTab"
+            @outline-dirty-change="outlineEditingDirty = $event"
             @confirm="confirmCurrentOutline"
             @save-outline="handleSaveOutline"
             @activate-version="handleActivateVersion"

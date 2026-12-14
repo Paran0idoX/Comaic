@@ -5,16 +5,34 @@ import type { AIOutputLanguage } from './settings'
 import { parseSseJsonData, ssePayloadToApiError, streamSse } from './sse'
 import type { CharacterVisualType } from './visualSettings'
 
+export type OutlineReferencedScript = {
+  id: number
+  title: string
+}
+
 export type OutlineVersion = {
   version_id: number
   project_id: number
   version_no: number
   outline: string
   source: 'ai' | 'manual' | string
-  status: 'draft' | 'confirmed' | string
+  status: 'draft' | 'confirmed' | 'active' | 'archived' | string
   created_at: string
   updated_at: string
   confirmed_at: string | null
+  referenced_scripts?: OutlineReferencedScript[]
+}
+
+export type ProjectCharacterUsageScript = {
+  id: number
+  title: string
+  section_nos: number[]
+}
+
+export type ProjectCharacterUsage = {
+  id: number
+  binding_count: number
+  scripts: ProjectCharacterUsageScript[]
 }
 
 export type ProjectCharacter = {
@@ -217,6 +235,11 @@ export const updateProjectCharacter = (
     method: 'PUT',
     body: JSON.stringify(payload),
   })
+
+export const getProjectCharacterUsage = (
+  characterId: number,
+): Promise<ProjectCharacterUsage> =>
+  request<ProjectCharacterUsage>(`/api/outline/characters/${characterId}/usage`)
 
 export const deleteProjectCharacter = (characterId: number): Promise<void> =>
   request<void>(`/api/outline/characters/${characterId}`, {
