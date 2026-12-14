@@ -115,6 +115,20 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
   assert.match(reviewEvent.content, /动作链冲突/)
   assert.match(reviewEvent.rawJson, /"page_no": 3/)
 
+  // 延迟序列化模式：不急切 JSON.stringify，保留 rawPayload 供抽屉按需展开
+  const lazyEvent = scriptUi.formatScriptTimelineEvent(
+    {
+      seq: 6,
+      kind: 'page',
+      payload: { page_no: 4, action: 'created' },
+    },
+    1,
+    tFmt,
+    { includeRawJson: false },
+  )
+  assert.equal(lazyEvent.rawJson, undefined)
+  assert.deepEqual(lazyEvent.rawPayload, { page_no: 4, action: 'created' })
+
   // 409 占用任务冲突解析
   const { ApiError } = loader.load('api/errors.ts')
   const conflictErr = new ApiError('busy', {
@@ -650,6 +664,29 @@ test('ScriptWritingStep 修复待审查筛选为 unreviewed、提供人工页保
     // 人工受保护页不允许触发 AI 重写
     await state.handleWriteSinglePage(pages[0])
     assert.equal(emitted.filter(([e]) => e === 'write-page').length, 0)
+
+    // 长篇剧本分页切片与筛选重置：75 页默认每页 30 张，切换筛选自动回到第 1 页
+    props.pages = Array.from({ length: 75 }, (_, idx) => ({
+      id: idx + 1,
+      section_id: 10,
+      page_no: idx + 1,
+      plan_beat: `节拍 ${idx + 1}`,
+      plan_outdated: false,
+      visual_description: `画面 ${idx + 1}`,
+      script_source: 'generated',
+      script_review_status: idx % 2 === 0 ? 'passed' : 'unreviewed',
+      script_review_annotations: [],
+    }))
+    state.statusFilter.value = 'all'
+    await vue.nextTick()
+    assert.equal(state.filteredPages.value.length, 75)
+    assert.equal(state.paginatedPages.value.length, 30)
+    state.currentPage.value = 3
+    assert.equal(state.paginatedPages.value.length, 15)
+    assert.equal(state.paginatedPages.value[0].page_no, 61)
+    state.statusFilter.value = 'passed'
+    await vue.nextTick()
+    assert.equal(state.currentPage.value, 1)
   } finally {
     scope.stop()
   }
@@ -1125,6 +1162,7 @@ test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、
   assert.match(scriptViewSource, /role="tabpanel"/)
   assert.match(scriptViewSource, /<h2\b/)
   assert.match(scriptViewSource, /:inherited-language=/)
+  assert.doesNotMatch(scriptViewSource, /:timeline-count="timelineEvents\.length"/)
 
   const planStepSource = fs.readFileSync(path.join(SRC_ROOT, 'components/scripts/ScriptPlanStep.vue'), 'utf8')
   assert.match(planStepSource, /current_accessories/)
@@ -1134,6 +1172,8 @@ test('Phase 3B 源码静态红线校验：无常驻侧栏、无 fixed="right"、
 
   const writeStepSource = fs.readFileSync(path.join(SRC_ROOT, 'components/scripts/ScriptWritingStep.vue'), 'utf8')
   assert.match(writeStepSource, /content-visibility:\s*auto/)
+  assert.match(writeStepSource, /v-memo=/)
+  assert.match(writeStepSource, /<el-pagination\b/)
   assert.doesNotMatch(writeStepSource, /:<\s*\/strong>/)
 
   const messagesSrc = fs.readFileSync(path.join(SRC_ROOT, 'i18n/messages.ts'), 'utf8')

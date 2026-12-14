@@ -120,6 +120,47 @@ def test_sizes_are_per_role_and_compiled_with_square_face_reference(catalog_fixt
         assert len(spec["reference_inputs"]["items"]) == (0 if run.role == VisualAssetRole.IDENTITY_FACE else 1)
 
 
+def test_scene_default_size_is_1024x1536_and_prop_remains_1024x1024(catalog_fixture):
+    fixture = catalog_fixture
+    _sized_tool(fixture)
+    scene = fixture["assets"].create_scene(
+        project_id=fixture["project"].id,
+        scene_key="harbor_pier",
+        name="Harbor Pier",
+        environment_details="Wet wooden pier under fog lamps.",
+    )
+    prop = fixture["assets"].create_prop(
+        project_id=fixture["project"].id,
+        prop_key="brass_compass",
+        name="Brass Compass",
+        description="Aged brass compass with cracked glass.",
+    )
+    scene_task = _task(
+        fixture,
+        **_selection(
+            fixture,
+            (VisualAssetRole.SCENE_MASTER,),
+            entity_type=VisualEntityType.SCENE,
+            scene_id=scene.id,
+        ),
+    )
+    prop_task = _task(
+        fixture,
+        **_selection(
+            fixture,
+            (VisualAssetRole.PROP_REFERENCE,),
+            entity_type=VisualEntityType.PROP,
+            prop_id=prop.id,
+        ),
+    )
+    assert reference_task_response(scene_task).sizes == {"scene_master": {"width": 1024, "height": 1536}}
+    assert reference_task_response(prop_task).sizes == {"prop_reference": {"width": 1024, "height": 1024}}
+    scene_spec = scene_task.runs[0].applied_spec
+    assert (scene_spec["render"]["width"], scene_spec["render"]["height"]) == (1024, 1536)
+    prop_spec = prop_task.runs[0].applied_spec
+    assert (prop_spec["render"]["width"], prop_spec["render"]["height"]) == (1024, 1024)
+
+
 @pytest.mark.parametrize("size", [{"width": 513, "height": 768}, {"width": 256, "height": 4096},
     {"width": True, "height": 768}, {"width": 512}, {"width": 512, "height": 768, "ignored": 1}])
 def test_invalid_sizes_fail_before_task_creation(catalog_fixture, size):

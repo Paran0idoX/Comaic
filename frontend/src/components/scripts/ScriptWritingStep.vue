@@ -12,7 +12,7 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { ComicScript, ScriptPage, ScriptSection } from '@/api/scripts'
@@ -67,7 +67,9 @@ const emit = defineEmits<{
   'clear-page': [page: ScriptPage]
 }>()
 
-const { t } = useI18n()
+const i18n = useI18n()
+const { t } = i18n
+const currentLocale = computed(() => i18n.locale?.value ?? 'zh')
 
 const localOutputLanguage = computed<AIOutputLanguageOverride>({
   get: () => props.outputLanguage,
@@ -144,6 +146,37 @@ const filteredPages = computed(() => {
     }
     return true
   })
+})
+
+const PAGE_SIZE_OPTIONS = [30, 50, 100] as const
+const pageSize = ref<number>(30)
+const currentPage = ref<number>(1)
+
+const totalFilteredPages = computed(() => filteredPages.value.length)
+const totalPageCount = computed(() =>
+  Math.max(1, Math.ceil(totalFilteredPages.value / pageSize.value)),
+)
+
+watch(
+  [() => props.script.id, statusFilter, sectionFilter, searchQuery, pageSize],
+  () => {
+    currentPage.value = 1
+  },
+)
+
+watch(totalPageCount, (maxPage) => {
+  if (currentPage.value > maxPage) {
+    currentPage.value = maxPage
+  }
+})
+
+// 长篇剧本（如 150 页）按页切片渲染，避免同时挂载上百个卡片与 Dropdown Popper 导致流式更新卡顿。
+const paginatedPages = computed(() => {
+  const list = filteredPages.value
+  if (list.length <= pageSize.value) return list
+  const safePage = Math.min(currentPage.value, totalPageCount.value)
+  const start = (safePage - 1) * pageSize.value
+  return list.slice(start, start + pageSize.value)
 })
 
 const reviewTagType = (status: string): 'success' | 'danger' | 'warning' | 'info' => {
@@ -227,6 +260,9 @@ defineExpose({
   searchQuery,
   filterCounts,
   filteredPages,
+  paginatedPages,
+  currentPage,
+  pageSize,
   outdatedCount,
   isManualProtected,
   canApproveManual,
@@ -370,7 +406,19 @@ defineExpose({
       <div class="write-step__list sheet">
         <el-empty v-if="filteredPages.length === 0" :description="t('scripts.pages.empty')" />
         <div v-else class="page-cards">
-          <article v-for="page in filteredPages" :key="page.id" class="page-row">
+          <article
+            v-for="page in paginatedPages"
+            :key="page.id"
+            v-memo="[
+              page,
+              writingActive,
+              llmConfigMissing,
+              approvingPageId === page.id,
+              approvingPageId !== null,
+              currentLocale,
+            ]"
+            class="page-row"
+          >
             <div class="page-row__meta">
               <PageFolioBadge :page-no="page.page_no" />
               <span v-if="page.section_no" class="page-row__sec tabular">S{{ page.section_no }}</span>
@@ -520,6 +568,18 @@ defineExpose({
             </div>
           </article>
         </div>
+
+        <div v-if="totalFilteredPages > pageSize" class="write-step__pagination">
+          <el-pagination
+            v-model:current-page="currentPage"
+            v-model:page-size="pageSize"
+            :total="totalFilteredPages"
+            :page-sizes="[...PAGE_SIZE_OPTIONS]"
+            layout="total, sizes, prev, pager, next"
+            size="small"
+            background
+          />
+        </div>
       </div>
     </template>
   </div>
@@ -592,6 +652,14 @@ defineExpose({
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+}
+
+.write-step__pagination {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--c-border);
 }
 
 .page-row {

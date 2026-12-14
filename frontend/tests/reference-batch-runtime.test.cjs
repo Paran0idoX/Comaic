@@ -418,8 +418,11 @@ test('固定尺寸工作流允许批量生成且不提交宽高覆盖', async ()
 test('前端重复点击只提交一次，后台响应前不能关闭弹窗', async () => {
   const h = harness()
   try {
+    assert.deepEqual({ ...h.state.form.sizes.scene_master }, { width: 1024, height: 1536 })
+    assert.deepEqual({ ...h.state.form.sizes.prop_reference }, { width: 1024, height: 1024 })
     h.state.form.keys.scene = ['scene:21']
     await h.state.prepare()
+    assert.deepEqual(h.previews[0].request.sizes, { scene_master: { width: 1024, height: 1536 } })
     let resolve
     const wait = new Promise(done => { resolve = done })
     h.api.createReferenceBatch = async () => { h.batches.push({}); await wait; return [] }

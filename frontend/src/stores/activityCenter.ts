@@ -1,5 +1,6 @@
 import { computed, ref, unref, watch } from 'vue'
 import { defineStore } from 'pinia'
+import { ApiError } from '@/api/errors'
 import { getScript } from '@/api/scripts'
 import { getReferenceTask } from '@/api/references'
 import { getGenerationBatch, listGenerationBatches } from '@/api/imageGeneration'
@@ -227,172 +228,221 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     storedActivities.value = storedActivities.value.filter((item) => item.projectId !== projectId)
   }
 
+  /** 删除剧本后清理该剧本关联的持久化活动与已记 job，避免后续刷新触发 404。 */
+  const removeScriptActivities = (scriptId: number) => {
+    const matchesScript = (item: WorkspaceActivity) =>
+      (item.scriptId ?? activityLocator(item).scriptId) === scriptId
+    const matchingJobIds = activities.value
+      .filter((item) => matchesScript(item) && item.jobId !== undefined)
+      .map((item) => item.jobId as number)
+    if (matchingJobIds.length > 0) {
+      dismissedJobIds.value = [...new Set([...dismissedJobIds.value, ...matchingJobIds])]
+    }
+    storedActivities.value = storedActivities.value.filter((item) => !matchesScript(item))
+  }
+
+  type RefreshOutcome =
+    | { kind: 'updated'; activity: WorkspaceActivity }
+    | { kind: 'missing' }
+    | { kind: 'unchanged' }
+
+  const isNotFoundError = (error: unknown): boolean =>
+    error instanceof ApiError && error.status === 404
+
   const refreshSingleActivity = async (
     activity: WorkspaceActivity,
     batches: Map<number, ReturnType<typeof listGenerationBatches>>,
     compilations: Map<number, ReturnType<typeof listImageSpecCompilations>>,
-  ): Promise<WorkspaceActivity | null> => {
+  ): Promise<RefreshOutcome> => {
     const ids = activityLocator(activity)
     let task: { status: string; updated_at: string } | undefined
     let progress = activity.progress
     let enriched: Partial<WorkspaceActivity> = {}
 
-    if (
-      (activity.kind === 'scriptPlan' || activity.kind === 'scriptWrite') &&
-      activity.jobId !== undefined
-    ) {
-      const [job, script] = await Promise.all([
-        jobsStore.refreshJob(activity.jobId),
-        ids.scriptId ? getScript(ids.scriptId).catch(() => null) : Promise.resolve(null),
-      ])
-      if (!job) throw new Error('Job unavailable')
-      if (ids.projectId !== null && job.project_id !== null && job.project_id !== ids.projectId) {
-        throw new Error('Project mismatch')
-      }
-      task = job
-      progress = taskProgressPercent(jobsStore.getJobRecord(job.id)?.lastProgress) ?? progress
-      const tab = activity.kind === 'scriptPlan' ? 'plan' : 'write'
-      const resolvedScriptId = script?.id ?? ids.scriptId ?? job.target_id
-      const resolvedProjectId = script?.project_id ?? job.project_id ?? activity.projectId
-      enriched = {
-        projectId: resolvedProjectId,
-        scriptId: resolvedScriptId,
-        jobId: job.id,
-        label:
-          activity.label.startsWith('#') && script?.title ? script.title : activity.label,
-        route: `/scripts?project_id=${resolvedProjectId ?? ''}&script_id=${resolvedScriptId}&tab=${tab}`,
-      }
-    } else if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
-      const result = await getReferenceTask(ids.referenceTaskId)
-      if (ids.projectId !== null && result.project_id !== ids.projectId) {
-        throw new Error('Project mismatch')
-      }
-      task = result
-      progress = taskProgressPercent(result.progress)
-      enriched = {
-        projectId: result.project_id,
-        label: activity.label.startsWith('#')
-          ? result.subject_name || activity.label
-          : activity.label,
-        characterId: activity.characterId ?? result.character_id ?? undefined,
-        sceneId: activity.sceneId ?? result.scene_id ?? undefined,
-        propId: activity.propId ?? result.prop_id ?? undefined,
-        entityType: activity.entityType ?? result.entity_type,
-      }
-    } else if (activity.kind === 'imageGeneration' && ids.batchId) {
-      let result: Awaited<ReturnType<typeof getGenerationBatch>> | undefined
-      if (ids.scriptId) {
-        if (!batches.has(ids.scriptId)) {
-          batches.set(ids.scriptId, listGenerationBatches(ids.scriptId))
+    try {
+      if (
+        (activity.kind === 'scriptPlan' || activity.kind === 'scriptWrite') &&
+        activity.jobId !== undefined
+      ) {
+        const [job, scriptOutcome] = await Promise.all([
+          jobsStore.refreshJob(activity.jobId),
+          ids.scriptId
+            ? getScript(ids.scriptId).then(
+                (value) => ({ status: 'ok' as const, value }),
+                (error: unknown) => ({ status: 'error' as const, error }),
+              )
+            : Promise.resolve({ status: 'ok' as const, value: null }),
+        ])
+        if (!job) return { kind: 'missing' }
+        if (scriptOutcome.status === 'error' && isNotFoundError(scriptOutcome.error)) {
+          return { kind: 'missing' }
         }
-        result = (await batches.get(ids.scriptId))?.find(
-          (item) =>
-            item.id === ids.batchId && (ids.projectId === null || item.project_id === ids.projectId),
-        )
-      } else {
-        result = await getGenerationBatch(ids.batchId)
+        const script = scriptOutcome.status === 'ok' ? scriptOutcome.value : null
+        if (ids.projectId !== null && job.project_id !== null && job.project_id !== ids.projectId) {
+          throw new Error('Project mismatch')
+        }
+        task = job
+        progress = taskProgressPercent(jobsStore.getJobRecord(job.id)?.lastProgress) ?? progress
+        const tab = activity.kind === 'scriptPlan' ? 'plan' : 'write'
+        const resolvedScriptId = script?.id ?? ids.scriptId ?? job.target_id
+        const resolvedProjectId = script?.project_id ?? job.project_id ?? activity.projectId
+        enriched = {
+          projectId: resolvedProjectId,
+          scriptId: resolvedScriptId,
+          jobId: job.id,
+          label:
+            activity.label.startsWith('#') && script?.title ? script.title : activity.label,
+          route: `/scripts?project_id=${resolvedProjectId ?? ''}&script_id=${resolvedScriptId}&tab=${tab}`,
+        }
+      } else if (activity.kind === 'referenceImage' && ids.referenceTaskId) {
+        const result = await getReferenceTask(ids.referenceTaskId)
         if (ids.projectId !== null && result.project_id !== ids.projectId) {
           throw new Error('Project mismatch')
         }
-      }
-      task = result
-      if (result) {
-        if (result.progress && result.batch_size > 0) {
-          progress = Math.max(
-            0,
-            Math.min(100, Math.round((result.progress.completed_candidates / result.batch_size) * 100)),
-          )
-        }
-        const scriptId = result.script_id ?? ids.scriptId ?? undefined
+        task = result
+        progress = taskProgressPercent(result.progress)
         enriched = {
           projectId: result.project_id,
-          scriptId,
-          batchId: result.id,
-          route:
-            ids.scriptId !== null
-              ? activity.route
-              : `/image-generation?project_id=${result.project_id}${scriptId ? `&script_id=${scriptId}` : ''}&batch_id=${result.id}&tab=results`,
+          label: activity.label.startsWith('#')
+            ? result.subject_name || activity.label
+            : activity.label,
+          characterId: activity.characterId ?? result.character_id ?? undefined,
+          sceneId: activity.sceneId ?? result.scene_id ?? undefined,
+          propId: activity.propId ?? result.prop_id ?? undefined,
+          entityType: activity.entityType ?? result.entity_type,
         }
-      }
-    } else if (activity.kind === 'imageSpec' && ids.compilationId) {
-      let result: Awaited<ReturnType<typeof getImageSpecCompilation>> | undefined
-      if (ids.scriptId) {
-        if (!compilations.has(ids.scriptId)) {
-          compilations.set(ids.scriptId, listImageSpecCompilations(ids.scriptId))
+      } else if (activity.kind === 'imageGeneration' && ids.batchId) {
+        let result: Awaited<ReturnType<typeof getGenerationBatch>> | undefined
+        if (ids.scriptId) {
+          if (!batches.has(ids.scriptId)) {
+            batches.set(ids.scriptId, listGenerationBatches(ids.scriptId))
+          }
+          const list = await batches.get(ids.scriptId)
+          const matched = list?.find((item) => item.id === ids.batchId)
+          if (matched) {
+            if (ids.projectId !== null && matched.project_id !== ids.projectId) {
+              throw new Error('Project mismatch')
+            }
+            result = matched
+          } else if (list !== undefined) {
+            return { kind: 'missing' }
+          }
+        } else {
+          result = await getGenerationBatch(ids.batchId)
+          if (ids.projectId !== null && result.project_id !== ids.projectId) {
+            throw new Error('Project mismatch')
+          }
         }
-        result = (await compilations.get(ids.scriptId))?.find(
-          (item) => item.id === ids.compilationId,
-        )
-      } else {
-        result = await getImageSpecCompilation(ids.compilationId)
-      }
-      task = result
-      if (result) {
-        progress =
-          result.total_specs > 0
-            ? Math.max(0, Math.min(100, Math.round((result.completed_specs / result.total_specs) * 100)))
-            : result.total_pages > 0
-              ? Math.max(0, Math.min(100, Math.round((result.completed_pages / result.total_pages) * 100)))
-              : null
+        task = result
+        if (result) {
+          if (result.progress && result.batch_size > 0) {
+            progress = Math.max(
+              0,
+              Math.min(100, Math.round((result.progress.completed_candidates / result.batch_size) * 100)),
+            )
+          }
+          const scriptId = result.script_id ?? ids.scriptId ?? undefined
+          enriched = {
+            projectId: result.project_id,
+            scriptId,
+            batchId: result.id,
+            route:
+              ids.scriptId !== null
+                ? activity.route
+                : `/image-generation?project_id=${result.project_id}${scriptId ? `&script_id=${scriptId}` : ''}&batch_id=${result.id}&tab=results`,
+          }
+        }
+      } else if (activity.kind === 'imageSpec' && ids.compilationId) {
+        let result: Awaited<ReturnType<typeof getImageSpecCompilation>> | undefined
+        if (ids.scriptId) {
+          if (!compilations.has(ids.scriptId)) {
+            compilations.set(ids.scriptId, listImageSpecCompilations(ids.scriptId))
+          }
+          const list = await compilations.get(ids.scriptId)
+          result = list?.find((item) => item.id === ids.compilationId)
+          if (!result && list !== undefined) {
+            return { kind: 'missing' }
+          }
+        } else {
+          result = await getImageSpecCompilation(ids.compilationId)
+        }
+        task = result
+        if (result) {
+          progress =
+            result.total_specs > 0
+              ? Math.max(0, Math.min(100, Math.round((result.completed_specs / result.total_specs) * 100)))
+              : result.total_pages > 0
+                ? Math.max(0, Math.min(100, Math.round((result.completed_pages / result.total_pages) * 100)))
+                : null
+          const projectId = ids.projectId
+          enriched = {
+            scriptId: result.script_id,
+            compilationId: result.id,
+            label: activity.label.startsWith('#')
+              ? `#${result.id} · ${result.completed_specs}/${result.total_specs}`
+              : activity.label,
+            route:
+              ids.scriptId !== null
+                ? activity.route
+                : `/image-specs?project_id=${projectId ?? ''}&script_id=${result.script_id}&compilation_id=${result.id}&tab=results`,
+          }
+        }
+      } else if (activity.kind === 'consistencyEvaluation' && ids.evaluationTaskId) {
+        const result = await getConsistencyEvaluation(ids.evaluationTaskId)
+        if (ids.scriptId !== null && result.script_id !== ids.scriptId) {
+          throw new Error('Script mismatch')
+        }
+        task = result
+        progress = taskProgressPercent(result.progress)
         const projectId = ids.projectId
         enriched = {
           scriptId: result.script_id,
-          compilationId: result.id,
-          label: activity.label.startsWith('#')
-            ? `#${result.id} · ${result.completed_specs}/${result.total_specs}`
-            : activity.label,
+          batchId: result.batch_task_id,
+          evaluationTaskId: result.id,
           route:
-            ids.scriptId !== null
+            ids.scriptId !== null && ids.batchId !== null
               ? activity.route
-              : `/image-specs?project_id=${projectId ?? ''}&script_id=${result.script_id}&compilation_id=${result.id}&tab=results`,
+              : `/image-generation?project_id=${projectId ?? ''}&script_id=${result.script_id}&batch_id=${result.batch_task_id}&evaluation_task_id=${result.id}&tab=consistency`,
         }
+      } else if (
+        activity.kind === 'referencePromptBatch' ||
+        activity.kind === 'characterExtraction'
+      ) {
+        if (activity.jobId === undefined) return { kind: 'unchanged' }
+        const result = await jobsStore.refreshJob(activity.jobId)
+        if (!result) return { kind: 'missing' }
+        if (ids.projectId !== null && result.project_id !== null && result.project_id !== ids.projectId) {
+          throw new Error('Project mismatch')
+        }
+        task = result
+        progress = taskProgressPercent(jobsStore.getJobRecord(result.id)?.lastProgress) ?? progress
+        enriched = {
+          projectId: result.project_id ?? activity.projectId,
+          jobId: result.id,
+        }
+      } else {
+        return { kind: 'unchanged' }
       }
-    } else if (activity.kind === 'consistencyEvaluation' && ids.evaluationTaskId) {
-      const result = await getConsistencyEvaluation(ids.evaluationTaskId)
-      if (ids.scriptId !== null && result.script_id !== ids.scriptId) {
-        throw new Error('Script mismatch')
+    } catch (error) {
+      // 后端明确返回 404 说明原任务或所属剧本已不存在（删剧本、重建库或切环境），清理本地残留防止反复刷 404。
+      if (isNotFoundError(error)) {
+        return { kind: 'missing' }
       }
-      task = result
-      progress = taskProgressPercent(result.progress)
-      const projectId = ids.projectId
-      enriched = {
-        scriptId: result.script_id,
-        batchId: result.batch_task_id,
-        evaluationTaskId: result.id,
-        route:
-          ids.scriptId !== null && ids.batchId !== null
-            ? activity.route
-            : `/image-generation?project_id=${projectId ?? ''}&script_id=${result.script_id}&batch_id=${result.batch_task_id}&evaluation_task_id=${result.id}&tab=consistency`,
-      }
-    } else if (
-      activity.kind === 'referencePromptBatch' ||
-      activity.kind === 'characterExtraction'
-    ) {
-      if (activity.jobId === undefined) return null
-      const result = await jobsStore.refreshJob(activity.jobId)
-      if (!result) throw new Error('Job unavailable')
-      if (ids.projectId !== null && result.project_id !== null && result.project_id !== ids.projectId) {
-        throw new Error('Project mismatch')
-      }
-      task = result
-      progress = taskProgressPercent(jobsStore.getJobRecord(result.id)?.lastProgress) ?? progress
-      enriched = {
-        projectId: result.project_id ?? activity.projectId,
-        jobId: result.id,
-      }
-    } else {
-      return null
+      throw error
     }
 
     if (!task) throw new Error('Task unavailable')
     const status = normalizeActivityStatus(task.status)
     return {
-      ...activity,
-      ...enriched,
-      status,
-      progress: status === 'succeeded' ? 100 : progress,
-      updatedAt: task.updated_at,
-      refreshFailed: false,
+      kind: 'updated',
+      activity: {
+        ...activity,
+        ...enriched,
+        status,
+        progress: status === 'succeeded' ? 100 : progress,
+        updatedAt: task.updated_at,
+        refreshFailed: false,
+      },
     }
   }
 
@@ -413,6 +463,8 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     refreshPromise = (async () => {
       const [activeJobs, results] = await Promise.all([jobsSync, detailSync])
       const updatedById = new Map<string, WorkspaceActivity>()
+      const removedIds = new Set<string>()
+      const removedJobIds: number[] = []
 
       const dismissedSet = new Set(dismissedJobIds.value)
       snapshots.forEach((snapshot, index) => {
@@ -422,6 +474,9 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
           return
         }
         if (originalStored && !currentStored) {
+          return
+        }
+        if (!originalStored && currentStored) {
           return
         }
         if (
@@ -435,17 +490,32 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
         }
         const result = results[index]
         if (result?.status === 'fulfilled') {
-          if (result.value) updatedById.set(snapshot.id, result.value)
+          if (result.value.kind === 'updated') {
+            updatedById.set(snapshot.id, result.value.activity)
+          } else if (result.value.kind === 'missing') {
+            removedIds.add(snapshot.id)
+            if (snapshot.jobId !== undefined) {
+              removedJobIds.push(snapshot.jobId)
+            }
+          }
         } else {
           updatedById.set(snapshot.id, { ...snapshot, refreshFailed: true })
         }
       })
 
-      if (updatedById.size > 0) {
-        const existingIds = new Set(storedActivities.value.map((item) => item.id))
-        const nextStored = storedActivities.value.map((item) => updatedById.get(item.id) ?? item)
+      if (removedJobIds.length > 0) {
+        dismissedJobIds.value = [...new Set([...dismissedJobIds.value, ...removedJobIds])]
+      }
+      if (removedIds.size > 0 || updatedById.size > 0) {
+        const nextStored: WorkspaceActivity[] = []
+        const existingIds = new Set<string>()
+        for (const item of storedActivities.value) {
+          if (removedIds.has(item.id)) continue
+          existingIds.add(item.id)
+          nextStored.push(updatedById.get(item.id) ?? item)
+        }
         for (const [id, item] of updatedById.entries()) {
-          if (!existingIds.has(id)) nextStored.unshift(item)
+          if (!existingIds.has(id) && !removedIds.has(id)) nextStored.unshift(item)
         }
         storedActivities.value = nextStored.slice(0, MAX_ACTIVITIES)
       }
@@ -478,10 +548,11 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
         for (const outcome of hydrated) {
           if (
             outcome.status === 'fulfilled' &&
-            outcome.value &&
-            (outcome.value.jobId === undefined || !latestDismissed.has(outcome.value.jobId))
+            outcome.value.kind === 'updated' &&
+            (outcome.value.activity.jobId === undefined ||
+              !latestDismissed.has(outcome.value.activity.jobId))
           ) {
-            upsertActivity(outcome.value)
+            upsertActivity(outcome.value.activity)
           }
         }
       }
@@ -506,5 +577,6 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     clearFinished,
     removeActivity,
     removeProjectActivities,
+    removeScriptActivities,
   }
 })

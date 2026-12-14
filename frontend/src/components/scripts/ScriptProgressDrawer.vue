@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { VideoPause } from '@element-plus/icons-vue'
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { JobStatus } from '@/api/jobs'
@@ -14,6 +14,7 @@ export type ScriptTimelineEvent = {
   timestamp: string
   type: 'primary' | 'success' | 'warning' | 'danger' | 'info'
   rawJson?: string
+  rawPayload?: Record<string, unknown>
 }
 
 const props = withDefaults(
@@ -50,6 +51,38 @@ const drawerVisible = computed({
 const eventCountLabel = computed(() =>
   t('scripts.progress.eventCount', { count: props.events.length }, props.events.length),
 )
+
+const expandedRawIds = ref<Set<number>>(new Set())
+
+watch(
+  () => props.visible,
+  (open) => {
+    if (!open && expandedRawIds.value.size > 0) {
+      expandedRawIds.value = new Set()
+    }
+  },
+)
+
+const handleRawToggle = (id: number, event: Event) => {
+  const isOpen = Boolean((event.target as HTMLDetailsElement | null)?.open)
+  const next = new Set(expandedRawIds.value)
+  if (isOpen) {
+    next.add(id)
+  } else {
+    next.delete(id)
+  }
+  expandedRawIds.value = next
+}
+
+const formatRawJson = (event: ScriptTimelineEvent): string => {
+  if (event.rawJson !== undefined) return event.rawJson
+  if (!event.rawPayload) return ''
+  try {
+    return JSON.stringify(event.rawPayload, null, 2)
+  } catch {
+    return ''
+  }
+}
 </script>
 
 <template>
@@ -118,9 +151,13 @@ const eventCountLabel = computed(() =>
             <div class="script-progress-drawer__item">
               <strong>{{ event.title }}</strong>
               <p class="prose-measure">{{ event.content }}</p>
-              <details v-if="event.rawJson" class="script-progress-drawer__raw">
+              <details
+                v-if="event.rawJson || event.rawPayload"
+                class="script-progress-drawer__raw"
+                @toggle="handleRawToggle(event.id, $event)"
+              >
                 <summary>{{ t('scripts.progress.technicalDetails') }}</summary>
-                <pre class="script-progress-drawer__json"><code>{{ event.rawJson }}</code></pre>
+                <pre v-if="expandedRawIds.has(event.id)" class="script-progress-drawer__json"><code>{{ formatRawJson(event) }}</code></pre>
               </details>
             </div>
           </el-timeline-item>

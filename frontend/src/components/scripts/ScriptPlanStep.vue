@@ -942,6 +942,7 @@ defineExpose({
           v-model="localOutputLanguage"
           :inherited-language="inheritedLanguage"
           variant="compact"
+          hide-prefix
           :disabled="isLocked || llmConfigMissing"
         />
       </div>

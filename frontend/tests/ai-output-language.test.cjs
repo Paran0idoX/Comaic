@@ -169,12 +169,13 @@ test('OutputLanguageSelect 实时反映全局默认与界面语言，并正确�
     scope.stop()
   }
 
-  // 结构核查：compact 模式带前缀标签与 max-width: 100%，并按 showFollowUiOption 去重
+  // 结构核查：compact 模式带前缀标签与 max-width: 100%，按 showFollowUiOption 去重，且禁用像素 flex-basis 防止纵向 flex 撑高
   const selectSrc = fs.readFileSync(path.join(SRC_ROOT, 'components/workspace/OutputLanguageSelect.vue'), 'utf8')
   assert.match(selectSrc, /#prefix/)
   assert.match(selectSrc, /aiOutputLanguage\.compactPrefix/)
   assert.match(selectSrc, /v-if="showFollowUiOption"/)
   assert.match(selectSrc, /max-width:\s*100%/)
+  assert.doesNotMatch(selectSrc, /flex:\s*0\s+[01]\s+\d+px/)
 })
 
 test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_language 字段', async () => {

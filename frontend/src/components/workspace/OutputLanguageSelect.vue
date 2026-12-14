@@ -12,6 +12,8 @@ const props = withDefaults(
     modelValue: AIOutputLanguageOverride
     disabled?: boolean
     variant?: 'compact' | 'form'
+    /** 外部已有可见 <label> 时隐藏 compact 内置“输出”前缀，避免标签重复。 */
+    hidePrefix?: boolean
     ariaLabel?: string
     testId?: string
     /** 当前剧本最近一次运行冻结的输出语言；若与全局默认不同，默认项显式提示沿用本剧本语言。 */
@@ -20,6 +22,7 @@ const props = withDefaults(
   {
     disabled: false,
     variant: 'form',
+    hidePrefix: false,
     ariaLabel: undefined,
     testId: undefined,
     inheritedLanguage: null,
@@ -108,7 +111,7 @@ const computedAriaLabel = computed(() => props.ariaLabel || t('aiOutputLanguage.
     :aria-label="computedAriaLabel"
     :data-testid="testId"
   >
-    <template v-if="variant === 'compact'" #prefix>
+    <template v-if="variant === 'compact' && !hidePrefix" #prefix>
       <span class="output-language-select__prefix" aria-hidden="true">
         {{ t('aiOutputLanguage.compactPrefix') }}
       </span>
@@ -130,9 +133,10 @@ const computedAriaLabel = computed(() => props.ariaLabel || t('aiOutputLanguage.
   width: 100%;
 }
 
+/* 仅通过 width 控制宽度、不设固定像素 flex-basis，避免在纵向 flex 容器内把宽度作用到高度轴。 */
 .output-language-select--compact {
   width: 216px;
-  flex: 0 1 216px;
+  flex-shrink: 1;
 }
 
 .output-language-select__prefix {
@@ -151,7 +155,6 @@ const computedAriaLabel = computed(() => props.ariaLabel || t('aiOutputLanguage.
 @media (max-width: 767.98px) {
   .output-language-select--compact {
     width: 180px;
-    flex: 0 1 180px;
   }
 }
 </style>

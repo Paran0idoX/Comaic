@@ -113,9 +113,50 @@ export function useJob<State = JobStreamEvent[]>(
   const streamError = computed<ApiError | null>(() => record.value?.streamError ?? null)
   const events = computed<JobStreamEvent[]>(() => record.value?.events ?? [])
 
-  const state = computed<State>(() =>
-    reduceJobEvents(createInitialState(), events.value, reducer),
-  )
+  // 增量归约缓存：事件序列仅尾部追加时按 O(1) 推进，避免长任务上千条 SSE 事件触发 O(N^2) 全量重放卡死主线程。
+  let cachedJobId: number | null = null
+  let cachedTargetKey: string | null = null
+  let cachedEventsLength = 0
+  let cachedFirstEvent: JobStreamEvent | null = null
+  let cachedLastEvent: JobStreamEvent | null = null
+  let cachedState: State | null = null
+  let hasCachedState = false
+
+  const state = computed<State>(() => {
+    const currentJobId = job.value?.id ?? null
+    const currentTargetKey =
+      resolvedTargetId.value !== null
+        ? `${resolvedTargetType.value}:${resolvedTargetId.value}`
+        : null
+    const list = events.value
+    const canAdvance =
+      hasCachedState &&
+      cachedEventsLength > 0 &&
+      currentJobId === cachedJobId &&
+      currentTargetKey === cachedTargetKey &&
+      list.length >= cachedEventsLength &&
+      list[0] === cachedFirstEvent &&
+      list[cachedEventsLength - 1] === cachedLastEvent
+
+    let nextState: State
+    if (canAdvance) {
+      nextState = cachedState as State
+      for (let i = cachedEventsLength; i < list.length; i += 1) {
+        nextState = reducer(nextState, list[i]!)
+      }
+    } else {
+      nextState = reduceJobEvents(createInitialState(), list, reducer)
+    }
+
+    cachedJobId = currentJobId
+    cachedTargetKey = currentTargetKey
+    cachedEventsLength = list.length
+    cachedFirstEvent = list.length > 0 ? list[0]! : null
+    cachedLastEvent = list.length > 0 ? list[list.length - 1]! : null
+    cachedState = nextState
+    hasCachedState = true
+    return nextState
+  })
 
   const stop = () => {
     discoverSequence += 1
@@ -159,9 +200,12 @@ export function useJob<State = JobStreamEvent[]>(
       replayTerminalStream: subscribeOptions.replayTerminalStream,
       onEvent: (event, currentJob) => {
         if (released || subscribedJobId !== targetJob.id) return
+        const isDone = event.type === 'done' && doneNotifiedJobId !== event.data.id
+        // 未注册逐事件回调且非终态帧时不强制同步求值 state，交由 Vue 在单帧内合并推进。
+        if (!options.onEvent && !isDone) return
         const nextState = state.value
         options.onEvent?.(event, currentJob, nextState)
-        if (event.type === 'done' && doneNotifiedJobId !== event.data.id) {
+        if (isDone) {
           doneNotifiedJobId = event.data.id
           release()
           options.onDone?.(event.data, nextState)

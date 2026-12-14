@@ -17,6 +17,7 @@ export type ScriptTimelineItem = {
   timestamp: string
   type: 'primary' | 'success' | 'warning' | 'danger' | 'info'
   rawJson?: string
+  rawPayload?: Record<string, unknown>
 }
 
 export type ActiveJobConflictInfo = ActiveJobConflict
@@ -155,14 +156,18 @@ const safeTranslate = (
 export const extractScriptActiveJobConflict = (error: unknown): ActiveJobConflictInfo | null =>
   extractActiveJobConflict(error)
 
-/** 将脚本后台 Job 原始事件格式化为可读时间线条目，原始 JSON 收纳至技术详情。 */
+/** 将脚本后台 Job 原始事件格式化为可读时间线条目，原始 JSON 支持按需延后序列化以减轻高频 SSE 主线程压力。 */
 export const formatScriptTimelineEvent = (
   entry: ScriptRunEventEntry,
   idx: number,
   t: (key: string, params?: Record<string, unknown>, plural?: number) => string,
+  options: { includeRawJson?: boolean } = {},
 ): ScriptTimelineItem => {
   const payload = asRecord(entry.payload) ?? {}
-  const rawJson = JSON.stringify(payload, null, 2)
+  const includeRawJson = options.includeRawJson !== false
+  const rawFields: Pick<ScriptTimelineItem, 'rawJson' | 'rawPayload'> = includeRawJson
+    ? { rawJson: JSON.stringify(payload, null, 2) }
+    : { rawPayload: payload }
   const id = entry.seq || idx + 1
   const timestamp = `#${entry.seq}`
 
@@ -202,7 +207,7 @@ export const formatScriptTimelineEvent = (
       content: parts.join(' · '),
       timestamp,
       type: passed ? 'success' : 'danger',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -228,7 +233,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type: 'primary',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -249,7 +254,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type: 'success',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -281,7 +286,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type: writingStatus === 'failed' ? 'danger' : writingStatus === 'succeeded' ? 'success' : 'primary',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -377,7 +382,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type,
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -397,7 +402,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type: 'success',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -412,7 +417,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type: 'warning',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -427,7 +432,7 @@ export const formatScriptTimelineEvent = (
       content,
       timestamp,
       type: 'danger',
-      rawJson,
+      ...rawFields,
     }
   }
 
@@ -438,7 +443,7 @@ export const formatScriptTimelineEvent = (
     content: fallbackTitle,
     timestamp,
     type: 'info',
-    rawJson,
+    ...rawFields,
   }
 }
 

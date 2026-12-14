@@ -859,3 +859,57 @@ test('useJob isolates concurrent kinds on the same target (comic_project and com
     env.cleanup()
   }
 })
+
+test('useJob incrementally reduces appended SSE events in O(N) without deep-proxying event payloads', async () => {
+  const job = makeJob({
+    id: 950,
+    kind: 'script_writing',
+    lane: 'llm',
+    target_type: 'comic_script',
+    target_id: 21,
+    status: 'running',
+  })
+  const env = createJobTestEnv({
+    listJobs: async () => [job],
+  })
+  const scope = vue.effectScope()
+  try {
+    let reducerCalls = 0
+    const targetId = vue.ref(21)
+    const handle = scope.run(() =>
+      env.useJob('comic_script', targetId, {
+        kind: ['script_writing', 'script_review'],
+        initialState: () => ({ count: 0, lastSeq: 0 }),
+        reducer: (state, event) => {
+          reducerCalls += 1
+          return { count: state.count + 1, lastSeq: event.seq }
+        },
+      }),
+    )
+    await flush()
+    assert.equal(env.instances.length, 1)
+
+    // 连续推送 120 条事件且每条后读取 state，增量归约应严格线性调用 120 次（而非 O(N^2)=7260 次）
+    for (let seq = 1; seq <= 120; seq += 1) {
+      env.instances[0].emitEvent('progress', { kind: 'phase', page_no: seq, nested: { seq } }, seq)
+      assert.equal(handle.state.value.count, seq)
+    }
+    assert.equal(reducerCalls, 120)
+
+    // stores/jobs 使用 markRaw 存放事件数组与单条事件负载，避免 Vue 递归代理大负载
+    const storedRecord = env.store.getJobRecord(950)
+    assert.ok(storedRecord)
+    assert.equal(vue.isReactive(storedRecord.events), false)
+    assert.equal(vue.isReactive(storedRecord.events[0]), false)
+    assert.equal(vue.isReactive(storedRecord.events[0].data), false)
+    assert.equal(vue.isReactive(storedRecord.lastProgress), false)
+
+    // 切换目标后重置增量缓存，不串用旧目标归约状态
+    targetId.value = 99
+    await flush()
+    assert.equal(handle.state.value.count, 0)
+  } finally {
+    scope.stop()
+    env.cleanup()
+  }
+})

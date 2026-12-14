@@ -95,13 +95,19 @@ export const validReferenceRoles = (
   roles: ReferenceRole[],
 ): ReferenceRole[] => REFERENCE_ROLES[category].filter((role) => roles.includes(role))
 
-/** 人物身体图使用竖幅；每种用途独立保留手动尺寸。 */
-export const defaultReferenceSize = (role: string) =>
-  role === 'identity_face'
-    ? { width: 768, height: 768 }
-    : ['identity_full_body', 'identity_side', 'identity_back'].includes(role)
-      ? { width: 512, height: 768 }
-      : { width: 1024, height: 1024 }
+/** 人物身体图与场景图使用竖幅；每种用途独立保留手动尺寸。 */
+export const defaultReferenceSize = (role: string) => {
+  if (role === 'identity_face') {
+    return { width: 768, height: 768 }
+  }
+  if (['identity_full_body', 'identity_side', 'identity_back'].includes(role)) {
+    return { width: 512, height: 768 }
+  }
+  if (role === 'scene_master') {
+    return { width: 1024, height: 1536 }
+  }
+  return { width: 1024, height: 1024 }
+}
 
 /** 判断确认或直接入库某参考图是否会替换同槽已确认参考图，用于触发下游生图准备过期提示。 */
 export const willReplaceApprovedReference = (

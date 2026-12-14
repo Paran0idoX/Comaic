@@ -33,7 +33,7 @@ class ScriptCharacterItem(BaseModel):
     )
     temporary_changes: str = Field(
         default="",
-        description="只在当前分段出现的临时状态、主要情绪与外观变化；没有则留空或写“无”。",
+        description="只在当前分段出现的临时状态、主要情绪与外观变化；没有则留空或按输出语言写“无”或“None”。",
     )
 
 

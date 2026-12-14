@@ -103,6 +103,8 @@ function storeWith(queries = {}, stored = [], initialJobs = []) {
   if (initialJobs.length > 0) jobsStore.upsertJobs(initialJobs)
   const activityStore = loader.load('stores/activityCenter.ts').useActivityCenterStore()
   activityStore.jobsStore = jobsStore
+  activityStore.ApiError = loader.load('api/errors.ts').ApiError
+  activityStore.readPersisted = () => JSON.parse(storage.get('comaic-workspace-activities-v2') ?? '[]')
   return activityStore
 }
 test('opening the center refreshes a reference task that completed while away', async () => {
@@ -510,4 +512,280 @@ test('deriveActivityFromJob preserves suspended status on image_generation recov
     status: 'failed',
   })
   assert.equal(derivedFailed.status, 'failed')
+})
+
+test('refreshActivities prunes 404 or deleted stored activities from localStorage while keeping 5xx and network failures', async () => {
+  const counts = {
+    job5001: 0,
+    job5002: 0,
+    job5009: 0,
+    script101: 0,
+    script102: 0,
+    ref801: 0,
+    ref802: 0,
+    batches101: 0,
+    batches202: 0,
+    compilations101: 0,
+    eval601: 0,
+  }
+  let ApiErrorCtor
+  const notFound = (code) => new ApiErrorCtor('Not found', { status: 404, code })
+  const serverError = () => new ApiErrorCtor('Internal error', { status: 500, code: 'internal_error' })
+
+  const store = storeWith(
+    {
+      listJobs: async () => [],
+      getJob: async (id) => {
+        if (id === 5001) {
+          counts.job5001++
+          throw notFound('job.not_found')
+        }
+        if (id === 5002) {
+          counts.job5002++
+          return {
+            id: 5002,
+            kind: 'script_writing',
+            lane: 'llm',
+            project_id: 1,
+            target_type: 'comic_script',
+            target_id: 102,
+            status: 'succeeded',
+            cancel_requested: false,
+            error_code: null,
+            error_params: {},
+            attempt: 1,
+            started_at: '2026-10-01T00:00:00Z',
+            finished_at: '2026-10-01T00:01:00Z',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:01:00Z',
+          }
+        }
+        if (id === 5009) {
+          counts.job5009++
+          throw notFound('job.not_found')
+        }
+        throw new Error(`Unexpected job ${id}`)
+      },
+      getScript: async (id) => {
+        if (id === 101) {
+          counts.script101++
+          throw notFound('script.not_found')
+        }
+        if (id === 102) {
+          counts.script102++
+          throw notFound('script.not_found')
+        }
+        throw new Error(`Unexpected script ${id}`)
+      },
+      getReferenceTask: async (id) => {
+        if (id === 801) {
+          counts.ref801++
+          throw notFound('reference_generation.task_not_found')
+        }
+        if (id === 802) {
+          counts.ref802++
+          throw serverError()
+        }
+        throw new Error(`Unexpected ref ${id}`)
+      },
+      listGenerationBatches: async (scriptId) => {
+        if (scriptId === 101) {
+          counts.batches101++
+          throw notFound('script.not_found')
+        }
+        if (scriptId === 202) {
+          counts.batches202++
+          return []
+        }
+        throw new Error(`Unexpected batches ${scriptId}`)
+      },
+      listImageSpecCompilations: async (scriptId) => {
+        if (scriptId === 101) {
+          counts.compilations101++
+          throw notFound('script.not_found')
+        }
+        throw new Error(`Unexpected compilations ${scriptId}`)
+      },
+      getConsistencyEvaluation: async (id) => {
+        if (id === 601) {
+          counts.eval601++
+          throw new Error('Network unreachable')
+        }
+        throw new Error(`Unexpected eval ${id}`)
+      },
+    },
+    [
+      activity({
+        id: 'script-plan-101',
+        kind: 'scriptPlan',
+        scriptId: 101,
+        jobId: 5001,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/scripts?project_id=1&script_id=101&tab=plan',
+      }),
+      activity({
+        id: 'script-write-102',
+        kind: 'scriptWrite',
+        scriptId: 102,
+        jobId: 5002,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/scripts?project_id=1&script_id=102&tab=write',
+      }),
+      activity({
+        id: 'reference-image-801',
+        kind: 'referenceImage',
+        referenceTaskId: 801,
+        route: '/visual-settings?project_id=1&reference_task_id=801&tab=references',
+      }),
+      activity({
+        id: 'image-generation-901',
+        kind: 'imageGeneration',
+        scriptId: 101,
+        batchId: 901,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/image-generation?project_id=1&script_id=101&batch_id=901&tab=results',
+      }),
+      activity({
+        id: 'image-generation-902',
+        kind: 'imageGeneration',
+        scriptId: 202,
+        batchId: 902,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/image-generation?project_id=1&script_id=202&batch_id=902&tab=results',
+      }),
+      activity({
+        id: 'image-spec-701',
+        kind: 'imageSpec',
+        scriptId: 101,
+        compilationId: 701,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/image-specs?project_id=1&script_id=101&compilation_id=701&tab=results',
+      }),
+      activity({
+        id: 'character-extraction-9',
+        kind: 'characterExtraction',
+        jobId: 5009,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/outline?project_id=1&tab=characters',
+      }),
+      activity({
+        id: 'reference-image-802',
+        kind: 'referenceImage',
+        referenceTaskId: 802,
+        route: '/visual-settings?project_id=1&reference_task_id=802&tab=references',
+      }),
+      activity({
+        id: 'consistency-601',
+        kind: 'consistencyEvaluation',
+        scriptId: 1,
+        batchId: 2,
+        evaluationTaskId: 601,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/image-generation?project_id=1&script_id=1&batch_id=2&evaluation_task_id=601&tab=consistency',
+      }),
+    ],
+  )
+  ApiErrorCtor = store.ApiError
+
+  await store.refreshActivities()
+  await vue.nextTick()
+
+  assert.deepEqual(
+    store.activities.value.map((item) => item.id),
+    ['reference-image-802', 'consistency-601'],
+  )
+  assert.equal(store.activities.value[0].refreshFailed, true)
+  assert.equal(store.activities.value[1].refreshFailed, true)
+  assert.deepEqual(
+    store.readPersisted().map((item) => item.id),
+    ['reference-image-802', 'consistency-601'],
+  )
+
+  // 二次刷新不再对已清理的 404 目标发请求，仅重试暂态失败项
+  await store.refreshActivities()
+  assert.equal(counts.job5001, 1)
+  assert.equal(counts.job5002, 1)
+  assert.equal(counts.job5009, 1)
+  assert.equal(counts.script101, 1)
+  assert.equal(counts.script102, 1)
+  assert.equal(counts.ref801, 1)
+  assert.equal(counts.batches101, 1)
+  assert.equal(counts.batches202, 1)
+  assert.equal(counts.compilations101, 1)
+  assert.equal(counts.ref802, 2)
+  assert.equal(counts.eval601, 2)
+})
+
+test('removeScriptActivities clears persisted and job-backed activities for a deleted script only', () => {
+  const activeJobForScript10 = {
+    id: 701,
+    kind: 'script_planning',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'comic_script',
+    target_id: 10,
+    status: 'succeeded',
+    cancel_requested: false,
+    error_code: null,
+    error_params: {},
+    attempt: 1,
+    started_at: '2026-10-01T00:00:00Z',
+    finished_at: '2026-10-01T00:01:00Z',
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:01:00Z',
+  }
+  const store = storeWith(
+    {},
+    [
+      activity({
+        id: 'script-plan-10',
+        kind: 'scriptPlan',
+        scriptId: 10,
+        jobId: 701,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/scripts?project_id=1&script_id=10&tab=plan',
+      }),
+      activity({
+        id: 'image-generation-3',
+        kind: 'imageGeneration',
+        batchId: 3,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/image-generation?project_id=1&script_id=10&batch_id=3&tab=results',
+      }),
+      activity({
+        id: 'script-write-11',
+        kind: 'scriptWrite',
+        scriptId: 11,
+        jobId: 702,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/scripts?project_id=1&script_id=11&tab=write',
+      }),
+      activity({
+        id: 'character-extraction-1',
+        kind: 'characterExtraction',
+        jobId: 703,
+        characterId: undefined,
+        referenceTaskId: undefined,
+        route: '/outline?project_id=1&tab=characters',
+      }),
+    ],
+    [activeJobForScript10],
+  )
+
+  store.removeScriptActivities(10)
+
+  assert.deepEqual(
+    store.activities.value.map((item) => item.id),
+    ['script-write-11', 'character-extraction-1'],
+  )
 })

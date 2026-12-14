@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, markRaw, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ApiError } from '@/api/errors'
 import {
@@ -158,43 +158,45 @@ export const useJobsStore = defineStore('jobs', () => {
 
   const applyStreamEventToRecord = (record: JobRecord, event: JobStreamEvent) => {
     if (event.type === 'done') return
-    record.lastSeq = Math.max(record.lastSeq, event.seq)
+    // SSE 事件与负载均不可变，使用 markRaw 避免 Vue 递归代理兆字节级历史事件数组导致主线程卡顿。
+    const rawEvent = markRaw(event)
+    record.lastSeq = Math.max(record.lastSeq, rawEvent.seq)
     record.streamError = null
-    record.events = [...record.events, event]
+    record.events = markRaw([...record.events, rawEvent])
 
-    if (event.type === 'status') {
-      const incomingTerminal = isTerminalJobStatus(event.data.status)
+    if (rawEvent.type === 'status') {
+      const incomingTerminal = isTerminalJobStatus(rawEvent.data.status)
       const existingTerminal = isTerminalJobStatus(record.job.status)
       const nextStatus =
         existingTerminal && !incomingTerminal
           ? record.job.status
-          : record.job.status === 'running' && event.data.status === 'queued'
+          : record.job.status === 'running' && rawEvent.data.status === 'queued'
             ? 'running'
-            : event.data.status
+            : rawEvent.data.status
       record.job = {
         ...record.job,
         status: nextStatus,
-        attempt: Math.max(record.job.attempt, event.data.attempt ?? record.job.attempt),
+        attempt: Math.max(record.job.attempt, rawEvent.data.attempt ?? record.job.attempt),
         error_code:
           nextStatus === 'running'
             ? null
-            : event.data.error_code !== undefined
-              ? event.data.error_code
+            : rawEvent.data.error_code !== undefined
+              ? rawEvent.data.error_code
               : record.job.error_code,
         error_params:
           nextStatus === 'running'
             ? {}
-            : event.data.error_params !== undefined
-              ? { ...event.data.error_params }
+            : rawEvent.data.error_params !== undefined
+              ? { ...rawEvent.data.error_params }
               : record.job.error_params,
         updated_at: new Date().toISOString(),
       }
-      const resultProgress = extractProgress(event.data.result?.progress)
+      const resultProgress = extractProgress(rawEvent.data.result?.progress)
       if (resultProgress) {
-        record.lastProgress = resultProgress
+        record.lastProgress = markRaw(resultProgress)
       }
-    } else if (event.type === 'progress') {
-      record.lastProgress = event.data
+    } else if (rawEvent.type === 'progress') {
+      record.lastProgress = markRaw(rawEvent.data)
       if (record.job.status === 'queued') {
         record.job = {
           ...record.job,
@@ -202,11 +204,11 @@ export const useJobsStore = defineStore('jobs', () => {
           updated_at: new Date().toISOString(),
         }
       }
-    } else if (event.type === 'error') {
+    } else if (rawEvent.type === 'error') {
       record.job = {
         ...record.job,
-        error_code: event.data.error_code,
-        error_params: { ...event.data.error_params },
+        error_code: rawEvent.data.error_code,
+        error_params: { ...rawEvent.data.error_params },
         updated_at: new Date().toISOString(),
       }
     }
@@ -219,7 +221,7 @@ export const useJobsStore = defineStore('jobs', () => {
       const terminal = isTerminalJobStatus(job.status)
       const record: JobRecord = {
         job: { ...job, error_params: { ...job.error_params } },
-        events: [],
+        events: markRaw([]),
         lastSeq: entry?.lastSeq ?? 0,
         lastProgress: null,
         connectionState: entry?.source ? 'open' : 'idle',
@@ -229,16 +231,18 @@ export const useJobsStore = defineStore('jobs', () => {
       records.value[job.id] = record
       const reactiveRecord = records.value[job.id]!
       if (entry && entry.pendingEvents.length > 0) {
-        const drained = entry.pendingEvents.splice(0, entry.pendingEvents.length)
+        const drained = entry.pendingEvents
+          .splice(0, entry.pendingEvents.length)
+          .map((item) => markRaw(item))
         if (terminal) {
-          reactiveRecord.events = [...drained]
+          reactiveRecord.events = markRaw([...drained])
           for (const buffered of drained) {
             reactiveRecord.lastSeq = Math.max(reactiveRecord.lastSeq, buffered.seq)
             if (buffered.type === 'progress') {
-              reactiveRecord.lastProgress = buffered.data
+              reactiveRecord.lastProgress = markRaw(buffered.data)
             } else if (buffered.type === 'status') {
               const resultProgress = extractProgress(buffered.data.result?.progress)
-              if (resultProgress) reactiveRecord.lastProgress = resultProgress
+              if (resultProgress) reactiveRecord.lastProgress = markRaw(resultProgress)
             }
           }
         } else {
@@ -456,14 +460,15 @@ export const useJobsStore = defineStore('jobs', () => {
       if (entry.doneReceived) return
       entry.doneReceived = true
       entry.lastSeq = Math.max(entry.lastSeq, event.seq)
-      const updatedRecord = upsertJob(event.data)
+      const rawDoneEvent = markRaw(event)
+      const updatedRecord = upsertJob(rawDoneEvent.data)
       updatedRecord.doneReceived = true
       updatedRecord.lastSeq = entry.lastSeq
       updatedRecord.streamError = null
       updatedRecord.connectionState = 'closed'
-      updatedRecord.events = [...updatedRecord.events, event]
+      updatedRecord.events = markRaw([...updatedRecord.events, rawDoneEvent])
       closeConnection(jobId, entry, 'closed')
-      notifyEvent(jobId, entry, event)
+      notifyEvent(jobId, entry, rawDoneEvent)
       return
     }
 
@@ -474,14 +479,17 @@ export const useJobsStore = defineStore('jobs', () => {
       entry.lastSeq = event.seq
     }
 
+    const rawEvent = markRaw(event)
     if (record) {
-      record.connectionState = 'open'
-      applyStreamEventToRecord(record, event)
+      if (record.connectionState !== 'open') {
+        record.connectionState = 'open'
+      }
+      applyStreamEventToRecord(record, rawEvent)
     } else {
-      entry.pendingEvents.push(event)
+      entry.pendingEvents.push(rawEvent)
     }
 
-    notifyEvent(jobId, entry, event)
+    notifyEvent(jobId, entry, rawEvent)
   }
 
   const scheduleReconnect = (jobId: number, entry: SubscriptionEntry) => {

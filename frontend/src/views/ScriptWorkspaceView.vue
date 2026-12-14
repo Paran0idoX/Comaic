@@ -266,16 +266,20 @@ const planningActive = computed(() => planningJob.isActive.value)
 const writingActive = computed(() => writingJob.isActive.value)
 const anyJobActive = computed(() => planningActive.value || writingActive.value)
 
+// 引用等值防火墙：phase/review 等未改写页内容的事件不会更换 pagesById 引用，从而跳过整表合并与列表重算。
+const liveSectionsById = computed(() => writingJob.state.value.sectionsById)
+const livePagesById = computed(() => writingJob.state.value.pagesById)
+
 const mergedSections = computed(() =>
   writingActive.value
-    ? mergeScriptSections(sections.value, writingJob.state.value.sectionsById, selectedScriptId.value)
+    ? mergeScriptSections(sections.value, liveSectionsById.value, selectedScriptId.value)
     : sections.value,
 )
 const mergedPages = computed(() =>
   writingActive.value
     ? mergeScriptPages(
         pages.value,
-        writingJob.state.value.pagesById,
+        livePagesById.value,
         selectedProjectId.value,
         selectedScriptId.value,
       )
@@ -414,8 +418,14 @@ const handleDismissBanner = () => {
   }
 }
 
+const EMPTY_TIMELINE_EVENTS: ScriptTimelineEvent[] = []
+const timelineCount = computed(() => writingJob.state.value.timeline.length)
+
+// 模板仅在抽屉展开时消费 timelineEvents，且延迟到展开单条“技术详情”再序列化 JSON，避免高频 SSE 阻塞主线程。
 const timelineEvents = computed<ScriptTimelineEvent[]>(() =>
-  writingJob.state.value.timeline.map((entry, idx) => formatScriptTimelineEvent(entry, idx, t)),
+  writingJob.state.value.timeline.map((entry, idx) =>
+    formatScriptTimelineEvent(entry, idx, t, { includeRawJson: false }),
+  ),
 )
 
 const applyStep = (step: ScriptWorkspaceStep) => {
@@ -719,6 +729,7 @@ const handleDeleteScript = async () => {
   }
   try {
     await deleteScript(script.id)
+    activityCenter.removeScriptActivities(script.id)
     blockingJobConflict.value = null
     ElMessage.success(t('scripts.dialog.deleteSuccess'))
     await loadProjectData()
@@ -1411,7 +1422,7 @@ watch(
             :pages="mergedPages"
             :writing-active="writingActive"
             :llm-config-missing="llmConfigMissing"
-            :timeline-count="timelineEvents.length"
+            :timeline-count="timelineCount"
             :approving-page-id="approvingPageId"
             @go-plan="setStep('plan')"
             @write-all="handleWriteAll"
@@ -1477,7 +1488,7 @@ watch(
 
     <ScriptProgressDrawer
       v-model:visible="progressDrawerVisible"
-      :events="timelineEvents"
+      :events="progressDrawerVisible ? timelineEvents : EMPTY_TIMELINE_EVENTS"
       :job-status="writingJob.status.value"
       :is-active="writingActive"
       :percentage="writingJob.state.value.percentage"
@@ -1597,12 +1608,17 @@ watch(
   min-width: 0;
 }
 
+/* 保留 h2 满足 h1 -> h2 屏幕阅读器大纲层级，视觉上避免与上方步骤切换栏重复占位。 */
 .scripts-page__step-heading {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--c-ink-primary);
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 @media (max-width: 767.98px) {
@@ -1623,10 +1639,6 @@ watch(
     padding: 6px 8px;
     font-size: 12px;
     gap: 4px 6px;
-  }
-
-  .scripts-page__step-heading {
-    font-size: 14px;
   }
 }
 </style>

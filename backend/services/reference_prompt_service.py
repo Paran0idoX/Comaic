@@ -80,7 +80,7 @@ def apply_reference_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) ->
         )
 
     canvas = next((item for item in items if item.get("purpose") == "canvas"), None)
-    joiner = "" if chinese else " "
+    joiner = "\n" if chinese else " "
     instructions = joiner.join(
         [
             templates["canvas_header" if canvas else "header"],
@@ -165,6 +165,6 @@ def _apply_reference_generation_prompt(spec: dict[str, Any], items: list[dict[st
                 reference=("和" if chinese else " and ").join(identities),
             )
         )
-    joiner = "" if chinese else " "
+    joiner = "\n" if chinese else " "
     spec["prompt"]["positive"] = joiner.join(lines) + "\n" + spec["prompt"]["positive"]
     spec["reference_inputs"]["prompt_protocol"] = {"name": "reference_generation", "version": 1}

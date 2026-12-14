@@ -16,6 +16,21 @@ def supports_reference_size(tool) -> bool:
     return {"render.width", "render.height"}.issubset(sources)
 
 
+def _default_reference_size(role: VisualAssetRole) -> dict[str, int]:
+    """按参考图用途返回默认像素宽高。"""
+    if role == VisualAssetRole.IDENTITY_FACE:
+        return {"width": 768, "height": 768}
+    if role in {
+        VisualAssetRole.IDENTITY_FULL_BODY,
+        VisualAssetRole.IDENTITY_SIDE,
+        VisualAssetRole.IDENTITY_BACK,
+    }:
+        return {"width": 512, "height": 768}
+    if role == VisualAssetRole.SCENE_MASTER:
+        return {"width": 1024, "height": 1536}
+    return {"width": 1024, "height": 1024}
+
+
 def reference_sizes(tool, roles, sizes=None) -> dict:
     """旧工具未传尺寸时保持兼容；显式尺寸无法消费时必须在提交前失败。"""
     sizes = sizes or {}
@@ -27,10 +42,7 @@ def reference_sizes(tool, roles, sizes=None) -> dict:
         return {}
     result = {}
     for role in roles:
-        default = {"width": 768, "height": 768} if role == VisualAssetRole.IDENTITY_FACE else (
-            {"width": 512, "height": 768} if role in {
-                VisualAssetRole.IDENTITY_FULL_BODY, VisualAssetRole.IDENTITY_SIDE, VisualAssetRole.IDENTITY_BACK
-            } else {"width": 1024, "height": 1024})
+        default = _default_reference_size(role)
         size = sizes.get(role.value, default)
         if (not isinstance(size, dict) or set(size) != {"width", "height"}
                 or any(type(value) is not int or not 256 <= value <= 2048 or value % 32

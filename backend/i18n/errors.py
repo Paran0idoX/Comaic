@@ -618,6 +618,8 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "llm.default_model_invalid", 400
     if "cannot delete the last llmconfig" in lowered:
         return "llm.last_config_delete_forbidden", 400
+    if "stored datetime value must include timezone info" in lowered:
+        return DEFAULT_ERROR_CODE, 500
     if "cannot be empty" in lowered:
         return "common.required_text", 400
     if "not found" in lowered:
