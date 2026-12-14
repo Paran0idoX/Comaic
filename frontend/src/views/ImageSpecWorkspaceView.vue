@@ -11,6 +11,7 @@ import { listImageGenerationTools } from '@/api/imageGeneration'
 import {
   compileImageSpecs,
   createImageSpecPreset,
+  createManualImageSpec,
   deleteImageSpecPreset,
   getImageSpecCompilation,
   listImageSpecCompilations,
@@ -27,7 +28,7 @@ import {
 } from '@/api/imageSpecs'
 import { isTerminalJobStatus, type JobStatus } from '@/api/jobs'
 import { listProjectCharacters, type ProjectCharacter } from '@/api/outline'
-import { listProjectScripts, type ComicScript } from '@/api/scripts'
+import { listProjectScripts, listScriptPages, type ComicScript, type ScriptPage } from '@/api/scripts'
 import { listLLMConfigs } from '@/api/settings'
 import {
   listProjectProps,
@@ -38,7 +39,9 @@ import {
   type VisualAsset,
 } from '@/api/visualSettings'
 import ImageSpecConfigDrawer from '@/components/imageSpecs/ImageSpecConfigDrawer.vue'
-import ImageSpecEditorDrawer from '@/components/imageSpecs/ImageSpecEditorDrawer.vue'
+import ImageSpecEditorDrawer, {
+  type ManualSpecCreateTarget,
+} from '@/components/imageSpecs/ImageSpecEditorDrawer.vue'
 import {
   buildImageSpecStageItems,
   IMAGE_SPEC_PROMPT_TYPE_ORDER,
@@ -87,6 +90,7 @@ const jobsStore = useJobsStore()
 const { selectedProjectId, projects } = storeToRefs(projectContext)
 
 const tasks = ref<ComicScript[]>([])
+const scriptPages = ref<ScriptPage[]>([])
 const presets = ref<ImageSpecPreset[]>([])
 const specs = ref<ImageSpec[]>([])
 const specCompilations = ref<ImageSpecCompilation[]>([])
@@ -109,9 +113,19 @@ const configDrawerVisible = ref(false)
 const configDrawerSection = ref<ImageSpecDrawerSection>('config')
 const drawerOpenedAutomatically = ref(false)
 const dismissedAutoDrawerTaskId = ref<number | null>(null)
+const parseOptionalPromptType = (value: unknown): ImagePromptType | null => {
+  const candidate = Array.isArray(value) ? value[0] : value
+  if (candidate === 'tag' || candidate === 'natural_language' || candidate === 'hybrid') {
+    return candidate
+  }
+  return null
+}
+const initialQueryPromptType = parseOptionalPromptType(route.query.prompt_type)
 const storedPromptType =
   typeof localStorage !== 'undefined' ? localStorage.getItem('comaic-image-spec-prompt-type') : null
-const selectedPromptType = ref<ImagePromptType>(parsePromptType(storedPromptType))
+const selectedPromptType = ref<ImagePromptType>(
+  initialQueryPromptType ?? parsePromptType(storedPromptType),
+)
 const taskLocationUnavailable = ref(false)
 const compilationLocationUnavailable = ref(false)
 const targetUnavailable = computed(
@@ -181,6 +195,8 @@ const specListPageSize = ref(10)
 const detailSpec = ref<ImageSpec | null>(null)
 const detailVisible = ref(false)
 const editingSpec = ref<ImageSpec | null>(null)
+const creatingSpecTarget = ref<ManualSpecCreateTarget | null>(null)
+const editingPageContext = ref<Partial<ManualSpecCreateTarget> | null>(null)
 const editorVisible = ref(false)
 const specSaving = ref(false)
 const specResetting = ref(false)
@@ -194,6 +210,16 @@ const presetForm = reactive({
   content: '',
   is_default: false,
 })
+const presetBaseline = reactive({
+  name: '',
+  description: '',
+  content: '',
+  is_default: false,
+})
+const presetTouched = reactive({
+  name: false,
+  content: false,
+})
 
 const promptTypeOrder: ImagePromptType[] = [...IMAGE_SPEC_PROMPT_TYPE_ORDER]
 const promptTypeSegmentOptions = computed(() =>
@@ -201,6 +227,11 @@ const promptTypeSegmentOptions = computed(() =>
     label: t(`imageSpecs.promptTypes.${type}`),
     value: type,
   })),
+)
+const primaryCompileLabel = computed(() =>
+  t('imageSpecs.compileForType', {
+    type: t(`imageSpecs.promptTypes.${selectedPromptType.value}`),
+  }),
 )
 
 const latestSpecCompilation = computed(() =>
@@ -511,6 +542,7 @@ const selectedTask = computed(
 const canCompile = computed(
   () =>
     selectedTask.value !== null &&
+    !llmConfigMissing.value &&
     presetsReady.value &&
     !compiling.value &&
     activeTaskCompilation.value === null,
@@ -518,6 +550,20 @@ const canCompile = computed(
 const expectedSpecCount = computed(() => selectedTask.value?.total_pages ?? 0)
 const canSavePreset = computed(() =>
   Boolean(presetForm.name.trim() && presetForm.content.trim()),
+)
+const presetNameError = computed(() =>
+  presetTouched.name && !presetForm.name.trim() ? t('imageSpecs.presets.nameRequired') : '',
+)
+const presetContentError = computed(() =>
+  presetTouched.content && !presetForm.content.trim() ? t('imageSpecs.presets.contentRequired') : '',
+)
+const presetFormDirty = computed(
+  () =>
+    presetDialogVisible.value &&
+    (presetForm.name !== presetBaseline.name ||
+      presetForm.description !== presetBaseline.description ||
+      presetForm.content !== presetBaseline.content ||
+      presetForm.is_default !== presetBaseline.is_default),
 )
 
 const specsByPage = computed(() => {
@@ -539,6 +585,22 @@ const specsByPage = computed(() => {
           ),
         ] as const,
     )
+})
+
+const scriptPageByNoMap = computed(() => {
+  const map = new Map<number, ScriptPage>()
+  for (const page of scriptPages.value) {
+    map.set(page.page_no, page)
+  }
+  return map
+})
+
+const scriptPageByIdMap = computed(() => {
+  const map = new Map<number, ScriptPage>()
+  for (const page of scriptPages.value) {
+    map.set(page.id, page)
+  }
+  return map
 })
 
 // 当前所选格式有效即计入准备完成，过期结果仍保留供用户查看。
@@ -566,36 +628,53 @@ const staleReasonText = (reason: string) => {
   return translated === key ? t('imageSpecs.freshness.reasons.inputs_changed') : translated
 }
 
-const filteredSpecsByPage = computed(() => {
+// 合并脚本页面与已编译规格：无 LLM 或尚未编译时仍展示每页卡片，支持直接手动编写提示词或按页单独重编。
+const allPageEntries = computed(() => {
+  const specsMap = new Map<number, readonly ImageSpec[]>(specsByPage.value)
+  const pageNumbers = new Set<number>()
+  for (const page of scriptPages.value) pageNumbers.add(page.page_no)
+  for (const [pageNo] of specsByPage.value) pageNumbers.add(pageNo)
+  return [...pageNumbers]
+    .sort((left, right) => left - right)
+    .map((pageNo) => {
+      const scriptPage = scriptPageByNoMap.value.get(pageNo) ?? null
+      const pageSpecs = specsMap.get(pageNo) ?? []
+      const activeSpec = resolvePageSpecForType(pageSpecs, selectedPromptType.value)
+      const isStale = Boolean(activeSpec?.spec_stale)
+      const isReady = pageSpecsReady(pageSpecs)
+      const pageId = scriptPage?.id ?? activeSpec?.page_id ?? pageSpecs[0]?.page_id ?? null
+      return {
+        pageNo,
+        pageId,
+        scriptPage,
+        pageSpecs,
+        activeSpec,
+        isStale,
+        isReady,
+        staleReasons: isStale ? staleReasonsForPage(pageSpecs) : [],
+        referencePlan: activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan,
+      }
+    })
+})
+
+const filteredPageEntries = computed(() => {
   const query = specPageSearch.value.trim().toLowerCase()
-  if (!query) return specsByPage.value
-  return specsByPage.value.filter(([pageNo, values]) =>
-    [pageNo, ...values.map((item) => item.positive_prompt)]
+  if (!query) return allPageEntries.value
+  return allPageEntries.value.filter((entry) =>
+    [
+      entry.pageNo,
+      entry.scriptPage?.plan_beat ?? null,
+      entry.scriptPage?.visual_description ?? null,
+      ...entry.pageSpecs.map((item) => item.positive_prompt),
+    ]
       .filter((value) => value !== null)
       .some((value) => String(value).toLowerCase().includes(query)),
   )
 })
-const paginatedSpecsByPage = computed(() => {
+const paginatedPageEntries = computed(() => {
   const start = (specListPage.value - 1) * specListPageSize.value
-  return filteredSpecsByPage.value.slice(start, start + specListPageSize.value)
+  return filteredPageEntries.value.slice(start, start + specListPageSize.value)
 })
-
-const paginatedPageEntries = computed(() =>
-  paginatedSpecsByPage.value.map(([pageNo, pageSpecs]) => {
-    const activeSpec = resolvePageSpecForType(pageSpecs, selectedPromptType.value)
-    const isStale = Boolean(activeSpec?.spec_stale)
-    const isReady = pageSpecsReady(pageSpecs)
-    return {
-      pageNo,
-      pageSpecs,
-      activeSpec,
-      isStale,
-      isReady,
-      staleReasons: isStale ? staleReasonsForPage(pageSpecs) : [],
-      referencePlan: activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan,
-    }
-  }),
-)
 
 const taskOptionLabel = (task: ComicScript) =>
   `${task.title || `#${task.id}`} (#${task.id}) · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
@@ -739,7 +818,7 @@ const selectPresetDefaults = () => {
 }
 
 const alignDefaultToolPromptType = async () => {
-  if (storedPromptType !== null) return
+  if (parseOptionalPromptType(route.query.prompt_type) !== null || storedPromptType !== null) return
   try {
     const tools = await listImageGenerationTools()
     const defaultTool = tools.find((tool) => tool.is_default) ?? tools[0]
@@ -788,22 +867,56 @@ const loadProjectVisualReferences = async (projectId: number, token: number) => 
   }
 }
 
+const characterNameById = computed(() => {
+  const map = new Map<number, string>()
+  for (const item of projectCharacters.value) map.set(item.id, item.name)
+  return map
+})
+const sceneNameById = computed(() => {
+  const map = new Map<number, string>()
+  for (const item of projectScenes.value) map.set(item.id, item.name)
+  return map
+})
+const propNameById = computed(() => {
+  const map = new Map<number, string>()
+  for (const item of projectProps.value) map.set(item.id, item.name)
+  return map
+})
+
 const assetOwnerLabel = (asset: VisualAsset): string => {
   if (asset.entity_type === 'character' && asset.character_id !== null) {
-    return (
-      projectCharacters.value.find((item) => item.id === asset.character_id)?.name ??
-      `#${asset.character_id}`
-    )
+    return characterNameById.value.get(asset.character_id) ?? `#${asset.character_id}`
   }
   if (asset.entity_type === 'scene' && asset.scene_id !== null) {
-    return (
-      projectScenes.value.find((item) => item.id === asset.scene_id)?.name ?? `#${asset.scene_id}`
-    )
+    return sceneNameById.value.get(asset.scene_id) ?? `#${asset.scene_id}`
   }
   if (asset.entity_type === 'prop' && asset.prop_id !== null) {
-    return projectProps.value.find((item) => item.id === asset.prop_id)?.name ?? `#${asset.prop_id}`
+    return propNameById.value.get(asset.prop_id) ?? `#${asset.prop_id}`
   }
   return `#${asset.id}`
+}
+
+const extractErrorParams = (error: unknown): Record<string, unknown> => {
+  if (error === null || typeof error !== 'object') return {}
+  const record = error as Record<string, unknown>
+  if (record.params && typeof record.params === 'object') {
+    return record.params as Record<string, unknown>
+  }
+  const payload = record.payload
+  if (payload && typeof payload === 'object') {
+    const payloadRecord = payload as Record<string, unknown>
+    const detail = payloadRecord.detail
+    if (detail && typeof detail === 'object' && 'params' in detail) {
+      const detailParams = (detail as Record<string, unknown>).params
+      if (detailParams && typeof detailParams === 'object') {
+        return detailParams as Record<string, unknown>
+      }
+    }
+    if (payloadRecord.params && typeof payloadRecord.params === 'object') {
+      return payloadRecord.params as Record<string, unknown>
+    }
+  }
+  return {}
 }
 
 const loadProject = async () => {
@@ -811,6 +924,7 @@ const loadProject = async () => {
   const token = ++projectLoadToken
   ++taskLoadToken
   tasks.value = []
+  scriptPages.value = []
   specs.value = []
   specCompilations.value = []
   approvedAssets.value = []
@@ -867,6 +981,15 @@ const loadProject = async () => {
   }
 }
 
+const loadScriptPagesSafe = async (scriptId: number): Promise<ScriptPage[]> => {
+  if (typeof listScriptPages !== 'function') return []
+  try {
+    return await listScriptPages(scriptId)
+  } catch {
+    return []
+  }
+}
+
 const loadTask = async (options: { preferActive?: boolean } = {}) => {
   const taskId = selectedTaskId.value
   const projectId = selectedProjectId.value
@@ -874,14 +997,16 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
   if (taskId === null) {
     compileJob.stop()
     compileRunBaseline = null
+    scriptPages.value = []
     specs.value = []
     specCompilations.value = []
     return
   }
   try {
-    const [specItems, compilationItems] = await Promise.all([
+    const [specItems, compilationItems, pageItems] = await Promise.all([
       listImageSpecs(taskId),
       listImageSpecCompilations(taskId),
+      loadScriptPagesSafe(taskId),
       projectId !== null
         ? jobsStore
             .fetchActiveJobs({ projectId, targetType: 'image_spec_compilation' })
@@ -897,6 +1022,7 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
     }
     specs.value = specItems
     specCompilations.value = compilationItems
+    scriptPages.value = pageItems
     const requested = queryId(route.query.compilation_id)
     const activeItem = options.preferActive
       ? compilationItems.find((item) => ['pending', 'running'].includes(item.status)) ?? null
@@ -913,7 +1039,10 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
           ? requested
           : compilationItems[0]?.id ?? null
     syncCompileBaseline(compilationItems, selectedCompilationId.value)
-    if (compilationLocationUnavailable.value) specs.value = []
+    if (compilationLocationUnavailable.value) {
+      specs.value = []
+      scriptPages.value = []
+    }
     if (
       shouldAutoOpenSpecConfigDrawer({
         specsCount: specs.value.length,
@@ -943,8 +1072,43 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
   }
 }
 
-const compile = async () => {
+const compile = async (options: { pageIds?: number[] } = {}) => {
   if (!canCompile.value || selectedTaskId.value === null || selectedProjectId.value === null) return
+  const targetPageIds =
+    options.pageIds && options.pageIds.length > 0 ? [...new Set(options.pageIds)] : null
+  const shouldOverwriteManual = overwriteManual.value
+  if (shouldOverwriteManual) {
+    const targetIdSet = targetPageIds ? new Set(targetPageIds) : null
+    const manualPageNos = [
+      ...new Set(
+        specs.value
+          .filter(
+            (spec) =>
+              spec.prompt_type === selectedPromptType.value &&
+              spec.source === 'manual' &&
+              (targetIdSet === null || targetIdSet.has(spec.page_id)),
+          )
+          .map((spec) => spec.page_no),
+      ),
+    ].sort((left, right) => left - right)
+    if (manualPageNos.length > 0) {
+      try {
+        await ElMessageBox.confirm(
+          t('imageSpecs.overwriteConfirm.message', {
+            pages: manualPageNos.map((no) => `P${String(no).padStart(2, '0')}`).join(', '),
+          }),
+          t('imageSpecs.overwriteConfirm.title'),
+          {
+            type: 'warning',
+            confirmButtonText: t('imageSpecs.overwriteConfirm.confirm'),
+            cancelButtonText: t('projects.cancel'),
+          },
+        )
+      } catch {
+        return
+      }
+    }
+  }
   const projectId = selectedProjectId.value
   const scriptTaskId = selectedTaskId.value
   const token = taskLoadToken
@@ -957,8 +1121,11 @@ const compile = async () => {
       ...(promptLanguage.value ? { output_language: promptLanguage.value } : {}),
       concurrency: concurrency.value,
       resume_existing: true,
-      overwrite_manual: overwriteManual.value,
+      overwrite_manual: shouldOverwriteManual,
+      ...(targetPageIds ? { page_ids: targetPageIds } : {}),
     })
+    // 危险开关仅对本次提交生效，提交成功后立即复位，避免后续操作误覆盖人工微调。
+    overwriteManual.value = false
     jobsStore.upsertJob(job)
     syncCompilationActivity(compilation, projectId, job.id)
     if (
@@ -989,13 +1156,23 @@ const compile = async () => {
         typeof error.code === 'string'
           ? error.code
           : null
+      const errorParams = extractErrorParams(error)
+      const activeJobId =
+        typeof errorParams.active_job_id === 'number' ? errorParams.active_job_id : null
+      const message =
+        code === 'job.already_active' && activeJobId !== null
+          ? t('imageSpecs.activeJobConflict', { id: activeJobId })
+          : apiErrorMessage(error, t, t('imageSpecs.errors.compile'))
       compileFailure.value = {
         code,
-        message: apiErrorMessage(error, t, t('imageSpecs.errors.compile')),
+        message,
         completedSpecs: 0,
         failedPages: [],
       }
-      ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.compile')))
+      ElMessage.error(message)
+      if (code === 'job.already_active') {
+        void loadTask({ preferActive: true })
+      }
     }
   } finally {
     compileSubmitting.value = false
@@ -1005,6 +1182,12 @@ const compile = async () => {
 /** 仅重编过期或缺失页：底层固定提交 resume_existing=true，保留所有仍有效的页面规格。 */
 const recompileStalePages = async () => {
   await compile()
+}
+
+/** 按页触发单页重编，底层传递 page_ids=[pageId]。 */
+const compileSinglePage = async (pageId: number | null) => {
+  if (pageId === null) return
+  await compile({ pageIds: [pageId] })
 }
 
 const suspendCompile = async () => {
@@ -1080,8 +1263,43 @@ const replacePageSpecInList = (updated: ImageSpec) => {
   }
 }
 
-const openSpecEditor = (spec: ImageSpec) => {
+const buildPageContext = (scriptPage: ScriptPage | null): Partial<ManualSpecCreateTarget> | null =>
+  scriptPage
+    ? {
+        plan_beat: scriptPage.plan_beat || null,
+        script_scene_name: scriptPage.scene_name ?? scriptPage.planned_scene_name ?? null,
+        script_visual_description: scriptPage.visual_description ?? null,
+        script_composition: scriptPage.composition ?? null,
+        script_dialogue: scriptPage.dialogue ?? null,
+      }
+    : null
+
+const openSpecEditor = (spec: ImageSpec, scriptPage?: ScriptPage | null) => {
+  // 从详情抽屉进入编辑时先关闭详情抽屉，防止双抽屉叠加。
+  detailVisible.value = false
+  creatingSpecTarget.value = null
   editingSpec.value = spec
+  editingPageContext.value = buildPageContext(
+    scriptPage ?? scriptPageByIdMap.value.get(spec.page_id) ?? null,
+  )
+  editorVisible.value = true
+}
+
+const openManualSpecCreator = (entry: {
+  pageId: number | null
+  pageNo: number
+  scriptPage: ScriptPage | null
+}) => {
+  if (entry.pageId === null) return
+  detailVisible.value = false
+  editingSpec.value = null
+  editingPageContext.value = null
+  creatingSpecTarget.value = {
+    page_id: entry.pageId,
+    page_no: entry.pageNo,
+    prompt_type: selectedPromptType.value,
+    ...buildPageContext(entry.scriptPage),
+  }
   editorVisible.value = true
 }
 
@@ -1095,6 +1313,28 @@ const saveEditedSpec = async (
     replacePageSpecInList(updated)
     editorVisible.value = false
     ElMessage.success(t('imageSpecs.editor.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.saveFailed')))
+  } finally {
+    specSaving.value = false
+  }
+}
+
+const createManualSpec = async (
+  pageId: number,
+  payload: {
+    prompt_type: ImagePromptType
+    positive_prompt: string
+    reference_asset_ids: number[]
+  },
+) => {
+  specSaving.value = true
+  try {
+    const created = await createManualImageSpec(pageId, payload)
+    replacePageSpecInList(created)
+    editorVisible.value = false
+    creatingSpecTarget.value = null
+    ElMessage.success(t('imageSpecs.editor.created'))
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.saveFailed')))
   } finally {
@@ -1125,6 +1365,13 @@ const resetEditedSpec = async (spec: ImageSpec) => {
   }
 }
 
+const syncPresetBaseline = () => {
+  presetBaseline.name = presetForm.name
+  presetBaseline.description = presetForm.description
+  presetBaseline.content = presetForm.content
+  presetBaseline.is_default = presetForm.is_default
+}
+
 const resetPresetForm = (kind: ImageSpecPresetKind = 'shot_planner_system_prompt') => {
   editingPresetId.value = null
   presetForm.name = ''
@@ -1132,6 +1379,9 @@ const resetPresetForm = (kind: ImageSpecPresetKind = 'shot_planner_system_prompt
   presetForm.description = ''
   presetForm.content = ''
   presetForm.is_default = false
+  presetTouched.name = false
+  presetTouched.content = false
+  syncPresetBaseline()
 }
 
 const openCreatePreset = (kind: ImageSpecPresetKind = 'shot_planner_system_prompt') => {
@@ -1146,10 +1396,43 @@ const openEditPreset = (preset: ImageSpecPreset) => {
   presetForm.description = preset.description ?? ''
   presetForm.content = preset.content
   presetForm.is_default = preset.is_default
+  presetTouched.name = false
+  presetTouched.content = false
+  syncPresetBaseline()
   presetDialogVisible.value = true
 }
 
+const requestClosePresetDialog = async (): Promise<boolean> => {
+  if (presetSaving.value) return false
+  if (presetFormDirty.value) {
+    try {
+      await ElMessageBox.confirm(
+        t('imageSpecs.presets.discardMessage'),
+        t('imageSpecs.presets.discardTitle'),
+        {
+          type: 'warning',
+          confirmButtonText: t('imageSpecs.presets.discardConfirm'),
+          cancelButtonText: t('imageSpecs.presets.discardCancel'),
+        },
+      )
+    } catch {
+      return false
+    }
+  }
+  syncPresetBaseline()
+  presetDialogVisible.value = false
+  return true
+}
+
+const handlePresetDialogBeforeClose = (done: () => void) => {
+  void requestClosePresetDialog().then((ok) => {
+    if (ok) done()
+  })
+}
+
 const savePreset = async () => {
+  presetTouched.name = true
+  presetTouched.content = true
   if (!canSavePreset.value) return
   presetSaving.value = true
   const payload = {
@@ -1164,6 +1447,7 @@ const savePreset = async () => {
   try {
     if (editingPresetId.value === null) await createImageSpecPreset(payload)
     else await updateImageSpecPreset(editingPresetId.value, payload)
+    syncPresetBaseline()
     presetDialogVisible.value = false
     await loadPresets()
     ElMessage.success(t('imageSpecs.presets.saved'))
@@ -1229,6 +1513,7 @@ const syncContextQuery = () => {
       targetUnavailable.value && selectedCompilationId.value === null
         ? route.query.compilation_id
         : selectedCompilationId.value?.toString(),
+    ...(route.query.prompt_type !== undefined ? { prompt_type: selectedPromptType.value } : {}),
     tab: undefined,
     activity_legacy: selectedTaskId.value === null ? route.query.activity_legacy : undefined,
   }
@@ -1239,6 +1524,10 @@ const syncContextQuery = () => {
 
 const applyRouteContext = async () => {
   if (route.path !== '/image-specs') return
+  const queryPromptType = parseOptionalPromptType(route.query.prompt_type)
+  if (queryPromptType !== null && queryPromptType !== selectedPromptType.value) {
+    selectedPromptType.value = queryPromptType
+  }
   const projectId = queryId(route.query.project_id)
   if (projectId !== null && projectId !== selectedProjectId.value) {
     selectedProjectId.value = projectId
@@ -1250,6 +1539,7 @@ const applyRouteContext = async () => {
     compilationLocationUnavailable.value = false
     selectedTaskId.value = null
     selectedCompilationId.value = null
+    scriptPages.value = []
     specs.value = []
     specCompilations.value = []
     return
@@ -1260,6 +1550,7 @@ const applyRouteContext = async () => {
       projectContext.clearLastScriptId?.(selectedProjectId.value)
     }
     selectedTaskId.value = null
+    scriptPages.value = []
     specs.value = []
     return
   }
@@ -1279,6 +1570,7 @@ const applyRouteContext = async () => {
   ) {
     compilationLocationUnavailable.value = true
     selectedCompilationId.value = null
+    scriptPages.value = []
     specs.value = []
     return
   }
@@ -1330,6 +1622,7 @@ watch(selectedTaskId, () => {
     queryId(route.query.script_id) === selectedTaskId.value
       ? queryId(route.query.compilation_id)
       : null
+  scriptPages.value = []
   specs.value = []
   specCompilations.value = []
   syncContextQuery()
@@ -1343,14 +1636,17 @@ watch(selectedPromptType, (value) => {
   } catch {
     // 忽略禁用本地存储时的写入失败。
   }
+  if (route.query.prompt_type !== undefined && route.query.prompt_type !== value) {
+    syncContextQuery()
+  }
 })
 watch(specPageSearch, () => {
   specListPage.value = 1
 })
-watch([() => filteredSpecsByPage.value.length, specListPageSize], () => {
+watch([() => filteredPageEntries.value.length, specListPageSize], () => {
   specListPage.value = Math.min(
     specListPage.value,
-    Math.max(1, Math.ceil(filteredSpecsByPage.value.length / specListPageSize.value)),
+    Math.max(1, Math.ceil(filteredPageEntries.value.length / specListPageSize.value)),
   )
 })
 watch(() => route.query, applyRouteContext, { deep: true })
@@ -1457,7 +1753,7 @@ onBeforeUnmount(() => {
         />
       </el-select>
 
-      <span v-if="selectedTask" class="count-pill tabular">
+      <span v-if="selectedTask" class="count-pill tabular context-page-count">
         {{
           t(
             'imageSpecs.readiness.resultDetail',
@@ -1478,21 +1774,15 @@ onBeforeUnmount(() => {
         <el-button :icon="Setting" @click="openConfigDrawer('config')">
           {{ t('imageSpecs.openConfig') }}
         </el-button>
-        <el-button @click="openConfigDrawer('presets')">
-          <span>{{ t('imageSpecs.drawerTabs.presets') }}</span>
-          <span v-if="shotPresets.length > 0" class="count-pill tabular context-btn-count">
-            {{ shotPresets.length }}
-          </span>
-        </el-button>
         <el-button
           :class="{ 'ai-gradient-button': canCompile && !configDrawerVisible }"
           type="primary"
           :icon="MagicStick"
           :loading="compiling"
           :disabled="!canCompile"
-          @click="compile"
+          @click="() => compile()"
         >
-          {{ t('imageSpecs.compileAllTypes') }}
+          {{ primaryCompileLabel }}
         </el-button>
       </template>
     </WorkspaceContextBar>
@@ -1546,7 +1836,7 @@ onBeforeUnmount(() => {
             plain
             type="primary"
             :disabled="!canCompile"
-            @click="compile"
+            @click="() => compile()"
           >
             {{ t('imageSpecs.actions.retryCompile') }}
           </el-button>
@@ -1587,7 +1877,7 @@ onBeforeUnmount(() => {
           </el-button>
           <span class="spec-result-toolbar__count tabular">
             {{
-              t('imageSpecs.resultCount', { count: filteredSpecsByPage.length }, filteredSpecsByPage.length)
+              t('imageSpecs.resultCount', { count: filteredPageEntries.length }, filteredPageEntries.length)
             }}
           </span>
         </div>
@@ -1650,17 +1940,37 @@ onBeforeUnmount(() => {
                 </el-tag>
               </div>
 
-              <div v-if="entry.activeSpec" class="spec-card__actions">
+              <div class="spec-card__actions">
                 <el-button
+                  v-if="entry.activeSpec"
                   link
                   type="primary"
                   :icon="EditPen"
-                  @click="openSpecEditor(entry.activeSpec)"
+                  @click="openSpecEditor(entry.activeSpec, entry.scriptPage)"
                 >
                   {{ t('imageSpecs.actions.editSpec') }}
                 </el-button>
                 <el-button
-                  v-if="entry.activeSpec.source === 'manual'"
+                  v-else-if="entry.pageId !== null"
+                  link
+                  type="primary"
+                  :icon="EditPen"
+                  @click="openManualSpecCreator(entry)"
+                >
+                  {{ t('imageSpecs.actions.manualWrite') }}
+                </el-button>
+                <el-button
+                  v-if="entry.pageId !== null"
+                  link
+                  type="primary"
+                  :icon="MagicStick"
+                  :disabled="!canCompile"
+                  @click="compileSinglePage(entry.pageId)"
+                >
+                  {{ t('imageSpecs.actions.recompilePage') }}
+                </el-button>
+                <el-button
+                  v-if="entry.activeSpec?.source === 'manual'"
                   link
                   type="warning"
                   :icon="RefreshLeft"
@@ -1669,6 +1979,7 @@ onBeforeUnmount(() => {
                   {{ t('imageSpecs.actions.resetSpec') }}
                 </el-button>
                 <el-button
+                  v-if="entry.activeSpec"
                   link
                   type="primary"
                   :icon="View"
@@ -1701,18 +2012,32 @@ onBeforeUnmount(() => {
                   {{ entry.activeSpec.positive_prompt }}
                 </p>
               </div>
-              <p v-else class="spec-card__missing-format">
-                {{ t('imageSpecs.missingFormat') }}
-              </p>
+              <div v-else class="spec-card__missing-block">
+                <p
+                  v-if="entry.scriptPage?.visual_description || entry.scriptPage?.plan_beat"
+                  class="spec-card__script-preview"
+                >
+                  {{ entry.scriptPage.visual_description || entry.scriptPage.plan_beat }}
+                </p>
+                <p class="spec-card__missing-format">
+                  {{
+                    entry.pageId !== null
+                      ? t('imageSpecs.missingPageHint', {
+                          type: t(`imageSpecs.promptTypes.${selectedPromptType}`),
+                        })
+                      : t('imageSpecs.missingFormat')
+                  }}
+                </p>
+              </div>
             </div>
 
-            <div class="spec-card__references">
+            <div v-if="entry.referencePlan" class="spec-card__references">
               <ReferenceImagePlan :plan="entry.referencePlan" />
             </div>
           </article>
         </section>
 
-        <section v-else-if="specsByPage.length > 0" class="sheet spec-list__empty">
+        <section v-else-if="allPageEntries.length > 0" class="sheet spec-list__empty">
           <el-empty :description="t('imageSpecs.emptyFiltered')">
             <el-button plain type="primary" @click="specPageSearch = ''">
               {{ t('imageSpecs.actions.clearSearch') }}
@@ -1729,11 +2054,11 @@ onBeforeUnmount(() => {
           </el-empty>
         </section>
 
-        <div v-if="filteredSpecsByPage.length > specListPageSize" class="spec-pagination sheet">
+        <div v-if="filteredPageEntries.length > specListPageSize" class="spec-pagination sheet">
           <el-pagination
             v-model:current-page="specListPage"
             v-model:page-size="specListPageSize"
-            :total="filteredSpecsByPage.length"
+            :total="filteredPageEntries.length"
             :page-sizes="[5, 10, 20]"
             layout="total, sizes, prev, pager, next, jumper"
             background
@@ -1762,7 +2087,7 @@ onBeforeUnmount(() => {
       @update:shot-preset-id="shotPresetId = $event"
       @update:concurrency="concurrency = $event"
       @update:overwrite-manual="overwriteManual = $event"
-      @compile="compile"
+      @compile="() => compile()"
       @create-preset="openCreatePreset"
       @edit-preset="openEditPreset"
       @remove-preset="removePreset"
@@ -1771,9 +2096,11 @@ onBeforeUnmount(() => {
     <el-drawer
       v-model="detailVisible"
       size="min(860px, 94vw)"
-      :title="t('imageSpecs.detail')"
       append-to-body
     >
+      <template #header>
+        <h2 class="spec-detail__drawer-title">{{ t('imageSpecs.detail') }}</h2>
+      </template>
       <template v-if="detailSpec">
         <div class="spec-detail">
           <div class="spec-detail__meta">
@@ -1827,25 +2154,40 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="presetDialogVisible"
       destroy-on-close
+      append-to-body
+      :before-close="handlePresetDialogBeforeClose"
       :title="t('imageSpecs.presets.editorTitle')"
       width="min(760px, 94vw)"
     >
-      <el-form label-position="top">
+      <el-form label-position="top" @submit.prevent="savePreset">
         <el-form-item :label="t('imageSpecs.presets.name')" required>
-          <el-input v-model="presetForm.name" />
+          <el-input v-model="presetForm.name" @blur="presetTouched.name = true" />
+          <p v-if="presetNameError" class="preset-field-error" role="alert">
+            {{ presetNameError }}
+          </p>
         </el-form-item>
         <el-form-item :label="t('imageSpecs.presets.description')">
           <el-input v-model="presetForm.description" />
         </el-form-item>
         <el-form-item :label="t('imageSpecs.presets.shotContent')" required>
-          <el-input v-model="presetForm.content" type="textarea" :rows="14" />
+          <el-input
+            v-model="presetForm.content"
+            type="textarea"
+            :rows="14"
+            @blur="presetTouched.content = true"
+          />
+          <p v-if="presetContentError" class="preset-field-error" role="alert">
+            {{ presetContentError }}
+          </p>
         </el-form-item>
         <el-checkbox v-model="presetForm.is_default">
           {{ t('imageSpecs.presets.setDefault') }}
         </el-checkbox>
       </el-form>
       <template #footer>
-        <el-button @click="presetDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="presetSaving" @click="requestClosePresetDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :loading="presetSaving"
@@ -1860,12 +2202,15 @@ onBeforeUnmount(() => {
     <ImageSpecEditorDrawer
       :visible="editorVisible"
       :spec="editingSpec"
+      :create-target="creatingSpecTarget"
+      :page-context="editingPageContext"
       :approved-assets="approvedAssets"
       :asset-owner-label="assetOwnerLabel"
       :saving="specSaving"
       :resetting="specResetting"
       @update:visible="editorVisible = $event"
       @save="saveEditedSpec"
+      @create="createManualSpec"
       @reset="editingSpec && resetEditedSpec(editingSpec)"
     />
 
@@ -1886,8 +2231,9 @@ onBeforeUnmount(() => {
   max-width: 100%;
 }
 
-.context-btn-count {
-  margin-left: 6px;
+.context-page-count {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .compile-banner-failed-pages {
@@ -1996,11 +2342,40 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
+.spec-card__missing-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spec-card__script-preview {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
 .spec-card__missing-format {
   margin: 0;
   color: var(--c-ink-muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.spec-detail__drawer-title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.preset-field-error {
+  margin: 6px 0 0;
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .spec-card__references {

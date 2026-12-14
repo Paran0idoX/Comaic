@@ -310,7 +310,7 @@ const harness = (kind = 'image', query = {}) => {
     '@/composables/usePromptLanguage': modeModule.exports,
     vue: { ...vue, onMounted: (fn) => { lifecycle.mounted = fn }, onBeforeUnmount: (fn) => { lifecycle.unmounted = fn } },
     pinia: { storeToRefs: (store) => store },
-    'vue-router': { useRoute: () => route, useRouter: () => router },
+    'vue-router': { useRoute: () => route, useRouter: () => router, RouterLink: {} },
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/ComicQuickPicker.vue': {},
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key, values = {}) => Object.entries(values).reduce((message, [name, value]) => message.replaceAll(`{${name}}`, String(value)), translations[key] ?? key) }) },
@@ -318,7 +318,10 @@ const harness = (kind = 'image', query = {}) => {
     '@element-plus/icons-vue': {},
     '@/api/projects': { listProjects: async () => [{ id: 1, title: '甲' }, { id: 2, title: '乙' }] },
     '@/api/outline': { listProjectCharacters: async () => [] },
-    '@/api/scripts': { listProjectScripts: async (projectId) => tasks.filter((item) => item.project_id === projectId) },
+    '@/api/scripts': {
+      listProjectScripts: async (projectId) => tasks.filter((item) => item.project_id === projectId),
+      listScriptPages: async () => [],
+    },
     '@/api/errors': { apiErrorMessage: (error, translate, fallback) => {
       const key = `backendErrors.${error?.code}`
       return error?.code && translate(key) !== key ? translate(key) : fallback
@@ -1870,5 +1873,6 @@ test('准备页支持手动编辑、重置单页规格，并将 overwrite_manual
     h.state.overwriteManual.value = true
     await h.state.compile(); await h.flush()
     assert.equal(h.compileRequests.at(-1).payload.overwrite_manual, true)
+    assert.equal(h.state.overwriteManual.value, false, '编译提交后 overwriteManual 必须自动复位')
   } finally { h.close() }
 })

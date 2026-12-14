@@ -405,6 +405,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     },
     '@/api/scripts': {
       listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
+      listScriptPages: async () => [],
     },
     '@/api/settings': {
       listLLMConfigs: async () => ({
@@ -455,6 +456,19 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
           },
         }
       },
+      createManualImageSpec: async (pageId, payload) => ({
+        id: 900 + pageId,
+        page_id: pageId,
+        page_no: 1,
+        shot_plan_id: null,
+        prompt_type: payload.prompt_type,
+        source: 'manual',
+        positive_prompt: payload.positive_prompt,
+        spec_stale: false,
+        stale_reasons: [],
+        warnings: [],
+        spec: { reference_plan: { items: [] } },
+      }),
       updateImageSpec: async (specId, payload) => {
         updatedSpecs.push({ specId, payload })
         const existing = specItems.find((s) => s.id === specId)
@@ -549,8 +563,11 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     assert.equal(compilePayloads[0].payload.resume_existing, true)
     assert.equal(compilePayloads[0].payload.overwrite_manual, false)
 
-    // 人工编辑与重置单页 ImageSpec：标记 manual 并替换列表，重置恢复 compiled
+    // 人工编辑与重置单页 ImageSpec：从详情抽屉打开编辑器自动关闭详情抽屉，保存后标记 manual 并替换列表，重置恢复 compiled
+    state.openDetail(state.specs.value[1])
+    assert.equal(state.detailVisible.value, true)
     state.openSpecEditor(state.specs.value[1])
+    assert.equal(state.detailVisible.value, false, '打开编辑抽屉时必须关闭详情抽屉防止双抽屉叠加')
     assert.equal(state.editorVisible.value, true)
     await state.saveEditedSpec(2, {
       positive_prompt: '人工精修提示词',
@@ -687,7 +704,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
       },
     },
     pinia: { storeToRefs: (store) => store },
-    'vue-router': { useRoute: () => route, useRouter: () => router },
+    'vue-router': { useRoute: () => route, useRouter: () => router, RouterLink: {} },
     'vue-i18n': {
       useI18n: () => ({
         locale: vue.ref('zh'),
@@ -725,6 +742,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     '@/api/jobs': jobsApi,
     '@/api/scripts': {
       listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
+      listScriptPages: async () => [],
     },
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [
@@ -968,12 +986,25 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
   }
 })
 
-test('ImageSpecEditorDrawer 支持正负向提示词修改、按类别筛选并重排参考图及重置回编译版', async () => {
+test('ImageSpecEditorDrawer 支持编辑与手动创建模式、脏数据拦截、Ctrl+S 保存、脚本摘要与未确认素材提示', async () => {
   const emitted = []
+  let discardDecision = false
+  let confirmDiscardCalls = 0
   const comp = compileSfcSetup('components/imageSpecs/ImageSpecEditorDrawer.vue', {
     '@element-plus/icons-vue': {},
     'vue-i18n': { useI18n: () => ({ t: (k) => k, te: () => true }) },
     '@/components/workspace/PageFolioBadge.vue': {},
+    '@/composables/useUnsavedGuard': {
+      useUnsavedGuard: ({ isDirty }) => ({
+        dirty: isDirty,
+        confirmDiscard: async () => {
+          confirmDiscardCalls += 1
+          return discardDecision
+        },
+        bypassNextLeave: () => {},
+        dispose: () => {},
+      }),
+    },
   })
   const props = vue.reactive({
     visible: true,
@@ -985,8 +1016,18 @@ test('ImageSpecEditorDrawer 支持正负向提示词修改、按类别筛选并�
       source: 'manual',
       positive_prompt: '初始提示词',
       negative_prompt: '旧负向',
-      spec: { reference_plan: { items: [{ asset_id: 501 }, { asset_id: 502 }] } },
+      plan_beat: '林夏推门进入维修店',
+      script_scene_name: '雾港维修店',
+      script_visual_description: '雨夜暖光中的修表台',
+      script_composition: '中近景俯拍',
+      script_dialogue: '这台机器还在运转？',
+      spec_stale: true,
+      stale_reasons: ['page_script_changed'],
+      warnings: [{ code: 'ref_missing', message: '缺少道具参考图' }],
+      spec: { reference_plan: { items: [{ asset_id: 501 }, { asset_id: 502 }, { asset_id: 999 }] } },
     },
+    createTarget: null,
+    pageContext: null,
     approvedAssets: [
       { id: 501, entity_type: 'character', character_id: 11, scene_id: null, prop_id: null, role: 'identity_face', version: 1, object_url: '/api/objects/501/content' },
       { id: 502, entity_type: 'scene', character_id: null, scene_id: 21, prop_id: null, role: 'scene_master', version: 1, object_url: '/api/objects/502/content' },
@@ -1005,21 +1046,41 @@ test('ImageSpecEditorDrawer 支持正负向提示词修改、按类别筛选并�
   )
   try {
     assert.deepEqual(state.selectedAssetIds.value, [501, 502])
+    assert.equal(state.droppedUnapprovedCount.value, 1, '应提示原参考方案中丢弃的 1 张未确认素材')
+    assert.equal(state.scriptContext.value.planBeat, '林夏推门进入维修店')
+    assert.equal(state.scriptContext.value.sceneName, '雾港维修店')
+    assert.equal(state.contextExpanded.value, true, '存在过期原因或警告时自动展开脚本参考卡')
+    assert.equal(state.isDirty.value, false)
     assert.deepEqual(state.availableAssets.value.map((a) => a.id), [503])
 
-    // 添加道具参考图并上移调整顺序
+    // 1-step 选中即添加参考图并重排，标记 dirty
     state.assetFilter.value = 'prop'
     assert.deepEqual(state.availableAssets.value.map((a) => a.id), [503])
-    state.assetToAdd.value = 503
-    state.addSelectedAsset()
+    state.addSelectedAsset(503)
     assert.deepEqual(state.selectedAssetIds.value, [501, 502, 503])
+    assert.equal(state.isDirty.value, true)
     state.moveAsset(2, -1)
     assert.deepEqual(state.selectedAssetIds.value, [501, 503, 502])
     state.removeAssetAt(0)
     assert.deepEqual(state.selectedAssetIds.value, [503, 502])
 
-    state.positivePrompt.value = '  人工重写提示词  '
+    // 脏数据时关闭抽屉触发确认拦截：拒绝关闭则保留，确认才关闭
+    discardDecision = false
+    assert.equal(await state.requestClose(), false)
+    assert.equal(confirmDiscardCalls, 1)
+    assert.equal(emitted.some((args) => args[0] === 'update:visible'), false)
+
+    // 正向提示词为空时给出内联必填错误且不触发保存
+    state.positivePrompt.value = '   '
     state.submit()
+    assert.equal(state.promptError.value, 'imageSpecs.editor.positivePromptRequired')
+    assert.equal(emitted.length, 0)
+
+    // Ctrl+S 快捷键触发保存
+    state.positivePrompt.value = '  人工重写提示词  '
+    let prevented = false
+    state.handleKeydown({ ctrlKey: true, metaKey: false, key: 's', preventDefault: () => { prevented = true } })
+    assert.equal(prevented, true)
     assert.deepEqual(emitted[0], [
       'save',
       71,
@@ -1028,6 +1089,508 @@ test('ImageSpecEditorDrawer 支持正负向提示词修改、按类别筛选并�
         reference_asset_ids: [503, 502],
       },
     ])
+
+    // 切换为无 LLM 手动创建模式（POST /api/image-specs/pages/{page_id}）
+    emitted.length = 0
+    props.spec = null
+    props.createTarget = {
+      page_id: 2002,
+      page_no: 2,
+      prompt_type: 'tag',
+      plan_beat: '巷口对峙',
+      script_visual_description: '雨夜路灯拉长人影',
+    }
+    await flush()
+    assert.equal(state.isCreateMode.value, true)
+    assert.equal(state.contextExpanded.value, true)
+    assert.equal(state.positivePrompt.value, '')
+    state.positivePrompt.value = '1girl, rain, street lamp'
+    state.addSelectedAsset(501)
+    state.submit()
+    assert.deepEqual(emitted[0], [
+      'create',
+      2002,
+      {
+        prompt_type: 'tag',
+        positive_prompt: '1girl, rain, street lamp',
+        reference_asset_ids: [501],
+      },
+    ])
+  } finally {
+    scope.stop()
+  }
+})
+
+test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建规格、单页重编与 overwriteManual 二次确认及自动复位', async () => {
+  const { FakeEventSource } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
+  const local = new Map([['comaic-image-spec-prompt-type', 'hybrid']])
+  global.localStorage = {
+    getItem: (k) => local.get(k) ?? null,
+    setItem: (k, v) => local.set(k, v),
+  }
+
+  let jobsSingleton = null
+  const jobsApi = {
+    isActiveJobStatus: (s) => s === 'queued' || s === 'running',
+    isTerminalJobStatus: (s) => s === 'succeeded' || s === 'failed' || s === 'suspended',
+    jobEventsUrl: (id) => `/api/jobs/${id}/events`,
+    listJobs: async () => [],
+    getJob: async () => null,
+    suspendJob: async () => null,
+  }
+  const loader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_n, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = loader.load('stores/jobs.ts')
+  const useJobMod = loader.load('composables/useJob.ts')
+  const specRunMod = loader.load('runs/imageSpecCompile.ts')
+  const imageSpecUiMod = loader.load('components/imageSpecs/imageSpecUi.ts')
+  const outlineUiMod = loader.load('components/outline/outlineUi.ts')
+  const shellNavigationMod = loader.load('components/layout/shellNavigation.ts')
+  const workspaceActivityMod = loader.load('utils/workspaceActivity.ts')
+  const promptLangMod = loader.load('composables/usePromptLanguage.ts')
+
+  const compilePayloads = []
+  const createdManualPayloads = []
+  const confirmCalls = []
+  let confirmResult = false
+  let llmActive = false
+  const selectedProjectId = vue.ref(1)
+  const projects = vue.ref([{ id: 1, title: '雾港故事' }])
+  const route = vue.reactive({ path: '/image-specs', query: { project_id: '1', prompt_type: 'tag' } })
+  const router = {
+    replace: async (next) => { route.query = { ...next.query } },
+    push: async (next) => { route.path = next.path; route.query = { ...next.query } },
+  }
+  let mountedHook = null
+  let unmountedHook = null
+
+  const comp = compileSfcSetup('views/ImageSpecWorkspaceView.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: (fn) => { unmountedHook = fn },
+    },
+    pinia: { storeToRefs: (store) => store },
+    'vue-router': { useRoute: () => route, useRouter: () => router },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k, values = {}) => `${k}:${JSON.stringify(values)}` }) },
+    'element-plus': {
+      ElMessage: { error: () => {}, warning: () => {}, success: () => {}, info: () => {} },
+      ElMessageBox: {
+        confirm: async (message, title) => {
+          confirmCalls.push({ message, title })
+          if (!confirmResult) throw 'cancel'
+        },
+      },
+    },
+    '@element-plus/icons-vue': {},
+    '@/api/errors': { apiErrorMessage: (_e, _t, fallback) => fallback },
+    '@/api/imageGeneration': {
+      listImageGenerationTools: async () => [{ id: 1, name: '默认描述工具', prompt_type: 'natural_language', is_default: true }],
+    },
+    '@/api/jobs': jobsApi,
+    '@/api/outline': { listProjectCharacters: async () => [] },
+    '@/api/visualSettings': {
+      listVisualAssets: async () => [],
+      listProjectScenes: async () => [],
+      listProjectProps: async () => [],
+    },
+    '@/api/scripts': {
+      listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
+      listScriptPages: async () => [
+        { id: 1001, page_no: 1, plan_beat: '第一页节拍', scene_name: '雾港', visual_description: '海雾弥漫', composition: '远景', dialogue: '' },
+        { id: 1002, page_no: 2, plan_beat: '第二页节拍', scene_name: '维修店', visual_description: '修表台特写', composition: '特写', dialogue: '开始吧' },
+      ],
+    },
+    '@/api/settings': {
+      listLLMConfigs: async () => (llmActive
+        ? { active_config_id: 1, items: [{ id: 1, provider: 'deepseek', default_model: 'deepseek-chat', api_key_set: true, is_active: true }] }
+        : { active_config_id: null, items: [] }),
+    },
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [{ id: 1, name: '规划', kind: 'shot_planner_system_prompt', is_default: true }],
+      listImageSpecs: async () => [],
+      listImageSpecCompilations: async () => [],
+      getImageSpecCompilation: async () => null,
+      createManualImageSpec: async (pageId, payload) => {
+        createdManualPayloads.push({ pageId, payload })
+        return {
+          id: 901,
+          page_id: pageId,
+          page_no: pageId === 1001 ? 1 : 2,
+          shot_plan_id: null,
+          prompt_type: payload.prompt_type,
+          source: 'manual',
+          positive_prompt: payload.positive_prompt,
+          spec_stale: false,
+          stale_reasons: [],
+          warnings: [],
+          spec: { reference_plan: { items: [] } },
+        }
+      },
+      compileImageSpecs: async (scriptId, payload) => {
+        compilePayloads.push({ scriptId, payload })
+        return {
+          job: {
+            id: 5101, kind: 'image_spec_compile', lane: 'llm', project_id: 1,
+            target_type: 'image_spec_compilation', target_id: 311, status: 'queued',
+            cancel_requested: false, error_code: null, error_params: {}, attempt: 0,
+            created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
+          },
+          task: {
+            id: 311, script_id: scriptId, prompt_type: payload.prompt_type, source_hash: 'h',
+            status: 'pending', total_pages: 1, completed_pages: 0, total_specs: 1, completed_specs: 0,
+            failed_pages: [], error_code: null, error_message: null,
+            created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z',
+          },
+        }
+      },
+      updateImageSpec: async () => null,
+      resetImageSpec: async () => null,
+    },
+    '@/components/imageSpecs/ImageSpecConfigDrawer.vue': {},
+    '@/components/imageSpecs/ImageSpecEditorDrawer.vue': {},
+    '@/components/imageSpecs/imageSpecUi': imageSpecUiMod,
+    '@/components/jobs/JobInlineBanner.vue': {},
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/layout/shellNavigation': shellNavigationMod,
+    '@/components/outline/outlineUi': outlineUiMod,
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/PageFolioBadge.vue': {},
+    '@/components/workspace/ReferenceImagePlan.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
+    '@/composables/useJob': useJobMod,
+    '@/composables/usePromptLanguage': promptLangMod,
+    '@/runs/imageSpecCompile': specRunMod,
+    '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: () => {} }) },
+    '@/stores/jobs': jobsStoreMod,
+    '@/stores/projectContext': {
+      useProjectContextStore: () => ({
+        selectedProjectId,
+        projects,
+        refreshProjects: async () => {},
+        getLastScriptId: () => null,
+        setLastScriptId: () => {},
+        clearLastScriptId: () => {},
+      }),
+    },
+    '@/utils/workspaceActivity': workspaceActivityMod,
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup({}, { emit() {}, expose() {} }))
+  try {
+    await mountedHook()
+    await flush()
+
+    // 1. route.query.prompt_type=tag 优先于 localStorage(hybrid) 与默认工具(natural_language)
+    assert.equal(state.selectedPromptType.value, 'tag')
+
+    // 2. 即使 llmConfigMissing 且尚无已编译 specs，仍渲染脚本全部页面并支持手动编写规格
+    assert.equal(state.llmConfigMissing.value, true)
+    assert.equal(state.canCompile.value, false)
+    assert.equal(state.paginatedPageEntries.value.length, 2)
+    assert.equal(state.paginatedPageEntries.value[0].pageId, 1001)
+
+    state.openManualSpecCreator(state.paginatedPageEntries.value[0])
+    assert.equal(state.editorVisible.value, true)
+    assert.equal(state.creatingSpecTarget.value.page_id, 1001)
+    assert.equal(state.creatingSpecTarget.value.prompt_type, 'tag')
+    await state.createManualSpec(1001, {
+      prompt_type: 'tag',
+      positive_prompt: '1girl, fog harbor',
+      reference_asset_ids: [],
+    })
+    assert.equal(createdManualPayloads.length, 1)
+    assert.equal(state.validSpecPageCount.value, 1)
+    assert.equal(state.canHandoffToGeneration.value, true)
+
+    // 3. 启用 LLM 后，勾选 overwriteManual 编译存在人工页时必须弹出列出页码的确认框；取消不提交，确认后提交并立即复位 overwriteManual
+    llmActive = true
+    await state.loadLlmReadiness()
+    assert.equal(state.canCompile.value, true)
+    state.overwriteManual.value = true
+    confirmResult = false
+    await state.compileSinglePage(1001)
+    assert.equal(confirmCalls.length, 1)
+    assert.match(confirmCalls[0].message, /P01/)
+    assert.equal(compilePayloads.length, 0)
+    assert.equal(state.overwriteManual.value, true)
+
+    confirmResult = true
+    await state.compileSinglePage(1001)
+    assert.equal(confirmCalls.length, 2)
+    assert.equal(compilePayloads.length, 1)
+    assert.deepEqual(compilePayloads[0].payload.page_ids, [1001])
+    assert.equal(compilePayloads[0].payload.overwrite_manual, true)
+    assert.equal(state.overwriteManual.value, false, '编译提交后必须立即复位 overwriteManual')
+
+    // 4. 预设编辑弹窗脏数据拦截与内联必填校验
+    state.openCreatePreset()
+    await state.savePreset()
+    assert.match(state.presetNameError.value, /imageSpecs\.presets\.nameRequired/)
+    assert.match(state.presetContentError.value, /imageSpecs\.presets\.contentRequired/)
+    state.presetForm.name = '自定义规则'
+    confirmResult = false
+    assert.equal(await state.requestClosePresetDialog(), false)
+    assert.equal(state.presetDialogVisible.value, true)
+  } finally {
+    unmountedHook?.()
+    scope.stop()
+    jobsStoreMod.useJobsStore().disposeAll()
+    global.EventSource = originalEventSource
+  }
+})
+
+test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type 深链、负向词状态及切格式告警与前置错误直链', async () => {
+  const { FakeEventSource } = createFakeEventSource()
+  const originalEventSource = global.EventSource
+  global.EventSource = FakeEventSource
+  const local = new Map()
+  global.localStorage = { getItem: (k) => local.get(k) ?? null, setItem: (k, v) => local.set(k, v) }
+
+  let jobsSingleton = null
+  const jobsApi = {
+    isActiveJobStatus: (s) => s === 'queued' || s === 'running',
+    isTerminalJobStatus: (s) => s === 'succeeded' || s === 'failed' || s === 'suspended',
+    jobEventsUrl: (id) => `/api/jobs/${id}/events`,
+    listJobs: async () => [],
+    getJob: async () => null,
+    suspendJob: async () => null,
+  }
+  const loader = createSrcLoader({
+    '@/api/jobs': jobsApi,
+    pinia: {
+      defineStore: (_n, setup) => () => {
+        if (!jobsSingleton) jobsSingleton = setup()
+        return jobsSingleton
+      },
+    },
+  })
+  const jobsStoreMod = loader.load('stores/jobs.ts')
+  const useJobMod = loader.load('composables/useJob.ts')
+  const genRunMod = loader.load('runs/imageGeneration.ts')
+  const evalRunMod = loader.load('runs/consistencyEvaluation.ts')
+  const imageGenerationUiMod = loader.load('components/imageGeneration/imageGenerationUi.ts')
+  const shellNavigationMod = loader.load('components/layout/shellNavigation.ts')
+  const workspaceActivityMod = loader.load('utils/workspaceActivity.ts')
+
+  const selectedProjectId = vue.ref(1)
+  const projects = vue.ref([{ id: 1, title: '雾港故事' }])
+  const route = vue.reactive({ path: '/image-generation', fullPath: '/image-generation?project_id=1', query: { project_id: '1' } })
+  const router = {
+    replace: async (next) => { route.query = { ...next.query } },
+    push: async (next) => { route.path = next.path; route.query = { ...next.query } },
+  }
+  let mountedHook = null
+  let unmountedHook = null
+
+  const comp = compileSfcSetup('views/ImageGenerationWorkspaceView.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: (fn) => { unmountedHook = fn },
+    },
+    pinia: { storeToRefs: (store) => store },
+    'vue-router': { useRoute: () => route, useRouter: () => router, RouterLink: {} },
+    'vue-i18n': {
+      useI18n: () => ({
+        locale: vue.ref('zh'),
+        te: () => true,
+        t: (key, values = {}) => `${key}:${JSON.stringify(values)}`,
+      }),
+    },
+    'element-plus': {
+      ElMessage: { error: () => {}, warning: () => {}, success: () => {}, info: () => {} },
+      ElMessageBox: { confirm: async () => {} },
+    },
+    '@element-plus/icons-vue': {},
+    '@/api/errors': { apiErrorMessage: (e, _t, fallback) => e?.message || fallback },
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => [
+        { id: 10, name: '通用负向', kind: 'negative_prompt', is_default: true, tag_content: 'lowres, bad hands', natural_language_content: 'Avoid blurry artifacts.' },
+      ],
+      renderNegativePresetForPromptType: (preset, promptType) => {
+        if (!preset) return ''
+        return promptType === 'tag' ? preset.tag_content : preset.natural_language_content
+      },
+    },
+    '@/api/jobs': jobsApi,
+    '@/api/scripts': {
+      listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 1, plan_status: 'confirmed' }],
+    },
+    '@/api/imageGeneration': {
+      listImageGenerationTools: async () => [
+        { id: 1, name: 'TagFlow', provider: 'comfyui', prompt_type: 'tag', is_default: true, bindings: { bindings: [] } },
+        { id: 2, name: 'Qwen21', provider: 'comfyui', prompt_type: 'natural_language', is_default: false, bindings: { bindings: [] } },
+      ],
+      listGenerationBatches: async () => [],
+      listImageGenerationPages: async (_scriptId, options) => [
+        {
+          page_id: 1001,
+          page_no: 1,
+          prompt_type: options?.promptType === 'natural_language' ? 'natural_language' : null,
+          available_prompt_types: ['natural_language'],
+          positive_prompt: options?.promptType === 'natural_language' ? 'a comic scene' : null,
+          status: 'spec_ready',
+          selected_image_id: null,
+          latest_spec_id: options?.promptType === 'natural_language' ? 51 : null,
+          spec_stale: false,
+          spec_warnings: [],
+          completed_candidates: 0,
+          images: [],
+        },
+      ],
+      generateImagesForScript: async () => {
+        const err = new Error('asset missing')
+        err.code = 'reference.input.file_unavailable'
+        err.payload = { detail: { code: 'reference.input.file_unavailable', params: { asset_id: 88, tool_preset_id: 2 } } }
+        throw err
+      },
+    },
+    '@/api/consistencyEvaluation': {
+      getConsistencyReadiness: async () => ({ ready: false, errors: [], warnings: [], incomplete_tracks: [] }),
+      listConsistencyEvaluations: async () => [],
+    },
+    '@/api/references': {},
+    '@/api/visualSettings': {},
+    '@/components/imageGeneration/ImageGenerationAdvancedDrawer.vue': {},
+    '@/components/imageGeneration/imageGenerationUi': imageGenerationUiMod,
+    '@/components/jobs/JobInlineBanner.vue': {},
+    '@/components/jobs/JobStatusBadge.vue': {},
+    '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/layout/shellNavigation': shellNavigationMod,
+    '@/components/workspace/ComicQuickPicker.vue': {},
+    '@/components/workspace/ComicStripPreviewModal.vue': {},
+    '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/InfoTip.vue': {},
+    '@/components/workspace/PageFolioBadge.vue': {},
+    '@/components/workspace/ReferenceImagePlan.vue': {},
+    '@/components/workspace/StageStatusStrip.vue': {},
+    '@/components/workspace/WorkspaceContextBar.vue': {},
+    '@/composables/useJob': useJobMod,
+    '@/runs/consistencyEvaluation': evalRunMod,
+    '@/runs/imageGeneration': genRunMod,
+    '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: () => {} }) },
+    '@/stores/jobs': jobsStoreMod,
+    '@/stores/projectContext': {
+      useProjectContextStore: () => ({
+        selectedProjectId,
+        projects,
+        refreshProjects: async () => {},
+        getLastScriptId: () => null,
+        setLastScriptId: () => {},
+        clearLastScriptId: () => {},
+      }),
+    },
+    '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
+    '@/utils/workspaceActivity': workspaceActivityMod,
+  })
+
+  const scope = vue.effectScope()
+  const state = scope.run(() => comp.setup({}, { emit() {}, expose() {} }))
+  try {
+    await mountedHook()
+    await flush()
+
+    // 1. 当前默认工具为 tag，但页面已有 natural_language -> 展示格式不匹配诊断且 imageSpecsLocation 携带 prompt_type=tag
+    assert.match(state.workflowOptionLabel(state.workflows.value[0]), /TagFlow/)
+    assert.match(state.promptFormatMismatchDiagnostic.value, /imageGeneration\.generation\.formatMismatchSummary/)
+    assert.match(state.generateDisabledHint.value, /imageGeneration\.generation\.formatMismatchSummary/)
+    assert.equal(state.imageSpecsLocation.value.query.prompt_type, 'tag')
+
+    // 2. 负向词状态胶囊与切换不同格式工具时的格式不匹配告警 + 一键重置
+    assert.equal(state.negativePromptStatus.value, 'default')
+    assert.equal(state.settingsNegativePresetsLocation.value.hash, '#negative-presets')
+    assert.equal(state.settingsNegativePresetsLocation.value.query.section, 'negative-presets')
+    state.negativePromptText.value = 'custom tag negative'
+    state.handleNegativePromptInput()
+    assert.equal(state.negativePromptStatus.value, 'custom')
+
+    state.selectedWorkflowId.value = 2
+    await flush()
+    assert.equal(state.negativePromptFormatMismatch.value, true)
+    assert.equal(state.negativePanelExpanded.value, true)
+    state.resetNegativePromptToPreset()
+    assert.equal(state.negativePromptFormatMismatch.value, false)
+    assert.equal(state.negativePromptText.value, 'Avoid blurry artifacts.')
+    assert.equal(state.negativePromptStatus.value, 'default')
+
+    state.negativePromptText.value = ''
+    assert.equal(state.negativePromptStatus.value, 'empty')
+
+    // 3. 前置资源/工具错误提取 asset_id 与 tool_preset_id 渲染持久化可操作告警
+    await state.generateBatch()
+    await flush()
+    assert.ok(state.generationActionError.value)
+    assert.equal(state.generationActionError.value.assetId, 88)
+    assert.equal(state.generationActionError.value.toolPresetId, 2)
+
+    // 4. shortText 使用标准省略号 …
+    assert.equal(state.shortText('a'.repeat(10), 5), 'aaaaa…')
+  } finally {
+    unmountedHook?.()
+    scope.stop()
+    jobsStoreMod.useJobsStore().disposeAll()
+    global.EventSource = originalEventSource
+  }
+})
+
+test('ImageSpecConfigDrawer 键盘导航切换 Tab 后自动将焦点移至目标标签', async () => {
+  const emitted = []
+  const comp = compileSfcSetup('components/imageSpecs/ImageSpecConfigDrawer.vue', {
+    '@element-plus/icons-vue': {},
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/components/imageSpecs/imageSpecUi': createSrcLoader().load('components/imageSpecs/imageSpecUi.ts'),
+    '@/components/workspace/InfoTip.vue': {},
+    '@/components/workspace/OutputLanguageSelect.vue': {},
+  })
+  const props = vue.reactive({
+    visible: true,
+    section: 'config',
+    promptType: 'tag',
+    promptLanguage: null,
+    shotPresetId: 1,
+    concurrency: 8,
+    overwriteManual: false,
+    shotPresets: [],
+    totalPages: 2,
+    expectedSpecCount: 2,
+    compiling: false,
+    canCompile: true,
+  })
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (event, value) => {
+        emitted.push([event, value])
+        if (event === 'update:section') props.section = value
+      },
+      expose() {},
+    }),
+  )
+  try {
+    let focused = null
+    state.configTabRef.value = { focus: () => { focused = 'config' } }
+    state.presetsTabRef.value = { focus: () => { focused = 'presets' } }
+    state.handleTabKeydown({ key: 'ArrowRight', preventDefault: () => {} })
+    await flush()
+    assert.equal(props.section, 'presets')
+    assert.equal(focused, 'presets')
+
+    state.handleTabKeydown({ key: 'Home', preventDefault: () => {} })
+    await flush()
+    assert.equal(props.section, 'config')
+    assert.equal(focused, 'config')
   } finally {
     scope.stop()
   }
@@ -1078,4 +1641,39 @@ test('Phase 3D 静态红线校验：零 el-badge、零空 el-tab-pane、零 110p
   assert.equal(exportsObj.messages.zh.imageSpecs.actions.recompileStale, '仅重编过期页')
   assert.equal(exportsObj.messages.zh.imageGeneration.actions.stripPreview, '整本连看')
   assert.equal(exportsObj.messages.zh.imageGeneration.actions.advancedParams, '展开高级参数')
+
+  // 验证 InfoTip-in-label 统一使用 for="" 模式，不保留死样式与旧省略号
+  const configDrawerSrc = fs.readFileSync(
+    path.join(SRC_ROOT, 'components/imageSpecs/ImageSpecConfigDrawer.vue'),
+    'utf8',
+  )
+  assert.equal(configDrawerSrc.includes('spec-config-drawer__subtitle'), false)
+  assert.equal(configDrawerSrc.includes('spec-config-drawer__format-list'), false)
+  assert.equal(configDrawerSrc.includes("t('imageSpecs.readiness.scopeHint')"), true)
+  assert.equal((configDrawerSrc.match(/<el-form-item\s+for=""/g) ?? []).length, 2)
+
+  const genViewSrc = fs.readFileSync(
+    path.join(SRC_ROOT, 'views/ImageGenerationWorkspaceView.vue'),
+    'utf8',
+  )
+  assert.equal(genViewSrc.includes('overscroll-behavior: contain'), true)
+  assert.equal(genViewSrc.includes('router.push(imageSpecsLocation)'), false)
+  assert.equal(genViewSrc.includes('role="alert"'), true)
+  assert.equal(genViewSrc.includes(':column="isNarrow ? 1 : 2"'), true)
+
+  // 验证 zh / en 的 imageSpecs 与 imageGeneration 键路径 100% 对称
+  const collectKeys = (obj, prefix = '') =>
+    Object.entries(obj).flatMap(([k, v]) =>
+      v && typeof v === 'object' && !Array.isArray(v)
+        ? collectKeys(v, prefix ? `${prefix}.${k}` : k)
+        : [prefix ? `${prefix}.${k}` : k],
+    ).sort()
+  assert.deepEqual(
+    collectKeys(exportsObj.messages.zh.imageSpecs),
+    collectKeys(exportsObj.messages.en.imageSpecs),
+  )
+  assert.deepEqual(
+    collectKeys(exportsObj.messages.zh.imageGeneration),
+    collectKeys(exportsObj.messages.en.imageGeneration),
+  )
 })

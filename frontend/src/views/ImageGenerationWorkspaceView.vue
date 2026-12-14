@@ -11,9 +11,9 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
+import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import {
   adoptConsistencyTrack,
@@ -46,6 +46,7 @@ import {
 import {
   listImageSpecPresets,
   renderNegativePresetForPromptType,
+  type ImagePromptType,
   type ImageSpecPreset,
 } from '@/api/imageSpecs'
 import { isTerminalJobStatus, type BackgroundJob, type JobStatus } from '@/api/jobs'
@@ -133,7 +134,29 @@ const negativePresets = ref<ImageSpecPreset[]>([])
 const selectedNegativePresetId = ref<number | null>(null)
 const negativePromptText = ref('')
 const negativePromptEdited = ref(false)
+const negativePromptEditedFormat = ref<ImagePromptType | null>(null)
 const negativePanelExpanded = ref(false)
+const pageRangePopoverVisible = ref(false)
+const resultsTabRef = ref<HTMLButtonElement | null>(null)
+const consistencyTabRef = ref<HTMLButtonElement | null>(null)
+const isNarrow = ref(typeof window !== 'undefined' ? window.innerWidth < 768 : false)
+let narrowMediaQuery: MediaQueryList | null = null
+const updateNarrowState = () => {
+  if (narrowMediaQuery) {
+    isNarrow.value = narrowMediaQuery.matches
+  } else if (typeof window !== 'undefined') {
+    isNarrow.value = window.innerWidth < 768
+  }
+}
+
+type GenerationActionErrorState = {
+  message: string
+  code: string | null
+  assetId: number | null
+  toolPresetId: number | null
+  activeJobId: number | null
+}
+const generationActionError = ref<GenerationActionErrorState | null>(null)
 const pages = ref<ImageGenerationPage[]>([])
 const batches = ref<GenerationTask[]>([])
 const selectedTaskId = ref<number | null>(null)
@@ -285,6 +308,75 @@ const selectPageRange = () => {
   // 按真实页码跨分页选择，替换旧选择，避免把范围外页面意外提交给生图服务。
   selectedPageIds.value = pagesInRange.value.map((page) => page.page_id)
 }
+const applyPageRangeSelection = () => {
+  if (!canSelectPageRange.value) return
+  selectPageRange()
+  pageRangePopoverVisible.value = false
+}
+
+const promptTypeLabel = (type: ImagePromptType) => t(`imageSpecs.promptTypes.${type}`)
+const workflowOptionLabel = (workflow: ImageGenerationTool) =>
+  `${workflow.name} · ${promptTypeLabel(workflow.prompt_type)}`
+
+const availableOtherFormatsForPage = (page: ImageGenerationPage): ImagePromptType[] => {
+  const currentType = selectedWorkflow.value?.prompt_type ?? null
+  const available = Array.isArray(page.available_prompt_types) ? page.available_prompt_types : []
+  return [...new Set(available)].filter((type) => type !== currentType)
+}
+
+const formatMismatchDiagnosticForPages = (target: readonly ImageGenerationPage[]): string | null => {
+  const tool = selectedWorkflow.value
+  if (!tool) return null
+  const missingPages = target.filter((page) => !pageSpecificationReady(page) && !page.spec_stale)
+  if (missingPages.length === 0) return null
+  const otherFormats = [
+    ...new Set(missingPages.flatMap((page) => availableOtherFormatsForPage(page))),
+  ]
+  if (otherFormats.length === 0) return null
+  return t('imageGeneration.generation.formatMismatchSummary', {
+    required: promptTypeLabel(tool.prompt_type),
+    available: otherFormats.map(promptTypeLabel).join(' / '),
+  })
+}
+
+const promptFormatMismatchDiagnostic = computed(() =>
+  formatMismatchDiagnosticForPages(pages.value),
+)
+
+const pageFormatMismatchText = (page: ImageGenerationPage): string | null => {
+  const tool = selectedWorkflow.value
+  if (!tool || pageSpecificationReady(page) || page.spec_stale) return null
+  const otherFormats = availableOtherFormatsForPage(page)
+  if (otherFormats.length === 0) return null
+  return t('imageGeneration.generation.pageFormatMismatch', {
+    required: promptTypeLabel(tool.prompt_type),
+    available: otherFormats.map(promptTypeLabel).join(' / '),
+  })
+}
+
+const negativePromptStatus = computed<'default' | 'custom' | 'empty'>(() => {
+  if (negativePromptText.value.trim().length === 0) return 'empty'
+  if (negativePromptEdited.value) return 'custom'
+  return 'default'
+})
+
+const negativePromptStatusLabel = computed(() => {
+  if (negativePromptStatus.value === 'empty') {
+    return t('imageGeneration.negativePrompt.statusEmpty')
+  }
+  if (negativePromptStatus.value === 'custom') {
+    return t('imageGeneration.negativePrompt.statusCustom')
+  }
+  return t('imageGeneration.negativePrompt.statusDefault')
+})
+
+const negativePromptFormatMismatch = computed(
+  () =>
+    negativePromptEdited.value &&
+    negativePromptEditedFormat.value !== null &&
+    selectedWorkflow.value !== null &&
+    selectedWorkflow.value.prompt_type !== negativePromptEditedFormat.value,
+)
 
 // 页面接口按工具的 Prompt 类型取提示词；缺少参考图的提示不阻止出图。
 const pageSpecificationReady = (page: ImageGenerationPage) =>
@@ -415,15 +507,21 @@ const openAdvancedDrawer = (tab: ImageGenerationAdvancedTab = 'params') => {
 }
 
 const handleViewTabKeydown = (event: KeyboardEvent) => {
+  let nextTab: 'consistency' | 'results' | null = null
   if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-    event.preventDefault()
-    activeGenerationTab.value = activeGenerationTab.value === 'results' ? 'consistency' : 'results'
+    nextTab = activeGenerationTab.value === 'results' ? 'consistency' : 'results'
   } else if (event.key === 'Home') {
-    event.preventDefault()
-    activeGenerationTab.value = 'results'
+    nextTab = 'results'
   } else if (event.key === 'End') {
+    nextTab = 'consistency'
+  }
+  if (nextTab !== null) {
     event.preventDefault()
-    activeGenerationTab.value = 'consistency'
+    activeGenerationTab.value = nextTab
+    void nextTick(() => {
+      const target = nextTab === 'results' ? resultsTabRef.value : consistencyTabRef.value
+      target?.focus()
+    })
   }
 }
 
@@ -452,6 +550,13 @@ const generateDisabledHint = computed(() => {
   if (targetPages.value.some((page) => page.spec_stale)) {
     return t('imageGeneration.pages.staleHelp')
   }
+  if (targetPages.value.some((page) => !pageSpecificationReady(page))) {
+    return (
+      formatMismatchDiagnosticForPages(targetPages.value) ??
+      promptFormatMismatchDiagnostic.value ??
+      t('imageGeneration.errors.prepareFirst')
+    )
+  }
   if (selectedTaskId.value && selectedWorkflowId.value && pages.value.length && !targetPages.value.length) {
     return t('imageGeneration.generation.allHaveImages')
   }
@@ -463,17 +568,48 @@ const scriptsLocation = computed<RouteLocationRaw>(() => ({
   query: { project_id: selectedProjectId.value?.toString() },
 }))
 
+const visualReferencesLocation = computed<RouteLocationRaw>(() => ({
+  path: '/visual-settings',
+  query: {
+    project_id: selectedProjectId.value?.toString(),
+    script_id: selectedTaskId.value?.toString(),
+    tab: 'references',
+  },
+}))
+
 const imageSpecsLocation = computed<RouteLocationRaw>(() => ({
   path: '/image-specs',
   query: {
     project_id: selectedProjectId.value?.toString(),
     script_id: selectedTaskId.value?.toString(),
+    ...(selectedWorkflow.value?.prompt_type
+      ? { prompt_type: selectedWorkflow.value.prompt_type }
+      : {}),
   },
 }))
 
 const settingsToolsLocation = computed<RouteLocationRaw>(() =>
   buildSettingsTabLocation('image-tools', route.path, route.fullPath, route.query.return_to),
 )
+
+const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => {
+  const base = buildSettingsTabLocation(
+    'image-tools',
+    route.path,
+    route.fullPath,
+    route.query.return_to,
+  )
+  const baseQuery =
+    typeof base === 'object' && base !== null && 'query' in base && base.query ? base.query : {}
+  return {
+    path: '/settings',
+    query: {
+      ...baseQuery,
+      section: 'negative-presets',
+    },
+    hash: '#negative-presets',
+  }
+})
 
 const generationReadinessItems = computed<LegacyReadinessItem[]>(() => [
   {
@@ -489,11 +625,13 @@ const generationReadinessItems = computed<LegacyReadinessItem[]>(() => [
   {
     key: 'specs',
     label: t('imageGeneration.readiness.specs'),
-    detail: t(
-      'imageGeneration.readiness.specProgress',
-      { ready: specReadyPageCount.value, total: pages.value.length },
-      pages.value.length,
-    ),
+    detail:
+      promptFormatMismatchDiagnostic.value ??
+      t(
+        'imageGeneration.readiness.specProgress',
+        { ready: specReadyPageCount.value, total: pages.value.length },
+        pages.value.length,
+      ),
     status: pages.value.length > 0 && specReadyPageCount.value === pages.value.length ? 'ready' : 'blocked',
     to: imageSpecsLocation.value,
     actionLabel: t('imageGeneration.readiness.openSpecs'),
@@ -501,7 +639,9 @@ const generationReadinessItems = computed<LegacyReadinessItem[]>(() => [
   {
     key: 'tool',
     label: t('imageGeneration.readiness.tool'),
-    detail: selectedWorkflow.value?.name ?? t('imageGeneration.readiness.toolMissing'),
+    detail: selectedWorkflow.value
+      ? workflowOptionLabel(selectedWorkflow.value)
+      : t('imageGeneration.readiness.toolMissing'),
     status: selectedWorkflow.value ? 'ready' : 'blocked',
     to: settingsToolsLocation.value,
     actionLabel: t('imageGeneration.readiness.manageTools'),
@@ -606,11 +746,49 @@ const shortText = (value: string | null, maxLength = 120) => {
     return t('imageGeneration.emptyText')
   }
   const compact = value.replace(/\s+/g, ' ').trim()
-  return compact.length > maxLength ? `${compact.slice(0, maxLength)}...` : compact
+  return compact.length > maxLength ? `${compact.slice(0, maxLength)}…` : compact
 }
 
 const imagePreviewUrls = (images: GeneratedImage[]) =>
   images.map((item) => item.object_url || '').filter((url) => url.length > 0)
+
+// 预先按分页结果缓存候选预览 URL 列表与索引，避免在嵌套 v-for 内重复构造数组。
+const pagePreviewDataById = computed(() => {
+  const map = new Map<number, { urls: string[]; indexByImageId: Map<number, number> }>()
+  for (const page of paginatedPages.value) {
+    const urls = imagePreviewUrls(page.images)
+    const indexByImageId = new Map<number, number>()
+    for (const image of page.images) {
+      const idx = image.object_url ? urls.indexOf(image.object_url) : -1
+      indexByImageId.set(image.id, Math.max(0, idx))
+    }
+    map.set(page.page_id, { urls, indexByImageId })
+  }
+  return map
+})
+
+const extractErrorParams = (error: unknown): Record<string, unknown> => {
+  if (error === null || typeof error !== 'object') return {}
+  const record = error as Record<string, unknown>
+  if (record.params && typeof record.params === 'object') {
+    return record.params as Record<string, unknown>
+  }
+  const payload = record.payload
+  if (payload && typeof payload === 'object') {
+    const payloadRecord = payload as Record<string, unknown>
+    const detail = payloadRecord.detail
+    if (detail && typeof detail === 'object' && 'params' in detail) {
+      const detailParams = (detail as Record<string, unknown>).params
+      if (detailParams && typeof detailParams === 'object') {
+        return detailParams as Record<string, unknown>
+      }
+    }
+    if (payloadRecord.params && typeof payloadRecord.params === 'object') {
+      return payloadRecord.params as Record<string, unknown>
+    }
+  }
+  return {}
+}
 
 const taskLabel = (task: ComicScript) =>
   `${task.title || `#${task.id}`} (#${task.id}) · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
@@ -1098,11 +1276,18 @@ const syncNegativePromptFromPreset = (force = false) => {
 
 const handleNegativePresetChange = () => {
   negativePromptEdited.value = false
+  negativePromptEditedFormat.value = null
   syncNegativePromptFromPreset(true)
+}
+
+const handleNegativePromptInput = () => {
+  negativePromptEdited.value = true
+  negativePromptEditedFormat.value = selectedWorkflow.value?.prompt_type ?? null
 }
 
 const resetNegativePromptToPreset = () => {
   negativePromptEdited.value = false
+  negativePromptEditedFormat.value = null
   syncNegativePromptFromPreset(true)
 }
 
@@ -1459,6 +1644,7 @@ const submitGenerationJob = async (
       ? 'imageGeneration.errors.continueFailed'
       : 'imageGeneration.errors.generateFailed'
   const token = batchLoadToken
+  generationActionError.value = null
   submittingAction.value = action
   lastGenerationAction.value = action
   activeGenerationTab.value = 'results'
@@ -1485,7 +1671,40 @@ const submitGenerationJob = async (
       projectId === selectedProjectId.value &&
       scriptTaskId === selectedTaskId.value
     ) {
-      ElMessage.error(apiErrorMessage(error, t, t(failureKey)))
+      const code =
+        error !== null &&
+        typeof error === 'object' &&
+        'code' in error &&
+        typeof error.code === 'string'
+          ? error.code
+          : null
+      const errorParams = extractErrorParams(error)
+      const assetId = typeof errorParams.asset_id === 'number' ? errorParams.asset_id : null
+      const toolPresetId =
+        typeof errorParams.tool_preset_id === 'number' ? errorParams.tool_preset_id : null
+      const activeJobId =
+        typeof errorParams.active_job_id === 'number' ? errorParams.active_job_id : null
+      const message = apiErrorMessage(error, t, t(failureKey))
+      const shouldShowPersistentAlert =
+        assetId !== null ||
+        toolPresetId !== null ||
+        activeJobId !== null ||
+        (code !== null &&
+          (code.startsWith('reference.') ||
+            code.startsWith('workflow.') ||
+            code.startsWith('image_spec.') ||
+            code.startsWith('image_generation.workflow_') ||
+            code === 'job.already_active'))
+      if (shouldShowPersistentAlert) {
+        generationActionError.value = {
+          message,
+          code,
+          assetId,
+          toolPresetId,
+          activeJobId,
+        }
+      }
+      ElMessage.error(message)
     }
   } finally {
     submittingAction.value = null
@@ -1843,6 +2062,9 @@ const promotionOwners = computed(() => {
   }
   return promotionProps.value.map((item) => ({ id: item.id, name: item.name }))
 })
+const filteredPromotionOutfits = computed(() =>
+  promotionOutfits.value.filter((item) => item.character_id === promoteForm.character_id),
+)
 watch(
   () => promoteForm.entity_type,
   () => {
@@ -2059,8 +2281,10 @@ const applyRouteContext = () => {
 watch([selectedProjectId, selectedTaskId, selectedBatchId], closeQuickPicker, { flush: 'sync' })
 
 watch(selectedProjectId, () => {
+  generationActionError.value = null
   pageRangeStart.value = null
   pageRangeEnd.value = null
+  pageRangePopoverVisible.value = false
   stripPreviewVisible.value = false
   restoringProject = true
   taskLocationUnavailable.value = false
@@ -2091,9 +2315,11 @@ watch(selectedProjectId, () => {
 })
 
 watch(selectedTaskId, () => {
+  generationActionError.value = null
   selectedPageIds.value = []
   pageRangeStart.value = null
   pageRangeEnd.value = null
+  pageRangePopoverVisible.value = false
   stripPreviewVisible.value = false
   if (selectedTaskId.value !== null && queryId(route.query.script_id) !== selectedTaskId.value) {
     taskLocationUnavailable.value = false
@@ -2140,7 +2366,11 @@ watch([selectedBatchId, () => selectedBatch.value?.id ?? null], () => {
 })
 
 watch(selectedWorkflowId, () => {
+  generationActionError.value = null
   syncNegativePromptFromPreset(false)
+  if (negativePromptFormatMismatch.value) {
+    negativePanelExpanded.value = true
+  }
   void loadPages()
 })
 
@@ -2181,6 +2411,11 @@ watch([selectedBatch, generatedPageCount], () => {
 watch(consistencyTask, syncConsistencyActivity, { deep: true })
 
 onMounted(async () => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    narrowMediaQuery = window.matchMedia('(max-width: 767.98px)')
+    updateNarrowState()
+    narrowMediaQuery.addEventListener?.('change', updateNarrowState)
+  }
   const requestedProject = queryId(route.query.project_id)
   if (requestedProject !== null) selectedProjectId.value = requestedProject
   await refreshAll()
@@ -2191,6 +2426,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   viewMounted = false
   closeQuickPicker()
+  narrowMediaQuery?.removeEventListener?.('change', updateNarrowState)
+  narrowMediaQuery = null
   if (typeof window !== 'undefined') window.removeEventListener('focus', refreshOnFocus)
   ++projectLoadToken
   ++pageLoadToken
@@ -2332,9 +2569,16 @@ onBeforeUnmount(() => {
             <el-option
               v-for="workflow in workflows"
               :key="workflow.id"
-              :label="workflow.name"
+              :label="workflowOptionLabel(workflow)"
               :value="workflow.id"
-            />
+            >
+              <div class="generation-tool-option">
+                <span class="generation-tool-option__name">{{ workflow.name }}</span>
+                <el-tag size="small" effect="plain" class="generation-tool-option__tag">
+                  {{ promptTypeLabel(workflow.prompt_type) }}
+                </el-tag>
+              </div>
+            </el-option>
           </el-select>
         </div>
 
@@ -2417,10 +2661,24 @@ onBeforeUnmount(() => {
           <el-button
             size="small"
             plain
-            :type="negativePromptEdited ? 'primary' : undefined"
+            :type="
+              negativePromptFormatMismatch
+                ? 'warning'
+                : negativePromptEdited
+                  ? 'primary'
+                  : undefined
+            "
+            :aria-expanded="negativePanelExpanded"
+            aria-controls="generation-negative-panel"
             @click="negativePanelExpanded = !negativePanelExpanded"
           >
-            {{ t('negativePresets.runNegativeButton') }}
+            <span>{{ t('negativePresets.runNegativeButton') }}</span>
+            <span
+              class="negative-status-pill"
+              :class="`negative-status-pill--${negativePromptStatus}`"
+            >
+              {{ negativePromptStatusLabel }}
+            </span>
           </el-button>
           <el-button size="small" :icon="Setting" @click="openAdvancedDrawer('params')">
             {{ t('imageGeneration.actions.advancedParams') }}
@@ -2435,9 +2693,33 @@ onBeforeUnmount(() => {
           selectedTaskId !== null &&
           !targetUnavailable
         "
+        id="generation-negative-panel"
         class="sheet generation-negative-bar"
         :aria-label="t('negativePresets.runNegativeLabel')"
       >
+        <div
+          v-if="negativePromptFormatMismatch && negativePromptEditedFormat && selectedWorkflow"
+          class="generation-negative-bar__mismatch"
+          role="alert"
+        >
+          <span>
+            {{
+              t('imageGeneration.negativePrompt.formatMismatchWarning', {
+                editedFormat: promptTypeLabel(negativePromptEditedFormat),
+                currentFormat: promptTypeLabel(selectedWorkflow.prompt_type),
+              })
+            }}
+          </span>
+          <el-button
+            size="small"
+            type="warning"
+            plain
+            :disabled="generationRunning"
+            @click="resetNegativePromptToPreset"
+          >
+            {{ t('imageGeneration.negativePrompt.resetForNewFormat') }}
+          </el-button>
+        </div>
         <div class="generation-negative-bar__header">
           <div class="generation-negative-bar__title">
             <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
@@ -2449,6 +2731,7 @@ onBeforeUnmount(() => {
               :value-on-clear="null"
               :disabled="generationRunning"
               :placeholder="t('negativePresets.selectPresetPlaceholder')"
+              :aria-label="t('imageGeneration.negativePrompt.presetSelectAria')"
               class="generation-negative-bar__preset"
               @change="handleNegativePresetChange"
             >
@@ -2471,9 +2754,14 @@ onBeforeUnmount(() => {
             >
               {{ t('negativePresets.resetToPreset') }}
             </el-button>
-            <router-link :to="settingsToolsLocation" class="generation-negative-bar__link">
+            <RouterLink
+              :to="settingsNegativePresetsLocation"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="generation-negative-bar__link"
+            >
               {{ t('negativePresets.manageLink') }}
-            </router-link>
+            </RouterLink>
           </div>
         </div>
         <el-input
@@ -2482,10 +2770,78 @@ onBeforeUnmount(() => {
           :rows="2"
           :disabled="generationRunning"
           :placeholder="t('negativePresets.runNegativePlaceholder')"
-          @input="negativePromptEdited = true"
+          :aria-label="t('imageGeneration.negativePrompt.inputAria')"
+          @input="handleNegativePromptInput"
         />
         <p class="generation-negative-bar__hint">{{ t('negativePresets.runNegativeHint') }}</p>
       </section>
+
+      <el-alert
+        v-if="generationActionError && !targetUnavailable"
+        type="error"
+        :title="t('imageGeneration.preflight.title')"
+        class="generation-preflight-alert"
+        @close="generationActionError = null"
+      >
+        <div class="generation-preflight-alert__body">
+          <p class="generation-preflight-alert__message">
+            {{ generationActionError.message }}
+            <span v-if="generationActionError.activeJobId !== null" class="tabular">
+              ({{ t('imageGeneration.preflight.activeJobNote', { id: generationActionError.activeJobId }) }})
+            </span>
+          </p>
+          <div class="generation-preflight-alert__links">
+            <RouterLink
+              v-if="
+                generationActionError.assetId !== null ||
+                generationActionError.code?.startsWith('reference.')
+              "
+              :to="visualReferencesLocation"
+              class="generation-inline-link"
+            >
+              {{ t('imageGeneration.preflight.openReferenceLibrary') }}
+            </RouterLink>
+            <RouterLink
+              v-if="
+                generationActionError.toolPresetId !== null ||
+                generationActionError.code?.startsWith('workflow.') ||
+                generationActionError.code?.startsWith('image_generation.workflow_')
+              "
+              :to="settingsToolsLocation"
+              class="generation-inline-link"
+            >
+              {{ t('imageGeneration.preflight.openToolSettings') }}
+            </RouterLink>
+            <RouterLink
+              v-if="generationActionError.code?.startsWith('image_spec.')"
+              :to="imageSpecsLocation"
+              class="generation-inline-link"
+            >
+              {{ t('imageGeneration.preflight.openSpecs') }}
+            </RouterLink>
+          </div>
+        </div>
+      </el-alert>
+
+      <el-alert
+        v-if="promptFormatMismatchDiagnostic && !targetUnavailable"
+        type="warning"
+        :closable="false"
+        :title="promptFormatMismatchDiagnostic"
+        class="generation-mismatch-alert"
+      >
+        <RouterLink
+          v-if="selectedWorkflow"
+          :to="imageSpecsLocation"
+          class="generation-inline-link"
+        >
+          {{
+            t('imageGeneration.generation.prepareRequiredFormat', {
+              type: promptTypeLabel(selectedWorkflow.prompt_type),
+            })
+          }}
+        </RouterLink>
+      </el-alert>
 
       <JobInlineBanner
         v-if="generationBanner"
@@ -2529,6 +2885,7 @@ onBeforeUnmount(() => {
       >
         <button
           id="gen-view-tab-results"
+          ref="resultsTabRef"
           type="button"
           role="tab"
           class="generation-view-tabs__btn"
@@ -2545,6 +2902,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           id="gen-view-tab-consistency"
+          ref="consistencyTabRef"
           type="button"
           role="tab"
           class="generation-view-tabs__btn"
@@ -2798,6 +3156,15 @@ onBeforeUnmount(() => {
         aria-labelledby="gen-view-tab-results"
         class="sheet result-panel"
       >
+        <header class="panel-header result-panel__header">
+          <h2>{{ t('imageGeneration.tabs.results') }}</h2>
+          <span class="muted tabular">
+            {{
+              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
+            }}
+          </span>
+        </header>
+
         <div class="result-toolbar workspace-toolbar">
           <el-input
             v-model="pageSearch"
@@ -2829,6 +3196,71 @@ onBeforeUnmount(() => {
           >
             {{ t('imageGeneration.actions.selectFiltered') }}
           </el-button>
+
+          <el-popover
+            v-model:visible="pageRangePopoverVisible"
+            trigger="click"
+            placement="bottom-start"
+            :width="300"
+          >
+            <template #reference>
+              <el-button
+                size="small"
+                :disabled="generationRunning || loadingPages || !pages.length"
+              >
+                {{ t('imageGeneration.pageRange.label') }}
+              </el-button>
+            </template>
+            <form class="page-range-popover" @submit.prevent="applyPageRangeSelection">
+              <div class="page-range-popover__inputs">
+                <el-input-number
+                  v-model="pageRangeStart"
+                  size="small"
+                  class="tabular"
+                  :min="1"
+                  :max="maxPageNumber || 1"
+                  :step="1"
+                  step-strictly
+                  :controls="false"
+                  :disabled="generationRunning || loadingPages || !pages.length"
+                  :placeholder="t('imageGeneration.pageRange.start')"
+                  :aria-label="t('imageGeneration.pageRange.start')"
+                />
+                <span class="page-range-popover__sep">{{ t('imageGeneration.pageRange.to') }}</span>
+                <el-input-number
+                  v-model="pageRangeEnd"
+                  size="small"
+                  class="tabular"
+                  :min="1"
+                  :max="maxPageNumber || 1"
+                  :step="1"
+                  step-strictly
+                  :controls="false"
+                  :disabled="generationRunning || loadingPages || !pages.length"
+                  :placeholder="t('imageGeneration.pageRange.end')"
+                  :aria-label="t('imageGeneration.pageRange.end')"
+                />
+                <el-button
+                  size="small"
+                  type="primary"
+                  native-type="submit"
+                  :disabled="!canSelectPageRange"
+                >
+                  {{ t('imageGeneration.pageRange.select') }}
+                </el-button>
+              </div>
+              <p class="page-range-popover__hint">{{ t('imageGeneration.pageRange.hint') }}</p>
+              <p
+                v-if="pageRangeStart !== null && pageRangeEnd !== null && !pageRangeValid"
+                class="page-range-error tabular"
+                role="alert"
+                aria-live="polite"
+              >
+                {{ t('imageGeneration.pageRange.invalid', { max: maxPageNumber }) }}
+              </p>
+            </form>
+          </el-popover>
+
           <el-button
             v-if="selectedPageIds.length"
             size="small"
@@ -2853,55 +3285,7 @@ onBeforeUnmount(() => {
               )
             }}
           </el-button>
-
-          <form class="page-range-inline" @submit.prevent="selectPageRange">
-            <span class="page-range-inline__label">{{ t('imageGeneration.pageRange.label') }}</span>
-            <el-input-number
-              v-model="pageRangeStart"
-              size="small"
-              class="tabular"
-              :min="1"
-              :max="maxPageNumber || 1"
-              :step="1"
-              step-strictly
-              :controls="false"
-              :disabled="generationRunning || loadingPages || !pages.length"
-              :placeholder="t('imageGeneration.pageRange.start')"
-              :aria-label="t('imageGeneration.pageRange.start')"
-            />
-            <span class="page-range-inline__sep">{{ t('imageGeneration.pageRange.to') }}</span>
-            <el-input-number
-              v-model="pageRangeEnd"
-              size="small"
-              class="tabular"
-              :min="1"
-              :max="maxPageNumber || 1"
-              :step="1"
-              step-strictly
-              :controls="false"
-              :disabled="generationRunning || loadingPages || !pages.length"
-              :placeholder="t('imageGeneration.pageRange.end')"
-              :aria-label="t('imageGeneration.pageRange.end')"
-            />
-            <el-button size="small" native-type="submit" :disabled="!canSelectPageRange">
-              {{ t('imageGeneration.pageRange.select') }}
-            </el-button>
-          </form>
-
-          <span class="workspace-toolbar__spacer" />
-          <span class="muted tabular">
-            {{
-              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
-            }}
-          </span>
         </div>
-
-        <p
-          v-if="pageRangeStart !== null && pageRangeEnd !== null && !pageRangeValid"
-          class="page-range-error tabular"
-        >
-          {{ t('imageGeneration.pageRange.invalid', { max: maxPageNumber }) }}
-        </p>
 
         <div v-if="paginatedPages.length > 0" v-loading="loadingPages" class="page-results">
           <article
@@ -2970,6 +3354,19 @@ onBeforeUnmount(() => {
               </el-button>
             </header>
 
+            <p v-if="pageFormatMismatchText(page)" class="page-result__mismatch">
+              <span>{{ pageFormatMismatchText(page) }}</span>
+              <RouterLink :to="imageSpecsLocation" class="generation-inline-link">
+                {{
+                  selectedWorkflow
+                    ? t('imageGeneration.generation.prepareRequiredFormat', {
+                        type: promptTypeLabel(selectedWorkflow.prompt_type),
+                      })
+                    : t('imageGeneration.readiness.openSpecs')
+                }}
+              </RouterLink>
+            </p>
+
             <p v-if="page.script_visual_description" class="page-result__summary">
               {{ page.script_visual_description }}
             </p>
@@ -2991,9 +3388,9 @@ onBeforeUnmount(() => {
               >
                 <el-image
                   :src="image.object_url || ''"
-                  :preview-src-list="imagePreviewUrls(page.images)"
+                  :preview-src-list="pagePreviewDataById.get(page.page_id)?.urls ?? []"
                   :initial-index="
-                    Math.max(0, imagePreviewUrls(page.images).indexOf(image.object_url || ''))
+                    pagePreviewDataById.get(page.page_id)?.indexByImageId.get(image.id) ?? 0
                   "
                   :alt="
                     t('imageGeneration.pages.candidateImage', {
@@ -3059,14 +3456,19 @@ onBeforeUnmount(() => {
         </div>
 
         <el-empty v-else :description="t('imageGeneration.pages.emptyFiltered')">
-          <el-button
+          <RouterLink
             v-if="specReadyPageCount < pages.length"
-            type="primary"
-            plain
-            @click="router.push(imageSpecsLocation)"
+            :to="imageSpecsLocation"
+            class="generation-specs-link"
           >
-            {{ t('imageGeneration.readiness.openSpecs') }}
-          </el-button>
+            {{
+              selectedWorkflow
+                ? t('imageGeneration.generation.prepareRequiredFormat', {
+                    type: promptTypeLabel(selectedWorkflow.prompt_type),
+                  })
+                : t('imageGeneration.readiness.openSpecs')
+            }}
+          </RouterLink>
         </el-empty>
 
         <div v-if="filteredPages.length > 10" class="result-pagination">
@@ -3150,15 +3552,19 @@ onBeforeUnmount(() => {
       v-model="provenanceVisible"
       size="min(860px, 94vw)"
       append-to-body
-      :title="
-        generationRun
-          ? `${t('imageGeneration.provenance.title')} #${generationRun.id}`
-          : t('imageGeneration.provenance.title')
-      "
     >
+      <template #header>
+        <h2 class="provenance-drawer-title">
+          {{
+            generationRun
+              ? `${t('imageGeneration.provenance.title')} #${generationRun.id}`
+              : t('imageGeneration.provenance.title')
+          }}
+        </h2>
+      </template>
       <section v-loading="provenanceLoading" class="provenance-content">
         <template v-if="generationRun">
-          <el-descriptions :column="2" border>
+          <el-descriptions :column="isNarrow ? 1 : 2" border>
             <el-descriptions-item :label="t('imageGeneration.provenance.status')">
               <JobStatusBadge :status="generationRun.status" size="sm" />
             </el-descriptions-item>
@@ -3268,6 +3674,7 @@ onBeforeUnmount(() => {
           </el-form-item>
           <el-form-item
             v-if="promoteForm.entity_type === 'character'"
+            for=""
             :label="t('referenceLibrary.applicability')"
           >
             <template #label>
@@ -3283,11 +3690,10 @@ onBeforeUnmount(() => {
               v-model="promoteForm.outfit_variant_id"
               clearable
               :placeholder="t('referenceLibrary.anyOutfit')"
+              :aria-label="t('referenceLibrary.applicability')"
             >
               <el-option
-                v-for="outfit in promotionOutfits.filter(
-                  (item) => item.character_id === promoteForm.character_id,
-                )"
+                v-for="outfit in filteredPromotionOutfits"
                 :key="outfit.id"
                 :label="outfit.name"
                 :value="outfit.id"
@@ -3354,6 +3760,118 @@ onBeforeUnmount(() => {
   padding: 12px 16px;
 }
 
+.generation-negative-bar__mismatch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--c-job-suspended-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.negative-status-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.negative-status-pill--default {
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+}
+
+.negative-status-pill--custom {
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+}
+
+.negative-status-pill--empty {
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+}
+
+.generation-tool-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.generation-tool-option__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generation-tool-option__tag {
+  flex-shrink: 0;
+}
+
+.generation-preflight-alert__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.generation-preflight-alert__message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.generation-preflight-alert__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.generation-inline-link {
+  display: inline-flex;
+  align-items: center;
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.generation-inline-link:hover {
+  color: var(--c-accent-hover);
+}
+
+.generation-specs-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 6px 14px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.generation-specs-link:hover {
+  border-color: var(--c-accent);
+  color: var(--c-accent-hover);
+}
+
 .generation-negative-bar__header {
   display: flex;
   align-items: center;
@@ -3417,7 +3935,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: 230px;
+  width: 260px;
   max-width: 100%;
 }
 
@@ -3638,6 +4156,10 @@ onBeforeUnmount(() => {
   cursor: help;
 }
 
+.result-panel__header {
+  margin-bottom: 10px;
+}
+
 .result-toolbar {
   margin-bottom: 12px;
   padding: 8px 12px;
@@ -3656,23 +4178,61 @@ onBeforeUnmount(() => {
   width: 140px;
 }
 
-.page-range-inline {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--c-ink-secondary);
+.page-range-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.page-range-inline :deep(.el-input-number) {
+.page-range-popover__inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.page-range-popover__inputs :deep(.el-input-number) {
   width: 68px;
 }
 
+.page-range-popover__sep {
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+}
+
+.page-range-popover__hint {
+  margin: 0;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .page-range-error {
-  margin: 0 0 12px;
+  margin: 0;
   color: var(--c-job-failed-fg);
   font-size: 12px;
+}
+
+.page-result__mismatch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--c-job-suspended-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.provenance-drawer-title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
 }
 
 .page-results {
@@ -3841,6 +4401,7 @@ onBeforeUnmount(() => {
 .image-meta {
   max-height: 200px;
   overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -3852,6 +4413,7 @@ onBeforeUnmount(() => {
 .provenance-content pre {
   max-height: 360px;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 12px;
   border: 1px solid var(--c-lightbox-border);
   border-radius: var(--radius-md);

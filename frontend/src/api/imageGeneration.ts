@@ -1,5 +1,5 @@
 import { request } from './http'
-import type { ImageSpecSource } from './imageSpecs'
+import type { ImagePromptType, ImageSpecSource } from './imageSpecs'
 import type { BackgroundJob } from './jobs'
 import type { ComicScript } from './scripts'
 
@@ -97,7 +97,8 @@ export type ImageGenerationReferenceItem = {
 export type ImageGenerationPage = {
   page_id: number
   page_no: number
-  prompt_type: 'tag' | 'natural_language' | 'hybrid' | null
+  prompt_type: ImagePromptType | null
+  available_prompt_types?: ImagePromptType[]
   positive_prompt: string | null
   status: string
   selected_image_id: number | null

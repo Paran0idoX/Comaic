@@ -53,7 +53,7 @@ export type ImageSpec = {
   id: number
   page_id: number
   page_no: number
-  shot_plan_id: number
+  shot_plan_id: number | null
   prompt_type: ImagePromptType
   source: ImageSpecSource
   spec: Record<string, unknown>
@@ -68,6 +68,11 @@ export type ImageSpec = {
   updated_at: string
   spec_stale: boolean
   stale_reasons: string[]
+  plan_beat?: string | null
+  script_scene_name?: string | null
+  script_visual_description?: string | null
+  script_composition?: string | null
+  script_dialogue?: string | null
 }
 
 export type CompileImageSpecsPayload = {
@@ -83,6 +88,12 @@ export type CompileImageSpecsPayload = {
 export type UpdateImageSpecPayload = {
   positive_prompt: string
   reference_asset_ids?: number[] | null
+}
+
+export type CreateManualImageSpecPayload = {
+  prompt_type: ImagePromptType
+  positive_prompt: string
+  reference_asset_ids?: number[]
 }
 
 export const listImageSpecs = (
@@ -129,6 +140,15 @@ export const compileImageSpecs = (
   payload: CompileImageSpecsPayload,
 ): Promise<ImageSpecCompilationJobResponse> =>
   request<ImageSpecCompilationJobResponse>(`/api/image-specs/scripts/${scriptId}/compile`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const createManualImageSpec = (
+  pageId: number,
+  payload: CreateManualImageSpecPayload,
+): Promise<ImageSpec> =>
+  request<ImageSpec>(`/api/image-specs/pages/${pageId}`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })

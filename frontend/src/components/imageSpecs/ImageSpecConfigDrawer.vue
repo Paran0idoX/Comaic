@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Delete, EditPen, MagicStick, MoreFilled, Plus } from '@element-plus/icons-vue'
-import { computed } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { ImagePromptType, ImageSpecPreset, ImageSpecPresetKind } from '@/api/imageSpecs'
@@ -103,16 +103,35 @@ const scopeText = computed(() =>
   }),
 )
 
+const configTabRef = ref<HTMLButtonElement | null>(null)
+const presetsTabRef = ref<HTMLButtonElement | null>(null)
+
+const compileButtonLabel = computed(() =>
+  t('imageSpecs.compileForType', {
+    type: t(`imageSpecs.promptTypes.${localPromptType.value}`),
+  }),
+)
+
+const focusTab = (section: ImageSpecDrawerSection) => {
+  void nextTick(() => {
+    const target = section === 'config' ? configTabRef.value : presetsTabRef.value
+    target?.focus()
+  })
+}
+
 const handleTabKeydown = (event: KeyboardEvent) => {
+  let nextSection: ImageSpecDrawerSection | null = null
   if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-    event.preventDefault()
-    activeSection.value = activeSection.value === 'config' ? 'presets' : 'config'
+    nextSection = activeSection.value === 'config' ? 'presets' : 'config'
   } else if (event.key === 'Home') {
-    event.preventDefault()
-    activeSection.value = 'config'
+    nextSection = 'config'
   } else if (event.key === 'End') {
+    nextSection = 'presets'
+  }
+  if (nextSection !== null) {
     event.preventDefault()
-    activeSection.value = 'presets'
+    activeSection.value = nextSection
+    focusTab(nextSection)
   }
 }
 </script>
@@ -140,6 +159,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
       >
         <button
           id="spec-drawer-tab-config"
+          ref="configTabRef"
           type="button"
           role="tab"
           class="spec-config-drawer__tab"
@@ -153,6 +173,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         </button>
         <button
           id="spec-drawer-tab-presets"
+          ref="presetsTabRef"
           type="button"
           role="tab"
           class="spec-config-drawer__tab"
@@ -175,14 +196,18 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         class="spec-config-drawer__section"
       >
         <el-form label-position="top" class="spec-config-drawer__form">
-          <el-form-item :label="t('imageSpecs.promptTypeLabel')">
+          <el-form-item for="" :label="t('imageSpecs.promptTypeLabel')">
             <template #label>
               <span class="field-with-info">
                 {{ t('imageSpecs.promptTypeLabel') }}
                 <InfoTip :content="promptTypesInfoContent" :label="t('imageSpecs.promptTypeLabel')" />
               </span>
             </template>
-            <el-select v-model="localPromptType" :disabled="compiling">
+            <el-select
+              v-model="localPromptType"
+              :disabled="compiling"
+              :aria-label="t('imageSpecs.promptTypeLabel')"
+            >
               <el-option
                 v-for="type in IMAGE_SPEC_PROMPT_TYPE_ORDER"
                 :key="type"
@@ -192,7 +217,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
             </el-select>
           </el-form-item>
 
-          <el-form-item :label="t('ux.promptLanguage')">
+          <el-form-item for="" :label="t('ux.promptLanguage')">
             <template #label>
               <span class="field-with-info">
                 {{ t('ux.promptLanguage') }}
@@ -233,7 +258,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
             <el-checkbox v-model="localOverwriteManual" :disabled="compiling">
               {{ t('imageSpecs.overwriteManual') }}
             </el-checkbox>
-            <p class="spec-config-drawer__formats-hint">
+            <p class="spec-config-drawer__overwrite-hint">
               {{ t('imageSpecs.overwriteManualHint') }}
             </p>
           </el-form-item>
@@ -242,7 +267,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
         <div class="spec-config-drawer__scope">
           <span class="spec-config-drawer__scope-label field-with-info">
             {{ t('imageSpecs.readiness.scope') }}
-            <InfoTip :content="promptTypesInfoContent" :label="t('imageSpecs.readiness.scope')" />
+            <InfoTip :content="t('imageSpecs.readiness.scopeHint')" :label="t('imageSpecs.readiness.scope')" />
           </span>
           <strong class="tabular">{{ scopeText }}</strong>
         </div>
@@ -256,7 +281,7 @@ const handleTabKeydown = (event: KeyboardEvent) => {
             :disabled="!canCompile"
             @click="emit('compile')"
           >
-            {{ t('imageSpecs.compileAllTypes') }}
+            {{ compileButtonLabel }}
           </el-button>
         </div>
       </section>
@@ -327,13 +352,6 @@ const handleTabKeydown = (event: KeyboardEvent) => {
   font-size: 16px;
   font-weight: 600;
   line-height: 1.35;
-}
-
-.spec-config-drawer__subtitle {
-  margin: 0;
-  color: var(--c-ink-muted);
-  font-size: 13px;
-  line-height: 1.45;
 }
 
 .spec-config-drawer__body {
@@ -408,43 +426,11 @@ const handleTabKeydown = (event: KeyboardEvent) => {
   color: var(--c-ink-secondary);
 }
 
-.spec-config-drawer__formats {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.spec-config-drawer__formats-hint {
+.spec-config-drawer__overwrite-hint {
   margin: 0;
   color: var(--c-ink-secondary);
   font-size: 12px;
   line-height: 1.5;
-}
-
-.spec-config-drawer__format-list {
-  display: grid;
-  gap: 8px;
-}
-
-.spec-config-drawer__format-item {
-  display: grid;
-  gap: 3px;
-  padding: 10px 12px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  background: var(--c-surface);
-}
-
-.spec-config-drawer__format-item strong {
-  color: var(--c-ink-primary);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.spec-config-drawer__format-item span {
-  color: var(--c-ink-secondary);
-  font-size: 12px;
-  line-height: 1.45;
 }
 
 .spec-config-drawer__submit :deep(.el-button) {
