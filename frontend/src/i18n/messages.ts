@@ -1628,6 +1628,7 @@ export const messages = {
       workflows: {
         title: '生图工具',
         default: '默认',
+        noNegativePrompt: '不支持负向词',
         setDefault: '设为默认生图工具',
         empty: '暂无生图工具配置',
         editorTitle: '生图工具配置',
@@ -4474,6 +4475,7 @@ export const messages = {
       workflows: {
         title: 'Image Generation Tools',
         default: 'Default',
+        noNegativePrompt: 'No negative prompt',
         setDefault: 'Set as default image tool',
         empty: 'No image generation tools yet',
         editorTitle: 'Image Generation Tool',

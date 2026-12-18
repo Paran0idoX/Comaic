@@ -840,7 +840,7 @@ defineExpose({
                 effect="plain"
                 :disable-transitions="true"
               >
-                {{ t('negativePresets.runNegativeButton') }}: {{ t('imageGeneration.negativePrompt.statusUnsupported') }}
+                {{ t('imageGeneration.workflows.noNegativePrompt') }}
               </el-tag>
             </div>
             <p v-if="workflow.description" class="workflow-item__desc">{{ workflow.description }}</p>

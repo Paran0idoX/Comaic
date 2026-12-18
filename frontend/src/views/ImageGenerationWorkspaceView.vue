@@ -4375,6 +4375,9 @@ onBeforeUnmount(() => {
 .page-prompt summary {
   cursor: pointer;
   line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .page-prompt summary span {
