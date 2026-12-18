@@ -44,6 +44,7 @@ from backend.models.enums import (
     JobKind,
     JobLane,
     JobTargetType,
+    VisualAssetRole,
 )
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.consistency_evaluation_repository import (
@@ -694,6 +695,20 @@ class ConsistencyEvaluationService:
         for asset in assets:
             if asset.character_id is not None and asset.role in FACE_VISIBLE_IDENTITY_ASSET_ROLES:
                 assets_by_character[asset.character_id].append(asset)
+        role_priority = {
+            VisualAssetRole.IDENTITY_FACE: 0,
+            VisualAssetRole.IDENTITY_FULL_BODY: 1,
+            VisualAssetRole.IDENTITY_SIDE: 2,
+        }
+        for char_assets in assets_by_character.values():
+            # 固定将正面 identity_face 排在 01.jpg 首位，避免侧脸或旧版本全身图误充当镜像基准放大 Copy-paste 偏置。
+            char_assets.sort(
+                key=lambda item: (
+                    role_priority.get(item.role, 99),
+                    -int(item.version or 1),
+                    -int(item.id or 0),
+                )
+            )
         characters: list[dict[str, Any]] = []
         baseline_characters: list[dict[str, Any]] = []
         character_key_by_id: dict[int, str] = {}

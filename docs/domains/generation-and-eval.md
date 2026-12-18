@@ -57,7 +57,7 @@
   - `probe_runtime()` 通过独立子进程 [`backend/evaluation/probe_worker.py`](../../backend/evaluation/probe_worker.py) 探测 PyTorch/CUDA 与 ONNX Runtime GPU 可用性并缓存结果，**Web 进程不再 `import torch`**。
 - **运行范围与输入**：
   - 任意已完成且包含完整候选套组的批次均可评测。
-  - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图。
+  - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图，并固定按 `identity_face -> identity_full_body -> identity_side` 排序，确保 ViStoryBench 首张参考图始终为正面正脸，避免侧面图充当镜像基准造成 `Copy-paste` 偏置。
   - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
   - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
 - **选图上下文与采用规则**：

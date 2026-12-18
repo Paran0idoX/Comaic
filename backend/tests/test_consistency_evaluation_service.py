@@ -398,7 +398,35 @@ def test_side_references_remain_eligible_face_visible_inputs(evaluation_fixture)
     session.commit()
     readiness = _service(evaluation_fixture).batch_readiness(evaluation_fixture["batch_id"])
     assert readiness["ready"] is True
-    assert readiness["manifest"]["characters"][0]["references"][0]["role"] == "identity_side"
+
+
+def test_face_reference_is_always_ordered_first_in_evaluation_baseline(evaluation_fixture) -> None:
+    """即使侧面图版本更早/ID更小，评测基准首位仍固定为正面 identity_face，防止镜像指标偏置。"""
+    session = evaluation_fixture["session"]
+    side_ref = evaluation_fixture["reference"]
+    side_ref.role = VisualAssetRole.IDENTITY_SIDE
+    side_ref.version = 1
+    ingested = ImageIngestService(session, get_object_store()).ingest(_image_bytes((200, 120, 40)))
+    face_ref = VisualAsset(
+        project_id=side_ref.project_id,
+        entity_type=VisualEntityType.CHARACTER,
+        character_id=side_ref.character_id,
+        role=VisualAssetRole.IDENTITY_FACE,
+        object_id=ingested.stored_object.id,
+        mime_type="image/png",
+        sha256=ingested.sha256,
+        version=2,
+        status=ApprovalStatus.APPROVED,
+        source=VisualAssetSource.UPLOAD,
+    )
+    session.add(face_ref)
+    session.commit()
+
+    readiness = _service(evaluation_fixture).batch_readiness(evaluation_fixture["batch_id"])
+    refs = readiness["reference_baseline"]["characters"][0]["references"]
+    assert [item["role"] for item in refs] == ["identity_face", "identity_side"]
+    assert refs[0]["asset_id"] == face_ref.id
+    assert readiness["manifest"]["characters"][0]["references"][0]["role"] == "identity_face"
 
 
 def test_advisory_evaluation_and_threshold_changes_do_not_invalidate_manual_selection(

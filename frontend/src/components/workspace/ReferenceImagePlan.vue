@@ -96,7 +96,8 @@ const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
       <div v-if="keyedOmitted.length" class="reference-notes">
         <h4>{{ t('referenceInputs.omitted') }}</h4>
         <p v-for="entry in keyedOmitted" :key="entry.key">
-          {{ entry.item.owner?.name || entry.item.owner?.key }} · {{ reason(entry.item) }}
+          {{ entry.item.owner?.name || entry.item.owner?.key
+          }}<template v-if="entry.item.role"> · {{ roleText(entry.item.role) }}</template> · {{ reason(entry.item) }}
         </p>
       </div>
       <div v-if="keyedFallbacks.length" class="reference-notes">

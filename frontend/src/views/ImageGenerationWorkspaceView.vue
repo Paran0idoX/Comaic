@@ -2653,7 +2653,7 @@ onBeforeUnmount(() => {
           />
           <el-button
             size="small"
-            text
+            plain
             class="generation-param-bar__swap"
             :icon="Switch"
             :disabled="generationRunning || !selectedWorkflowSupportsSize"
@@ -3801,7 +3801,7 @@ onBeforeUnmount(() => {
 }
 
 .context-select--task {
-  width: 210px;
+  width: 250px;
   max-width: 100%;
 }
 
@@ -3997,7 +3997,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: 260px;
+  width: 300px;
   max-width: 100%;
 }
 
@@ -4356,6 +4356,10 @@ onBeforeUnmount(() => {
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .page-result__empty {

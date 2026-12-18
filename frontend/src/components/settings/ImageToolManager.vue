@@ -25,7 +25,11 @@ import {
 } from '@/components/settings/settingsUi'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import ReferenceToolConfiguration from '@/components/workspace/ReferenceToolConfiguration.vue'
-import { parseComfyWorkflowGraph, type ComfyWorkflowNode } from '@/utils/comfyWorkflowParser'
+import {
+  parseComfyWorkflowGraph,
+  toolSupportsNegativePrompt,
+  type ComfyWorkflowNode,
+} from '@/utils/comfyWorkflowParser'
 
 // 设置页集中维护工具；参考图和漫画工作台只读取并选择已有配置。
 const emit = defineEmits<{
@@ -828,6 +832,15 @@ defineExpose({
               </el-tag>
               <el-tag type="primary" size="small" effect="plain" :disable-transitions="true">
                 {{ t(`imageSpecs.promptTypes.${workflow.prompt_type}`) }}
+              </el-tag>
+              <el-tag
+                v-if="!toolSupportsNegativePrompt(workflow)"
+                type="info"
+                size="small"
+                effect="plain"
+                :disable-transitions="true"
+              >
+                {{ t('negativePresets.runNegativeButton') }}: {{ t('imageGeneration.negativePrompt.statusUnsupported') }}
               </el-tag>
             </div>
             <p v-if="workflow.description" class="workflow-item__desc">{{ workflow.description }}</p>
