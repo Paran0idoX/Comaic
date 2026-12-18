@@ -71,6 +71,23 @@ class ImageGenerationToolPresetListResponse(BaseModel):
     items: list[ImageGenerationToolPresetResponse]
 
 
+class ComfyUICheckRequest(BaseModel):
+    """ComfyUI 连通性与节点校验请求体。"""
+
+    comfy_base_url: str | None = None
+    workflow_json: str | None = None
+
+
+class ComfyUICheckResponse(BaseModel):
+    """ComfyUI 连通性与节点校验响应体。"""
+
+    reachable: bool
+    base_url: str
+    checked_node_types: int = 0
+    missing_node_types: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class ComicImageResponse(BaseModel):
     """生成图片响应体。"""
 

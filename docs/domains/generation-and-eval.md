@@ -12,7 +12,7 @@
 - **ComfyUI 约束**：
   - 通过受限 binding 注入 `prompt.positive`（必填）、可选 `prompt.negative`、`render.seed` 与参考图条件；**禁止猜测节点，禁止任意表达式求值**。
   - 底模、LoRA、采样器、调度器保留在 workflow JSON 内，不进入 ImageSpec、项目配置或运行 manifest。
-  - ComfyUI 调用只允许出现在 Tool/Service 层，Agent 不得直接调用 ComfyUI。
+  - ComfyUI 调用只允许出现在 Tool/Service 层，Agent 不得直接调用 ComfyUI；`ComfyUIClient` 对本机回环地址（`127.0.0.1` / `localhost` / `::1`）自动关闭环境代理继承，并提供 `POST /api/image-generation/tools/check-comfyui` 连通性与工作流节点存在性预检接口。
 - **OpenAI Images 兼容 Provider 约束**：
   - 允许在工具配置内保存具体 `model`，但该值不得反向影响 ImageSpec 编译或项目数据模型。
   - 仅按配置的 multipart 原图数组或 JSON data URL 数组及编辑接口传输，**不按模型名称写条件分支**。

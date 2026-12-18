@@ -53,8 +53,9 @@
 
 - **职责分离**：`ShotPlanner` 在单次结构化调用中同时产出参考选图元数据（人物 `reference_view` / `reference_framing` / `depth_order` / `visible_prop_keys` / 可选 `region`、场景 `background_visible` / `visible_prop_keys` 与 `control_requirements`）以及目标 `prompt_type` 的 `positive_prompt`，**不挑选 `asset_id`，不增加逐图视觉 AI，不生成负向词**。可见物品 key 必须属于输入目录，不入镜的持有物不自动选图。
 - **用途回退顺序**（先匹配类别，再取最新确认版本）：
-  - 脸部：`[脸, 全身]`
-  - 半身镜头 & 全身/未知：`[全身, 脸]`（半身仅作镜头景别，不对应独立参考图用途）
+  - 脸部特写：`[脸, 全身]`（不附加全身辅助图，专注高清人脸）
+  - 半身/中景镜头：`[脸, 全身]` 作为主参考优先占前排槽位保护人脸一致性，同时在存在已确认全身图时将其作为辅助穿搭参考（`reference.selection.body_outfit_detail`，优先匹配本页造型）
+  - 全身/未知：`[全身, 脸]`（附带 `identity_face` 辅助细节图）
   - 侧面：`[侧面, 全身, 脸]`
   - 背面：`[背面, 全身, 侧面]`（不回退至正面脸部图，避免正面大头照条件污染背面视角）
 - **造型与场景隔离**：
