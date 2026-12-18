@@ -1,4 +1,4 @@
-"""分页脚本生成后台 Job 编排器：支持批量与单页生成、续跑、原子规划落库与人工编辑保护。"""
+"""Step 2 页面脚本并发写作与监督后台 Job 编排器：严格消费已确认规划，不触碰规划阶段。"""
 
 from __future__ import annotations
 
@@ -19,50 +19,39 @@ from backend.models.enums import (
     JobLane,
     JobStatus,
     PageScriptReviewStatus,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
 )
 from backend.repositories.comic_repository import ComicRepository
-import backend.services.script_service as script_service_module
-from backend.services.script_service import (
+import backend.services.script_writing_service as script_writing_module
+from backend.services.script_writing_service import (
     ScriptConcurrency,
-    ScriptService,
+    ScriptWritingService,
     SectionGenerationError,
     SectionSnapshot,
-    await_with_cancel,
 )
 
 
 logger = logging.getLogger(__name__)
 
 
-def _default_service_factory(session: Session) -> ScriptService:
-    return ScriptService(ComicRepository(session))
+def _default_service_factory(session: Session) -> ScriptWritingService:
+    return ScriptWritingService(ComicRepository(session))
 
 
-class ScriptGenerationHandler:
-    """编排 llm 通道上的脚本生成任务（批量与单页共用），严格使用短会话与租约校验。"""
+class ScriptWritingHandler:
+    """编排 llm 通道上的页面脚本并发写作与监督任务。"""
 
-    kind = JobKind.SCRIPT_GENERATION
+    kind = JobKind.SCRIPT_WRITING
     lane = JobLane.LLM
 
     def __init__(
         self,
         *,
-        service_factory: Callable[[Session], ScriptService] | None = None,
+        service_factory: Callable[[Session], ScriptWritingService] | None = None,
     ) -> None:
         self._service_factory = service_factory or _default_service_factory
 
     def on_start(self, session: Session, job: BackgroundJob) -> None:
-        service = self._service_factory(session)
-        existing = service.repository.get_script_task(job.target_id)
-        if existing is None or existing.status == ScriptGenerationTaskStatus.SUCCEEDED:
-            return
-        service.sync_task_status_from_job(
-            job.target_id,
-            status=ScriptGenerationTaskStatus.RUNNING,
-            commit=False,
-        )
+        del session, job
 
     def on_finish(
         self,
@@ -73,32 +62,32 @@ class ScriptGenerationHandler:
         error_code: str | None = None,
         error_params: dict[str, Any] | None = None,
     ) -> None:
-        del error_params
-        task_status = {
-            JobStatus.SUCCEEDED: ScriptGenerationTaskStatus.SUCCEEDED,
-            JobStatus.FAILED: ScriptGenerationTaskStatus.FAILED,
-            JobStatus.SUSPENDED: ScriptGenerationTaskStatus.SUSPENDED,
-        }[status]
+        del error_code, error_params
         service = self._service_factory(session)
-        service.sync_task_status_from_job(
+        service.reconcile_in_flight(
             job.target_id,
-            status=task_status,
-            error_code=error_code if status != JobStatus.SUCCEEDED else None,
-            reset_reviewing_pages=True,
-            reset_generating_sections=(status == JobStatus.FAILED),
+            reset_writing_sections=(status != JobStatus.SUCCEEDED),
             commit=False,
         )
 
     def reconcile_interrupted(self, session: Session, job: BackgroundJob) -> None:
         service = self._service_factory(session)
-        service.reconcile_interrupted_generation(job.target_id, commit=False)
+        service.reconcile_in_flight(
+            job.target_id,
+            reset_writing_sections=True,
+            commit=False,
+        )
 
     async def run(self, ctx: JobContext) -> JobRunOutcome:
-        task_id = int(ctx.params.get("task_id", ctx.target_id))
+        script_id = int(ctx.params.get("script_id", ctx.target_id))
         llm_config_id = ctx.params.get("llm_config_id")
-        section_max_concurrency = max(1, min(20, int(ctx.params.get("section_max_concurrency", 3))))
+        section_max_concurrency = max(
+            1, min(20, int(ctx.params.get("section_max_concurrency", 3)))
+        )
         user_requirement = str(ctx.params.get("user_requirement") or "")
-        is_continue = bool(ctx.params.get("is_continue", False))
+        section_ids = ctx.params.get("section_ids")
+        page_nos = ctx.params.get("page_nos")
+        overwrite_passed = bool(ctx.params.get("overwrite_passed", False))
 
         project_id = ctx.project_id
         expected_total = 0
@@ -106,7 +95,7 @@ class ScriptGenerationHandler:
 
         def _progress_fields() -> dict[str, Any]:
             return {
-                "task_id": task_id,
+                "script_id": script_id,
                 "project_id": project_id,
                 "completed": len(passed_page_ids),
                 "failed": 0,
@@ -115,7 +104,7 @@ class ScriptGenerationHandler:
 
         def _result_summary() -> dict[str, Any]:
             return {
-                "task_id": task_id,
+                "script_id": script_id,
                 "project_id": project_id,
                 "progress": {
                     "completed": len(passed_page_ids),
@@ -126,115 +115,38 @@ class ScriptGenerationHandler:
 
         try:
             context = await ctx.db(
-                lambda session: self._service_factory(session).load_generation_context(
-                    task_id,
+                lambda session: self._service_factory(session).load_writing_context(
+                    script_id,
                     llm_config_id=llm_config_id,
                     params=ctx.params,
                 )
             )
             project_id = int(context["project_id"])
-            outline_version_id = int(context["outline_version_id"])
-            outline_content = str(context["outline_content"])
-            outline_characters = list(context["outline_characters"])
-            scene_catalog = list(context["scene_catalog"])
-            mode = context["mode"]
             total_pages = int(context["total_pages"])
-            target_page_no = context["target_page_no"]
-            expected_total = 1 if mode == ScriptGenerationMode.SINGLE else total_pages
+            outline_content = str(context["outline_content"])
+            project_characters = list(context["project_characters"])
             passed_page_ids = set(context["passed_page_ids"])
-            persisted_section_payloads = list(context["persisted_sections"])
             rules_snapshot = context["rules_snapshot"]
             llm_config = context["llm_config"]
             jev_config = context["jev_config"]
             output_language = context["output_language"]
-
-            if context["status"] == ScriptGenerationTaskStatus.SUCCEEDED:
-                return JobRunOutcome(status=JobStatus.SUCCEEDED, result=_result_summary())
+            expected_total = total_pages
 
             ctx.raise_if_cancelled()
 
-            await ctx.progress(
-                {
-                    **_progress_fields(),
-                    "kind": "phase",
-                    "code": "script.continue.started" if is_continue else "script.planning.started",
-                }
-            )
-
-            # 无已落库分段时，在内存完成规划校验并单事务原子落库，绝不留下半截分段。
-            if not persisted_section_payloads:
-                normalized_sections = await self._run_planning(
-                    ctx=ctx,
-                    mode=mode,
-                    total_pages=total_pages,
-                    target_page_no=target_page_no,
-                    outline_content=outline_content,
-                    outline_characters=outline_characters,
-                    scene_catalog=scene_catalog,
-                    user_requirement=user_requirement,
-                    llm_config=llm_config,
-                    output_language=output_language,
-                    progress_fields=_progress_fields,
-                )
-                if normalized_sections is None:
-                    return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
-                ctx.raise_if_cancelled()
-                persisted_section_payloads = await self._persist_section_plan(
-                    ctx=ctx,
-                    task_id=task_id,
-                    outline_version_id=outline_version_id,
-                    normalized_sections=normalized_sections,
-                )
-
-            ctx.raise_if_cancelled()
-            drafts_payload = await ctx.db_if_lease_active(
-                lambda session: self._service_factory(session)
-                ._ensure_task_visual_settings_drafts(task_id)
-                .event_payload()
-            )
-            await ctx.progress(
-                {
-                    **_progress_fields(),
-                    "kind": "section_plan",
-                    "sections": persisted_section_payloads,
-                }
-            )
-            section_payloads_by_id: dict[int, dict[str, Any]] = {}
-            for section_payload in persisted_section_payloads:
-                section_payloads_by_id[int(section_payload["id"])] = section_payload
-                await ctx.progress(
-                    {
-                        **_progress_fields(),
-                        "kind": "section",
-                        "section": section_payload,
-                    }
-                )
-            await ctx.progress(
-                {
-                    **_progress_fields(),
-                    "kind": "phase",
-                    "code": "script.visual_settings.drafts_ready",
-                    **drafts_payload,
-                }
-            )
-            await ctx.progress(
-                {
-                    **_progress_fields(),
-                    "kind": "phase",
-                    "code": "script.planning.locked",
-                }
-            )
-
-            ctx.raise_if_cancelled()
             works, prep_events, passed_page_ids = await self._prepare_section_works(
                 ctx=ctx,
-                task_id=task_id,
-                outline_version_id=outline_version_id,
+                script_id=script_id,
+                section_ids=section_ids,
+                page_nos=page_nos,
+                overwrite_passed=overwrite_passed,
             )
+            section_payloads_by_id: dict[int, dict[str, Any]] = {}
             for prep_event in prep_events:
                 if prep_event["kind"] == "section":
-                    section_payloads_by_id[int(prep_event["section"]["id"])] = prep_event["section"]
+                    section_payloads_by_id[int(prep_event["section"]["id"])] = prep_event[
+                        "section"
+                    ]
                 await ctx.progress({**_progress_fields(), **prep_event})
 
             if not works:
@@ -258,12 +170,12 @@ class ScriptGenerationHandler:
             def _build_agents():
                 return [
                     (
-                        script_service_module.PageScriptWriterAgent(
+                        script_writing_module.PageScriptWriterAgent(
                             llm_config=llm_config,
                             rules_snapshot=rules_snapshot,
                             output_language=output_language,
                         ),
-                        script_service_module.ScriptSupervisorAgent(
+                        script_writing_module.ScriptSupervisorAgent(
                             llm_config=llm_config if rules_snapshot.enabled else None,
                             jev_config=jev_config,
                             rules_snapshot=rules_snapshot,
@@ -281,14 +193,14 @@ class ScriptGenerationHandler:
             event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             workers = [
                 asyncio.create_task(
-                    ScriptService.run_section_generation_worker(
+                    ScriptWritingService.run_section_writing_worker(
                         worker_no=worker_no,
                         work=work,
                         event_queue=event_queue,
                         cancel_token=ctx.cancel_token,
                         outline=outline_content,
                         total_pages=total_pages,
-                        outline_characters=outline_characters,
+                        project_characters=project_characters,
                         user_requirement=user_requirement,
                         writer_agent=writer_agent,
                         supervisor_agent=supervisor_agent,
@@ -308,8 +220,9 @@ class ScriptGenerationHandler:
             try:
                 while completed_workers < len(workers):
                     if ctx.is_cancelled:
-                        return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
+                        return JobRunOutcome(
+                            status=JobStatus.SUSPENDED, result=_result_summary()
+                        )
                     get_task = asyncio.create_task(event_queue.get())
                     done, _ = await asyncio.wait(
                         {get_task, cancel_watcher},
@@ -321,7 +234,9 @@ class ScriptGenerationHandler:
                             with suppress(asyncio.CancelledError):
                                 await get_task
                         get_task = None
-                        return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
+                        return JobRunOutcome(
+                            status=JobStatus.SUSPENDED, result=_result_summary()
+                        )
 
                     message = get_task.result()
                     get_task = None
@@ -330,14 +245,23 @@ class ScriptGenerationHandler:
                     if message_type == "worker_done":
                         completed_workers += 1
                         continue
-
                     if message_type == "suspended":
-                        return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
+                        return JobRunOutcome(
+                            status=JobStatus.SUSPENDED, result=_result_summary()
+                        )
                     if message_type == "worker_error":
                         exc = message["error"]
                         if isinstance(exc, JobCancelledError) or ctx.is_cancelled:
-                            return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
+                            return JobRunOutcome(
+                                status=JobStatus.SUSPENDED, result=_result_summary()
+                            )
+                        error = (
+                            AppError(
+                                code=exc.code, status_code=422, debug_message=str(exc)
+                            )
+                            if isinstance(exc, SectionGenerationError)
+                            else app_error_from_exception(exc)
+                        )
                         failed_section = message.get("section")
                         if isinstance(failed_section, SectionSnapshot):
                             failed_page_nos = (
@@ -345,14 +269,16 @@ class ScriptGenerationHandler:
                                 if isinstance(exc, SectionGenerationError)
                                 else None
                             )
-                            section_payload, failed_page_payloads = await self._mark_section_failed(
-                                ctx=ctx,
-                                project_id=project_id,
-                                section_id=failed_section.id,
-                                error_message=str(exc),
-                                failed_page_nos=failed_page_nos,
+                            sec_payload, failed_page_payloads = (
+                                await self._mark_section_failed(
+                                    ctx=ctx,
+                                    section_id=failed_section.id,
+                                    error_code=error.code,
+                                    error_message=str(exc),
+                                    failed_page_nos=failed_page_nos,
+                                )
                             )
-                            section_payloads_by_id[failed_section.id] = section_payload
+                            section_payloads_by_id[failed_section.id] = sec_payload
                             for page_payload in failed_page_payloads:
                                 passed_page_ids.discard(int(page_payload["id"]))
                                 await ctx.progress(
@@ -369,25 +295,9 @@ class ScriptGenerationHandler:
                                 {
                                     **_progress_fields(),
                                     "kind": "section",
-                                    "section": section_payload,
+                                    "section": sec_payload,
                                 }
                             )
-                        error = (
-                            AppError(
-                                code=exc.code,
-                                status_code=422,
-                                debug_message=str(exc),
-                            )
-                            if isinstance(exc, SectionGenerationError)
-                            else app_error_from_exception(exc)
-                        )
-                        logger.warning(
-                            "Script generation worker failed job_id=%s task_id=%s code=%s: %s",
-                            ctx.job_id,
-                            task_id,
-                            error.code,
-                            exc,
-                        )
                         return JobRunOutcome(
                             status=JobStatus.FAILED,
                             error_code=error.code,
@@ -431,10 +341,8 @@ class ScriptGenerationHandler:
                         page_payload = message["page_payload"]
                         saved_payload = await self._persist_generated_page(
                             ctx=ctx,
-                            project_id=project_id,
-                            task_id=task_id,
+                            script_id=script_id,
                             section_id=section.id,
-                            outline_version_id=outline_version_id,
                             page_payload=page_payload,
                         )
                         passed_page_ids.discard(int(saved_payload["id"]))
@@ -445,7 +353,9 @@ class ScriptGenerationHandler:
                             {
                                 **_progress_fields(),
                                 "kind": "page",
-                                "action": "updated" if message.get("is_revision") else "created",
+                                "action": (
+                                    "updated" if message.get("is_revision") else "created"
+                                ),
                                 "page": saved_payload,
                                 "page_no": saved_payload["page_no"],
                                 "revision_note": page_payload.get("revision_note", ""),
@@ -467,7 +377,7 @@ class ScriptGenerationHandler:
                         review = message["review"]
                         updated_payload = await self._persist_page_review(
                             ctx=ctx,
-                            section_id=section.id,
+                            script_id=script_id,
                             review=review,
                             rules_snapshot=rules_snapshot,
                         )
@@ -499,7 +409,7 @@ class ScriptGenerationHandler:
                         section = message["section"]
                         completed_section, section_pages = await self._complete_section(
                             ctx=ctx,
-                            task_id=task_id,
+                            script_id=script_id,
                             section_id=section.id,
                         )
                         section_payloads_by_id[section.id] = completed_section
@@ -525,7 +435,7 @@ class ScriptGenerationHandler:
                         section = message["section"]
                         saved_by_no = saved_pages_by_section.get(section.id, {})
                         section_saved_pages = [
-                            saved_by_no[page_no] for page_no in sorted(saved_by_no)
+                            saved_by_no[pno] for pno in sorted(saved_by_no)
                         ]
                         section_payload = section_payloads_by_id.get(
                             section.id, section.to_agent_payload()
@@ -555,16 +465,14 @@ class ScriptGenerationHandler:
 
             if ctx.is_cancelled:
                 return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
             return JobRunOutcome(status=JobStatus.SUCCEEDED, result=_result_summary())
-
         except JobCancelledError:
             return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-        except Exception as exc:  # noqa: BLE001 - 统一转换为稳定 error_code 落库
+        except Exception as exc:  # noqa: BLE001
             logger.exception(
-                "Script generation job failed job_id=%s task_id=%s",
+                "Script writing job failed job_id=%s script_id=%s",
                 ctx.job_id,
-                task_id,
+                script_id,
             )
             error = app_error_from_exception(exc)
             return JobRunOutcome(
@@ -574,123 +482,26 @@ class ScriptGenerationHandler:
                 result=_result_summary(),
             )
 
-    async def _run_planning(
-        self,
-        *,
-        ctx: JobContext,
-        mode: ScriptGenerationMode,
-        total_pages: int,
-        target_page_no: int | None,
-        outline_content: str,
-        outline_characters: list[dict],
-        scene_catalog: list[dict],
-        user_requirement: str,
-        llm_config: Any,
-        output_language: Any,
-        progress_fields: Callable[[], dict[str, Any]],
-    ) -> list[dict] | None:
-        planning_agent = await asyncio.to_thread(
-            script_service_module.ScriptPlanningAgent,
-            llm_config=llm_config,
-            output_language=output_language,
-        )
-        planning_feedback = ""
-        for attempt in range(1, 4):
-            if ctx.is_cancelled:
-                return None
-            if attempt > 1:
-                await ctx.progress(
-                    {
-                        **progress_fields(),
-                        "kind": "phase",
-                        "code": "script.planning.retry",
-                        "attempt": attempt,
-                    }
-                )
-            plan_kwargs: dict[str, Any] = {
-                "outline": outline_content,
-                "total_pages": total_pages,
-                "outline_characters": outline_characters,
-                "user_requirement": user_requirement,
-                "feedback": planning_feedback,
-                "scene_catalog": scene_catalog,
-            }
-            if mode == ScriptGenerationMode.SINGLE:
-                plan_kwargs["target_page_no"] = target_page_no
-            cancelled, raw_sections = await await_with_cancel(
-                ctx.cancel_token,
-                planning_agent.generate_section_plan(**plan_kwargs),
-            )
-            if cancelled:
-                return None
-            try:
-                if mode == ScriptGenerationMode.SINGLE:
-                    normalized_sections = ScriptService._normalize_single_page_section_plan(
-                        sections=raw_sections,
-                        page_no=int(target_page_no or 0),
-                    )
-                else:
-                    normalized_sections = ScriptService._normalize_section_plan(
-                        sections=raw_sections,
-                        total_pages=total_pages,
-                    )
-                ScriptService.validate_neutral_scene_plan_with_catalog(
-                    normalized_sections,
-                    scene_catalog=scene_catalog,
-                    require_page_plan=True,
-                )
-                return normalized_sections
-            except ValueError as exc:
-                planning_feedback = str(exc)
-                if attempt >= 3:
-                    raise ValueError(f"分段计划连续 3 次校验失败：{planning_feedback}") from exc
-        raise ValueError("分段计划生成失败。")
-
-    async def _persist_section_plan(
-        self,
-        *,
-        ctx: JobContext,
-        task_id: int,
-        outline_version_id: int,
-        normalized_sections: list[dict],
-    ) -> list[dict[str, Any]]:
-        def _write(session: Session) -> list[dict[str, Any]]:
-            service = self._service_factory(session)
-            payloads = service.persist_section_plan_payloads(
-                task_id=task_id,
-                outline_version_id=outline_version_id,
-                normalized_sections=normalized_sections,
-                commit=False,
-            )
-            if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
-            ):
-                raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
-            session.commit()
-            return payloads
-
-        return await ctx.db_if_lease_active(_write)
-
     async def _prepare_section_works(
         self,
         *,
         ctx: JobContext,
-        task_id: int,
-        outline_version_id: int,
+        script_id: int,
+        section_ids: list[int] | None,
+        page_nos: list[int] | None,
+        overwrite_passed: bool,
     ):
         def _write(session: Session):
             service = self._service_factory(session)
-            result = service.prepare_section_generation_works(
-                task_id,
-                outline_version_id=outline_version_id,
+            result = service.prepare_section_writing_works(
+                script_id,
+                section_ids=section_ids,
+                page_nos=page_nos,
+                overwrite_passed=overwrite_passed,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()
@@ -702,27 +513,21 @@ class ScriptGenerationHandler:
         self,
         *,
         ctx: JobContext,
-        project_id: int,
-        task_id: int,
+        script_id: int,
         section_id: int,
-        outline_version_id: int,
         page_payload: dict[str, Any],
     ) -> dict[str, Any]:
         def _write(session: Session) -> dict[str, Any]:
             service = self._service_factory(session)
             saved = service.persist_generated_page(
-                project_id=project_id,
-                task_id=task_id,
+                script_id=script_id,
                 section_id=section_id,
-                outline_version_id=outline_version_id,
                 page_payload=page_payload,
                 script_review_status=PageScriptReviewStatus.REVIEWING,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()
@@ -731,23 +536,15 @@ class ScriptGenerationHandler:
         return await ctx.db_if_lease_active(_write)
 
     async def _mark_pages_reviewing(
-        self,
-        *,
-        ctx: JobContext,
-        section_id: int,
-        page_nos: list[int],
+        self, *, ctx: JobContext, section_id: int, page_nos: list[int]
     ) -> list[dict[str, Any]]:
         def _write(session: Session) -> list[dict[str, Any]]:
             service = self._service_factory(session)
             updated = service.mark_pages_reviewing_in_section(
-                section_id=section_id,
-                page_nos=page_nos,
-                commit=False,
+                section_id=section_id, page_nos=page_nos, commit=False
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()
@@ -759,22 +556,20 @@ class ScriptGenerationHandler:
         self,
         *,
         ctx: JobContext,
-        section_id: int,
+        script_id: int,
         review: dict[str, Any],
         rules_snapshot: Any | None = None,
     ) -> dict[str, Any]:
         def _write(session: Session) -> dict[str, Any]:
             service = self._service_factory(session)
             updated = service.persist_page_review_outcome(
-                section_id=section_id,
+                script_id=script_id,
                 review=review,
                 rules_snapshot=rules_snapshot,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()
@@ -783,23 +578,15 @@ class ScriptGenerationHandler:
         return await ctx.db_if_lease_active(_write)
 
     async def _complete_section(
-        self,
-        *,
-        ctx: JobContext,
-        task_id: int,
-        section_id: int,
+        self, *, ctx: JobContext, script_id: int, section_id: int
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         def _write(session: Session) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             service = self._service_factory(session)
             result = service.complete_section_after_review(
-                task_id=task_id,
-                section_id=section_id,
-                commit=False,
+                script_id=script_id, section_id=section_id, commit=False
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()
@@ -811,24 +598,22 @@ class ScriptGenerationHandler:
         self,
         *,
         ctx: JobContext,
-        project_id: int,
         section_id: int,
+        error_code: str,
         error_message: str,
         failed_page_nos: list[int] | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         def _write(session: Session) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             service = self._service_factory(session)
             result = service.mark_section_failed(
-                project_id=project_id,
                 section_id=section_id,
+                error_code=error_code,
                 error_message=error_message,
                 failed_page_nos=failed_page_nos,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()

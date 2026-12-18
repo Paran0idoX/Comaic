@@ -26,12 +26,10 @@ from backend.jobs.repository import JobRepository
 from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import (
     ComicProject,
-    ConversationSession,
     ImageGenerationToolPreset,
     LLMConfig,
-    OutlineCharacter,
-    OutlineVersion,
-    ReferenceVisualProfile,
+    ProjectCharacter,
+    ReferencePromptCache,
 )
 from backend.models.enums import (
     ImageGenerationProvider,
@@ -41,11 +39,9 @@ from backend.models.enums import (
     JobStatus,
     JobTargetType,
     LLMProvider,
-    OutlineVersionStatus,
-    SessionPurpose,
 )
 from backend.models.time import utc_now
-from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.services.references.profiles import ReferencePromptCacheService
 from backend.tests.test_reference_generation_service import reference_fixture  # noqa: F401
 from backend.tests.test_reference_image_service import _selection, catalog_fixture  # noqa: F401
 
@@ -207,26 +203,26 @@ def test_reference_prompt_batch_handler_bounded_concurrency_and_isolated_item_er
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        started.append(item.entity_id)
+        started.append(item.character_id)
         try:
-            await asyncio.sleep(0.05 if item.entity_id == 1 else 0.015)
-            if item.entity_id == 2:
+            await asyncio.sleep(0.05 if item.character_id == 1 else 0.015)
+            if item.character_id == 2:
                 raise AppError("reference.owner_invalid", status_code=422)
             return {
                 "entity_type": item.entity_type.value,
-                "entity_id": item.entity_id,
-                "reference_subject_id": item.reference_subject_id,
+                "character_id": item.character_id,
+                "scene_id": item.scene_id,
+                "prop_id": item.prop_id,
                 "outfit_variant_id": item.outfit_variant_id,
-                "subject_name": f"Char {item.entity_id}",
+                "subject_name": f"Char {item.character_id}",
                 "tool_preset_id": item.tool_preset_id,
                 "prompt_type": "natural_language",
                 "selected_roles": [role.value for role in item.roles],
                 "source_asset_ids": [],
-                "prompts": {"identity_face": {"positive": f"Char {item.entity_id}.", "negative": ""}},
+                "prompts": {"identity_face": f"Char {item.character_id}."},
                 "canvas_asset_id": None,
                 "warnings": [],
                 "sizes": {},
-                "visual_profiles": [],
             }
         finally:
             active -= 1
@@ -246,7 +242,7 @@ def test_reference_prompt_batch_handler_bounded_concurrency_and_isolated_item_er
         items = [
             {
                 "entity_type": "character",
-                "entity_id": index + 1,
+                "character_id": index + 1,
                 "tool_preset_id": 1,
                 "roles": ["identity_face"],
             }
@@ -316,7 +312,7 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
         if not state_events:
             state_events["char1_active"] = asyncio.Event()
             state_events["char2_seen"] = asyncio.Event()
-        owner_id = int(item.entity_id)
+        owner_id = int(item.character_id)
         active_by_owner[owner_id] = active_by_owner.get(owner_id, 0) + 1
         if active_by_owner[owner_id] > 1:
             overlaps.append(owner_id)
@@ -334,10 +330,9 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
                 await asyncio.sleep(0.005)
             return {
                 "entity_type": "character",
-                "entity_id": owner_id,
+                "character_id": owner_id,
                 "outfit_variant_id": item.outfit_variant_id,
                 "prompts": {},
-                "visual_profiles": [],
             }
         finally:
             active_by_owner[owner_id] -= 1
@@ -354,14 +349,14 @@ def test_multi_outfit_batch_serializes_shared_owner_without_starving_other_owner
     )
     runtime.start()
     try:
-        base = {"entity_type": "character", "entity_id": 1, "tool_preset_id": 1}
+        base = {"entity_type": "character", "character_id": 1, "tool_preset_id": 1}
         items = [
             {**base, "roles": ["identity_face"]},
             *[
                 {**base, "outfit_variant_id": index + 1, "roles": ["identity_full_body", "identity_back"]}
                 for index in range(6)
             ],
-            {**base, "entity_id": 2, "roles": ["identity_face"]},
+            {**base, "character_id": 2, "roles": ["identity_face"]},
         ]
         with factory() as session:
             job = JobRepository(session).create_job(
@@ -398,44 +393,25 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         project = ComicProject(title="暂停与失租围栏")
         session.add(project)
         session.flush()
-        conv = ConversationSession(
+        character = ProjectCharacter(
             project_id=project.id,
-            thread_id="prompt-batch-cancel-thread",
-            purpose=SessionPurpose.OUTLINE,
-        )
-        session.add(conv)
-        session.flush()
-        outline = OutlineVersion(
-            project_id=project.id,
-            session_id=conv.id,
-            version_no=1,
-            content="雾港侦探故事",
-            status=OutlineVersionStatus.ACTIVE,
-            confirmed_at=utc_now(),
-        )
-        session.add(outline)
-        session.flush()
-        character = OutlineCharacter(
-            outline_version_id=outline.id,
             character_key="lin",
             name="林",
             role="主角",
             background="调查员",
             appearance="短黑发，琥珀色眼睛，高瘦",
-            negative_constraints="不要圆框眼镜",
             default_hairstyle="利落短发",
             default_clothing="深蓝长风衣",
             default_accessories="黄铜怀表",
             default_color_palette="深蓝、暖灰",
         )
-        second_character = OutlineCharacter(
-            outline_version_id=outline.id,
+        second_character = ProjectCharacter(
+            project_id=project.id,
             character_key="chen",
             name="陈",
             role="配角",
             background="记者",
             appearance="棕色卷发，浅灰眼睛",
-            negative_constraints="",
             default_hairstyle="齐肩卷发",
             default_clothing="卡其夹克",
             default_accessories="笔记本",
@@ -471,15 +447,15 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         second_character_id = second_character.id
         tool_id = tool.id
 
-    # 1) 协作暂停：在提取期间发出 suspend_job，Job 立即转 suspended 且不落库。
+    # 1) 协作暂停：在生成期间发出 suspend_job，Job 立即转 suspended 且不落库。
     entered = Event()
 
-    async def slow_extract(missing, cached, *, llm_config=None, system_prompt=None, agent_factory=None, output_language=None):
+    async def slow_generate(plan, *, llm_config=None, agent_factory=None):
         entered.set()
         await asyncio.get_running_loop().create_future()
         raise AssertionError("Should have been cancelled before resuming")
 
-    monkeypatch.setattr(ReferenceVisualProfileService, "extract_profiles", staticmethod(slow_extract))
+    monkeypatch.setattr(ReferencePromptCacheService, "generate_prompts", staticmethod(slow_generate))
 
     registry = JobRegistry()
     registry.register(ReferencePromptBatchHandler())
@@ -494,13 +470,13 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         items = [
             {
                 "entity_type": "character",
-                "entity_id": character_id,
+                "character_id": character_id,
                 "tool_preset_id": tool_id,
                 "roles": ["identity_face"],
             },
             {
                 "entity_type": "character",
-                "entity_id": second_character_id,
+                "character_id": second_character_id,
                 "tool_preset_id": tool_id,
                 "roles": ["identity_face"],
             },
@@ -525,13 +501,18 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
         finished, _ = _wait_for_terminal_job(factory, job_id)
         assert finished.status == JobStatus.SUSPENDED
         with factory() as session:
-            assert session.scalars(select(ReferenceVisualProfile)).all() == []
+            assert session.scalars(select(ReferencePromptCache)).all() == []
 
-        # 2) 失租围栏：模拟提取完成前租约被其他实例抢占/失效，finalize 必须拒绝写库。
-        from backend.tests.reference_visual_fakes import FakeVisualAgent
+        # 2) 失租围栏：模拟生成完成前租约被其他实例抢占/失效，finalize 必须拒绝写库。
+        from backend.tests.reference_visual_fakes import FakeReferencePromptAgent
 
-        async def lease_losing_extract(missing, cached, *, llm_config=None, system_prompt=None, agent_factory=None, output_language=None):
-            result = await FakeVisualAgent().extract(missing, cached)
+        async def lease_losing_generate(plan, *, llm_config=None, agent_factory=None):
+            result = await FakeReferencePromptAgent().generate(
+                entity_type=plan["entity_type"],
+                source_fields=plan["source_fields"],
+                prompt_type=plan["prompt_type"],
+                output_language=plan["output_language"],
+            )
             with factory() as other:
                 running = other.scalar(
                     select(BackgroundJob)
@@ -546,9 +527,9 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
             return result
 
         monkeypatch.setattr(
-            ReferenceVisualProfileService,
-            "extract_profiles",
-            staticmethod(lease_losing_extract),
+            ReferencePromptCacheService,
+            "generate_prompts",
+            staticmethod(lease_losing_generate),
         )
         with factory() as session:
             fenced_job = JobRepository(session).create_job(
@@ -562,12 +543,12 @@ def test_reference_prompt_batch_cooperative_cancel_and_lease_fencing(
             fenced_job_id = fenced_job.id
         runtime.wake_lane(JobLane.LLM)
 
-        # 等待 worker 因失租退出并确认数据库未写入任何 ReferenceVisualProfile。
+        # 等待 worker 因失租退出并确认数据库未写入任何 ReferencePromptCache。
         fenced_finished, _ = _wait_for_terminal_job(factory, fenced_job_id)
         assert fenced_finished.status == JobStatus.SUSPENDED
         time.sleep(0.1)
         with factory() as session:
-            assert session.scalars(select(ReferenceVisualProfile)).all() == []
+            assert session.scalars(select(ReferencePromptCache)).all() == []
     finally:
         runtime.stop()
         engine.dispose()

@@ -67,7 +67,7 @@ npm run lint            # oxlint + eslint
 npm run build           # 类型检查 + Vite 生产构建
 ```
 
-离线工作台 UX 联调（不读真实 SQLite、不调真实模型或 ComfyUI；内置 `/api/jobs/*`、`/api/objects/*`、全部 8 类后台 Job 与可重放 SSE 及大纲交互流模拟，可附加 `--job-delay 0.5` 观察流式进度）：
+离线工作台 UX 联调（不读真实 SQLite、不调真实模型或 ComfyUI；内置 `/api/jobs/*`、`/api/objects/*`、全部 9 类后台 Job 与可重放 SSE 及大纲交互流模拟，可附加 `--job-delay 0.5` 观察流式进度）：
 
 ```bash
 # 从仓库根目录启动纯内存 Mock API
@@ -81,7 +81,7 @@ python -B frontend/tests/mock_workspace_api.py --port 8000
 
 | 脚本 (`frontend/tests/e2e/`) | 覆盖范围 |
 | --- | --- |
-| `simplicity.cjs` | 生图准备、禁止未准备/过期出图、三类 Prompt、保存并应用/仅存草稿、冻结快照续跑、工具校验、旁路评测与人工采用 |
+| `simplicity.cjs` | 生图准备、禁止未准备/过期出图、按需单轨 Prompt 编译、保存并应用/仅存草稿、冻结快照续跑、工具校验、旁路评测与人工采用 |
 | `jev.cjs` | Jev 设置、可配置脚本审查规则、只读试审（概率/用量/证据路径/依据不足）、批量混合复审、角色卡片与提示词语言切换 |
 | `workspace-layout.cjs` | 全工作台及主要弹窗在 1440/1280/390 宽度的溢出、滚动与英文界面布局 |
 | `reference-quick-picker.cjs` | 参考图快速选图、多造型批量生成、同用途互斥退回草稿、键盘操作与手机短视口 |

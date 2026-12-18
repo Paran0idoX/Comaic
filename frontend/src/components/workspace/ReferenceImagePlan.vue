@@ -70,7 +70,6 @@ const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
             :preview-src-list="[source(entry.item)]"
             preview-teleported
             fit="contain"
-            lazy
           >
             <template #error>
               <span>{{ t('referenceInputs.file_unavailable') }}</span>

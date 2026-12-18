@@ -1,3 +1,7 @@
+"""ImageSpec 编译、单页规格人工微调与预设管理数据访问层。"""
+
+from __future__ import annotations
+
 from copy import deepcopy
 from typing import Any
 
@@ -6,74 +10,102 @@ from sqlalchemy.orm import Session, selectinload
 
 from backend.models.comic import (
     ComicPage,
+    ComicScript,
     ImagePromptPreset,
     ImageSpec,
     ImageSpecCompilation,
     LLMConfig,
     OutfitVariant,
     PageShotPlan,
-    ReferenceSubject,
-    ScriptCharacter,
-    ScriptGenerationTask,
-    ScriptScene,
+    ProjectProp,
+    ProjectScene,
     ScriptSection,
+    ScriptSectionCharacter,
     VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
+    ComicPageStatus,
     CompilationStatus,
     ImagePromptPresetKind,
     ImagePromptType,
+    ImageSpecSource,
 )
 
 
 class ImageSpecRepository:
-    """视觉状态与 ImageSpec 数据访问层；编译历史采用只追加方式保存。"""
+    """视觉状态与 ImageSpec 数据访问层；支持追加编译历史与单页人工编辑。"""
 
     def __init__(self, session: Session):
         self.session = session
 
-    def get_script_task(self, task_id: int) -> ScriptGenerationTask | None:
+    def get_script(self, script_id: int) -> ComicScript | None:
         return self.session.scalar(
-            select(ScriptGenerationTask)
-            .where(ScriptGenerationTask.id == task_id)
+            select(ComicScript)
+            .where(ComicScript.id == script_id)
             .options(
-                selectinload(ScriptGenerationTask.outline_version),
-                selectinload(ScriptGenerationTask.sections),
-                selectinload(ScriptGenerationTask.scenes).selectinload(
-                    ScriptScene.selected_visual_version
+                selectinload(ComicScript.outline_version),
+                selectinload(ComicScript.sections).selectinload(ScriptSection.scenes),
+            )
+        )
+
+    def get_page(self, page_id: int) -> ComicPage | None:
+        return self.session.scalar(
+            select(ComicPage)
+            .where(ComicPage.id == page_id)
+            .options(
+                selectinload(ComicPage.section),
+                selectinload(ComicPage.planned_scene),
+                selectinload(ComicPage.bound_scene),
+                selectinload(ComicPage.visual_characters).selectinload(
+                    ScriptSectionCharacter.character
+                ),
+                selectinload(ComicPage.visual_characters).selectinload(
+                    ScriptSectionCharacter.outfit_variant
                 ),
             )
         )
 
-    def list_task_pages(self, task_id: int) -> list[ComicPage]:
+    def list_script_pages(self, script_id: int) -> list[ComicPage]:
         statement = (
             select(ComicPage)
-            .join(ScriptSection, ComicPage.section_id == ScriptSection.id)
-            .where(ScriptSection.task_id == task_id)
+            .where(ComicPage.script_id == script_id)
             .options(
                 selectinload(ComicPage.section),
-                selectinload(ComicPage.script_scene).selectinload(
-                    ScriptScene.selected_visual_version
+                selectinload(ComicPage.planned_scene),
+                selectinload(ComicPage.bound_scene),
+                selectinload(ComicPage.visual_characters).selectinload(
+                    ScriptSectionCharacter.character
                 ),
                 selectinload(ComicPage.visual_characters).selectinload(
-                    ScriptCharacter.outline_character
-                ),
-                selectinload(ComicPage.visual_characters).selectinload(
-                    ScriptCharacter.outfit_variant
+                    ScriptSectionCharacter.outfit_variant
                 ),
             )
             .order_by(ComicPage.page_no)
         )
         return list(self.session.scalars(statement).unique())
 
-    def list_task_scenes(self, task_id: int) -> list[ScriptScene]:
+    def list_project_scenes(self, project_id: int) -> list[ProjectScene]:
         return list(
             self.session.scalars(
-                select(ScriptScene)
-                .where(ScriptScene.task_id == task_id)
-                .options(selectinload(ScriptScene.selected_visual_version))
-                .order_by(ScriptScene.scene_key)
+                select(ProjectScene)
+                .where(
+                    ProjectScene.project_id == project_id,
+                    ProjectScene.status != ApprovalStatus.DELETED,
+                )
+                .order_by(ProjectScene.scene_key, ProjectScene.id)
+            )
+        )
+
+    def list_project_props(self, project_id: int) -> list[ProjectProp]:
+        return list(
+            self.session.scalars(
+                select(ProjectProp)
+                .where(
+                    ProjectProp.project_id == project_id,
+                    ProjectProp.status != ApprovalStatus.DELETED,
+                )
+                .order_by(ProjectProp.prop_key, ProjectProp.id)
             )
         )
 
@@ -83,17 +115,19 @@ class ImageSpecRepository:
         *,
         approved_only: bool = True,
     ) -> list[VisualAsset]:
-        statement = select(VisualAsset).where(VisualAsset.project_id == project_id).options(
-            selectinload(VisualAsset.stored_object)
+        statement = (
+            select(VisualAsset)
+            .where(VisualAsset.project_id == project_id)
+            .options(
+                selectinload(VisualAsset.stored_object),
+                selectinload(VisualAsset.character),
+                selectinload(VisualAsset.scene),
+                selectinload(VisualAsset.prop),
+            )
         )
         if approved_only:
             statement = statement.where(VisualAsset.status == ApprovalStatus.APPROVED)
         return list(self.session.scalars(statement.order_by(VisualAsset.id)))
-
-    def list_project_reference_subjects(self, project_id: int) -> list[ReferenceSubject]:
-        """只读项目场景/物品目录，供镜头规划限制可见物品 Key。"""
-        statement = select(ReferenceSubject).where(ReferenceSubject.project_id == project_id)
-        return list(self.session.scalars(statement.order_by(ReferenceSubject.entity_type, ReferenceSubject.key, ReferenceSubject.id)))
 
     def list_project_outfits(
         self,
@@ -197,7 +231,10 @@ class ImageSpecRepository:
     ) -> ImagePromptPreset | None:
         return self.session.scalar(
             select(ImagePromptPreset)
-            .where(ImagePromptPreset.kind == kind, ImagePromptPreset.is_default.is_(True))
+            .where(
+                ImagePromptPreset.kind == kind,
+                ImagePromptPreset.is_default.is_(True),
+            )
             .order_by(ImagePromptPreset.updated_at.desc())
             .limit(1)
         )
@@ -210,11 +247,15 @@ class ImageSpecRepository:
             .limit(1)
         )
 
-    # Shot plans and specs ---------------------------------------------
+    # ------------------------------------------------------------------
+    # Shot plans & ImageSpecs
+    # ------------------------------------------------------------------
+
     def add_shot_plan(
         self,
         *,
         page_id: int,
+        prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         context: dict[str, Any],
         context_hash: str,
         planner_preset_id: int | None,
@@ -226,6 +267,7 @@ class ImageSpecRepository:
     ) -> PageShotPlan:
         item = PageShotPlan(
             page_id=page_id,
+            prompt_type=prompt_type,
             context=deepcopy(context),
             context_hash=context_hash,
             planner_preset_id=planner_preset_id,
@@ -249,16 +291,15 @@ class ImageSpecRepository:
         shot_plan_id: int,
         context_hash: str,
         prompt_type: ImagePromptType,
-        negative_prompt_preset_id: int | None,
         spec: dict[str, Any],
         positive_prompt: str,
-        negative_prompt: str,
         required_capabilities: list[str],
         warnings: list[Any],
         source_hash: str,
         spec_hash: str,
         compiler_key: str,
         compiler_version: str,
+        source: ImageSpecSource = ImageSpecSource.COMPILED,
         commit: bool = True,
     ) -> ImageSpec:
         item = ImageSpec(
@@ -266,10 +307,9 @@ class ImageSpecRepository:
             shot_plan_id=shot_plan_id,
             context_hash=context_hash,
             prompt_type=prompt_type,
-            negative_prompt_preset_id=negative_prompt_preset_id,
+            source=source,
             spec=deepcopy(spec),
             positive_prompt=positive_prompt,
-            negative_prompt=negative_prompt,
             required_capabilities=deepcopy(required_capabilities),
             warnings=deepcopy(warnings),
             source_hash=source_hash,
@@ -285,16 +325,15 @@ class ImageSpecRepository:
             self.session.flush()
         return item
 
-    def mark_pages_spec_ready(self, page_ids: list[int], *, commit: bool = True) -> None:
-        """三种规格全部落库后再推进页面状态，避免半成品被生成链路读取。"""
-
-        from backend.models.enums import ComicPageStatus
-
+    def mark_pages_spec_ready(
+        self, page_ids: list[int], *, commit: bool = True
+    ) -> None:
         for page_id in page_ids:
             page = self.session.get(ComicPage, page_id)
             if page is None:
                 raise ValueError(f"ComicPage not found: {page_id}")
-            page.status = ComicPageStatus.SPEC_READY
+            if page.status in {ComicPageStatus.PLANNED, ComicPageStatus.SCRIPT_READY}:
+                page.status = ComicPageStatus.SPEC_READY
         if commit:
             self.session.commit()
         else:
@@ -303,14 +342,13 @@ class ImageSpecRepository:
     def list_latest_specs(
         self,
         *,
-        task_id: int,
+        script_id: int,
         prompt_type: ImagePromptType | None = None,
     ) -> list[ImageSpec]:
         statement = (
             select(ImageSpec)
             .join(ComicPage, ImageSpec.page_id == ComicPage.id)
-            .join(ScriptSection, ComicPage.section_id == ScriptSection.id)
-            .where(ScriptSection.task_id == task_id)
+            .where(ComicPage.script_id == script_id)
             .options(selectinload(ImageSpec.shot_plan))
             .order_by(ImageSpec.page_id, ImageSpec.prompt_type, ImageSpec.id.desc())
         )
@@ -319,18 +357,66 @@ class ImageSpecRepository:
         rows = list(self.session.scalars(statement))
         latest: dict[tuple[int, ImagePromptType], ImageSpec] = {}
         for item in rows:
-            key = (item.page_id, item.prompt_type)
-            latest.setdefault(key, item)
+            latest.setdefault((item.page_id, item.prompt_type), item)
         return list(latest.values())
 
-    # ImageSpec batch compilation ------------------------------------
-    def get_image_spec_compilation(self, compilation_id: int) -> ImageSpecCompilation | None:
+    def get_latest_compiled_spec(
+        self,
+        *,
+        page_id: int,
+        prompt_type: ImagePromptType,
+    ) -> ImageSpec | None:
+        """读取同页同类型最近一条自动编译规格，用于手工微调后一键恢复默认。"""
+
+        return self.session.scalar(
+            select(ImageSpec)
+            .where(
+                ImageSpec.page_id == page_id,
+                ImageSpec.prompt_type == prompt_type,
+                ImageSpec.source == ImageSpecSource.COMPILED,
+            )
+            .options(selectinload(ImageSpec.shot_plan))
+            .order_by(ImageSpec.id.desc())
+            .limit(1)
+        )
+
+    def get_image_spec(self, spec_id: int) -> ImageSpec | None:
+        return self.session.scalar(
+            select(ImageSpec)
+            .where(ImageSpec.id == spec_id)
+            .options(
+                selectinload(ImageSpec.shot_plan),
+                selectinload(ImageSpec.page).selectinload(ComicPage.bound_scene),
+                selectinload(ImageSpec.page).selectinload(ComicPage.planned_scene),
+            )
+        )
+
+    def get_asset(self, asset_id: int) -> VisualAsset | None:
+        return self.session.scalar(
+            select(VisualAsset)
+            .where(VisualAsset.id == asset_id)
+            .options(
+                selectinload(VisualAsset.stored_object),
+                selectinload(VisualAsset.character),
+                selectinload(VisualAsset.scene),
+                selectinload(VisualAsset.prop),
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # ImageSpec batch compilation
+    # ------------------------------------------------------------------
+
+    def get_image_spec_compilation(
+        self, compilation_id: int
+    ) -> ImageSpecCompilation | None:
         return self.session.get(ImageSpecCompilation, compilation_id)
 
     def create_image_spec_compilation(
         self,
         *,
-        task_id: int,
+        script_id: int,
+        prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         source_hash: str,
         total_pages: int,
         total_specs: int,
@@ -340,7 +426,8 @@ class ImageSpecRepository:
         commit: bool = True,
     ) -> ImageSpecCompilation:
         item = ImageSpecCompilation(
-            script_task_id=task_id,
+            script_id=script_id,
+            prompt_type=prompt_type,
             source_hash=source_hash,
             status=status,
             total_pages=total_pages,
@@ -362,18 +449,16 @@ class ImageSpecRepository:
         *,
         page_id: int,
         context_hash: str,
+        prompt_type: ImagePromptType | None = None,
     ) -> list[PageShotPlan]:
-        """跨编译批次按本页输入 Hash 复用仍有效的镜头计划。"""
-
+        statement = select(PageShotPlan).where(
+            PageShotPlan.page_id == page_id,
+            PageShotPlan.context_hash == context_hash,
+        )
+        if prompt_type is not None:
+            statement = statement.where(PageShotPlan.prompt_type == prompt_type)
         return list(
-            self.session.scalars(
-                select(PageShotPlan)
-                .where(
-                    PageShotPlan.page_id == page_id,
-                    PageShotPlan.context_hash == context_hash,
-                )
-                .order_by(PageShotPlan.id.desc())
-            )
+            self.session.scalars(statement.order_by(PageShotPlan.id.desc()))
         )
 
     def update_image_spec_compilation_progress(
@@ -404,8 +489,6 @@ class ImageSpecRepository:
         failed_pages: list[dict[str, Any]] | None = None,
         commit: bool = True,
     ) -> ImageSpecCompilation | None:
-        """由后台 Job 生命周期钩子同步编译状态，仅写错误码不落库文案。"""
-
         item = self.session.get(ImageSpecCompilation, compilation_id)
         if item is None:
             return None
@@ -435,59 +518,15 @@ class ImageSpecRepository:
             self.session.flush()
         return item
 
-    def complete_image_spec_compilation(
-        self,
-        item: ImageSpecCompilation,
-        *,
-        commit: bool = True,
-    ) -> None:
-        item.status = CompilationStatus.SUCCEEDED
-        item.completed_pages = item.total_pages
-        item.completed_specs = item.total_specs
-        item.failed_pages = []
-        item.error_code = None
-        item.error_message = None
-        if commit:
-            self.session.commit()
-        else:
-            self.session.flush()
-
-    def fail_image_spec_compilation(
-        self,
-        item: ImageSpecCompilation,
-        *,
-        completed_pages: int,
-        completed_specs: int,
-        failed_pages: list[dict[str, Any]],
-        error_code: str,
-        error_message: str | None = None,
-        commit: bool = True,
-    ) -> None:
-        item.status = CompilationStatus.FAILED
-        item.completed_pages = completed_pages
-        item.completed_specs = completed_specs
-        item.failed_pages = deepcopy(failed_pages)
-        item.error_code = error_code
-        item.error_message = error_message
-        if commit:
-            self.session.commit()
-        else:
-            self.session.flush()
-
-    def list_image_spec_compilations(self, task_id: int) -> list[ImageSpecCompilation]:
+    def list_image_spec_compilations(
+        self, script_id: int
+    ) -> list[ImageSpecCompilation]:
         return list(
             self.session.scalars(
                 select(ImageSpecCompilation)
-                .where(ImageSpecCompilation.script_task_id == task_id)
+                .where(ImageSpecCompilation.script_id == script_id)
                 .order_by(ImageSpecCompilation.id.desc())
             )
-        )
-
-    def get_image_spec(self, spec_id: int) -> ImageSpec | None:
-        return self.session.scalar(
-            select(ImageSpec)
-            .where(ImageSpec.id == spec_id)
-            .options(selectinload(ImageSpec.shot_plan))
         )
 
     def ensure_default_prompt_preset(

@@ -1,13 +1,14 @@
 import type { BackgroundJob, JobKind, JobProgressEventData } from '@/api/jobs'
 
 export type ActivityKind =
-  | 'script'
+  | 'characterExtraction'
+  | 'scriptPlan'
+  | 'scriptWrite'
   | 'imageSpec'
   | 'referenceImage'
   | 'referencePromptBatch'
   | 'imageGeneration'
   | 'consistencyEvaluation'
-  | 'outlineSnapshot'
 
 export type ActivityStatus = 'pending' | 'running' | 'suspended' | 'failed' | 'succeeded'
 
@@ -20,12 +21,12 @@ export type WorkspaceActivity = {
   route: string
   projectId: number | null
   jobId?: number
-  sessionId?: number
-  scriptTaskId?: number
+  scriptId?: number
   batchId?: number
   characterId?: number
+  sceneId?: number
+  propId?: number
   referenceTaskId?: number
-  referenceSubjectId?: number
   entityType?: 'character' | 'scene' | 'prop'
   compilationId?: number
   evaluationTaskId?: number
@@ -43,17 +44,17 @@ export const positiveId = (value: unknown): number | null => {
 
 const locatorFields = {
   projectId: 'project_id',
-  sessionId: 'session_id',
-  scriptTaskId: 'script_task_id',
+  scriptId: 'script_id',
   batchId: 'batch_id',
   characterId: 'character_id',
+  sceneId: 'scene_id',
+  propId: 'prop_id',
   referenceTaskId: 'reference_task_id',
-  referenceSubjectId: 'reference_subject_id',
   compilationId: 'compilation_id',
   evaluationTaskId: 'evaluation_task_id',
 } as const
 
-/** 旧记录可能已把定位信息写入 route；先读取显式信息，再合并结构化字段。 */
+/** 先读取结构化定位字段，再回退解析 route 查询参数。 */
 export const activityLocator = (activity: WorkspaceActivity) => {
   const query = new URL(activity.route, 'http://workspace.local').searchParams
   return Object.fromEntries(
@@ -67,43 +68,49 @@ export const activityLocator = (activity: WorkspaceActivity) => {
 export const hasExactActivityLocation = (activity: WorkspaceActivity): boolean => {
   const ids = activityLocator(activity)
   if (!ids.projectId) return false
-  if (activity.kind === 'script') return ids.scriptTaskId !== null
+  if (activity.kind === 'characterExtraction') return true
+  if (activity.kind === 'scriptPlan' || activity.kind === 'scriptWrite') return ids.scriptId !== null
   if (activity.kind === 'referenceImage') return !!ids.referenceTaskId
   if (activity.kind === 'referencePromptBatch') return true
-  if (activity.kind === 'outlineSnapshot') return true
-  if (activity.kind === 'imageSpec') return !!ids.scriptTaskId && !!ids.compilationId
-  if (activity.kind === 'imageGeneration') return !!ids.scriptTaskId && !!ids.batchId
-  return !!ids.scriptTaskId && !!ids.batchId && !!ids.evaluationTaskId
+  if (activity.kind === 'imageSpec') return !!ids.scriptId && !!ids.compilationId
+  if (activity.kind === 'imageGeneration') return !!ids.scriptId && !!ids.batchId
+  return !!ids.scriptId && !!ids.batchId && !!ids.evaluationTaskId
 }
 
-/** 精确记录恢复对象；旧记录只打开所属项目的任务列表，不猜测第一项。 */
+/** 根据活动定位生成精确的目标工作台路由。 */
 export const activityRoute = (activity: WorkspaceActivity): string => {
   const ids = activityLocator(activity)
   const pathByKind: Record<ActivityKind, string> = {
-    script: '/scripts',
+    characterExtraction: '/outline',
+    scriptPlan: '/scripts',
+    scriptWrite: '/scripts',
     imageSpec: '/image-specs',
     referenceImage: '/visual-settings',
     referencePromptBatch: '/visual-settings',
     imageGeneration: '/image-generation',
     consistencyEvaluation: '/image-generation',
-    outlineSnapshot: '/outline',
   }
   const params = new URLSearchParams()
   if (ids.projectId) params.set('project_id', String(ids.projectId))
   const original = new URL(activity.route, 'http://workspace.local')
   const defaultTab =
-    activity.kind === 'referenceImage' || activity.kind === 'referencePromptBatch'
-      ? 'references'
-      : activity.kind === 'consistencyEvaluation'
-        ? 'consistency'
-        : null
+    activity.kind === 'characterExtraction'
+      ? 'characters'
+      : activity.kind === 'scriptPlan'
+        ? 'plan'
+        : activity.kind === 'scriptWrite'
+          ? 'write'
+          : activity.kind === 'referenceImage' || activity.kind === 'referencePromptBatch'
+            ? 'references'
+            : activity.kind === 'consistencyEvaluation'
+              ? 'consistency'
+              : null
   const tab = original.searchParams.get('tab') ?? defaultTab
   if (tab) params.set('tab', tab)
   if (activity.kind === 'referenceImage') params.set('reference_task_kind', 'referenceImage')
   if (hasExactActivityLocation(activity)) {
     if (activity.entityType) params.set('entity_type', activity.entityType)
     for (const [field, key] of Object.entries(locatorFields)) {
-      if (field === 'sessionId' && activity.kind !== 'outlineSnapshot') continue
       const id = ids[field as keyof typeof locatorFields]
       if (id) params.set(key, String(id))
     }
@@ -125,7 +132,6 @@ export const normalizeActivityStatus = (status: string): ActivityStatus => {
   ) {
     return status
   }
-  // 未知状态不应误报任务已完成。
   return 'pending'
 }
 
@@ -150,33 +156,49 @@ export const taskProgressPercent = (progress: Record<string, unknown> | null | u
 }
 
 export const activityKindForJobKind = (kind: JobKind): ActivityKind | null => {
+  if (kind === 'character_extraction') return 'characterExtraction'
+  if (kind === 'script_planning') return 'scriptPlan'
+  if (kind === 'script_writing' || kind === 'script_review') return 'scriptWrite'
+  if (kind === 'image_spec_compile') return 'imageSpec'
+  if (kind === 'image_generation') return 'imageGeneration'
   if (kind === 'reference_generation') return 'referenceImage'
   if (kind === 'reference_prompt_batch') return 'referencePromptBatch'
   if (kind === 'consistency_evaluation') return 'consistencyEvaluation'
-  if (kind === 'script_generation' || kind === 'script_review') return 'script'
-  if (kind === 'image_spec_compile') return 'imageSpec'
-  if (kind === 'image_generation') return 'imageGeneration'
-  if (kind === 'outline_snapshot') return 'outlineSnapshot'
   return null
 }
 
 export const activityIdForJob = (job: Pick<BackgroundJob, 'kind' | 'target_id'>): string | null => {
+  if (job.kind === 'character_extraction') return `character-extraction-${job.target_id}`
+  if (job.kind === 'script_planning') return `script-plan-${job.target_id}`
+  if (job.kind === 'script_writing' || job.kind === 'script_review') return `script-write-${job.target_id}`
+  if (job.kind === 'image_spec_compile') return `image-spec-${job.target_id}`
+  if (job.kind === 'image_generation') return `image-generation-${job.target_id}`
   if (job.kind === 'reference_generation') return `reference-image-${job.target_id}`
   if (job.kind === 'reference_prompt_batch') return `reference-prompt-batch-${job.target_id}`
   if (job.kind === 'consistency_evaluation') return `consistency-${job.target_id}`
-  if (job.kind === 'script_generation' || job.kind === 'script_review') return `script-${job.target_id}`
-  if (job.kind === 'image_spec_compile') return `image-spec-${job.target_id}`
-  if (job.kind === 'image_generation') return `image-generation-${job.target_id}`
-  if (job.kind === 'outline_snapshot') return `outline-snapshot-${job.target_id}`
   return null
 }
 
 export const defaultRouteForJob = (
   job: Pick<BackgroundJob, 'kind' | 'project_id' | 'target_id'>,
-  scriptTaskId?: number | null,
+  scriptId?: number | null,
 ): string => {
   const params = new URLSearchParams()
   if (job.project_id !== null) params.set('project_id', String(job.project_id))
+  if (job.kind === 'character_extraction') {
+    params.set('tab', 'characters')
+    return `/outline?${params}`
+  }
+  if (job.kind === 'script_planning') {
+    params.set('script_id', String(job.target_id))
+    params.set('tab', 'plan')
+    return `/scripts?${params}`
+  }
+  if (job.kind === 'script_writing' || job.kind === 'script_review') {
+    params.set('script_id', String(job.target_id))
+    params.set('tab', 'write')
+    return `/scripts?${params}`
+  }
   if (job.kind === 'reference_generation') {
     params.set('reference_task_id', String(job.target_id))
     params.set('reference_task_kind', 'referenceImage')
@@ -187,30 +209,22 @@ export const defaultRouteForJob = (
     params.set('tab', 'references')
     return `/visual-settings?${params}`
   }
-  if (job.kind === 'outline_snapshot') {
-    params.set('session_id', String(job.target_id))
-    return `/outline?${params}`
-  }
   if (job.kind === 'consistency_evaluation') {
-    if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
+    if (scriptId) params.set('script_id', String(scriptId))
     params.set('evaluation_task_id', String(job.target_id))
     params.set('tab', 'consistency')
     return `/image-generation?${params}`
   }
   if (job.kind === 'image_generation') {
-    if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
+    if (scriptId) params.set('script_id', String(scriptId))
     params.set('batch_id', String(job.target_id))
     params.set('tab', 'results')
     return `/image-generation?${params}`
   }
-  if (job.kind === 'image_spec_compile') {
-    if (scriptTaskId) params.set('script_task_id', String(scriptTaskId))
-    params.set('compilation_id', String(job.target_id))
-    params.set('tab', 'results')
-    return `/image-specs?${params}`
-  }
-  params.set('script_task_id', String(job.target_id))
-  return `/scripts?${params}`
+  if (scriptId) params.set('script_id', String(scriptId))
+  params.set('compilation_id', String(job.target_id))
+  params.set('tab', 'results')
+  return `/image-specs?${params}`
 }
 
 const IMAGE_GENERATION_RECOVERY_GUARD_CODES = [
@@ -232,20 +246,19 @@ export const deriveActivityFromJob = (
   const jobUpdatedMs = Date.parse(job.updated_at)
   const existingUpdatedMs = existing ? Date.parse(existing.updatedAt) : Number.NaN
   const jobIsActive = job.status === 'queued' || job.status === 'running'
-  const existingIsActive = existing !== undefined && (existing.status === 'pending' || existing.status === 'running')
+  const existingIsActive =
+    existing !== undefined && (existing.status === 'pending' || existing.status === 'running')
   const isRecoveryGuardFailure =
     job.kind === 'image_generation' &&
     job.status === 'failed' &&
     typeof job.error_code === 'string' &&
     IMAGE_GENERATION_RECOVERY_GUARD_CODES.includes(job.error_code)
-  // 漫画续跑命中恢复保护时，批次本身保留原可续跑态（通常为 suspended），不得把任务中心伪装成失败。
   const jobStatus: ActivityStatus = isRecoveryGuardFailure
     ? existing && !existingIsActive
       ? existing.status
       : 'suspended'
     : normalizeActivityStatus(job.status)
   const sameJob = existing?.jobId !== undefined && existing.jobId === job.id
-  // 后台 Job 已进入终态时，不得被同任务或客户端时钟偏移导致的旧活跃快照回退为 running/pending。
   const existingIsNewer =
     !jobIsActive &&
     !sameJob &&
@@ -264,15 +277,13 @@ export const deriveActivityFromJob = (
         : progressFromJob ?? existing?.progress ?? null
   const resolvedUpdatedAt = existingIsNewer ? existing.updatedAt : job.updated_at
 
-  const progressScriptTaskId =
-    kind === 'imageSpec'
-      ? positiveId(lastProgress?.task_id)
-      : kind === 'imageGeneration' || kind === 'consistencyEvaluation'
-        ? positiveId(lastProgress?.script_task_id)
-        : null
-  const resolvedScriptTaskId =
-    existing?.scriptTaskId ??
-    (kind === 'script' ? job.target_id : progressScriptTaskId ?? undefined)
+  const progressScriptId =
+    kind === 'imageSpec' || kind === 'imageGeneration' || kind === 'consistencyEvaluation'
+      ? positiveId(lastProgress?.script_id)
+      : null
+  const resolvedScriptId =
+    existing?.scriptId ??
+    (kind === 'scriptPlan' || kind === 'scriptWrite' ? job.target_id : progressScriptId ?? undefined)
 
   return {
     id: existing?.id ?? canonicalId,
@@ -280,28 +291,20 @@ export const deriveActivityFromJob = (
     label: existing?.label || `#${job.target_id}`,
     status: resolvedStatus,
     progress: resolvedProgress,
-    route: existing?.route || defaultRouteForJob(job, resolvedScriptTaskId ?? null),
+    route: existing?.route || defaultRouteForJob(job, resolvedScriptId ?? null),
     projectId: existing?.projectId ?? job.project_id,
     jobId: job.id,
-    sessionId:
-      existing?.sessionId ??
-      (kind === 'outlineSnapshot' ? job.target_id : undefined),
-    scriptTaskId: resolvedScriptTaskId,
-    batchId:
-      existing?.batchId ??
-      (kind === 'imageGeneration' ? job.target_id : undefined),
+    scriptId: resolvedScriptId,
+    batchId: existing?.batchId ?? (kind === 'imageGeneration' ? job.target_id : undefined),
     characterId: existing?.characterId,
+    sceneId: existing?.sceneId,
+    propId: existing?.propId,
     referenceTaskId:
-      existing?.referenceTaskId ??
-      (kind === 'referenceImage' ? job.target_id : undefined),
-    referenceSubjectId: existing?.referenceSubjectId,
+      existing?.referenceTaskId ?? (kind === 'referenceImage' ? job.target_id : undefined),
     entityType: existing?.entityType,
-    compilationId:
-      existing?.compilationId ??
-      (kind === 'imageSpec' ? job.target_id : undefined),
+    compilationId: existing?.compilationId ?? (kind === 'imageSpec' ? job.target_id : undefined),
     evaluationTaskId:
-      existing?.evaluationTaskId ??
-      (kind === 'consistencyEvaluation' ? job.target_id : undefined),
+      existing?.evaluationTaskId ?? (kind === 'consistencyEvaluation' ? job.target_id : undefined),
     updatedAt: resolvedUpdatedAt,
     refreshFailed: existing?.refreshFailed,
   }

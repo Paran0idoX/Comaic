@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field
 from backend.models.enums import ScriptReviewDecision
 from backend.models.script_review_rules import ScriptReviewEvidence
 from backend.models.scene_conditions import SceneConditions
@@ -14,7 +14,6 @@ class ScriptSceneItem(BaseModel):
     reference_subject_key: str | None = Field(default=None, description="复用输入目录的准确 key；新地点返回 null。")
     environment_details: str = Field(description="建筑、空间布局、材质和固定陈设，不包含剧情环境条件或临时物件状态。")
     color_palette: str = Field(description="建筑、材质、固定陈设的固有颜色，不描述光照色调。")
-    negative_constraints: str = Field(description="仅限制地点建筑、布局等固定身份；不把编写范围说明写成禁止人物、剧情物品、天气或光照的画面禁令。没有固定禁止项时为空。")
 
 
 class ScriptCharacterItem(BaseModel):
@@ -32,10 +31,10 @@ class ScriptCharacterItem(BaseModel):
     current_accessories: str = Field(
         description="当前分段的基础配件版本；手持/收起等位置状态写 temporary_changes。"
     )
-    current_state: str = Field(description="当前分段内的身体状态、伤痕、疲惫程度等。")
-    emotion: str = Field(description="当前分段的主要情绪状态。")
-    temporary_changes: str = Field(description="只在当前分段出现的临时变化；没有则写“无”。")
-    negative_constraints: str = Field(description="当前分段禁止改变或禁止出现的元素。")
+    temporary_changes: str = Field(
+        default="",
+        description="只在当前分段出现的临时状态、主要情绪与外观变化；没有则留空或按输出语言写“无”或“None”。",
+    )
 
 
 class SectionPagePlanItem(BaseModel):
@@ -67,23 +66,32 @@ class StoryPacingResponse(BaseModel):
 
 
 class PageScriptItem(BaseModel):
-    """单页字段结构；画面语义由本次启用的规则列表决定。"""
+    """单页字段结构；正文收束为 4 个核心字段，语义要求由本次启用的规则列表决定。"""
 
     section_no: int = Field(description="当前页面所属分段编号。", gt=0)
     page_no: int = Field(description="整部漫画中的全局绝对页码。", gt=0)
     scene_key: str = Field(description="本页绑定的中心化场景 key，必须能在 scenes 中找到。")
-    scene_conditions: SceneConditions | None = Field(default=None, description="本页实际时段、天气、光照、氛围；新脚本必须填写对象，未指定项为空字符串。")
+    scene_conditions: SceneConditions | None = Field(
+        default=None,
+        description="本页实际时段、天气、光照、氛围；新脚本必须填写对象，未指定项为空字符串。",
+    )
     character_keys: list[str] = Field(
         default_factory=list,
         description="本页出现的中心化角色 key 列表，必须能在 characters 中找到。",
     )
-    summary: str = Field(description="本页画面与剧情内容；语义要求按启用规则。")
-    characters: str = Field(description="本页人物、身份、表情和身体状态；语义要求按启用规则。")
-    clothing: str = Field(description="本页服装、发型、配件、辨识特征和局部状态；语义要求按启用规则。")
-    scene: str = Field(description="本页地点、环境和物件状态；语义要求按启用规则。")
-    composition: str = Field(description="本页构图、视角、景别、光线和空间关系；语义要求按启用规则。")
-    character_action: str = Field(description="本页人物动作、姿态、交互、接触点和动势；语义要求按启用规则。")
-    dialogue: str = Field(description="本页对白或旁白；无文字时写“无”。语义要求按启用规则。")
+    visual_description: str = Field(
+        description="本页这一瞬间的核心画面：可见人物、姿态动作、表情视线及与环境/道具的交互。"
+    )
+    composition: str = Field(
+        description="整页构图、景别、视角机位、前景中景背景层次与视觉焦点。"
+    )
+    temporary_state: str = Field(
+        default="",
+        description="仅记录偏离人物或场景固定设定的本页临时可见变化（如湿衣、伤痕、破损、门窗开合、临时物件状态）；无变化时为空字符串。",
+    )
+    dialogue: str = Field(
+        description="本页对白或旁白；无文字时按输出语言写“无”或“None”。"
+    )
     is_revision: bool = Field(default=False, description="是否为监督意见后的修订脚本。")
     revision_note: str = Field(default="", description="修订脚本对应的监督校正意见。")
 
@@ -114,7 +122,7 @@ class ScriptSupervisorResponse(BaseModel):
 
 
 class ScriptRuleAssessment(BaseModel):
-    """生产与试审共用三类语义结果；兼容 passed 不参与模型判定。"""
+    """生产与试审共用三类语义结果（pass / blocked / uncertain）。"""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     rule_id: str
@@ -122,12 +130,6 @@ class ScriptRuleAssessment(BaseModel):
     reason: str = Field(min_length=1, max_length=300, description="简短最终说明，遵循本次输出语言协议，仅依据当前规则和事实。")
     evidence: list[ScriptReviewEvidence] = Field(default_factory=list, description="blocked 必须引用可验证原文，至少一项来自当前待审页；其它结论可为空。")
     revision_suggestions: list[str] = Field(default_factory=list, description="blocked 时给出最小修订；pass/uncertain 时必须为空。")
-
-    @computed_field
-    @property
-    def passed(self) -> bool:
-        """旧客户端布尔字段表示未发现明确违规，不把依据不足伪装成确认满足。"""
-        return self.decision != ScriptReviewDecision.BLOCKED
 
 
 class ScriptAssessmentPage(BaseModel):
@@ -143,12 +145,5 @@ class ScriptSupervisorAssessmentResponse(BaseModel):
     reviews: list[ScriptAssessmentPage]
 
 
-# 历史导入名继续可用，试审和生产使用同一逐项模型。
-ScriptTrialRuleResult = ScriptRuleAssessment
-
-
 class ScriptTrialReviewItem(ScriptReviewItem):
-    rule_results: list[ScriptTrialRuleResult]
-
-
-ScriptSupervisorTrialResponse = ScriptSupervisorAssessmentResponse
+    rule_results: list[ScriptRuleAssessment]

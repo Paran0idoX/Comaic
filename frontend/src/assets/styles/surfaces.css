@@ -7,7 +7,14 @@
 html {
   background: var(--c-canvas);
   color: var(--c-ink-primary);
-  scroll-padding-top: calc(var(--topbar-height) + 16px);
+  scroll-padding-top: calc(var(--topbar-height) + 60px);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
 }
 
 body {
@@ -46,19 +53,40 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
+  html,
+  body {
+    scroll-behavior: auto;
+  }
+
+  /* 仅收敛位移、切页与装饰性脉冲动效，保留加载与进度指示器的状态反馈。 */
+  .skip-link,
+  .workspace-route-enter-active,
+  .workspace-route-leave-active,
+  .topbar-title-enter-active,
+  .topbar-title-leave-active,
+  .settings-panel-enter-active,
+  .settings-panel-leave-active,
+  .sidebar-nav__active-indicator,
+  .settings-anchor-target {
+    transition: none !important;
+  }
+
+  .workspace-route-enter-from,
+  .workspace-route-leave-to,
+  .topbar-title-enter-from,
+  .topbar-title-leave-to {
+    transform: none !important;
+  }
+
+  .job-status-badge__dot,
+  .topbar-tasks__dot,
+  .el-skeleton.is-animated .el-skeleton__item {
+    animation: none !important;
   }
 }
 
-/* 纸面卡片（.panel 为过渡期别名，确保未改造工作台即时去除彩雾与大蓝影） */
-.sheet,
-.panel {
+/* 纸面卡片 */
+.sheet {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
@@ -124,10 +152,10 @@ a {
   line-height: 1.6;
 }
 
-/* 键盘无障碍跳至主内容链接 */
+/* 键盘无障碍跳至主内容链接（通过 transform 离屏，避免触发 layout 重排） */
 .skip-link {
   position: fixed;
-  top: -100px;
+  top: 12px;
   left: 16px;
   z-index: 2000;
   padding: 8px 14px;
@@ -137,11 +165,13 @@ a {
   font-size: 13px;
   font-weight: 600;
   box-shadow: var(--shadow-overlay);
-  transition: top 120ms ease;
+  transform: translateY(calc(-100% - 48px));
+  transition: transform 120ms ease;
 }
 
-.skip-link:focus {
-  top: 12px;
+.skip-link:focus,
+.skip-link:focus-visible {
+  transform: translateY(0);
   outline: 2px solid var(--c-ink-primary);
   outline-offset: 2px;
 }

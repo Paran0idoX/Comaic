@@ -1,4 +1,4 @@
-"""统一参考图目录、视觉摘要、Prompt 预览与参考图生成任务 API Schema。"""
+"""统一参考图目录、正向 Prompt 预览与参考图生成任务 API Schema。"""
 
 from __future__ import annotations
 
@@ -21,17 +21,11 @@ from backend.models.enums import (
     VisualEntityType,
 )
 from backend.models.reference_selection import reference_selection_slots
-from backend.models.reference_visual import ReferenceProfileRef, ReferenceProfileResponse
-
-
-class ReferencePromptPair(BaseModel):
-    positive: str
-    negative: str = ""
 
 
 class ReferenceCharacterResponse(BaseModel):
     id: int
-    outline_version_id: int
+    project_id: int
     character_key: str
     name: str
     visual_type: CharacterVisualType
@@ -41,41 +35,12 @@ class ReferenceCharacterListResponse(BaseModel):
     items: list[ReferenceCharacterResponse]
 
 
-class ReferenceSubjectCreate(BaseModel):
-    entity_type: VisualEntityType
-    name: str = Field(min_length=1, max_length=255)
-    description: str = ""
-    negative_constraints: str = ""
-    key: str | None = Field(default=None, max_length=120)
-
-
-class ReferenceSubjectUpdate(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    description: str = ""
-    negative_constraints: str = ""
-
-
-class ReferenceSubjectResponse(ReferenceSubjectCreate):
-    id: int
-    project_id: int
-    key: str
-    created_at: datetime
-    updated_at: datetime
-
-
-class ReferenceSubjectListResponse(BaseModel):
-    items: list[ReferenceSubjectResponse]
-
-
-class AssignReferenceSubjectRequest(BaseModel):
-    reference_subject_id: int | None = Field(default=None, gt=0)
-
-
 class ReferencePromptPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     entity_type: VisualEntityType
-    entity_id: int | None = Field(default=None, gt=0)
-    reference_subject_id: int | None = Field(default=None, gt=0)
+    character_id: int | None = Field(default=None, gt=0)
+    scene_id: int | None = Field(default=None, gt=0)
+    prop_id: int | None = Field(default=None, gt=0)
     outfit_variant_id: int | None = Field(default=None, gt=0)
     tool_preset_id: int = Field(gt=0)
     roles: list[VisualAssetRole] = Field(min_length=1)
@@ -83,13 +48,28 @@ class ReferencePromptPreviewRequest(BaseModel):
     source_asset_ids: list[int] = Field(default_factory=list)
     canvas_asset_id: int | None = Field(default=None, gt=0)
     sizes: dict[str, dict[str, StrictInt]] = Field(default_factory=dict)
-    refresh_visual_profiles: bool = False
+    refresh_prompts: bool = False
     output_language: AIOutputLanguage | None = None
 
     @model_validator(mode="after")
     def validate_selection(self):
-        if len(set(self.roles)) != len(self.roles) or any(value <= 0 for value in self.source_asset_ids):
-            raise ValueError("Reference roles must be distinct and source ids positive.")
+        owners = [self.character_id, self.scene_id, self.prop_id]
+        if sum(value is not None for value in owners) != 1:
+            raise ValueError(
+                "Exactly one of character_id, scene_id, or prop_id is required."
+            )
+        if self.entity_type == VisualEntityType.CHARACTER and self.character_id is None:
+            raise ValueError("character_id is required for character entity_type.")
+        if self.entity_type == VisualEntityType.SCENE and self.scene_id is None:
+            raise ValueError("scene_id is required for scene entity_type.")
+        if self.entity_type == VisualEntityType.PROP and self.prop_id is None:
+            raise ValueError("prop_id is required for prop entity_type.")
+        if len(set(self.roles)) != len(self.roles) or any(
+            value <= 0 for value in self.source_asset_ids
+        ):
+            raise ValueError(
+                "Reference roles must be distinct and source ids positive."
+            )
         if self.source_mode != ReferenceSourceMode.MANUAL and self.source_asset_ids:
             raise ValueError("Only manual source mode accepts source_asset_ids.")
         return self
@@ -97,8 +77,9 @@ class ReferencePromptPreviewRequest(BaseModel):
 
 class CreateReferenceTaskRequest(ReferencePromptPreviewRequest):
     candidate_count: int = Field(default=2, ge=1, le=4)
-    prompts: dict[str, ReferencePromptPair]
-    visual_profile_refs: list[ReferenceProfileRef] | None = None
+    prompts: dict[str, str]
+    negative_prompt: str | None = None
+    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
 
 class ReferencePromptBatchPreviewRequest(BaseModel):
@@ -114,7 +95,9 @@ class ReferencePromptBatchPreviewRequest(BaseModel):
         for item in self.items:
             selected = reference_selection_slots(**item.model_dump())
             if slots.intersection(selected):
-                raise ValueError("Reference batch purposes must be distinct within each subject and outfit scope.")
+                raise ValueError(
+                    "Reference batch purposes must be distinct within each subject and outfit scope."
+                )
             slots.update(selected)
         return self
 
@@ -125,23 +108,25 @@ class CreateReferenceBatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[CreateReferenceTaskRequest] = Field(min_length=1, max_length=100)
     output_language: AIOutputLanguage | None = None
+    negative_prompt: str | None = None
+    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
 
 class ReferencePromptPreviewResponse(BaseModel):
-    visual_profiles: list[ReferenceProfileResponse] = Field(default_factory=list)
     entity_type: VisualEntityType
-    entity_id: int | None
-    reference_subject_id: int | None
-    outfit_variant_id: int | None
+    character_id: int | None = None
+    scene_id: int | None = None
+    prop_id: int | None = None
+    outfit_variant_id: int | None = None
     subject_name: str
     tool_preset_id: int
     prompt_type: str
-    output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.ENGLISH
+    output_language: ResolvedOutputLanguage = ResolvedOutputLanguage.CHINESE
     selected_roles: list[VisualAssetRole]
     source_asset_ids: list[int]
     canvas_asset_id: int | None = None
     warnings: list[str] = Field(default_factory=list)
-    prompts: dict[str, ReferencePromptPair]
+    prompts: dict[str, str]
     sizes: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
@@ -189,16 +174,13 @@ class ReferenceCandidateSetResponse(BaseModel):
 
 
 class ReferenceTaskResponse(BaseModel):
-    visual_profiles: list[ReferenceProfileResponse] = Field(default_factory=list)
     id: int
     project_id: int
-    outline_character_id: int | None
     entity_type: VisualEntityType
-    entity_id: int | None
-    entity_key: str | None
-    reference_subject_id: int | None
-    outfit_variant_id: int | None
-    character_name: str
+    character_id: int | None = None
+    scene_id: int | None = None
+    prop_id: int | None = None
+    outfit_variant_id: int | None = None
     subject_name: str
     tool_preset_id: int
     tool_name: str
@@ -208,7 +190,8 @@ class ReferenceTaskResponse(BaseModel):
     selected_roles: list[VisualAssetRole]
     source_asset_ids: list[int]
     sizes: dict[str, dict[str, int]] = Field(default_factory=dict)
-    prompts: dict[str, ReferencePromptPair]
+    prompts: dict[str, str]
+    negative_prompt: str = ""
     progress: dict
     approved_candidate_index: int | None
     error_code: str | None

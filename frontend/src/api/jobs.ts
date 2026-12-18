@@ -1,27 +1,27 @@
 import { buildRequestUrl, request, type RequestOptions } from './http'
 
 export type JobKind =
-  | 'script_generation'
+  | 'character_extraction'
+  | 'script_planning'
+  | 'script_writing'
   | 'script_review'
   | 'image_spec_compile'
   | 'image_generation'
   | 'reference_generation'
   | 'reference_prompt_batch'
   | 'consistency_evaluation'
-  | 'outline_snapshot'
 
 export type JobLane = 'llm' | 'render' | 'eval'
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'suspended'
 
 export type JobTargetType =
-  | 'script_generation_task'
+  | 'comic_project'
+  | 'comic_script'
   | 'image_spec_compilation'
   | 'generation_task'
   | 'reference_generation_task'
-  | 'comic_project'
   | 'consistency_evaluation_task'
-  | 'conversation_session'
 
 export const ACTIVE_JOB_STATUSES: ReadonlySet<JobStatus> = new Set(['queued', 'running'])
 export const TERMINAL_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
@@ -63,6 +63,7 @@ export type JobStatusEventData = {
 }
 
 export type JobProgressEventData = {
+  script_id?: number
   task_id?: number
   run_id?: number
   candidate_index?: number

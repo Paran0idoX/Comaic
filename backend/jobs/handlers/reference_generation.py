@@ -115,9 +115,11 @@ class ReferenceGenerationHandler:
             return JobRunOutcome(status=JobStatus.SUSPENDED)
 
         detached_tool = plan["detached_tool"]
+        default_comfy_client = plan["comfy_client"]
         try:
             renderer = generation_service_module.backend_for_preset(
                 detached_tool,
+                default_comfy_client=default_comfy_client,
                 store=ctx.store,
             )
         except Exception as exc:  # noqa: BLE001 - Provider 初始化异常映射为稳定错误码

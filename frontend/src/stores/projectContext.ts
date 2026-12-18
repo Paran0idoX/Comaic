@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { listProjects, type Project } from '@/api/projects'
 
 const STORAGE_KEY = 'comaic-selected-project-id'
-const SCRIPT_TASK_STORAGE_KEY = 'comaic-project-script-task-ids'
+const SCRIPT_STORAGE_KEY = 'comaic-project-script-ids'
 
 const parsePositiveId = (value: unknown): number | null => {
   if (typeof value !== 'number' && typeof value !== 'string') return null
@@ -20,19 +20,19 @@ const readSavedProjectId = (): number | null => {
   }
 }
 
-const readSavedScriptTasks = (): Record<number, number> => {
+const readSavedScriptIds = (): Record<number, number> => {
   try {
     if (typeof localStorage === 'undefined') return {}
-    const raw = localStorage.getItem(SCRIPT_TASK_STORAGE_KEY)
+    const raw = localStorage.getItem(SCRIPT_STORAGE_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     const next: Record<number, number> = {}
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       const projectId = parsePositiveId(key)
-      const scriptTaskId = parsePositiveId(value)
-      if (projectId !== null && scriptTaskId !== null) {
-        next[projectId] = scriptTaskId
+      const scriptId = parsePositiveId(value)
+      if (projectId !== null && scriptId !== null) {
+        next[projectId] = scriptId
       }
     }
     return next
@@ -41,73 +41,73 @@ const readSavedScriptTasks = (): Record<number, number> => {
   }
 }
 
-const writeSavedScriptTasks = (map: Record<number, number>) => {
+const writeSavedScriptIds = (map: Record<number, number>) => {
   try {
     if (typeof localStorage === 'undefined') return
     if (Object.keys(map).length === 0) {
-      localStorage.removeItem(SCRIPT_TASK_STORAGE_KEY)
+      localStorage.removeItem(SCRIPT_STORAGE_KEY)
       return
     }
-    localStorage.setItem(SCRIPT_TASK_STORAGE_KEY, JSON.stringify(map))
+    localStorage.setItem(SCRIPT_STORAGE_KEY, JSON.stringify(map))
   } catch {
     // 浏览器禁用本地存储时降级为内存态，不中断主流程。
   }
 }
 
 /**
- * 在各工作台之间共享当前项目与各项目最近操作的脚本任务 ID，
- * 避免切页后回退到项目列表或脚本列表第一项。
+ * 在各工作台之间共享当前项目与各项目最近操作的剧本 ID，
+ * 避免切页后回退到项目列表或剧本列表第一项。
  * 本地持久化只保存主键 ID，不保存任何项目内容或敏感配置。
  */
 export const useProjectContextStore = defineStore('projectContext', () => {
   const selectedProjectId = ref<number | null>(readSavedProjectId())
-  const scriptTaskByProject = ref<Record<number, number>>(readSavedScriptTasks())
+  const scriptByProject = ref<Record<number, number>>(readSavedScriptIds())
   const projects = ref<Project[]>([])
   const loadingProjects = ref(false)
   let refreshPromise: Promise<void> | null = null
 
-  const getLastScriptTaskId = (projectId: number | null | undefined): number | null => {
+  const getLastScriptId = (projectId: number | null | undefined): number | null => {
     const validProjectId = parsePositiveId(projectId)
     if (validProjectId === null) return null
-    return parsePositiveId(scriptTaskByProject.value[validProjectId])
+    return parsePositiveId(scriptByProject.value[validProjectId])
   }
 
-  const clearLastScriptTaskId = (projectId: number | null | undefined) => {
+  const clearLastScriptId = (projectId: number | null | undefined) => {
     const validProjectId = parsePositiveId(projectId)
     if (validProjectId === null) return
-    if (!(validProjectId in scriptTaskByProject.value)) return
-    const next = { ...scriptTaskByProject.value }
+    if (!(validProjectId in scriptByProject.value)) return
+    const next = { ...scriptByProject.value }
     delete next[validProjectId]
-    scriptTaskByProject.value = next
+    scriptByProject.value = next
   }
 
-  const setLastScriptTaskId = (
+  const setLastScriptId = (
     projectId: number | null | undefined,
-    scriptTaskId: number | null | undefined,
+    scriptId: number | null | undefined,
   ) => {
     const validProjectId = parsePositiveId(projectId)
     if (validProjectId === null) return
-    if (scriptTaskId === null || scriptTaskId === undefined) {
-      clearLastScriptTaskId(validProjectId)
+    if (scriptId === null || scriptId === undefined) {
+      clearLastScriptId(validProjectId)
       return
     }
-    const validTaskId = parsePositiveId(scriptTaskId)
-    if (validTaskId === null) return
-    if (scriptTaskByProject.value[validProjectId] === validTaskId) return
-    scriptTaskByProject.value = {
-      ...scriptTaskByProject.value,
-      [validProjectId]: validTaskId,
+    const validScriptId = parsePositiveId(scriptId)
+    if (validScriptId === null) return
+    if (scriptByProject.value[validProjectId] === validScriptId) return
+    scriptByProject.value = {
+      ...scriptByProject.value,
+      [validProjectId]: validScriptId,
     }
   }
 
-  /** 按最新项目列表清理已删除项目的脚本上下文残留。 */
+  /** 按最新项目列表清理已删除项目的剧本上下文残留。 */
   const pruneRemovedProjects = (validIds: Iterable<number>) => {
     const validSet = new Set<number>()
     for (const id of validIds) {
       const validId = parsePositiveId(id)
       if (validId !== null) validSet.add(validId)
     }
-    const entries = Object.entries(scriptTaskByProject.value)
+    const entries = Object.entries(scriptByProject.value)
     if (entries.length === 0) return
     let changed = false
     const next: Record<number, number> = {}
@@ -120,18 +120,17 @@ export const useProjectContextStore = defineStore('projectContext', () => {
       }
     }
     if (changed) {
-      scriptTaskByProject.value = next
+      scriptByProject.value = next
     }
   }
 
-  const selectedProjectLastScriptTaskId = computed<number | null>(() =>
-    getLastScriptTaskId(selectedProjectId.value),
+  const selectedProjectLastScriptId = computed<number | null>(() =>
+    getLastScriptId(selectedProjectId.value),
   )
 
   /** 全局项目入口刷新失败时保留当前上下文，避免运行任务被重置。 */
   const refreshProjects = (options: { force?: boolean } = {}): Promise<void> => {
     if (refreshPromise) {
-      // 项目增删改后不能复用修改前发出的列表，否则新项目会被旧列表丢弃。
       return options.force
         ? refreshPromise.catch(() => undefined).then(() => refreshProjects())
         : refreshPromise
@@ -170,22 +169,22 @@ export const useProjectContextStore = defineStore('projectContext', () => {
   )
 
   watch(
-    scriptTaskByProject,
+    scriptByProject,
     (value) => {
-      writeSavedScriptTasks(value)
+      writeSavedScriptIds(value)
     },
     { deep: true, flush: 'sync' },
   )
 
   return {
     selectedProjectId,
-    scriptTaskByProject,
-    selectedProjectLastScriptTaskId,
+    scriptByProject,
+    selectedProjectLastScriptId,
     projects,
     loadingProjects,
-    getLastScriptTaskId,
-    setLastScriptTaskId,
-    clearLastScriptTaskId,
+    getLastScriptId,
+    setLastScriptId,
+    clearLastScriptId,
     pruneRemovedProjects,
     refreshProjects,
   }

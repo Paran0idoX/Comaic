@@ -6,21 +6,20 @@ import re
 from backend.models.enums import ScriptReviewContextSource as Source
 
 
-PAGE_FIELDS = ("page_no", "section_no", "scene_key", "character_keys", "summary", "characters",
-               "clothing", "scene", "composition", "character_action", "dialogue")
+PAGE_FIELDS = ("page_no", "section_no", "scene_key", "character_keys",
+               "visual_description", "composition", "temporary_state", "dialogue")
 SCENE_FIELDS = ("id", "scene_key", "name", "location_type",
-                "environment_details", "color_palette", "negative_constraints")
-CHARACTER_FIELDS = ("id", "character_key", "outline_character_id", "name", "section_role", "current_hairstyle",
-                    "current_clothing", "current_accessories", "current_state", "emotion", "temporary_changes",
-                    "negative_constraints")
-BASELINE_FIELDS = ("id", "character_key", "name", "role", "background", "appearance", "negative_constraints",
+                "environment_details", "color_palette")
+CHARACTER_FIELDS = ("id", "character_key", "character_id", "name", "section_role", "current_hairstyle",
+                    "current_clothing", "current_accessories", "temporary_changes")
+BASELINE_FIELDS = ("id", "character_key", "name", "role", "background", "appearance",
                    "default_hairstyle", "default_clothing", "default_accessories", "default_color_palette")
 SECTION_FIELDS = ("section_no", "page_start", "page_end", "title", "description", "page_plan")
 PLAN_FIELDS = ("page_no", "scene_key", "beat")
 CONDITION_FIELDS = ("time_of_day", "weather", "lighting", "atmosphere")
-REQUIRED_SCENE = {"scene_key", "environment_details", "negative_constraints"}
-REQUIRED_CHARACTER = {"character_key", "name", "current_hairstyle", "current_clothing", "current_accessories", "negative_constraints"}
-REQUIRED_BASELINE = {"character_key", "appearance", "negative_constraints"}
+REQUIRED_SCENE = {"scene_key", "environment_details"}
+REQUIRED_CHARACTER = {"character_key", "name", "current_hairstyle", "current_clothing", "current_accessories"}
+REQUIRED_BASELINE = {"character_key", "appearance"}
 
 
 def _complete(value, fields):

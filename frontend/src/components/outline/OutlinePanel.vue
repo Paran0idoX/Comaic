@@ -1,56 +1,73 @@
 <script setup lang="ts">
-import { Check, Clock } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Clock,
+  Delete,
+  EditPen,
+  MagicStick,
+  Plus,
+  RefreshRight,
+} from '@element-plus/icons-vue'
 import MarkdownIt from 'markdown-it'
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import { parseOutlineTab, type OutlinePanelTab } from '@/components/outline/outlineUi'
+import type {
+  CharacterExtractionProposal,
+  OutlineVersion,
+  ProjectCharacter,
+} from '@/api/outline'
+import {
+  formatReferencedScriptTitles,
+  getNextOutlineVersionNo,
+  parseOutlineTab,
+  shouldForceNewOutlineVersion,
+  type OutlinePanelTab,
+} from '@/components/outline/outlineUi'
 import InfoTip from '@/components/workspace/InfoTip.vue'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import { formatLocalDateTime } from '@/utils/datetime'
 
-export type OutlineCharacterItem = {
-  id: number
-  outline_version_id: number
-  character_key: string
-  name: string
-  role: string
-  background: string
-  appearance: string
-  negative_constraints: string
-  default_hairstyle: string
-  default_clothing: string
-  default_accessories: string
-  default_color_palette: string
-  created_at: string
-  updated_at: string
-}
-
-export type OutlineVersionItem = {
-  version_id: number
-  version_no: number
-  outline: string
-  status: string
-  created_at: string
-  confirmed_at: string | null
-  characters: OutlineCharacterItem[]
+export type SaveOutlineRequestPayload = {
+  content: string
+  saveAsNew: boolean
+  onResult?: (saved: boolean) => void
 }
 
 const props = withDefaults(
   defineProps<{
     outline: string
-    versions: OutlineVersionItem[]
+    versions: OutlineVersion[]
+    characters: ProjectCharacter[]
+    pendingExtraction: CharacterExtractionProposal | null
     loading: boolean
     confirming: boolean
+    savingOutline: boolean
+    extracting: boolean
+    activatingVersionId: number | null
     activeTab?: OutlinePanelTab
+    llmConfigMissing?: boolean
   }>(),
   {
     activeTab: 'outline',
+    llmConfigMissing: false,
   },
 )
 
 const emit = defineEmits<{
   confirm: []
   'update:activeTab': [tab: OutlinePanelTab]
+  'save-outline': [payload: SaveOutlineRequestPayload]
+  'outline-dirty-change': [dirty: boolean]
+  'activate-version': [versionId: number]
+  'extract-characters': []
+  'open-extraction-diff': []
+  'create-character': []
+  'edit-character': [character: ProjectCharacter]
+  'toggle-character-status': [character: ProjectCharacter]
+  'delete-character': [character: ProjectCharacter]
 }>()
 
 const { locale, t } = useI18n()
@@ -60,8 +77,14 @@ const currentTab = computed<OutlinePanelTab>({
   set: (value) => emit('update:activeTab', parseOutlineTab(value)),
 })
 
-// 大纲由 LLM 生成，可能包含 Markdown；关闭 html 解析，避免把模型文本当成真实 HTML 执行。
-// 同步将 Markdown 标题整体降一级（h1→h2 … h5→h6），保证 TopBar 的页面主标题为文档唯一 h1。
+const editingOutline = ref(false)
+const outlineDraft = ref('')
+const initialOutlineDraft = ref('')
+const editingSourceVersionId = ref<number | null>(null)
+const incomingVersionNotice = ref<OutlineVersion | null>(null)
+const showArchivedCharacters = ref(false)
+const expandedVersionIds = ref<number[]>([])
+
 const markdown = new MarkdownIt({
   html: false,
   linkify: true,
@@ -78,14 +101,152 @@ markdown.core.ruler.push('demote_headings', (state) => {
   }
 })
 
-const renderedOutline = computed(() => markdown.render(props.outline))
-const currentVersion = computed(() => props.versions[0] ?? null)
-const currentCharacters = computed(() => currentVersion.value?.characters ?? [])
+const renderMarkdown = (content: string) => markdown.render(content)
+const renderedOutline = computed(() => renderMarkdown(props.outline))
+const currentVersion = computed(
+  () => props.versions.find((v) => v.status === 'active') ?? props.versions[0] ?? null,
+)
 const isConfirmed = computed(() => Boolean(currentVersion.value?.confirmed_at))
+const referencedScripts = computed(() => currentVersion.value?.referenced_scripts ?? [])
+const nextVersionNo = computed(() => getNextOutlineVersionNo(props.versions))
+const hasIncomingVersionSwitch = computed(
+  () =>
+    editingOutline.value &&
+    editingSourceVersionId.value !== null &&
+    currentVersion.value !== null &&
+    currentVersion.value.version_id !== editingSourceVersionId.value,
+)
+const forceSaveAsNew = computed(
+  () => shouldForceNewOutlineVersion(currentVersion.value) || hasIncomingVersionSwitch.value,
+)
 
-const formatDate = (value: string) => {
-  return formatLocalDateTime(value, locale.value)
+const isOutlineDirty = computed(
+  () => editingOutline.value && outlineDraft.value !== initialOutlineDraft.value,
+)
+
+const unsavedGuard = useUnsavedGuard({
+  isDirty: isOutlineDirty,
+  title: () => t('outline.panel.unsavedTitle'),
+  message: () => t('outline.panel.unsavedMessage'),
+  confirmLabel: () => t('outline.panel.unsavedConfirm'),
+  cancelLabel: () => t('outline.panel.unsavedCancel'),
+})
+
+watch(
+  isOutlineDirty,
+  (dirty) => {
+    emit('outline-dirty-change', dirty)
+  },
+  { immediate: true },
+)
+
+const activeCharacters = computed(() => props.characters.filter((c) => c.status !== 'archived'))
+const visibleCharacters = computed(() =>
+  showArchivedCharacters.value ? props.characters : activeCharacters.value,
+)
+const archivedCharacterCount = computed(
+  () => props.characters.filter((c) => c.status === 'archived').length,
+)
+
+const closeOutlineEditor = () => {
+  editingOutline.value = false
+  outlineDraft.value = ''
+  initialOutlineDraft.value = ''
+  editingSourceVersionId.value = null
+  incomingVersionNotice.value = null
 }
+
+// 切版本或 AI 对话产出新大纲时：若本地编辑已有未保存改动，绝不静默清空草稿，改为保留草稿并提示。
+watch(
+  () => currentVersion.value?.version_id,
+  (nextVersionId, prevVersionId) => {
+    if (nextVersionId === prevVersionId) return
+    if (!editingOutline.value) {
+      incomingVersionNotice.value = null
+      return
+    }
+    if (!isOutlineDirty.value) {
+      closeOutlineEditor()
+      return
+    }
+    if (currentVersion.value) {
+      incomingVersionNotice.value = currentVersion.value
+    }
+  },
+)
+
+const startEditingOutline = () => {
+  outlineDraft.value = props.outline
+  initialOutlineDraft.value = props.outline
+  editingSourceVersionId.value = currentVersion.value?.version_id ?? null
+  incomingVersionNotice.value = null
+  editingOutline.value = true
+}
+
+const confirmDiscardOutlineEdit = async (): Promise<boolean> => {
+  if (!isOutlineDirty.value) return true
+  return unsavedGuard.confirmDiscard()
+}
+
+const cancelEditingOutline = async () => {
+  if (props.savingOutline) return
+  const confirmed = await confirmDiscardOutlineEdit()
+  if (!confirmed) return
+  closeOutlineEditor()
+}
+
+const dismissIncomingVersionNotice = () => {
+  incomingVersionNotice.value = null
+}
+
+const discardDraftAndViewIncoming = async () => {
+  const confirmed = await confirmDiscardOutlineEdit()
+  if (!confirmed) return
+  closeOutlineEditor()
+}
+
+const submitOutline = (saveAsNew: boolean) => {
+  const trimmed = outlineDraft.value.trim()
+  if (!trimmed || props.savingOutline) return
+  const effectiveSaveAsNew = forceSaveAsNew.value ? true : saveAsNew
+  emit('save-outline', {
+    content: trimmed,
+    saveAsNew: effectiveSaveAsNew,
+    onResult: (saved: boolean) => {
+      if (saved) {
+        closeOutlineEditor()
+      }
+    },
+  })
+}
+
+const handleActivateVersion = async (versionId: number) => {
+  if (isOutlineDirty.value) {
+    const confirmed = await confirmDiscardOutlineEdit()
+    if (!confirmed) return
+    closeOutlineEditor()
+  }
+  emit('activate-version', versionId)
+}
+
+const isVersionExpanded = (versionId: number): boolean =>
+  expandedVersionIds.value.includes(versionId)
+
+const toggleVersionPreview = (versionId: number) => {
+  if (isVersionExpanded(versionId)) {
+    expandedVersionIds.value = expandedVersionIds.value.filter((id) => id !== versionId)
+  } else {
+    expandedVersionIds.value = [...expandedVersionIds.value, versionId]
+  }
+}
+
+const formatDate = (value: string) => formatLocalDateTime(value, locale.value)
+
+defineExpose({
+  isOutlineDirty,
+  confirmDiscardOutlineEdit,
+  closeOutlineEditor,
+})
 </script>
 
 <template>
@@ -94,23 +255,170 @@ const formatDate = (value: string) => {
       <div class="outline-panel__heading title-with-info">
         <h2>{{ t('outline.panel.title') }}</h2>
         <InfoTip :content="t('outline.panel.description')" :label="t('outline.panel.title')" />
+        <el-tag v-if="isOutlineDirty" type="warning" effect="plain" size="small">
+          {{ t('outline.panel.unsavedBadge') }}
+        </el-tag>
       </div>
-      <el-button
-        type="success"
-        :icon="Check"
-        :loading="confirming"
-        :disabled="!outline || isConfirmed"
-        @click="emit('confirm')"
-      >
-        {{ isConfirmed ? t('outline.panel.confirmed') : t('outline.panel.confirm') }}
-      </el-button>
+      <div class="outline-panel__header-actions">
+        <el-button
+          v-if="currentTab === 'outline' && !editingOutline"
+          size="small"
+          plain
+          :icon="EditPen"
+          @click="startEditingOutline"
+        >
+          {{ outline ? t('outline.panel.editOutline') : t('outline.panel.writeManually') }}
+        </el-button>
+        <el-button
+          size="small"
+          plain
+          :icon="MagicStick"
+          :loading="extracting"
+          :disabled="!outline || extracting || llmConfigMissing"
+          @click="emit('extract-characters')"
+        >
+          {{ t('outline.extraction.triggerButton') }}
+        </el-button>
+        <el-button
+          size="small"
+          type="success"
+          :icon="Check"
+          :loading="confirming"
+          :disabled="!outline || isConfirmed || editingOutline"
+          @click="emit('confirm')"
+        >
+          {{ isConfirmed ? t('outline.panel.confirmed') : t('outline.panel.confirm') }}
+        </el-button>
+      </div>
     </header>
+
+    <div
+      v-if="pendingExtraction"
+      class="outline-panel__extraction-callout"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="outline-panel__extraction-text tabular">
+        {{
+          t('outline.extraction.pendingBanner', {
+            count: pendingExtraction.items.length,
+          })
+        }}
+      </span>
+      <el-button type="warning" size="small" @click="emit('open-extraction-diff')">
+        {{ t('outline.extraction.reviewDiff') }}
+      </el-button>
+    </div>
 
     <div class="outline-panel__content">
       <el-tabs v-model="currentTab" class="outline-panel__tabs">
         <el-tab-pane :label="t('outline.panel.title')" name="outline">
-          <div class="outline-panel__tab-scroll">
-            <el-empty v-if="!outline" :description="t('outline.panel.empty')" />
+          <div v-if="editingOutline" class="outline-panel__editor">
+            <div
+              v-if="incomingVersionNotice"
+              class="outline-panel__editor-notice outline-panel__editor-notice--warning"
+              role="status"
+              aria-live="polite"
+            >
+              <span>
+                {{
+                  t('outline.panel.incomingVersionNotice', {
+                    version: incomingVersionNotice.version_no,
+                  })
+                }}
+              </span>
+              <div class="outline-panel__editor-notice-actions">
+                <el-button size="small" text @click="dismissIncomingVersionNotice">
+                  {{ t('outline.panel.keepEditingDraft') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  plain
+                  type="warning"
+                  @click="discardDraftAndViewIncoming"
+                >
+                  {{
+                    t('outline.panel.switchToIncomingVersion', {
+                      version: incomingVersionNotice.version_no,
+                    })
+                  }}
+                </el-button>
+              </div>
+            </div>
+
+            <div
+              v-if="shouldForceNewOutlineVersion(currentVersion)"
+              class="outline-panel__editor-notice outline-panel__editor-notice--info"
+              role="status"
+            >
+              <span>
+                {{
+                  referencedScripts.length > 0
+                    ? t('outline.panel.referencedVersionNotice', {
+                        scripts: formatReferencedScriptTitles(referencedScripts, t),
+                        nextVersion: nextVersionNo,
+                      })
+                    : t('outline.panel.confirmedVersionNotice', {
+                        nextVersion: nextVersionNo,
+                      })
+                }}
+              </span>
+            </div>
+
+            <el-input
+              v-model="outlineDraft"
+              type="textarea"
+              class="outline-panel__editor-input"
+              :rows="16"
+              :placeholder="t('outline.panel.editorPlaceholder')"
+              :aria-label="t('outline.panel.editorAriaLabel')"
+            />
+            <div class="outline-panel__editor-actions">
+              <el-button size="small" :disabled="savingOutline" @click="cancelEditingOutline">
+                {{ t('projects.cancel') }}
+              </el-button>
+              <template v-if="forceSaveAsNew">
+                <el-button
+                  size="small"
+                  type="primary"
+                  :loading="savingOutline"
+                  :disabled="!outlineDraft.trim()"
+                  @click="submitOutline(true)"
+                >
+                  {{ t('outline.panel.saveAsNewVersionWithNo', { version: nextVersionNo }) }}
+                </el-button>
+              </template>
+              <template v-else>
+                <el-button
+                  v-if="currentVersion"
+                  size="small"
+                  plain
+                  :loading="savingOutline"
+                  :disabled="!outlineDraft.trim()"
+                  @click="submitOutline(true)"
+                >
+                  {{ t('outline.panel.saveAsNewVersion') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  :loading="savingOutline"
+                  :disabled="!outlineDraft.trim()"
+                  @click="submitOutline(false)"
+                >
+                  {{ t('outline.panel.saveChanges') }}
+                </el-button>
+              </template>
+            </div>
+          </div>
+          <div v-else class="outline-panel__tab-scroll">
+            <div v-if="!outline" class="outline-panel__empty-wrap">
+              <el-empty :description="t('outline.panel.empty')">
+                <el-button type="primary" plain :icon="EditPen" @click="startEditingOutline">
+                  {{ t('outline.panel.writeManually') }}
+                </el-button>
+              </el-empty>
+            </div>
             <article
               v-else
               class="outline-panel__outline markdown-body prose-measure"
@@ -123,28 +431,139 @@ const formatDate = (value: string) => {
           <template #label>
             <span class="outline-panel__tab-label">
               <span>{{ t('outline.characters.title') }}</span>
-              <span v-if="currentCharacters.length > 0" class="count-pill tabular">
-                {{ currentCharacters.length }}
+              <span v-if="activeCharacters.length > 0" class="count-pill tabular">
+                {{ activeCharacters.length }}
               </span>
             </span>
           </template>
+
+          <div class="outline-panel__char-toolbar">
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :icon="Plus"
+              @click="emit('create-character')"
+            >
+              {{ t('outline.characters.addButton') }}
+            </el-button>
+            <el-checkbox
+              v-if="archivedCharacterCount > 0"
+              v-model="showArchivedCharacters"
+              size="small"
+            >
+              {{ t('outline.characters.showArchived', { count: archivedCharacterCount }) }}
+            </el-checkbox>
+          </div>
+
           <div class="outline-panel__tab-scroll">
             <el-empty
-              v-if="currentCharacters.length === 0"
-              :description="t('outline.characters.empty')"
-            />
+              v-if="visibleCharacters.length === 0"
+              :description="
+                archivedCharacterCount > 0 && !showArchivedCharacters
+                  ? t('outline.characters.onlyArchivedEmpty')
+                  : t('outline.characters.empty')
+              "
+            >
+              <div class="outline-panel__empty-actions">
+                <el-button
+                  v-if="archivedCharacterCount > 0 && !showArchivedCharacters"
+                  size="small"
+                  plain
+                  @click="showArchivedCharacters = true"
+                >
+                  {{ t('outline.characters.showArchived', { count: archivedCharacterCount }) }}
+                </el-button>
+                <el-button
+                  v-if="outline"
+                  size="small"
+                  type="primary"
+                  plain
+                  :icon="MagicStick"
+                  :loading="extracting"
+                  :disabled="extracting || llmConfigMissing"
+                  @click="emit('extract-characters')"
+                >
+                  {{ t('outline.extraction.triggerButton') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  :type="outline ? undefined : 'primary'"
+                  plain
+                  :icon="Plus"
+                  @click="emit('create-character')"
+                >
+                  {{ t('outline.characters.addButton') }}
+                </el-button>
+              </div>
+            </el-empty>
             <div v-else class="outline-panel__character-grid">
               <article
-                v-for="character in currentCharacters"
+                v-for="character in visibleCharacters"
                 :key="character.id"
                 class="outline-panel__character"
+                :class="{ 'is-archived': character.status === 'archived' }"
               >
                 <header>
-                  <strong>{{ character.name }}</strong>
+                  <div class="outline-panel__character-title">
+                    <strong>{{ character.name }}</strong>
+                    <el-tag size="small" effect="plain" type="info">
+                      {{ t(`visualSettings.visualType.${character.visual_type}`) }}
+                    </el-tag>
+                    <el-tag
+                      v-if="character.status === 'archived'"
+                      size="small"
+                      effect="plain"
+                      type="warning"
+                    >
+                      {{ t('outline.characters.archivedBadge') }}
+                    </el-tag>
+                  </div>
+                  <div class="outline-panel__character-actions">
+                    <el-button
+                      size="small"
+                      text
+                      :icon="EditPen"
+                      @click="emit('edit-character', character)"
+                    >
+                      {{ t('outline.characters.editButton') }}
+                    </el-button>
+                    <el-button
+                      size="small"
+                      text
+                      @click="emit('toggle-character-status', character)"
+                    >
+                      {{
+                        character.status === 'archived'
+                          ? t('outline.characters.restoreButton')
+                          : t('outline.characters.archiveButton')
+                      }}
+                    </el-button>
+                    <el-tooltip :content="t('outline.characters.deleteButton')" placement="top">
+                      <el-button
+                        size="small"
+                        text
+                        type="danger"
+                        :icon="Delete"
+                        :aria-label="
+                          t('outline.characters.deleteCharacterAria', { name: character.name })
+                        "
+                        @click="emit('delete-character', character)"
+                      />
+                    </el-tooltip>
+                  </div>
                 </header>
-                <p><span>{{ t('outline.characters.role') }}</span>{{ character.role || '-' }}</p>
-                <p><span>{{ t('outline.characters.background') }}</span>{{ character.background || '-' }}</p>
-                <p><span>{{ t('outline.characters.appearance') }}</span>{{ character.appearance || '-' }}</p>
+                <p>
+                  <span>{{ t('outline.characters.role') }}</span>{{ character.role || '-' }}
+                </p>
+                <p>
+                  <span>{{ t('outline.characters.background') }}</span
+                  >{{ character.background || '-' }}
+                </p>
+                <p>
+                  <span>{{ t('outline.characters.appearance') }}</span
+                  >{{ character.appearance || '-' }}
+                </p>
                 <p>
                   <span>{{ t('outline.characters.defaults') }}</span>
                   {{
@@ -157,10 +576,6 @@ const formatDate = (value: string) => {
                       .filter(Boolean)
                       .join(' / ') || '-'
                   }}
-                </p>
-                <p>
-                  <span>{{ t('visualSettings.details.negativeConstraints') }}</span>
-                  {{ character.negative_constraints || '-' }}
                 </p>
               </article>
             </div>
@@ -182,15 +597,89 @@ const formatDate = (value: string) => {
               :description="t('outline.panel.emptyVersions')"
             />
             <div v-else class="outline-panel__versions">
-              <div v-for="item in versions" :key="item.version_id" class="outline-panel__version">
-                <span class="outline-panel__version-no tabular">v{{ item.version_no }}</span>
-                <el-tag :type="item.status === 'active' ? 'success' : 'info'" effect="plain" size="small">
-                  {{ t(`outline.versionStatus.${item.status}`) }}
-                </el-tag>
-                <small class="tabular">
-                  <el-icon class="outline-panel__version-icon" aria-hidden="true"><Clock /></el-icon>
-                  <span>{{ formatDate(item.created_at) }}</span>
-                </small>
+              <div
+                v-for="item in versions"
+                :key="item.version_id"
+                class="outline-panel__version-card"
+              >
+                <div class="outline-panel__version">
+                  <span class="outline-panel__version-no tabular">v{{ item.version_no }}</span>
+                  <div class="outline-panel__version-tags">
+                    <el-tag
+                      :type="item.status === 'active' ? 'success' : 'info'"
+                      effect="plain"
+                      size="small"
+                    >
+                      {{ t(`outline.versionStatus.${item.status}`) }}
+                    </el-tag>
+                    <el-tag v-if="item.confirmed_at" type="success" effect="plain" size="small">
+                      {{ t('outline.panel.confirmed') }}
+                    </el-tag>
+                    <el-tag effect="plain" size="small" type="info">
+                      {{ t(`outline.sources.${item.source === 'manual' ? 'manual' : 'ai'}`) }}
+                    </el-tag>
+                    <el-tag
+                      v-if="(item.referenced_scripts?.length ?? 0) > 0"
+                      effect="plain"
+                      size="small"
+                      type="warning"
+                      class="tabular"
+                    >
+                      {{
+                        t('outline.panel.referencedCount', {
+                          count: item.referenced_scripts?.length ?? 0,
+                        })
+                      }}
+                    </el-tag>
+                  </div>
+                  <small class="tabular">
+                    <el-icon class="outline-panel__version-icon" aria-hidden="true">
+                      <Clock />
+                    </el-icon>
+                    <span>{{ formatDate(item.created_at) }}</span>
+                  </small>
+                  <div class="outline-panel__version-actions">
+                    <el-button
+                      size="small"
+                      text
+                      :aria-expanded="isVersionExpanded(item.version_id)"
+                      :aria-controls="`outline-version-preview-${item.version_id}`"
+                      @click="toggleVersionPreview(item.version_id)"
+                    >
+                      <span>
+                        {{
+                          isVersionExpanded(item.version_id)
+                            ? t('outline.panel.collapsePreview')
+                            : t('outline.panel.previewVersion')
+                        }}
+                      </span>
+                      <el-icon class="outline-panel__version-toggle-icon" aria-hidden="true">
+                        <ArrowUp v-if="isVersionExpanded(item.version_id)" />
+                        <ArrowDown v-else />
+                      </el-icon>
+                    </el-button>
+                    <el-button
+                      v-if="item.status !== 'active'"
+                      size="small"
+                      plain
+                      :icon="RefreshRight"
+                      :loading="activatingVersionId === item.version_id"
+                      @click="handleActivateVersion(item.version_id)"
+                    >
+                      {{ t('outline.panel.restoreVersion') }}
+                    </el-button>
+                  </div>
+                </div>
+                <div
+                  v-if="isVersionExpanded(item.version_id)"
+                  :id="`outline-version-preview-${item.version_id}`"
+                  class="outline-panel__version-preview"
+                >
+                  <article
+                    class="outline-panel__outline markdown-body prose-measure"
+                    v-html="renderMarkdown(item.outline)"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -214,9 +703,10 @@ const formatDate = (value: string) => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
   flex-shrink: 0;
-  padding: 14px 18px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--c-border);
 }
 
@@ -232,12 +722,36 @@ const formatDate = (value: string) => {
   line-height: 1.4;
 }
 
+.outline-panel__header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.outline-panel__header-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.outline-panel__extraction-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  font-size: 12px;
+  color: var(--c-ink-primary);
+}
+
 .outline-panel__content {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  padding: 12px 18px 16px;
+  padding: 12px 16px 14px;
 }
 
 .outline-panel__tabs {
@@ -249,10 +763,9 @@ const formatDate = (value: string) => {
 
 .outline-panel__tabs :deep(.el-tabs__header) {
   flex-shrink: 0;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
-/* 内容区必须传递剩余高度，才能让长大纲和角色列表在内部完整滚动。 */
 .outline-panel__tabs :deep(.el-tabs__content) {
   display: flex;
   min-height: 0;
@@ -279,6 +792,90 @@ const formatDate = (value: string) => {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-right: 4px;
+}
+
+.outline-panel__editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 10px;
+}
+
+.outline-panel__editor-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c-ink-primary);
+}
+
+.outline-panel__editor-notice--info {
+  border: 1px solid var(--c-accent-border);
+  background: var(--c-accent-soft);
+}
+
+.outline-panel__editor-notice--warning {
+  border: 1px solid var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+}
+
+.outline-panel__editor-notice-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.outline-panel__editor-input {
+  flex: 1;
+  min-height: 0;
+}
+
+.outline-panel__editor-input :deep(textarea) {
+  height: 100%;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.outline-panel__editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.outline-panel__editor-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.outline-panel__char-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-shrink: 0;
+}
+
+.outline-panel__empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.outline-panel__empty-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .outline-panel__outline {
@@ -323,10 +920,6 @@ const formatDate = (value: string) => {
   padding-left: 20px;
 }
 
-.markdown-body :deep(li + li) {
-  margin-top: 5px;
-}
-
 .markdown-body :deep(strong) {
   color: var(--c-ink-primary);
 }
@@ -355,13 +948,12 @@ const formatDate = (value: string) => {
 
 .outline-panel__character-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   align-items: start;
   gap: 12px;
 }
 
 .outline-panel__character {
-  /* 长短不同的角色说明按内容排布，避免网格拉伸字段间距。 */
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -369,6 +961,13 @@ const formatDate = (value: string) => {
   padding: 12px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
+  background: var(--c-surface);
+}
+
+/* 归档卡片改用浅底+虚线边框区分，禁止降低 opacity 损害文字对比度。 */
+.outline-panel__character.is-archived {
+  border-style: dashed;
+  border-color: var(--c-border-strong);
   background: var(--c-surface-subtle);
 }
 
@@ -376,8 +975,23 @@ const formatDate = (value: string) => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   color: var(--c-ink-primary);
+}
+
+.outline-panel__character-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.outline-panel__character-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .outline-panel__character p {
@@ -397,15 +1011,26 @@ const formatDate = (value: string) => {
   font-weight: 500;
 }
 
-.outline-panel__version {
-  display: grid;
-  grid-template-columns: 44px auto minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
+.outline-panel__version-card {
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+  overflow: hidden;
+}
+
+.outline-panel__version {
+  display: grid;
+  grid-template-columns: 44px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.outline-panel__version-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .outline-panel__version-no {
@@ -429,24 +1054,44 @@ const formatDate = (value: string) => {
   font-size: 14px;
 }
 
+.outline-panel__version-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.outline-panel__version-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.outline-panel__version-toggle-icon {
+  margin-left: 4px;
+  font-size: 13px;
+}
+
+.outline-panel__version-preview {
+  padding: 12px 14px;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 @media (max-width: 767.98px) {
-  .outline-panel__header {
-    align-items: flex-start;
-    flex-wrap: wrap;
-    padding: 12px 14px;
-  }
-
-  .outline-panel__content {
-    padding: 10px 14px 14px;
-  }
-
-  .outline-panel__character-grid {
-    grid-template-columns: 1fr;
-  }
-
   .outline-panel__version {
-    grid-template-columns: 38px auto minmax(0, 1fr);
+    grid-template-columns: auto minmax(0, 1fr);
     gap: 8px;
+  }
+
+  .outline-panel__version small {
+    grid-column: 1 / -1;
+  }
+
+  .outline-panel__version-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
   }
 }
 </style>

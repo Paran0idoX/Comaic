@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
+import { RouterLink, useRoute, type RouteLocationRaw } from 'vue-router'
 
 import { ApiError, apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
+import {
+  listImageSpecPresets,
+  renderNegativePresetForPromptType,
+  type ImageSpecPreset,
+} from '@/api/imageSpecs'
 import { isActiveJobStatus, type BackgroundJob, type JobStatus, type JobStreamEvent } from '@/api/jobs'
 import {
   createReferenceBatch,
@@ -16,13 +22,10 @@ import {
   type ReferenceRequest,
   type ReferenceRole,
   type ReferenceSize,
-  type ReferenceSubject,
   type ReferenceTask,
   type ReferenceTaskRequest,
-  type VisualProfile,
-  visualProfileRefs,
 } from '@/api/references'
-import type { OutfitVariant, SceneVisualVersion, VisualAsset } from '@/api/visualSettings'
+import type { OutfitVariant, ProjectProp, ProjectScene, VisualAsset } from '@/api/visualSettings'
 import type { AIOutputLanguageOverride } from '@/api/settings'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
@@ -30,6 +33,7 @@ import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 import { useJob } from '@/composables/useJob'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import {
   createReferencePromptBatchRunState,
   reduceReferencePromptBatchEvent,
@@ -39,19 +43,18 @@ import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
-import VisualProfileEditor from './VisualProfileEditor.vue'
 
 const props = defineProps<{
   projectId: number
   characters: Array<{ id: number; label: string }>
-  subjects: ReferenceSubject[]
+  scenes: ProjectScene[]
+  propsList: ProjectProp[]
   catalog: ReferenceCategoryDefinition[]
   tools: ImageGenerationTool[]
   assets: VisualAsset[]
   outfits: OutfitVariant[]
-  currentCharacters: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
-  scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>
-  sceneVersions: SceneVisualVersion[]
+  currentCharacters: Array<{ character_id: number; outfit_variant_id: number | null }>
+  negativePresets?: ImageSpecPreset[]
   taskUpdates?: ReferenceTask[]
 }>()
 
@@ -61,6 +64,7 @@ const emit = defineEmits<{
 }>()
 
 const { locale, t } = useI18n()
+const route = useRoute()
 const isZhLocale = computed(() => String(locale?.value ?? 'zh').toLowerCase().startsWith('zh'))
 const listSeparator = computed(() => (isZhLocale.value ? '、' : ', '))
 const semicolonSeparator = computed(() => (isZhLocale.value ? '；' : '; '))
@@ -96,7 +100,17 @@ const form = reactive({
       item.roles.map(({ role }) => [role, defaultReferenceSize(role)]),
     ),
   ) as Record<ReferenceRole, ReferenceSize>,
+  negativePresetId: null as number | null,
+  negativePrompt: '',
 })
+
+const negativePresetsList = ref<ImageSpecPreset[]>(props.negativePresets ? [...props.negativePresets] : [])
+const negativePromptEdited = ref(false)
+const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => ({
+  path: '/settings',
+  query: { tab: 'image-tools', section: 'negative-presets', return_to: route.fullPath },
+  hash: '#negative-presets',
+}))
 
 const categories = props.catalog.map((item) => item.entity_type)
 const owners: ReferenceOwner[] = [
@@ -105,19 +119,32 @@ const owners: ReferenceOwner[] = [
     category: 'character' as const,
     name: character.label,
     characterId: character.id,
-    subjectId: null,
+    sceneId: null,
+    propId: null,
     description: '',
-    negativeConstraints: '',
   })),
-  ...props.subjects.map((subject) => ({
-    key: `${subject.entity_type}:${subject.id}`,
-    category: subject.entity_type,
-    name: subject.name,
-    characterId: null,
-    subjectId: subject.id,
-    description: subject.description,
-    negativeConstraints: subject.negative_constraints,
-  })),
+  ...props.scenes
+    .filter((scene) => scene.status !== 'archived')
+    .map((scene) => ({
+      key: `scene:${scene.id}`,
+      category: 'scene' as const,
+      name: scene.name,
+      characterId: null,
+      sceneId: scene.id,
+      propId: null,
+      description: scene.environment_details,
+    })),
+  ...props.propsList
+    .filter((prop) => prop.status !== 'archived')
+    .map((prop) => ({
+      key: `prop:${prop.id}`,
+      category: 'prop' as const,
+      name: prop.name,
+      characterId: null,
+      sceneId: null,
+      propId: prop.id,
+      description: prop.description,
+    })),
 ]
 
 const ownersByCategory: Record<ReferenceCategory, ReferenceOwner[]> = {
@@ -145,7 +172,7 @@ for (const owner of owners) {
   const currentIds = [
     ...new Set(
       props.currentCharacters
-        .filter((character) => character.outline_character_id === owner.characterId)
+        .filter((character) => character.character_id === owner.characterId)
         .map((character) => character.outfit_variant_id)
         .filter(
           (id): id is number =>
@@ -181,8 +208,7 @@ const canvasOptions = computed(() =>
       asset.project_id === props.projectId &&
       asset.status === 'approved' &&
       ['character', 'scene', 'prop'].includes(asset.entity_type) &&
-      (Boolean(asset.object_url) ||
-        (selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))),
+      Boolean(asset.object_url),
   ),
 )
 
@@ -190,9 +216,9 @@ const outfitsByCharacterId = computed(() => {
   const map = new Map<number, OutfitVariant[]>()
   for (const outfit of props.outfits) {
     if (outfit.status === 'archived') continue
-    const list = map.get(outfit.outline_character_id)
+    const list = map.get(outfit.character_id)
     if (list) list.push(outfit)
-    else map.set(outfit.outline_character_id, [outfit])
+    else map.set(outfit.character_id, [outfit])
   }
   return map
 })
@@ -260,11 +286,7 @@ type PreparedRow = {
   request: ReferenceTaskRequest
   error: string
   baseline: string
-  profiles: VisualProfile[]
-  dirty: boolean
-  busy: boolean
   ready: boolean
-  rebuilt: boolean
   running: boolean
   activeTab: string
   states: Partial<Record<ReferenceRole, PromptState>>
@@ -279,14 +301,79 @@ const submitting = ref(false)
 const reviewing = computed(() => stage.value === 1)
 const createdTasks = ref<ReferenceTask[]>([])
 const submittedInput = ref('')
-const currentInput = computed(() => JSON.stringify(rows.value.map((row) => row.request)))
+const currentInput = computed(() =>
+  JSON.stringify({
+    items: rows.value.map((row) => row.request),
+    negative_prompt: form.negativePrompt,
+    negative_prompt_preset_id: form.negativePresetId,
+  }),
+)
 const draftChanged = computed(() => currentInput.value !== submittedInput.value)
 const selectionLocked = computed(
-  () =>
-    preparing.value ||
-    submitting.value ||
-    rows.value.some((row) => row.running || row.busy || row.dirty),
+  () => preparing.value || submitting.value || rows.value.some((row) => row.running),
 )
+
+const syncBatchNegativePrompt = (force = false) => {
+  if (!force && negativePromptEdited.value) return
+  const preset =
+    negativePresetsList.value.find((item) => item.id === form.negativePresetId) ?? null
+  form.negativePrompt = renderNegativePresetForPromptType(
+    preset,
+    selectedTool.value?.prompt_type,
+  )
+}
+
+const handleBatchNegativePresetChange = () => {
+  negativePromptEdited.value = false
+  syncBatchNegativePrompt(true)
+}
+
+const initBatchNegativePresets = async () => {
+  if (!props.negativePresets || props.negativePresets.length === 0) {
+    try {
+      negativePresetsList.value = await listImageSpecPresets('negative_prompt')
+    } catch {
+      negativePresetsList.value = []
+    }
+  }
+  const defaultPreset =
+    negativePresetsList.value.find((item) => item.is_default) ??
+    negativePresetsList.value[0] ??
+    null
+  form.negativePresetId = defaultPreset?.id ?? null
+  negativePromptEdited.value = false
+  syncBatchNegativePrompt(true)
+}
+
+watch(
+  () => props.negativePresets,
+  (next) => {
+    if (!next || next.length === 0) return
+    negativePresetsList.value = [...next]
+    if (
+      form.negativePresetId === null ||
+      !negativePresetsList.value.some((item) => item.id === form.negativePresetId)
+    ) {
+      const defaultPreset =
+        negativePresetsList.value.find((item) => item.is_default) ??
+        negativePresetsList.value[0] ??
+        null
+      form.negativePresetId = defaultPreset?.id ?? null
+    }
+    syncBatchNegativePrompt(false)
+  },
+)
+
+watch(
+  () => form.toolId,
+  () => {
+    syncBatchNegativePrompt(false)
+  },
+)
+
+onMounted(() => {
+  void initBatchNegativePresets()
+})
 
 // 复用素材库已有的任务订阅，弹窗只展示本次创建的任务，不重复提交或建立订阅。
 const generationTasks = computed(() =>
@@ -314,7 +401,7 @@ const taskProgress = (task: ReferenceTask) => {
     total,
     completed,
     failed,
-    percentage: total ? Math.min(100, Math.round(((completed + failed) / total) * 100)) : 0,
+    percentage: total ? Math.min(100, Math.round((completed / total) * 100)) : 0,
   }
 }
 
@@ -333,7 +420,7 @@ const generationProgress = computed(() => {
   return {
     ...totals,
     percentage: totals.total
-      ? Math.min(100, Math.round(((totals.completed + totals.failed) / totals.total) * 100))
+      ? Math.min(100, Math.round((totals.completed / totals.total) * 100))
       : 0,
   }
 })
@@ -362,6 +449,7 @@ type ActivePromptBatch = {
   token: number
   jobId: number
   rows: PreparedRow[]
+  rolesList: ReferenceRole[][]
   finished: Set<number>
   resolve: () => void
 }
@@ -410,9 +498,7 @@ const currentPrompts = computed(() =>
 
 const syncRow = (row: PreparedRow) => {
   row.error = row.request.roles.map((role) => row.states[role]?.error).find(Boolean) || ''
-  row.ready =
-    row.profiles.length > 0 &&
-    row.request.roles.every((role) => row.states[role]?.status === 'ready')
+  row.ready = row.request.roles.every((role) => row.states[role]?.status === 'ready')
 }
 
 function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }> {
@@ -437,8 +523,9 @@ function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }>
       owner,
       request: {
         entity_type: owner.category,
-        entity_id: owner.category === 'scene' ? null : owner.characterId,
-        reference_subject_id: owner.subjectId,
+        character_id: owner.characterId,
+        scene_id: owner.sceneId,
+        prop_id: owner.propId,
         outfit_variant_id: variant.outfitId,
         tool_preset_id: form.toolId!,
         roles: variant.roles,
@@ -459,8 +546,9 @@ const requestKey = (owner: ReferenceOwner, request: ReferenceRequest) =>
     owner.key,
     request.tool_preset_id,
     props.tools.find((tool) => tool.id === request.tool_preset_id)?.prompt_type,
-    request.entity_id,
-    request.reference_subject_id,
+    request.character_id,
+    request.scene_id,
+    request.prop_id,
     request.outfit_variant_id,
     request.source_mode,
     request.canvas_asset_id,
@@ -491,53 +579,25 @@ const applyPreview = (
   preview: ReferencePromptPreview,
   roles = row.request.roles,
 ) => {
-  const profiles = preview.visual_profiles || []
-  const refs = visualProfileRefs(profiles)
-  // 局部重生成遇到来源更新时，旧用途不能冒用新修订号提交；保留文字供用户检查。
-  if (
-    row.profiles.length &&
-    JSON.stringify(row.request.visual_profile_refs) !== JSON.stringify(refs)
-  ) {
-    for (const role of row.request.roles.filter((role) => !roles.includes(role))) {
-      row.states[role] = { status: 'failed', error: t('referenceLibrary.batch.profileChanged') }
-    }
-  }
   const baseline = row.baseline ? JSON.parse(row.baseline) : {}
   for (const role of roles) {
     const prompt = preview.prompts[role]
-    if (profiles.length && prompt?.positive.trim()) {
-      row.request.prompts[role] = { ...prompt }
-      baseline[role] = { ...prompt }
+    if (typeof prompt === 'string' && prompt.trim()) {
+      row.request.prompts[role] = prompt
+      baseline[role] = prompt
       row.states[role] = { status: 'ready', error: '' }
     } else {
       row.states[role] = { status: 'failed', error: t('referenceLibrary.errors.prompt') }
     }
   }
   row.baseline = JSON.stringify(baseline)
-  row.profiles = profiles
-  row.request.visual_profile_refs = refs
-  row.rebuilt = preview.warnings?.includes('reference.profile_rebuilt') || false
-  // 同人物其它造型可能引用同一身份摘要；修订变化时保留手改文字并要求重新准备。
-  for (const sibling of rowCache.values()) {
-    if (
-      sibling === row ||
-      !sibling.profiles.some((old) =>
-        profiles.some((profile) => old.id === profile.id && old.revision !== profile.revision),
-      )
-    ) {
-      continue
-    }
-    for (const role of sibling.request.roles) {
-      sibling.states[role] = { status: 'failed', error: t('referenceLibrary.batch.profileChanged') }
-    }
-    syncRow(sibling)
-  }
 }
 
 const toPreviewRequest = (request: ReferenceTaskRequest): ReferenceRequest => ({
   entity_type: request.entity_type,
-  entity_id: request.entity_id,
-  reference_subject_id: request.reference_subject_id,
+  character_id: request.character_id,
+  scene_id: request.scene_id,
+  prop_id: request.prop_id,
   outfit_variant_id: request.outfit_variant_id,
   tool_preset_id: request.tool_preset_id,
   roles: request.roles,
@@ -545,7 +605,7 @@ const toPreviewRequest = (request: ReferenceTaskRequest): ReferenceRequest => ({
   source_asset_ids: request.source_asset_ids,
   canvas_asset_id: request.canvas_asset_id,
   sizes: request.sizes,
-  refresh_visual_profiles: request.refresh_visual_profiles,
+  refresh_prompts: request.refresh_prompts,
   ...(request.output_language ? { output_language: request.output_language } : {}),
 })
 
@@ -568,7 +628,7 @@ const prepareRow = async (
           .filter((role) => selection.sizes?.[role])
           .map((role) => [role, selection.sizes![role]]),
       ),
-      refresh_visual_profiles: force,
+      refresh_prompts: force,
     })
     if (token !== sequence) return
     applyPreview(row, preview, roles)
@@ -618,7 +678,8 @@ const finishActiveBatch = (job: BackgroundJob) => {
         : t('referenceLibrary.errors.prompt')
     for (const [index, row] of batch.rows.entries()) {
       if (!batch.finished.has(index)) {
-        for (const role of row.request.roles) {
+        const targetRoles = batch.rolesList[index] ?? row.request.roles
+        for (const role of targetRoles) {
           row.states[role] = { status: 'failed', error: fallbackError }
         }
         row.running = false
@@ -646,21 +707,22 @@ const handlePromptBatchEvent = (event: JobStreamEvent, currentJob: BackgroundJob
   }
   const row = activeBatch.rows[index]
   if (!row) return
+  const targetRoles = activeBatch.rolesList[index] ?? row.request.roles
   const itemStatus = event.data.status
   if (itemStatus === 'running') {
     row.running = true
-    for (const role of row.request.roles) row.states[role] = { status: 'preparing', error: '' }
+    for (const role of targetRoles) row.states[role] = { status: 'preparing', error: '' }
   } else if (itemStatus === 'succeeded' || itemStatus === 'failed') {
     activeBatch.finished.add(index)
     if (itemStatus === 'succeeded' && event.data.preview && typeof event.data.preview === 'object') {
-      applyPreview(row, event.data.preview as ReferencePromptPreview)
+      applyPreview(row, event.data.preview as ReferencePromptPreview, targetRoles)
     } else {
       const errorMessage = formatJobError(
         event.data.error_code,
         event.data.error_params,
         t('referenceLibrary.errors.prompt'),
       )
-      for (const role of row.request.roles) {
+      for (const role of targetRoles) {
         row.states[role] = { status: 'failed', error: errorMessage }
       }
     }
@@ -678,7 +740,8 @@ const handlePromptBatchError = (error: ApiError, currentJob: BackgroundJob | nul
   const errorMessage = apiErrorMessage(error, t, t('referenceLibrary.errors.stream'))
   for (const [index, row] of batch.rows.entries()) {
     if (!batch.finished.has(index)) {
-      for (const role of row.request.roles) {
+      const targetRoles = batch.rolesList[index] ?? row.request.roles
+      for (const role of targetRoles) {
         row.states[role] = { status: 'failed', error: errorMessage }
       }
       row.running = false
@@ -693,6 +756,7 @@ const promptBatchJob = useJob<ReferencePromptBatchRunState>(
   'comic_project',
   () => props.projectId,
   {
+    kind: 'reference_prompt_batch',
     reducer: reduceReferencePromptBatchEvent,
     initialState: () => createReferencePromptBatchRunState(props.projectId),
     autoDiscover: true,
@@ -724,49 +788,32 @@ const suspendPreparation = async () => {
   }
 }
 
-const prepare = async () => {
-  if (disposed || !selectionValid.value || selectionLocked.value || hasExternalActiveBatch.value) {
-    return
-  }
-  const missing: PreparedRow[] = []
-  rows.value = requests().map(({ owner, request }) => {
-    const key = requestKey(owner, request)
-    let row = rowCache.get(key)
-    if (!row) {
-      row = reactive<PreparedRow>({
-        key,
-        owner,
-        request: { ...request, candidate_count: form.candidateCount, prompts: {} },
-        error: '',
-        baseline: '',
-        profiles: [],
-        dirty: false,
-        busy: false,
-        ready: false,
-        rebuilt: false,
-        running: false,
-        activeTab: `${owner.key}:${request.roles[0]}`,
-        states: Object.fromEntries(
-          request.roles.map((role) => [role, { status: 'pending' as PromptStatus, error: '' }]),
-        ),
-      })
-      rowCache.set(key, row)
-      missing.push(row)
-    } else {
-      row.request.candidate_count = form.candidateCount
-      row.request.sizes = request.sizes
-    }
-    return row
-  })
-  stage.value = 1
-  if (!missing.length) return
+const runPromptBatch = async (
+  batchRows: PreparedRow[],
+  force = false,
+  rolesList?: ReferenceRole[][],
+) => {
+  if (!batchRows.length) return
+  const resolvedRolesList = rolesList ?? batchRows.map((row) => [...row.request.roles])
   const token = ++sequence
   preparing.value = true
-  const batchRows = missing
   try {
     const { job } = await submitReferencePromptBatch(
       props.projectId,
-      batchRows.map((row) => toPreviewRequest(row.request)),
+      batchRows.map((row, index) => {
+        const selection = toPreviewRequest(row.request)
+        const targetRoles = resolvedRolesList[index] ?? row.request.roles
+        return {
+          ...selection,
+          roles: targetRoles,
+          sizes: Object.fromEntries(
+            targetRoles
+              .filter((role) => selection.sizes?.[role])
+              .map((role) => [role, selection.sizes![role]!]),
+          ),
+          refresh_prompts: force,
+        }
+      }),
       form.outputLanguage,
     )
     if (disposed || token !== sequence) return
@@ -786,6 +833,7 @@ const prepare = async () => {
         token,
         jobId: job.id,
         rows: batchRows,
+        rolesList: resolvedRolesList,
         finished: new Set<number>(),
         resolve,
       }
@@ -795,26 +843,64 @@ const prepare = async () => {
   } catch (error) {
     if (!disposed && token === sequence) {
       const message = apiErrorMessage(error, t, t('referenceLibrary.errors.prompt'))
-      for (const row of batchRows) {
-        for (const role of row.request.roles) {
+      batchRows.forEach((row, index) => {
+        const targetRoles = resolvedRolesList[index] ?? row.request.roles
+        for (const role of targetRoles) {
           row.states[role] = { status: 'failed', error: message }
         }
         row.running = false
         syncRow(row)
-      }
+      })
       preparing.value = false
     }
   }
 }
 
-const confirmRowReplacement = async (row: PreparedRow, roles = row.request.roles) => {
+const prepare = async () => {
+  if (disposed || !selectionValid.value || selectionLocked.value || hasExternalActiveBatch.value) {
+    return
+  }
+  const missing: PreparedRow[] = []
+  rows.value = requests().map(({ owner, request }) => {
+    const key = requestKey(owner, request)
+    let row = rowCache.get(key)
+    if (!row) {
+      row = reactive<PreparedRow>({
+        key,
+        owner,
+        request: { ...request, candidate_count: form.candidateCount, prompts: {} },
+        error: '',
+        baseline: '',
+        ready: false,
+        running: false,
+        activeTab: `${owner.key}:${request.roles[0]}`,
+        states: Object.fromEntries(
+          request.roles.map((role) => [role, { status: 'pending' as PromptStatus, error: '' }]),
+        ),
+      })
+      rowCache.set(key, row)
+      missing.push(row)
+    } else {
+      row.request.candidate_count = form.candidateCount
+      row.request.sizes = request.sizes
+    }
+    return row
+  })
+  stage.value = 1
+  if (!missing.length) return
+  await runPromptBatch(missing, false)
+}
+
+const hasModifiedPrompts = (row: PreparedRow, roles = row.request.roles) => {
   const baseline = row.baseline ? JSON.parse(row.baseline) : {}
-  if (
-    roles.some(
-      (role) =>
-        baseline[role] && JSON.stringify(baseline[role]) !== JSON.stringify(row.request.prompts[role]),
-    )
-  ) {
+  return roles.some(
+    (role) =>
+      baseline[role] && JSON.stringify(baseline[role]) !== JSON.stringify(row.request.prompts[role]),
+  )
+}
+
+const confirmRowReplacement = async (row: PreparedRow, roles = row.request.roles) => {
+  if (hasModifiedPrompts(row, roles)) {
     try {
       await ElMessageBox.confirm(
         t('referenceLibrary.replacePrompts'),
@@ -828,12 +914,77 @@ const confirmRowReplacement = async (row: PreparedRow, roles = row.request.roles
   return true
 }
 
+const regenerateAllPrompts = async () => {
+  if (
+    disposed ||
+    !rows.value.length ||
+    preparing.value ||
+    submitting.value ||
+    hasExternalActiveBatch.value ||
+    rows.value.some((row) => row.running)
+  ) {
+    return
+  }
+  if (rows.value.some((row) => hasModifiedPrompts(row))) {
+    try {
+      await ElMessageBox.confirm(
+        t('referenceLibrary.replacePrompts'),
+        t('referenceLibrary.batch.regenerateAll'),
+        { type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+  if (disposed || preparing.value || submitting.value || hasExternalActiveBatch.value) return
+  const batchRows = [...rows.value]
+  for (const row of batchRows) {
+    row.ready = false
+    row.running = false
+    row.error = ''
+    for (const role of row.request.roles) {
+      row.states[role] = { status: 'pending', error: '' }
+    }
+  }
+  await runPromptBatch(batchRows, true)
+}
+
+const retryFailedPrompts = async () => {
+  if (
+    disposed ||
+    preparing.value ||
+    submitting.value ||
+    hasExternalActiveBatch.value ||
+    rows.value.some((row) => row.running)
+  ) {
+    return
+  }
+  const failedTargets = rows.value
+    .map((row) => ({
+      row,
+      roles: row.request.roles.filter((role) => row.states[role]?.status === 'failed'),
+    }))
+    .filter((entry) => entry.roles.length > 0)
+  if (!failedTargets.length) return
+  for (const { row, roles } of failedTargets) {
+    row.ready = false
+    row.running = false
+    row.error = ''
+    for (const role of roles) {
+      row.states[role] = { status: 'pending', error: '' }
+    }
+  }
+  await runPromptBatch(
+    failedTargets.map((entry) => entry.row),
+    true,
+    failedTargets.map((entry) => entry.roles),
+  )
+}
+
 const retryRow = async (row: PreparedRow, force = false, confirmed = false) => {
   if (
     disposed ||
     row.running ||
-    row.dirty ||
-    (row.busy && !confirmed) ||
     submitting.value ||
     (preparing.value && row.request.roles.every((role) => row.states[role]?.status === 'pending'))
   ) {
@@ -841,17 +992,6 @@ const retryRow = async (row: PreparedRow, force = false, confirmed = false) => {
   }
   const token = sequence
   if (!confirmed && !(await confirmRowReplacement(row))) return
-  if (force) {
-    try {
-      await ElMessageBox.confirm(
-        t('referenceLibrary.visual.reextractConfirm'),
-        t('referenceLibrary.visual.reextract'),
-        { type: 'warning' },
-      )
-    } catch {
-      return
-    }
-  }
   if (token !== sequence || row.running || submitting.value) return
   await prepareRow(row, token, force)
 }
@@ -860,8 +1000,6 @@ const retryPrompt = async (row: PreparedRow, role: ReferenceRole) => {
   if (
     disposed ||
     row.running ||
-    row.dirty ||
-    row.busy ||
     submitting.value ||
     !['ready', 'failed'].includes(row.states[role]?.status || 'pending')
   ) {
@@ -870,15 +1008,7 @@ const retryPrompt = async (row: PreparedRow, role: ReferenceRole) => {
   const token = sequence
   if (!(await confirmRowReplacement(row, [role]))) return
   if (token !== sequence || row.running || submitting.value) return
-  await prepareRow(row, token, false, [role])
-}
-
-const profileUpdated = async (row: PreparedRow, profiles: VisualProfile[]) => {
-  if (disposed) return
-  row.profiles = profiles
-  row.dirty = false
-  row.ready = false
-  await retryRow(row, false, true)
+  await prepareRow(row, token, true, [role])
 }
 
 const ready = computed(
@@ -893,9 +1023,7 @@ const ready = computed(
         row.ready &&
         !row.running &&
         !row.error &&
-        !row.dirty &&
-        !row.busy &&
-        row.request.roles.every((role) => Boolean(row.request.prompts[role]?.positive.trim())),
+        row.request.roles.every((role) => Boolean((row.request.prompts[role] || '').trim())),
     ),
 )
 
@@ -921,12 +1049,20 @@ const submit = async () => {
   submitting.value = true
   try {
     // 冻结本次输入，后来返回修改不会写入正在生成或已完成的任务。
-    const items: ReferenceTaskRequest[] = JSON.parse(currentInput.value)
-    const submissions = await createReferenceBatch(props.projectId, items, form.outputLanguage)
+    const snapshot = currentInput.value
+    const parsed = JSON.parse(snapshot) as {
+      items: ReferenceTaskRequest[]
+      negative_prompt: string
+      negative_prompt_preset_id: number | null
+    }
+    const submissions = await createReferenceBatch(props.projectId, parsed.items, form.outputLanguage, {
+      negative_prompt: parsed.negative_prompt,
+      negative_prompt_preset_id: parsed.negative_prompt_preset_id,
+    })
     const jobs = submissions.map((entry) => entry.job)
     const tasks = submissions.map((entry) => entry.task)
     jobsStore.upsertJobs(jobs)
-    submittedInput.value = JSON.stringify(items)
+    submittedInput.value = snapshot
     createdTasks.value.push(...tasks)
     stage.value = 2
     emit('submitted', tasks, jobs)
@@ -946,6 +1082,35 @@ const cleanupSubscription = () => {
   activeBatchJobId.value = null
   promptBatchJob.stop()
   pending?.resolve()
+}
+
+const hasUnsavedPromptEdits = computed(() => {
+  if (stage.value === 2 && !draftChanged.value) return false
+  if (rows.value.some((row) => hasModifiedPrompts(row))) return true
+  if (negativePromptEdited.value && draftChanged.value) return true
+  return false
+})
+
+const batchUnsavedGuard = useUnsavedGuard({
+  isDirty: hasUnsavedPromptEdits,
+})
+
+const confirmCloseIfEdited = async (): Promise<boolean> => {
+  if (submitting.value) return false
+  if (!hasUnsavedPromptEdits.value) return true
+  return batchUnsavedGuard.confirmDiscard()
+}
+
+const handleBeforeClose = async (done: () => void) => {
+  if (await confirmCloseIfEdited()) {
+    done()
+  }
+}
+
+const requestClose = async () => {
+  if (await confirmCloseIfEdited()) {
+    close()
+  }
 }
 
 const close = () => {
@@ -968,6 +1133,7 @@ onBeforeUnmount(() => cleanupSubscription())
     :close-on-click-modal="!submitting"
     :close-on-press-escape="!submitting"
     :show-close="!submitting"
+    :before-close="handleBeforeClose"
     @close="close"
   >
     <template #header>
@@ -1019,9 +1185,15 @@ onBeforeUnmount(() => cleanupSubscription())
           </el-select>
         </el-form-item>
         <el-form-item :label="t('referenceLibrary.candidateCount')">
-          <el-input-number v-model="form.candidateCount" class="tabular" :min="1" :max="4" />
+          <el-input-number
+            v-model="form.candidateCount"
+            class="tabular batch-candidate-count"
+            :min="1"
+            :max="4"
+            controls-position="right"
+          />
         </el-form-item>
-        <el-form-item :label="t('aiOutputLanguage.label')">
+        <el-form-item for="" :label="t('aiOutputLanguage.label')">
           <template #label>
             <span class="field-with-info">
               {{ t('aiOutputLanguage.label') }}
@@ -1031,6 +1203,7 @@ onBeforeUnmount(() => cleanupSubscription())
           <OutputLanguageSelect
             v-model="form.outputLanguage"
             variant="form"
+            :aria-label="t('aiOutputLanguage.label')"
             :disabled="selectionLocked"
             test-id="reference-batch-output-language"
           />
@@ -1079,7 +1252,7 @@ onBeforeUnmount(() => cleanupSubscription())
           </el-checkbox>
         </el-checkbox-group>
       </section>
-      <el-form-item :label="t('referenceLibrary.inputImages')">
+      <el-form-item for="" :label="t('referenceLibrary.inputImages')">
         <template #label>
           <span class="field-with-info">
             {{ t('referenceLibrary.inputImages') }}
@@ -1088,6 +1261,7 @@ onBeforeUnmount(() => cleanupSubscription())
         </template>
         <el-segmented
           v-model="form.sourceMode"
+          :aria-label="t('referenceLibrary.inputImages')"
           :options="['auto', 'none'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
         />
       </el-form-item>
@@ -1123,6 +1297,7 @@ onBeforeUnmount(() => cleanupSubscription())
         <strong>{{ owner.name }}</strong>
         <el-form-item
           v-if="owner.category === 'character' && form.roles.character.some((role) => role !== 'identity_face')"
+          for=""
           :label="t('referenceLibrary.applicability')"
         >
           <template #label>
@@ -1203,6 +1378,34 @@ onBeforeUnmount(() => cleanupSubscription())
           <div class="batch-progress-actions">
             <span class="tabular">{{ t('referenceLibrary.batch.promptCounts', progress) }}</span>
             <el-button
+              v-if="progress.failed > 0"
+              size="small"
+              type="warning"
+              plain
+              :disabled="
+                preparing ||
+                submitting ||
+                hasExternalActiveBatch ||
+                rows.some((row) => row.running)
+              "
+              @click="retryFailedPrompts"
+            >
+              {{ t('referenceLibrary.batch.retryFailed', { count: progress.failed }) }}
+            </el-button>
+            <el-button
+              v-if="rows.length"
+              size="small"
+              :disabled="
+                preparing ||
+                submitting ||
+                hasExternalActiveBatch ||
+                rows.some((row) => row.running)
+              "
+              @click="regenerateAllPrompts"
+            >
+              {{ t('referenceLibrary.batch.regenerateAll') }}
+            </el-button>
+            <el-button
               v-if="preparing && activeBackgroundBatchJob"
               size="small"
               @click="suspendPreparation"
@@ -1220,6 +1423,54 @@ onBeforeUnmount(() => cleanupSubscription())
         <p v-if="currentPrompts" class="batch-help">
           {{ t('referenceLibrary.batch.currentPrompt', { name: currentPrompts }) }}
         </p>
+        <el-alert
+          v-if="progress.failed > 0 && !preparing"
+          class="batch-prompt-progress__alert"
+          type="warning"
+          :closable="false"
+          :title="t('referenceLibrary.batch.failedSummary', { count: progress.failed }, progress.failed)"
+        />
+      </div>
+      <div class="batch-negative-panel">
+        <div class="batch-negative-panel__header">
+          <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
+          <RouterLink
+            :to="settingsNegativePresetsLocation"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="batch-negative-panel__link"
+          >
+            {{ t('negativePresets.manageLink') }}
+          </RouterLink>
+        </div>
+        <el-select
+          v-if="negativePresetsList.length > 0"
+          v-model="form.negativePresetId"
+          size="small"
+          clearable
+          :value-on-clear="null"
+          :disabled="submitting"
+          :aria-label="t('negativePresets.selectPresetPlaceholder')"
+          :placeholder="t('negativePresets.selectPresetPlaceholder')"
+          @change="handleBatchNegativePresetChange"
+        >
+          <el-option
+            v-for="preset in negativePresetsList"
+            :key="preset.id"
+            :value="preset.id"
+            :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+          />
+        </el-select>
+        <el-input
+          v-model="form.negativePrompt"
+          type="textarea"
+          :rows="2"
+          :disabled="submitting"
+          :aria-label="t('negativePresets.runNegativeLabel')"
+          :placeholder="t('negativePresets.runNegativePlaceholder')"
+          @input="negativePromptEdited = true"
+        />
+        <p class="batch-help">{{ t('negativePresets.runNegativeHint') }}</p>
       </div>
       <el-collapse>
         <el-collapse-item
@@ -1243,34 +1494,13 @@ onBeforeUnmount(() => cleanupSubscription())
           </template>
           <div class="batch-row-actions">
             <el-button
-              v-if="row.error && row.request.roles.length > 1"
-              :disabled="row.running || submitting || row.dirty || row.busy"
-              @click="retryRow(row)"
-            >
-              {{ t('referenceLibrary.batch.retrySubject') }}
-            </el-button>
-            <el-button
-              v-if="row.profiles.length"
-              :disabled="row.running || submitting || row.dirty || row.busy"
+              v-if="row.request.roles.length > 1"
+              :disabled="row.running || submitting"
               @click="retryRow(row, true)"
             >
-              {{ t('referenceLibrary.visual.reextract') }}
+              {{ t(row.error ? 'referenceLibrary.batch.retrySubject' : 'referenceLibrary.batch.regenerateSubject') }}
             </el-button>
           </div>
-          <el-alert
-            v-if="row.rebuilt"
-            type="info"
-            :closable="false"
-            :title="t('referenceLibrary.visual.rebuilt')"
-          />
-          <VisualProfileEditor
-            :profiles="row.profiles"
-            :disabled="row.running || submitting"
-            :confirm-replacement="() => confirmRowReplacement(row)"
-            @updated="profileUpdated(row, $event)"
-            @dirty="row.dirty = $event"
-            @busy="row.busy = $event"
-          />
           <el-tabs v-model="row.activeTab">
             <el-tab-pane
               v-for="role in row.request.roles"
@@ -1289,8 +1519,6 @@ onBeforeUnmount(() => cleanupSubscription())
                   :disabled="
                     row.running ||
                     submitting ||
-                    row.dirty ||
-                    row.busy ||
                     row.states[role]!.status === 'pending'
                   "
                   :aria-label="
@@ -1310,21 +1538,14 @@ onBeforeUnmount(() => cleanupSubscription())
                 :closable="false"
                 :title="row.states[role]!.error"
               />
-              <el-form v-if="row.request.prompts[role]" label-position="top">
+              <el-form v-if="row.request.prompts[role] !== undefined" label-position="top">
                 <el-form-item :label="t('imageSpecs.positivePrompt')">
                   <el-input
-                    v-model="row.request.prompts[role]!.positive"
+                    :model-value="row.request.prompts[role] || ''"
                     type="textarea"
                     :rows="4"
                     :disabled="submitting || row.states[role]!.status === 'preparing'"
-                  />
-                </el-form-item>
-                <el-form-item :label="t('imageSpecs.negativePromptTitle')">
-                  <el-input
-                    v-model="row.request.prompts[role]!.negative"
-                    type="textarea"
-                    :rows="2"
-                    :disabled="submitting || row.states[role]!.status === 'preparing'"
+                    @update:model-value="row.request.prompts[role] = $event"
                   />
                 </el-form-item>
               </el-form>
@@ -1332,12 +1553,6 @@ onBeforeUnmount(() => cleanupSubscription())
           </el-tabs>
         </el-collapse-item>
       </el-collapse>
-      <el-alert
-        v-if="rows.some((row) => row.error)"
-        type="warning"
-        :closable="false"
-        :title="t('referenceLibrary.batch.previewFailed')"
-      />
     </section>
 
     <!-- 阶段 2：后台图片生成进度 -->
@@ -1360,13 +1575,10 @@ onBeforeUnmount(() => cleanupSubscription())
       <p class="batch-help">{{ t('referenceLibrary.batch.generationHelp') }}</p>
       <article v-for="task in generationTasks" :key="task.id" class="batch-generation-task">
         <div class="batch-progress-heading">
-          <strong>
+          <strong class="batch-generation-task__title">
             {{
               task.entity_type === 'character'
-                ? selectionLabel(
-                    task.subject_name || task.character_name || '',
-                    task.outfit_variant_id,
-                  )
+                ? selectionLabel(task.subject_name || '', task.outfit_variant_id)
                 : task.subject_name
             }}
           </strong>
@@ -1381,9 +1593,12 @@ onBeforeUnmount(() => cleanupSubscription())
           :label="t('referenceLibrary.batch.imageProgress', taskProgress(task))"
           show-text
         />
-        <p class="batch-help tabular">
-          {{ t('referenceLibrary.batch.imageProgress', taskProgress(task)) }}
-        </p>
+        <div class="batch-generation-task__meta tabular">
+          <span class="batch-help">{{ t('referenceLibrary.batch.imageProgress', taskProgress(task)) }}</span>
+          <span v-if="taskProgress(task).failed > 0" class="batch-help batch-generation-task__failed">
+            {{ t('referenceLibrary.batch.imageFailures', taskProgress(task)) }}
+          </span>
+        </div>
       </article>
       <el-alert
         v-if="generationAttention"
@@ -1422,7 +1637,7 @@ onBeforeUnmount(() => cleanupSubscription())
           }}
         </span>
         <div class="batch-footer">
-          <el-button :disabled="submitting" @click="close">{{ t('projects.cancel') }}</el-button>
+          <el-button :disabled="submitting" @click="requestClose">{{ t('projects.cancel') }}</el-button>
           <el-button v-if="reviewing" :disabled="submitting" @click="back">
             {{ t('referenceLibrary.batch.back') }}
           </el-button>
@@ -1470,7 +1685,7 @@ onBeforeUnmount(() => cleanupSubscription())
 :global(.reference-batch-dialog .el-dialog__body) {
   overflow-y: auto;
   min-height: 0;
-  scroll-padding-top: 84px;
+  scroll-padding-top: 148px;
 }
 
 :global(.reference-batch-dialog .el-dialog__header),
@@ -1561,8 +1776,32 @@ onBeforeUnmount(() => cleanupSubscription())
   background: var(--c-surface);
 }
 
-.batch-generation-task .batch-help:last-child {
-  margin: 6px 0 0;
+.batch-generation-task .batch-progress-heading {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.batch-generation-task__title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.batch-generation-task__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.batch-generation-task__meta .batch-help {
+  margin: 0;
+}
+
+.batch-generation-task__failed {
+  color: var(--c-job-failed-fg);
 }
 
 .batch-prompt-progress {
@@ -1575,6 +1814,40 @@ onBeforeUnmount(() => cleanupSubscription())
   border-radius: var(--radius-md);
   background: var(--c-surface);
   box-shadow: var(--shadow-sheet);
+}
+
+.batch-negative-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.batch-negative-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--c-ink-primary);
+}
+
+.batch-negative-panel__link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-accent-text);
+}
+
+.batch-negative-panel__link:hover {
+  text-decoration: underline;
+}
+
+.batch-negative-panel .batch-help {
+  margin-bottom: 0;
 }
 
 .batch-progress-heading,
@@ -1608,6 +1881,10 @@ onBeforeUnmount(() => cleanupSubscription())
 
 .batch-prompt-progress .batch-help {
   margin: 6px 0 0;
+}
+
+.batch-prompt-progress__alert {
+  margin-top: 8px;
 }
 
 .batch-row-title {
@@ -1651,8 +1928,13 @@ onBeforeUnmount(() => cleanupSubscription())
 
 .batch-grid {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.5fr) 120px minmax(0, 1fr);
   gap: 16px;
+  align-items: start;
+}
+
+.batch-candidate-count {
+  width: 100%;
 }
 
 .batch-category {

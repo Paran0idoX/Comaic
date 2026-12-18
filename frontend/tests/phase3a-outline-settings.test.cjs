@@ -276,10 +276,10 @@ test('ConversationPanel 距底超过 80px 暂停自动跟底并显示回到底�
   }
 })
 
-test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 LLM 诊断与 AbortController 取消流式对话', async () => {
+test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 LLM 诊断、大纲手动编辑与 AbortController 取消流式对话', async () => {
   const loader = createSrcLoader()
   const outlineUi = loader.load('components/outline/outlineUi.ts')
-  const outlineSnapshotRun = loader.load('runs/outlineSnapshot.ts')
+  const extractionRun = loader.load('runs/characterExtraction.ts')
   const activityHelpers = loader.load('utils/workspaceActivity.ts')
 
   const route = vue.reactive({
@@ -299,6 +299,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     active_config_id: 1,
     items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
   }
+  let storedVersions = []
 
   let activeSignal = null
   let rejectStream = null
@@ -314,8 +315,10 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     'element-plus': {
       ElMessage: {
         success() {},
+        info() {},
         error(msg) { errorMessages.push(msg) },
       },
+      ElMessageBox: { confirm: async () => {} },
     },
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
     'vue-router': {
@@ -335,17 +338,66 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
         thread_id: `thread-${pid}`,
         purpose: 'outline',
         outline_versions: [],
+        characters: [],
+        pending_extraction: null,
         messages: [],
       }),
-      confirmOutlineVersion: async (versionId) => ({
-        version_id: versionId,
-        version_no: 1,
-        outline: '# 大纲',
-        status: 'active',
-        created_at: '2026-12-12T00:00:00Z',
-        confirmed_at: '2026-12-12T00:05:00Z',
-        characters: [],
-      }),
+      listOutlineVersions: async () => [...storedVersions],
+      listProjectCharacters: async () => [],
+      getPendingCharacterExtraction: async () => null,
+      createOutlineVersion: async (projectId, payload) => {
+        const created = {
+          version_id: 99,
+          project_id: projectId,
+          version_no: 1,
+          outline: payload.content,
+          source: 'manual',
+          status: 'active',
+          created_at: '2026-12-12T00:00:00Z',
+          updated_at: '2026-12-12T00:00:00Z',
+          confirmed_at: null,
+        }
+        storedVersions = [created]
+        return created
+      },
+      updateOutlineVersion: async (versionId, payload) => {
+        const updated = {
+          version_id: versionId,
+          project_id: 1,
+          version_no: 1,
+          outline: payload.content,
+          source: 'manual',
+          status: 'active',
+          created_at: '2026-12-12T00:00:00Z',
+          updated_at: '2026-12-12T00:01:00Z',
+          confirmed_at: null,
+        }
+        storedVersions = [updated]
+        return updated
+      },
+      activateOutlineVersion: async (versionId) => storedVersions.find((v) => v.version_id === versionId),
+      confirmOutlineVersion: async (versionId) => {
+        const confirmed = {
+          version_id: versionId,
+          project_id: 1,
+          version_no: 1,
+          outline: '# 大纲',
+          source: 'manual',
+          status: 'active',
+          created_at: '2026-12-12T00:00:00Z',
+          updated_at: '2026-12-12T00:05:00Z',
+          confirmed_at: '2026-12-12T00:05:00Z',
+        }
+        storedVersions = [confirmed]
+        return confirmed
+      },
+      createProjectCharacter: async () => ({}),
+      updateProjectCharacter: async () => ({}),
+      deleteProjectCharacter: async () => undefined,
+      getProjectCharacterUsage: async () => ({ id: 1, binding_count: 0, scripts: [] }),
+      extractCharactersFromOutline: async () => ({ job: { id: 1, target_id: 1, status: 'queued' } }),
+      applyCharacterExtraction: async () => ({ proposal: {}, characters: [] }),
+      discardCharacterExtraction: async () => ({}),
       streamOutlineChat: ({ signal, onToken }) =>
         new Promise((_resolve, reject) => {
           activeSignal = signal
@@ -361,13 +413,16 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     '@/api/settings': { listLLMConfigs: async () => llmResponse },
     '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/layout/ProjectManagerDialog.vue': {},
+    '@/components/outline/CharacterExtractionDiffDrawer.vue': {},
     '@/components/outline/ConversationPanel.vue': {},
     '@/components/outline/OutlinePanel.vue': {},
+    '@/components/outline/ProjectCharacterDialog.vue': {},
     '@/components/outline/outlineUi': outlineUi,
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/OutputLanguageSelect.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/WorkspaceContextBar.vue': {},
-    '@/runs/outlineSnapshot': outlineSnapshotRun,
+    '@/runs/characterExtraction': extractionRun,
     '@/utils/workspaceActivity': activityHelpers,
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
@@ -383,7 +438,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
       useJob: () => ({
         job: vue.ref(null),
         status: vue.ref(null),
-        state: vue.ref(outlineSnapshotRun.createOutlineSnapshotRunState()),
+        state: vue.ref(extractionRun.createCharacterExtractionRunState()),
         isActive: vue.ref(false),
         attach: () => {},
         suspend: async () => {},
@@ -410,7 +465,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     await flush()
     assert.equal(state.streaming.value, true)
     assert.equal(activeSignal.aborted, false)
-    state.cancelActiveChat()
+    state.abortActiveChat(true)
     await pendingSend
     assert.equal(activeSignal.aborted, true)
     assert.equal(state.streaming.value, false)
@@ -418,18 +473,10 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     assert.equal(state.messages.value[1].streaming, false)
     assert.equal(errorMessages.length, 0)
 
-    // 确认大纲后出现「进入分页脚本」交接目标
-    state.versions.value = [
-      {
-        version_id: 99,
-        version_no: 1,
-        outline: '# 大纲',
-        status: 'active',
-        created_at: '2026-12-12T00:00:00Z',
-        confirmed_at: null,
-        characters: [],
-      },
-    ]
+    // 手动创建并确认大纲后出现「进入分页脚本」交接目标
+    await state.handleSaveOutline({ content: '# 大纲', saveAsNew: false })
+    assert.equal(state.versions.value.length, 1)
+    assert.equal(state.versions.value[0].version_id, 99)
     await state.confirmCurrentOutline()
     assert.deepEqual(state.scriptsHandoffLocation.value, {
       path: '/scripts',
@@ -459,13 +506,145 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     llmResponse = { active_config_id: null, items: [] }
     await state.checkLlmConfig()
     assert.equal(state.llmConfigMissing.value, true)
-    assert.equal(state.isDisabled.value, true)
+    assert.equal(state.isChatDisabled.value, true)
     const beforeCount = state.messages.value.length
     await state.sendMessage('缺配置不可发送')
     assert.equal(state.messages.value.length, beforeCount)
     void rejectStream
   } finally {
     unmountedHook?.()
+    scope.stop()
+  }
+})
+
+test('CharacterExtractionDiffDrawer 默认勾选新增/更新且不自动归档未提及角色，支持保留现值/采用提取值并提交合并载荷', async () => {
+  const emitted = []
+  const comp = compileSfcSetup('components/outline/CharacterExtractionDiffDrawer.vue', {
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: { success() {}, error() {}, warning() {}, info() {} },
+      ElMessageBox: { confirm: async () => 'confirm' },
+    },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/composables/useUnsavedGuard': {
+      useUnsavedGuard: ({ isDirty }) => ({
+        dirty: vue.computed(() => Boolean(vue.toValue(isDirty))),
+        confirmDiscard: async () => true,
+        bypassNextLeave: () => {},
+        dispose: () => {},
+      }),
+    },
+  })
+  const props = vue.reactive({
+    modelValue: true,
+    applying: false,
+    discarding: false,
+    proposal: {
+      id: 42,
+      project_id: 1,
+      outline_version_id: 10,
+      job_id: 900,
+      status: 'pending',
+      items: [
+        {
+          change_type: 'added',
+          character_key: 'new_char',
+          existing_character_id: null,
+          current: null,
+          extracted: {
+            character_key: 'new_char',
+            name: '新角色',
+            role: '配角',
+            background: '背景',
+            appearance: '银发',
+            negative_constraints: '',
+            default_hairstyle: '长发',
+            default_clothing: '披风',
+            default_accessories: '',
+            default_color_palette: '银灰',
+          },
+          changed_fields: [],
+        },
+        {
+          change_type: 'updated',
+          character_key: 'hero',
+          existing_character_id: 11,
+          current: {
+            id: 11,
+            project_id: 1,
+            character_key: 'hero',
+            name: '林夏',
+            role: '主角',
+            background: '旧背景',
+            appearance: '旧样貌',
+            negative_constraints: '',
+            default_hairstyle: '',
+            default_clothing: '',
+            default_accessories: '',
+            default_color_palette: '',
+            visual_type: 'realistic_human',
+            source: 'manual',
+            status: 'active',
+          },
+          extracted: {
+            character_key: 'hero',
+            name: '林夏',
+            role: '主角',
+            background: '新背景',
+            appearance: '新样貌',
+            negative_constraints: '',
+            default_hairstyle: '短发',
+            default_clothing: '工装',
+            default_accessories: '',
+            default_color_palette: '',
+          },
+          changed_fields: [{ field: 'appearance', current: '旧样貌', extracted: '新样貌' }],
+        },
+        {
+          change_type: 'missing',
+          character_key: 'old_npc',
+          existing_character_id: 12,
+          current: { id: 12, character_key: 'old_npc', name: '旧配角', appearance: '灰衣', visual_type: 'stylized_human' },
+          extracted: null,
+          changed_fields: [],
+        },
+      ],
+    },
+  })
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup(props, {
+      emit: (...args) => emitted.push(args),
+      expose() {},
+    }),
+  )
+  try {
+    assert.deepEqual(state.counts.value, { added: 1, updated: 1, unchanged: 0, missing: 1 })
+    assert.equal(state.selectedUpsertCount.value, 2)
+    assert.equal(state.selectedArchiveCount.value, 0, '缺失角色默认保留不自动归档')
+
+    // 对 updated 条目点击「保留现值」恢复旧字段，同时保留 visual_type
+    const updatedItem = state.editableItems.value[1]
+    assert.equal(updatedItem.draft.appearance, '新样貌')
+    assert.equal(updatedItem.draft.visual_type, 'realistic_human')
+    state.useCurrentValues(updatedItem)
+    assert.equal(updatedItem.draft.appearance, '旧样貌')
+    state.useExtractedValues(updatedItem)
+    assert.equal(updatedItem.draft.appearance, '新样貌')
+
+    // 勾选归档缺失角色并提交
+    state.editableItems.value[2].archive = true
+    assert.equal(state.selectedArchiveCount.value, 1)
+    state.handleApply()
+    assert.equal(emitted.length, 1)
+    assert.equal(emitted[0][0], 'apply')
+    assert.equal(emitted[0][1], 42)
+    assert.equal(emitted[0][2].upserts.length, 2)
+    assert.deepEqual(emitted[0][2].archive_character_ids, [12])
+
+    await state.handleDiscard()
+    assert.deepEqual(emitted[1], ['discard', 42])
+  } finally {
     scope.stop()
   }
 })
@@ -477,7 +656,7 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
   assert.equal(settingsUi.parseSettingsTab('api'), 'api')
   assert.equal(settingsUi.parseSettingsTab('review-rules'), 'review-rules')
   assert.equal(settingsUi.parseSettingsTab('evaluation'), 'evaluation')
-  assert.equal(settingsUi.parseSettingsTab('general'), 'evaluation')
+  assert.equal(settingsUi.parseSettingsTab('general'), 'api')
   assert.equal(settingsUi.parseSettingsTab('bad'), 'api')
 
   // OpenAI 兼容生图工具缺名称时返回 emptyTool 而非 ComfyUI 的 emptyWorkflow
@@ -629,7 +808,7 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
       listSystemPrompts: async () => [
         { key: 'outline_conversation', content: 'A', default_content: 'A', is_overridden: false, default_files: [] },
         { key: 'script_writer', content: 'B', default_content: 'B', is_overridden: false, default_files: [] },
-        { key: 'reference_visual_extraction', content: 'C', default_content: 'C', is_overridden: false, default_files: ['reference_visual_extraction_prompt.md'] },
+        { key: 'reference_prompt', content: 'C', default_content: 'C', is_overridden: false, default_files: ['reference_prompt.md'] },
       ],
       listLLMConfigs: async () => ({ items: [], active_config_id: null }),
       listModelSystemPrompts: async () => [],
@@ -656,10 +835,10 @@ test('SystemPromptManager 支持 @current-change 键盘切换节点及未保存�
     assert.equal(state.selectedId.value, 'task-outline_conversation')
 
     const writerNode = state.allNodes.value.find((n) => n.id === 'task-script_writer')
-    const referenceNode = state.allNodes.value.find((n) => n.id === 'task-reference_visual_extraction')
-    assert.ok(referenceNode, 'reference_visual_extraction node should appear under reference group')
+    const referenceNode = state.allNodes.value.find((n) => n.id === 'task-reference_prompt')
+    assert.ok(referenceNode, 'reference_prompt node should appear under reference group')
     state.handleCurrentChange(referenceNode)
-    assert.equal(state.selectedId.value, 'task-reference_visual_extraction')
+    assert.equal(state.selectedId.value, 'task-reference_prompt')
     state.handleCurrentChange(writerNode)
     assert.equal(state.selectedId.value, 'task-script_writer')
 
@@ -804,6 +983,7 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     '@/components/layout/ReturnToWorkspaceBar.vue': {},
     '@/components/settings/ImageToolManager.vue': {},
     '@/components/settings/JevSettingsCard.vue': {},
+    '@/components/settings/NegativePromptPresetManager.vue': {},
     '@/components/settings/ScriptReviewRuleManager.vue': {},
     '@/components/settings/SystemPromptManager.vue': {},
     '@/components/settings/settingsUi': settingsUi,
@@ -913,6 +1093,169 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     state.consistencySettings.occm_min = 80
     assert.equal(state.consistencySettingsDirty.value, true)
     assert.equal(state.hasUnsavedChanges.value, true)
+
+    // 恢复干净后测试键盘 Left/Right/Home/End 导航并聚焦激活标签
+    state.discardConsistencySettings()
+    assert.equal(state.hasUnsavedChanges.value, false)
+    const focusedTabs = []
+    for (const key of ['api', 'image-tools', 'prompts', 'review-rules', 'evaluation']) {
+      state.setTabButtonRef(key, { focus: () => focusedTabs.push(key) })
+    }
+    let keyPrevented = false
+    await state.handleSettingsTabKeydown({ key: 'ArrowRight', preventDefault: () => { keyPrevented = true } }, 4)
+    assert.equal(keyPrevented, true)
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.equal(focusedTabs.at(-1), 'api')
+    await state.handleSettingsTabKeydown({ key: 'ArrowLeft', preventDefault: () => {} }, 0)
+    assert.equal(state.activeSettingsTab.value, 'evaluation')
+    assert.equal(focusedTabs.at(-1), 'evaluation')
+    await state.handleSettingsTabKeydown({ key: 'Home', preventDefault: () => {} }, 4)
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.equal(focusedTabs.at(-1), 'api')
+
+    // 移动端横向可滚动检测控制右侧渐隐提示状态
+    state.tabsListRef.value = { scrollWidth: 500, clientWidth: 320, scrollLeft: 0 }
+    state.syncTabsScrollState()
+    assert.equal(state.canScrollTabsRight.value, true)
+    state.tabsListRef.value = { scrollWidth: 500, clientWidth: 320, scrollLeft: 180 }
+    state.syncTabsScrollState()
+    assert.equal(state.canScrollTabsRight.value, false)
+
+    // section=negative-presets 深链自动切到 image-tools、滚动定位并短暂高亮
+    let scrolledToNegative = false
+    state.negativePresetsAnchorRef.value = {
+      scrollIntoView: () => { scrolledToNegative = true },
+    }
+    route.query = { tab: 'image-tools', section: 'negative-presets', return_to: '/outline?project_id=3' }
+    await flush()
+    assert.equal(state.activeSettingsTab.value, 'image-tools')
+    state.onSettingsPanelAfterEnter()
+    await flush()
+    assert.equal(scrolledToNegative, true)
+    assert.equal(state.highlightNegativePresets.value, true)
+
+    // 从深链切走其他 tab 时清理 section 参数，不会弹回 image-tools
+    await state.selectSettingsTab('api')
+    assert.equal(state.activeSettingsTab.value, 'api')
+    assert.equal(route.query.section, undefined)
+  } finally {
+    scope.stop()
+  }
+})
+
+test('NegativePromptPresetManager 拦截未保存切换、显式内联校验且移除冲突的左下角设默认按钮', async () => {
+  let mountedHook = null
+  let confirmResult = false
+  let confirmCalls = 0
+  let createCalls = 0
+  let updateCalls = 0
+  const presetItems = [
+    {
+      id: 1,
+      name: '通用漫剧负向词',
+      kind: 'negative_prompt',
+      content: '',
+      description: '默认',
+      tag_content: 'lowres, bad hands',
+      natural_language_content: '',
+      is_default: true,
+    },
+    {
+      id: 2,
+      name: '厚涂画风负向词',
+      kind: 'negative_prompt',
+      content: '',
+      description: '',
+      tag_content: '',
+      natural_language_content: 'Avoid blurry strokes.',
+      is_default: false,
+    },
+  ]
+
+  const comp = compileSfcSetup('components/settings/NegativePromptPresetManager.vue', {
+    vue: {
+      ...vue,
+      onMounted: (fn) => { mountedHook = fn },
+      onBeforeUnmount: () => {},
+    },
+    '@element-plus/icons-vue': {},
+    'element-plus': {
+      ElMessage: { success() {}, error() {} },
+      ElMessageBox: {
+        confirm: async () => {
+          confirmCalls += 1
+          if (!confirmResult) throw 'cancel'
+          return 'confirm'
+        },
+      },
+    },
+    'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
+    '@/api/errors': { apiErrorMessage: (_e, _t, fb) => fb },
+    '@/api/imageSpecs': {
+      listImageSpecPresets: async () => presetItems.map((p) => ({ ...p })),
+      createImageSpecPreset: async (payload) => {
+        createCalls += 1
+        return { id: 3, ...payload }
+      },
+      updateImageSpecPreset: async (id, payload) => {
+        updateCalls += 1
+        return { id, ...payload }
+      },
+      deleteImageSpecPreset: async () => {},
+    },
+    '@/components/workspace/InfoTip.vue': {},
+  })
+
+  const emitted = []
+  const scope = vue.effectScope()
+  const state = scope.run(() =>
+    comp.setup({}, { emit: (e, v) => emitted.push([e, v]), expose() {} }),
+  )
+  try {
+    mountedHook()
+    await flush()
+    assert.equal(state.selectedId.value, 1)
+    assert.equal(state.dirty.value, false)
+
+    // 修改表单产生脏态 -> 切预设或新建时弹窗确认，取消则保留当前编辑
+    state.form.tag_content = 'lowres, extra limbs'
+    await flush()
+    assert.equal(state.dirty.value, true)
+    assert.deepEqual(emitted.at(-1), ['dirty-change', true])
+
+    confirmResult = false
+    assert.equal(await state.selectPreset(presetItems[1]), false)
+    assert.equal(confirmCalls, 1)
+    assert.equal(state.selectedId.value, 1)
+    assert.equal(state.form.tag_content, 'lowres, extra limbs')
+
+    assert.equal(await state.startCreate(), false)
+    assert.equal(confirmCalls, 2)
+    assert.equal(state.isCreating.value, false)
+
+    // 清空两个负向词框立即展示内联校验错误且阻止保存
+    state.form.tag_content = '   '
+    state.form.natural_language_content = ''
+    assert.equal(state.contentError.value, 'negativePresets.contentRequired')
+    assert.equal(await state.save(), false)
+    assert.equal(updateCalls, 0)
+
+    // 确认放弃后可切换到新建模式；缺名称和内容时点击保存显示内联报错
+    confirmResult = true
+    assert.equal(await state.startCreate(), true)
+    assert.equal(state.isCreating.value, true)
+    assert.equal(await state.save(), false)
+    assert.equal(state.nameError.value, 'negativePresets.nameRequired')
+    assert.equal(state.contentError.value, 'negativePresets.contentRequired')
+    assert.equal(createCalls, 0)
+
+    // 补齐名称和描述式负向词后保存成功
+    state.form.name = '水墨负向词'
+    state.form.natural_language_content = 'Avoid neon plastic sheen.'
+    assert.equal(state.nameError.value, '')
+    assert.equal(state.contentError.value, '')
+    assert.equal(await state.save(), true)
+    assert.equal(createCalls, 1)
   } finally {
     scope.stop()
   }
@@ -1055,11 +1398,14 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
     'views/OutlineWorkspaceView.vue',
     'components/outline/ConversationPanel.vue',
     'components/outline/OutlinePanel.vue',
+    'components/outline/CharacterExtractionDiffDrawer.vue',
+    'components/outline/ProjectCharacterDialog.vue',
   ]
   const settingsFiles = [
     'views/SettingsView.vue',
     'components/settings/ImageToolManager.vue',
     'components/settings/JevSettingsCard.vue',
+    'components/settings/NegativePromptPresetManager.vue',
     'components/settings/ScriptReviewRuleManager.vue',
     'components/settings/SystemPromptManager.vue',
     'components/settings/SystemPromptEditor.vue',
@@ -1104,7 +1450,7 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
   assert.match(outlineViewSource, /StageStatusStrip/)
   assert.match(outlineViewSource, /JobInlineBanner/)
   assert.match(outlineViewSource, /EmptyGuidance/)
-  assert.match(outlineViewSource, /52fr.*48fr/)
+  assert.match(outlineViewSource, /48fr.*52fr/)
 
   // /settings 专项检查：全页零渐变、零手写 tabindex="0" icon，InfoTip 严禁嵌套进 button 或 collapse #title
   for (const rel of settingsFiles) {
@@ -1131,10 +1477,36 @@ test('Phase 3A 结构与视觉红线自检：零重复 h1、零渐变设置页�
   assert.match(settingsViewSource, /ReturnToWorkspaceBar/)
   assert.match(settingsViewSource, /useUnsavedGuard/)
   assert.equal(settingsViewSource.includes('settings-unsaved-bar'), false, 'SettingsView must not render competing bottom unsaved bar')
-  assert.match(settingsViewSource, /role="tablist"/)
+  assert.doesNotMatch(settingsViewSource, /<nav[^>]*role="tablist"/, 'SettingsView must keep <nav> landmark and put role="tablist" on inner container')
+  assert.match(settingsViewSource, /<div[\s\S]*?role="tablist"/)
+  assert.match(settingsViewSource, /aria-controls="`settings-panel-/)
+  assert.match(settingsViewSource, /role="tabpanel"/)
+  assert.match(settingsViewSource, /aria-labelledby="settings-tab-/)
+  assert.match(settingsViewSource, /id="negative-presets"/)
+  assert.match(settingsViewSource, /@submit\.prevent="saveConfig"/)
+  assert.match(settingsViewSource, /settings-tabs--can-scroll-right/)
   assert.match(settingsViewSource, /<button[\s\S]*class="config-item"/)
   assert.match(settingsViewSource, /autocomplete="off"/)
   assert.match(settingsViewSource, /:spellcheck="false"/)
+
+  // SettingsView 中凡在 #label 内包含 InfoTip 的 el-form-item 均须声明 for=""，防止 button 嵌套进 <label>
+  const formItemsWithInfoTip =
+    settingsViewSource.match(/<el-form-item\b[\s\S]*?<\/el-form-item>/g)?.filter((block) =>
+      /<template #label>[\s\S]*?<InfoTip[\s\S]*?<\/template>/.test(block),
+    ) ?? []
+  assert.equal(formItemsWithInfoTip.length, 8)
+  for (const block of formItemsWithInfoTip) {
+    assert.match(block, /<el-form-item\b[^>]*\bfor=""/, 'el-form-item with #label InfoTip must pass for=""')
+    assert.match(block, /:aria-label=/, 'Control inside el-form-item[for=""] must carry explicit :aria-label')
+  }
+
+  const negativePresetsSource = read('components/settings/NegativePromptPresetManager.vue')
+  assert.doesNotMatch(negativePresetsSource, /setAsDefault/, 'NegativePromptPresetManager must not keep conflicting setAsDefault button')
+  assert.match(negativePresetsSource, /:aria-pressed=/)
+  assert.match(negativePresetsSource, /:aria-current=/)
+  assert.match(negativePresetsSource, /:spellcheck="false"/)
+  assert.match(negativePresetsSource, /@container\s*\(max-width:\s*920px\)/)
+  assert.match(negativePresetsSource, /role="alert"/)
 
   const jevSource = read('components/settings/JevSettingsCard.vue')
   assert.equal(/:key="`?\$\{loaded\}/.test(jevSource), false, 'JevSettingsCard must not use dynamic :key on threshold input')

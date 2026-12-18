@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { VideoPause } from '@element-plus/icons-vue'
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { JobStatus } from '@/api/jobs'
@@ -13,6 +13,8 @@ export type ScriptTimelineEvent = {
   content: string
   timestamp: string
   type: 'primary' | 'success' | 'warning' | 'danger' | 'info'
+  rawJson?: string
+  rawPayload?: Record<string, unknown>
 }
 
 const props = withDefaults(
@@ -49,6 +51,38 @@ const drawerVisible = computed({
 const eventCountLabel = computed(() =>
   t('scripts.progress.eventCount', { count: props.events.length }, props.events.length),
 )
+
+const expandedRawIds = ref<Set<number>>(new Set())
+
+watch(
+  () => props.visible,
+  (open) => {
+    if (!open && expandedRawIds.value.size > 0) {
+      expandedRawIds.value = new Set()
+    }
+  },
+)
+
+const handleRawToggle = (id: number, event: Event) => {
+  const isOpen = Boolean((event.target as HTMLDetailsElement | null)?.open)
+  const next = new Set(expandedRawIds.value)
+  if (isOpen) {
+    next.add(id)
+  } else {
+    next.delete(id)
+  }
+  expandedRawIds.value = next
+}
+
+const formatRawJson = (event: ScriptTimelineEvent): string => {
+  if (event.rawJson !== undefined) return event.rawJson
+  if (!event.rawPayload) return ''
+  try {
+    return JSON.stringify(event.rawPayload, null, 2)
+  } catch {
+    return ''
+  }
+}
 </script>
 
 <template>
@@ -117,6 +151,14 @@ const eventCountLabel = computed(() =>
             <div class="script-progress-drawer__item">
               <strong>{{ event.title }}</strong>
               <p class="prose-measure">{{ event.content }}</p>
+              <details
+                v-if="event.rawJson || event.rawPayload"
+                class="script-progress-drawer__raw"
+                @toggle="handleRawToggle(event.id, $event)"
+              >
+                <summary>{{ t('scripts.progress.technicalDetails') }}</summary>
+                <pre v-if="expandedRawIds.has(event.id)" class="script-progress-drawer__json"><code>{{ formatRawJson(event) }}</code></pre>
+              </details>
             </div>
           </el-timeline-item>
         </el-timeline>
@@ -216,6 +258,37 @@ const eventCountLabel = computed(() =>
   color: var(--c-ink-secondary);
   font-size: 13px;
   line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.script-progress-drawer__raw {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  font-size: 12px;
+  color: var(--c-ink-muted);
+}
+
+.script-progress-drawer__raw summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--c-ink-secondary);
+}
+
+.script-progress-drawer__json {
+  margin: 6px 0 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 </style>

@@ -26,6 +26,13 @@ class ProjectService:
 
         return self.repository.list_projects()
 
+    def pending_extraction_project_ids(self, project_ids: list[int]) -> set[int]:
+        """批量返回存在待审角色提取草案的项目 ID 集合。"""
+
+        return self.repository.list_project_ids_with_pending_character_extraction(
+            project_ids
+        )
+
     def get_project(self, project_id: int) -> ComicProject:
         """读取单个项目；不存在时抛出明确错误交给 API 映射为 404。"""
 

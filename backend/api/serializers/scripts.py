@@ -1,29 +1,32 @@
-"""分页脚本统一 DTO 序列化器：确保 HTTP 响应与 job_event 载荷字段完全一致。"""
+"""剧本、分段规划与分页脚本统一 DTO 序列化器。"""
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
 from pydantic import ValidationError
 
 from backend.api.schemas.script import (
-    ScriptCharacterResponse,
+    ComicScriptResponse,
     ScriptPageResponse,
     ScriptPageReviewAnnotation,
-    ScriptSceneResponse,
+    ScriptSectionCharacterResponse,
     ScriptSectionResponse,
-    ScriptTaskResponse,
+    ScriptSectionSceneItem,
 )
 from backend.models.comic import (
     ComicPage,
-    ScriptCharacter,
-    ScriptGenerationTask,
-    ScriptScene,
+    ComicScript,
+    ProjectScene,
     ScriptSection,
+    ScriptSectionCharacter,
 )
-from backend.models.enums import PageScriptSource, ScriptReviewDecision
+from backend.models.enums import (
+    PageScriptReviewStatus,
+    PageScriptSource,
+    ScriptReviewDecision,
+)
 from backend.models.scene_conditions import page_binding_payload
 from backend.models.script_review_rules import ScriptReviewEvidence
 
@@ -32,21 +35,18 @@ _PAGE_POINTER_RE = re.compile(r"^/pages/\d+/(.+)$")
 _PAGE_DIRECT_FIELDS = frozenset(
     {
         "scene_key",
-        "summary",
-        "characters",
-        "clothing",
-        "scene",
+        "visual_description",
         "composition",
-        "character_action",
+        "temporary_state",
         "dialogue",
     }
 )
-_SCENE_CONDITION_SUBFIELDS = frozenset({"time_of_day", "weather", "lighting", "atmosphere"})
+_SCENE_CONDITION_SUBFIELDS = frozenset(
+    {"time_of_day", "weather", "lighting", "atmosphere"}
+)
 
 
 def parse_page_pointer_target_field(source_path: str | None) -> str | None:
-    """将监督证据中的 JSON Pointer 归一化为页面字段路径，便于前端定位到具体表单项。"""
-
     if not isinstance(source_path, str):
         return None
     match = _PAGE_POINTER_RE.match(source_path.strip())
@@ -75,8 +75,6 @@ def extract_blocked_review_annotations(
     *,
     rule_names: dict[str, str] | None = None,
 ) -> list[ScriptPageReviewAnnotation]:
-    """从单页监督结论中提取逐规则 blocked 批注；通过或无逐项结果时返回空列表。"""
-
     if not isinstance(review, dict) or review.get("passed") is True:
         return []
     raw_results = review.get("rule_results")
@@ -85,7 +83,9 @@ def extract_blocked_review_annotations(
     raw_page_no = review.get("page_no")
     page_prefix = (
         f"/pages/{raw_page_no}/"
-        if isinstance(raw_page_no, int) and not isinstance(raw_page_no, bool) and raw_page_no > 0
+        if isinstance(raw_page_no, int)
+        and not isinstance(raw_page_no, bool)
+        and raw_page_no > 0
         else None
     )
     resolved_names = rule_names or {}
@@ -113,12 +113,20 @@ def extract_blocked_review_annotations(
         primary_evidence: ScriptReviewEvidence | None = None
         if page_prefix is not None:
             primary_evidence = next(
-                (entry for entry in evidence_list if entry.source_path.startswith(page_prefix)),
+                (
+                    entry
+                    for entry in evidence_list
+                    if entry.source_path.startswith(page_prefix)
+                ),
                 None,
             )
         if primary_evidence is None:
             primary_evidence = next(
-                (entry for entry in evidence_list if _PAGE_POINTER_RE.match(entry.source_path)),
+                (
+                    entry
+                    for entry in evidence_list
+                    if _PAGE_POINTER_RE.match(entry.source_path)
+                ),
                 evidence_list[0] if evidence_list else None,
             )
         raw_suggestions = item.get("revision_suggestions")
@@ -143,27 +151,122 @@ def extract_blocked_review_annotations(
     return annotations
 
 
-def task_to_response(task: ScriptGenerationTask) -> ScriptTaskResponse:
-    """把脚本任务 ORM 对象转换为 API 响应。"""
-
-    return ScriptTaskResponse(
-        id=task.id,
-        project_id=task.project_id,
-        outline_version_id=task.outline_version_id,
-        status=task.status.value,
-        mode=task.mode.value,
-        total_pages=task.total_pages,
-        target_page_no=task.target_page_no,
-        user_requirement=task.user_requirement,
-        section_plan=(
-            json.dumps(task.section_plan, ensure_ascii=False)
-            if isinstance(task.section_plan, (list, dict))
-            else task.section_plan
+def script_to_response(
+    script: ComicScript,
+    *,
+    section_count: int | None = None,
+    ready_page_count: int | None = None,
+    passed_page_count: int | None = None,
+    last_output_language: str | None = None,
+    generated_image_count: int | None = None,
+    selected_image_count: int | None = None,
+) -> ComicScriptResponse:
+    if section_count is None:
+        section_count = len(script.sections)
+    pages: list[ComicPage] | None = None
+    if (
+        ready_page_count is None
+        or passed_page_count is None
+        or generated_image_count is None
+        or selected_image_count is None
+    ):
+        pages = list(script.pages)
+    if ready_page_count is None:
+        assert pages is not None
+        ready_page_count = sum(
+            1 for page in pages if bool((page.visual_description or "").strip())
+        )
+    if passed_page_count is None:
+        assert pages is not None
+        passed_page_count = sum(
+            1
+            for page in pages
+            if bool((page.visual_description or "").strip())
+            and page.script_review_status == PageScriptReviewStatus.PASSED
+        )
+    if generated_image_count is None:
+        assert pages is not None
+        generated_image_count = sum(len(page.images) for page in pages)
+    if selected_image_count is None:
+        assert pages is not None
+        selected_image_count = sum(
+            1 for page in pages if page.selected_image_id is not None
+        )
+    return ComicScriptResponse(
+        id=script.id,
+        project_id=script.project_id,
+        outline_version_id=script.outline_version_id,
+        outline_version_no=(
+            script.outline_version.version_no
+            if script.outline_version is not None
+            else None
         ),
-        error_code=getattr(task, "error_code", None),
-        error_message=task.error_message,
-        created_at=task.created_at,
-        updated_at=task.updated_at,
+        title=script.title,
+        total_pages=script.total_pages,
+        user_requirement=script.user_requirement,
+        plan_status=script.plan_status.value,
+        plan_confirmed_at=script.plan_confirmed_at,
+        section_count=section_count,
+        ready_page_count=ready_page_count,
+        passed_page_count=passed_page_count,
+        last_output_language=last_output_language,
+        generated_image_count=generated_image_count,
+        selected_image_count=selected_image_count,
+        created_at=script.created_at,
+        updated_at=script.updated_at,
+    )
+
+
+def scene_item_to_response(scene: ProjectScene) -> ScriptSectionSceneItem:
+    return ScriptSectionSceneItem(
+        id=scene.id,
+        project_id=scene.project_id,
+        scene_key=scene.scene_key,
+        name=scene.name,
+        location_type=scene.location_type,
+        environment_details=scene.environment_details,
+        color_palette=scene.color_palette,
+        status=scene.status.value,
+    )
+
+
+def section_character_to_response(
+    item: ScriptSectionCharacter,
+) -> ScriptSectionCharacterResponse:
+    baseline = item.character
+    return ScriptSectionCharacterResponse(
+        id=item.id,
+        script_id=item.section.script_id if item.section is not None else None,
+        section_id=item.section_id,
+        section_no=item.section.section_no if item.section is not None else None,
+        character_id=item.character_id,
+        outfit_variant_id=item.outfit_variant_id,
+        character_key=baseline.character_key if baseline is not None else "",
+        name=baseline.name if baseline is not None else "",
+        section_role=item.section_role,
+        current_hairstyle=item.current_hairstyle,
+        current_clothing=item.current_clothing,
+        current_accessories=item.current_accessories,
+        temporary_changes=item.temporary_changes,
+        baseline_character=(
+            {
+                "id": baseline.id,
+                "character_key": baseline.character_key,
+                "name": baseline.name,
+                "role": baseline.role,
+                "background": baseline.background,
+                "appearance": baseline.appearance,
+                "default_hairstyle": baseline.default_hairstyle,
+                "default_clothing": baseline.default_clothing,
+                "default_accessories": baseline.default_accessories,
+                "default_color_palette": baseline.default_color_palette,
+                "visual_type": baseline.visual_type.value,
+            }
+            if baseline is not None
+            else None
+        ),
+        created_at=item.created_at,
+        updated_at=item.updated_at,
     )
 
 
@@ -172,104 +275,48 @@ def page_to_response(
     *,
     review_annotations: list[ScriptPageReviewAnnotation] | None = None,
 ) -> ScriptPageResponse:
-    """把页面 ORM 对象转换为脚本页面响应。"""
-
     raw_source = getattr(page, "script_source", PageScriptSource.GENERATED)
-    script_source = raw_source.value if isinstance(raw_source, PageScriptSource) else str(raw_source)
+    script_source = (
+        raw_source.value if isinstance(raw_source, PageScriptSource) else str(raw_source)
+    )
+    has_script = bool((page.visual_description or "").strip())
+    plan_outdated = (
+        has_script
+        and page.script_plan_version is not None
+        and page.script_plan_version < page.plan_version
+    )
+    bindings = page_binding_payload(page)
     return ScriptPageResponse(
         id=page.id,
         project_id=page.project_id,
+        script_id=page.script_id,
         section_id=page.section_id,
         section_no=page.section.section_no if page.section is not None else None,
-        task_id=page.section.task_id if page.section is not None else None,
-        scene_id=page.scene_id,
-        **page_binding_payload(page),
-        scene_key=page.script_scene.scene_key if page.script_scene is not None else None,
-        character_keys=[
-            character.character_key
-            for character in sorted(page.visual_characters, key=lambda item: item.character_key)
-        ],
         page_no=page.page_no,
-        summary=page.summary,
-        characters=page.characters,
-        clothing=page.clothing,
-        scene=page.scene,
+        planned_scene_id=page.planned_scene_id,
+        planned_scene_key=bindings["planned_scene_key"],
+        planned_scene_name=bindings["planned_scene_name"],
+        plan_beat=page.plan_beat or "",
+        plan_version=page.plan_version,
+        plan_outdated=plan_outdated,
+        scene_id=page.scene_id,
+        scene_key=bindings["scene_key"],
+        scene_name=bindings["scene_name"],
+        character_keys=[entry["character_key"] for entry in bindings["character_bindings"]],
+        character_bindings=bindings["character_bindings"],
+        scene_conditions=bindings["scene_conditions"],
+        visual_description=page.visual_description,
         composition=page.composition,
-        character_action=page.character_action,
+        temporary_state=page.temporary_state,
         dialogue=page.dialogue,
         status=page.status.value,
         script_source=script_source,
+        script_plan_version=page.script_plan_version,
         script_review_status=page.script_review_status.value,
         script_review_error=page.script_review_error,
         script_review_annotations=list(review_annotations or []),
         created_at=page.created_at,
         updated_at=page.updated_at,
-    )
-
-
-def scene_to_response(scene: ScriptScene) -> ScriptSceneResponse:
-    """把中心化场景设定 ORM 对象转换为 API 响应。"""
-
-    return ScriptSceneResponse(
-        id=scene.id,
-        task_id=scene.task_id,
-        scene_key=scene.scene_key,
-        name=scene.name,
-        location_type=scene.location_type,
-        time_of_day=scene.time_of_day,
-        lighting=scene.lighting,
-        weather=scene.weather,
-        environment_details=scene.environment_details,
-        color_palette=scene.color_palette,
-        negative_constraints=scene.negative_constraints,
-        selected_visual_version_id=scene.selected_visual_version_id,
-        reference_subject_id=scene.reference_subject_id,
-        created_at=scene.created_at,
-        updated_at=scene.updated_at,
-    )
-
-
-def character_to_response(character: ScriptCharacter) -> ScriptCharacterResponse:
-    """把分段角色设定 ORM 对象转换为 API 响应。"""
-
-    outline_character = character.outline_character
-
-    return ScriptCharacterResponse(
-        id=character.id,
-        task_id=character.section.task_id if character.section is not None else None,
-        section_id=character.section_id,
-        section_no=character.section.section_no if character.section is not None else None,
-        outline_character_id=character.outline_character_id,
-        outfit_variant_id=character.outfit_variant_id,
-        character_key=character.character_key,
-        name=character.name,
-        section_role=character.section_role,
-        current_hairstyle=character.current_hairstyle,
-        current_clothing=character.current_clothing,
-        current_accessories=character.current_accessories,
-        current_state=character.current_state,
-        emotion=character.emotion,
-        temporary_changes=character.temporary_changes,
-        negative_constraints=character.negative_constraints,
-        outline_character=(
-            {
-                "character_key": outline_character.character_key,
-                "name": outline_character.name,
-                "role": outline_character.role,
-                "background": outline_character.background,
-                "appearance": outline_character.appearance,
-                "negative_constraints": outline_character.negative_constraints,
-                "default_hairstyle": outline_character.default_hairstyle,
-                "default_clothing": outline_character.default_clothing,
-                "default_accessories": outline_character.default_accessories,
-                "default_color_palette": outline_character.default_color_palette,
-                "visual_type": outline_character.visual_type.value,
-            }
-            if outline_character is not None
-            else None
-        ),
-        created_at=character.created_at,
-        updated_at=character.updated_at,
     )
 
 
@@ -279,8 +326,6 @@ def section_to_response(
     include_pages: bool = True,
     annotations_by_page_id: dict[int, list[ScriptPageReviewAnnotation]] | None = None,
 ) -> ScriptSectionResponse:
-    """把脚本分段 ORM 对象转换为 API 响应。"""
-
     annotation_map = annotations_by_page_id or {}
     pages = (
         [
@@ -290,19 +335,35 @@ def section_to_response(
         if include_pages
         else []
     )
+    scenes = [
+        scene_item_to_response(scene)
+        for scene in sorted(section.scenes, key=lambda item: (item.scene_key, item.id))
+    ]
+    characters = [
+        section_character_to_response(item)
+        for item in sorted(
+            section.characters,
+            key=lambda value: (
+                value.character.character_key if value.character is not None else "",
+                value.id,
+            ),
+        )
+    ]
     return ScriptSectionResponse(
         id=section.id,
-        task_id=section.task_id,
+        script_id=section.script_id,
         section_no=section.section_no,
         page_start=section.page_start,
         page_end=section.page_end,
         title=section.title,
         description=section.description,
-        status=section.status.value,
-        error_message=section.error_message,
+        writing_status=section.writing_status.value,
+        error_code=section.error_code,
+        scenes=scenes,
+        characters=characters,
+        pages=pages,
         created_at=section.created_at,
         updated_at=section.updated_at,
-        pages=pages,
     )
 
 
@@ -311,9 +372,9 @@ def serialize_script_page(
     *,
     review_annotations: list[ScriptPageReviewAnnotation] | None = None,
 ) -> dict[str, Any]:
-    """生成与 HTTP ScriptPageResponse 完全一致的 JSON 字典，供 job_event 使用。"""
-
-    return page_to_response(page, review_annotations=review_annotations).model_dump(mode="json")
+    return page_to_response(page, review_annotations=review_annotations).model_dump(
+        mode="json"
+    )
 
 
 def serialize_script_section(
@@ -321,12 +382,10 @@ def serialize_script_section(
     *,
     include_pages: bool = False,
 ) -> dict[str, Any]:
-    """生成与 HTTP ScriptSectionResponse 完全一致的 JSON 字典，供 job_event 使用。"""
+    return section_to_response(section, include_pages=include_pages).model_dump(
+        mode="json"
+    )
 
-    return section_to_response(section, include_pages=include_pages).model_dump(mode="json")
 
-
-def serialize_script_task(task: ScriptGenerationTask) -> dict[str, Any]:
-    """生成与 HTTP ScriptTaskResponse 完全一致的 JSON 字典。"""
-
-    return task_to_response(task).model_dump(mode="json")
+def serialize_comic_script(script: ComicScript) -> dict[str, Any]:
+    return script_to_response(script).model_dump(mode="json")

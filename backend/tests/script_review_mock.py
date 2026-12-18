@@ -1,7 +1,7 @@
 """测试专用的完整逐规则响应；不绕过生产协议校验。"""
 
 
-def assessment_page(page, snapshot, *, blocked=(), uncertain=(), field="character_action"):
+def assessment_page(page, snapshot, *, blocked=(), uncertain=(), field="visual_description"):
     """生成固定输入的可验证原文引用，便于测试路由和业务状态流转。"""
     return {"page_no": page["page_no"], "rule_results": [
         {"rule_id": rule.id, "decision": "blocked" if rule.id in blocked else "uncertain" if rule.id in uncertain else "pass",

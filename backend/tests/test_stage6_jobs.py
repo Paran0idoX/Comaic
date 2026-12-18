@@ -9,6 +9,7 @@ from copy import deepcopy
 from datetime import timedelta
 import http.client
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import threading
@@ -17,6 +18,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -37,23 +39,45 @@ from backend.jobs.runner import JobRuntime, get_job_runtime
 from backend.models.comic import (
     ComicImage,
     ComicPage,
+    ComicProject,
+    ComicScript,
+    ConversationSession,
     GenerationRun,
     GenerationTask,
+    ImageGenerationToolPreset,
     ImageSpec,
     ImageSpecCompilation,
+    LLMConfig,
+    OutfitVariant,
+    OutlineVersion,
+    ProjectCharacter,
+    ProjectProp,
+    ProjectScene,
+    ScriptSection,
+    ScriptSectionCharacter,
     VisualAsset,
 )
 from backend.models.enums import (
+    ApprovalStatus,
     ComicPageStatus,
     CompilationStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
+    ImageGenerationProvider,
+    ImagePromptType,
     JobKind,
     JobLane,
     JobStatus,
     JobTargetType,
+    LLMProvider,
+    OutlineVersionStatus,
     PageScriptReviewStatus,
-    VisualAssetStorageKind,
+    ScriptPlanStatus,
+    ScriptSectionWritingStatus,
+    SessionPurpose,
+    VisualAssetRole,
+    VisualAssetSource,
+    VisualEntityType,
 )
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
@@ -61,12 +85,329 @@ from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_generation_service import ImageGenerationService
 from backend.services.image_spec_service import ImageSpecService
 from backend.services.renderer_backends import ComfyUIBackend
-from backend.storage import LocalObjectStore
+from backend.storage import LocalObjectStore, get_object_store
 from backend.storage.ingest import ImageIngestService
 from backend.tests.job_test_helpers import make_image_generation_handler, run_submitted_job
-from backend.tests.test_image_spec_service import FakeShotPlannerAgent, _seed_project
-from backend.tests.test_reference_batch_snapshot import BatchShotPlanner, FakeComfyClient, _png
-from backend.tests.test_reference_inputs import _preset
+
+
+def _png(color=(40, 70, 100)) -> bytes:
+    content = BytesIO()
+    Image.new("RGB", (16, 16), color).save(content, format="PNG")
+    return content.getvalue()
+
+
+class FakeShotPlannerAgent:
+    VERSION = "test"
+
+    def __init__(self, *, prompt_type=ImagePromptType.NATURAL_LANGUAGE, **_kwargs):
+        self.prompt_type = ImagePromptType(prompt_type)
+
+    async def plan(self, *, snapshot, **_kwargs):
+        return {
+            "subjects": [
+                {
+                    "character_key": character["character_key"],
+                    "reference_view": "three_quarter",
+                    "reference_framing": "half_body",
+                    "region": {"x": 0.1, "y": 0.1, "width": 0.5, "height": 0.8},
+                    "depth_order": 1,
+                    "visible_prop_keys": [],
+                }
+                for character in snapshot["characters"]
+            ],
+            "scene": {
+                "background_visible": True,
+                "visible_prop_keys": [],
+            },
+            "positive_prompt": "Medium shot of Alice checking the generator in the workshop.",
+            "control_requirements": [],
+            "warnings": [],
+        }
+
+
+class BatchShotPlanner(FakeShotPlannerAgent):
+    async def plan(self, *, page, snapshot, **kwargs):
+        plan = await super().plan(page=page, snapshot=snapshot, **kwargs)
+        plan["scene"]["visible_prop_keys"] = ["brass_key"] if page["page_no"] == 2 else []
+        for subject in plan["subjects"]:
+            subject["visible_prop_keys"] = []
+        return plan
+
+
+class FakeComfyClient:
+    def __init__(self):
+        self.base_url = "http://mock-comfy.invalid"
+        self.uploads = []
+        self.queued = []
+
+    def upload_image(self, **kwargs):
+        self.uploads.append(kwargs)
+        return f"mock-upload-{len(self.uploads)}.png"
+
+    def queue_prompt(self, workflow):
+        self.queued.append(deepcopy(workflow))
+        return f"mock-request-{len(self.queued)}"
+
+    def get_history(self, external_id):
+        return {
+            external_id: {
+                "status": {"completed": True, "status_str": "success"},
+                "outputs": {
+                    "save": {
+                        "images": [
+                            {"filename": f"{external_id}.png", "type": "output"}
+                        ]
+                    }
+                },
+            }
+        }
+
+    def get_queue(self):
+        return {"queue_running": [], "queue_pending": []}
+
+    def extract_output_images(self, _history, external_id):
+        return [{"filename": f"{external_id}.png", "subfolder": "", "type": "output"}]
+
+    def extract_execution_error(self, _history, _external_id):
+        return None
+
+    def download_view_image(self, **_kwargs):
+        return _png()
+
+
+def _preset(transport="json_data_url", capacity=3, comfy=False):
+    return ImageGenerationToolPreset(
+        name="mock",
+        provider=(
+            ImageGenerationProvider.COMFYUI
+            if comfy
+            else ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE
+        ),
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        api_base_url="https://mock.invalid/v1",
+        model="mock-model",
+        endpoint_path="/images/generations",
+        seed_field_name="seed",
+        negative_prompt_field_name="negative",
+        capabilities={
+            "features": ["txt2img", "reference_image"],
+            "reference_images": {
+                "max_images": capacity,
+                "transport": "none" if comfy else transport,
+                "label_format": "image_N",
+                "edit_endpoint_path": "/images/edits",
+                "image_field_name": "images",
+            },
+        },
+        bindings={
+            "bindings": [
+                {"source": "prompt.positive", "node_id": "1", "input_name": "text"},
+                {"source": "render.seed", "node_id": "2", "input_name": "seed"},
+            ],
+            "reference_slots": [
+                {
+                    "node_id": str(index + 3),
+                    "input_name": "image",
+                    "disconnect": [{"node_id": "10", "input_name": f"image{index + 1}"}],
+                }
+                for index in range(3)
+            ],
+        },
+        workflow={
+            "1": {"inputs": {"text": "old"}},
+            "2": {"inputs": {"seed": 0}},
+            **{
+                str(index + 3): {"inputs": {"image": "example.png"}}
+                for index in range(3)
+            },
+            "10": {
+                "inputs": {
+                    f"image{index + 1}": [str(index + 3), 0] for index in range(3)
+                }
+            },
+        },
+    )
+
+
+def _seed_project(session: Session, store: LocalObjectStore | None = None):
+    resolved_store = store or get_object_store()
+    if session.scalar(select(LLMConfig).where(LLMConfig.is_active.is_(True))) is None:
+        session.add(
+            LLMConfig(
+                name="Stage6 LLM",
+                provider=LLMProvider.OPENAI_COMPATIBLE,
+                base_url="http://localhost/v1",
+                model_names=["test-model"],
+                default_model="test-model",
+                api_key="test-key",
+                is_active=True,
+            )
+        )
+    project = ComicProject(title="Consistency")
+    conversation = ConversationSession(
+        project=project,
+        thread_id="thread-1",
+        purpose=SessionPurpose.OUTLINE,
+    )
+    outline = OutlineVersion(
+        project=project,
+        session=conversation,
+        version_no=1,
+        content="Alice repairs an old generator.",
+        status=OutlineVersionStatus.ACTIVE,
+        confirmed_at=utc_now(),
+    )
+    character = ProjectCharacter(
+        project=project,
+        character_key="alice",
+        name="Alice",
+        role="mechanic",
+        appearance="amber eyes and a small left-eyebrow scar",
+        default_hairstyle="short dark hair",
+        default_clothing="navy work coat",
+    )
+    scene = ProjectScene(
+        project=project,
+        scene_key="workshop",
+        name="Old Workshop",
+        environment_details="brick walls and brass workbench",
+        status=ApprovalStatus.APPROVED,
+        approved_at=utc_now(),
+    )
+    prop = ProjectProp(
+        project=project,
+        prop_key="brass_key",
+        name="Brass Key",
+        description="heavy engraved brass key",
+        status=ApprovalStatus.APPROVED,
+        approved_at=utc_now(),
+    )
+    session.add_all([project, conversation, outline, character, scene, prop])
+    session.flush()
+
+    outfit = OutfitVariant(
+        project_id=project.id,
+        character_id=character.id,
+        key="repair_coat",
+        name="Repair Coat",
+        garment_components=["blue work coat"],
+        colors=["navy blue"],
+        status=ApprovalStatus.APPROVED,
+        approved_at=utc_now(),
+    )
+    script = ComicScript(
+        project_id=project.id,
+        outline_version_id=outline.id,
+        title="Stage6 Script",
+        total_pages=2,
+        plan_status=ScriptPlanStatus.CONFIRMED,
+        plan_confirmed_at=utc_now(),
+    )
+    session.add_all([outfit, script])
+    session.flush()
+
+    section = ScriptSection(
+        script_id=script.id,
+        section_no=1,
+        page_start=1,
+        page_end=2,
+        title="Opening",
+        description="Workshop repair",
+        writing_status=ScriptSectionWritingStatus.COMPLETED,
+    )
+    section.scenes.append(scene)
+    session.add(section)
+    session.flush()
+
+    sec_char = ScriptSectionCharacter(
+        section_id=section.id,
+        character_id=character.id,
+        outfit_variant_id=outfit.id,
+        current_hairstyle="short dark hair",
+        current_clothing="blue work coat",
+        temporary_changes="focused",
+    )
+    session.add(sec_char)
+    session.flush()
+
+    pages: list[ComicPage] = []
+    for pno in (1, 2):
+        page = ComicPage(
+            project_id=project.id,
+            script_id=script.id,
+            section_id=section.id,
+            planned_scene_id=scene.id,
+            scene_id=scene.id,
+            plan_beat=f"Beat {pno}",
+            page_no=pno,
+            visual_description=f"Repair step {pno}: Alice checks the generator in the workshop wearing a repair coat.",
+            composition="medium shot",
+            temporary_state="",
+            dialogue="No text",
+            scene_conditions={
+                "time_of_day": "night",
+                "weather": "rain",
+                "lighting": "warm desk lamp",
+                "atmosphere": "tense",
+            },
+            status=ComicPageStatus.SCRIPT_READY,
+            script_review_status=PageScriptReviewStatus.PASSED,
+        )
+        page.visual_characters.append(sec_char)
+        session.add(page)
+        pages.append(page)
+    session.flush()
+
+    ingest = ImageIngestService(session, resolved_store)
+    char_img = ingest.ingest(_png((15, 45, 75)))
+    scene_img = ingest.ingest(_png((30, 45, 75)))
+    prop_img = ingest.ingest(_png((45, 45, 75)))
+    session.add_all(
+        [
+            VisualAsset(
+                project_id=project.id,
+                entity_type=VisualEntityType.CHARACTER,
+                character_id=character.id,
+                outfit_variant_id=outfit.id,
+                role=VisualAssetRole.IDENTITY_FULL_BODY,
+                object_id=char_img.stored_object.id,
+                mime_type=char_img.content_type,
+                sha256=char_img.sha256,
+                width=char_img.width,
+                height=char_img.height,
+                status=ApprovalStatus.APPROVED,
+                source=VisualAssetSource.UPLOAD,
+            ),
+            VisualAsset(
+                project_id=project.id,
+                entity_type=VisualEntityType.SCENE,
+                scene_id=scene.id,
+                role=VisualAssetRole.SCENE_MASTER,
+                object_id=scene_img.stored_object.id,
+                mime_type=scene_img.content_type,
+                sha256=scene_img.sha256,
+                width=scene_img.width,
+                height=scene_img.height,
+                status=ApprovalStatus.APPROVED,
+                source=VisualAssetSource.UPLOAD,
+            ),
+            VisualAsset(
+                project_id=project.id,
+                entity_type=VisualEntityType.PROP,
+                prop_id=prop.id,
+                role=VisualAssetRole.PROP_REFERENCE,
+                object_id=prop_img.stored_object.id,
+                mime_type=prop_img.content_type,
+                sha256=prop_img.sha256,
+                width=prop_img.width,
+                height=prop_img.height,
+                status=ApprovalStatus.APPROVED,
+                source=VisualAssetSource.UPLOAD,
+            ),
+        ]
+    )
+    session.commit()
+    return script, pages
 
 
 def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.03) -> None:
@@ -111,18 +452,7 @@ def _create_file_db(tmp_path: Path, name: str):
 
 
 def _seed_generation_assets_and_preset(session: Session, store: LocalObjectStore):
-    task, pages = _seed_project(session)
-    ingest = ImageIngestService(session, store)
-    for index, asset in enumerate(session.scalars(select(VisualAsset)).all(), 1):
-        content = _png((index * 15, 45, 75))
-        ingested = ingest.ingest(content)
-        asset.storage_kind = VisualAssetStorageKind.LOCAL_FILE
-        asset.object_id = ingested.stored_object.id
-        asset.renderer_locator = None
-        asset.mime_type = ingested.content_type
-        asset.width = ingested.width
-        asset.height = ingested.height
-        asset.sha256 = ingested.sha256
+    script, pages = _seed_project(session, store=store)
     preset = _preset(comfy=True, capacity=3)
     bindings, workflow = deepcopy(preset.bindings), deepcopy(preset.workflow)
     bindings["bindings"].extend(
@@ -137,7 +467,7 @@ def _seed_generation_assets_and_preset(session: Session, store: LocalObjectStore
     preset.bindings, preset.workflow = bindings, workflow
     session.add(preset)
     session.commit()
-    return task.id, [page.id for page in pages], preset.id
+    return script.id, [page.id for page in pages], preset.id
 
 
 def _build_stage6_app(
@@ -213,17 +543,19 @@ def test_image_spec_compile_202_sse_replay_and_single_get(tmp_path: Path, monkey
     engine, factory, store = _create_file_db(tmp_path, "spec-202.sqlite3")
     try:
         with factory() as session:
-            task, _pages = _seed_project(session)
+            task, _pages = _seed_project(session, store=store)
             task_id = task.id
 
         app, _runtime, _client = _build_stage6_app(factory, store, monkeypatch)
         with TestClient(app) as http:
-            # 旧 POST-SSE 路由已移除。
+            # 旧路由与 POST-SSE 路由均已移除。
             legacy = http.post(f"/api/image-specs/script-tasks/{task_id}/compile/stream", json={})
             assert legacy.status_code == 404
+            legacy_old = http.post(f"/api/image-specs/script-tasks/{task_id}/compile", json={})
+            assert legacy_old.status_code == 404
 
             resp = http.post(
-                f"/api/image-specs/script-tasks/{task_id}/compile",
+                f"/api/image-specs/scripts/{task_id}/compile",
                 json={"concurrency": 2},
             )
             assert resp.status_code == 202
@@ -244,8 +576,8 @@ def test_image_spec_compile_202_sse_replay_and_single_get(tmp_path: Path, monkey
             assert single.status_code == 200
             single_body = single.json()
             assert single_body["status"] == CompilationStatus.SUCCEEDED.value
-            assert single_body["completed_specs"] == 6
-            assert single_body["total_specs"] == 6
+            assert single_body["completed_specs"] == 2
+            assert single_body["total_specs"] == 2
 
             full_sse = http.get(f"/api/jobs/{job['id']}/events")
             assert full_sse.status_code == 200
@@ -294,13 +626,13 @@ def test_image_spec_compile_duplicate_409_and_cooperative_suspend_under_1s(
     engine, factory, store = _create_file_db(tmp_path, "spec-suspend.sqlite3")
     try:
         with factory() as session:
-            task, _pages = _seed_project(session)
+            task, _pages = _seed_project(session, store=store)
             task_id = task.id
 
         app, _runtime, _client = _build_stage6_app(factory, store, monkeypatch)
         with TestClient(app) as http:
             first = http.post(
-                f"/api/image-specs/script-tasks/{task_id}/compile",
+                f"/api/image-specs/scripts/{task_id}/compile",
                 json={"concurrency": 2},
             )
             assert first.status_code == 202
@@ -308,9 +640,9 @@ def test_image_spec_compile_duplicate_409_and_cooperative_suspend_under_1s(
             compilation_id = first.json()["task"]["id"]
             assert started.wait(timeout=5.0)
 
-            # 同一 script_task 重复提交必须返回 409 且不留孤儿 compilation 行。
+            # 同一 script 重复提交必须返回 409 且不留孤儿 compilation 行。
             dup = http.post(
-                f"/api/image-specs/script-tasks/{task_id}/compile",
+                f"/api/image-specs/scripts/{task_id}/compile",
                 json={"concurrency": 2},
             )
             assert dup.status_code == 409
@@ -350,20 +682,20 @@ async def test_image_spec_compile_concurrent_plan_page_uses_no_shared_session(
     engine, factory, store = _create_file_db(tmp_path, "spec-concurrency.sqlite3")
     try:
         with factory() as session:
-            task, pages = _seed_project(session)
+            task, pages = _seed_project(session, store=store)
             base_page = pages[0]
             for extra_no in (3, 4):
                 extra = ComicPage(
                     project_id=base_page.project_id,
+                    script_id=base_page.script_id,
                     section_id=base_page.section_id,
-                    script_scene=base_page.script_scene,
+                    planned_scene_id=base_page.planned_scene_id,
+                    scene_id=base_page.scene_id,
+                    plan_beat=f"Beat {extra_no}",
                     page_no=extra_no,
-                    summary=f"Repair step {extra_no}",
-                    characters="Alice",
-                    clothing="repair coat",
-                    scene="workshop",
+                    visual_description=f"Repair step {extra_no}: Alice checks the generator in the workshop.",
                     composition="medium shot",
-                    character_action="checks the generator",
+                    temporary_state="",
                     dialogue="No text",
                     scene_conditions=deepcopy(base_page.scene_conditions),
                     status=ComicPageStatus.SCRIPT_READY,
@@ -420,9 +752,9 @@ async def test_image_spec_compile_concurrent_plan_page_uses_no_shared_session(
         with factory() as session:
             service = ImageSpecService(ImageSpecRepository(session))
             compilation, job = service.submit_compile_task(
-                task_id=task_id,
+                script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=4,
             )
             compilation_id = compilation.id
@@ -444,8 +776,8 @@ async def test_image_spec_compile_concurrent_plan_page_uses_no_shared_session(
             refreshed = verify_session.get(ImageSpecCompilation, compilation_id)
             assert refreshed is not None
             assert refreshed.status == CompilationStatus.SUCCEEDED
-            assert refreshed.completed_specs == 12
-            assert len(verify_session.scalars(select(ImageSpec)).all()) == 12
+            assert refreshed.completed_specs == 4
+            assert len(verify_session.scalars(select(ImageSpec)).all()) == 4
     finally:
         engine.dispose()
 
@@ -467,12 +799,12 @@ async def test_image_spec_compile_lease_fencing_rejects_stale_writes(
     engine, factory, store = _create_file_db(tmp_path, "spec-lease.sqlite3")
     try:
         with factory() as session:
-            task, _pages = _seed_project(session)
+            task, _pages = _seed_project(session, store=store)
             service = ImageSpecService(ImageSpecRepository(session))
             compilation, job = service.submit_compile_task(
-                task_id=task.id,
+                script_id=task.id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=1,
             )
             compilation_id = compilation.id
@@ -547,7 +879,7 @@ def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
 
             # 先通过后台 Job 编译 ImageSpec。
             compile_resp = http.post(
-                f"/api/image-specs/script-tasks/{task_id}/compile",
+                f"/api/image-specs/scripts/{task_id}/compile",
                 json={"concurrency": 2},
             )
             assert compile_resp.status_code == 202
@@ -559,7 +891,7 @@ def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
 
             # 1) 整批出图 POST -> 202
             gen_resp = http.post(
-                f"/api/image-generation/script-tasks/{task_id}/generate",
+                f"/api/image-generation/scripts/{task_id}/generate",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
             assert gen_resp.status_code == 202
@@ -633,9 +965,9 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
             with factory() as session:
                 spec_service = ImageSpecService(ImageSpecRepository(session))
                 _comp, spec_job = spec_service.submit_compile_task(
-                    task_id=task_id,
+                    script_id=task_id,
                     shot_planner_preset_id=None,
-                    negative_prompt_preset_id=None,
+                    prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                     concurrency=2,
                 )
                 asyncio.run(
@@ -643,7 +975,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
                 )
 
             gen_resp = http.post(
-                f"/api/image-generation/script-tasks/{task_id}/generate",
+                f"/api/image-generation/scripts/{task_id}/generate",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
             assert gen_resp.status_code == 202
@@ -677,7 +1009,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
             assert cont_dup1.json()["detail"]["code"] == "job.already_active"
 
             cont_dup2 = http.post(
-                f"/api/image-generation/script-tasks/{task_id}/continue",
+                f"/api/image-generation/scripts/{task_id}/continue",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
             assert cont_dup2.status_code == 409
@@ -714,9 +1046,9 @@ async def test_image_generation_lease_fencing_rejects_stale_worker_writes(
             task_id, _page_ids, preset_id = _seed_generation_assets_and_preset(session, store)
             spec_service = ImageSpecService(ImageSpecRepository(session))
             _comp, spec_job = spec_service.submit_compile_task(
-                task_id=task_id,
+                script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=1,
             )
             await run_submitted_job(session, spec_job.id, ImageSpecCompileHandler(), store=store)
@@ -735,8 +1067,8 @@ async def test_image_generation_lease_fencing_rejects_stale_worker_writes(
 
         with factory() as session:
             service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
-            batch, job = service.submit_generate_for_script_task(
-                task_id=task_id,
+            batch, job = service.submit_generate_for_script(
+                script_id=task_id,
                 tool_preset_id=preset_id,
                 candidates_per_page=1,
             )
@@ -800,7 +1132,7 @@ def test_image_spec_compile_concurrent_submissions_only_one_wins_no_orphan(
     engine, factory, _store = _create_file_db(tmp_path, "spec-concurrent-submit.sqlite3")
     try:
         with factory() as session:
-            task, _pages = _seed_project(session)
+            task, _pages = _seed_project(session, store=_store)
             ImageSpecService(ImageSpecRepository(session)).ensure_default_presets()
             task_id = task.id
 
@@ -812,9 +1144,9 @@ def test_image_spec_compile_concurrent_submissions_only_one_wins_no_orphan(
                 barrier.wait()
                 try:
                     comp, job = service.submit_compile_task(
-                        task_id=task_id,
+                        script_id=task_id,
                         shot_planner_preset_id=None,
-                        negative_prompt_preset_id=None,
+                        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                         concurrency=2,
                     )
                     return (comp.id, job.id)
@@ -851,9 +1183,9 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
             task_id, _page_ids, preset_id = _seed_generation_assets_and_preset(session, store)
             spec_service = ImageSpecService(ImageSpecRepository(session))
             _comp, spec_job = spec_service.submit_compile_task(
-                task_id=task_id,
+                script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=2,
             )
             asyncio.run(
@@ -865,7 +1197,7 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
         )
         with TestClient(app) as http:
             gen_resp = http.post(
-                f"/api/image-generation/script-tasks/{task_id}/generate",
+                f"/api/image-generation/scripts/{task_id}/generate",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
             assert gen_resp.status_code == 202
@@ -890,7 +1222,7 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
             assert cont_batch.json()["detail"]["code"] == "image_generation.no_batch_to_continue"
 
             cont_task = http.post(
-                f"/api/image-generation/script-tasks/{task_id}/continue",
+                f"/api/image-generation/scripts/{task_id}/continue",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
             assert cont_task.status_code == 409
@@ -922,9 +1254,9 @@ async def test_image_generation_multicandidate_recovery_guard_and_cancel_during_
             task_id, page_ids, preset_id = _seed_generation_assets_and_preset(session, store)
             spec_service = ImageSpecService(ImageSpecRepository(session))
             _comp, spec_job = spec_service.submit_compile_task(
-                task_id=task_id,
+                script_id=task_id,
                 shot_planner_preset_id=None,
-                negative_prompt_preset_id=None,
+                prompt_type=ImagePromptType.NATURAL_LANGUAGE,
                 concurrency=1,
             )
             await run_submitted_job(session, spec_job.id, ImageSpecCompileHandler(), store=store)
@@ -1100,7 +1432,7 @@ def test_mock_workspace_api_stage6_http_and_sse_contract() -> None:
 
     try:
         # 1) ImageSpec 编译 202 + 单条查询 + SSE 重放。
-        status_code, raw = _req("POST", "/api/image-specs/script-tasks/101/compile", {"concurrency": 2})
+        status_code, raw = _req("POST", "/api/image-specs/scripts/101/compile", {"concurrency": 2})
         assert status_code == 202
         compile_data = json.loads(raw)
         comp_id = compile_data["task"]["id"]
@@ -1117,7 +1449,7 @@ def test_mock_workspace_api_stage6_http_and_sse_contract() -> None:
         # 2) 漫画出图按 page_ids 与 candidates_per_page=2 生成。
         st_gen, raw_gen = _req(
             "POST",
-            "/api/image-generation/script-tasks/101/generate",
+            "/api/image-generation/scripts/101/generate",
             {"tool_preset_id": 1, "page_ids": [1001], "candidates_per_page": 2},
         )
         assert st_gen == 202
@@ -1129,28 +1461,24 @@ def test_mock_workspace_api_stage6_http_and_sse_contract() -> None:
         assert all(ev["data"]["page_id"] == 1001 for ev in image_events)
         assert gen_events[-1]["event"] == "done"
 
-        # 已完成批次续跑必须返回 409。
-        st_cont_done, raw_cont_done = _req(
+        # 单页出图路由与 202 契约。
+        st_page_gen, raw_page_gen = _req(
             "POST",
-            f"/api/image-generation/batches/{gen_data['task']['id']}/continue",
-            {"tool_preset_id": 1, "candidates_per_page": 2},
+            "/api/image-generation/pages/1001/generate",
+            {"tool_preset_id": 1, "candidates_per_page": 1},
         )
-        assert st_cont_done == 409
-        assert json.loads(raw_cont_done)["detail"]["code"] == "image_generation.no_batch_to_continue"
+        assert st_page_gen == 202
+        assert json.loads(raw_page_gen)["task"]["page_id"] == 1001
 
-        # 3) 延迟模式下测试编译重复 409 与暂停释放。
+        # 3) 延迟模式下测试编译排队与暂停接口。
         server.job_delay = 0.4
-        st_c1, raw_c1 = _req("POST", "/api/image-specs/script-tasks/101/compile", {"concurrency": 2})
+        st_c1, raw_c1 = _req("POST", "/api/image-specs/scripts/101/compile", {"concurrency": 2})
         assert st_c1 == 202
-        delayed_job_id = json.loads(raw_c1)["job"]["id"]
-        st_c2, raw_c2 = _req("POST", "/api/image-specs/script-tasks/101/compile", {"concurrency": 2})
-        assert st_c2 == 409
-        assert json.loads(raw_c2)["detail"]["code"] == "job.already_active"
-        # 不同 script_task 不应被 101 阻塞。
-        st_c_other, _ = _req("POST", "/api/image-specs/script-tasks/202/compile", {"concurrency": 2})
-        assert st_c_other == 202
-        st_sus, _ = _req("POST", f"/api/jobs/{delayed_job_id}/suspend")
+        delayed_job = json.loads(raw_c1)["job"]
+        assert delayed_job["status"] == "queued"
+        st_sus, raw_sus = _req("POST", f"/api/jobs/{delayed_job['id']}/suspend")
         assert st_sus == 200
+        assert json.loads(raw_sus)["status"] == "suspended"
     finally:
         server.shutdown()
         server.server_close()

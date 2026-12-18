@@ -88,22 +88,24 @@ class ImageSpecCompileHandler:
 
     async def run(self, ctx: JobContext) -> JobRunOutcome:
         compilation_id = int(ctx.params.get("compilation_id", ctx.target_id))
-        script_task_id = int(ctx.params["task_id"])
+        script_id = int(ctx.params["script_id"])
+        prompt_type = ImagePromptType(
+            ctx.params.get("prompt_type") or ImagePromptType.NATURAL_LANGUAGE.value
+        )
         total_pages = int(ctx.params.get("total_pages", 0))
-        total_specs = int(ctx.params.get("total_specs", total_pages * len(ImagePromptType)))
+        total_specs = int(ctx.params.get("total_specs", total_pages))
         completed_pages = int(ctx.params.get("initial_completed_pages", 0))
         completed_specs = int(ctx.params.get("initial_completed_specs", 0))
         reused_page_nos = [int(item) for item in ctx.params.get("reused_page_nos", [])]
         pending_pages = list(ctx.params.get("pending_pages") or [])
+        overwrite_manual = bool(ctx.params.get("overwrite_manual", False))
         concurrency = max(1, min(int(ctx.params.get("concurrency", 8)), 20))
         output_language = coerce_resolved_output_language(
             ctx.params.get("output_language") or ctx.params.get("prompt_language"),
             default=ResolvedOutputLanguage.CHINESE,
         )
         planner_preset_snapshot = ctx.params.get("planner_preset_snapshot")
-        negative_preset_snapshot = ctx.params.get("negative_preset_snapshot")
         planner_system_prompt = str(ctx.params.get("planner_system_prompt", ""))
-        language_system_prompt = str(ctx.params.get("language_system_prompt", ""))
         global_system_prompt_hash = str(ctx.params.get("global_system_prompt_hash", ""))
         llm_config_id = ctx.params.get("llm_config_id")
         llm_model = ctx.params.get("llm_model")
@@ -120,8 +122,9 @@ class ImageSpecCompileHandler:
         await ctx.progress(
             {
                 "kind": "resume" if reused_page_nos else "start",
-                "task_id": script_task_id,
+                "script_id": script_id,
                 "compilation_id": compilation_id,
+                "prompt_type": prompt_type.value,
                 "total_pages": total_pages,
                 "completed_pages": completed_pages,
                 "completed": completed_specs,
@@ -140,7 +143,7 @@ class ImageSpecCompileHandler:
                 status=JobStatus.SUCCEEDED,
                 result=self._result_summary(
                     compilation_id=compilation_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     completed_pages=total_pages,
                     total_pages=total_pages,
                     completed_specs=total_specs,
@@ -150,26 +153,31 @@ class ImageSpecCompileHandler:
             )
 
         planner = None
-        try:
-            llm_config = await ctx.db(
-                lambda session: self._service_factory(
-                    session
-                ).load_llm_config_for_compilation(llm_config_id)
-            )
-            planner = await asyncio.to_thread(
-                image_spec_service_module.ShotPlannerAgent,
-                llm_config=llm_config,
-                system_prompt=planner_system_prompt,
-                language_system_prompt=language_system_prompt,
-                output_language=output_language,
-            )
-        except Exception as exc:  # noqa: BLE001 - 模型初始化异常映射为稳定错误码
-            error = app_error_from_exception(exc)
-            return JobRunOutcome(
-                status=JobStatus.FAILED,
-                error_code=error.code,
-                error_params=dict(error.params),
-            )
+        needs_planner = any(
+            page_snapshot.get("reusable_shot_plan") is None
+            for page_snapshot in pending_pages
+        )
+        if needs_planner:
+            try:
+                llm_config = await ctx.db(
+                    lambda session: self._service_factory(
+                        session
+                    ).load_llm_config_for_compilation(llm_config_id)
+                )
+                planner = await asyncio.to_thread(
+                    image_spec_service_module.ShotPlannerAgent,
+                    llm_config=llm_config,
+                    system_prompt=planner_system_prompt,
+                    output_language=output_language,
+                    prompt_type=prompt_type,
+                )
+            except Exception as exc:  # noqa: BLE001 - 模型初始化异常映射为稳定错误码
+                error = app_error_from_exception(exc)
+                return JobRunOutcome(
+                    status=JobStatus.FAILED,
+                    error_code=error.code,
+                    error_params=dict(error.params),
+                )
 
         ctx.raise_if_cancelled()
 
@@ -181,7 +189,6 @@ class ImageSpecCompileHandler:
             dict[str, Any],
             dict[str, Any] | None,
             dict[str, Any] | None,
-            dict[str, str] | None,
             Exception | None,
         ]:
             # 并发 worker 只接触不可变页面快照，绝不访问 SQLAlchemy Session 或 ORM 实例。
@@ -189,19 +196,18 @@ class ImageSpecCompileHandler:
                 if ctx.is_cancelled:
                     raise JobCancelledError(f"Job {ctx.job_id} was cancelled")
                 try:
-                    plan_data, reusable_plan, translated = (
+                    plan_data, reusable_plan = (
                         await image_spec_service_module.ImageSpecService.plan_page_from_snapshot(
                             page_snapshot,
                             planner=planner,
-                            output_language=output_language,
-                            negative_preset_snapshot=negative_preset_snapshot,
+                            prompt_type=prompt_type,
                         )
                     )
-                    return page_snapshot, plan_data, reusable_plan, translated, None
+                    return page_snapshot, plan_data, reusable_plan, None
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 单页模型失败不取消其余页面
-                    return page_snapshot, None, None, None, exc
+                    return page_snapshot, None, None, exc
 
         planning_tasks: set[asyncio.Task[Any]] = {
             asyncio.create_task(_plan_one(page_snapshot))
@@ -216,7 +222,7 @@ class ImageSpecCompileHandler:
                         status=JobStatus.SUSPENDED,
                         result=self._result_summary(
                             compilation_id=compilation_id,
-                            script_task_id=script_task_id,
+                            script_id=script_id,
                             completed_pages=completed_pages,
                             total_pages=total_pages,
                             completed_specs=completed_specs,
@@ -233,7 +239,7 @@ class ImageSpecCompileHandler:
                         status=JobStatus.SUSPENDED,
                         result=self._result_summary(
                             compilation_id=compilation_id,
-                            script_task_id=script_task_id,
+                            script_id=script_id,
                             completed_pages=completed_pages,
                             total_pages=total_pages,
                             completed_specs=completed_specs,
@@ -245,7 +251,7 @@ class ImageSpecCompileHandler:
                 for finished_task in done:
                     planning_tasks.discard(finished_task)
                     try:
-                        page_snapshot, plan_data, reusable_plan, translated, plan_error = (
+                        page_snapshot, plan_data, reusable_plan, plan_error = (
                             finished_task.result()
                         )
                     except JobCancelledError:
@@ -253,7 +259,7 @@ class ImageSpecCompileHandler:
                             status=JobStatus.SUSPENDED,
                             result=self._result_summary(
                                 compilation_id=compilation_id,
-                                script_task_id=script_task_id,
+                                script_id=script_id,
                                 completed_pages=completed_pages,
                                 total_pages=total_pages,
                                 completed_specs=completed_specs,
@@ -267,7 +273,7 @@ class ImageSpecCompileHandler:
                             status=JobStatus.SUSPENDED,
                             result=self._result_summary(
                                 compilation_id=compilation_id,
-                                script_task_id=script_task_id,
+                                script_id=script_id,
                                 completed_pages=completed_pages,
                                 total_pages=total_pages,
                                 completed_specs=completed_specs,
@@ -296,7 +302,7 @@ class ImageSpecCompileHandler:
                         await ctx.progress(
                             {
                                 "kind": "page_error",
-                                "task_id": script_task_id,
+                                "script_id": script_id,
                                 "compilation_id": compilation_id,
                                 "page_id": page_id,
                                 "page_no": page_no,
@@ -313,32 +319,31 @@ class ImageSpecCompileHandler:
                         continue
 
                     next_completed_pages = completed_pages + 1
-                    next_completed_specs = completed_specs + len(ImagePromptType)
+                    next_completed_specs = completed_specs + 1
                     try:
                         persisted = await self._persist_page(
                             ctx=ctx,
                             compilation_id=compilation_id,
+                            prompt_type=prompt_type,
                             page_snapshot=page_snapshot,
                             plan_data=plan_data,
                             reusable_shot_plan=reusable_plan,
-                            translated=translated,
                             planner_preset_snapshot=planner_preset_snapshot,
                             planner_system_prompt=planner_system_prompt,
-                            language_system_prompt=language_system_prompt,
                             global_system_prompt_hash=global_system_prompt_hash,
                             llm_model=llm_model,
-                            negative_preset_snapshot=negative_preset_snapshot,
                             output_language=output_language,
                             completed_pages=next_completed_pages,
                             completed_specs=next_completed_specs,
                             failed_pages=failed_pages,
+                            overwrite_manual=overwrite_manual,
                         )
                         completed_pages = next_completed_pages
                         completed_specs = next_completed_specs
                         await ctx.progress(
                             {
                                 "kind": "page_done",
-                                "task_id": script_task_id,
+                                "script_id": script_id,
                                 "compilation_id": compilation_id,
                                 "page_id": page_id,
                                 "page_no": page_no,
@@ -372,7 +377,7 @@ class ImageSpecCompileHandler:
                         await ctx.progress(
                             {
                                 "kind": "page_error",
-                                "task_id": script_task_id,
+                                "script_id": script_id,
                                 "compilation_id": compilation_id,
                                 "page_id": page_id,
                                 "page_no": page_no,
@@ -401,7 +406,7 @@ class ImageSpecCompileHandler:
                 status=JobStatus.SUSPENDED,
                 result=self._result_summary(
                     compilation_id=compilation_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     completed_pages=completed_pages,
                     total_pages=total_pages,
                     completed_specs=completed_specs,
@@ -420,7 +425,7 @@ class ImageSpecCompileHandler:
                 error_params={"count": len(failed_pages)},
                 result=self._result_summary(
                     compilation_id=compilation_id,
-                    script_task_id=script_task_id,
+                    script_id=script_id,
                     completed_pages=completed_pages,
                     total_pages=total_pages,
                     completed_specs=completed_specs,
@@ -433,7 +438,7 @@ class ImageSpecCompileHandler:
             status=JobStatus.SUCCEEDED,
             result=self._result_summary(
                 compilation_id=compilation_id,
-                script_task_id=script_task_id,
+                script_id=script_id,
                 completed_pages=total_pages,
                 total_pages=total_pages,
                 completed_specs=total_specs,
@@ -455,39 +460,37 @@ class ImageSpecCompileHandler:
         *,
         ctx: JobContext,
         compilation_id: int,
+        prompt_type: ImagePromptType,
         page_snapshot: dict[str, Any],
         plan_data: dict[str, Any],
         reusable_shot_plan: dict[str, Any] | None,
-        translated: dict[str, str] | None,
         planner_preset_snapshot: dict[str, Any] | None,
         planner_system_prompt: str,
-        language_system_prompt: str,
         global_system_prompt_hash: str,
         llm_model: str | None,
-        negative_preset_snapshot: dict[str, Any] | None,
         output_language: ResolvedOutputLanguage,
         completed_pages: int,
         completed_specs: int,
         failed_pages: list[dict[str, Any]],
+        overwrite_manual: bool = False,
     ) -> dict[str, Any]:
         def _write(session: Session) -> dict[str, Any]:
             service = self._service_factory(session)
             result = service.persist_page_result(
                 compilation_id,
                 page_snapshot,
+                prompt_type=prompt_type,
                 plan_data=plan_data,
                 reusable_shot_plan=reusable_shot_plan,
-                translated=translated,
                 planner_preset_snapshot=planner_preset_snapshot,
                 planner_system_prompt=planner_system_prompt,
-                language_system_prompt=language_system_prompt,
                 global_system_prompt_hash=global_system_prompt_hash,
                 llm_model=llm_model,
-                negative_preset_snapshot=negative_preset_snapshot,
                 output_language=output_language,
                 completed_pages=completed_pages,
                 completed_specs=completed_specs,
                 failed_pages=failed_pages,
+                overwrite_manual=overwrite_manual,
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
@@ -533,7 +536,7 @@ class ImageSpecCompileHandler:
     def _result_summary(
         *,
         compilation_id: int,
-        script_task_id: int,
+        script_id: int,
         completed_pages: int,
         total_pages: int,
         completed_specs: int,
@@ -542,7 +545,7 @@ class ImageSpecCompileHandler:
     ) -> dict[str, Any]:
         return {
             "compilation_id": compilation_id,
-            "task_id": script_task_id,
+            "script_id": script_id,
             "progress": {
                 "completed": completed_specs,
                 "total": total_specs,

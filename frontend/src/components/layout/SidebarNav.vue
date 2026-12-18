@@ -40,7 +40,7 @@ const emit = defineEmits<{
 const route = useRoute()
 const { t } = useI18n()
 const projectContext = useProjectContextStore()
-const { selectedProjectId, selectedProjectLastScriptTaskId } = storeToRefs(projectContext)
+const { selectedProjectId, selectedProjectLastScriptId } = storeToRefs(projectContext)
 
 type WorkflowStep = {
   code: string
@@ -62,7 +62,7 @@ const isCollapsed = computed(() => !props.inDrawer && props.collapsed)
 const isActivePath = (path: string) => route.path === path
 
 const stepLocation = (path: string) =>
-  buildWorkflowLocation(path, selectedProjectId.value, selectedProjectLastScriptTaskId.value)
+  buildWorkflowLocation(path, selectedProjectId.value, selectedProjectLastScriptId.value)
 
 const settingsLocation = computed(() => buildSettingsLocation(route.path, route.fullPath))
 

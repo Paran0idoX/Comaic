@@ -12,6 +12,7 @@ import {
   isActiveJobStatus,
   isTerminalJobStatus,
   type BackgroundJob,
+  type JobKind,
   type JobStatus,
   type JobStreamEvent,
   type JobTargetType,
@@ -20,6 +21,8 @@ import { reduceJobEvents, type JobReducer } from '@/runs/types'
 import { useJobsStore, type JobConnectionState, type JobRecord } from '@/stores/jobs'
 
 export type UseJobOptions<State> = {
+  /** 限定监听的 JobKind（同 target_type 下有多种任务时必须指定，避免互相串线）。 */
+  kind?: JobKind | readonly JobKind[]
   reducer?: JobReducer<State>
   initialState?: () => State
   /** 是否在当前目标处于活跃状态但本地尚无 Job 记录时自动查询 /api/jobs 续接。 */
@@ -66,14 +69,26 @@ export function useJob<State = JobStreamEvent[]>(
   let doneNotifiedJobId: number | null = null
   let discoveredTargetKey: string | null = null
 
+  const matchesKind = (jobKind: JobKind): boolean => {
+    if (!options.kind) return true
+    return typeof options.kind === 'string'
+      ? jobKind === options.kind
+      : options.kind.includes(jobKind)
+  }
+
   const job = computed<BackgroundJob | null>(() => {
     const type = resolvedTargetType.value
     const id = resolvedTargetId.value
     if (id === null) return null
-    const latest = jobsStore.getLatestJobForTarget(type, id)
+    const latest = jobsStore.getLatestJobForTarget(type, id, options.kind)
     if (attachedJobId.value !== null) {
       const explicit = jobsStore.getJobRecord(attachedJobId.value)?.job ?? null
-      if (explicit && explicit.target_type === type && explicit.target_id === id) {
+      if (
+        explicit &&
+        explicit.target_type === type &&
+        explicit.target_id === id &&
+        matchesKind(explicit.kind)
+      ) {
         // 同目标出现新的活跃任务或更高 id 的续跑任务时，不能被旧附着句柄遮蔽。
         if (
           latest &&
@@ -98,9 +113,50 @@ export function useJob<State = JobStreamEvent[]>(
   const streamError = computed<ApiError | null>(() => record.value?.streamError ?? null)
   const events = computed<JobStreamEvent[]>(() => record.value?.events ?? [])
 
-  const state = computed<State>(() =>
-    reduceJobEvents(createInitialState(), events.value, reducer),
-  )
+  // 增量归约缓存：事件序列仅尾部追加时按 O(1) 推进，避免长任务上千条 SSE 事件触发 O(N^2) 全量重放卡死主线程。
+  let cachedJobId: number | null = null
+  let cachedTargetKey: string | null = null
+  let cachedEventsLength = 0
+  let cachedFirstEvent: JobStreamEvent | null = null
+  let cachedLastEvent: JobStreamEvent | null = null
+  let cachedState: State | null = null
+  let hasCachedState = false
+
+  const state = computed<State>(() => {
+    const currentJobId = job.value?.id ?? null
+    const currentTargetKey =
+      resolvedTargetId.value !== null
+        ? `${resolvedTargetType.value}:${resolvedTargetId.value}`
+        : null
+    const list = events.value
+    const canAdvance =
+      hasCachedState &&
+      cachedEventsLength > 0 &&
+      currentJobId === cachedJobId &&
+      currentTargetKey === cachedTargetKey &&
+      list.length >= cachedEventsLength &&
+      list[0] === cachedFirstEvent &&
+      list[cachedEventsLength - 1] === cachedLastEvent
+
+    let nextState: State
+    if (canAdvance) {
+      nextState = cachedState as State
+      for (let i = cachedEventsLength; i < list.length; i += 1) {
+        nextState = reducer(nextState, list[i]!)
+      }
+    } else {
+      nextState = reduceJobEvents(createInitialState(), list, reducer)
+    }
+
+    cachedJobId = currentJobId
+    cachedTargetKey = currentTargetKey
+    cachedEventsLength = list.length
+    cachedFirstEvent = list.length > 0 ? list[0]! : null
+    cachedLastEvent = list.length > 0 ? list[list.length - 1]! : null
+    cachedState = nextState
+    hasCachedState = true
+    return nextState
+  })
 
   const stop = () => {
     discoverSequence += 1
@@ -144,9 +200,12 @@ export function useJob<State = JobStreamEvent[]>(
       replayTerminalStream: subscribeOptions.replayTerminalStream,
       onEvent: (event, currentJob) => {
         if (released || subscribedJobId !== targetJob.id) return
+        const isDone = event.type === 'done' && doneNotifiedJobId !== event.data.id
+        // 未注册逐事件回调且非终态帧时不强制同步求值 state，交由 Vue 在单帧内合并推进。
+        if (!options.onEvent && !isDone) return
         const nextState = state.value
         options.onEvent?.(event, currentJob, nextState)
-        if (event.type === 'done' && doneNotifiedJobId !== event.data.id) {
+        if (isDone) {
           doneNotifiedJobId = event.data.id
           release()
           options.onDone?.(event.data, nextState)
@@ -170,7 +229,11 @@ export function useJob<State = JobStreamEvent[]>(
     const token = ++discoverSequence
     discovering.value = true
     try {
-      const items = await jobsStore.fetchTargetJobs(type, id, { activeOnly, limit: 1 })
+      const items = await jobsStore.fetchTargetJobs(type, id, {
+        activeOnly,
+        limit: Array.isArray(options.kind) ? 5 : 1,
+        kind: options.kind,
+      })
       if (token !== discoverSequence || resolvedTargetType.value !== type || resolvedTargetId.value !== id) {
         return null
       }
@@ -210,7 +273,8 @@ export function useJob<State = JobStreamEvent[]>(
     if (
       !isEnabled.value ||
       resolvedTargetType.value !== upserted.job.target_type ||
-      resolvedTargetId.value !== upserted.job.target_id
+      resolvedTargetId.value !== upserted.job.target_id ||
+      !matchesKind(upserted.job.kind)
     ) {
       return
     }
@@ -236,7 +300,7 @@ export function useJob<State = JobStreamEvent[]>(
     }
     const id = resolvedTargetId.value
     if (id === null) return null
-    return jobsStore.suspendTarget(resolvedTargetType.value, id)
+    return jobsStore.suspendTarget(resolvedTargetType.value, id, options.kind)
   }
 
   watch(
@@ -274,7 +338,7 @@ export function useJob<State = JobStreamEvent[]>(
       const active =
         currentJobId !== null
           ? jobsStore.getJobRecord(currentJobId)?.job ?? null
-          : jobsStore.getActiveJobForTarget(type, id)
+          : jobsStore.getActiveJobForTarget(type, id, options.kind)
 
       if (active && isActiveJobStatus(active.status)) {
         subscribeToJob(active)

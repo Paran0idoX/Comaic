@@ -16,15 +16,15 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ComicScript,
+    ConversationSession,
     GenerationRun,
     GenerationTask,
     ImageGenerationToolPreset,
-    OutlineCharacter,
     OutlineVersion,
-    ScriptCharacter,
-    ScriptGenerationTask,
+    ProjectCharacter,
     ScriptSection,
-    ConversationSession,
+    ScriptSectionCharacter,
     VisualAsset,
 )
 from backend.models.enums import (
@@ -40,14 +40,12 @@ from backend.models.enums import (
     ImagePromptType,
     OutlineVersionStatus,
     PageScriptReviewStatus,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
-    ScriptSectionStatus,
+    ScriptPlanStatus,
+    ScriptSectionWritingStatus,
     SeedStrategy,
     SessionPurpose,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.repositories.consistency_evaluation_repository import (
@@ -162,58 +160,55 @@ def evaluation_fixture(tmp_path: Path):
             content="test",
             status=OutlineVersionStatus.ACTIVE,
         )
-        character = OutlineCharacter(
-            outline_version=outline,
+        character = ProjectCharacter(
+            project=project,
             character_key="hero",
             name="Hero",
             appearance="red-haired comic hero",
             visual_type=CharacterVisualType.STYLIZED_HUMAN,
         )
-        script_task = ScriptGenerationTask(
+        script = ComicScript(
             project=project,
             outline_version=outline,
-            status=ScriptGenerationTaskStatus.SUCCEEDED,
-            mode=ScriptGenerationMode.BATCH,
+            title="Episode 1",
+            plan_status=ScriptPlanStatus.CONFIRMED,
             total_pages=2,
         )
         section = ScriptSection(
-            task=script_task,
+            script=script,
             section_no=1,
             page_start=1,
             page_end=2,
-            status=ScriptSectionStatus.COMPLETED,
+            writing_status=ScriptSectionWritingStatus.COMPLETED,
         )
-        script_character = ScriptCharacter(
+        section_character = ScriptSectionCharacter(
             section=section,
-            outline_character=character,
-            character_key="hero",
-            name="Hero",
+            character=character,
         )
         pages = []
         for page_no in (1, 2):
             page = ComicPage(
                 project=project,
+                script=script,
                 section=section,
                 page_no=page_no,
-                summary=f"page {page_no}",
-                scene="room",
+                visual_description=f"page {page_no}: Hero standing in the room",
                 composition="medium shot",
-                character_action="standing",
                 status=ComicPageStatus.IMAGE_READY,
                 script_review_status=PageScriptReviewStatus.PASSED,
             )
-            page.visual_characters.append(script_character)
+            page.visual_characters.append(section_character)
             pages.append(page)
         preset = ImageGenerationToolPreset(
             name="Comfy",
             provider=ImageGenerationProvider.COMFYUI,
             prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         )
-        session.add_all([project, preset])
+        session.add_all([project, character, script, section, section_character, *pages, preset])
         session.flush()
         batch = GenerationTask(
             project_id=project.id,
-            script_task_id=script_task.id,
+            script_id=script.id,
             tool_preset_id=preset.id,
             task_kind=GenerationTaskKind.BATCH,
             seed_strategy=SeedStrategy.SHARED_CANDIDATE,
@@ -228,7 +223,7 @@ def evaluation_fixture(tmp_path: Path):
             page_task = GenerationTask(
                 project_id=project.id,
                 page_id=page.id,
-                script_task_id=script_task.id,
+                script_id=script.id,
                 tool_preset_id=preset.id,
                 parent_task_id=batch.id,
                 task_kind=GenerationTaskKind.PAGE,
@@ -267,10 +262,8 @@ def evaluation_fixture(tmp_path: Path):
         reference = VisualAsset(
             project_id=project.id,
             entity_type=VisualEntityType.CHARACTER,
-            entity_id=character.id,
-            entity_key=character.character_key,
+            character_id=character.id,
             role=VisualAssetRole.IDENTITY_FULL_BODY,
-            storage_kind=VisualAssetStorageKind.LOCAL_FILE,
             object_id=ref_ingested.stored_object.id,
             mime_type="image/png",
             sha256=ref_ingested.sha256,
@@ -283,7 +276,7 @@ def evaluation_fixture(tmp_path: Path):
         yield {
             "session": session,
             "tmp_path": tmp_path,
-            "script_task_id": script_task.id,
+            "script_id": script.id,
             "batch_id": batch.id,
             "reference": reference,
         }
@@ -327,8 +320,8 @@ def test_readiness_snapshots_approved_reference_assets_as_the_cross_baseline(
     assert baseline["reference_count"] == 1
     assert baseline["characters"] == [
         {
-            "character_id": evaluation_fixture["reference"].entity_id,
-            "character_key": f"char_{evaluation_fixture['reference'].entity_id}",
+            "character_id": evaluation_fixture["reference"].character_id,
+            "character_key": f"char_{evaluation_fixture['reference'].character_id}",
             "character_name": "Hero",
             "reference_count": 1,
             "references": [
@@ -342,7 +335,7 @@ def test_readiness_snapshots_approved_reference_assets_as_the_cross_baseline(
         }
     ]
     manifest = readiness["manifest"]
-    assert manifest["schema_version"] == 2
+    assert manifest["schema_version"] == 3
     assert manifest["reference_baseline"] == baseline
     assert manifest["characters"][0]["references"][0]["asset_id"] == (
         evaluation_fixture["reference"].id
@@ -361,10 +354,8 @@ def test_new_approved_generated_reference_changes_the_evaluation_baseline(
     generated_reference = VisualAsset(
         project_id=reference.project_id,
         entity_type=VisualEntityType.CHARACTER,
-        entity_id=reference.entity_id,
-        entity_key=reference.entity_key,
+        character_id=reference.character_id,
         role=VisualAssetRole.IDENTITY_FACE,
-        storage_kind=VisualAssetStorageKind.LOCAL_FILE,
         object_id=ingested.stored_object.id,
         mime_type="image/png",
         sha256=ingested.sha256,

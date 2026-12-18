@@ -105,7 +105,12 @@ test('OutputLanguageSelect 实时反映全局默认与界面语言，并正确�
   })
 
   const emitted = []
-  const props = vue.reactive({ modelValue: null, variant: 'compact', disabled: false })
+  const props = vue.reactive({
+    modelValue: null,
+    variant: 'compact',
+    disabled: false,
+    inheritedLanguage: null,
+  })
   const scope = vue.effectScope()
   const state = scope.run(() =>
     comp.setup(props, {
@@ -119,15 +124,38 @@ test('OutputLanguageSelect 实时反映全局默认与界面语言，并正确�
     assert.equal(state.internalValue.value, '')
     assert.equal(state.globalDefaultOptionLabel.value, 'aiOutputLanguage.useGlobalDefault:aiOutputLanguage.names.zh')
     assert.equal(state.followUiOptionLabel.value, 'aiOutputLanguage.followUiWithCurrent:aiOutputLanguage.names.zh')
+    // 全局默认已是 follow_ui 且无剧本语言差异时，隐藏重复的 follow_ui 选项
+    assert.equal(state.showFollowUiOption.value, false)
+
+    // 当前值为 follow_ui 时保留该选项以防下拉框显示裸值
+    props.modelValue = 'follow_ui'
+    assert.equal(state.showFollowUiOption.value, true)
+    props.modelValue = null
+    assert.equal(state.showFollowUiOption.value, false)
+
+    // 传入与全局默认不同的 inheritedLanguage 时，默认项显示沿用本剧本上次语言且展示 follow_ui 选项
+    props.inheritedLanguage = 'en'
+    assert.equal(state.usesInheritedLanguage.value, true)
+    assert.equal(state.globalDefaultOptionLabel.value, 'aiOutputLanguage.useInheritedLanguage:aiOutputLanguage.names.en')
+    assert.equal(state.showFollowUiOption.value, true)
+
+    // 传入与全局默认一致的 inheritedLanguage 时仍显示全局默认
+    props.inheritedLanguage = 'zh'
+    assert.equal(state.usesInheritedLanguage.value, false)
+    assert.equal(state.globalDefaultOptionLabel.value, 'aiOutputLanguage.useGlobalDefault:aiOutputLanguage.names.zh')
+    assert.equal(state.showFollowUiOption.value, false)
+    props.inheritedLanguage = null
 
     // 切换界面语言到英文时，跟随界面的全局默认实时更新
     locale.value = 'en'
     assert.equal(state.globalDefaultOptionLabel.value, 'aiOutputLanguage.useGlobalDefault:aiOutputLanguage.names.en')
     assert.equal(state.followUiOptionLabel.value, 'aiOutputLanguage.followUiWithCurrent:aiOutputLanguage.names.en')
+    assert.equal(state.showFollowUiOption.value, false)
 
-    // 全局默认固定为中文时，即使界面语言为英文仍展示当前生效中文
+    // 全局默认固定为中文时，即使界面语言为英文仍展示当前生效中文，并展示 follow_ui 选项
     aiOutputLanguage.value = 'zh'
     assert.equal(state.globalDefaultOptionLabel.value, 'aiOutputLanguage.useGlobalDefault:aiOutputLanguage.names.zh')
+    assert.equal(state.showFollowUiOption.value, true)
 
     // 选择英文与恢复全局默认
     state.internalValue.value = 'en'
@@ -140,6 +168,14 @@ test('OutputLanguageSelect 实时反映全局默认与界面语言，并正确�
   } finally {
     scope.stop()
   }
+
+  // 结构核查：compact 模式带前缀标签与 max-width: 100%，按 showFollowUiOption 去重，且禁用像素 flex-basis 防止纵向 flex 撑高
+  const selectSrc = fs.readFileSync(path.join(SRC_ROOT, 'components/workspace/OutputLanguageSelect.vue'), 'utf8')
+  assert.match(selectSrc, /#prefix/)
+  assert.match(selectSrc, /aiOutputLanguage\.compactPrefix/)
+  assert.match(selectSrc, /v-if="showFollowUiOption"/)
+  assert.match(selectSrc, /max-width:\s*100%/)
+  assert.doesNotMatch(selectSrc, /flex:\s*0\s+[01]\s+\d+px/)
 })
 
 test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_language 字段', async () => {
@@ -166,6 +202,7 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
   })
 
   const outlineApi = loader.load('api/outline.ts')
+  const scriptsApi = loader.load('api/scripts.ts')
   const settingsApi = loader.load('api/settings.ts')
   const imageSpecsApi = loader.load('api/imageSpecs.ts')
   const referencesApi = loader.load('api/references.ts')
@@ -201,13 +238,25 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
   assert.equal(requests.at(-1).body.page_id, 1)
   assert.equal(requests.at(-1).body.output_language, 'zh')
 
+  await outlineApi.extractCharactersFromOutline(1, { output_language: 'en' })
+  assert.equal(requests.at(-1).body.output_language, 'en')
+
+  await scriptsApi.generateScriptPlan(10, { output_language: 'en' })
+  assert.equal(requests.at(-1).body.output_language, 'en')
+
+  await scriptsApi.writeScriptPages(10, { output_language: 'zh' })
+  assert.equal(requests.at(-1).body.output_language, 'zh')
+
+  await scriptsApi.reviewScriptPages(10, { output_language: 'follow_ui' })
+  assert.equal(requests.at(-1).body.output_language, 'follow_ui')
+
   await imageSpecsApi.compileImageSpecs(10, { output_language: 'en' })
   assert.equal(requests.at(-1).body.output_language, 'en')
   assert.equal(Object.hasOwn(requests.at(-1).body, 'prompt_language'), false)
 
   await referencesApi.previewReferencePrompts(1, {
     entity_type: 'character',
-    entity_id: 2,
+    character_id: 2,
     roles: ['identity_face'],
     output_language: 'en',
   })

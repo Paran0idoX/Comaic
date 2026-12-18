@@ -130,12 +130,17 @@ def test_three_characters_keep_all_primaries_before_auxiliary_and_renumber(tmp_p
     assert [item["label"] for item in selected] == [f"<image{index}>" for index in range(1, capacity + 1)]
     assert [upload["content"] for upload in client.uploads] == [f"original independent reference {asset_id}".encode() for asset_id in expected]
     prompt = result.workflow["4"]["inputs"]["prompt"]
-    assert "\n" not in prompt
+    assert prompt.endswith("\nThree distinct characters in the room.")
     assert all(f"<image{index}>:" in prompt for index in range(1, capacity + 1))
     assert f"<image{capacity + 1}>" not in prompt
-    assert "same character or object, not extra people or objects" in prompt
-    assert prompt.count("owner character:bob") == (2 if capacity == 6 else 1)
-    assert prompt.count("owner character:alice") == prompt.count("owner character:carol") == 1
+    if capacity == 6:
+        assert "References sharing the same name depict the same subject." in prompt
+        assert prompt.count(": Bob (") == 2
+    else:
+        assert "References sharing the same name depict the same subject." not in prompt
+        assert prompt.count(": Bob (") == 1
+    assert prompt.count(": Alice (") == prompt.count(": Carol (") == 1
+    assert "Use prop references" in prompt
     omitted = result.applied_spec["reference_inputs"]["omitted"]
     assert {item["asset_id"] for item in omitted if item["reason_code"] == "reference.capacity_exceeded"} == ({12, 32} if capacity == 6 else {12, 22, 32})
     assert all(item["is_primary"] for item in selected if item["asset_id"] != 22)
@@ -256,51 +261,48 @@ def test_invalid_bound_dimension_is_rejected_before_submission(tmp_path, invalid
 
 
 @pytest.mark.parametrize("expression", ["tag", "natural_language", "hybrid"])
-def test_qwen_reference_identity_projection_preserves_action_clothing_and_truth(tmp_path, expression):
-    """传图只增强身份；三类表达仍保留固定描述、造型、本页状态和未传人物描述。"""
+def test_reference_identity_instructions_preserve_original_positive_prompt(tmp_path, expression):
+    """传图只追加参考图编号与身份绑定指令，完整保留原有正向 Prompt，不再按模板重构正文。"""
     spec = _spec(tmp_path)
-    spec.update(prompt_type=expression, shot_plan={"render_text": False}, subjects=[
+    original_positive = "Alice opens the door in her CONFIRMED_RED_COAT while Bob reads the map."
+    spec["prompt"]["positive"] = original_positive
+    spec.update(prompt_type=expression, subjects=[
         {"character_key": "alice", "name": "Alice", "identity": {"appearance": "UNIQUE_IDENTITY_DESCRIPTION"},
-         "hairstyle": "UNIQUE_HAIR_DESCRIPTION", "outfit": {"garment_components": ["CONFIRMED_RED_COAT"]},
-         "shot": {"action": "OPEN_THE_DOOR", "gaze": "LOOK_AT_BOB", "pose": "standing",
-                  "visible_state": "SOAKED_COAT_AND_WRIST_WOUND"}},
+         "shot": {"reference_view": "front"}},
         {"character_key": "bob", "name": "Bob", "identity": {"appearance": "BOB_TEXT_ONLY_IDENTITY"},
-         "shot": {"action": "READ_THE_MAP"}},
+         "shot": {"reference_view": "front"}},
     ])
     prepared = prepare_renderer_spec(spec, _preset(capacity=2))
     prompt = prepared["prompt"]["positive"]
-    assert "UNIQUE_IDENTITY_DESCRIPTION" in prompt
-    assert "UNIQUE_HAIR_DESCRIPTION" in prompt
-    assert "BOB_TEXT_ONLY_IDENTITY" in prompt
-    assert all(value in prompt for value in ["CONFIRMED_RED_COAT", "OPEN_THE_DOOR", "LOOK_AT_BOB", "READ_THE_MAP", "SOAKED_COAT_AND_WRIST_WOUND"])
-    assert "alongside the fixed appearance description" in prompt
+    assert prompt.endswith("\n" + original_positive)
+    assert "Keep Alice's identity consistent with <image1>." in prompt
+    assert "Use prop references" not in prompt
     assert "<image1>" in prompt and "<image2>" in prompt and "<image3>" not in prompt
     assert "<image1>: Alice" in prompt and "<image2>: Room" in prompt
     assert "UNIQUE_IDENTITY_DESCRIPTION" in prepared["subjects"][0]["identity"]["appearance"]
-    assert prepared["reference_inputs"]["prompt_protocol"] == {"name": "qwen_image_2_1", "version": 2}
+    assert prepared["reference_inputs"]["prompt_protocol"] == {"name": "qwen_image_2_1", "version": 4}
     assert "reference_instruction" not in spec["subjects"][0]["identity"]
-    assert "\n" not in prompt
-    if expression == "hybrid":
-        parts = prepared["prompt"]
-        assert parts["combined_text"] == parts["natural_language_text"] + "\n" + parts["tag_text"]
 
 
 @pytest.mark.parametrize("expression", ["tag", "natural_language", "hybrid"])
-def test_back_reference_preserves_page_state_without_front_identity_description(tmp_path, expression):
-    """背面传图同样保留当前湿衣，不能因为有身份图重新要求展示五官。"""
+def test_back_reference_uses_rear_view_identity_instruction_and_preserves_positive_prompt(tmp_path, expression):
+    """背面传图使用背面身份指令（不要求正面五官），同时保留原有正向 Prompt。"""
     spec = _spec(tmp_path, count=1)
-    spec.update(prompt_type=expression, shot_plan={"render_text": False}, subjects=[
+    original_positive = "Alice walks away in a rain soaked confirmed navy coat, short black bob."
+    spec["prompt"]["positive"] = original_positive
+    spec.update(prompt_type=expression, subjects=[
         {"character_key": "alice", "name": "Alice", "identity": {"appearance": "amber eyes and a cheek scar"},
          "hairstyle": "short black bob", "outfit": {"garment_components": ["confirmed navy coat"]},
-         "shot": {"action": "walks away", "pose": "upright", "reference_view": "back",
-                  "visible_state": "the back of the coat is rain soaked"}},
+         "shot": {"reference_view": "back"}},
     ])
     prepared = prepare_renderer_spec(spec, _preset())
     prompt = prepared["prompt"]["positive"]
     assert "amber eyes" not in prompt and "cheek scar" not in prompt
     assert "exact facial identity" not in prompt
-    for value in ("requested rear view", "face entirely out of frame", "rain soaked", "short black bob", "confirmed navy coat"):
-        assert value in prompt
+    assert "requested rear view" in prompt
+    assert "face entirely out of frame" not in prompt
+    assert "silhouette, hairstyle, and rear appearance" in prompt
+    assert prompt.endswith("\n" + original_positive)
     assert prepared["subjects"][0]["identity"]["appearance"] == "amber eyes and a cheek scar"
 
 
@@ -322,7 +324,29 @@ def test_canvas_is_explicit_and_frozen_old_labels_are_preserved(tmp_path):
     preset.capabilities = config
     prepared = prepare_renderer_spec(spec, preset)
     assert "<image1> is the editing canvas" in prepared["prompt"]["positive"]
-    assert "These are reference sources, not a canvas" not in prepared["prompt"]["positive"]
+    assert "Construct a new coherent composition" not in prepared["prompt"]["positive"]
     prepared["reference_inputs"]["items"][0]["label"] = "Picture 1"
     prepared["prompt"]["positive"] = "Frozen old Picture 1 instruction"
     assert prepare_renderer_spec(prepared, preset) == prepared
+
+
+def test_chinese_reference_prompt_is_concise_and_conditional(tmp_path):
+    """中文参考前缀按实际传入类别条件拼接，不含内部标识噪音和无关物品条款。"""
+    spec = _spec(tmp_path, count=3)
+    spec["prompt_language"] = "zh"
+    spec["prompt"]["positive"] = "中景，苏晚站在客厅窗边看向桌面。"
+    spec["subjects"] = [
+        {"character_key": "alice", "name": "苏晚", "shot": {"reference_view": "three_quarter"}}
+    ]
+    spec["reference_plan"]["items"][0]["owner"]["name"] = "苏晚"
+    spec["reference_plan"]["items"][0]["role"] = "identity_face"
+    spec["reference_plan"]["items"][2]["owner"]["name"] = "客厅"
+    prepared = prepare_renderer_spec(spec, _preset(capacity=2))
+    prompt = prepared["prompt"]["positive"]
+    assert "<image1>：苏晚（人物脸部参考）" in prompt
+    assert "<image2>：客厅（场景环境参考）" in prompt
+    assert "归属标识" not in prompt
+    assert "同名参考图属于同一主体" not in prompt
+    assert "物品参考图" not in prompt
+    assert "苏晚的外貌参考<image1>。" in prompt
+    assert prompt.endswith("\n中景，苏晚站在客厅窗边看向桌面。")

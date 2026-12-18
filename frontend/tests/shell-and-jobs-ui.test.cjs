@@ -64,10 +64,10 @@ const flush = async () => {
   }
 }
 
-test('projectContext 按 projectId 持久化最近 script_task_id，校验非法值并在删除/刷新后清理残留', async () => {
+test('projectContext 按 projectId 持久化最近 script_id，校验非法值并在删除/刷新后清理残留', async () => {
   const storage = makeStorage({
     'comaic-selected-project-id': '2',
-    'comaic-project-script-task-ids': JSON.stringify({ 1: 11, 2: 22, bad: 5, 3: -4, 4: 0 }),
+    'comaic-project-script-ids': JSON.stringify({ 1: 11, 2: 22, bad: 5, 3: -4, 4: 0 }),
   })
   const projectList = [
     { id: 1, title: '雾港', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z' },
@@ -83,54 +83,54 @@ test('projectContext 按 projectId 持久化最近 script_task_id，校验非法
 
   const store = loadStore()
   assert.equal(store.selectedProjectId.value, 2)
-  assert.equal(store.getLastScriptTaskId(1), 11)
-  assert.equal(store.getLastScriptTaskId(2), 22)
-  assert.equal(store.getLastScriptTaskId(3), null)
-  assert.equal(store.getLastScriptTaskId(4), null)
-  assert.equal(store.selectedProjectLastScriptTaskId.value, 22)
+  assert.equal(store.getLastScriptId(1), 11)
+  assert.equal(store.getLastScriptId(2), 22)
+  assert.equal(store.getLastScriptId(3), null)
+  assert.equal(store.getLastScriptId(4), null)
+  assert.equal(store.selectedProjectLastScriptId.value, 22)
 
   // 非法值静默忽略，合法更新写回 localStorage
-  store.setLastScriptTaskId(2, 0)
-  store.setLastScriptTaskId(2, -9)
-  store.setLastScriptTaskId(2, 1.5)
-  assert.equal(store.getLastScriptTaskId(2), 22)
+  store.setLastScriptId(2, 0)
+  store.setLastScriptId(2, -9)
+  store.setLastScriptId(2, 1.5)
+  assert.equal(store.getLastScriptId(2), 22)
 
-  store.setLastScriptTaskId(2, 29)
+  store.setLastScriptId(2, 29)
   await flush()
-  assert.equal(store.selectedProjectLastScriptTaskId.value, 29)
-  assert.deepEqual(JSON.parse(storage.map.get('comaic-project-script-task-ids')), { 1: 11, 2: 29 })
+  assert.equal(store.selectedProjectLastScriptId.value, 29)
+  assert.deepEqual(JSON.parse(storage.map.get('comaic-project-script-ids')), { 1: 11, 2: 29 })
 
   // 新实例可从 localStorage 还原
   const reloaded = loadStore()
-  assert.equal(reloaded.getLastScriptTaskId(2), 29)
-  assert.equal(reloaded.getLastScriptTaskId(1), 11)
+  assert.equal(reloaded.getLastScriptId(2), 29)
+  assert.equal(reloaded.getLastScriptId(1), 11)
 
-  // 删除项目 2 后，refreshProjects 自动清理已移除项目的脚本任务记录
+  // 删除项目 2 后，refreshProjects 自动清理已移除项目的剧本记录
   projectList.pop()
   await store.refreshProjects({ force: true })
   await flush()
   assert.equal(store.selectedProjectId.value, 1)
-  assert.equal(store.getLastScriptTaskId(2), null)
-  assert.equal(store.getLastScriptTaskId(1), 11)
-  assert.deepEqual(JSON.parse(storage.map.get('comaic-project-script-task-ids')), { 1: 11 })
+  assert.equal(store.getLastScriptId(2), null)
+  assert.equal(store.getLastScriptId(1), 11)
+  assert.deepEqual(JSON.parse(storage.map.get('comaic-project-script-ids')), { 1: 11 })
 
   // 清除最后一个条目时删除存储键
-  store.setLastScriptTaskId(1, null)
+  store.setLastScriptId(1, null)
   await flush()
-  assert.equal(store.getLastScriptTaskId(1), null)
-  assert.equal(storage.map.has('comaic-project-script-task-ids'), false)
+  assert.equal(store.getLastScriptId(1), null)
+  assert.equal(storage.map.has('comaic-project-script-ids'), false)
 })
 
 test('projectContext 对损坏或非对象 localStorage 内容安全降级', () => {
   for (const raw of ['1', '[]', '{invalid', 'null']) {
-    const storage = makeStorage({ 'comaic-project-script-task-ids': raw })
+    const storage = makeStorage({ 'comaic-project-script-ids': raw })
     const loader = createSrcLoader(
       { '@/api/projects': { listProjects: async () => [] } },
       { localStorage: storage.api },
     )
     const store = loader.load('stores/projectContext.ts').useProjectContextStore()
-    assert.deepEqual(store.scriptTaskByProject.value, {})
-    assert.equal(store.getLastScriptTaskId(1), null)
+    assert.deepEqual(store.scriptByProject.value, {})
+    assert.equal(store.getLastScriptId(1), null)
   }
 })
 
@@ -153,16 +153,17 @@ test('jobUi 正确收敛 5 态、钳位进度、映射通道并按 3 组拆分�
   assert.equal(jobUi.clampProgress(null), null)
   assert.equal(jobUi.clampProgress(Number.NaN), null)
 
-  assert.equal(jobUi.laneForActivityKind('script'), 'llm')
+  assert.equal(jobUi.laneForActivityKind('characterExtraction'), 'llm')
+  assert.equal(jobUi.laneForActivityKind('scriptPlan'), 'llm')
+  assert.equal(jobUi.laneForActivityKind('scriptWrite'), 'llm')
   assert.equal(jobUi.laneForActivityKind('imageSpec'), 'llm')
   assert.equal(jobUi.laneForActivityKind('referencePromptBatch'), 'llm')
-  assert.equal(jobUi.laneForActivityKind('outlineSnapshot'), 'llm')
   assert.equal(jobUi.laneForActivityKind('imageGeneration'), 'render')
   assert.equal(jobUi.laneForActivityKind('referenceImage'), 'render')
   assert.equal(jobUi.laneForActivityKind('consistencyEvaluation'), 'eval')
 
   const sample = [
-    { id: 'q1', kind: 'script', label: 'A', status: 'pending', progress: null, route: '/scripts', projectId: 1, updatedAt: '' },
+    { id: 'q1', kind: 'scriptWrite', label: 'A', status: 'pending', progress: null, route: '/scripts', projectId: 1, updatedAt: '' },
     { id: 'r1', kind: 'imageGeneration', label: 'B', status: 'running', progress: 35, route: '/image-generation', projectId: 2, updatedAt: '' },
     { id: 'f1', kind: 'consistencyEvaluation', label: 'C', status: 'failed', progress: 50, route: '/image-generation', projectId: 1, updatedAt: '' },
     { id: 's1', kind: 'imageSpec', label: 'D', status: 'suspended', progress: 20, route: '/image-specs', projectId: 1, updatedAt: '' },
@@ -203,7 +204,7 @@ test('shellNavigation 正确构造工序继承路由与项目切换 query', () =
   })
   assert.deepEqual(nav.buildWorkflowLocation('/visual-settings', 1, 11), {
     path: '/visual-settings',
-    query: { project_id: '1', script_task_id: '11' },
+    query: { project_id: '1', script_id: '11' },
   })
   assert.deepEqual(nav.buildWorkflowLocation('/image-specs', 1, null), {
     path: '/image-specs',
@@ -222,15 +223,15 @@ test('shellNavigation 正确构造工序继承路由与项目切换 query', () =
     path: '/settings',
   })
 
-  // 切项目清除旧 batch_id/compilation_id，并在脚本下游页恢复目标项目最近 script_task_id
+  // 切项目清除旧 batch_id/compilation_id，并在脚本下游页恢复目标项目最近 script_id
   assert.deepEqual(
     nav.buildProjectSwitchQuery(
       '/image-generation',
-      { project_id: '1', script_task_id: '11', batch_id: '401', tab: 'results' },
+      { project_id: '1', script_id: '11', batch_id: '401', tab: 'results' },
       2,
       22,
     ),
-    { tab: 'results', project_id: '2', script_task_id: '22' },
+    { tab: 'results', project_id: '2', script_id: '22' },
   )
   // 大纲页切项目不保留旧 tab
   assert.deepEqual(
@@ -284,18 +285,18 @@ test('JobActivityDrawer 打开仅刷新一次、无定时轮询，并支持通�
       label: '#401',
       status: 'running',
       progress: 40,
-      route: '/image-generation?project_id=1&script_task_id=11&batch_id=401',
+      route: '/image-generation?project_id=1&script_id=11&batch_id=401',
       projectId: 1,
       jobId: 501,
       updatedAt: '2026-10-01T00:00:00Z',
     },
     {
-      id: 'script-12',
-      kind: 'script',
+      id: 'script-write-12',
+      kind: 'scriptWrite',
       label: '#12',
       status: 'failed',
       progress: 30,
-      route: '/scripts?project_id=1&script_task_id=12',
+      route: '/scripts?project_id=1&script_id=12&tab=write',
       projectId: 1,
       jobId: 502,
       updatedAt: '2026-10-01T00:01:00Z',
@@ -443,6 +444,7 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
   const updated = []
   const deleted = []
   const clearedProjectIds = []
+  const clearedActivityProjectIds = []
   const errorMessages = []
   let refreshForceCalls = 0
   let failNextRefresh = false
@@ -483,6 +485,11 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
         deleted.push(id)
       },
     },
+    '@/stores/activityCenter': {
+      useActivityCenterStore: () => ({
+        removeProjectActivities: (id) => clearedActivityProjectIds.push(id),
+      }),
+    },
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
         projects,
@@ -495,7 +502,7 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
             throw new Error('network')
           }
         },
-        clearLastScriptTaskId: (id) => clearedProjectIds.push(id),
+        clearLastScriptId: (id) => clearedProjectIds.push(id),
       }),
     },
     '@/utils/datetime': { formatLocalDateTime: () => '2026-10-01 00:00:00' },
@@ -540,6 +547,7 @@ test('ProjectManagerDialog 创建、重命名与删除项目正确清理 project
     await state.confirmDelete(projects.value[0])
     assert.deepEqual(deleted, [1])
     assert.deepEqual(clearedProjectIds, [1])
+    assert.deepEqual(clearedActivityProjectIds, [1])
     assert.ok(emitted.some(([ev, payload]) => ev === 'deleted' && payload === 1))
     assert.deepEqual(errorMessages, ['projects.loadError'])
     assert.equal(state.formatUpdatedAt(''), '-')
@@ -556,7 +564,7 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
 
   const route = vue.reactive({
     path: '/image-generation',
-    query: { project_id: '1', script_task_id: '11', batch_id: '401', tab: 'results' },
+    query: { project_id: '1', script_id: '11', batch_id: '401', tab: 'results' },
   })
   const replacements = []
   const router = {
@@ -601,7 +609,7 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
         selectedProjectId,
         loadingProjects,
         refreshProjects: async () => {},
-        getLastScriptTaskId: (id) => (id === 2 ? 22 : 11),
+        getLastScriptId: (id) => (id === 2 ? 22 : 11),
       }),
     },
     '@/utils/workspaceActivity': workspaceActivity,
@@ -613,7 +621,7 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
     assert.equal(state.jobPillLabel.value, 'shell.tasksIdle')
 
     activities.value = [
-      { id: '1', kind: 'script', label: '#1', status: 'running', progress: 10, route: '/scripts', projectId: 1, updatedAt: '' },
+      { id: '1', kind: 'scriptWrite', label: '#1', status: 'running', progress: 10, route: '/scripts', projectId: 1, updatedAt: '' },
     ]
     assert.equal(state.jobPillLabel.value, 'shell.tasksRunning:{"count":1}')
 
@@ -628,11 +636,11 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
     assert.equal(replacements.length, 0)
     assert.equal(route.query.batch_id, '401')
 
-    // 删除当前项目 1（store 已切到 2）：触发切换并恢复项目 2 记住的 script_task_id=22
+    // 删除当前项目 1（store 已切到 2）：触发切换并恢复项目 2 记住的 script_id=22
     selectedProjectId.value = 2
     await state.handleProjectDeleted(1)
     assert.equal(replacements.length, 1)
-    assert.deepEqual(replacements[0].query, { tab: 'results', project_id: '2', script_task_id: '22' })
+    assert.deepEqual(replacements[0].query, { tab: 'results', project_id: '2', script_id: '22' })
 
     // 切到系统设置路由时识别为全局作用域（隐藏项目下拉框）
     assert.equal(state.isSettingsRoute.value, false)
@@ -643,7 +651,7 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
   }
 })
 
-test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽略 activity_legacy）', async () => {
+test('AppShell 同步 html lang 并在脚本下游页记录 script_id（忽略 activity_legacy）', async () => {
   const loader = createSrcLoader()
   const shellNavigation = loader.load('components/layout/shellNavigation.ts')
   const workspaceActivity = loader.load('utils/workspaceActivity.ts')
@@ -655,8 +663,8 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
   const locale = vue.ref('zh')
   const route = vue.reactive({
     path: '/scripts',
-    fullPath: '/scripts?project_id=1&script_task_id=15',
-    query: { project_id: '1', script_task_id: '15' },
+    fullPath: '/scripts?project_id=1&script_id=15',
+    query: { project_id: '1', script_id: '15' },
     meta: { titleKey: 'routeTitles.scripts' },
   })
   const selectedProjectId = vue.ref(1)
@@ -678,7 +686,7 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
         selectedProjectId,
-        setLastScriptTaskId: (p, s) => recorded.push([p, s]),
+        setLastScriptId: (p, s) => recorded.push([p, s]),
       }),
     },
     '@/utils/workspaceActivity': workspaceActivity,
@@ -694,20 +702,20 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_task_id（忽
     await flush()
     assert.equal(fakeDoc.documentElement.lang, 'en')
 
-    // activity_legacy=1 不应污染 script_task_id 记忆
-    route.query = { project_id: '1', script_task_id: '99', activity_legacy: '1' }
+    // activity_legacy=1 不应污染 script_id 记忆
+    route.query = { project_id: '1', script_id: '99', activity_legacy: '1' }
     await flush()
     assert.deepEqual(recorded, [[1, 15]])
 
-    // 缺少显式 project_id 时切换 selectedProjectId 不得将旧任务串写到新项目
-    route.query = { script_task_id: '77' }
+    // 缺少显式 project_id 时切换 selectedProjectId 不得将旧剧本串写到新项目
+    route.query = { script_id: '77' }
     selectedProjectId.value = 2
     await flush()
     assert.deepEqual(recorded, [[1, 15]])
 
     // 正常访问下游页更新记忆
     route.path = '/image-specs'
-    route.query = { project_id: '1', script_task_id: '18' }
+    route.query = { project_id: '1', script_id: '18' }
     await flush()
     assert.deepEqual(recorded, [[1, 15], [1, 18]])
   } finally {
@@ -793,7 +801,7 @@ test('AppShell 懒加载路由顶栏进度条仅在跨路径慢切换（>120ms�
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
         selectedProjectId: vue.ref(1),
-        setLastScriptTaskId: () => {},
+        setLastScriptId: () => {},
       }),
     },
     '@/utils/workspaceActivity': workspaceActivity,

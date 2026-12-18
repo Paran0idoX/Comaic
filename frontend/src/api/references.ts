@@ -10,21 +10,21 @@ export type ReferenceCategoryDefinition = {
 }
 export type ReferenceRole = Extract<
   VisualAssetRole,
-  'identity_face' | 'identity_full_body' | 'identity_side' | 'identity_back' | 'scene_master' | 'prop_reference'
+  | 'identity_face'
+  | 'identity_full_body'
+  | 'identity_side'
+  | 'identity_back'
+  | 'scene_master'
+  | 'prop_reference'
 >
 export type ReferenceSize = { width: number; height: number }
 
 export type ReferenceCharacter = {
   id: number
-  outline_version_id: number
+  project_id: number
   character_key: string
   name: string
   visual_type: 'realistic_human' | 'stylized_human' | 'non_human'
-}
-
-export type ReferencePromptPair = {
-  positive: string
-  negative: string
 }
 
 export type ReferenceImage = {
@@ -70,53 +70,11 @@ export type ReferenceCandidateSet = {
   roles: Partial<Record<ReferenceRole, ReferenceRun>>
 }
 
-export type VisualFact = {
-  kind: string
-  attribute: string
-  must_keep?: boolean
-  default_is_explicit?: boolean
-  polarity: 'required' | 'forbidden'
-  source_field: string
-  source_excerpt: string
-  views: ReferenceRole[]
-  options: Array<{ natural: string; tags: string[] }>
-  selected: number
-  default_index: number
-  selection_reason: string
-}
-export type VisualProfileRef = { id: number; revision: number; source_hash: string }
-export type VisualProfile = VisualProfileRef & {
-  project_id: number
-  kind: 'character' | 'outfit' | 'scene_subject' | 'scene_version' | 'prop_subject'
-  owner_id: number
-  output_language?: ResolvedOutputLanguage
-  format_version: number
-  data: { human: boolean; facts: VisualFact[] }
-}
-export const visualProfileRefs = (profiles: VisualProfile[]): VisualProfileRef[] =>
-  profiles.map(({ id, revision, source_hash }) => ({ id, revision, source_hash }))
-
-export type ReferenceSubject = {
-  id: number
-  project_id: number
-  entity_type: 'scene' | 'prop'
-  key: string
-  name: string
-  description: string
-  negative_constraints: string
-  created_at: string
-  updated_at: string
-}
-export type ReferenceSubjectPayload = Pick<
-  ReferenceSubject,
-  'entity_type' | 'name' | 'description' | 'negative_constraints'
-> & { key?: string }
-
 export type ReferenceRequest = {
-  // 人物 entity_id 为大纲人物；场景为画面设定版本，命名条目始终由 reference_subject_id 标识。
   entity_type: ReferenceCategory
-  entity_id?: number | null
-  reference_subject_id?: number | null
+  character_id?: number | null
+  scene_id?: number | null
+  prop_id?: number | null
   outfit_variant_id?: number | null
   tool_preset_id: number
   roles: ReferenceRole[]
@@ -124,15 +82,22 @@ export type ReferenceRequest = {
   source_asset_ids?: number[]
   canvas_asset_id?: number | null
   sizes?: Partial<Record<ReferenceRole, ReferenceSize>>
-  refresh_visual_profiles?: boolean
+  refresh_prompts?: boolean
   output_language?: AIOutputLanguage | null
 }
 
 export type ReferencePromptPreview = {
-  visual_profiles?: VisualProfile[]
+  entity_type: ReferenceCategory
+  character_id?: number | null
+  scene_id?: number | null
+  prop_id?: number | null
+  outfit_variant_id?: number | null
+  subject_name: string
+  tool_preset_id: number
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
   output_language?: ResolvedOutputLanguage
-  prompts: Partial<Record<ReferenceRole, ReferencePromptPair>>
+  selected_roles: ReferenceRole[]
+  prompts: Partial<Record<ReferenceRole, string>>
   source_asset_ids?: number[]
   canvas_asset_id?: number | null
   warnings?: string[]
@@ -143,12 +108,10 @@ export type ReferenceTask = {
   id: number
   project_id: number
   entity_type: ReferenceCategory
-  entity_id: number | null
-  entity_key: string | null
-  reference_subject_id: number | null
+  character_id: number | null
+  scene_id: number | null
+  prop_id: number | null
   outfit_variant_id: number | null
-  outline_character_id: number | null
-  character_name?: string
   subject_name: string
   tool_preset_id: number
   tool_name: string
@@ -158,7 +121,8 @@ export type ReferenceTask = {
   source_asset_ids: number[]
   sizes?: Partial<Record<ReferenceRole, ReferenceSize>>
   prompt_type: 'tag' | 'natural_language' | 'hybrid'
-  prompts: Partial<Record<ReferenceRole, ReferencePromptPair>>
+  prompts: Partial<Record<ReferenceRole, string>>
+  negative_prompt: string
   progress: { completed?: number; failed?: number; total?: number }
   approved_candidate_index?: number | null
   error_code: string | null
@@ -171,7 +135,8 @@ export type ReferenceTask = {
 export type ReferenceTaskRequest = ReferenceRequest & {
   candidate_count: number
   prompts: ReferencePromptPreview['prompts']
-  visual_profile_refs?: VisualProfileRef[]
+  negative_prompt?: string | null
+  negative_prompt_preset_id?: number | null
 }
 
 export type ReferencePromptBatchItem = {
@@ -193,46 +158,15 @@ export type ReferenceTaskSubmission = {
 }
 
 export const listReferenceCategories = async (): Promise<ReferenceCategoryDefinition[]> =>
-  (await request<{ categories: ReferenceCategoryDefinition[] }>('/api/references/catalog')).categories
-
-export const listReferenceSubjects = async (projectId: number): Promise<ReferenceSubject[]> =>
-  (await request<{ items: ReferenceSubject[] }>(`/api/references/projects/${projectId}/subjects`)).items
-
-export const createReferenceSubject = (projectId: number, payload: ReferenceSubjectPayload) =>
-  request<ReferenceSubject>(`/api/references/projects/${projectId}/subjects`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
-
-export const updateReferenceSubject = (
-  id: number,
-  payload: Omit<ReferenceSubjectPayload, 'entity_type' | 'key'>,
-) =>
-  request<ReferenceSubject>(`/api/references/subjects/${id}`, {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  })
-
-export const bindSceneReferenceSubject = (sceneId: number, subjectId: number | null) =>
-  request<{ id: number; reference_subject_id: number | null }>(
-    `/api/references/script-scenes/${sceneId}/subject`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ reference_subject_id: subjectId }),
-    },
-  )
+  (await request<{ categories: ReferenceCategoryDefinition[] }>('/api/references/catalog'))
+    .categories
 
 export const listProjectReferenceCharacters = async (
   projectId: number,
 ): Promise<ReferenceCharacter[]> =>
-  (await request<{ items: ReferenceCharacter[] }>(`/api/references/projects/${projectId}/characters`)).items
-
-export const listOutlineReferenceCharacters = async (
-  outlineVersionId: number,
-): Promise<ReferenceCharacter[]> =>
   (
     await request<{ items: ReferenceCharacter[] }>(
-      `/api/references/outline-versions/${outlineVersionId}/characters`,
+      `/api/references/projects/${projectId}/characters`,
     )
   ).items
 
@@ -261,12 +195,6 @@ export const submitReferencePromptBatch = (
   )
 }
 
-export const updateVisualProfile = (profile: VisualProfile) =>
-  request<VisualProfile>(`/api/references/visual-profiles/${profile.id}`, {
-    method: 'PUT',
-    body: JSON.stringify({ expected_revision: profile.revision, data: profile.data }),
-  })
-
 export const createReferenceTask = (
   projectId: number,
   payload: ReferenceTaskRequest,
@@ -280,10 +208,20 @@ export const createReferenceBatch = async (
   projectId: number,
   items: ReferenceTaskRequest[],
   outputLanguage?: AIOutputLanguage | null,
+  options?: {
+    negative_prompt?: string | null
+    negative_prompt_preset_id?: number | null
+  },
 ): Promise<ReferenceTaskSubmission[]> => {
   const payload: Record<string, unknown> = { items }
   if (outputLanguage) {
     payload.output_language = outputLanguage
+  }
+  if (options?.negative_prompt !== undefined) {
+    payload.negative_prompt = options.negative_prompt
+  }
+  if (options?.negative_prompt_preset_id !== undefined) {
+    payload.negative_prompt_preset_id = options.negative_prompt_preset_id
   }
   const result = await request<{ items: ReferenceTaskSubmission[] }>(
     `/api/references/projects/${projectId}/generation-tasks/batch`,
@@ -299,18 +237,23 @@ export const listReferenceTasks = async (
   projectId: number,
   filters?: {
     entityType?: ReferenceCategory
-    entityId?: number
-    referenceSubjectId?: number
+    characterId?: number
+    sceneId?: number
+    propId?: number
   },
 ): Promise<ReferenceTask[]> =>
   (
-    await request<{ items: ReferenceTask[] }>(`/api/references/projects/${projectId}/generation-tasks`, {
-      query: {
-        entity_type: filters?.entityType,
-        entity_id: filters?.entityId,
-        reference_subject_id: filters?.referenceSubjectId,
+    await request<{ items: ReferenceTask[] }>(
+      `/api/references/projects/${projectId}/generation-tasks`,
+      {
+        query: {
+          entity_type: filters?.entityType,
+          character_id: filters?.characterId,
+          scene_id: filters?.sceneId,
+          prop_id: filters?.propId,
+        },
       },
-    })
+    )
   ).items
 
 export const getReferenceTask = (taskId: number): Promise<ReferenceTask> =>

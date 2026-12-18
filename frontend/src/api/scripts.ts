@@ -2,10 +2,23 @@ import { request } from './http'
 import type { BackgroundJob } from './jobs'
 import type { AIOutputLanguage } from './settings'
 
-export type SceneConditions = { time_of_day: string; weather: string; lighting: string; atmosphere: string }
-export type PageCharacterBinding = { id: number; name: string; outline_character_id: number | null; outfit_variant_id: number | null }
+export type SceneConditions = {
+  time_of_day: string
+  weather: string
+  lighting: string
+  atmosphere: string
+}
 
+export type ScriptPlanStatus = 'empty' | 'draft' | 'confirmed'
 export type PageScriptSource = 'generated' | 'manual'
+
+export type PageCharacterBinding = {
+  id: number
+  character_id: number
+  character_key: string
+  name: string
+  outfit_variant_id: number | null
+}
 
 export type ScriptReviewEvidence = {
   source_path: string
@@ -23,84 +36,167 @@ export type ScriptPageReviewAnnotation = {
   evidence?: ScriptReviewEvidence[]
 }
 
-export type ScriptPage = {
+export type ComicScript = {
   id: number
   project_id: number
-  section_id: number | null
-  section_no: number | null
-  task_id: number | null
-  scene_id: number | null
-  scene_key: string | null
-  character_keys: string[]
-  scene_name?: string | null
-  reference_subject_id?: number | null
-  reference_subject_name?: string | null
-  character_bindings?: PageCharacterBinding[]
-  scene_conditions?: SceneConditions
-  page_no: number
-  summary: string | null
-  characters: string | null
-  clothing: string | null
-  scene: string | null
-  composition: string | null
-  character_action: string | null
-  dialogue: string | null
-  status: string
-  script_source?: PageScriptSource | string
-  script_review_status: string
-  script_review_error: string | null
-  script_review_annotations?: ScriptPageReviewAnnotation[]
+  outline_version_id: number | null
+  outline_version_no: number | null
+  title: string
+  total_pages: number
+  user_requirement: string | null
+  plan_status: ScriptPlanStatus | string
+  plan_confirmed_at: string | null
+  section_count: number
+  ready_page_count: number
+  passed_page_count: number
+  last_output_language?: 'zh' | 'en' | null
+  generated_image_count?: number
+  selected_image_count?: number
   created_at: string
   updated_at: string
 }
 
-export type ScriptPageListResponse = {
-  items: ScriptPage[]
+export type ComicScriptJobResponse = {
+  job: BackgroundJob
+  script: ComicScript
+  skipped_manual_page_nos?: number[]
 }
 
-export type ScriptSection = {
-  id: number
-  task_id: number
+export type CreateComicScriptPayload = {
+  outline_version_id?: number | null
+  title?: string
+  total_pages: number
+  user_requirement?: string | null
+}
+
+export type UpdateComicScriptPayload = {
+  title?: string
+  total_pages?: number
+  user_requirement?: string | null
+}
+
+export type GenerateScriptPlanPayload = {
+  user_requirement?: string | null
+  output_language?: AIOutputLanguage | null
+}
+
+export type SectionCharacterPlanInput = {
+  id?: number | null
+  character_id: number
+  outfit_variant_id?: number | null
+  section_role?: string
+  current_hairstyle?: string
+  current_clothing?: string
+  current_accessories?: string
+  temporary_changes?: string
+}
+
+export type PagePlanInput = {
+  page_id?: number | null
+  page_no: number
+  planned_scene_id: number | null
+  plan_beat: string
+}
+
+export type SectionPlanInput = {
+  id?: number | null
   section_no: number
   page_start: number
   page_end: number
   title: string
   description: string
+  scene_ids: number[]
+  characters: SectionCharacterPlanInput[]
+  page_plans: PagePlanInput[]
+}
+
+export type SaveScriptPlanPayload = {
+  total_pages?: number | null
+  sections: SectionPlanInput[]
+}
+
+export type ConfirmScriptPlanResponse = {
+  script: ComicScript
+  created_outfits: number
+  reused_outfits: number
+  preserved_outfits: number
+  skipped_characters: number
+}
+
+export type WriteScriptPagesPayload = {
+  section_ids?: number[] | null
+  page_nos?: number[] | null
+  overwrite_passed?: boolean
+  outdated_only?: boolean
+  user_requirement?: string | null
+  output_language?: AIOutputLanguage | null
+}
+
+export type ReviewScriptPagesPayload = {
+  page_nos?: number[] | null
+  output_language?: AIOutputLanguage | null
+}
+
+export type UpdatePageScriptPayload = {
+  scene_id?: number
+  section_character_ids?: number[]
+  scene_conditions?: SceneConditions
+  visual_description: string
+  composition: string
+  temporary_state: string
+  dialogue: string
+}
+
+export type ScriptPage = {
+  id: number
+  project_id: number
+  script_id: number
+  section_id: number
+  section_no: number | null
+  page_no: number
+  planned_scene_id: number | null
+  planned_scene_key: string | null
+  planned_scene_name: string | null
+  plan_beat: string
+  plan_version: number
+  plan_outdated: boolean
+  scene_id: number | null
+  scene_key: string | null
+  scene_name: string | null
+  character_keys: string[]
+  character_bindings: PageCharacterBinding[]
+  scene_conditions: SceneConditions
+  visual_description: string | null
+  composition: string | null
+  temporary_state: string | null
+  dialogue: string | null
   status: string
-  error_message: string | null
+  script_source: PageScriptSource | string
+  script_plan_version: number | null
+  script_review_status: string
+  script_review_error: string | null
+  script_review_annotations: ScriptPageReviewAnnotation[]
   created_at: string
   updated_at: string
-  pages: ScriptPage[]
 }
 
-export type ScriptSectionListResponse = {
-  items: ScriptSection[]
-}
-
-export type ScriptScene = {
+export type ScriptSectionSceneItem = {
   id: number
-  task_id: number
-  reference_subject_id?: number | null
+  project_id: number
   scene_key: string
   name: string
   location_type: string
-  time_of_day: string
-  lighting: string
-  weather: string
   environment_details: string
   color_palette: string
-  negative_constraints: string
-  selected_visual_version_id: number | null
-  created_at: string
-  updated_at: string
+  status: string
 }
 
-export type ScriptCharacter = {
+export type ScriptSectionCharacter = {
   id: number
-  task_id: number | null
+  script_id: number | null
   section_id: number
   section_no: number | null
-  outline_character_id: number | null
+  character_id: number
   outfit_variant_id: number | null
   character_key: string
   name: string
@@ -108,207 +204,191 @@ export type ScriptCharacter = {
   current_hairstyle: string
   current_clothing: string
   current_accessories: string
-  current_state: string
-  emotion: string
   temporary_changes: string
-  negative_constraints: string
-  outline_character: Record<string, unknown> | null
+  baseline_character: Record<string, unknown> | null
   created_at: string
   updated_at: string
 }
 
-export type GenerateSinglePageScriptPayload = {
-  project_id: number
-  page_no: number
-  total_pages: number
-  outline_version_id?: number
-  user_requirement?: string
-  output_language?: AIOutputLanguage | null
-}
-
-export type GenerateBatchScriptPayload = {
-  project_id: number
-  total_pages: number
-  outline_version_id?: number
-  user_requirement?: string
-  output_language?: AIOutputLanguage | null
-}
-
-export type ContinueBatchScriptPayload = {
-  user_requirement?: string
-  output_language?: AIOutputLanguage | null
-}
-
-export type ReviewScriptPagesPayload = {
-  page_nos?: number[]
-  output_language?: AIOutputLanguage | null
-}
-
-export type ListProjectScriptTasksOptions = {
-  outlineVersionId?: number
-  mode?: string
-  status?: string
-}
-
-export type CreatePageScriptPayload = {
-  page_no: number
-  task_id?: number
-  scene_id?: number
-  character_ids?: number[]
-  scene_conditions?: SceneConditions
-  summary: string
-  characters: string
-  clothing: string
-  scene: string
-  composition: string
-  character_action: string
-  dialogue: string
-}
-
-export type UpdatePageScriptPayload = {
-  task_id?: number
-  scene_id?: number
-  character_ids?: number[]
-  scene_conditions?: SceneConditions
-  summary: string
-  characters: string
-  clothing: string
-  scene: string
-  composition: string
-  character_action: string
-  dialogue: string
-}
-
-export type ScriptTask = {
+export type ScriptSection = {
   id: number
-  project_id: number
-  outline_version_id: number | null
-  status: string
-  mode: string
-  total_pages: number
-  target_page_no: number | null
-  user_requirement: string | null
-  section_plan: string | null
-  error_code?: string | null
-  error_message: string | null
+  script_id: number
+  section_no: number
+  page_start: number
+  page_end: number
+  title: string
+  description: string
+  writing_status: string
+  error_code: string | null
+  scenes: ScriptSectionSceneItem[]
+  characters: ScriptSectionCharacter[]
+  pages: ScriptPage[]
   created_at: string
   updated_at: string
 }
 
-export type ScriptTaskJobResponse = {
-  job: BackgroundJob
-  task: ScriptTask
+export type SaveScriptPlanImpactSummary = {
+  outdated_page_nos: number[]
+  stale_spec_page_nos: number[]
 }
 
-export const listProjectPages = async (projectId: number): Promise<ScriptPage[]> => {
-  const result = await request<ScriptPageListResponse>(`/api/projects/${projectId}/pages`)
-  return result.items
+export type SaveScriptPlanResponse = {
+  script: ComicScript
+  sections: ScriptSection[]
+  impact_summary?: SaveScriptPlanImpactSummary
 }
 
-export const listProjectScriptTasks = async (
+export type DeletedPageImpact = {
+  page_id: number
+  page_no: number
+  has_script: boolean
+  image_count: number
+  has_selected_image: boolean
+}
+
+export type DroppedCharacterBindingImpact = {
+  page_no: number
+  character_id: number
+  character_name: string
+}
+
+export type PlanImpactPreviewResponse = {
+  deleted_pages: DeletedPageImpact[]
+  outdated_page_nos: number[]
+  stale_spec_page_nos: number[]
+  dropped_character_bindings: DroppedCharacterBindingImpact[]
+}
+
+export const listProjectScripts = (
   projectId: number,
-  options: ListProjectScriptTasksOptions = {},
-): Promise<ScriptTask[]> =>
-  request<ScriptTask[]>(`/api/projects/${projectId}/script-tasks`, {
+  options: { outlineVersionId?: number } = {},
+): Promise<ComicScript[]> =>
+  request<ComicScript[]>(`/api/projects/${projectId}/scripts`, {
     query: {
       outline_version_id: options.outlineVersionId,
-      mode: options.mode,
-      status: options.status,
     },
   })
 
-export const listScriptTaskPages = async (taskId: number): Promise<ScriptPage[]> => {
-  const result = await request<ScriptPageListResponse>(`/api/scripts/tasks/${taskId}/pages`)
-  return result.items
-}
-
-export const listScriptTaskSections = async (taskId: number): Promise<ScriptSection[]> => {
-  const result = await request<ScriptSectionListResponse>(`/api/scripts/tasks/${taskId}/sections`)
-  return result.items
-}
-
-export const listScriptTaskScenes = async (taskId: number): Promise<ScriptScene[]> => {
-  const result = await request<{ items: ScriptScene[] }>(`/api/scripts/tasks/${taskId}/scenes`)
-  return result.items
-}
-
-export const listScriptTaskCharacters = async (taskId: number): Promise<ScriptCharacter[]> => {
-  const result = await request<{ items: ScriptCharacter[] }>(`/api/scripts/tasks/${taskId}/characters`)
-  return result.items
-}
-
-export const generateSinglePageScript = (
-  payload: GenerateSinglePageScriptPayload,
-): Promise<ScriptTaskJobResponse> =>
-  request<ScriptTaskJobResponse>('/api/scripts/pages/generate', {
+export const createProjectScript = (
+  projectId: number,
+  payload: CreateComicScriptPayload,
+): Promise<ComicScript> =>
+  request<ComicScript>(`/api/projects/${projectId}/scripts`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
-export const startBatchScriptGeneration = (
-  payload: GenerateBatchScriptPayload,
-): Promise<ScriptTaskJobResponse> =>
-  request<ScriptTaskJobResponse>('/api/scripts/batch', {
+export const getScript = (scriptId: number): Promise<ComicScript> =>
+  request<ComicScript>(`/api/scripts/${scriptId}`)
+
+export const updateScript = (
+  scriptId: number,
+  payload: UpdateComicScriptPayload,
+): Promise<ComicScript> =>
+  request<ComicScript>(`/api/scripts/${scriptId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+
+export const deleteScript = (scriptId: number): Promise<void> =>
+  request<void>(`/api/scripts/${scriptId}`, {
+    method: 'DELETE',
+  })
+
+export const generateScriptPlan = (
+  scriptId: number,
+  payload: GenerateScriptPlanPayload = {},
+): Promise<ComicScriptJobResponse> =>
+  request<ComicScriptJobResponse>(`/api/scripts/${scriptId}/plan/generate`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
-export const continueScriptGeneration = (
-  taskId: number,
-  payload: ContinueBatchScriptPayload = {},
-): Promise<ScriptTaskJobResponse> =>
-  request<ScriptTaskJobResponse>(`/api/scripts/tasks/${taskId}/continue`, {
+export const saveScriptPlan = (
+  scriptId: number,
+  payload: SaveScriptPlanPayload,
+): Promise<SaveScriptPlanResponse> =>
+  request<SaveScriptPlanResponse>(`/api/scripts/${scriptId}/plan`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+
+export const previewScriptPlanImpact = (
+  scriptId: number,
+  payload: SaveScriptPlanPayload,
+): Promise<PlanImpactPreviewResponse> =>
+  request<PlanImpactPreviewResponse>(`/api/scripts/${scriptId}/plan/preview-impact`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const confirmScriptPlan = (scriptId: number): Promise<ConfirmScriptPlanResponse> =>
+  request<ConfirmScriptPlanResponse>(`/api/scripts/${scriptId}/plan/confirm`, {
+    method: 'POST',
+  })
+
+export const unlockScriptPlan = (scriptId: number): Promise<ComicScript> =>
+  request<ComicScript>(`/api/scripts/${scriptId}/plan/unlock`, {
+    method: 'POST',
+  })
+
+export const listScriptSections = async (scriptId: number): Promise<ScriptSection[]> => {
+  const result = await request<{ items: ScriptSection[] }>(`/api/scripts/${scriptId}/sections`)
+  return result.items
+}
+
+export const listScriptPages = async (scriptId: number): Promise<ScriptPage[]> => {
+  const result = await request<{ items: ScriptPage[] }>(`/api/scripts/${scriptId}/pages`)
+  return result.items
+}
+
+export const listScriptScenes = async (scriptId: number): Promise<ScriptSectionSceneItem[]> => {
+  const result = await request<{ items: ScriptSectionSceneItem[] }>(
+    `/api/scripts/${scriptId}/scenes`,
+  )
+  return result.items
+}
+
+export const listScriptCharacters = async (scriptId: number): Promise<ScriptSectionCharacter[]> => {
+  const result = await request<{ items: ScriptSectionCharacter[] }>(
+    `/api/scripts/${scriptId}/characters`,
+  )
+  return result.items
+}
+
+export const writeScriptPages = (
+  scriptId: number,
+  payload: WriteScriptPagesPayload = {},
+): Promise<ComicScriptJobResponse> =>
+  request<ComicScriptJobResponse>(`/api/scripts/${scriptId}/write`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
 export const reviewScriptPages = (
-  taskId: number,
+  scriptId: number,
   payload: ReviewScriptPagesPayload = {},
-): Promise<ScriptTaskJobResponse> =>
-  request<ScriptTaskJobResponse>(`/api/scripts/tasks/${taskId}/review`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
-
-export const getScriptTask = (taskId: number): Promise<ScriptTask> =>
-  request<ScriptTask>(`/api/scripts/tasks/${taskId}`)
-
-export const createPageScript = (
-  projectId: number,
-  payload: CreatePageScriptPayload,
-): Promise<ScriptPage> =>
-  request<ScriptPage>(`/api/projects/${projectId}/pages/scripts`, {
+): Promise<ComicScriptJobResponse> =>
+  request<ComicScriptJobResponse>(`/api/scripts/${scriptId}/review`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
 export const updatePageScript = (
-  projectId: number,
-  pageNo: number,
+  pageId: number,
   payload: UpdatePageScriptPayload,
 ): Promise<ScriptPage> =>
-  request<ScriptPage>(`/api/projects/${projectId}/pages/${pageNo}/script`, {
+  request<ScriptPage>(`/api/scripts/pages/${pageId}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
-export const clearPageScript = (
-  projectId: number,
-  pageNo: number,
-  taskId?: number,
-): Promise<ScriptPage> =>
-  request<ScriptPage>(`/api/projects/${projectId}/pages/${pageNo}/script`, {
+export const clearPageScript = (pageId: number): Promise<ScriptPage> =>
+  request<ScriptPage>(`/api/scripts/pages/${pageId}/script`, {
     method: 'DELETE',
-    query: { task_id: taskId },
   })
 
-export const deleteAllProjectPages = (projectId: number): Promise<ScriptPage[]> =>
-  request<ScriptPageListResponse>(`/api/projects/${projectId}/pages`, {
-    method: 'DELETE',
-  }).then((result) => result.items)
-
-export const deleteScriptTaskSections = (taskId: number): Promise<void> =>
-  request<ScriptSectionListResponse>(`/api/scripts/tasks/${taskId}/sections`, {
-    method: 'DELETE',
-  }).then(() => undefined)
+export const approvePageScriptManual = (pageId: number): Promise<ScriptPage> =>
+  request<ScriptPage>(`/api/scripts/pages/${pageId}/approve-manual`, {
+    method: 'POST',
+  })

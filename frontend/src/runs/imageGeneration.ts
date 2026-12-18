@@ -26,7 +26,7 @@ export type ImageGenerationTimelineEntry = {
 
 export type ImageGenerationRunState = {
   batchTaskId: number | null
-  scriptTaskId: number | null
+  scriptId: number | null
   status: JobStatus | 'idle'
   totalPages: number
   succeededPages: number
@@ -89,7 +89,7 @@ const mapGenerationTaskStatusToJobStatus = (
 export const createImageGenerationRunState = (
   batch?: Pick<
     GenerationTask,
-    'id' | 'script_task_id' | 'status' | 'batch_size' | 'progress' | 'error_code'
+    'id' | 'script_id' | 'status' | 'batch_size' | 'progress' | 'error_code'
   > | null,
 ): ImageGenerationRunState => {
   const totalCandidates = toNonNegativeInt(batch?.batch_size, 0)
@@ -97,7 +97,7 @@ export const createImageGenerationRunState = (
   const status = mapGenerationTaskStatusToJobStatus(batch?.status)
   return {
     batchTaskId: batch?.id ?? null,
-    scriptTaskId: batch?.script_task_id ?? null,
+    scriptId: batch?.script_id ?? null,
     status,
     totalPages: 0,
     succeededPages: 0,
@@ -163,8 +163,8 @@ export const reduceImageGenerationEvent = (
     const nextStatus = event.data.status
     const batchTaskId =
       typeof result?.task_id === 'number' ? result.task_id : state.batchTaskId
-    const scriptTaskId =
-      typeof result?.script_task_id === 'number' ? result.script_task_id : state.scriptTaskId
+    const scriptId =
+      typeof result?.script_id === 'number' ? result.script_id : state.scriptId
     const totalPages = toNonNegativeInt(
       resultProgress?.total ?? result?.total,
       state.totalPages,
@@ -205,7 +205,7 @@ export const reduceImageGenerationEvent = (
     return {
       ...state,
       batchTaskId,
-      scriptTaskId,
+      scriptId,
       status: nextStatus,
       totalPages,
       succeededPages,
@@ -233,8 +233,8 @@ export const reduceImageGenerationEvent = (
     const data = event.data
     const stage = typeof data.stage === 'string' ? data.stage : ''
     const batchTaskId = typeof data.task_id === 'number' ? data.task_id : state.batchTaskId
-    const scriptTaskId =
-      typeof data.script_task_id === 'number' ? data.script_task_id : state.scriptTaskId
+    const scriptId =
+      typeof data.script_id === 'number' ? data.script_id : state.scriptId
     const totalPages = toNonNegativeInt(data.total, state.totalPages)
     const succeededPages = toNonNegativeInt(data.succeeded ?? data.completed, state.succeededPages)
     const failedPages = toNonNegativeInt(data.failed, state.failedPages)
@@ -273,7 +273,7 @@ export const reduceImageGenerationEvent = (
     return {
       ...state,
       batchTaskId,
-      scriptTaskId,
+      scriptId,
       status: state.status === 'idle' || state.status === 'queued' ? 'running' : state.status,
       totalPages,
       succeededPages,

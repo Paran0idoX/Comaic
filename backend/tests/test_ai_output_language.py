@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import io
 import os
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,7 @@ import sys
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -21,7 +23,7 @@ from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.agents.outline_update_agent import OutlineUpdateAgent
 from backend.agents.page_script_writer_agent import PageScriptWriterAgent
-from backend.agents.reference_visual_agent import ReferenceVisualAgent
+from backend.agents.reference_prompt_agent import ReferencePromptAgent
 from backend.agents.script_planning_agent import ScriptPlanningAgent
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent
 from backend.agents.shot_planner_agent import ShotPlannerAgent
@@ -30,35 +32,49 @@ from backend.db.base import Base
 from backend.db.session import get_session
 from backend.decision_clients.models import JevConfigInput
 from backend.models.comic import (
-    AppSettings,
+    ComicPage,
     ComicProject,
-    ConversationSession,
+    ComicScript,
+    ImageGenerationToolPreset,
+    LLMConfig,
     OutlineVersion,
+    ProjectCharacter,
+    ProjectScene,
+    ScriptSection,
+    ScriptSectionCharacter,
+    VisualAsset,
 )
 from backend.models.enums import (
     AIOutputLanguage,
+    ApprovalStatus,
+    ComicPageStatus,
+    ImageGenerationProvider,
     ImagePromptType,
+    JobStatus,
+    LLMProvider,
     OutlineVersionStatus,
-    ReferenceProfileKind,
+    PageScriptReviewStatus,
     ResolvedOutputLanguage,
-    SessionPurpose,
+    ScriptPlanStatus,
     VisualAssetRole,
+    VisualAssetSource,
+    VisualEntityType,
 )
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
+from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
+from backend.repositories.reference_generation_repository import ReferenceGenerationRepository
 from backend.services.image_spec_compilers import compiler_for_prompt_type
 from backend.services.image_spec_service import ImageSpecService
 from backend.services.outline_service import OutlineService
 from backend.services.reference_prompt_service import apply_reference_prompt
-from backend.services.references.profiles import ReferenceVisualProfileService
-from backend.services.references.prompt_compiler import ReferencePromptCompiler
-from backend.services.script_service import ScriptService
-from backend.tests.test_image_spec_service import FakeShotPlannerAgent, _seed_project, _session
-from backend.tests.test_reference_generation_service import reference_fixture  # noqa: F401
-from backend.tests.test_reference_image_service import catalog_fixture, _selection, _face, _image_tool
+from backend.services.references.generation_service import ReferenceGenerationService
+from backend.services.script_plan_service import ScriptPlanService
+from backend.services.script_writing_service import ScriptWritingService
+from backend.storage import get_object_store
+from backend.storage.ingest import ImageIngestService
 from backend.utils.output_language import (
-    build_output_language_protocol,
     resolve_app_output_language,
     resolve_output_language,
 )
@@ -94,37 +110,12 @@ def _memory_session():
     return sessionmaker(bind=engine, future=True)()
 
 
-def test_migration_0003_upgrades_existing_rows_downgrades_cleanly_and_checks_zero_diff(
+def test_baseline_migration_includes_ai_output_language_columns_and_checks_zero_diff(
     tmp_path: Path,
 ) -> None:
-    """0003_ai_output_language 迁移应为既有记录回填安全默认值，并支持回滚、重升与零差异校验。"""
+    """单基线 0001_initial 迁移应包含 app_settings.ai_output_language 与 reference_prompt_cache.output_language。"""
 
-    database = tmp_path / "migration-0003.sqlite3"
-    _run_python_with_db(
-        "from alembic import command; from alembic.config import Config; "
-        "command.upgrade(Config('alembic.ini'), '0002_gemini_provider_enum')",
-        database,
-    )
-
-    timestamp = "2026-12-13T00:00:00+00:00"
-    with sqlite3.connect(database) as conn:
-        conn.execute(
-            "INSERT INTO app_settings (id, script_section_max_concurrency, system_prompts, script_review_rules, created_at, updated_at) "
-            "VALUES (1, 7, '{}', NULL, ?, ?)",
-            (timestamp, timestamp),
-        )
-        conn.execute(
-            "INSERT INTO comic_project (id, title, created_at, updated_at) VALUES (1, 'Legacy', ?, ?)",
-            (timestamp, timestamp),
-        )
-        conn.execute(
-            "INSERT INTO reference_visual_profile "
-            "(project_id, kind, owner_id, source_hash, format_version, revision, data, created_at, updated_at) "
-            "VALUES (1, 'character', 11, ?, 1, 1, '{}', ?, ?)",
-            ("b" * 64, timestamp, timestamp),
-        )
-        conn.commit()
-
+    database = tmp_path / "migration-output-lang.sqlite3"
     _run_python_with_db(
         "from alembic import command; from alembic.config import Config; "
         "cfg = Config('alembic.ini'); command.upgrade(cfg, 'head'); command.check(cfg)",
@@ -132,35 +123,13 @@ def test_migration_0003_upgrades_existing_rows_downgrades_cleanly_and_checks_zer
     )
 
     with sqlite3.connect(database) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_ai_output_language"
-        app_row = conn.execute(
-            "SELECT script_section_max_concurrency, ai_output_language FROM app_settings WHERE id = 1"
-        ).fetchone()
-        assert app_row == (7, "follow_ui")
-        profile_lang = conn.execute(
-            "SELECT output_language FROM reference_visual_profile WHERE owner_id = 11"
-        ).fetchone()[0]
-        assert profile_lang == "en"
-
-    _run_python_with_db(
-        "from alembic import command; from alembic.config import Config; "
-        "cfg = Config('alembic.ini'); command.downgrade(cfg, '0002_gemini_provider_enum')",
-        database,
-    )
-    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_initial"
         app_cols = {row[1] for row in conn.execute("PRAGMA table_info(app_settings)").fetchall()}
-        profile_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(reference_visual_profile)").fetchall()
+        cache_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(reference_prompt_cache)").fetchall()
         }
-        assert "ai_output_language" not in app_cols
-        assert "output_language" not in profile_cols
-        assert conn.execute("SELECT script_section_max_concurrency FROM app_settings WHERE id = 1").fetchone()[0] == 7
-
-    _run_python_with_db(
-        "from alembic import command; from alembic.config import Config; "
-        "cfg = Config('alembic.ini'); command.upgrade(cfg, 'head'); command.check(cfg)",
-        database,
-    )
+        assert "ai_output_language" in app_cols
+        assert "output_language" in cache_cols
 
 
 def test_app_settings_api_supports_partial_updates_without_clobbering() -> None:
@@ -330,21 +299,21 @@ def test_all_eight_agents_append_output_language_protocol_even_with_custom_promp
     assert supervisor.prompt.startswith("CUSTOM_OVERRIDE::script_supervisor_prompt.md")
     assert expected_marker in supervisor.prompt
 
-    # 7. ReferenceVisualAgent
+    # 7. ReferencePromptAgent
     def fake_create_structured_ref(**kwargs):
-        captured_prompts["reference_visual"] = kwargs["system_prompt"]
+        captured_prompts["reference_prompt"] = kwargs["system_prompt"]
         return object()
 
     monkeypatch.setattr(
-        "backend.agents.reference_visual_agent.create_structured_agent",
+        "backend.agents.reference_prompt_agent.create_structured_agent",
         fake_create_structured_ref,
     )
-    ref_agent = ReferenceVisualAgent(
+    ref_agent = ReferencePromptAgent(
         llm=object(),
-        system_prompt="CUSTOM_OVERRIDE::reference_visual",
+        system_prompt="CUSTOM_OVERRIDE::reference_prompt",
         output_language=language,
     )
-    assert ref_agent.prompt.startswith("CUSTOM_OVERRIDE::reference_visual")
+    assert ref_agent.prompt.startswith("CUSTOM_OVERRIDE::reference_prompt")
     assert expected_marker in ref_agent.prompt
 
     # 8. ShotPlannerAgent
@@ -366,12 +335,9 @@ async def test_script_supervisor_respects_output_language_for_fallback_summaries
         "page_no": 1,
         "scene_key": "room",
         "character_keys": [],
-        "summary": "Room",
-        "characters": "None",
-        "clothing": "None",
-        "scene": "Room",
+        "visual_description": "Empty room",
         "composition": "Wide",
-        "character_action": "None",
+        "temporary_state": "",
         "dialogue": "None",
     }
     section = {"section_no": 1, "page_start": 1, "page_end": 1, "title": "S1", "description": "D1"}
@@ -410,58 +376,145 @@ async def test_script_supervisor_respects_output_language_for_fallback_summaries
     assert sup_zh.prompt != sup_en.prompt
 
 
-def test_job_params_freeze_output_language_and_continue_inherits_previous_language() -> None:
-    """脚本批量、续跑、复审、大纲快照与生图准备均在提交事务内冻结解析后的 output_language。"""
+def test_job_params_freeze_output_language_and_writing_inherits_previous_language() -> None:
+    """分段规划、写稿、复审、角色提取与生图准备均在提交事务内冻结解析后的 output_language。"""
 
-    session = _session()
+    session = _memory_session()
     try:
-        task, _pages = _seed_project(session)
-        task.outline_version.confirmed_at = task.created_at
+        session.add(
+            LLMConfig(
+                name="Test LLM",
+                provider=LLMProvider.OPENAI_COMPATIBLE,
+                base_url="http://localhost/v1",
+                model_names=["test-model"],
+                default_model="test-model",
+                api_key="test-key",
+                is_active=True,
+            )
+        )
+        project = ComicProject(title="Language Freeze Project")
+        session.add(project)
+        session.flush()
+        outline = OutlineVersion(
+            project_id=project.id,
+            version_no=1,
+            content="Confirmed story outline",
+            status=OutlineVersionStatus.ACTIVE,
+            confirmed_at=utc_now(),
+        )
+        char = ProjectCharacter(
+            project_id=project.id,
+            character_key="alice",
+            name="Alice",
+            appearance="short dark hair, amber eyes",
+        )
+        scene = ProjectScene(
+            project_id=project.id,
+            scene_key="workshop",
+            name="Workshop",
+            environment_details="brick walls and brass workbench",
+            status=ApprovalStatus.APPROVED,
+            approved_at=utc_now(),
+        )
+        session.add_all([outline, char, scene])
+        session.flush()
+
+        script = ComicScript(
+            project_id=project.id,
+            outline_version_id=outline.id,
+            title="Script 1",
+            total_pages=1,
+            plan_status=ScriptPlanStatus.CONFIRMED,
+            plan_confirmed_at=utc_now(),
+        )
+        session.add(script)
+        session.flush()
+        section = ScriptSection(
+            script_id=script.id,
+            section_no=1,
+            page_start=1,
+            page_end=1,
+            title="Opening",
+            description="Alice inspects the workshop.",
+        )
+        section.scenes.append(scene)
+        session.add(section)
+        session.flush()
+        sec_char = ScriptSectionCharacter(
+            section_id=section.id,
+            character_id=char.id,
+            current_clothing="blue coat",
+        )
+        page = ComicPage(
+            project_id=project.id,
+            script_id=script.id,
+            section_id=section.id,
+            page_no=1,
+            planned_scene_id=scene.id,
+            scene_id=scene.id,
+            visual_description="Alice checks the generator gauges in the workshop wearing a blue coat.",
+            composition="Medium shot",
+            temporary_state="",
+            dialogue="None",
+            status=ComicPageStatus.SCRIPT_READY,
+            script_review_status=PageScriptReviewStatus.PASSED,
+        )
+        page.visual_characters.append(sec_char)
+        session.add_all([sec_char, page])
         session.commit()
 
         repo = ComicRepository(session)
         repo.update_app_settings(ai_output_language=AIOutputLanguage.ENGLISH)
 
-        script_service = ScriptService(repo)
-        # 1) 批量提交按全局默认冻结为 en
-        batch_task, batch_job = script_service.submit_batch_script_task(
-            project_id=task.project_id,
-            total_pages=2,
-            outline_version_id=task.outline_version_id,
+        plan_service = ScriptPlanService(repo)
+        writing_service = ScriptWritingService(repo)
+
+        # 1) 分段规划 Job 按全局默认冻结为 en
+        _, plan_job = plan_service.submit_planning_job(
+            script_id=script.id,
             ui_locale="zh",
         )
-        assert batch_job.params["output_language"] == "en"
+        assert plan_job.params["output_language"] == "en"
 
-        # 结束该 Job 以便测试续跑继承
-        batch_job.status = batch_job.status.__class__.SUSPENDED
-        batch_job.active_key = None
-        batch_task.status = batch_task.status.__class__.SUSPENDED
-        # 即使此后全局默认改为中文，续跑未覆盖时仍沿用原批次冻结语言 en
+        # 结束该 Job，随后将全局默认改为中文；写稿/复审未覆盖时沿用上次冻结语言 en。
+        plan_job.status = JobStatus.SUCCEEDED
+        plan_job.active_key = None
         repo.update_app_settings(ai_output_language=AIOutputLanguage.CHINESE)
         session.commit()
 
-        _continued_task, cont_job = script_service.submit_continue_script_task(
-            task_id=batch_task.id,
+        _, write_job = writing_service.submit_writing_job(
+            script_id=script.id,
             ui_locale="zh",
         )
-        assert cont_job.params["output_language"] == "en"
+        assert write_job.params["output_language"] == "en"
 
-        # 2) 大纲快照 Job 冻结请求解析后的语言
-        outline_service = OutlineService(repo)
-        snap_job = outline_service.submit_outline_snapshot(
-            thread_id=task.outline_version.session.thread_id,
-            outline="Updated English outline",
-            user_message="Update",
-            output_language=ResolvedOutputLanguage.ENGLISH,
+        write_job.status = JobStatus.SUCCEEDED
+        write_job.active_key = None
+        session.commit()
+
+        _, review_job = writing_service.submit_review_job(
+            script_id=script.id,
+            page_nos=[1],
+            ui_locale="zh",
         )
-        assert snap_job.params["output_language"] == "en"
+        assert review_job.params["output_language"] == "en"
+
+        # 2) 显式角色提取 Job 冻结请求解析后的语言
+        outline_service = OutlineService(repo)
+        extract_job = outline_service.submit_character_extraction(
+            project_id=project.id,
+            outline_version_id=outline.id,
+            output_language=AIOutputLanguage.ENGLISH,
+            ui_locale="zh",
+        )
+        assert extract_job.params["output_language"] == "en"
 
         # 3) 生图准备 Job 冻结运行前覆盖语言（覆盖全局中文为英文）
         spec_service = ImageSpecService(ImageSpecRepository(session))
         _comp, spec_job = spec_service.submit_compile_task(
-            task_id=task.id,
+            script_id=script.id,
             shot_planner_preset_id=None,
-            negative_prompt_preset_id=None,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
             output_language=AIOutputLanguage.ENGLISH,
             ui_locale="zh",
         )
@@ -470,155 +523,252 @@ def test_job_params_freeze_output_language_and_continue_inherits_previous_langua
         session.close()
 
 
-def test_reference_visual_profile_cache_isolates_zh_and_en_and_compiles_bilingual_prompts(
-    catalog_fixture,
+def test_reference_prompt_cache_isolates_zh_and_en_and_applies_bilingual_protocol(
+    monkeypatch,
 ) -> None:
-    """参考图视觉摘要按输出语言隔离缓存，且编译与输入协议同步输出中/英文模板。"""
+    """参考图正向 Prompt 缓存按输出语言隔离，且输入参考协议同步输出中/英文模板。"""
 
-    f = catalog_fixture
-    face = _face(f)
-    tool = _image_tool(f)
-    sel_zh = {**_selection(f, (VisualAssetRole.IDENTITY_BACK,), tool_preset_id=tool.id), "output_language": ResolvedOutputLanguage.CHINESE}
-    sel_en = {**_selection(f, (VisualAssetRole.IDENTITY_BACK,), tool_preset_id=tool.id), "output_language": ResolvedOutputLanguage.ENGLISH}
+    session = _memory_session()
+    store = get_object_store()
+    agent_calls: list[str] = []
 
-    preview_zh = asyncio.run(f["service"].preview_reference_prompts(**sel_zh))
-    assert preview_zh["output_language"] == "zh"
-    assert preview_zh["visual_profiles"][0]["output_language"] == "zh"
-    assert "绘制单一角色正背面的完整全身参考图" in preview_zh["prompts"]["identity_back"]["positive"]
-    assert len(f["agent_calls"]) == 1
+    class FakeRefPromptAgent:
+        def __init__(self, *, output_language=ResolvedOutputLanguage.ENGLISH, **_kwargs):
+            self.output_language = output_language
 
-    # 同语言再次预览命中缓存
-    preview_zh_cached = asyncio.run(f["service"].preview_reference_prompts(**sel_zh))
-    assert preview_zh_cached["prompts"] == preview_zh["prompts"]
-    assert len(f["agent_calls"]) == 1
+        async def generate(self, *, entity_type, source_fields, prompt_type, output_language=None):
+            del entity_type, source_fields, prompt_type
+            resolved = output_language or self.output_language
+            lang = (
+                resolved.value
+                if isinstance(resolved, ResolvedOutputLanguage)
+                else str(resolved)
+            )
+            agent_calls.append(lang)
+            if lang == "zh":
+                return {
+                    "identity_face": "林的正脸肖像，深色短发与琥珀色眼睛。",
+                    "identity_full_body": "林的全身参考图，深色短发。",
+                    "identity_side": "林的侧面参考图，深色短发。",
+                    "identity_back": "林的正背面全身参考图，深色短发。",
+                }
+            return {
+                "identity_face": "Front portrait of Lin with short dark hair and amber eyes.",
+                "identity_full_body": "Full-body reference of Lin with short dark hair.",
+                "identity_side": "Side profile reference of Lin with short dark hair.",
+                "identity_back": "Rear full-body reference of Lin with short dark hair.",
+            }
 
-    # 切换英文应重建摘要并输出英文构图提示词
-    preview_en = asyncio.run(f["service"].preview_reference_prompts(**sel_en))
-    assert preview_en["output_language"] == "en"
-    assert preview_en["visual_profiles"][0]["output_language"] == "en"
-    assert preview_en["visual_profiles"][0]["source_hash"] != preview_zh["visual_profiles"][0]["source_hash"]
-    assert "Create one complete full-body reference of one character viewed directly from behind" in preview_en["prompts"]["identity_back"]["positive"]
-    assert len(f["agent_calls"]) == 2
+    monkeypatch.setattr(
+        "backend.agents.reference_prompt_agent.ReferencePromptAgent",
+        FakeRefPromptAgent,
+    )
 
-    # 中文参考图输入协议不混入英文模板
-    spec_zh = {
-        "prompt_language": "zh",
-        "reference_target": {"category": "character", "key": "hero", "name": "Lin", "role": "identity_back"},
-        "reference_inputs": {},
-        "prompt": {"positive": "中文参考正文", "negative": ""},
-    }
-    items = [
-        {
-            "asset_id": face.id,
-            "owner": {"category": "character", "key": "hero", "name": "Lin"},
-            "purpose": "identity",
-            "role": VisualAssetRole.IDENTITY_FACE.value,
+    try:
+        session.add(
+            LLMConfig(
+                name="Test LLM",
+                provider=LLMProvider.OPENAI_COMPATIBLE,
+                base_url="http://localhost/v1",
+                model_names=["test-model"],
+                default_model="test-model",
+                api_key="test-key",
+                is_active=True,
+            )
+        )
+        project = ComicProject(title="Ref Lang Test")
+        session.add(project)
+        session.flush()
+        char = ProjectCharacter(
+            project_id=project.id,
+            character_key="hero",
+            name="Lin",
+            appearance="short dark hair, amber eyes",
+        )
+        tool = ImageGenerationToolPreset(
+            name="OpenAI Ref Tool",
+            provider=ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            api_base_url="https://api.invalid/v1",
+            model="gpt-image-1",
+            size="1024x1536",
+            capabilities={
+                "features": ["txt2img", "reference_image"],
+                "reference_images": {
+                    "max_images": 4,
+                    "transport": "multipart",
+                    "edit_endpoint_path": "/images/edits",
+                    "image_field_name": "image[]",
+                    "label_format": "image_N",
+                },
+            },
+        )
+        session.add_all([char, tool])
+        session.flush()
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (80, 100, 140)).save(buf, format="PNG")
+        ingested = ImageIngestService(session, store).ingest(buf.getvalue())
+        face = VisualAsset(
+            project_id=project.id,
+            entity_type=VisualEntityType.CHARACTER,
+            character_id=char.id,
+            role=VisualAssetRole.IDENTITY_FACE,
+            object_id=ingested.stored_object.id,
+            sha256=ingested.sha256,
+            mime_type="image/png",
+            width=32,
+            height=32,
+            status=ApprovalStatus.APPROVED,
+            source=VisualAssetSource.UPLOAD,
+        )
+        session.add(face)
+        session.commit()
+
+        service = ReferenceGenerationService(ReferenceGenerationRepository(session), store=store)
+        common_kwargs = {
+            "project_id": project.id,
+            "entity_type": VisualEntityType.CHARACTER,
+            "character_id": char.id,
+            "tool_preset_id": tool.id,
+            "roles": [VisualAssetRole.IDENTITY_BACK],
         }
-    ]
-    apply_reference_prompt(spec_zh, deepcopy(items))
-    assert "仅使用以下实际提供的输入图片" in spec_zh["prompt"]["positive"]
-    assert "该参考图" in spec_zh["prompt"]["positive"]
-    assert "the image" not in spec_zh["prompt"]["positive"]
 
-    spec_en = {
-        "prompt_language": "en",
-        "reference_target": {"category": "character", "key": "hero", "name": "Lin", "role": "identity_back"},
-        "reference_inputs": {},
-        "prompt": {"positive": "English reference body", "negative": ""},
-    }
-    apply_reference_prompt(spec_en, deepcopy(items))
-    assert "Use only the actually supplied images listed below to generate the requested single reference image." in spec_en["prompt"]["positive"]
-    assert "the image" in spec_en["prompt"]["positive"]
-    assert "rear head shape" in spec_en["prompt"]["positive"]
+        preview_zh = asyncio.run(
+            service.preview_reference_prompts(
+                **common_kwargs, output_language=ResolvedOutputLanguage.CHINESE
+            )
+        )
+        assert preview_zh["output_language"] == "zh"
+        assert "正背面" in preview_zh["prompts"]["identity_back"]
+        assert len(agent_calls) == 1
+
+        # 同语言再次预览命中缓存
+        preview_zh_cached = asyncio.run(
+            service.preview_reference_prompts(
+                **common_kwargs, output_language=ResolvedOutputLanguage.CHINESE
+            )
+        )
+        assert preview_zh_cached["prompts"] == preview_zh["prompts"]
+        assert len(agent_calls) == 1
+
+        # 切换英文应重建缓存并输出英文正向提示词
+        preview_en = asyncio.run(
+            service.preview_reference_prompts(
+                **common_kwargs, output_language=ResolvedOutputLanguage.ENGLISH
+            )
+        )
+        assert preview_en["output_language"] == "en"
+        assert "Rear full-body reference" in preview_en["prompts"]["identity_back"]
+        assert len(agent_calls) == 2
+
+        # 中文参考图输入协议不混入英文模板
+        spec_zh = {
+            "prompt_language": "zh",
+            "reference_target": {"category": "character", "key": "hero", "name": "Lin", "role": "identity_back"},
+            "reference_inputs": {},
+            "prompt": {"positive": "中文参考正文", "negative": ""},
+        }
+        items = [
+            {
+                "asset_id": face.id,
+                "owner": {"category": "character", "key": "hero", "name": "Lin"},
+                "purpose": "identity",
+                "role": VisualAssetRole.IDENTITY_FACE.value,
+            }
+        ]
+        apply_reference_prompt(spec_zh, deepcopy(items))
+        assert "仅使用以下实际提供的输入图片" in spec_zh["prompt"]["positive"]
+        assert "该参考图" in spec_zh["prompt"]["positive"]
+        assert "the image" not in spec_zh["prompt"]["positive"]
+
+        spec_en = {
+            "prompt_language": "en",
+            "reference_target": {"category": "character", "key": "hero", "name": "Lin", "role": "identity_back"},
+            "reference_inputs": {},
+            "prompt": {"positive": "English reference body", "negative": ""},
+        }
+        apply_reference_prompt(spec_en, deepcopy(items))
+        assert "Use only the actually supplied images listed below to generate the requested single reference image." in spec_en["prompt"]["positive"]
+        assert "the image" in spec_en["prompt"]["positive"]
+        assert "rear head shape" in spec_en["prompt"]["positive"]
+    finally:
+        session.close()
 
 
-def test_image_spec_compiler_uses_bilingual_templates() -> None:
-    """BaseImageSpecCompiler 依据 output_language 使用对应中/英文编译模板，不混入另一语言固定句式。"""
+def test_image_spec_compiler_preserves_language_and_shot_plan_positive_prompt() -> None:
+    """BaseImageSpecCompiler 忠实保留 ShotPlanner 产出的单轨正向 Prompt 与语言标识。"""
 
     snapshot = {
-        "page": {
+        "page_script": {
             "page_no": 1,
-            "summary": "Alice inspects the generator.",
-            "characters": "Alice",
-            "clothing": "Blue work coat",
-            "scene": "Old workshop",
+            "visual_description": "Alice inspects the generator in the old workshop.",
             "composition": "Medium shot",
-            "character_action": "Checking gauges",
+            "temporary_state": "",
             "dialogue": "None",
-            "scene_conditions": {
-                "time_of_day": "night",
-                "weather": "rain",
-                "lighting": "warm desk lamp",
-                "atmosphere": "tense",
-            },
+        },
+        "scene_conditions": {
+            "time_of_day": "night",
+            "weather": "rain",
+            "lighting": "warm desk lamp",
+            "atmosphere": "tense",
         },
         "characters": [
             {
                 "character_key": "alice",
                 "name": "Alice",
-                "identity": {"appearance": "amber eyes", "negative_constraints": ""},
+                "identity": {"appearance": "amber eyes"},
                 "hairstyle": "short dark hair",
                 "outfit": {
                     "name": "Work Coat",
                     "garment_components": ["blue work coat"],
                     "accessories": ["brass wrench"],
-                    "color_palette": "navy and brass",
                 },
-                "visual_state": {"emotion": "focused"},
             }
         ],
         "scene": {
             "scene_key": "workshop",
             "name": "Workshop",
             "environment_details": "brick walls and iron pipes",
-            "fixed_elements": ["iron workbench"],
-            "lighting": "",
-            "atmosphere": "",
-            "negative_constraints": "",
+            "landmarks": ["iron workbench"],
         },
+        "prop_catalog": [],
     }
-    shot_plan = {
-        "camera": {"shot_type": "medium shot", "angle": "eye level", "lens_mm": 50},
+    shot_plan_zh = {
         "subjects": [
             {
                 "character_key": "alice",
-                "action": "checking gauges",
-                "pose": "leaning forward",
-                "expression": "focused",
-                "gaze": "at the generator",
-                "orientation": "three-quarter view",
-                "control_requirements": [],
+                "reference_view": "three_quarter",
+                "reference_framing": "half_body",
+                "depth_order": 0,
+                "visible_prop_keys": [],
             }
         ],
-        "scene": {
-            "framing_notes": "generator behind Alice",
-            "focal_point": "Alice",
-            "negative_space": "upper right",
-            "control_requirements": [],
-        },
-        "render_text": False,
+        "scene": {"background_visible": True, "visible_prop_keys": []},
+        "positive_prompt": "中景，旧车间内暖色台灯下爱丽丝俯身检查发电机。",
+        "control_requirements": [],
+    }
+    shot_plan_en = {
+        **shot_plan_zh,
+        "positive_prompt": "Medium shot of Alice inspecting the generator under a warm desk lamp in the old workshop.",
     }
     compiler = compiler_for_prompt_type(ImagePromptType.HYBRID)
 
     compiled_zh = compiler.compile(
         snapshot=snapshot,
-        shot_plan=shot_plan,
-        negative_prompts={"tag_content": "", "natural_language_content": ""},
+        shot_plan=shot_plan_zh,
         source_hash="h-zh",
         output_language=ResolvedOutputLanguage.CHINESE,
     )
     compiled_en = compiler.compile(
         snapshot=snapshot,
-        shot_plan=shot_plan,
-        negative_prompts={"tag_content": "", "natural_language_content": ""},
+        shot_plan=shot_plan_en,
         source_hash="h-en",
         output_language=ResolvedOutputLanguage.ENGLISH,
     )
 
     assert compiled_zh.spec["prompt_language"] == "zh"
     assert compiled_en.spec["prompt_language"] == "en"
-    assert "采用以下镜头设置" in compiled_zh.spec["prompt"]["natural_language_text"]
-    assert "Shot framing:" not in compiled_zh.spec["prompt"]["natural_language_text"]
-    assert "Camera setup:" not in compiled_zh.spec["prompt"]["natural_language_text"]
-    assert "Camera:" in compiled_en.spec["prompt"]["natural_language_text"]
-    assert "采用以下镜头设置" not in compiled_en.spec["prompt"]["natural_language_text"]
+    assert compiled_zh.positive_prompt == shot_plan_zh["positive_prompt"]
+    assert compiled_en.positive_prompt == shot_plan_en["positive_prompt"]
+    assert "negative" not in compiled_zh.spec["prompt"]

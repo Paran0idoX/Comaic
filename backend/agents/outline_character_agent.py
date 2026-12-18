@@ -26,7 +26,6 @@ class OutlineCharacterItem(BaseModel):
     role: str = Field(description="独立故事参与者的身份或叙事功能，不能仅因剧情重要就把设定当成角色。")
     background: str = Field(description="角色背景设定。")
     appearance: str = Field(description="固定样貌、年龄感、体型、五官等不常变化内容。")
-    negative_constraints: str = Field(description="角色不应被改写或混淆的内容。")
     default_hairstyle: str = Field(description="默认发型；脚本分段可按剧情覆盖。")
     default_clothing: str = Field(description="默认服装；脚本分段可按剧情覆盖。")
     default_accessories: str = Field(description="默认配件；脚本分段可按剧情覆盖。")

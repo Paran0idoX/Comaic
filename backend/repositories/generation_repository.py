@@ -45,6 +45,50 @@ class GenerationRepository:
             .limit(1)
         )
 
+    def latest_specs_for_page(
+        self,
+        *,
+        page_id: int,
+    ) -> dict[ImagePromptType, ImageSpec]:
+        """读取单页各 prompt_type 的最新 ImageSpec。"""
+
+        rows = list(
+            self.session.scalars(
+                select(ImageSpec)
+                .where(ImageSpec.page_id == page_id)
+                .options(selectinload(ImageSpec.shot_plan))
+                .order_by(ImageSpec.prompt_type, ImageSpec.id.desc())
+            )
+        )
+        latest: dict[ImagePromptType, ImageSpec] = {}
+        for item in rows:
+            latest.setdefault(item.prompt_type, item)
+        return latest
+
+    def latest_specs_for_pages(
+        self,
+        *,
+        page_ids: list[int],
+    ) -> dict[int, dict[ImagePromptType, ImageSpec]]:
+        """批量读取多页各 prompt_type 的最新 ImageSpec，避免页面列表 N+1 查询。"""
+
+        result: dict[int, dict[ImagePromptType, ImageSpec]] = {
+            int(pid): {} for pid in page_ids
+        }
+        if not page_ids:
+            return result
+        rows = list(
+            self.session.scalars(
+                select(ImageSpec)
+                .where(ImageSpec.page_id.in_(page_ids))
+                .options(selectinload(ImageSpec.shot_plan))
+                .order_by(ImageSpec.page_id, ImageSpec.prompt_type, ImageSpec.id.desc())
+            )
+        )
+        for item in rows:
+            result.setdefault(item.page_id, {}).setdefault(item.prompt_type, item)
+        return result
+
     def create_run(
         self,
         *,

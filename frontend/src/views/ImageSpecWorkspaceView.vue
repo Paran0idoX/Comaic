@@ -1,20 +1,24 @@
 <script setup lang="ts">
-import { MagicStick, Refresh, Search, Setting, View } from '@element-plus/icons-vue'
+import { EditPen, MagicStick, Refresh, RefreshLeft, Search, Setting, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
-import { apiErrorMessage } from '@/api/errors'
+import { apiErrorMessage, extractActiveJobConflict } from '@/api/errors'
+import { listImageGenerationTools } from '@/api/imageGeneration'
 import {
   compileImageSpecs,
   createImageSpecPreset,
+  createManualImageSpec,
   deleteImageSpecPreset,
   getImageSpecCompilation,
   listImageSpecCompilations,
   listImageSpecPresets,
   listImageSpecs,
+  resetImageSpec,
+  updateImageSpec,
   updateImageSpecPreset,
   type ImagePromptType,
   type ImageSpec,
@@ -23,9 +27,21 @@ import {
   type ImageSpecPresetKind,
 } from '@/api/imageSpecs'
 import { isTerminalJobStatus, type JobStatus } from '@/api/jobs'
-import { listProjectScriptTasks, type ScriptTask } from '@/api/scripts'
+import { listProjectCharacters, type ProjectCharacter } from '@/api/outline'
+import { listProjectScripts, listScriptPages, type ComicScript, type ScriptPage } from '@/api/scripts'
 import { listLLMConfigs } from '@/api/settings'
+import {
+  listProjectProps,
+  listProjectScenes,
+  listVisualAssets,
+  type ProjectProp,
+  type ProjectScene,
+  type VisualAsset,
+} from '@/api/visualSettings'
 import ImageSpecConfigDrawer from '@/components/imageSpecs/ImageSpecConfigDrawer.vue'
+import ImageSpecEditorDrawer, {
+  type ManualSpecCreateTarget,
+} from '@/components/imageSpecs/ImageSpecEditorDrawer.vue'
 import {
   buildImageSpecStageItems,
   IMAGE_SPEC_PROMPT_TYPE_ORDER,
@@ -73,15 +89,20 @@ const activityCenter = useActivityCenterStore()
 const jobsStore = useJobsStore()
 const { selectedProjectId, projects } = storeToRefs(projectContext)
 
-const tasks = ref<ScriptTask[]>([])
+const tasks = ref<ComicScript[]>([])
+const scriptPages = ref<ScriptPage[]>([])
 const presets = ref<ImageSpecPreset[]>([])
 const specs = ref<ImageSpec[]>([])
 const specCompilations = ref<ImageSpecCompilation[]>([])
+const approvedAssets = ref<VisualAsset[]>([])
+const projectCharacters = ref<ProjectCharacter[]>([])
+const projectScenes = ref<ProjectScene[]>([])
+const projectProps = ref<ProjectProp[]>([])
 const selectedTaskId = ref<number | null>(null)
 const shotPresetId = ref<number | null>(null)
-const negativePresetId = ref<number | null>(null)
 const promptLanguage = usePromptLanguage(selectedTaskId)
 const concurrency = ref(8)
+const overwriteManual = ref(false)
 const compileSubmitting = ref(false)
 const compileSuspending = ref(false)
 const selectedCompilationId = ref<number | null>(null)
@@ -92,10 +113,18 @@ const configDrawerVisible = ref(false)
 const configDrawerSection = ref<ImageSpecDrawerSection>('config')
 const drawerOpenedAutomatically = ref(false)
 const dismissedAutoDrawerTaskId = ref<number | null>(null)
+const parseOptionalPromptType = (value: unknown): ImagePromptType | null => {
+  const candidate = Array.isArray(value) ? value[0] : value
+  if (candidate === 'tag' || candidate === 'natural_language' || candidate === 'hybrid') {
+    return candidate
+  }
+  return null
+}
+const initialQueryPromptType = parseOptionalPromptType(route.query.prompt_type)
+const storedPromptType =
+  typeof localStorage !== 'undefined' ? localStorage.getItem('comaic-image-spec-prompt-type') : null
 const selectedPromptType = ref<ImagePromptType>(
-  parsePromptType(
-    typeof localStorage !== 'undefined' ? localStorage.getItem('comaic-image-spec-prompt-type') : null,
-  ),
+  initialQueryPromptType ?? parsePromptType(storedPromptType),
 )
 const taskLocationUnavailable = ref(false)
 const compilationLocationUnavailable = ref(false)
@@ -159,18 +188,18 @@ const queryId = (value: unknown) => {
 }
 const legacyActivityLocation = computed(() => route.query.activity_legacy === '1')
 
-// 默认直达逐页提示词结果列表；兼容历史 URL query tab=compile / presets。
-const activeSpecTab = ref<'compile' | 'presets' | 'results'>(
-  ['compile', 'presets', 'results'].includes(String(route.query.tab))
-    ? (String(route.query.tab) as 'compile' | 'presets' | 'results')
-    : 'results',
-)
 const specPageSearch = ref('')
 const specListPage = ref(1)
 const specListPageSize = ref(10)
 
 const detailSpec = ref<ImageSpec | null>(null)
 const detailVisible = ref(false)
+const editingSpec = ref<ImageSpec | null>(null)
+const creatingSpecTarget = ref<ManualSpecCreateTarget | null>(null)
+const editingPageContext = ref<Partial<ManualSpecCreateTarget> | null>(null)
+const editorVisible = ref(false)
+const specSaving = ref(false)
+const specResetting = ref(false)
 const presetDialogVisible = ref(false)
 const presetSaving = ref(false)
 const editingPresetId = ref<number | null>(null)
@@ -179,9 +208,17 @@ const presetForm = reactive({
   kind: 'shot_planner_system_prompt' as ImageSpecPresetKind,
   description: '',
   content: '',
-  tag_content: '',
-  natural_language_content: '',
   is_default: false,
+})
+const presetBaseline = reactive({
+  name: '',
+  description: '',
+  content: '',
+  is_default: false,
+})
+const presetTouched = reactive({
+  name: false,
+  content: false,
 })
 
 const promptTypeOrder: ImagePromptType[] = [...IMAGE_SPEC_PROMPT_TYPE_ORDER]
@@ -190,6 +227,11 @@ const promptTypeSegmentOptions = computed(() =>
     label: t(`imageSpecs.promptTypes.${type}`),
     value: type,
   })),
+)
+const primaryCompileLabel = computed(() =>
+  t('imageSpecs.compileForType', {
+    type: t(`imageSpecs.promptTypes.${selectedPromptType.value}`),
+  }),
 )
 
 const latestSpecCompilation = computed(() =>
@@ -298,14 +340,14 @@ const compileJob = useJob(
         }
         if (!viewMounted || token !== taskLoadToken) return
         const finalComp = refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
-        if (finalComp === null || finalComp.task_id !== selectedTaskId.value) return
+        if (finalComp === null || finalComp.script_id !== selectedTaskId.value) return
         replaceCompilation(finalComp, { updateBaseline: true })
         try {
           const [specItems, compilationItems] = await Promise.all([
-            listImageSpecs(finalComp.task_id),
-            listImageSpecCompilations(finalComp.task_id),
+            listImageSpecs(finalComp.script_id),
+            listImageSpecCompilations(finalComp.script_id),
           ])
-          if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.task_id) {
+          if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.script_id) {
             specs.value = specItems
             specCompilations.value = compilationItems
             syncCompileBaseline(compilationItems, selectedCompilationId.value)
@@ -315,7 +357,7 @@ const compileJob = useJob(
             ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
           }
         }
-        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.task_id) return
+        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.script_id) return
         if (doneJob.status === 'suspended' || finalComp.status === 'suspended') {
           compileFailure.value = null
           if (lastNotifiedTerminalJobId !== doneJob.id) {
@@ -347,7 +389,6 @@ const compileJob = useJob(
           return
         }
         compileFailure.value = null
-        activeSpecTab.value = 'results'
         configDrawerVisible.value = false
         if (lastNotifiedTerminalJobId !== doneJob.id) {
           lastNotifiedTerminalJobId = doneJob.id
@@ -371,14 +412,13 @@ const visibleCompilation = computed(() => {
   const run = compileJob.state.value
   const totalPages =
     run.totalPages > 0 ? run.totalPages : comp.total_pages || selectedTask.value?.total_pages || 0
-  const totalSpecs =
-    run.totalSpecs > 0 ? run.totalSpecs : comp.total_specs || totalPages * promptTypeOrder.length
+  const totalSpecs = run.totalSpecs > 0 ? run.totalSpecs : comp.total_specs || totalPages
   const completedSpecs = Math.max(comp.completed_specs, run.completedSpecs)
   const parsedCreated = Date.parse(comp.created_at)
   const startedAt = Number.isFinite(parsedCreated) ? parsedCreated : compileClockStartedAt.value
   return {
     projectId: selectedProjectId.value,
-    scriptTaskId: comp.task_id,
+    scriptId: comp.script_id,
     compilationId: comp.id,
     phase: 'specs' as const,
     startedAt,
@@ -419,7 +459,7 @@ const activeCompileBannerStatus = computed<JobStatus>(() => {
 const activeCompileSummary = computed(() => {
   const ctx = visibleCompilation.value
   if (!ctx) return ''
-  const total = ctx.totalSpecs || ctx.totalPages * promptTypeOrder.length
+  const total = ctx.totalSpecs || ctx.totalPages
   const progress = t(
     'imageSpecs.runtime.specProgress',
     { completed: ctx.completedSpecs, total },
@@ -493,13 +533,8 @@ const historicalCompileBanner = computed<{
 const shotPresets = computed(() =>
   presets.value.filter((item) => item.kind === 'shot_planner_system_prompt'),
 )
-const negativePresets = computed(() =>
-  presets.value.filter((item) => item.kind === 'negative_prompt'),
-)
-const presetsReady = computed(
-  () =>
-    shotPresets.value.some((item) => item.id === shotPresetId.value) &&
-    negativePresets.value.some((item) => item.id === negativePresetId.value),
+const presetsReady = computed(() =>
+  shotPresets.value.some((item) => item.id === shotPresetId.value),
 )
 const selectedTask = computed(
   () => tasks.value.find((item) => item.id === selectedTaskId.value) ?? null,
@@ -507,16 +542,29 @@ const selectedTask = computed(
 const canCompile = computed(
   () =>
     selectedTask.value !== null &&
+    !llmConfigMissing.value &&
     presetsReady.value &&
     !compiling.value &&
     activeTaskCompilation.value === null,
 )
-const expectedSpecCount = computed(() => (selectedTask.value?.total_pages ?? 0) * 3)
-const canSavePreset = computed(() => {
-  if (!presetForm.name.trim()) return false
-  if (presetForm.kind === 'shot_planner_system_prompt') return Boolean(presetForm.content.trim())
-  return Boolean(presetForm.tag_content.trim() && presetForm.natural_language_content.trim())
-})
+const expectedSpecCount = computed(() => selectedTask.value?.total_pages ?? 0)
+const canSavePreset = computed(() =>
+  Boolean(presetForm.name.trim() && presetForm.content.trim()),
+)
+const presetNameError = computed(() =>
+  presetTouched.name && !presetForm.name.trim() ? t('imageSpecs.presets.nameRequired') : '',
+)
+const presetContentError = computed(() =>
+  presetTouched.content && !presetForm.content.trim() ? t('imageSpecs.presets.contentRequired') : '',
+)
+const presetFormDirty = computed(
+  () =>
+    presetDialogVisible.value &&
+    (presetForm.name !== presetBaseline.name ||
+      presetForm.description !== presetBaseline.description ||
+      presetForm.content !== presetBaseline.content ||
+      presetForm.is_default !== presetBaseline.is_default),
+)
 
 const specsByPage = computed(() => {
   const result = new Map<number, ImageSpec[]>()
@@ -539,59 +587,97 @@ const specsByPage = computed(() => {
     )
 })
 
-// 一页三种格式都有效才计入准备完成，过期结果仍保留供用户查看。
+const scriptPageByNoMap = computed(() => {
+  const map = new Map<number, ScriptPage>()
+  for (const page of scriptPages.value) {
+    map.set(page.page_no, page)
+  }
+  return map
+})
+
+const scriptPageByIdMap = computed(() => {
+  const map = new Map<number, ScriptPage>()
+  for (const page of scriptPages.value) {
+    map.set(page.id, page)
+  }
+  return map
+})
+
+// 当前所选格式有效即计入准备完成，过期结果仍保留供用户查看。
 const pageSpecsReady = (values: readonly ImageSpec[]) =>
-  promptTypeOrder.every((type) =>
-    values.some((spec) => spec.prompt_type === type && spec.spec_stale === false),
+  values.some(
+    (spec) => spec.prompt_type === selectedPromptType.value && spec.spec_stale === false,
   )
 const validSpecPageCount = computed(
   () => specsByPage.value.filter(([, values]) => pageSpecsReady(values)).length,
 )
 const staleSpecPageCount = computed(
-  () => specsByPage.value.filter(([, values]) => values.some((spec) => spec.spec_stale)).length,
+  () =>
+    specsByPage.value.filter(([, values]) => {
+      const activeSpec = resolvePageSpecForType(values, selectedPromptType.value)
+      return Boolean(activeSpec?.spec_stale)
+    }).length,
 )
-const staleReasonsForPage = (values: readonly ImageSpec[]) => [
-  ...new Set(values.flatMap((spec) => spec.stale_reasons ?? [])),
-]
+const staleReasonsForPage = (values: readonly ImageSpec[]) => {
+  const activeSpec = resolvePageSpecForType(values, selectedPromptType.value)
+  return activeSpec?.spec_stale ? [...new Set(activeSpec.stale_reasons ?? [])] : []
+}
 const staleReasonText = (reason: string) => {
   const key = `imageSpecs.freshness.reasons.${reason}`
   const translated = t(key)
   return translated === key ? t('imageSpecs.freshness.reasons.inputs_changed') : translated
 }
 
-const filteredSpecsByPage = computed(() => {
+// 合并脚本页面与已编译规格：无 LLM 或尚未编译时仍展示每页卡片，支持直接手动编写提示词或按页单独重编。
+const allPageEntries = computed(() => {
+  const specsMap = new Map<number, readonly ImageSpec[]>(specsByPage.value)
+  const pageNumbers = new Set<number>()
+  for (const page of scriptPages.value) pageNumbers.add(page.page_no)
+  for (const [pageNo] of specsByPage.value) pageNumbers.add(pageNo)
+  return [...pageNumbers]
+    .sort((left, right) => left - right)
+    .map((pageNo) => {
+      const scriptPage = scriptPageByNoMap.value.get(pageNo) ?? null
+      const pageSpecs = specsMap.get(pageNo) ?? []
+      const activeSpec = resolvePageSpecForType(pageSpecs, selectedPromptType.value)
+      const isStale = Boolean(activeSpec?.spec_stale)
+      const isReady = pageSpecsReady(pageSpecs)
+      const pageId = scriptPage?.id ?? activeSpec?.page_id ?? pageSpecs[0]?.page_id ?? null
+      return {
+        pageNo,
+        pageId,
+        scriptPage,
+        pageSpecs,
+        activeSpec,
+        isStale,
+        isReady,
+        staleReasons: isStale ? staleReasonsForPage(pageSpecs) : [],
+        referencePlan: activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan,
+      }
+    })
+})
+
+const filteredPageEntries = computed(() => {
   const query = specPageSearch.value.trim().toLowerCase()
-  if (!query) return specsByPage.value
-  return specsByPage.value.filter(([pageNo, values]) =>
-    [pageNo, ...values.flatMap((item) => [item.positive_prompt, item.negative_prompt])]
+  if (!query) return allPageEntries.value
+  return allPageEntries.value.filter((entry) =>
+    [
+      entry.pageNo,
+      entry.scriptPage?.plan_beat ?? null,
+      entry.scriptPage?.visual_description ?? null,
+      ...entry.pageSpecs.map((item) => item.positive_prompt),
+    ]
       .filter((value) => value !== null)
       .some((value) => String(value).toLowerCase().includes(query)),
   )
 })
-const paginatedSpecsByPage = computed(() => {
+const paginatedPageEntries = computed(() => {
   const start = (specListPage.value - 1) * specListPageSize.value
-  return filteredSpecsByPage.value.slice(start, start + specListPageSize.value)
+  return filteredPageEntries.value.slice(start, start + specListPageSize.value)
 })
 
-const paginatedPageEntries = computed(() =>
-  paginatedSpecsByPage.value.map(([pageNo, pageSpecs]) => {
-    const activeSpec = resolvePageSpecForType(pageSpecs, selectedPromptType.value)
-    const isStale = pageSpecs.some((spec) => spec.spec_stale)
-    const isReady = pageSpecsReady(pageSpecs)
-    return {
-      pageNo,
-      pageSpecs,
-      activeSpec,
-      isStale,
-      isReady,
-      staleReasons: isStale ? staleReasonsForPage(pageSpecs) : [],
-      referencePlan: activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan,
-    }
-  }),
-)
-
-const taskOptionLabel = (task: ScriptTask) =>
-  `#${task.id} · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
+const taskOptionLabel = (task: ComicScript) =>
+  `${task.title || `#${task.id}`} (#${task.id}) · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
 
 const scriptsLocation = computed<RouteLocationRaw>(() => ({
   path: '/scripts',
@@ -606,7 +692,7 @@ const imageGenerationLocation = computed<RouteLocationRaw>(() => ({
   path: '/image-generation',
   query: {
     project_id: selectedProjectId.value?.toString(),
-    script_task_id: selectedTaskId.value?.toString(),
+    script_id: selectedTaskId.value?.toString(),
   },
 }))
 
@@ -627,9 +713,6 @@ const handleConfigDrawerVisibleChange = (visible: boolean) => {
     if (selectedTaskId.value !== null) {
       dismissedAutoDrawerTaskId.value = selectedTaskId.value
     }
-    if (activeSpecTab.value === 'presets') {
-      activeSpecTab.value = 'results'
-    }
   }
 }
 
@@ -647,14 +730,10 @@ const imageSpecReadinessItems = computed<LegacyReadinessItem[]>(() => [
   {
     key: 'presets',
     label: t('imageSpecs.readiness.presets'),
-    detail: t('imageSpecs.readiness.presetCount', {
+    detail: t('imageSpecs.readiness.shotPresetCount', {
       shot: shotPresets.value.length,
-      negative: negativePresets.value.length,
     }),
     status: presetsReady.value ? 'ready' : 'blocked',
-    to: presetsReady.value
-      ? undefined
-      : { path: '/image-specs', query: { ...route.query, tab: 'presets' } },
     actionLabel: presetsReady.value ? undefined : t('imageSpecs.presets.manage'),
   },
   {
@@ -736,9 +815,18 @@ const selectPresetDefaults = () => {
     shotPresetId.value =
       (shotPresets.value.find((item) => item.is_default) ?? shotPresets.value[0])?.id ?? null
   }
-  if (!negativePresets.value.some((item) => item.id === negativePresetId.value)) {
-    negativePresetId.value =
-      (negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0])?.id ?? null
+}
+
+const alignDefaultToolPromptType = async () => {
+  if (parseOptionalPromptType(route.query.prompt_type) !== null || storedPromptType !== null) return
+  try {
+    const tools = await listImageGenerationTools()
+    const defaultTool = tools.find((tool) => tool.is_default) ?? tools[0]
+    if (defaultTool) {
+      selectedPromptType.value = parsePromptType(defaultTool.prompt_type)
+    }
+  } catch {
+    // 工具列表不可用时保持默认 natural_language。
   }
 }
 
@@ -753,8 +841,59 @@ const loadLlmReadiness = async () => {
 }
 
 const loadPresets = async () => {
-  presets.value = await listImageSpecPresets()
+  presets.value = await listImageSpecPresets('shot_planner_system_prompt')
   selectPresetDefaults()
+}
+
+const loadProjectVisualReferences = async (projectId: number, token: number) => {
+  try {
+    const [assets, characters, scenes, propsList] = await Promise.all([
+      listVisualAssets(projectId, { approvalStatus: 'approved' }),
+      listProjectCharacters(projectId, { includeArchived: true }),
+      listProjectScenes(projectId, { includeArchived: true }),
+      listProjectProps(projectId, { includeArchived: true }),
+    ])
+    if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
+    approvedAssets.value = assets
+    projectCharacters.value = characters
+    projectScenes.value = scenes
+    projectProps.value = propsList
+  } catch {
+    if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
+    approvedAssets.value = []
+    projectCharacters.value = []
+    projectScenes.value = []
+    projectProps.value = []
+  }
+}
+
+const characterNameById = computed(() => {
+  const map = new Map<number, string>()
+  for (const item of projectCharacters.value) map.set(item.id, item.name)
+  return map
+})
+const sceneNameById = computed(() => {
+  const map = new Map<number, string>()
+  for (const item of projectScenes.value) map.set(item.id, item.name)
+  return map
+})
+const propNameById = computed(() => {
+  const map = new Map<number, string>()
+  for (const item of projectProps.value) map.set(item.id, item.name)
+  return map
+})
+
+const assetOwnerLabel = (asset: VisualAsset): string => {
+  if (asset.entity_type === 'character' && asset.character_id !== null) {
+    return characterNameById.value.get(asset.character_id) ?? `#${asset.character_id}`
+  }
+  if (asset.entity_type === 'scene' && asset.scene_id !== null) {
+    return sceneNameById.value.get(asset.scene_id) ?? `#${asset.scene_id}`
+  }
+  if (asset.entity_type === 'prop' && asset.prop_id !== null) {
+    return propNameById.value.get(asset.prop_id) ?? `#${asset.prop_id}`
+  }
+  return `#${asset.id}`
 }
 
 const loadProject = async () => {
@@ -762,40 +901,46 @@ const loadProject = async () => {
   const token = ++projectLoadToken
   ++taskLoadToken
   tasks.value = []
+  scriptPages.value = []
   specs.value = []
   specCompilations.value = []
+  approvedAssets.value = []
+  projectCharacters.value = []
+  projectScenes.value = []
+  projectProps.value = []
   if (projectId === null) {
     selectedTaskId.value = null
     return
   }
   loadingTasks.value = true
+  void loadProjectVisualReferences(projectId, token)
   try {
-    const taskItems = await listProjectScriptTasks(projectId, { status: 'succeeded' })
+    const taskItems = await listProjectScripts(projectId)
     if (token !== projectLoadToken || projectId !== selectedProjectId.value) return
     tasks.value = taskItems
     const queryProjectId = queryId(route.query.project_id)
     const requestedTaskId =
       queryProjectId === null || queryProjectId === projectId
-        ? queryId(route.query.script_task_id)
+        ? queryId(route.query.script_id)
         : null
     taskLocationUnavailable.value =
       !legacyActivityLocation.value &&
       requestedTaskId !== null &&
       !tasks.value.some((item) => item.id === requestedTaskId)
     if (taskLocationUnavailable.value) {
-      projectContext.clearLastScriptTaskId?.(projectId)
+      projectContext.clearLastScriptId?.(projectId)
       selectedTaskId.value = null
     } else if (legacyActivityLocation.value) {
       selectedTaskId.value = null
     } else if (requestedTaskId !== null && tasks.value.some((item) => item.id === requestedTaskId)) {
       selectedTaskId.value = requestedTaskId
     } else {
-      const cachedTaskId = projectContext.getLastScriptTaskId?.(projectId) ?? null
+      const cachedTaskId = projectContext.getLastScriptId?.(projectId) ?? null
       if (cachedTaskId !== null && tasks.value.some((item) => item.id === cachedTaskId)) {
         selectedTaskId.value = cachedTaskId
       } else {
         if (cachedTaskId !== null) {
-          projectContext.clearLastScriptTaskId?.(projectId)
+          projectContext.clearLastScriptId?.(projectId)
         }
         if (!tasks.value.some((item) => item.id === selectedTaskId.value)) {
           selectedTaskId.value = tasks.value[0]?.id ?? null
@@ -803,13 +948,22 @@ const loadProject = async () => {
       }
     }
     if (selectedTaskId.value !== null && tasks.value.some((item) => item.id === selectedTaskId.value)) {
-      projectContext.setLastScriptTaskId?.(projectId, selectedTaskId.value)
+      projectContext.setLastScriptId?.(projectId, selectedTaskId.value)
     }
     await loadTask()
   } catch (error) {
     if (token === projectLoadToken) ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   } finally {
     if (token === projectLoadToken) loadingTasks.value = false
+  }
+}
+
+const loadScriptPagesSafe = async (scriptId: number): Promise<ScriptPage[]> => {
+  if (typeof listScriptPages !== 'function') return []
+  try {
+    return await listScriptPages(scriptId)
+  } catch {
+    return []
   }
 }
 
@@ -820,14 +974,16 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
   if (taskId === null) {
     compileJob.stop()
     compileRunBaseline = null
+    scriptPages.value = []
     specs.value = []
     specCompilations.value = []
     return
   }
   try {
-    const [specItems, compilationItems] = await Promise.all([
+    const [specItems, compilationItems, pageItems] = await Promise.all([
       listImageSpecs(taskId),
       listImageSpecCompilations(taskId),
+      loadScriptPagesSafe(taskId),
       projectId !== null
         ? jobsStore
             .fetchActiveJobs({ projectId, targetType: 'image_spec_compilation' })
@@ -843,6 +999,7 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
     }
     specs.value = specItems
     specCompilations.value = compilationItems
+    scriptPages.value = pageItems
     const requested = queryId(route.query.compilation_id)
     const activeItem = options.preferActive
       ? compilationItems.find((item) => ['pending', 'running'].includes(item.status)) ?? null
@@ -859,7 +1016,10 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
           ? requested
           : compilationItems[0]?.id ?? null
     syncCompileBaseline(compilationItems, selectedCompilationId.value)
-    if (compilationLocationUnavailable.value) specs.value = []
+    if (compilationLocationUnavailable.value) {
+      specs.value = []
+      scriptPages.value = []
+    }
     if (
       shouldAutoOpenSpecConfigDrawer({
         specsCount: specs.value.length,
@@ -889,8 +1049,50 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
   }
 }
 
-const compile = async () => {
+const compile = async (
+  options: {
+    pageIds?: number[]
+    resumeExisting?: boolean
+    forceOverwriteManual?: boolean
+  } = {},
+) => {
   if (!canCompile.value || selectedTaskId.value === null || selectedProjectId.value === null) return
+  const targetPageIds =
+    options.pageIds && options.pageIds.length > 0 ? [...new Set(options.pageIds)] : null
+  const resumeExisting = options.resumeExisting ?? true
+  const shouldOverwriteManual = options.forceOverwriteManual ?? overwriteManual.value
+  if (shouldOverwriteManual) {
+    const targetIdSet = targetPageIds ? new Set(targetPageIds) : null
+    const manualPageNos = [
+      ...new Set(
+        specs.value
+          .filter(
+            (spec) =>
+              spec.prompt_type === selectedPromptType.value &&
+              spec.source === 'manual' &&
+              (targetIdSet === null || targetIdSet.has(spec.page_id)),
+          )
+          .map((spec) => spec.page_no),
+      ),
+    ].sort((left, right) => left - right)
+    if (manualPageNos.length > 0) {
+      try {
+        await ElMessageBox.confirm(
+          t('imageSpecs.overwriteConfirm.message', {
+            pages: manualPageNos.map((no) => `P${String(no).padStart(2, '0')}`).join(', '),
+          }),
+          t('imageSpecs.overwriteConfirm.title'),
+          {
+            type: 'warning',
+            confirmButtonText: t('imageSpecs.overwriteConfirm.confirm'),
+            cancelButtonText: t('projects.cancel'),
+          },
+        )
+      } catch {
+        return
+      }
+    }
+  }
   const projectId = selectedProjectId.value
   const scriptTaskId = selectedTaskId.value
   const token = taskLoadToken
@@ -898,12 +1100,16 @@ const compile = async () => {
   compileSubmitting.value = true
   try {
     const { job, task: compilation } = await compileImageSpecs(scriptTaskId, {
+      prompt_type: selectedPromptType.value,
       shot_planner_preset_id: shotPresetId.value,
-      negative_prompt_preset_id: negativePresetId.value,
       ...(promptLanguage.value ? { output_language: promptLanguage.value } : {}),
       concurrency: concurrency.value,
-      resume_existing: true,
+      resume_existing: resumeExisting,
+      overwrite_manual: shouldOverwriteManual,
+      ...(targetPageIds ? { page_ids: targetPageIds } : {}),
     })
+    // 危险开关仅对本次提交生效，提交成功后立即复位，避免后续操作误覆盖人工微调。
+    overwriteManual.value = false
     jobsStore.upsertJob(job)
     syncCompilationActivity(compilation, projectId, job.id)
     if (
@@ -934,13 +1140,20 @@ const compile = async () => {
         typeof error.code === 'string'
           ? error.code
           : null
+      const conflict = extractActiveJobConflict(error)
+      const message = conflict
+        ? t('imageSpecs.activeJobConflict', { id: conflict.jobId })
+        : apiErrorMessage(error, t, t('imageSpecs.errors.compile'))
       compileFailure.value = {
         code,
-        message: apiErrorMessage(error, t, t('imageSpecs.errors.compile')),
+        message,
         completedSpecs: 0,
         failedPages: [],
       }
-      ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.compile')))
+      ElMessage.error(message)
+      if (code === 'job.already_active') {
+        void loadTask({ preferActive: true })
+      }
     }
   } finally {
     compileSubmitting.value = false
@@ -950,6 +1163,22 @@ const compile = async () => {
 /** 仅重编过期或缺失页：底层固定提交 resume_existing=true，保留所有仍有效的页面规格。 */
 const recompileStalePages = async () => {
   await compile()
+}
+
+/** 按页触发单页重编：显式关闭 resume_existing 以避免复用当前页旧规格；若本页为人工版本则弹窗确认后覆盖。 */
+const compileSinglePage = async (pageId: number | null) => {
+  if (pageId === null) return
+  const hasManualSpec = specs.value.some(
+    (spec) =>
+      spec.page_id === pageId &&
+      spec.prompt_type === selectedPromptType.value &&
+      spec.source === 'manual',
+  )
+  await compile({
+    pageIds: [pageId],
+    resumeExisting: false,
+    forceOverwriteManual: hasManualSpec || overwriteManual.value,
+  })
 }
 
 const suspendCompile = async () => {
@@ -998,15 +1227,152 @@ const openDetail = (spec: ImageSpec) => {
   detailVisible.value = true
 }
 
-const resetPresetForm = (kind: ImageSpecPresetKind) => {
+const replacePageSpecInList = (updated: ImageSpec) => {
+  const index = specs.value.findIndex(
+    (item) => item.page_id === updated.page_id && item.prompt_type === updated.prompt_type,
+  )
+  if (index >= 0) {
+    const next = [...specs.value]
+    next.splice(index, 1, updated)
+    specs.value = next
+  } else {
+    specs.value = [...specs.value, updated]
+  }
+  if (
+    detailSpec.value &&
+    detailSpec.value.page_id === updated.page_id &&
+    detailSpec.value.prompt_type === updated.prompt_type
+  ) {
+    detailSpec.value = updated
+  }
+  if (
+    editingSpec.value &&
+    editingSpec.value.page_id === updated.page_id &&
+    editingSpec.value.prompt_type === updated.prompt_type
+  ) {
+    editingSpec.value = updated
+  }
+}
+
+const buildPageContext = (scriptPage: ScriptPage | null): Partial<ManualSpecCreateTarget> | null =>
+  scriptPage
+    ? {
+        plan_beat: scriptPage.plan_beat || null,
+        script_scene_name: scriptPage.scene_name ?? scriptPage.planned_scene_name ?? null,
+        script_visual_description: scriptPage.visual_description ?? null,
+        script_composition: scriptPage.composition ?? null,
+        script_dialogue: scriptPage.dialogue ?? null,
+      }
+    : null
+
+const openSpecEditor = (spec: ImageSpec, scriptPage?: ScriptPage | null) => {
+  // 从详情抽屉进入编辑时先关闭详情抽屉，防止双抽屉叠加。
+  detailVisible.value = false
+  creatingSpecTarget.value = null
+  editingSpec.value = spec
+  editingPageContext.value = buildPageContext(
+    scriptPage ?? scriptPageByIdMap.value.get(spec.page_id) ?? null,
+  )
+  editorVisible.value = true
+}
+
+const openManualSpecCreator = (entry: {
+  pageId: number | null
+  pageNo: number
+  scriptPage: ScriptPage | null
+}) => {
+  if (entry.pageId === null) return
+  detailVisible.value = false
+  editingSpec.value = null
+  editingPageContext.value = null
+  creatingSpecTarget.value = {
+    page_id: entry.pageId,
+    page_no: entry.pageNo,
+    prompt_type: selectedPromptType.value,
+    ...buildPageContext(entry.scriptPage),
+  }
+  editorVisible.value = true
+}
+
+const saveEditedSpec = async (
+  specId: number,
+  payload: { positive_prompt: string; reference_asset_ids: number[] },
+) => {
+  specSaving.value = true
+  try {
+    const updated = await updateImageSpec(specId, payload)
+    replacePageSpecInList(updated)
+    editorVisible.value = false
+    ElMessage.success(t('imageSpecs.editor.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.saveFailed')))
+  } finally {
+    specSaving.value = false
+  }
+}
+
+const createManualSpec = async (
+  pageId: number,
+  payload: {
+    prompt_type: ImagePromptType
+    positive_prompt: string
+    reference_asset_ids: number[]
+  },
+) => {
+  specSaving.value = true
+  try {
+    const created = await createManualImageSpec(pageId, payload)
+    replacePageSpecInList(created)
+    editorVisible.value = false
+    creatingSpecTarget.value = null
+    ElMessage.success(t('imageSpecs.editor.created'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.saveFailed')))
+  } finally {
+    specSaving.value = false
+  }
+}
+
+const resetEditedSpec = async (spec: ImageSpec) => {
+  try {
+    await ElMessageBox.confirm(
+      t('imageSpecs.editor.resetConfirm', { page: spec.page_no }),
+      t('imageSpecs.editor.resetTitle'),
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  specResetting.value = true
+  try {
+    const restored = await resetImageSpec(spec.id)
+    replacePageSpecInList(restored)
+    editorVisible.value = false
+    ElMessage.success(t('imageSpecs.editor.resetDone'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.resetFailed')))
+  } finally {
+    specResetting.value = false
+  }
+}
+
+const syncPresetBaseline = () => {
+  presetBaseline.name = presetForm.name
+  presetBaseline.description = presetForm.description
+  presetBaseline.content = presetForm.content
+  presetBaseline.is_default = presetForm.is_default
+}
+
+const resetPresetForm = (kind: ImageSpecPresetKind = 'shot_planner_system_prompt') => {
   editingPresetId.value = null
   presetForm.name = ''
   presetForm.kind = kind
   presetForm.description = ''
   presetForm.content = ''
-  presetForm.tag_content = ''
-  presetForm.natural_language_content = ''
   presetForm.is_default = false
+  presetTouched.name = false
+  presetTouched.content = false
+  syncPresetBaseline()
 }
 
 const openCreatePreset = (kind: ImageSpecPresetKind = 'shot_planner_system_prompt') => {
@@ -1017,30 +1383,62 @@ const openCreatePreset = (kind: ImageSpecPresetKind = 'shot_planner_system_promp
 const openEditPreset = (preset: ImageSpecPreset) => {
   editingPresetId.value = preset.id
   presetForm.name = preset.name
-  presetForm.kind = preset.kind
+  presetForm.kind = 'shot_planner_system_prompt'
   presetForm.description = preset.description ?? ''
   presetForm.content = preset.content
-  presetForm.tag_content = preset.tag_content
-  presetForm.natural_language_content = preset.natural_language_content
   presetForm.is_default = preset.is_default
+  presetTouched.name = false
+  presetTouched.content = false
+  syncPresetBaseline()
   presetDialogVisible.value = true
 }
 
+const requestClosePresetDialog = async (): Promise<boolean> => {
+  if (presetSaving.value) return false
+  if (presetFormDirty.value) {
+    try {
+      await ElMessageBox.confirm(
+        t('imageSpecs.presets.discardMessage'),
+        t('imageSpecs.presets.discardTitle'),
+        {
+          type: 'warning',
+          confirmButtonText: t('imageSpecs.presets.discardConfirm'),
+          cancelButtonText: t('imageSpecs.presets.discardCancel'),
+        },
+      )
+    } catch {
+      return false
+    }
+  }
+  syncPresetBaseline()
+  presetDialogVisible.value = false
+  return true
+}
+
+const handlePresetDialogBeforeClose = (done: () => void) => {
+  void requestClosePresetDialog().then((ok) => {
+    if (ok) done()
+  })
+}
+
 const savePreset = async () => {
+  presetTouched.name = true
+  presetTouched.content = true
   if (!canSavePreset.value) return
   presetSaving.value = true
   const payload = {
     name: presetForm.name,
-    kind: presetForm.kind,
+    kind: 'shot_planner_system_prompt' as const,
     description: presetForm.description || null,
     content: presetForm.content,
-    tag_content: presetForm.tag_content,
-    natural_language_content: presetForm.natural_language_content,
+    tag_content: '',
+    natural_language_content: '',
     is_default: presetForm.is_default,
   }
   try {
     if (editingPresetId.value === null) await createImageSpecPreset(payload)
     else await updateImageSpecPreset(editingPresetId.value, payload)
+    syncPresetBaseline()
     presetDialogVisible.value = false
     await loadPresets()
     ElMessage.success(t('imageSpecs.presets.saved'))
@@ -1084,11 +1482,11 @@ const syncCompilationActivity = (
         ? 'failed'
         : normalizeActivityStatus(compilation.status),
     progress: (compilation.completed_specs / total) * 100,
-    route: `/image-specs?project_id=${projectId}&script_task_id=${compilation.task_id}&compilation_id=${compilation.id}&tab=results`,
+    route: `/image-specs?project_id=${projectId}&script_id=${compilation.script_id}&compilation_id=${compilation.id}`,
     projectId,
     jobId:
       jobId ?? (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
-    scriptTaskId: compilation.task_id,
+    scriptId: compilation.script_id,
     compilationId: compilation.id,
     updatedAt: compilation.updated_at,
   })
@@ -1099,14 +1497,15 @@ const syncContextQuery = () => {
   const query = {
     ...route.query,
     project_id: selectedProjectId.value?.toString(),
-    script_task_id: taskLocationUnavailable.value
-      ? route.query.script_task_id
+    script_id: taskLocationUnavailable.value
+      ? route.query.script_id
       : selectedTaskId.value?.toString(),
     compilation_id:
       targetUnavailable.value && selectedCompilationId.value === null
         ? route.query.compilation_id
         : selectedCompilationId.value?.toString(),
-    tab: activeSpecTab.value,
+    ...(route.query.prompt_type !== undefined ? { prompt_type: selectedPromptType.value } : {}),
+    tab: undefined,
     activity_legacy: selectedTaskId.value === null ? route.query.activity_legacy : undefined,
   }
   if (Object.entries(query).some(([key, value]) => route.query[key] !== value)) {
@@ -1116,30 +1515,33 @@ const syncContextQuery = () => {
 
 const applyRouteContext = async () => {
   if (route.path !== '/image-specs') return
+  const queryPromptType = parseOptionalPromptType(route.query.prompt_type)
+  if (queryPromptType !== null && queryPromptType !== selectedPromptType.value) {
+    selectedPromptType.value = queryPromptType
+  }
   const projectId = queryId(route.query.project_id)
   if (projectId !== null && projectId !== selectedProjectId.value) {
     selectedProjectId.value = projectId
     return
   }
-  const taskId = queryId(route.query.script_task_id)
+  const taskId = queryId(route.query.script_id)
   if (legacyActivityLocation.value) {
     taskLocationUnavailable.value = false
     compilationLocationUnavailable.value = false
     selectedTaskId.value = null
     selectedCompilationId.value = null
+    scriptPages.value = []
     specs.value = []
     specCompilations.value = []
-    if (['compile', 'presets', 'results'].includes(String(route.query.tab))) {
-      activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
-    }
     return
   }
   if (taskId !== null && !loadingTasks.value && !tasks.value.some((item) => item.id === taskId)) {
     taskLocationUnavailable.value = true
     if (selectedProjectId.value !== null) {
-      projectContext.clearLastScriptTaskId?.(selectedProjectId.value)
+      projectContext.clearLastScriptId?.(selectedProjectId.value)
     }
     selectedTaskId.value = null
+    scriptPages.value = []
     specs.value = []
     return
   }
@@ -1159,6 +1561,7 @@ const applyRouteContext = async () => {
   ) {
     compilationLocationUnavailable.value = true
     selectedCompilationId.value = null
+    scriptPages.value = []
     specs.value = []
     return
   }
@@ -1168,12 +1571,6 @@ const applyRouteContext = async () => {
     selectedCompilationId.value = compilationId
     syncCompileBaseline(specCompilations.value, compilationId)
     if (previouslyUnavailable) void loadTask()
-  }
-  if (['compile', 'presets', 'results'].includes(String(route.query.tab))) {
-    activeSpecTab.value = String(route.query.tab) as typeof activeSpecTab.value
-    if (route.query.tab === 'presets') {
-      openConfigDrawer('presets')
-    }
   }
 }
 
@@ -1189,7 +1586,7 @@ watch(selectedProjectId, () => {
       query: {
         ...route.query,
         project_id: selectedProjectId.value?.toString(),
-        script_task_id: undefined,
+        script_id: undefined,
         compilation_id: undefined,
       },
     })
@@ -1201,7 +1598,7 @@ watch(selectedTaskId, () => {
   compileFailure.value = null
   compileRunBaseline = null
   dismissedAutoDrawerTaskId.value = null
-  if (selectedTaskId.value !== null && queryId(route.query.script_task_id) !== selectedTaskId.value) {
+  if (selectedTaskId.value !== null && queryId(route.query.script_id) !== selectedTaskId.value) {
     taskLocationUnavailable.value = false
   }
   if (
@@ -1209,13 +1606,14 @@ watch(selectedTaskId, () => {
     selectedTaskId.value !== null &&
     tasks.value.some((item) => item.id === selectedTaskId.value)
   ) {
-    projectContext.setLastScriptTaskId?.(selectedProjectId.value, selectedTaskId.value)
+    projectContext.setLastScriptId?.(selectedProjectId.value, selectedTaskId.value)
   }
   compilationLocationUnavailable.value = false
   selectedCompilationId.value =
-    queryId(route.query.script_task_id) === selectedTaskId.value
+    queryId(route.query.script_id) === selectedTaskId.value
       ? queryId(route.query.compilation_id)
       : null
+  scriptPages.value = []
   specs.value = []
   specCompilations.value = []
   syncContextQuery()
@@ -1223,23 +1621,23 @@ watch(selectedTaskId, () => {
 })
 
 watch(presets, selectPresetDefaults)
-watch(activeSpecTab, () => {
-  syncContextQuery()
-})
 watch(selectedPromptType, (value) => {
   try {
     localStorage.setItem('comaic-image-spec-prompt-type', value)
   } catch {
     // 忽略禁用本地存储时的写入失败。
   }
+  if (route.query.prompt_type !== undefined && route.query.prompt_type !== value) {
+    syncContextQuery()
+  }
 })
 watch(specPageSearch, () => {
   specListPage.value = 1
 })
-watch([() => filteredSpecsByPage.value.length, specListPageSize], () => {
+watch([() => filteredPageEntries.value.length, specListPageSize], () => {
   specListPage.value = Math.min(
     specListPage.value,
-    Math.max(1, Math.ceil(filteredSpecsByPage.value.length / specListPageSize.value)),
+    Math.max(1, Math.ceil(filteredPageEntries.value.length / specListPageSize.value)),
   )
 })
 watch(() => route.query, applyRouteContext, { deep: true })
@@ -1266,7 +1664,12 @@ const refreshOnFocus = () => {
 onMounted(async () => {
   try {
     const previousProjectId = selectedProjectId.value
-    await Promise.all([projectContext.refreshProjects(), loadPresets(), loadLlmReadiness()])
+    await Promise.all([
+      projectContext.refreshProjects(),
+      loadPresets(),
+      loadLlmReadiness(),
+      alignDefaultToolPromptType(),
+    ])
     const requestedProject = queryId(route.query.project_id)
     if (projects.value.some((item) => item.id === requestedProject)) {
       selectedProjectId.value = requestedProject
@@ -1341,7 +1744,7 @@ onBeforeUnmount(() => {
         />
       </el-select>
 
-      <span v-if="selectedTask" class="count-pill tabular">
+      <span v-if="selectedTask" class="count-pill tabular context-page-count">
         {{
           t(
             'imageSpecs.readiness.resultDetail',
@@ -1362,21 +1765,15 @@ onBeforeUnmount(() => {
         <el-button :icon="Setting" @click="openConfigDrawer('config')">
           {{ t('imageSpecs.openConfig') }}
         </el-button>
-        <el-button @click="openConfigDrawer('presets')">
-          <span>{{ t('imageSpecs.drawerTabs.presets') }}</span>
-          <span v-if="presets.length > 0" class="count-pill tabular context-btn-count">
-            {{ presets.length }}
-          </span>
-        </el-button>
         <el-button
           :class="{ 'ai-gradient-button': canCompile && !configDrawerVisible }"
           type="primary"
           :icon="MagicStick"
           :loading="compiling"
           :disabled="!canCompile"
-          @click="compile"
+          @click="() => compile()"
         >
-          {{ t('imageSpecs.compileAllTypes') }}
+          {{ primaryCompileLabel }}
         </el-button>
       </template>
     </WorkspaceContextBar>
@@ -1430,7 +1827,7 @@ onBeforeUnmount(() => {
             plain
             type="primary"
             :disabled="!canCompile"
-            @click="compile"
+            @click="() => compile()"
           >
             {{ t('imageSpecs.actions.retryCompile') }}
           </el-button>
@@ -1471,7 +1868,7 @@ onBeforeUnmount(() => {
           </el-button>
           <span class="spec-result-toolbar__count tabular">
             {{
-              t('imageSpecs.resultCount', { count: filteredSpecsByPage.length }, filteredSpecsByPage.length)
+              t('imageSpecs.resultCount', { count: filteredPageEntries.length }, filteredPageEntries.length)
             }}
           </span>
         </div>
@@ -1506,9 +1903,17 @@ onBeforeUnmount(() => {
                 <el-tag v-if="entry.activeSpec" size="small" effect="plain">
                   {{
                     t(
-                      `ux.promptLanguages.${entry.activeSpec.spec?.prompt_language || 'original'}`,
+                      `ux.promptLanguages.${entry.activeSpec.spec?.prompt_language === 'en' ? 'en' : 'zh'}`,
                     )
                   }}
+                </el-tag>
+                <el-tag
+                  v-if="entry.activeSpec?.source === 'manual'"
+                  size="small"
+                  type="primary"
+                  effect="plain"
+                >
+                  {{ t('imageSpecs.source.manual') }}
                 </el-tag>
                 <el-tag
                   v-if="entry.activeSpec?.warnings.length"
@@ -1526,15 +1931,54 @@ onBeforeUnmount(() => {
                 </el-tag>
               </div>
 
-              <el-button
-                v-if="entry.activeSpec"
-                link
-                type="primary"
-                :icon="View"
-                @click="openDetail(entry.activeSpec)"
-              >
-                {{ t('imageSpecs.detail') }}
-              </el-button>
+              <div class="spec-card__actions">
+                <el-button
+                  v-if="entry.activeSpec"
+                  link
+                  type="primary"
+                  :icon="EditPen"
+                  @click="openSpecEditor(entry.activeSpec, entry.scriptPage)"
+                >
+                  {{ t('imageSpecs.actions.editSpec') }}
+                </el-button>
+                <el-button
+                  v-else-if="entry.pageId !== null"
+                  link
+                  type="primary"
+                  :icon="EditPen"
+                  @click="openManualSpecCreator(entry)"
+                >
+                  {{ t('imageSpecs.actions.manualWrite') }}
+                </el-button>
+                <el-button
+                  v-if="entry.pageId !== null"
+                  link
+                  type="primary"
+                  :icon="MagicStick"
+                  :disabled="!canCompile"
+                  @click="compileSinglePage(entry.pageId)"
+                >
+                  {{ t('imageSpecs.actions.recompilePage') }}
+                </el-button>
+                <el-button
+                  v-if="entry.activeSpec?.source === 'manual'"
+                  link
+                  type="warning"
+                  :icon="RefreshLeft"
+                  @click="resetEditedSpec(entry.activeSpec)"
+                >
+                  {{ t('imageSpecs.actions.resetSpec') }}
+                </el-button>
+                <el-button
+                  v-if="entry.activeSpec"
+                  link
+                  type="primary"
+                  :icon="View"
+                  @click="openDetail(entry.activeSpec)"
+                >
+                  {{ t('imageSpecs.detail') }}
+                </el-button>
+              </div>
             </header>
 
             <el-alert
@@ -1559,18 +2003,32 @@ onBeforeUnmount(() => {
                   {{ entry.activeSpec.positive_prompt }}
                 </p>
               </div>
-              <p v-else class="spec-card__missing-format">
-                {{ t('imageSpecs.missingFormat') }}
-              </p>
+              <div v-else class="spec-card__missing-block">
+                <p
+                  v-if="entry.scriptPage?.visual_description || entry.scriptPage?.plan_beat"
+                  class="spec-card__script-preview"
+                >
+                  {{ entry.scriptPage.visual_description || entry.scriptPage.plan_beat }}
+                </p>
+                <p class="spec-card__missing-format">
+                  {{
+                    entry.pageId !== null
+                      ? t('imageSpecs.missingPageHint', {
+                          type: t(`imageSpecs.promptTypes.${selectedPromptType}`),
+                        })
+                      : t('imageSpecs.missingFormat')
+                  }}
+                </p>
+              </div>
             </div>
 
-            <div class="spec-card__references">
+            <div v-if="entry.referencePlan" class="spec-card__references">
               <ReferenceImagePlan :plan="entry.referencePlan" />
             </div>
           </article>
         </section>
 
-        <section v-else-if="specsByPage.length > 0" class="sheet spec-list__empty">
+        <section v-else-if="allPageEntries.length > 0" class="sheet spec-list__empty">
           <el-empty :description="t('imageSpecs.emptyFiltered')">
             <el-button plain type="primary" @click="specPageSearch = ''">
               {{ t('imageSpecs.actions.clearSearch') }}
@@ -1587,11 +2045,11 @@ onBeforeUnmount(() => {
           </el-empty>
         </section>
 
-        <div v-if="filteredSpecsByPage.length > specListPageSize" class="spec-pagination sheet">
+        <div v-if="filteredPageEntries.length > specListPageSize" class="spec-pagination sheet">
           <el-pagination
             v-model:current-page="specListPage"
             v-model:page-size="specListPageSize"
-            :total="filteredSpecsByPage.length"
+            :total="filteredPageEntries.length"
             :page-sizes="[5, 10, 20]"
             layout="total, sizes, prev, pager, next, jumper"
             background
@@ -1603,24 +2061,24 @@ onBeforeUnmount(() => {
     <ImageSpecConfigDrawer
       :visible="configDrawerVisible"
       :section="configDrawerSection"
+      :prompt-type="selectedPromptType"
       :prompt-language="promptLanguage"
       :shot-preset-id="shotPresetId"
-      :negative-preset-id="negativePresetId"
       :concurrency="concurrency"
+      :overwrite-manual="overwriteManual"
       :shot-presets="shotPresets"
-      :negative-presets="negativePresets"
-      :presets="presets"
       :total-pages="selectedTask?.total_pages ?? 0"
       :expected-spec-count="expectedSpecCount"
       :compiling="compiling"
       :can-compile="canCompile"
       @update:visible="handleConfigDrawerVisibleChange"
       @update:section="configDrawerSection = $event"
+      @update:prompt-type="selectedPromptType = $event"
       @update:prompt-language="promptLanguage = $event"
       @update:shot-preset-id="shotPresetId = $event"
-      @update:negative-preset-id="negativePresetId = $event"
       @update:concurrency="concurrency = $event"
-      @compile="compile"
+      @update:overwrite-manual="overwriteManual = $event"
+      @compile="() => compile()"
       @create-preset="openCreatePreset"
       @edit-preset="openEditPreset"
       @remove-preset="removePreset"
@@ -1629,17 +2087,31 @@ onBeforeUnmount(() => {
     <el-drawer
       v-model="detailVisible"
       size="min(860px, 94vw)"
-      :title="t('imageSpecs.detail')"
       append-to-body
     >
+      <template #header>
+        <h2 class="spec-detail__drawer-title">{{ t('imageSpecs.detail') }}</h2>
+      </template>
       <template v-if="detailSpec">
         <div class="spec-detail">
           <div class="spec-detail__meta">
             <PageFolioBadge :page-no="detailSpec.page_no" />
             <el-tag size="small">{{ t(`imageSpecs.promptTypes.${detailSpec.prompt_type}`) }}</el-tag>
             <el-tag size="small" effect="plain">
-              {{ t(`ux.promptLanguages.${detailSpec.spec?.prompt_language || 'original'}`) }}
+              {{ t(`ux.promptLanguages.${detailSpec.spec?.prompt_language === 'en' ? 'en' : 'zh'}`) }}
             </el-tag>
+            <el-tag v-if="detailSpec.source === 'manual'" size="small" type="primary" effect="plain">
+              {{ t('imageSpecs.source.manual') }}
+            </el-tag>
+            <el-button
+              size="small"
+              plain
+              type="primary"
+              :icon="EditPen"
+              @click="openSpecEditor(detailSpec)"
+            >
+              {{ t('imageSpecs.actions.editSpec') }}
+            </el-button>
           </div>
           <el-alert
             v-if="detailSpec.spec_stale"
@@ -1661,8 +2133,6 @@ onBeforeUnmount(() => {
           />
           <h3>{{ t('imageSpecs.positivePrompt') }}</h3>
           <pre class="spec-detail__code">{{ detailSpec.positive_prompt }}</pre>
-          <h3>{{ t('imageSpecs.negativePromptTitle') }}</h3>
-          <pre class="spec-detail__code">{{ detailSpec.negative_prompt }}</pre>
           <el-collapse>
             <el-collapse-item :title="`${t('ux.advancedSettings')} · ${t('imageSpecs.specJson')}`" name="json">
               <pre class="spec-detail__code">{{ JSON.stringify(detailSpec.spec, null, 2) }}</pre>
@@ -1675,51 +2145,40 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="presetDialogVisible"
       destroy-on-close
+      append-to-body
+      :before-close="handlePresetDialogBeforeClose"
       :title="t('imageSpecs.presets.editorTitle')"
       width="min(760px, 94vw)"
     >
-      <el-form label-position="top">
-        <div class="dialog-grid">
-          <el-form-item :label="t('imageSpecs.presets.name')" required>
-            <el-input v-model="presetForm.name" />
-          </el-form-item>
-          <el-form-item :label="t('imageSpecs.presets.kind')" required>
-            <el-select v-model="presetForm.kind">
-              <el-option
-                :label="t('imageSpecs.presets.kinds.shot_planner_system_prompt')"
-                value="shot_planner_system_prompt"
-              />
-              <el-option
-                :label="t('imageSpecs.presets.kinds.negative_prompt')"
-                value="negative_prompt"
-              />
-            </el-select>
-          </el-form-item>
-        </div>
+      <el-form label-position="top" @submit.prevent="savePreset">
+        <el-form-item :label="t('imageSpecs.presets.name')" required>
+          <el-input v-model="presetForm.name" @blur="presetTouched.name = true" />
+          <p v-if="presetNameError" class="preset-field-error" role="alert">
+            {{ presetNameError }}
+          </p>
+        </el-form-item>
         <el-form-item :label="t('imageSpecs.presets.description')">
           <el-input v-model="presetForm.description" />
         </el-form-item>
-        <el-form-item
-          v-if="presetForm.kind === 'shot_planner_system_prompt'"
-          :label="t('imageSpecs.presets.shotContent')"
-          required
-        >
-          <el-input v-model="presetForm.content" type="textarea" :rows="14" />
+        <el-form-item :label="t('imageSpecs.presets.shotContent')" required>
+          <el-input
+            v-model="presetForm.content"
+            type="textarea"
+            :rows="14"
+            @blur="presetTouched.content = true"
+          />
+          <p v-if="presetContentError" class="preset-field-error" role="alert">
+            {{ presetContentError }}
+          </p>
         </el-form-item>
-        <template v-else>
-          <el-form-item :label="t('imageSpecs.presets.tagNegative')" required>
-            <el-input v-model="presetForm.tag_content" type="textarea" :rows="6" />
-          </el-form-item>
-          <el-form-item :label="t('imageSpecs.presets.naturalNegative')" required>
-            <el-input v-model="presetForm.natural_language_content" type="textarea" :rows="6" />
-          </el-form-item>
-        </template>
         <el-checkbox v-model="presetForm.is_default">
           {{ t('imageSpecs.presets.setDefault') }}
         </el-checkbox>
       </el-form>
       <template #footer>
-        <el-button @click="presetDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="presetSaving" @click="requestClosePresetDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :loading="presetSaving"
@@ -1730,6 +2189,21 @@ onBeforeUnmount(() => {
         </el-button>
       </template>
     </el-dialog>
+
+    <ImageSpecEditorDrawer
+      :visible="editorVisible"
+      :spec="editingSpec"
+      :create-target="creatingSpecTarget"
+      :page-context="editingPageContext"
+      :approved-assets="approvedAssets"
+      :asset-owner-label="assetOwnerLabel"
+      :saving="specSaving"
+      :resetting="specResetting"
+      @update:visible="editorVisible = $event"
+      @save="saveEditedSpec"
+      @create="createManualSpec"
+      @reset="editingSpec && resetEditedSpec(editingSpec)"
+    />
 
     <ProjectManagerDialog v-model="projectManagerVisible" />
   </div>
@@ -1748,8 +2222,9 @@ onBeforeUnmount(() => {
   max-width: 100%;
 }
 
-.context-btn-count {
-  margin-left: 6px;
+.context-page-count {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .compile-banner-failed-pages {
@@ -1821,6 +2296,13 @@ onBeforeUnmount(() => {
   line-height: 1.4;
 }
 
+.spec-card__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .spec-card__stale-alert {
   border-radius: 0;
   border-left: 0;
@@ -1851,11 +2333,40 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
+.spec-card__missing-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spec-card__script-preview {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
 .spec-card__missing-format {
   margin: 0;
   color: var(--c-ink-muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.spec-detail__drawer-title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.preset-field-error {
+  margin: 6px 0 0;
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .spec-card__references {

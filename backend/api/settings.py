@@ -43,7 +43,7 @@ from backend.repositories.script_review_rule_repository import ScriptReviewRuleR
 from backend.services.consistency_evaluation_service import ConsistencyEvaluationService
 from backend.services.jev_settings_service import JevSettingsService
 from backend.services.script_review_rule_service import ScriptReviewRuleService
-from backend.services.script_service import ScriptService
+from backend.services.script_writing_service import ScriptWritingService
 from backend.services.settings_service import SettingsService
 
 
@@ -88,7 +88,7 @@ async def test_script_review_rules(
         snapshot = rules.snapshot(request.rules if request.rules is not None else rules.get_config()["rules"])
         locale = request_locale(http_request)
         pending = asyncio.create_task(
-            ScriptService(ComicRepository(session)).trial_review_page(
+            ScriptWritingService(ComicRepository(session)).trial_review_page(
                 page_id=request.page_id,
                 rules_snapshot=snapshot,
                 output_language=request.output_language,

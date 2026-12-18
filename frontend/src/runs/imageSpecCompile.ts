@@ -11,7 +11,7 @@ export type ImageSpecFailedPage = {
 
 export type ImageSpecCompileRunState = {
   compilationId: number | null
-  scriptTaskId: number | null
+  scriptId: number | null
   status: JobStatus | 'idle'
   totalPages: number
   completedPages: number
@@ -81,7 +81,7 @@ export const createImageSpecCompileRunState = (
   compilation?: Pick<
     ImageSpecCompilation,
     | 'id'
-    | 'task_id'
+    | 'script_id'
     | 'status'
     | 'total_pages'
     | 'completed_pages'
@@ -98,7 +98,7 @@ export const createImageSpecCompileRunState = (
   const status = mapCompilationStatusToJobStatus(compilation?.status)
   return {
     compilationId: compilation?.id ?? null,
-    scriptTaskId: compilation?.task_id ?? null,
+    scriptId: compilation?.script_id ?? null,
     status,
     totalPages,
     completedPages,
@@ -144,8 +144,8 @@ export const reduceImageSpecCompileEvent = (
       : state.failedPages
     const compilationId =
       typeof result?.compilation_id === 'number' ? result.compilation_id : state.compilationId
-    const scriptTaskId =
-      typeof result?.task_id === 'number' ? result.task_id : state.scriptTaskId
+    const scriptId =
+      typeof result?.script_id === 'number' ? result.script_id : state.scriptId
     const nextErrorCode =
       nextStatus === 'running'
         ? null
@@ -166,7 +166,7 @@ export const reduceImageSpecCompileEvent = (
     return {
       ...state,
       compilationId,
-      scriptTaskId,
+      scriptId,
       status: nextStatus,
       totalPages,
       completedPages,
@@ -187,7 +187,7 @@ export const reduceImageSpecCompileEvent = (
     const data = event.data
     const compilationId =
       typeof data.compilation_id === 'number' ? data.compilation_id : state.compilationId
-    const scriptTaskId = typeof data.task_id === 'number' ? data.task_id : state.scriptTaskId
+    const scriptId = typeof data.script_id === 'number' ? data.script_id : state.scriptId
     const totalPages = toNonNegativeInt(data.total_pages, state.totalPages)
     const completedPages = toNonNegativeInt(data.completed_pages, state.completedPages)
     const totalSpecs = toNonNegativeInt(data.total_specs ?? data.total, state.totalSpecs)
@@ -201,7 +201,7 @@ export const reduceImageSpecCompileEvent = (
     return {
       ...state,
       compilationId,
-      scriptTaskId,
+      scriptId,
       status: state.status === 'idle' || state.status === 'queued' ? 'running' : state.status,
       totalPages,
       completedPages,

@@ -108,7 +108,6 @@ def _format_scene(scene: dict[str, Any]) -> str:
             f"  地点类型：{_text(scene.get('location_type'))}",
             f"  稳定环境细节：{_text(scene.get('environment_details'))}",
             f"  主色调：{_text(scene.get('color_palette'))}",
-            f"  固定地点定义约束（按共同业务语义限定作用范围）：{_text(scene.get('negative_constraints'))}",
         ]
     )
 
@@ -123,10 +122,7 @@ def _format_section_character(character: dict[str, Any]) -> str:
         f"  分段基础发型：{_text(character.get('current_hairstyle'))}",
         f"  分段基础服装：{_text(character.get('current_clothing'))}",
         f"  分段基础配件：{_text(character.get('current_accessories'))}",
-        f"  剧情参考身体状态：{_text(character.get('current_state'))}",
-        f"  剧情参考情绪：{_text(character.get('emotion'))}",
-        f"  剧情参考临时变化：{_text(character.get('temporary_changes'))}",
-        f"  分段禁止项：{_text(character.get('negative_constraints'))}",
+        f"  剧情参考临时变化与情绪：{_text(character.get('temporary_changes'))}",
     ]
     if isinstance(outline_character, dict):
         lines.append("  对应大纲角色基准：")
@@ -143,7 +139,6 @@ def _format_outline_character(character: dict[str, Any]) -> str:
             f"  身份/叙事角色：{_text(character.get('role'))}",
             f"  背景设定：{_text(character.get('background'))}",
             f"  大纲固定样貌：{_text(character.get('appearance'))}",
-            f"  禁止改写项：{_text(character.get('negative_constraints'))}",
             f"  默认发型：{_text(character.get('default_hairstyle'))}",
             f"  默认服装：{_text(character.get('default_clothing'))}",
             f"  默认配件：{_text(character.get('default_accessories'))}",
@@ -191,14 +186,11 @@ def _format_page(page: dict[str, Any]) -> str:
         f"  所属分段：第 {_text(page.get('section_no'), '未知')} 段",
         f"  场景 key：{_text(page.get('scene_key'))}",
         f"  角色 key：{character_keys_text}",
-        f"  摘要：{_text(page.get('summary'))}",
-        f"  人物：{_text(page.get('characters'))}",
-        f"  服装：{_text(page.get('clothing'))}",
-        f"  场景：{_text(page.get('scene'))}",
+        f"  画面与动作：{_text(page.get('visual_description'))}",
+        f"  镜头与构图：{_text(page.get('composition'))}",
+        f"  本页临时状态：{_text(page.get('temporary_state'), '无')}",
         f"  本页环境条件：{_text(page.get('scene_conditions'))}",
-        f"  构图：{_text(page.get('composition'))}",
-        f"  人物动作：{_text(page.get('character_action'))}",
-        f"  对话/旁白：{_text(page.get('dialogue'))}",
+        f"  对白/旁白：{_text(page.get('dialogue'))}",
     ]
     if page.get("is_revision"):
         lines.append(f"  修订说明：{_text(page.get('revision_note'))}")

@@ -287,8 +287,8 @@ test('ReturnToWorkspaceBar 与 shellNavigation 严格校验 return_to 并防止�
   const nav = loader.load('components/layout/shellNavigation.ts')
 
   // 合法工作台路径保留完整查询参数并解析标题键
-  assert.deepEqual(nav.resolveReturnToLocation('/scripts?project_id=2&script_task_id=14'), {
-    fullPath: '/scripts?project_id=2&script_task_id=14',
+  assert.deepEqual(nav.resolveReturnToLocation('/scripts?project_id=2&script_id=14'), {
+    fullPath: '/scripts?project_id=2&script_id=14',
     path: '/scripts',
     titleKey: 'routeTitles.scripts',
   })
@@ -1261,12 +1261,12 @@ test('EmptyGuidance 针对缺 LLM 与缺生图工具自动直链对应设置页�
     })
 
     route.path = '/image-generation'
-    route.fullPath = '/image-generation?project_id=7&script_task_id=12'
+    route.fullPath = '/image-generation?project_id=7&script_id=12'
     props.kind = 'missing-image-tool'
     await state.handleAction()
     assert.deepEqual(pushed[1], {
       path: '/settings',
-      query: { tab: 'image-tools', return_to: '/image-generation?project_id=7&script_task_id=12' },
+      query: { tab: 'image-tools', return_to: '/image-generation?project_id=7&script_id=12' },
     })
 
     await state.handleSecondaryAction()
@@ -1436,7 +1436,7 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
   assert.equal(en.imageGeneration.consistency.statuses.suspended, 'Paused')
   assert.equal(en.imageSpecs.compilationStatus.statuses.suspended, 'Paused')
 
-  // 3. 禁止旧术语残留、ASCII ...、直引号/不统一「」以及任何系统 Emoji
+  // 3. 禁止旧术语残留、ASCII ...、不统一「」以及任何系统 Emoji
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
   for (const [key, value] of zhEntries) {
     if (typeof value !== 'string') continue
@@ -1453,12 +1453,24 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
     assert.equal(emojiRe.test(value), false, `en.${key} contains system emoji: ${value}`)
   }
 
-  // 4. 加载态统一使用 …
+  // 4. 加载态与共享占位文案统一使用 …
   for (const val of [
     zh.projects.saving,
     zh.projects.loading,
+    zh.projects.search,
+    zh.projects.projectNamePlaceholder,
     en.projects.saving,
     en.projects.loading,
+    en.projects.search,
+    en.projects.projectNamePlaceholder,
+    zh.systemPrompts.search,
+    en.systemPrompts.search,
+    zh.negativePresets.namePlaceholder,
+    zh.negativePresets.tagPlaceholder,
+    zh.negativePresets.nlPlaceholder,
+    en.negativePresets.namePlaceholder,
+    en.negativePresets.tagPlaceholder,
+    en.negativePresets.nlPlaceholder,
     zh.outline.conversation.loadingSession,
     en.outline.conversation.loadingSession,
     zh.outline.conversation.streaming,
@@ -1468,6 +1480,152 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
     zh.imageSpecs.runtime.specs,
     en.imageSpecs.runtime.specs,
   ]) {
-    assert.ok(val.endsWith('…'), `Loading copy should end with "…": ${val}`)
+    assert.ok(val.endsWith('…'), `Loading/placeholder copy should end with "…": ${val}`)
   }
+
+  // 5. 新增道具删除保护与输出语言继承/前缀键中英对称
+  assert.ok(zh.backendErrors.visual.prop_in_use)
+  assert.ok(en.backendErrors.visual.prop_in_use)
+  assert.ok(zh.aiOutputLanguage.useInheritedLanguage.includes('{current}'))
+  assert.ok(en.aiOutputLanguage.useInheritedLanguage.includes('{current}'))
+  assert.ok(zh.aiOutputLanguage.compactPrefix)
+  assert.ok(en.aiOutputLanguage.compactPrefix)
+})
+
+test('api/errors.ts 保留结构化 params 并准确提取 409 活跃任务锁冲突', async () => {
+  const loader = createSrcLoader()
+  const {
+    ApiError,
+    parseApiErrorResponse,
+    extractApiErrorParams,
+    extractActiveJobConflict,
+    apiErrorMessage,
+  } = loader.load('api/errors.ts')
+
+  const lockResp = new Response(
+    JSON.stringify({
+      detail: {
+        code: 'job.already_active',
+        message: '该目标已有任务运行中',
+        params: {
+          active_job_id: 77,
+          active_job_kind: 'script_writing',
+          active_job_status: 'running',
+        },
+      },
+    }),
+    { status: 409, headers: { 'Content-Type': 'application/json' } },
+  )
+
+  const lockErr = await parseApiErrorResponse(lockResp)
+  assert.ok(lockErr instanceof ApiError)
+  assert.equal(lockErr.status, 409)
+  assert.equal(lockErr.code, 'job.already_active')
+  assert.deepEqual(lockErr.params, {
+    active_job_id: 77,
+    active_job_kind: 'script_writing',
+    active_job_status: 'running',
+  })
+  assert.deepEqual(extractActiveJobConflict(lockErr), {
+    jobId: 77,
+    kind: 'script_writing',
+    status: 'running',
+    code: 'job.already_active',
+  })
+
+  // script.edit_running 也识别为活跃任务冲突；支持字符串数字 ID
+  const editErr = new ApiError('editing locked', {
+    code: 'script.edit_running',
+    status: 409,
+    params: { active_job_id: '88', active_job_kind: 'script_planning', active_job_status: 'queued' },
+  })
+  assert.deepEqual(extractActiveJobConflict(editErr), {
+    jobId: 88,
+    kind: 'script_planning',
+    status: 'queued',
+    code: 'script.edit_running',
+  })
+
+  // 非 409、无 active_job_id 或非锁冲突码返回 null
+  assert.equal(
+    extractActiveJobConflict(
+      new ApiError('bad', { code: 'job.already_active', status: 400, params: { active_job_id: 1 } }),
+    ),
+    null,
+  )
+  assert.equal(
+    extractActiveJobConflict(
+      new ApiError('in use', { code: 'visual.prop_in_use', status: 409, params: { asset_count: 2 } }),
+    ),
+    null,
+  )
+  assert.equal(
+    extractActiveJobConflict(new ApiError('missing id', { code: 'job.already_active', status: 409 })),
+    null,
+  )
+
+  // 其他结构化 params（如 section_no、page_no、asset_id、binding_count）完整透传并传给 i18n
+  const planErr = await parseApiErrorResponse(
+    new Response(
+      JSON.stringify({
+        detail: {
+          code: 'visual.prop_in_use',
+          message: '道具被占用',
+          params: { asset_count: 3, task_count: 1, asset_id: 99, section_no: 2, page_no: 5 },
+        },
+      }),
+      { status: 409 },
+    ),
+  )
+  assert.deepEqual(extractApiErrorParams(planErr), {
+    asset_count: 3,
+    task_count: 1,
+    asset_id: 99,
+    section_no: 2,
+    page_no: 5,
+  })
+  let receivedParams = null
+  const msg = apiErrorMessage(
+    planErr,
+    (key, params) => {
+      receivedParams = params
+      return key === 'backendErrors.visual.prop_in_use' ? 'translated prop_in_use' : key
+    },
+    'fallback',
+  )
+  assert.equal(msg, 'translated prop_in_use')
+  assert.deepEqual(receivedParams, planErr.params)
+})
+
+test('基础设计系统合规：theme-color、WCAG 对比度 Token、element-overrides 零硬编码色与精准 reduced-motion', () => {
+  const indexHtml = fs.readFileSync(path.resolve(SRC_ROOT, '../index.html'), 'utf8')
+  const tokensCss = fs.readFileSync(path.join(SRC_ROOT, 'assets/styles/tokens.css'), 'utf8')
+  const overridesCss = fs.readFileSync(path.join(SRC_ROOT, 'assets/styles/element-overrides.css'), 'utf8')
+  const surfacesCss = fs.readFileSync(path.join(SRC_ROOT, 'assets/styles/surfaces.css'), 'utf8')
+
+  assert.match(indexHtml, /<meta\s+name="theme-color"\s+content="#F7F9FC"/i)
+
+  // tokens.css 达标对比度
+  assert.match(tokensCss, /--c-ink-muted:\s*#526075/)
+  assert.match(tokensCss, /--c-ink-inverse:\s*#ffffff/)
+  assert.match(tokensCss, /--c-accent:\s*#1565f0/)
+  assert.match(tokensCss, /--c-job-failed-fg:\s*#c81e1e/)
+
+  // element-overrides.css 全部引用 tokens.css 变量，无裸 hex / rgba，映射 light-5，textarea 使用 :focus-visible
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(overridesCss), false, 'element-overrides.css must not hardcode hex colors')
+  assert.equal(/rgba?\(/.test(overridesCss), false, 'element-overrides.css must not hardcode rgb/rgba colors')
+  assert.match(overridesCss, /--el-color-success-light-5:\s*var\(--c-job-succeeded-border\)/)
+  assert.match(overridesCss, /--el-color-warning-light-5:\s*var\(--c-job-suspended-border\)/)
+  assert.match(overridesCss, /--el-color-danger-light-5:\s*var\(--c-job-failed-border\)/)
+  assert.match(overridesCss, /\.el-textarea__inner:focus-visible/)
+  assert.doesNotMatch(overridesCss, /\.el-textarea__inner:focus(?!-visible)\b/)
+
+  // surfaces.css 吸顶滚动留白、标题 balance、transform skip-link 与精准 reduced-motion
+  assert.match(surfacesCss, /scroll-padding-top:\s*calc\(var\(--topbar-height\) \+ 60px\)/)
+  assert.match(surfacesCss, /text-wrap:\s*balance/)
+  assert.match(surfacesCss, /\.skip-link[\s\S]*transform:\s*translateY\(/)
+  assert.doesNotMatch(surfacesCss, /transition:\s*top\b/)
+  assert.doesNotMatch(surfacesCss, /transition-duration:\s*0\.01ms/)
+  assert.doesNotMatch(surfacesCss, /animation-duration:\s*0\.01ms/)
+  assert.match(surfacesCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/)
 })

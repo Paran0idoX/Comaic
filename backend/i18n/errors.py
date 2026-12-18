@@ -33,7 +33,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
     "zh": {
         "settings.prompt_empty": "任务系统提示词不能为空。",
         "settings.prompt_model_invalid": "请选择当前 API 配置中的有效模型。",
-        "image_spec.prompt_language_failed": "提示词语言转换失败，请重试准备。",
         "visual.configuration_apply_target_invalid": "当前应用目标与设定不匹配，请重新打开编辑器。",
         "visual.configuration_binding_changed": "该角色或场景的当前版本已变化，请重新打开编辑器后再应用。",
         "image_generation.page_scope_invalid": "请选择当前脚本任务中的有效页面。",
@@ -137,7 +136,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.runtime_not_ready": "ViStoryBench 依赖、权重或 CUDA 尚未就绪。",
         "consistency.threshold_invalid": "一致性评测参考值不合法。",
         "consistency.batch_not_found": "图片生成批次不存在。",
-        "consistency.batch_legacy": "旧版生成记录没有可靠候选关系，请另建图片批次后评测。",
         "consistency.batch_not_complete": "图片生成批次尚未完成。",
         "consistency.script_pages_incomplete": "脚本任务页面不完整。",
         "consistency.no_complete_track": "当前批次没有覆盖全部页面的完整候选轨道。",
@@ -167,7 +165,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
     "en": {
         "settings.prompt_empty": "Task system prompts cannot be empty.",
         "settings.prompt_model_invalid": "Select a model in the current API configuration.",
-        "image_spec.prompt_language_failed": "Prompt language conversion failed. Retry preparation.",
         "visual.configuration_apply_target_invalid": "The application target does not match these settings. Reopen the editor.",
         "visual.configuration_binding_changed": "The current version for this character or scene has changed. Reopen the editor before applying.",
         "image_generation.page_scope_invalid": "Select valid pages from the current script task.",
@@ -271,7 +268,6 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
         "consistency.runtime_not_ready": "ViStoryBench dependencies, weights, or CUDA are not ready.",
         "consistency.threshold_invalid": "The consistency evaluation benchmarks are invalid.",
         "consistency.batch_not_found": "The image generation batch was not found.",
-        "consistency.batch_legacy": "The legacy generation record has no reliable candidate identity. Generate a new batch for evaluation.",
         "consistency.batch_not_complete": "The image generation batch is not complete.",
         "consistency.script_pages_incomplete": "The script task page range is incomplete.",
         "consistency.no_complete_track": "No candidate track covers every page.",
@@ -302,14 +298,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
 
 
 _REFERENCE_ERROR_MESSAGES = {
-    "reference.profile_model_missing": ("请先在设置中配置可用的语言模型及 API Key，再准备视觉摘要。", "Configure a valid language model and API key in Settings before preparing a visual summary."),
-    "reference.profile_extraction_failed": ("视觉摘要提炼失败，已保留原预览，请重试。", "Visual extraction failed. Your previous preview is preserved; retry preparation."),
-    "reference.profile_empty": ("当前用途没有可用的视觉事实，请检查设定和摘要。", "No visual facts are available for this view. Check the source and visual summary."),
-    "reference.profile_stale": ("视觉摘要或来源已变化，请重新准备后提交。", "The visual summary or its source changed. Prepare the preview again."),
-    "reference.profile_conflict": ("视觉摘要已被其它操作更新，请重新准备。", "The visual summary was updated by another operation. Prepare it again."),
-    "reference.profile_invalid": ("视觉摘要无效，请保留来源依据、英文描述和适用视角。", "Invalid visual summary. Keep source evidence, English descriptions and valid views."),
-    "reference.profile_not_found": ("视觉摘要不存在，请重新准备。", "Visual summary not found. Prepare it again."),
-    "reference.profile_rebuilt": ("来源或提炼格式已变化，视觉摘要已重新提炼。", "The source or extraction format changed; the visual summary was rebuilt."),
+    "reference.profile_model_missing": ("请先在设置中配置可用的语言模型及 API Key，再生成参考图提示词。", "Configure a valid language model and API key in Settings before generating reference prompts."),
+    "reference.profile_extraction_failed": ("参考图提示词生成失败，已保留原预览，请重试。", "Reference prompt generation failed. Your previous preview is preserved; retry preparation."),
+    "reference.profile_stale": ("参考图来源设定已变化，请重新生成提示词后再提交。", "The reference source settings changed. Regenerate the prompt preview before submitting."),
+    "reference.profile_rebuilt": ("来源设定或格式已变化，参考图提示词已重新生成。", "The source settings or format changed; reference prompts were regenerated."),
     "reference.batch_invalid": ("请选择 1–100 个参考图任务，人物的不同造型分别计数。", "Select between 1 and 100 reference tasks. Each character outfit counts separately."),
     "reference.batch_duplicate": ("同一对象、造型和用途不能在批量任务中重复选择；脸部参考由人物共用。", "A subject, outfit and purpose can only be selected once per batch; face references are shared by the character."),
     "reference.project_not_found": ("当前项目不存在。", "The project was not found."),
@@ -365,6 +357,41 @@ for _code, (_zh_message, _en_message) in _JEV_MESSAGES.items():
     ERROR_MESSAGES["zh"][_code] = _zh_message
     ERROR_MESSAGES["en"][_code] = _en_message
 
+_WORKFLOW_REFACTOR_MESSAGES = {
+    "outline.empty": ("大纲内容不能为空。", "Outline content cannot be empty."),
+    "outline.not_confirmed": ("请先确认大纲版本。", "Confirm the outline version first."),
+    "outline.character_not_found": ("角色基准设定不存在。", "Project character baseline not found."),
+    "outline.character_invalid": ("角色标识与名称不能为空且长度需合法。", "Character key and name must be non-empty and valid."),
+    "outline.character_key_exists": ("角色标识已存在，请更换其他标识。", "Character key already exists."),
+    "outline.character_key_duplicate": ("提交的角色列表中存在重复标识。", "Duplicate character keys found in request."),
+    "outline.character_in_use": ("该角色已被剧本分段引用，无法删除；可改为归档。", "This character is referenced by script sections and cannot be deleted; archive it instead."),
+    "outline.extraction_not_found": ("未找到对应的角色提取草案。", "Character extraction proposal not found."),
+    "outline.extraction_state_invalid": ("该角色提取草案已处理，不能重复确认或丢弃。", "This character extraction proposal has already been resolved."),
+    "script.not_found": ("剧本不存在。", "Comic script not found."),
+    "script.plan_empty": ("请先生成或填写分段规划。", "Generate or create a section plan first."),
+    "script.plan_invalid": ("分段规划内容不合法或不完整。", "The section plan is invalid or incomplete."),
+    "script.plan_not_confirmed": ("请先确认分段规划，再继续后续步骤。", "Confirm the section plan before proceeding."),
+    "script.plan_page_range_invalid": ("分段页码必须从 1 到总页数连续覆盖且不能重叠。", "Section page ranges must continuously cover pages 1 to total_pages without overlap."),
+    "script.plan_beat_required": ("每一页的分段规划都需要填写核心情节点。", "Every planned page requires a core beat."),
+    "script.total_pages_change_via_plan": ("已有分段规划时，请在分段规划编辑器中调整总页数。", "Adjust total pages in the section plan editor once a plan exists."),
+    "script.pages_not_ready": ("当前剧本还没有已写完的页面脚本。", "This script has no written page scripts yet."),
+    "visual.owner_invalid": ("目标归属无效或不属于当前项目。", "Target owner is invalid or does not belong to this project."),
+    "visual.scene_not_found": ("固定场景不存在。", "Project scene not found."),
+    "visual.scene_invalid": ("场景名称和标识不能为空且长度需合法。", "Scene name and key must be non-empty and valid."),
+    "visual.scene_key_exists": ("该场景标识已存在，请更换其他标识。", "Scene key already exists."),
+    "visual.scene_in_use": ("该场景已被剧本分段或页面引用，无法删除；可改为归档。", "This scene is referenced by script sections or pages and cannot be deleted; archive it instead."),
+    "visual.prop_not_found": ("物品条目不存在。", "Project prop not found."),
+    "visual.prop_invalid": ("物品名称和标识不能为空且长度需合法。", "Prop name and key must be non-empty and valid."),
+    "visual.prop_key_exists": ("该物品标识已存在，请更换其他标识。", "Prop key already exists."),
+    "visual.prop_in_use": ("该物品已有参考素材或生成任务引用，无法删除；可改为归档。", "This prop is referenced by reference assets or generation tasks and cannot be deleted; archive it instead."),
+    "image_spec.prompt_invalid": ("正向提示词不能为空。", "Positive prompt cannot be empty."),
+    "image_spec.asset_invalid": ("所选参考图必须属于当前项目且已确认。", "Selected reference assets must belong to this project and be approved."),
+    "image_spec.no_compiled_version": ("当前页面没有可恢复的自动编译规格。", "No compiled ImageSpec version is available to restore."),
+}
+for _code, (_zh_message, _en_message) in _WORKFLOW_REFACTOR_MESSAGES.items():
+    ERROR_MESSAGES["zh"][_code] = _zh_message
+    ERROR_MESSAGES["en"][_code] = _en_message
+
 
 @dataclass(slots=True)
 class AppError(Exception):
@@ -402,13 +429,15 @@ def translate(message_key: str, locale: str, params: dict[str, Any] | None = Non
 
 
 def error_payload(error: AppError, locale: str) -> dict[str, Any]:
-    """生成统一错误响应；开发模式可附带 debug_message 方便定位。"""
+    """生成统一错误响应；附带结构化参数，开发模式可附带 debug_message 方便定位。"""
 
     message_key = error.message_key or error.code
     payload: dict[str, Any] = {
         "code": error.code,
         "message": translate(message_key, locale, error.params),
     }
+    if error.params:
+        payload["params"] = dict(error.params)
     if get_settings().comaic_debug_errors and error.debug_message:
         payload["debug_message"] = _redact_sensitive_text(error.debug_message)
     return payload
@@ -589,6 +618,8 @@ def code_from_message(message: str) -> tuple[str, int]:
         return "llm.default_model_invalid", 400
     if "cannot delete the last llmconfig" in lowered:
         return "llm.last_config_delete_forbidden", 400
+    if "stored datetime value must include timezone info" in lowered:
+        return DEFAULT_ERROR_CODE, 500
     if "cannot be empty" in lowered:
         return "common.required_text", 400
     if "not found" in lowered:

@@ -67,13 +67,11 @@ class SystemPromptKey(str, Enum):
     OUTLINE_CONVERSATION = "outline_conversation"
     OUTLINE_UPDATE = "outline_update"
     OUTLINE_CHARACTER = "outline_character"
-    OUTLINE_SNAPSHOT = "outline_snapshot"
     SCRIPT_PLANNING = "script_planning"
     SCRIPT_WRITER = "script_writer"
     SCRIPT_SUPERVISOR = "script_supervisor"
-    REFERENCE_VISUAL_EXTRACTION = "reference_visual_extraction"
+    REFERENCE_PROMPT = "reference_prompt"
     SHOT_PLANNER = "shot_planner"
-    SHOT_LANGUAGE = "shot_language"
 
 
 class ImageSpecStaleReason(str, Enum):
@@ -96,10 +94,49 @@ class OutlineEntityKind(str, Enum):
     CONCEPT = "concept"
 
 
-class ComicPageStatus(str, Enum):
-    """漫画页面在 MVP 流程中的处理状态。"""
+class EntitySource(str, Enum):
+    """大纲版本、项目角色和场景的来源标记。"""
 
+    AI = "ai"
+    MANUAL = "manual"
+
+
+class EntityLifecycleStatus(str, Enum):
+    """项目级角色基准等长期实体的启用状态。"""
+
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+
+
+class CharacterExtractionProposalStatus(str, Enum):
+    """从大纲提取角色后的待审草案状态。"""
+
+    PENDING = "pending"
+    APPLIED = "applied"
+    DISCARDED = "discarded"
+
+
+class ScriptPlanStatus(str, Enum):
+    """剧本分段规划的编辑与确认状态。"""
+
+    EMPTY = "empty"
     DRAFT = "draft"
+    CONFIRMED = "confirmed"
+
+
+class ScriptSectionWritingStatus(str, Enum):
+    """分段页面脚本的写作状态。"""
+
+    PENDING = "pending"
+    WRITING = "writing"
+    FAILED = "failed"
+    COMPLETED = "completed"
+
+
+class ComicPageStatus(str, Enum):
+    """漫画页面在主链路中的推进状态。"""
+
+    PLANNED = "planned"
     SCRIPT_READY = "script_ready"
     SPEC_READY = "spec_ready"
     IMAGE_READY = "image_ready"
@@ -107,7 +144,7 @@ class ComicPageStatus(str, Enum):
 
 
 class PageScriptReviewStatus(str, Enum):
-    """分页脚本在脚本生成阶段的逐页审查状态。"""
+    """分页脚本的逐页审查状态。"""
 
     UNREVIEWED = "unreviewed"
     REVIEWING = "reviewing"
@@ -116,22 +153,21 @@ class PageScriptReviewStatus(str, Enum):
 
 
 class PageScriptSource(str, Enum):
-    """分页脚本来源：区分自动写作与人工编辑，防止继续生成覆盖人工修改。"""
+    """分页脚本来源：区分自动写作与人工编辑，防止续跑覆盖人工修改。"""
 
     GENERATED = "generated"
     MANUAL = "manual"
 
 
-class ScriptSectionStatus(str, Enum):
-    """分页脚本分段生成状态。"""
+class ImageSpecSource(str, Enum):
+    """单页 ImageSpec 来源：区分自动编译与人工微调。"""
 
-    GENERATING = "generating"
-    FAILED = "failed"
-    COMPLETED = "completed"
+    COMPILED = "compiled"
+    MANUAL = "manual"
 
 
 class GenerationTaskStatus(str, Enum):
-    """ComfyUI 出图任务的生命周期状态。"""
+    """出图任务的生命周期状态。"""
 
     PENDING = "pending"
     RUNNING = "running"
@@ -143,7 +179,6 @@ class GenerationTaskStatus(str, Enum):
 class GenerationTaskKind(str, Enum):
     """图片生成任务在批次中的层级。"""
 
-    LEGACY = "legacy"
     BATCH = "batch"
     PAGE = "page"
 
@@ -174,23 +209,6 @@ class ConsistencyTrackStatus(str, Enum):
     PASSED = "passed"
     FAILED = "failed"
     ERROR = "error"
-
-
-class ScriptGenerationTaskStatus(str, Enum):
-    """分页脚本生成任务的生命周期状态。"""
-
-    PENDING = "pending"
-    RUNNING = "running"
-    SUSPENDED = "suspended"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-
-
-class ScriptGenerationMode(str, Enum):
-    """分页脚本生成模式。"""
-
-    SINGLE = "single"
-    BATCH = "batch"
 
 
 class SessionPurpose(str, Enum):
@@ -259,33 +277,22 @@ class WorkflowCapability(str, Enum):
 
 
 class VisualEntityType(str, Enum):
-    """视觉资产归属的业务实体类型。"""
+    """参考原图归属的三大固定业务实体类型。"""
 
     CHARACTER = "character"
-    OUTFIT = "outfit"
     SCENE = "scene"
     PROP = "prop"
-    CONTROL = "control"
 
 
 class VisualAssetRole(str, Enum):
-    """视觉资产在生图条件中的固定用途。"""
+    """参考原图在生图条件中的固定用途。"""
 
     IDENTITY_FACE = "identity_face"
     IDENTITY_FULL_BODY = "identity_full_body"
     IDENTITY_SIDE = "identity_side"
     IDENTITY_BACK = "identity_back"
-    OUTFIT_FRONT = "outfit_front"
-    OUTFIT_BACK = "outfit_back"
-    OUTFIT_DETAIL = "outfit_detail"
     SCENE_MASTER = "scene_master"
     PROP_REFERENCE = "prop_reference"
-    POSE = "pose"
-    DEPTH = "depth"
-    CANNY = "canny"
-    LINEART = "lineart"
-    SEGMENTATION = "segmentation"
-    MASK = "mask"
 
 
 class ReferenceSourceMode(str, Enum):
@@ -341,27 +348,19 @@ class ReferencePurpose(str, Enum):
 
 
 class VisualAssetSource(str, Enum):
-    """视觉资产的来源。"""
+    """独立参考原图的来源。"""
 
     UPLOAD = "upload"
     GENERATED_IMAGE = "generated_image"
-    RENDERER_LOCATOR = "renderer_locator"
-
-
-class VisualAssetStorageKind(str, Enum):
-    """视觉资产的存储方式。"""
-
-    LOCAL_FILE = "local_file"
-    RENDERER_LOCATOR = "renderer_locator"
 
 
 class ApprovalStatus(str, Enum):
-    """需要人工确认的视觉配置通用状态。"""
+    """需要人工确认的视觉资产与造型/场景通用状态。"""
 
     DRAFT = "draft"
     APPROVED = "approved"
     ARCHIVED = "archived"
-    # 仅用于设定草稿的内部删除标记，保留原图归属和自动派生去重依据。
+    # 仅用于自动派生草稿的内部删除标记，保留去重依据。
     DELETED = "deleted"
 
 
@@ -407,63 +406,18 @@ class LLMProvider(str, Enum):
     XAI = "xai"
 
 
-class ReferenceProfileKind(str, Enum):
-    """参考图视觉摘要的独立来源，版本不能重新定义人物身份。"""
-
-    CHARACTER = "character"
-    OUTFIT = "outfit"
-    SCENE_SUBJECT = "scene_subject"
-    SCENE_VERSION = "scene_version"
-    PROP_SUBJECT = "prop_subject"
-
-
-class ReferenceProfileView(str, Enum):
-    """视觉摘要仅使用当前可生成用途，不向模型暴露历史资产用途。"""
-
-    IDENTITY_FACE = "identity_face"
-    IDENTITY_FULL_BODY = "identity_full_body"
-    IDENTITY_SIDE = "identity_side"
-    IDENTITY_BACK = "identity_back"
-    SCENE_MASTER = "scene_master"
-    PROP_REFERENCE = "prop_reference"
-
-
-class ReferenceFactKind(str, Enum):
-    """视觉事实的语义，用于服装覆盖及视角投影。"""
-
-    IDENTITY = "identity"
-    FACE = "face"
-    HEAD = "head"
-    BODY = "body"
-    CLOTHING = "clothing"
-    WEARABLE = "wearable"
-    COLOR = "color"
-    ENVIRONMENT = "environment"
-    LAYOUT = "layout"
-    MATERIAL = "material"
-    LIGHTING = "lighting"
-    OBJECT_STATE = "object_state"
-    SHAPE = "shape"
-
-
-class ReferenceFactPolarity(str, Enum):
-    """正向视觉事实和负向排除项必须分开。"""
-
-    REQUIRED = "required"
-    FORBIDDEN = "forbidden"
-
-
 class JobKind(str, Enum):
     """统一后台任务框架支持的业务任务类型。"""
 
-    SCRIPT_GENERATION = "script_generation"
+    CHARACTER_EXTRACTION = "character_extraction"
+    SCRIPT_PLANNING = "script_planning"
+    SCRIPT_WRITING = "script_writing"
     SCRIPT_REVIEW = "script_review"
     IMAGE_SPEC_COMPILE = "image_spec_compile"
     IMAGE_GENERATION = "image_generation"
     REFERENCE_GENERATION = "reference_generation"
     REFERENCE_PROMPT_BATCH = "reference_prompt_batch"
     CONSISTENCY_EVALUATION = "consistency_evaluation"
-    OUTLINE_SNAPSHOT = "outline_snapshot"
 
 
 class JobLane(str, Enum):
@@ -487,13 +441,12 @@ class JobStatus(str, Enum):
 class JobTargetType(str, Enum):
     """后台 Job 绑定的业务目标表标识。"""
 
-    SCRIPT_GENERATION_TASK = "script_generation_task"
+    COMIC_PROJECT = "comic_project"
+    COMIC_SCRIPT = "comic_script"
     IMAGE_SPEC_COMPILATION = "image_spec_compilation"
     GENERATION_TASK = "generation_task"
     REFERENCE_GENERATION_TASK = "reference_generation_task"
-    COMIC_PROJECT = "comic_project"
     CONSISTENCY_EVALUATION_TASK = "consistency_evaluation_task"
-    CONVERSATION_SESSION = "conversation_session"
 
 
 ACTIVE_JOB_STATUSES = frozenset({JobStatus.QUEUED, JobStatus.RUNNING})

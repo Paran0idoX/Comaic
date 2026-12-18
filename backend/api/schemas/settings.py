@@ -49,7 +49,6 @@ class ScriptTrialCheck(BaseModel):
     revision_suggestions: list[str] = Field(default_factory=list)
     choice: ScriptReviewDecision | None = None
     probabilities: dict[str, float] | None = None
-    passed: bool | None = None
     reason: str | None = None
     status: ScriptReviewStageStatus | None = None
     reason_code: str | None = None

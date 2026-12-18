@@ -27,7 +27,7 @@ from backend.services.references.generation_service import (
     REFERENCE_PROMPT_BATCH_CONCURRENCY,
     ReferenceGenerationService,
 )
-from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.services.references.profiles import ReferencePromptCacheService
 
 
 def _default_service_factory(session: Session) -> ReferenceGenerationService:
@@ -38,9 +38,13 @@ def _owner_lock_key(item: ReferencePromptPreviewRequest) -> tuple[str, int | Non
     """同人物多造型共享身份摘要，必须按主体串行；不同主体共享并发配额。"""
 
     owner_id = (
-        item.entity_id
+        item.character_id
         if item.entity_type == VisualEntityType.CHARACTER
-        else (item.reference_subject_id or item.entity_id)
+        else (
+            item.scene_id
+            if item.entity_type == VisualEntityType.SCENE
+            else item.prop_id
+        )
     )
     return (item.entity_type.value, owner_id)
 
@@ -121,14 +125,8 @@ class ReferencePromptBatchHandler:
 
         ctx.raise_if_cancelled()
         plan = planned["plan"]
-        extraction = await _await_cancellable(
-            ReferenceVisualProfileService.extract_profiles(
-                plan["missing"],
-                plan["cached"],
-                llm_config=plan["llm_config"],
-                system_prompt=plan.get("system_prompt"),
-                output_language=plan.get("output_language"),
-            ),
+        generated_prompts = await _await_cancellable(
+            ReferencePromptCacheService.generate_prompts(plan),
             ctx.cancel_token,
             ctx.job_id,
         )
@@ -137,14 +135,13 @@ class ReferencePromptBatchHandler:
         finalize_kwargs = {
             key: value
             for key, value in payload_kwargs.items()
-            if key != "refresh_visual_profiles"
+            if key != "refresh_prompts"
         }
         return await ctx.db_if_lease_active(
             lambda session: self._service_factory(session).finalize_reference_prompt_preview(
                 project_id=project_id,
-                identities=planned["identities"],
                 plan=plan,
-                extraction=extraction,
+                generated_prompts=generated_prompts,
                 **finalize_kwargs,
             )
         )

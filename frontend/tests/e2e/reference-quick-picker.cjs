@@ -39,11 +39,14 @@ async function request(route, data, method = 'POST') {
   assert.ok(response.ok, `${method} ${route}: ${response.status}`)
   return response.json()
 }
-async function createTask(category, ownerId, count = 4, scope = null, roles, outfitId = 601) {
+async function createTask(category, ownerId, count = 4, roles, outfitId = 601) {
   roles ||= category === 'character' ? ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'] : [category === 'scene' ? 'scene_master' : 'prop_reference']
   const submission = await request('/api/references/projects/1/generation-tasks', {
-    entity_type: category, entity_id: category === 'character' ? ownerId : scope,
-    reference_subject_id: category === 'character' ? null : ownerId, outfit_variant_id: category === 'character' ? outfitId : null,
+    entity_type: category,
+    character_id: category === 'character' ? ownerId : null,
+    scene_id: category === 'scene' ? ownerId : null,
+    prop_id: category === 'prop' ? ownerId : null,
+    outfit_variant_id: category === 'character' ? outfitId : null,
     tool_preset_id: 1, roles, candidate_count: count,
     prompts: Object.fromEntries(roles.map(role => [role, { positive: 'Offline fixture', negative: '' }])),
   })
@@ -97,15 +100,14 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   start(process.execPath, [path.join(root, 'frontend/node_modules/vite/bin/vite.js'), 'preview', '--config', path.join(__dirname, 'vite.config.mjs')], 'frontend')
   await Promise.all([waitFor(`${api}/api/projects`), waitFor(base)])
   const secondOutfit = await request('/api/visual-settings/projects/1/outfits', {
-    outline_character_id: 11, key: 'rain-outfit', name: '雨天外套', garment_components: ['绿色雨衣'],
-    layer_order: [], colors: ['绿色'], materials: [], patterns: [], accessories: ['雨伞'], trigger_tokens: [], negative_constraints: '',
+    character_id: 11, key: 'rain-outfit', name: '雨天外套', garment_components: ['绿色雨衣'],
+    layer_order: [], colors: ['绿色'], materials: [], patterns: [], accessories: ['雨伞'], trigger_tokens: [],
   })
   const scenes = []
   for (let i = 0; i < 40; i++) {
-    scenes.push(await request('/api/references/projects/1/subjects', { entity_type: 'scene', name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, description: '离线测试场景', negative_constraints: '' }))
+    scenes.push(await request('/api/visual-settings/projects/1/scenes', { name: `${String(i + 1).padStart(2, '0')} · ${i === 2 ? '超长场景名称用于测试搜索和窄屏展示'.repeat(4) : '验收场景'}`, environment_details: '离线测试场景' }))
   }
   const old = await createTask('scene', 51, 1), latest = await createTask('scene', 51)
-  const version = await createTask('scene', 51, 2, 501)
   let longHistory
   for (const scene of scenes.slice(1)) {
     if (scene === scenes[2]) longHistory = await createTask('scene', scene.id, 1)
@@ -116,12 +118,12 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   await createTask('prop', 52, 2)
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Z1kAAAAASUVORK5CYII=', 'base64')
   const upload = new FormData()
-  for (const [key, value] of Object.entries({ entity_type: 'scene', reference_subject_id: '51', role: 'scene_master', approve: 'false' })) upload.set(key, value)
+  for (const [key, value] of Object.entries({ entity_type: 'scene', scene_id: '51', role: 'scene_master', approve: 'false' })) upload.set(key, value)
   upload.set('file', new Blob([png], { type: 'image/png' }), 'quick-picker-fixture.png')
   const uploadResponse = await fetch(`${api}/api/visual-settings/projects/1/assets/upload`, { method: 'POST', body: upload })
   assert.ok(uploadResponse.ok); const draft = await uploadResponse.json()
   // 多张上传草稿让桌面也产生图片滚动，验证头部选择器与底部操作不随图片移动。
-  upload.set('reference_subject_id', String(scenes[2].id))
+  upload.set('scene_id', String(scenes[2].id))
   for (let i = 0; i < 8; i++) {
     const response = await fetch(`${api}/api/visual-settings/projects/1/assets/upload`, { method: 'POST', body: upload })
     assert.ok(response.ok)
@@ -136,10 +138,10 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   page.on('pageerror', error => errors.push(String(error)))
   await page.addInitScript(() => localStorage.setItem('comaic-locale', 'zh'))
   await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort())
-  await page.goto(`${base}/visual-settings?project_id=1&script_task_id=101&tab=references&reference_category=scene&reference_subject_id=51`)
+  await page.goto(`${base}/visual-settings?project_id=1&script_id=101&tab=references&reference_category=scene&scene_id=51`)
   await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
 
-  await check('默认最新候选和上传草稿，无默认选中，支持历史记录及场景版本隔离', async () => {
+  await check('默认最新候选和上传草稿，无默认选中，支持历史记录切换', async () => {
     assert.equal(await cards().count(), 5); assert.equal(await dialog().locator('.quick-image.is-selected').count(), 0)
     assert.equal(await dialog().locator('.quick-approve').count(), 5)
     assert.equal(await confirm(cards().first()).isEnabled(), true)
@@ -147,10 +149,8 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     assert.ok((await dialog().locator('.quick-field').filter({ hasText: '生成记录' }).innerText()).includes(`#${latest.id}`))
     await choose('生成记录', `#${old.id} · 模拟生图工具 · 已完成`)
     assert.equal(await cards().count(), 2)
-    await choose('适用场景', '雾港维修店 · 画面设定 v1 · 待确认')
-    assert.equal(await cards().count(), 2)
-    assert.ok((await dialog().locator('.quick-field').filter({ hasText: '生成记录' }).innerText()).includes(`#${version.id}`))
-    await choose('适用场景', '此场景条目通用'); assert.equal(await cards().count(), 5)
+    await choose('生成记录', `#${latest.id} · 模拟生图工具 · 已完成`)
+    assert.equal(await cards().count(), 5)
   })
   await check('大图预览独立于选中，键盘选图，失败停留并允许成功后重试', async () => {
     await cards().first().getByRole('button', { name: /放大预览/ }).click()
@@ -161,13 +161,13 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     const imageId = latest.candidates[0].roles.scene_master.images[0].id
     await page.route(`**/api/references/images/${imageId}/approve`, route => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ detail: { code: 'reference.input.file_changed', message: 'Offline failure' } }) }))
     await confirm().click(); await ready()
-    assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), '51')
+    assert.equal(new URL(page.url()).searchParams.get('scene_id'), '51')
     assert.equal(await dialog().locator('.quick-image.is-selected').count(), 1)
     await page.unroute(`**/api/references/images/${imageId}/approve`)
-    await confirm().click(); await page.waitForURL(url => url.searchParams.get('reference_subject_id') === String(scenes[0].id)); await ready()
+    await confirm().click(); await page.waitForURL(url => url.searchParams.get('scene_id') === String(scenes[0].id)); await ready()
     assert.equal(await cards().count(), 0); assert.equal(await dialog().locator('.quick-approve').count(), 0)
     await dialog().getByRole('button', { name: '下一个', exact: true }).click(); await ready()
-    assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), String(scenes[1].id))
+    assert.equal(new URL(page.url()).searchParams.get('scene_id'), String(scenes[1].id))
     assert.equal(await dialog().getByText('已确认', { exact: true }).count(), 2)
   })
   await check('40 个场景搜索、长名称、桌面与窄屏，图片独立滚动且操作始终可见', async () => {
@@ -211,7 +211,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     assert.equal(await confirm(faceCard(secondFaceId)).isEnabled(), true)
     await dialog().getByText('道具', { exact: true }).click(); await ready()
     await confirm(cards().first()).click(); await ready()
-    assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), '52')
+    assert.equal(new URL(page.url()).searchParams.get('prop_id'), '52')
     await dialog().getByText('已到本类别最后一个对象', { exact: true }).waitFor()
     await dialog().getByRole('button', { name: '关闭', exact: true }).click()
     await page.locator('.reference-quick-dialog').waitFor({ state: 'hidden' })
@@ -268,10 +268,10 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     await choose('参考对象', '雾港维修店 · 已确认 1 张', '雾港')
     await confirm(dialog().locator(`[data-image-key="asset-${draft.id}"]`)).click(); await ready()
     const expected = String(scenes[0].id)
-    assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), expected)
+    assert.equal(new URL(page.url()).searchParams.get('scene_id'), expected)
     await dialog().getByRole('button', { name: '关闭', exact: true }).click()
     await page.reload(); await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
-    assert.equal(new URL(page.url()).searchParams.get('reference_subject_id'), expected)
+    assert.equal(new URL(page.url()).searchParams.get('scene_id'), expected)
     await page.evaluate(() => localStorage.setItem('comaic-locale', 'en'))
     // 后续刷新保留英文设置，覆盖完整的新弹窗文案。
     await page.addInitScript(() => localStorage.setItem('comaic-locale', 'en'))

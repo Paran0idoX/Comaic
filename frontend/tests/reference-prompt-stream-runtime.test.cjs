@@ -149,35 +149,29 @@ test('streamSse 在 HTTP 错误与非法 JSON 载荷下抛出带状态码的 Api
   }
 })
 
-test('streamOutlineChat 通过统一 api/sse.ts 消费 token、snapshot_job、done 与 error', async () => {
+test('streamOutlineChat 通过统一 api/sse.ts 消费 token、outline_saved、done 与 error', async () => {
   const original = global.fetch
   const tokens = []
-  const snapshotJobs = []
+  const savedOutlines = []
   const doneEvents = []
   const errors = []
-  const mockJob = {
-    id: 701,
-    kind: 'outline_snapshot',
-    lane: 'llm',
+  const savedOutline = {
+    version_id: 42,
     project_id: 1,
-    target_type: 'conversation_session',
-    target_id: 3,
-    status: 'queued',
-    cancel_requested: false,
-    error_code: null,
-    error_params: {},
-    attempt: 0,
-    started_at: null,
-    finished_at: null,
+    version_no: 2,
+    outline: '# 更新后的故事',
+    source: 'ai',
+    status: 'active',
     created_at: '2026-12-12T00:00:00Z',
     updated_at: '2026-12-12T00:00:00Z',
+    confirmed_at: null,
   }
   const streamText =
     ': ping\r\n\r\n' +
     frame('token', { text: '第1段' }) +
     frame('token', { text: '第2段' }) +
-    frame('snapshot_job', { job: mockJob }) +
-    frame('done', { thread_id: 'thread-1', snapshot_job: mockJob })
+    frame('outline_saved', { outline: savedOutline }) +
+    frame('done', { thread_id: 'thread-1', outline: savedOutline })
 
   global.fetch = async () => responseStream(streamText)
   try {
@@ -185,16 +179,16 @@ test('streamOutlineChat 通过统一 api/sse.ts 消费 token、snapshot_job、do
       threadId: 'thread-1',
       message: '更新大纲',
       onToken: (text) => tokens.push(text),
-      onSnapshotJob: (job) => snapshotJobs.push(job),
-      onDone: (tid, job) => doneEvents.push({ tid, job }),
+      onOutlineSaved: (outline) => savedOutlines.push(outline),
+      onDone: (tid, outline) => doneEvents.push({ tid, outline }),
       onError: (err) => errors.push(err),
     })
     assert.deepEqual(tokens, ['第1段', '第2段'])
-    assert.equal(snapshotJobs.length, 1)
-    assert.equal(snapshotJobs[0].id, 701)
+    assert.equal(savedOutlines.length, 1)
+    assert.equal(savedOutlines[0].version_id, 42)
     assert.equal(doneEvents.length, 1)
     assert.equal(doneEvents[0].tid, 'thread-1')
-    assert.equal(doneEvents[0].job.id, 701)
+    assert.equal(doneEvents[0].outline.version_id, 42)
     assert.equal(errors.length, 0)
 
     global.fetch = async () =>
@@ -217,8 +211,8 @@ test('submitReferencePromptBatch 一次 POST 返回 202 { job }，并在冲突�
   const original = global.fetch
   const calls = []
   const items = [
-    { entity_type: 'character', entity_id: 1, roles: ['identity_face'], tool_preset_id: 1 },
-    { entity_type: 'prop', reference_subject_id: 2, roles: ['prop_reference'], tool_preset_id: 1 },
+    { entity_type: 'character', character_id: 1, roles: ['identity_face'], tool_preset_id: 1 },
+    { entity_type: 'prop', prop_id: 2, roles: ['prop_reference'], tool_preset_id: 1 },
   ]
   const jobPayload = {
     id: 801,

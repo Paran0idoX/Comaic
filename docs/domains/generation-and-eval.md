@@ -4,11 +4,11 @@
 
 ## 1. 生图工具与 Provider 抽象
 
-核心文件：`backend/services/image_generation_service.py`、`backend/jobs/handlers/image_generation.py`、`renderer_backends.py`、`workflow_compiler.py`、`reference_inputs.py`、`backend/tools/comfyui_client.py`。
+核心文件：`backend/services/image_generation_service.py`、`backend/services/negative_prompt_resolver.py`、`backend/jobs/handlers/image_generation.py`、`renderer_backends.py`、`workflow_compiler.py`、`reference_inputs.py`、`backend/tools/comfyui_client.py`。
 
 - **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui`、`openai_images_compatible` 与 `gemini_generate_content`，**不得用具体图片模型定义项目级能力**。
-- **统一配置入口**：生图工具（`image_generation_tool_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具。
-- **Prompt 类型对齐**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），出图时只读取页面下同类型且未过期的最新 `ImageSpec`。
+- **统一配置入口**：生图工具（`image_generation_tool_preset`）与全局统一负向词预设（`image_prompt_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具与预设。
+- **Prompt 类型对齐与统一负向词注入**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），漫画出图时只读取页面下同类型且未过期的最新正向 `ImageSpec`；提交生图时统一调用 `resolve_unified_negative_prompt()` 按工具 `prompt_type` 从全局负向词预设解析负向词，并允许请求级 `negative_prompt` 临时覆盖或清空（仅对本次任务生效并冻结进 `input_snapshot`，不修改全局预设）。
 - **ComfyUI 约束**：
   - 通过受限 binding 注入 `prompt.positive`（必填）、可选 `prompt.negative`、`render.seed` 与参考图条件；**禁止猜测节点，禁止任意表达式求值**。
   - 底模、LoRA、采样器、调度器保留在 workflow JSON 内，不进入 ImageSpec、项目配置或运行 manifest。
@@ -25,21 +25,20 @@
 
 - **能力声明（`capabilities.reference_images`）**：
   - 声明最大参考图容量、Prompt 编号格式（如 `image N` / `Picture N` / `[N]`）、传输方式与画布需求。
-  - ComfyUI 使用有序 `reference_slots`，每槽独立 loader，并显式声明空槽时需断开的消费输入。
+  - ComfyUI 仅通过有序 `reference_slots` 绑定参考图，每槽独立 loader，并显式声明空槽时需断开的消费输入。
 - **传输清单冻结（`reference_inputs`）**：
   - 由按页 `reference_plan` 结合工具容量、对象可读性与绑定校验生成；容量不足时先保各可见对象主图再保辅助图，省略项记录提示。
   - Prompt 中编号与实际传输清单顺序严格一致，不得递归上传所有身份资产，也不得把已省略图片描述为已传入。
   - 独立参考图任务中人工显式选择的输入必须完整放入并全部传入。
 - **零提前上传与批次冻结**：
   - 任何对象缺失/SHA256 变化、缺少/过期 ImageSpec、无效 workflow binding 或传输配置，必须在**任何图片上传和生成请求提交前拦截**；提交上传时使用 `read_verified_object_bytes()` 单次读取并核对 SHA256，避免 TOCTOU。
-  - 新批次通过 `input_snapshot`（`JSONType`）冻结本次请求范围的页 ID、ImageSpec、实际参考顺序、编号 Prompt、工具参数与 seed。
-  - 暂停续跑直接读取冻结快照，不受后续参考库、工具参数或编译器改动影响；续跑仍校验对象可读且 SHA256 未变。API Key 只从当前本地工具读取，**严禁写入快照**。
-  - 历史无快照批次按旧入口兼容，但真实传图顺序须标记为未知，不能伪装成已冻结批次。
+  - 新批次通过 `input_snapshot`（`JSONType`）冻结本次请求范围的页 ID、ImageSpec（含本次注入的负向词）、实际参考顺序、编号 Prompt、工具参数与 seed。
+  - 暂停续跑直接读取冻结快照，不受后续参考库、负向词预设、工具参数或编译器改动影响；续跑仍校验对象可读且 SHA256 未变，且统一要求批次具备冻结 `input_snapshot`。API Key 只从当前本地工具读取，**严禁写入快照**。
 
 ## 3. 后台执行、出图提交、候选保留与暂停约定
 
 - **后台 Job 编排（`render` 通道）**：
-  - `POST /api/image-generation/script-tasks/{id}/generate`、`/script-tasks/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
+  - `POST /api/image-generation/scripts/{id}/generate`、`/scripts/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
   - 所有外部请求提交与等待在无数据库会话状态下执行，全部落库动作经 `ctx.db_if_lease_active` + `run_token` 租约检查在短会话内提交；数据库仅落稳定错误码（`generation_task.error_code` / `generation_run.error_code`），不落原文或本地化报错。
   - 租约过期对账将批次及运行中页子任务置为 `suspended`（`image_generation.runtime_interrupted`）并保留遗留 `generation_run`；下次续跑先向 Provider 探测队列与历史记录，若原请求仍在执行或无法确认状态则返回对应保护错误码（`batch_busy` / `batch_recovery_unavailable` / `batch_recovery_unsupported`）并保持原批次可续跑状态，绝不重复提交。
 - **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一经 `ImageIngestService` 写入 `ObjectStore` 并以 `object_id` 追加保存到 `comic_image`，**绝不自动删除旧候选图**。
@@ -61,5 +60,5 @@
   - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
   - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
 - **选图上下文与采用规则**：
-  - `GET /api/image-generation/script-tasks/{task_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `script_summary`、`script_character_action`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供暗室选图对照。
+  - `GET /api/image-generation/scripts/{script_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `available_prompt_types`（该页跨格式未过期的可用规格类型）、`spec_source`（`compiled` / `manual`）、`script_visual_description`、`script_composition`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供暗室选图与格式诊断对照。
   - 参考值仅作达标标记；环境或评测失败不影响逐页选图；用户可人工采用任意完整套组，低分不阻止采用（前端在调用 `adoptTrack` 覆盖多页终稿前执行二次确认；整套采用仍校验输入未过期，逐页选图不查评测）。

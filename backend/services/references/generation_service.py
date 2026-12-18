@@ -14,10 +14,10 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.models import BackgroundJob
-from backend.jobs.repository import JobRepository
+from backend.jobs.repository import JobRepository, active_job_error_params
 from backend.models.comic import (
     ImageGenerationToolPreset,
-    OutlineCharacter,
+    ProjectCharacter,
     ReferenceGenerationRun,
     ReferenceGenerationTask,
     ReferenceImage,
@@ -25,6 +25,7 @@ from backend.models.comic import (
 from backend.models.enums import (
     AIOutputLanguage,
     ApprovalStatus,
+    EntityLifecycleStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
@@ -32,7 +33,6 @@ from backend.models.enums import (
     JobLane,
     JobTargetType,
     ReferenceImageTransport,
-    ReferenceProfileKind,
     ReferencePurpose,
     ReferenceSourceMode,
     ResolvedOutputLanguage,
@@ -47,6 +47,7 @@ from backend.repositories.reference_generation_repository import (
     ReferenceGenerationRepository,
 )
 from backend.repositories.visual_settings_repository import VisualSettingsRepository
+from backend.services.negative_prompt_resolver import resolve_unified_negative_prompt
 from backend.services.reference_inputs import (
     _PRESET_FIELDS,
     frozen_preset,
@@ -59,12 +60,11 @@ from backend.services.references.catalog import (
     REFERENCE_CATALOG,
     selected_task_roles,
 )
-from backend.services.references.profiles import ReferenceVisualProfileService
+from backend.services.references.profiles import ReferencePromptCacheService
 from backend.utils.output_language import (
     coerce_resolved_output_language,
     resolve_app_output_language,
 )
-from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.services.renderer_backends import backend_for_preset
 from backend.services.visual_settings_service import VisualSettingsService
 from backend.services.workflow_compiler import parse_bindings, parse_capabilities
@@ -87,15 +87,14 @@ class ReferenceGenerationService:
         *,
         comfy_client: ComfyUIClient | None = None,
         store: ObjectStore | None = None,
-        prompt_compiler: ReferencePromptCompiler | None = None,
+        agent_factory=None,
     ) -> None:
         self.repository = repository
         self.comfy_client = comfy_client or ComfyUIClient(
             get_settings().comfyui_base_url
         )
         self.store = store or get_object_store()
-        self.prompt_compiler = prompt_compiler or ReferencePromptCompiler()
-        self.preview_visual_profiles: list[dict] = []
+        self.agent_factory = agent_factory
 
     # ------------------------------------------------------------------
     # Subject & prompt preview
@@ -106,31 +105,40 @@ class ReferenceGenerationService:
         *,
         character_id: int,
         tool_preset_id: int,
-        refresh_visual_profiles: bool = False,
-    ) -> tuple[ImageGenerationToolPreset, dict[str, dict[str, str]]]:
+        refresh_prompts: bool = False,
+        output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
+        ui_locale: str | None = None,
+    ) -> tuple[ImageGenerationToolPreset, dict[str, str]]:
         """人物默认双视图（脸部+全身）快捷预览入口。"""
         character = self._get_character(character_id)
         tool = self._get_tool(tool_preset_id)
         self._ensure_txt2img_tool(tool)
-        self.preview_visual_profiles, _ = await ReferenceVisualProfileService(
-            self.repository.session
+        resolved_language = resolve_app_output_language(
+            self.repository.session,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
+        all_prompts, _ = await ReferencePromptCacheService(
+            self.repository.session,
+            agent_factory=self.agent_factory,
         ).prepare(
-            character.outline_version.project_id,
-            [(ReferenceProfileKind.CHARACTER, character.id)],
-            force=refresh_visual_profiles,
-        )
-        return tool, self.prompt_compiler.compile(
-            profiles=self.preview_visual_profiles,
+            project_id=character.project_id,
+            entity_type=VisualEntityType.CHARACTER,
+            character_id=character.id,
             prompt_type=tool.prompt_type,
+            output_language=resolved_language,
+            force=refresh_prompts,
         )
+        return tool, {role.value: all_prompts[role.value] for role in DEFAULT_CHARACTER_ROLES}
 
     def resolve_reference_context(
         self,
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -143,8 +151,9 @@ class ReferenceGenerationService:
         owner, _outfit, snapshot, key = self._owner(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
         )
         roles = self._roles(entity_type, roles)
@@ -154,7 +163,7 @@ class ReferenceGenerationService:
         sources = self._source_assets(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
+            character_id=character_id,
             roles=roles,
             source_mode=source_mode,
             source_asset_ids=source_asset_ids or [],
@@ -163,7 +172,10 @@ class ReferenceGenerationService:
         capacity = capabilities.reference_images.max_images
         if tool.provider == ImageGenerationProvider.COMFYUI:
             capacity = min(capacity, len(parse_bindings(tool.bindings).reference_slots))
-        elif capabilities.reference_images.transport == ReferenceImageTransport.NONE:
+        elif (
+            tool.provider != ImageGenerationProvider.GEMINI_GENERATE_CONTENT
+            and capabilities.reference_images.transport == ReferenceImageTransport.NONE
+        ):
             capacity = 0
         warnings: list[str] = []
         supports_images = bool(
@@ -191,7 +203,7 @@ class ReferenceGenerationService:
                 asset
                 for asset in [*sources, *([canvas] if canvas else [])]
                 if asset.entity_type == VisualEntityType.CHARACTER
-                and asset.entity_id == entity_id
+                and asset.character_id == character_id
                 and asset.role
                 in {
                     VisualAssetRole.IDENTITY_FACE,
@@ -224,35 +236,32 @@ class ReferenceGenerationService:
             "canvas": canvas,
             "warnings": warnings,
             "sizes": sizes,
-            "visual_profiles": [],
             "reference_roles": reference_roles,
         }
 
+    @staticmethod
     def _serialize_preview_context(
-        self,
         context: dict[str, Any],
         *,
         entity_type: VisualEntityType,
-        entity_id: int | None,
-        reference_subject_id: int | None,
+        character_id: int | None,
+        scene_id: int | None,
+        prop_id: int | None,
         outfit_variant_id: int | None,
         canvas_asset_id: int | None,
-        profiles: list[dict[str, Any]],
-        profile_warnings: list[str],
+        all_prompts: dict[str, str],
+        cache_warnings: list[str],
         output_language: ResolvedOutputLanguage,
     ) -> dict[str, Any]:
-        """把上下文与视觉摘要编译为纯字典预览响应，避免 ORM 对象跨线程传递。"""
-        compiled_prompts = self.prompt_compiler.compile(
-            profiles=profiles,
-            prompt_type=context["tool"].prompt_type,
-            roles=context["roles"],
-            identity_from_reference_roles=context["reference_roles"],
-            output_language=output_language,
-        )
+        """把上下文与缓存正向提示词组装为纯字典预览响应，避免 ORM 对象跨线程传递。"""
+        selected_prompts = {
+            role.value: all_prompts[role.value] for role in context["roles"]
+        }
         return {
             "entity_type": entity_type.value,
-            "entity_id": entity_id,
-            "reference_subject_id": reference_subject_id,
+            "character_id": character_id,
+            "scene_id": scene_id,
+            "prop_id": prop_id,
             "outfit_variant_id": outfit_variant_id,
             "subject_name": context["snapshot"]["name"],
             "tool_preset_id": context["tool"].id,
@@ -260,11 +269,10 @@ class ReferenceGenerationService:
             "output_language": output_language.value,
             "selected_roles": [role.value for role in context["roles"]],
             "source_asset_ids": [asset.id for asset in context["sources"]],
-            "prompts": compiled_prompts,
+            "prompts": selected_prompts,
             "canvas_asset_id": canvas_asset_id,
-            "warnings": [*context["warnings"], *profile_warnings],
+            "warnings": [*context["warnings"], *cache_warnings],
             "sizes": deepcopy(context["sizes"]),
-            "visual_profiles": deepcopy(profiles),
         }
 
     def plan_reference_prompt_preview(
@@ -272,8 +280,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -281,11 +290,11 @@ class ReferenceGenerationService:
         source_asset_ids=None,
         canvas_asset_id=None,
         sizes=None,
-        refresh_visual_profiles=False,
+        refresh_prompts=False,
         output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
         ui_locale: str | None = None,
     ) -> dict[str, Any]:
-        """短会话阶段一：校验输入并检查视觉摘要缓存；全部命中时直接编译返回，否则返回不可变提炼计划。"""
+        """短会话阶段一：校验输入并检查正向提示词缓存；命中时直接返回，未命中返回不可变生成计划。"""
         resolved_language = resolve_app_output_language(
             self.repository.session,
             requested=output_language,
@@ -294,8 +303,9 @@ class ReferenceGenerationService:
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -304,37 +314,39 @@ class ReferenceGenerationService:
             canvas_asset_id=canvas_asset_id,
             sizes=sizes,
         )
-        profile_service = ReferenceVisualProfileService(self.repository.session)
-        identities = profile_service.identities(
+        cache_service = ReferencePromptCacheService(
+            self.repository.session,
+            agent_factory=self.agent_factory,
+        )
+        plan = cache_service.prepare_plan(
+            project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
-        )
-        plan = profile_service.prepare_plan(
-            project_id,
-            identities,
-            force=refresh_visual_profiles,
+            prompt_type=context["tool"].prompt_type,
             output_language=resolved_language,
+            force=refresh_prompts,
         )
-        if not plan["missing"]:
+        if plan["hit"]:
             return {
                 "done": True,
                 "preview": self._serialize_preview_context(
                     context,
                     entity_type=entity_type,
-                    entity_id=entity_id,
-                    reference_subject_id=reference_subject_id,
+                    character_id=character_id,
+                    scene_id=scene_id,
+                    prop_id=prop_id,
                     outfit_variant_id=outfit_variant_id,
                     canvas_asset_id=canvas_asset_id,
-                    profiles=plan["cached"],
-                    profile_warnings=plan["warnings"],
+                    all_prompts=plan["prompts"],
+                    cache_warnings=plan["warnings"],
                     output_language=resolved_language,
                 ),
             }
         return {
             "done": False,
-            "identities": identities,
             "plan": plan,
         }
 
@@ -343,8 +355,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -352,30 +365,26 @@ class ReferenceGenerationService:
         source_asset_ids=None,
         canvas_asset_id=None,
         sizes=None,
-        identities,
         plan,
-        extraction,
+        generated_prompts: dict[str, str],
         output_language=None,
         ui_locale=None,
     ) -> dict[str, Any]:
-        """短会话阶段三：校验并落库新提炼的视觉摘要，重新读取最新工具绑定后编译返回纯字典预览。"""
+        """短会话阶段三：校验并落库新生成的各视角正向提示词，重新读取最新工具绑定后返回预览。"""
         del output_language, ui_locale
-        resolved_language = coerce_resolved_output_language(
-            plan.get("output_language"),
-            default=ResolvedOutputLanguage.ENGLISH,
-        )
-        profile_service = ReferenceVisualProfileService(self.repository.session)
-        profiles, profile_warnings = profile_service.commit_prepared(
-            project_id,
-            identities,
-            plan,
-            extraction,
+        resolved_language = coerce_resolved_output_language(plan.get("output_language"))
+        cache_service = ReferencePromptCacheService(self.repository.session)
+        all_prompts, cache_warnings = cache_service.commit_prepared(
+            project_id=project_id,
+            plan=plan,
+            generated_prompts=generated_prompts,
         )
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -387,12 +396,13 @@ class ReferenceGenerationService:
         return self._serialize_preview_context(
             context,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             canvas_asset_id=canvas_asset_id,
-            profiles=profiles,
-            profile_warnings=profile_warnings,
+            all_prompts=all_prompts,
+            cache_warnings=cache_warnings,
             output_language=resolved_language,
         )
 
@@ -401,8 +411,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
         tool_preset_id,
         roles,
@@ -410,12 +421,12 @@ class ReferenceGenerationService:
         source_asset_ids=None,
         canvas_asset_id=None,
         sizes=None,
-        refresh_visual_profiles=False,
+        refresh_prompts=False,
         output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
         ui_locale: str | None = None,
         _compile=True,
     ):
-        """通用参考图提示词预览：支持人物、服装、场景与物品，并缓存目标语言视觉摘要。"""
+        """通用参考图提示词预览：按主体/造型/格式/语言直出并缓存各视角正向 Prompt。"""
         resolved_language = resolve_app_output_language(
             self.repository.session,
             requested=output_language,
@@ -424,8 +435,9 @@ class ReferenceGenerationService:
         context = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -436,25 +448,28 @@ class ReferenceGenerationService:
         )
         if not _compile:
             return context
-        profile_service = ReferenceVisualProfileService(self.repository.session)
-        identities = profile_service.identities(
+        cache_service = ReferencePromptCacheService(
+            self.repository.session,
+            agent_factory=self.agent_factory,
+        )
+        all_prompts, cache_warnings = await cache_service.prepare(
+            project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
-        )
-        profiles, profile_warnings = await profile_service.prepare(
-            project_id,
-            identities,
-            force=refresh_visual_profiles,
+            prompt_type=context["tool"].prompt_type,
             output_language=resolved_language,
+            force=refresh_prompts,
         )
-        # 模型调用释放事务后重新读取工具和绑定，避免使用提炼期间改变的配置。
+        # 模型调用释放事务后重新读取工具和绑定，避免使用生成期间改变的配置。
         refreshed = self.resolve_reference_context(
             project_id=project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
             tool_preset_id=tool_preset_id,
             roles=roles,
@@ -463,16 +478,11 @@ class ReferenceGenerationService:
             canvas_asset_id=canvas_asset_id,
             sizes=sizes,
         )
-        refreshed["prompts"] = self.prompt_compiler.compile(
-            profiles=profiles,
-            prompt_type=refreshed["tool"].prompt_type,
-            roles=refreshed["roles"],
-            identity_from_reference_roles=refreshed["reference_roles"],
-            output_language=resolved_language,
-        )
+        refreshed["prompts"] = {
+            role.value: all_prompts[role.value] for role in refreshed["roles"]
+        }
         refreshed["output_language"] = resolved_language.value
-        refreshed["visual_profiles"] = profiles
-        refreshed["warnings"].extend(profile_warnings)
+        refreshed["warnings"].extend(cache_warnings)
         return refreshed
 
     def submit_reference_prompt_batch(
@@ -534,8 +544,9 @@ class ReferenceGenerationService:
         character_id: int,
         tool_preset_id: int,
         candidate_count: int,
-        prompts: dict[str, dict[str, str]],
-        visual_profile_refs=None,
+        prompts: dict[str, str],
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
     ) -> ReferenceGenerationTask:
         """人物双视图参考图快捷建任务入口。"""
         character = self._get_character(character_id)
@@ -548,20 +559,27 @@ class ReferenceGenerationService:
                 debug_message=f"candidate_count out of range: {candidate_count}",
             )
         normalized_prompts = self._validate_default_character_prompts(prompts)
-        profiles = ReferenceVisualProfileService(self.repository.session).check_refs(
-            character.outline_version.project_id,
-            [(ReferenceProfileKind.CHARACTER, character.id)],
-            visual_profile_refs,
+        resolved_neg_preset_id, resolved_negative = resolve_unified_negative_prompt(
+            self.repository.session,
+            prompt_type=tool.prompt_type,
+            negative_prompt=negative_prompt,
+            negative_prompt_preset_id=negative_prompt_preset_id,
         )
         seeds = self._generate_unique_seeds(candidate_count)
         return self.repository.create_task(
-            project_id=character.outline_version.project_id,
+            project_id=character.project_id,
+            entity_type=VisualEntityType.CHARACTER,
             character_id=character.id,
             tool=tool,
             candidate_count=candidate_count,
             prompts=normalized_prompts,
+            negative_prompt=resolved_negative,
             seeds=seeds,
-            subject_snapshot={"visual_profiles": profiles},
+            subject_snapshot={
+                "name": character.name or character.character_key,
+                "negative_prompt": resolved_negative,
+                "negative_prompt_preset_id": resolved_neg_preset_id,
+            },
         )
 
     def create_reference_tasks(
@@ -628,6 +646,8 @@ class ReferenceGenerationService:
         project_id: int,
         items: list[dict],
         output_language: AIOutputLanguage | str | None = None,
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
         ui_locale: str | None = None,
     ) -> list[tuple[ReferenceGenerationTask, BackgroundJob]]:
         """单事务批量冻结参考图任务并逐一创建后台 Job，任一校验失败全部回滚。"""
@@ -647,6 +667,13 @@ class ReferenceGenerationService:
                 item_payload = dict(item)
                 if item_payload.get("output_language") is None and output_language is not None:
                     item_payload["output_language"] = output_language
+                if item_payload.get("negative_prompt") is None and negative_prompt is not None:
+                    item_payload["negative_prompt"] = negative_prompt
+                if (
+                    item_payload.get("negative_prompt_preset_id") is None
+                    and negative_prompt_preset_id is not None
+                ):
+                    item_payload["negative_prompt_preset_id"] = negative_prompt_preset_id
                 if ui_locale is not None:
                     item_payload.setdefault("ui_locale", ui_locale)
                 task = self.create_reference_task(
@@ -678,59 +705,47 @@ class ReferenceGenerationService:
         *,
         project_id,
         candidate_count,
-        prompts,
+        prompts: dict[str, str],
         commit=True,
-        visual_profile_refs=None,
-        refresh_visual_profiles=False,
+        refresh_prompts=False,
         output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
+        negative_prompt: str | None = None,
+        negative_prompt_preset_id: int | None = None,
         ui_locale: str | None = None,
         **selection,
     ) -> ReferenceGenerationTask:
-        """冻结已审阅的提示词、输出语言、参考输入与尺寸快照并创建参考图生成任务。"""
-        del refresh_visual_profiles
-        explicit_language = (
-            resolve_app_output_language(
-                self.repository.session,
-                requested=output_language,
-                ui_locale=ui_locale,
-            )
-            if (output_language is not None or ui_locale is not None)
-            else None
+        """冻结已审阅的正向提示词、统一负向词、输出语言、参考输入与尺寸快照并创建参考图生成任务。"""
+        del refresh_prompts
+        resolved_language = resolve_app_output_language(
+            self.repository.session,
+            requested=output_language,
+            ui_locale=ui_locale,
         )
         context = self.resolve_reference_context(
             project_id=project_id,
             **selection,
         )
-        profile_service = ReferenceVisualProfileService(self.repository.session)
-        checked_profiles = profile_service.check_refs(
-            project_id,
-            profile_service.identities(**selection),
-            visual_profile_refs,
-            output_language=explicit_language,
+        tool = context["tool"]
+        resolved_neg_preset_id, resolved_negative = resolve_unified_negative_prompt(
+            self.repository.session,
+            prompt_type=tool.prompt_type,
+            negative_prompt=negative_prompt,
+            negative_prompt_preset_id=negative_prompt_preset_id,
         )
-        resolved_language = explicit_language or (
-            coerce_resolved_output_language(
-                checked_profiles[0].get("output_language"),
-                default=ResolvedOutputLanguage.ENGLISH,
-            )
-            if checked_profiles
-            else resolve_app_output_language(self.repository.session)
-        )
-        context["snapshot"]["visual_profiles"] = checked_profiles
         context["snapshot"]["prompt_language"] = resolved_language.value
+        context["snapshot"]["negative_prompt"] = resolved_negative
+        context["snapshot"]["negative_prompt_preset_id"] = resolved_neg_preset_id
         roles = context["roles"]
         if not 1 <= candidate_count <= 4:
             raise AppError("reference_generation.candidate_count_invalid", status_code=422)
         if set(prompts) != {role.value for role in roles}:
             raise AppError("reference.prompts_invalid", status_code=422)
-        normalized = {}
+        normalized: dict[str, str] = {}
         for role in roles:
-            pair = prompts[role.value]
-            positive, negative = str(pair.get("positive") or ""), str(pair.get("negative") or "")
-            if not positive.strip() or len(positive) > MAX_PROMPT_LENGTH or len(negative) > MAX_PROMPT_LENGTH:
+            positive = str(prompts[role.value] or "")
+            if not positive.strip() or len(positive) > MAX_PROMPT_LENGTH:
                 raise AppError("reference.prompts_invalid", status_code=422)
-            normalized[role.value] = {"positive": positive, "negative": negative}
-        tool = context["tool"]
+            normalized[role.value] = positive.strip()
         capabilities = parse_capabilities(tool.capabilities)
         specs = {}
         actual_ids: list[int] = []
@@ -747,11 +762,18 @@ class ReferenceGenerationService:
                 required_feature == WorkflowCapability.REFERENCE_IMAGE
                 and WorkflowCapability.IMG2IMG in capabilities.features
             ):
-                raise AppError("reference.tool_capability_missing", status_code=409)
+                raise AppError(
+                    "reference.tool_capability_missing",
+                    status_code=409,
+                    params={"tool_preset_id": tool.id},
+                )
             items = [self._reference_item(asset, index) for index, asset in enumerate(sources, start=1)]
             spec = {
                 "prompt_language": resolved_language.value,
-                "prompt": normalized[role.value],
+                "prompt": {
+                    "positive": normalized[role.value],
+                    "negative": resolved_negative,
+                },
                 "render": dict(context["sizes"].get(role.value, {})),
                 "subjects": [],
                 "scene": {},
@@ -772,7 +794,11 @@ class ReferenceGenerationService:
             }
             if context["canvas"] is not None:
                 if not capabilities.reference_images.requires_canvas:
-                    raise AppError("reference.input.configuration_invalid", status_code=422)
+                    raise AppError(
+                        "reference.input.configuration_invalid",
+                        status_code=422,
+                        params={"tool_preset_id": tool.id},
+                    )
                 spec["reference_canvas"] = self._reference_item(context["canvas"], 1)
             # 参考图任务显式选择的输入仍须完整冻结，不能悄悄省略人工选择的原图。
             spec = prepare_renderer_spec(spec, tool, strict_capacity=True, store=self.store)
@@ -793,35 +819,22 @@ class ReferenceGenerationService:
         entity_type = selection["entity_type"]
         task = self.repository.create_task(
             project_id=project_id,
-            character_id=selection.get("entity_id") if entity_type == VisualEntityType.CHARACTER else None,
             entity_type=entity_type,
-            entity_id=selection.get("entity_id"),
-            entity_key=context["key"],
-            reference_subject_id=selection.get("reference_subject_id"),
+            character_id=selection.get("character_id"),
+            scene_id=selection.get("scene_id"),
+            prop_id=selection.get("prop_id"),
             outfit_variant_id=selection.get("outfit_variant_id"),
             tool=tool,
             candidate_count=candidate_count,
             prompts=normalized,
+            negative_prompt=resolved_negative,
             seeds=seeds,
             roles=roles,
             source_asset_ids=list(dict.fromkeys(actual_ids)),
             subject_snapshot=context["snapshot"],
             specs=specs,
-            commit=False,
+            commit=commit,
         )
-        # flush 已取得写事务；再次核对修订，防止冻结输入期间的来源更新混入任务。
-        try:
-            profile_service.check_refs(
-                project_id,
-                profile_service.identities(**selection),
-                visual_profile_refs,
-                output_language=explicit_language,
-            )
-            if commit:
-                self.repository.commit()
-        except Exception:
-            self.repository.rollback()
-            raise
         return self.get_task(task.id)
 
     def get_task(self, task_id: int) -> ReferenceGenerationTask:
@@ -843,39 +856,29 @@ class ReferenceGenerationService:
         project_id: int,
         *,
         entity_type=None,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
     ) -> list[ReferenceGenerationTask]:
         if self.repository.get_project(project_id) is None:
             raise AppError("reference.project_not_found", status_code=404)
         ids = self.repository.list_project_task_ids(
             project_id,
             entity_type=entity_type,
-            entity_id=entity_id,
-            reference_subject_id=reference_subject_id,
+            character_id=character_id,
+            scene_id=scene_id,
+            prop_id=prop_id,
         )
         return [self.get_task(task_id) for task_id in ids]
 
-    def list_outline_characters(self, outline_version_id: int) -> list[OutlineCharacter]:
-        if self.repository.get_outline_version(outline_version_id) is None:
-            raise AppError(
-                "outline.version_not_found",
-                status_code=404,
-                debug_message=f"OutlineVersion not found: {outline_version_id}",
-            )
-        return self.repository.list_outline_characters(outline_version_id)
-
-    def list_project_outline_characters(self, project_id: int) -> list[OutlineCharacter]:
+    def list_project_characters(self, project_id: int) -> list[ProjectCharacter]:
         if self.repository.get_project(project_id) is None:
             raise AppError(
                 "project.not_found",
                 status_code=404,
                 debug_message=f"ComicProject not found: {project_id}",
             )
-        outline_version = self.repository.get_active_confirmed_outline_version(project_id)
-        if outline_version is None:
-            return []
-        return self.repository.list_outline_characters(outline_version.id)
+        return self.repository.list_project_characters(project_id)
 
     # ------------------------------------------------------------------
     # Lifecycle & execution
@@ -946,16 +949,15 @@ class ReferenceGenerationService:
         job_repo = JobRepository(self.repository.session)
         for attempt in range(5):
             try:
-                if (
-                    job_repo.get_active_job(
-                        JobTargetType.REFERENCE_GENERATION_TASK.value,
-                        task_id,
-                    )
-                    is not None
-                ):
+                active_job = job_repo.get_active_job(
+                    JobTargetType.REFERENCE_GENERATION_TASK.value,
+                    task_id,
+                )
+                if active_job is not None:
                     raise AppError(
                         code="job.already_active",
                         status_code=409,
+                        params=active_job_error_params(active_job),
                         debug_message=f"Active job already exists for reference_generation_task:{task_id}",
                     )
                 existing = self.get_task(task_id)
@@ -1046,6 +1048,7 @@ class ReferenceGenerationService:
             "skip_status": None,
             "task_id": task.id,
             "detached_tool": detached_tool,
+            "comfy_client": self.comfy_client,
             "runs": runs,
         }
 
@@ -1133,8 +1136,10 @@ class ReferenceGenerationService:
                     ),
                 ) from exc
             requested = spec.get("render", {})
+            # Gemini 原生接口仅按 aspectRatio 控制比例，不保证返回精确像素宽高；其余后端仍严格校验。
             if (
-                requested.get("width")
+                run.provider != ImageGenerationProvider.GEMINI_GENERATE_CONTENT
+                and requested.get("width")
                 and requested.get("height")
                 and (width, height) != (requested["width"], requested["height"])
             ):
@@ -1372,9 +1377,9 @@ class ReferenceGenerationService:
                 asset = visual_service.create_asset_from_object(
                     project_id=task.project_id,
                     entity_type=task.entity_type,
-                    entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
-                    entity_key=task.entity_key,
-                    reference_subject_id=task.reference_subject_id,
+                    character_id=task.character_id,
+                    scene_id=task.scene_id,
+                    prop_id=task.prop_id,
                     outfit_variant_id=task.outfit_variant_id,
                     role=role,
                     object_id=primary.object_id,
@@ -1415,7 +1420,12 @@ class ReferenceGenerationService:
         except (ObjectStorageError, OSError) as exc:
             raise AppError("reference_generation.image_missing", status_code=404) from exc
         if image.sha256 and hashlib.sha256(content).hexdigest() != image.sha256:
-            raise AppError("reference.input.file_changed", status_code=409)
+            params = (
+                {"asset_id": image.promoted_asset_id}
+                if image.promoted_asset_id is not None
+                else {}
+            )
+            raise AppError("reference.input.file_changed", status_code=409, params=params)
         service = VisualSettingsService(
             VisualSettingsRepository(self.repository.session),
             store=self.store,
@@ -1430,9 +1440,9 @@ class ReferenceGenerationService:
             asset = service.create_asset_from_object(
                 project_id=task.project_id,
                 entity_type=task.entity_type,
-                entity_id=task.entity_id if task.entity_id is not None else task.outline_character_id,
-                entity_key=task.entity_key,
-                reference_subject_id=task.reference_subject_id,
+                character_id=task.character_id,
+                scene_id=task.scene_id,
+                prop_id=task.prop_id,
                 outfit_variant_id=task.outfit_variant_id,
                 role=run.role,
                 object_id=image.object_id,
@@ -1461,8 +1471,9 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id=None,
-        reference_subject_id=None,
+        character_id=None,
+        scene_id=None,
+        prop_id=None,
         outfit_variant_id=None,
     ):
         if self.repository.get_project(project_id) is None:
@@ -1471,24 +1482,23 @@ class ReferenceGenerationService:
             raise AppError("reference.subject_type_invalid", status_code=422)
         outfit = None
         if entity_type == VisualEntityType.CHARACTER:
-            if reference_subject_id is not None:
+            if character_id is None or scene_id is not None or prop_id is not None:
                 raise AppError("reference.owner_invalid", status_code=422)
-            character = self._get_character(entity_id or 0)
-            if character.outline_version.project_id != project_id:
+            character = self._get_character(character_id)
+            if character.project_id != project_id:
                 raise AppError("reference.owner_invalid", status_code=422)
             if outfit_variant_id is not None:
                 outfit = self.repository.get_outfit_variant(outfit_variant_id)
                 if (
                     outfit is None
                     or outfit.project_id != project_id
-                    or outfit.outline_character_id != character.id
+                    or outfit.character_id != character.id
                     or outfit.status in {ApprovalStatus.ARCHIVED, ApprovalStatus.DELETED}
                 ):
                     raise AppError("reference.outfit_invalid", status_code=422)
             snapshot = {
                 "name": character.name or character.character_key,
                 "description": character.appearance,
-                "negative_constraints": character.negative_constraints,
                 "character_key": character.character_key,
                 "appearance": character.appearance,
                 "hairstyle": character.default_hairstyle,
@@ -1496,44 +1506,53 @@ class ReferenceGenerationService:
                 "accessories": character.default_accessories,
                 "color_palette": character.default_color_palette,
             }
-            return character, outfit, snapshot, None
+            return character, outfit, snapshot, character.character_key
+
         if outfit_variant_id is not None:
             raise AppError("reference.outfit_invalid", status_code=422)
-        if reference_subject_id is not None:
-            subject = self.repository.get_reference_subject(reference_subject_id)
-            if subject is None or subject.project_id != project_id or subject.entity_type != entity_type:
+
+        if entity_type == VisualEntityType.SCENE:
+            if scene_id is None or character_id is not None or prop_id is not None:
+                raise AppError("reference.owner_invalid", status_code=422)
+            scene = self.repository.get_scene(scene_id)
+            if (
+                scene is None
+                or scene.project_id != project_id
+                or scene.status == ApprovalStatus.DELETED
+            ):
                 raise AppError("reference.owner_invalid", status_code=422)
             snapshot = {
-                "name": subject.name,
-                "description": subject.description,
-                "negative_constraints": subject.negative_constraints,
-                "key": subject.key,
+                "name": scene.name or scene.scene_key,
+                "description": "\n".join(
+                    value
+                    for value in (
+                        scene.location_type,
+                        scene.environment_details,
+                        scene.color_palette,
+                    )
+                    if value
+                ),
+                "key": scene.scene_key,
             }
-            if entity_id is not None:
+            return scene, None, snapshot, scene.scene_key
+
+        if entity_type == VisualEntityType.PROP:
+            if prop_id is None or character_id is not None or scene_id is not None:
                 raise AppError("reference.owner_invalid", status_code=422)
-            return subject, None, snapshot, subject.key
-        if entity_type == VisualEntityType.SCENE:
-            version = self.repository.get_scene_visual_version(entity_id or 0)
-            if version is not None and version.project_id == project_id:
-                scene = version.script_scene
-                return (
-                    version,
-                    None,
-                    {
-                        "name": scene.name or scene.scene_key,
-                        "description": "\n".join(
-                            value
-                            for value in (
-                                scene.environment_details,
-                                scene.lighting,
-                                scene.color_palette,
-                            )
-                            if value
-                        ),
-                        "negative_constraints": scene.negative_constraints,
-                    },
-                    None,
-                )
+            prop = self.repository.get_prop(prop_id)
+            if (
+                prop is None
+                or prop.project_id != project_id
+                or prop.status == ApprovalStatus.DELETED
+            ):
+                raise AppError("reference.owner_invalid", status_code=422)
+            snapshot = {
+                "name": prop.name or prop.prop_key,
+                "description": prop.description,
+                "key": prop.prop_key,
+            }
+            return prop, None, snapshot, prop.prop_key
+
         raise AppError("reference.owner_invalid", status_code=422)
 
     @staticmethod
@@ -1548,7 +1567,7 @@ class ReferenceGenerationService:
         *,
         project_id,
         entity_type,
-        entity_id,
+        character_id,
         roles,
         source_mode,
         source_asset_ids,
@@ -1556,14 +1575,15 @@ class ReferenceGenerationService:
         if source_mode == ReferenceSourceMode.NONE:
             return []
         if source_mode == ReferenceSourceMode.AUTO:
-            if entity_type != VisualEntityType.CHARACTER or not any(
-                role != VisualAssetRole.IDENTITY_FACE for role in roles
+            if (
+                entity_type != VisualEntityType.CHARACTER
+                or character_id is None
+                or not any(role != VisualAssetRole.IDENTITY_FACE for role in roles)
             ):
                 return []
             face = self.repository.get_latest_approved_character_face_asset(
                 project_id=project_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
+                character_id=character_id,
             )
             return [face] if face is not None else []
         if not source_asset_ids or len(set(source_asset_ids)) != len(source_asset_ids):
@@ -1582,20 +1602,21 @@ class ReferenceGenerationService:
 
     def _reference_item(self, asset, order):
         category = asset.entity_type.value
-        name = asset.entity_key or ""
-        key = asset.entity_key or str(asset.entity_id or "")
-        if asset.entity_type == VisualEntityType.CHARACTER:
-            owner = self.repository.get_character(asset.entity_id or 0)
-            name = owner.name if owner else name
-            key = owner.character_key if owner else key
-        elif asset.reference_subject_id:
-            owner = self.repository.get_reference_subject(asset.reference_subject_id)
-            name = owner.name if owner else name
-            key = owner.key if owner else key
-        elif asset.entity_type == VisualEntityType.SCENE:
-            version = self.repository.get_scene_visual_version(asset.entity_id or 0)
-            if version is not None:
-                name, key = version.script_scene.name, version.script_scene.scene_key
+        owner_id = asset.character_id or asset.scene_id or asset.prop_id
+        name = ""
+        key = str(owner_id or "")
+        if asset.entity_type == VisualEntityType.CHARACTER and asset.character_id:
+            owner = self.repository.get_character(asset.character_id)
+            if owner is not None:
+                name, key = owner.name, owner.character_key
+        elif asset.entity_type == VisualEntityType.SCENE and asset.scene_id:
+            owner = self.repository.get_scene(asset.scene_id)
+            if owner is not None:
+                name, key = owner.name, owner.scene_key
+        elif asset.entity_type == VisualEntityType.PROP and asset.prop_id:
+            owner = self.repository.get_prop(asset.prop_id)
+            if owner is not None:
+                name, key = owner.name, owner.prop_key
         purpose = {
             VisualEntityType.CHARACTER: (
                 ReferencePurpose.IDENTITY
@@ -1614,20 +1635,19 @@ class ReferenceGenerationService:
             "object_id": asset.object_id,
             "object_key": asset.stored_object.key if asset.stored_object else None,
             "object_url": object_url(asset.object_id),
-            "renderer_locator": asset.renderer_locator,
-            "storage_kind": asset.storage_kind.value,
             "sha256": asset.sha256,
             "width": asset.width,
             "height": asset.height,
             "mime_type": asset.mime_type,
-            "entity_id": asset.entity_id,
-            "reference_subject_id": asset.reference_subject_id,
+            "character_id": asset.character_id,
+            "scene_id": asset.scene_id,
+            "prop_id": asset.prop_id,
             "outfit_variant_id": asset.outfit_variant_id,
             "owner": {
                 "category": category,
-                "id": asset.reference_subject_id or asset.entity_id,
+                "id": owner_id,
                 "key": key,
-                "name": name,
+                "name": name or key,
             },
             "purpose": purpose.value,
             "reason": "Preserve the approved reference subject",
@@ -1636,19 +1656,13 @@ class ReferenceGenerationService:
             "is_required": True,
         }
 
-    def _get_character(self, character_id: int) -> OutlineCharacter:
+    def _get_character(self, character_id: int) -> ProjectCharacter:
         character = self.repository.get_character(character_id)
-        if character is None:
+        if character is None or character.status != EntityLifecycleStatus.ACTIVE:
             raise AppError(
                 "reference_generation.character_not_found",
                 status_code=404,
-                debug_message=f"OutlineCharacter not found: {character_id}",
-            )
-        if character.outline_version.confirmed_at is None:
-            raise AppError(
-                "outline.version_not_confirmed",
-                status_code=409,
-                debug_message=f"OutlineVersion is not confirmed: {character.outline_version_id}",
+                debug_message=f"ProjectCharacter not found or archived: {character_id}",
             )
         return character
 
@@ -1658,6 +1672,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.tool_not_found",
                 status_code=404,
+                params={"tool_preset_id": tool_id},
                 debug_message=f"ImageGenerationToolPreset not found: {tool_id}",
             )
         return tool
@@ -1669,6 +1684,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.tool_invalid",
                 status_code=409,
+                params={"tool_preset_id": tool.id},
                 debug_message=f"ComfyUI tool {tool.id} has no workflow JSON.",
             )
         if tool.provider in {
@@ -1680,6 +1696,7 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.tool_invalid",
                 status_code=409,
+                params={"tool_preset_id": tool.id},
                 debug_message=f"External image API tool {tool.id} is incomplete.",
             )
 
@@ -1690,14 +1707,15 @@ class ReferenceGenerationService:
             raise AppError(
                 "reference_generation.txt2img_required",
                 status_code=409,
+                params={"tool_preset_id": tool.id},
                 debug_message=f"Tool {tool.id} does not declare txt2img.",
             )
         cls._ensure_tool_configured(tool)
 
     @staticmethod
     def _validate_default_character_prompts(
-        prompts: dict[str, dict[str, str]],
-    ) -> dict[str, dict[str, str]]:
+        prompts: dict[str, str],
+    ) -> dict[str, str]:
         expected = {role.value for role in DEFAULT_CHARACTER_ROLES}
         if set(prompts) != expected:
             raise AppError(
@@ -1705,24 +1723,16 @@ class ReferenceGenerationService:
                 status_code=422,
                 debug_message=f"Prompt roles must be {sorted(expected)}.",
             )
-        result: dict[str, dict[str, str]] = {}
+        result: dict[str, str] = {}
         for role in expected:
-            item = prompts.get(role) or {}
-            positive = str(item.get("positive") or "")
-            negative = str(item.get("negative") or "")
+            positive = str(prompts.get(role) or "")
             if not positive.strip() or len(positive) > MAX_PROMPT_LENGTH:
                 raise AppError(
                     "reference_generation.prompts_invalid",
                     status_code=422,
                     debug_message=f"Invalid positive prompt for {role}.",
                 )
-            if len(negative) > MAX_PROMPT_LENGTH:
-                raise AppError(
-                    "reference_generation.prompts_invalid",
-                    status_code=422,
-                    debug_message=f"Invalid negative prompt for {role}.",
-                )
-            result[role] = {"positive": positive, "negative": negative}
+            result[role] = positive.strip()
         return result
 
     @staticmethod

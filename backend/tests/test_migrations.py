@@ -48,24 +48,45 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        profile_columns = {
+        cache_columns = {
             row[1]
-            for row in connection.execute("PRAGMA table_info(reference_visual_profile)").fetchall()
+            for row in connection.execute("PRAGMA table_info(reference_prompt_cache)").fetchall()
         }
-        # 验证 reference_visual_profile 作用域唯一约束与 jev_config 阈值检查约束生效。
+        # 验证 reference_prompt_cache 强外键、唯一约束与 jev_config 阈值检查约束生效。
         timestamp = "2026-10-03T00:00:00+00:00"
         connection.execute(
             "INSERT INTO comic_project (id, title, created_at, updated_at) VALUES (1, 'p1', ?, ?)",
             (timestamp, timestamp),
         )
+        connection.execute(
+            "INSERT INTO project_character "
+            "(id, project_id, character_key, name, role, background, appearance, "
+            "default_hairstyle, default_clothing, default_accessories, default_color_palette, "
+            "visual_type, source, status, created_at, updated_at) "
+            "VALUES (11, 1, 'hero', 'Hero', 'protagonist', '', '', '', '', '', '', 'stylized_human', 'ai', 'active', ?, ?)",
+            (timestamp, timestamp),
+        )
         statement = (
-            "INSERT INTO reference_visual_profile "
-            "(project_id, kind, owner_id, source_hash, format_version, revision, data, created_at, updated_at) "
-            "VALUES (?, 'character', 11, ?, 1, 1, '{}', ?, ?)"
+            "INSERT INTO reference_prompt_cache "
+            "(project_id, cache_key, entity_type, character_id, prompt_type, output_language, source_hash, prompts, created_at, updated_at) "
+            "VALUES (?, 'character:11:natural_language:en', 'character', 11, 'natural_language', 'en', ?, '{}', ?, ?)"
         )
         connection.execute(statement, (1, "a" * 64, timestamp, timestamp))
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute(statement, (1, "a" * 64, timestamp, timestamp))
+        # 验证 visual_asset 强类型归属 CheckConstraint 生效。
+        connection.execute(
+            "INSERT INTO stored_object (id, key, sha256, size, content_type, created_at) "
+            "VALUES (1, 'obj/test.png', ?, 10, 'image/png', ?)",
+            ("b" * 64, timestamp),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO visual_asset "
+                "(project_id, entity_type, character_id, scene_id, prop_id, role, object_id, sha256, version, status, source, created_at, updated_at) "
+                "VALUES (1, 'character', NULL, NULL, NULL, 'identity_face', 1, ?, 1, 'draft', 'upload', ?, ?)",
+                ("b" * 64, timestamp, timestamp),
+            )
         connection.execute(
             "INSERT INTO jev_config (id, base_url, model, api_key, script_supervisor_enabled, pass_threshold, created_at, updated_at) "
             "VALUES (1, 'https://api.typesafe.ai', 'jev-1.13.0', NULL, 0, 0.98, ?, ?)",
@@ -86,21 +107,41 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         connection.execute(job_insert, (None, "succeeded", timestamp, timestamp))
         connection.execute(job_insert, (None, "suspended", timestamp, timestamp))
 
-    assert revision == "0003_ai_output_language"
+    assert revision == "0001_initial"
     assert {
         "stored_object",
         "background_job",
         "job_event",
         "conversation_session",
+        "outline_version",
+        "project_character",
+        "character_extraction_proposal",
+        "outfit_variant",
+        "project_scene",
+        "project_prop",
+        "visual_asset",
+        "comic_script",
+        "script_section",
+        "script_section_scene",
+        "script_section_character",
+        "comic_page",
+        "comic_page_character",
         "reference_generation_task",
         "reference_generation_run",
         "reference_image",
-        "reference_visual_profile",
+        "reference_prompt_cache",
         "image_spec_compilation",
         "consistency_evaluation_config",
     } <= tables
     assert {
         "session",
+        "outline_character",
+        "script_generation_task",
+        "script_scene",
+        "scene_visual_version",
+        "script_character",
+        "reference_subject",
+        "reference_visual_profile",
         "character_reference_generation_task",
         "character_reference_generation_run",
         "character_reference_image",
@@ -109,11 +150,25 @@ def test_empty_database_upgrades_to_initial_head_and_matches_orm(tmp_path: Path)
         "continuity_event",
         "visual_state_snapshot",
     }.isdisjoint(tables)
-    assert {"project_id", "kind", "owner_id", "source_hash", "output_language", "format_version", "revision", "data"} <= profile_columns
+    assert {
+        "project_id",
+        "cache_key",
+        "entity_type",
+        "character_id",
+        "prompt_type",
+        "output_language",
+        "source_hash",
+        "prompts",
+    } <= cache_columns
 
     _run_python(
         "from alembic import command; from alembic.config import Config; "
-        "command.check(Config('alembic.ini'))",
+        "from alembic.script import ScriptDirectory; "
+        "cfg = Config('alembic.ini'); "
+        "script = ScriptDirectory.from_config(cfg); "
+        "revs = [rev.revision for rev in script.walk_revisions()]; "
+        "assert revs == ['0001_initial'], revs; "
+        "command.check(cfg)",
         database,
     )
 
@@ -215,11 +270,9 @@ assert 'CONSTRAINT ck_jev_config_singleton CHECK' in up_sql
 assert 'CONSTRAINT ck_jev_config_pass_threshold CHECK' in up_sql
 assert 'ck_jev_config_ck_jev_config_' not in up_sql
 
-pos_svv = up_sql.index('CREATE TABLE scene_visual_version')
-pos_fk_scene = up_sql.index('ADD CONSTRAINT fk_script_scene_selected_visual_version_id FOREIGN KEY')
-assert pos_fk_scene > pos_svv
-
 pos_img = up_sql.index('CREATE TABLE comic_image')
+pos_fk_asset = up_sql.index('ADD CONSTRAINT fk_visual_asset_source_image_id FOREIGN KEY')
+assert pos_fk_asset > pos_img
 pos_fk_page = up_sql.index('ADD CONSTRAINT fk_comic_page_selected_image_id FOREIGN KEY')
 assert pos_fk_page > pos_img
 
@@ -232,7 +285,7 @@ with contextlib.redirect_stdout(down_buf):
 down_sql = down_buf.getvalue()
 
 assert down_sql.index('DROP CONSTRAINT fk_comic_page_selected_image_id') < down_sql.index('DROP TABLE comic_image')
-assert down_sql.index('DROP CONSTRAINT fk_script_scene_selected_visual_version_id') < down_sql.index('DROP TABLE scene_visual_version')
+assert down_sql.index('DROP CONSTRAINT fk_visual_asset_source_image_id') < down_sql.index('DROP TABLE comic_image')
 """
     _run_python(code, ROOT / ".codex-artifacts" / "unused-pg-offline.sqlite3")
 

@@ -70,7 +70,7 @@ def test_task_override_restores_live_markdown_and_keeps_other_settings(settings_
     ("script_planning_agent", "ScriptPlanningAgent", SystemPromptKey.SCRIPT_PLANNING),
     ("page_script_writer_agent", "PageScriptWriterAgent", SystemPromptKey.SCRIPT_WRITER),
     ("script_supervisor_agent", "ScriptSupervisorAgent", SystemPromptKey.SCRIPT_SUPERVISOR),
-    ("reference_visual_agent", "ReferenceVisualAgent", SystemPromptKey.REFERENCE_VISUAL_EXTRACTION),
+    ("reference_prompt_agent", "ReferencePromptAgent", SystemPromptKey.REFERENCE_PROMPT),
     ("shot_planner_agent", "ShotPlannerAgent", SystemPromptKey.SHOT_PLANNER),
 ])
 def test_agent_constructors_consume_task_settings(settings_db, monkeypatch, module_name, class_name, key):
@@ -153,124 +153,139 @@ def test_shot_settings_affect_real_prompt_and_hash_and_restore_legacy_default(se
     assert spec_service._planner_system_prompt(preset) == PromptLoader.load("shot_planner_prompt.md")
 
 
-def test_global_and_language_settings_change_preparation_sources(settings_db):
+def test_global_settings_change_preparation_sources(settings_db):
     session, service = settings_db
     config = create_config(service, active=True)
     spec_service = ImageSpecService(ImageSpecRepository(session))
     original_global_hash = spec_service._global_system_prompt_hash()
     service.update_model_system_prompt(config_id=config.id, model="same/model", content="NEW GLOBAL")
     assert spec_service._global_system_prompt_hash() != original_global_hash
-    service.update_system_prompt(key=SystemPromptKey.SHOT_LANGUAGE, content="NEW LANGUAGE RULES")
-    assert spec_service._language_system_prompt() == "NEW LANGUAGE RULES"
 
 
 @pytest.mark.asyncio
-async def test_reference_visual_extraction_prompt_override_affects_agent_and_cache(settings_db, monkeypatch):
-    import backend.agents.reference_visual_agent as visual_agent_module
-    from backend.models.comic import ComicProject, ReferenceSubject, ReferenceVisualProfile
-    from backend.models.enums import ReferenceProfileKind, VisualEntityType
-    from backend.services.references.profiles import ReferenceVisualProfileService, source_hash
+async def test_reference_prompt_override_affects_agent_and_cache(settings_db, monkeypatch):
+    import backend.agents.reference_prompt_agent as prompt_agent_module
+    from backend.models.comic import ComicProject, ProjectScene, ReferencePromptCache
+    from backend.models.enums import ImagePromptType, ResolvedOutputLanguage, VisualEntityType
+    from backend.models.reference_prompt import SceneReferencePromptOutput
+    from backend.services.references.profiles import (
+        ReferencePromptCacheService,
+        build_reference_prompt_cache_key,
+        compute_source_hash,
+    )
 
     session, service = settings_db
+    create_config(service, active=True)
     project = ComicProject(title="Prompt Test")
     session.add(project)
     session.flush()
-    subject = ReferenceSubject(
+    scene = ProjectScene(
         project_id=project.id,
-        entity_type=VisualEntityType.SCENE,
-        key="hall",
+        scene_key="hall",
         name="旧礼堂",
-        description="木制长椅与高窗。",
+        environment_details="木制长椅与高窗。",
     )
-    session.add(subject)
+    session.add(scene)
     session.commit()
 
-    profile_service = ReferenceVisualProfileService(session)
-    source = profile_service.source(project.id, ReferenceProfileKind.SCENE_SUBJECT, subject.id)
-    default_hash = source_hash(source)
-    # 预置默认提示词对应的缓存记录
+    cache_service = ReferencePromptCacheService(session)
+    source = cache_service.build_source_fields(
+        project_id=project.id,
+        entity_type=VisualEntityType.SCENE,
+        scene_id=scene.id,
+    )
+    default_hash = compute_source_hash(
+        source,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        output_language=ResolvedOutputLanguage.ENGLISH,
+        system_prompt_hash=None,
+    )
+    cache_key = build_reference_prompt_cache_key(
+        entity_type=VisualEntityType.SCENE,
+        scene_id=scene.id,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        output_language=ResolvedOutputLanguage.ENGLISH,
+    )
     session.add(
-        ReferenceVisualProfile(
+        ReferencePromptCache(
             project_id=project.id,
-            kind=ReferenceProfileKind.SCENE_SUBJECT,
-            owner_id=subject.id,
+            cache_key=cache_key,
+            entity_type=VisualEntityType.SCENE,
+            scene_id=scene.id,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            output_language=ResolvedOutputLanguage.ENGLISH.value,
             source_hash=default_hash,
-            format_version=1,
-            revision=1,
-            data={"human": False, "facts": []},
+            prompts={"scene_master": "Wooden benches and tall windows."},
         )
     )
     session.commit()
 
-    default_plan = profile_service.prepare_plan(
-        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+    default_plan = cache_service.prepare_plan(
+        project_id=project.id,
+        entity_type=VisualEntityType.SCENE,
+        scene_id=scene.id,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        output_language=ResolvedOutputLanguage.ENGLISH,
     )
-    assert default_plan["missing"] == []
-    assert default_plan["system_prompt"] == PromptLoader.load("reference_visual_extraction_prompt.md")
-    assert default_plan["system_prompt_hash"] is None
+    assert default_plan["hit"] is True
 
     service.update_system_prompt(
-        key=SystemPromptKey.REFERENCE_VISUAL_EXTRACTION,
-        content="CUSTOM REFERENCE EXTRACTION PROMPT",
+        key=SystemPromptKey.REFERENCE_PROMPT,
+        content="CUSTOM REFERENCE PROMPT",
     )
-    custom_plan = profile_service.prepare_plan(
-        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+    custom_plan = cache_service.prepare_plan(
+        project_id=project.id,
+        entity_type=VisualEntityType.SCENE,
+        scene_id=scene.id,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        output_language=ResolvedOutputLanguage.ENGLISH,
     )
-    assert len(custom_plan["missing"]) == 1
+    assert custom_plan["hit"] is False
     assert "reference.profile_rebuilt" in custom_plan["warnings"]
-    assert custom_plan["system_prompt"] == "CUSTOM REFERENCE EXTRACTION PROMPT"
+    assert custom_plan["system_prompt"] == "CUSTOM REFERENCE PROMPT"
     assert custom_plan["system_prompt_hash"] is not None
-    assert source_hash(source, system_prompt_hash=custom_plan["system_prompt_hash"]) != default_hash
+    assert custom_plan["source_hash"] != default_hash
 
     seen_prompts = []
 
     class StubAgent:
         async def ainvoke(self, state, config=None):
             return {
-                "structured_response": {
-                    "profiles": [
-                        {
-                            "kind": "scene_subject",
-                            "owner_id": subject.id,
-                            "data": {
-                                "human": False,
-                                "facts": [
-                                    {
-                                        "kind": "environment",
-                                        "attribute": "benches",
-                                        "polarity": "required",
-                                        "views": ["scene_master"],
-                                        "source_field": "description",
-                                        "source_excerpt": "木制长椅",
-                                        "options": [{"natural": "Wooden benches.", "tags": ["wooden benches"]}],
-                                        "default_index": 0,
-                                        "selected": 0,
-                                    }
-                                ],
-                            },
-                        }
-                    ]
-                }
+                "structured_response": SceneReferencePromptOutput(
+                    scene_master="Wooden benches and tall windows."
+                )
             }
 
     def fake_create_structured_agent(**kwargs):
         seen_prompts.append(kwargs["system_prompt"])
         return StubAgent()
 
-    monkeypatch.setattr(visual_agent_module, "create_structured_agent", fake_create_structured_agent)
-    agent = visual_agent_module.ReferenceVisualAgent(llm=object(), system_prompt=custom_plan["system_prompt"])
-    await agent.extract([source], [])
-    assert len(seen_prompts) == 2
-    assert all(prompt.startswith("CUSTOM REFERENCE EXTRACTION PROMPT") for prompt in seen_prompts)
-    assert all("## Output Language Protocol" in prompt for prompt in seen_prompts)
-
-    restored = service.update_system_prompt(key=SystemPromptKey.REFERENCE_VISUAL_EXTRACTION, content=None)
-    assert not restored["is_overridden"]
-    restored_plan = profile_service.prepare_plan(
-        project.id, [(ReferenceProfileKind.SCENE_SUBJECT, subject.id)]
+    monkeypatch.setattr(prompt_agent_module, "create_structured_agent", fake_create_structured_agent)
+    agent = prompt_agent_module.ReferencePromptAgent(
+        llm=object(),
+        system_prompt=custom_plan["system_prompt"],
+        output_language=ResolvedOutputLanguage.ENGLISH,
     )
-    assert restored_plan["missing"] == []
-    assert restored_plan["system_prompt_hash"] is None
+    result = await agent.generate(
+        entity_type=VisualEntityType.SCENE,
+        source_fields=source,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+    )
+    assert result == {"scene_master": "Wooden benches and tall windows."}
+    assert len(seen_prompts) == 1
+    assert seen_prompts[0].startswith("CUSTOM REFERENCE PROMPT")
+    assert "## Output Language Protocol" in seen_prompts[0]
+
+    restored = service.update_system_prompt(key=SystemPromptKey.REFERENCE_PROMPT, content=None)
+    assert not restored["is_overridden"]
+    restored_plan = cache_service.prepare_plan(
+        project_id=project.id,
+        entity_type=VisualEntityType.SCENE,
+        scene_id=scene.id,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        output_language=ResolvedOutputLanguage.ENGLISH,
+    )
+    assert restored_plan["hit"] is True
 
 
 @pytest.mark.asyncio
@@ -281,7 +296,7 @@ async def test_settings_http_routes_validate_keys_and_model_names(settings_db):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert len((await client.get("/api/settings/system-prompts")).json()) == len(SystemPromptKey)
         assert (await client.put("/api/settings/system-prompts/script_writer", json={"content": "CUSTOM"})).json()["content"] == "CUSTOM"
-        assert (await client.put("/api/settings/system-prompts/reference_visual_extraction", json={"content": "CUSTOM REF"})).json()["content"] == "CUSTOM REF"
+        assert (await client.put("/api/settings/system-prompts/reference_prompt", json={"content": "CUSTOM REF"})).json()["content"] == "CUSTOM REF"
         assert (await client.put("/api/settings/system-prompts/not_a_prompt", json={"content": "bad"})).status_code == 422
         response = await client.put("/api/settings/system-prompts/script_writer", json={"content": " "})
         assert response.status_code == 400 and response.json()["detail"]["code"] == "settings.prompt_empty"

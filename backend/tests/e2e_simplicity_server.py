@@ -31,8 +31,8 @@ from backend.config import sqlite_url_for_path
 from backend.db.session import init_db, session_scope
 from backend.i18n.errors import AppError
 from backend.main import app
-from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationTask, ImageSpec, ImageSpecCompilation, ReferenceSubject, VisualAsset
-from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationTaskKind, GenerationTaskStatus, VisualAssetStorageKind, VisualEntityType
+from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationTask, ImageSpec, ImageSpecCompilation, VisualAsset
+from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationTaskKind, GenerationTaskStatus, VisualEntityType
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.image_generation_service import ImageGenerationService
 import backend.api.image_generation as generation_api
@@ -81,17 +81,19 @@ ORIGINAL_TOOL = {}
 
 
 class E2EPlanner(BatchShotPlanner):
-    async def translate_prompt_components(self, components, language):
-        from backend.tests.test_prompt_language import TRANSLATIONS
-        return dict(TRANSLATIONS[language])
-
     async def plan(self, *, page, **kwargs):
         PLANNED.append(page["page_id"])
         await asyncio.sleep(0.15)
         if CONTROL["fail_page_no"] == page["page_no"]:
             CONTROL["fail_page_no"] = None
             raise AppError("image_spec.shot_plan_invalid", status_code=422, params={"count": 1})
-        return await super().plan(page=page, **kwargs)
+        plan = await super().plan(page=page, **kwargs)
+        lang = getattr(self.output_language, "value", str(self.output_language or "en"))
+        if lang == "zh":
+            plan["positive_prompt"] = "中景画面，角色的琥珀色眼睛注视发电机，水彩漫画单幅。"
+        else:
+            plan["positive_prompt"] = "Medium shot, character with amber eyes inspecting the generator, full-bleed comic illustration."
+        return plan
 
 
 class E2EClient(FakeComfyClient):
@@ -152,28 +154,19 @@ settings_api.ConsistencyEvaluationService = E2EEvaluationService
 init_db()
 get_job_runtime().start()
 with session_scope() as db:
-    task, pages = _seed_project(db)
-    task.outline_version.confirmed_at = task.created_at
-    subject = ReferenceSubject(project_id=task.project_id, entity_type=VisualEntityType.SCENE,
-                               key="workshop-reference", name="Workshop reference")
-    db.add(subject)
-    db.flush()
-    pages[0].script_scene.reference_subject_id = subject.id
+    script, pages = _seed_project(db)
+    script.outline_version.confirmed_at = script.created_at
     ingest = ImageIngestService(db, get_object_store())
     for index, asset in enumerate(db.scalars(select(VisualAsset)), 1):
-        if asset.entity_type == VisualEntityType.SCENE:
-            # 目录通用原图仍可供新场景版本选择，不把旧版本专用图冒充通用图。
-            asset.entity_id, asset.reference_subject_id = None, subject.id
         content = _png((index * 20, 60, 90))
         ingested = ingest.ingest(content)
         ORIGINAL_BYTES[ingested.stored_object.key] = content
-        asset.storage_kind = VisualAssetStorageKind.LOCAL_FILE
-        asset.object_id, asset.renderer_locator = ingested.stored_object.id, None
+        asset.object_id = ingested.stored_object.id
         asset.sha256 = ingested.sha256
         asset.mime_type, asset.width, asset.height = ingested.content_type, ingested.width, ingested.height
     tool = _preset(comfy=True)
     bindings, workflow = deepcopy(tool.bindings), deepcopy(tool.workflow)
-    bindings["bindings"].append({"source": "prompt.negative", "node_id": "6", "input_name": "text"})
+    bindings["bindings"].insert(1, {"source": "prompt.negative", "node_id": "6", "input_name": "text"})
     workflow["6"] = {"inputs": {"text": "old negative"}}
     tool.bindings = parse_bindings(bindings).model_dump(mode="json")
     tool.workflow = workflow
@@ -193,7 +186,7 @@ with session_scope() as db:
     pages[0].selected_image_id = old.id
     pages[0].status = ComicPageStatus.IMAGE_SELECTED
     db.commit()
-    FIXTURE = {"project_id": task.project_id, "task_id": task.id,
+    FIXTURE = {"project_id": script.project_id, "script_id": script.id, "task_id": script.id,
                "page_ids": [page.id for page in pages], "old_image_id": old.id,
                "tool_id": tool.id, "character_id": pages[0].visual_characters[0].id,
                "scene_id": pages[0].scene_id}
@@ -212,7 +205,7 @@ def state():
                 "upload_count": len(CLIENT.uploads),
                 "pages": [{"id": page.id, "selected_image_id": page.selected_image_id,
                            "images": [{"id": image.id, "selected": image.is_selected} for image in page.images]}
-                          for page in repo.list_script_task_pages(FIXTURE["task_id"])],
+                          for page in repo.list_script_pages(FIXTURE["script_id"])],
                 "specs": [{"id": spec.id, "page_id": spec.page_id, "type": spec.prompt_type.value,
                            "shot_plan_id": spec.shot_plan_id,
                            "language": (spec.spec or {}).get("prompt_language", "zh")}
@@ -237,7 +230,7 @@ def control(values: dict):
     with session_scope() as db:
         if "stale_page_no" in values:
             page = db.scalar(select(ComicPage).where(ComicPage.page_no == values["stale_page_no"]))
-            page.summary += " Visible E2E revision."
+            page.visual_description = (page.visual_description or "") + " Visible E2E revision."
         if values.get("change_tool"):
             preset = ComicRepository(db).get_image_generation_tool_preset(FIXTURE["tool_id"])
             preset.workflow = {"invalid-current-tool": {"inputs": {}}}

@@ -208,7 +208,7 @@ class ComfyUIBackend:
             return
         if not isinstance(value, dict):
             return
-        if value.get("storage_kind") == "local_file" and value.get("object_key"):
+        if value.get("object_key"):
             content = await asyncio.to_thread(
                 read_verified_object_bytes,
                 value,
@@ -228,8 +228,6 @@ class ComfyUIBackend:
                 )
                 uploaded[digest] = remote_name
             value["renderer_name"] = remote_name
-        elif value.get("storage_kind") == "renderer_locator" and value.get("renderer_locator"):
-            value["renderer_name"] = value["renderer_locator"]
         for child in value.values():
             await self._resolve_assets(child, uploaded)
 

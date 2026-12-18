@@ -17,7 +17,7 @@
 
 `comaic` 是一个基于 LangChain + FastAPI + Vue 3 的本地优先 AI 漫画生成工作台，核心链路为：
 
-`故事大纲与角色基准 -> 分页脚本与监督审查 -> 画面设定与独立参考原图 -> 按页编译三类 ImageSpec -> 调用所选生图 Provider -> 人工选定最终图片（附可选旁路一致性评测）`
+`故事大纲与项目角色基准 -> 分段规划确认 -> 页面脚本写作与监督审查 -> 画面设定与独立参考原图 -> 按页编译与人工微调 ImageSpec -> 调用所选生图 Provider -> 人工选定最终图片（附可选旁路一致性评测）`
 
 当前定位仍坚持**关键产物可审阅、可编辑、可人工确认**，不做复杂自动分镜、自动选最终图或过度抽象的重型多 Agent 框架；项目数据与具体图片模型解耦。
 
@@ -33,7 +33,7 @@
 | 修改 API、SSE、错误码、i18n、Vue 页面或 Pinia 状态 | [`docs/frontend-and-api.md`](docs/frontend-and-api.md) |
 | 跑测试、写回归、查看离线 E2E 与付费实测边界 | [`docs/testing-and-verification.md`](docs/testing-and-verification.md) |
 | 大纲对话、角色基准、分页规划/Writer/Supervisor/Jev/审查规则 | [`docs/domains/outline-and-scripts.md`](docs/domains/outline-and-scripts.md) |
-| 画面设定草稿派生、参考原图、视觉摘要提示词、选图与 ImageSpec | [`docs/domains/references-and-specs.md`](docs/domains/references-and-specs.md) |
+| 画面设定草稿派生、参考原图、参考图正向提示词、选图与 ImageSpec | [`docs/domains/references-and-specs.md`](docs/domains/references-and-specs.md) |
 | 生图工具 Provider、ComfyUI binding/slot、冻结快照、ViStoryBench 评测 | [`docs/domains/generation-and-eval.md`](docs/domains/generation-and-eval.md) |
 
 ## 文档维护约定（Docs as Code）
@@ -63,9 +63,9 @@
 ### 通用工程规范
 - **配置与数据库方言隔离**：运行时环境变量统一通过 `backend/config.py`（`Settings` / `get_settings()`）读取，禁止在业务代码中分散 `load_dotenv()` / `os.getenv()` 或依赖进程 CWD；业务代码（`api/`、`services/`、`repositories/`、`agents/`、`jobs/`）禁止直接 `import sqlite3`、方言专属 SQL 或绕过 `backend/db/` 自建连接。ORM 结构化 JSON 字段统一使用可移植 `JSONType`（不带 `_json` 后缀），所有外键必须显式声明 `ondelete` 策略。
 - **对象存储抽象**：所有持久化图片与二进制产物统一通过 `backend/storage/`（`ObjectStore` + `ImageIngestService`）读写，数据库中仅存 `object_id -> stored_object.id`（`ondelete="RESTRICT"`），对外统一返回 `object_id` 与 `object_url`（`/api/objects/{object_id}/content`），禁止在业务代码或数据库中保存 `local_path` 或直连 `outputs/`。外部子进程需要本地文件路径时，通过 `store.materialize(keys)` 局部物化。
-- **后台长任务统一提交至 `backend/jobs`**：所有长任务（脚本生成/复审、ImageSpec 编译、漫画出图、参考图生成、参考图提示词批量准备、一致性评测、大纲版本快照）必须通过 `backend/jobs` 在单事务内建 `background_job` 提交执行（启动接口同步校验并返回 `202`），**禁止在 HTTP 请求内执行长任务，禁止在非测试业务代码中调用 `asyncio.run(`**；仅逐 token 的交互式大纲对话（`/api/outline/chat/stream`）保持请求内流式并在更新大纲后提交 `outline_snapshot` Job。handler 读写库统一使用 `ctx.db()` / `ctx.db_if_lease_active()` 短会话（禁止跨线程或跨协程共享 `Session`），取消走 `ctx.cancel_token`，租约超时对账仅转 `suspended` 不自动续跑。
+- **后台长任务统一提交至 `backend/jobs`**：所有长任务（角色基准提取、分段规划、页面脚本写作/复审、ImageSpec 编译、漫画出图、参考图生成、参考图提示词批量准备、一致性评测）必须通过 `backend/jobs` 在单事务内建 `background_job` 提交执行（启动接口同步校验并返回 `202`），**禁止在 HTTP 请求内执行长任务，禁止在非测试业务代码中调用 `asyncio.run(`**；仅逐 token 的交互式大纲对话（`/api/outline/chat/stream`）保持请求内流式，产出新大纲时直接保存 `OutlineVersion` 而不自动覆盖角色表。handler 读写库统一使用 `ctx.db()` / `ctx.db_if_lease_active()` 短会话（禁止跨线程或跨协程共享 `Session`），取消走 `ctx.cancel_token`，租约超时对账仅转 `suspended` 不自动续跑。
 - **枚举优先**：固定可选值统一定义在 `backend/models/enums.py`，ORM 使用 SQLAlchemy `Enum` 存 `.value`，业务层禁止散落裸字符串（仅自由文本或外部可变名称用字符串）。
-- **数据库变更必带迁移**：`0001_initial.py` 已冻结，后续所有表结构变更须在 `backend/migrations/versions/` 新增增量 Alembic 迁移（兼容 SQLite batch 模式与 PostgreSQL），详见 [`docs/database-and-migrations.md`](docs/database-and-migrations.md)。
+- **数据库建库与迁移约定**：项目尚未正式发布前，只保留单一干净的 Alembic 建库基线 `backend/migrations/versions/0001_initial.py`（修改 ORM 后同步更新并验证 `upgrade head -> check -> downgrade base -> upgrade head -> check`，兼顾 SQLite batch 模式与 PostgreSQL）；本机调试期如需保留本地设置数据，使用 `.agent-dev-artifacts/` 下的一次性临时脚本（不提交 Git），详见 [`docs/database-and-migrations.md`](docs/database-and-migrations.md)。
 - **模型客户端工厂**：统一通过 `backend/llm_clients/factory.py` 的 `create_chat_model()` 创建模型，调用方传入冻结的配置快照（`LLMConfigInput`），工厂不自行开启 Session 或缓存模块级全局模型；优先读取 active `llm_config` 的 `default_model`（`.env` 仅作首次初始化默认值，API Key 只存本地 SQLite，设置页明文回显但日志/快照/`job.params`/回复严禁输出）。按 Provider 显式创建对应 LangChain Chat 类，仅 `openai_compatible` 使用 `ChatOpenAI(base_url=...)`；`thinking_enabled` 当前仅对 `LLMProvider.DEEPSEEK` 生效；DeepSeek 与其它 Provider 一样走标准 `response_format`。
 - **结构化输出重试**：使用 `response_format` 的 Agent 必须复用 `backend/agents/structured_output.py` 的 `ainvoke_structured_with_retries()`，只读 `structured_response`，禁止从自然语言或 Markdown 代码块兜底解析 JSON；业务结构校验通过 `validator` 传入，落库与范围校验留在 Service/Repository。
 - **Prompt 管理**：Prompt 文件统一放在 `backend/prompts/`（不得硬编码在 Python 中），经 `backend.utils.prompt_loader.PromptLoader` 读取；白名单内可维护任务 SystemPrompt（`backend/utils/system_prompt_catalog.py`）用 `load_system()` 读取 SQLite 覆盖，协议与普通模板用 `load()`。模型全局提示词由 `GlobalSystemPromptMixin` 在请求边界组合一次且不写入 checkpoint。

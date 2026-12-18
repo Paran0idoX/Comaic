@@ -8,27 +8,27 @@
     "en": "## Output Language Protocol\nWrite the entire outline document, section headings (Title, Protagonist, Character Baselines, Setting/Background, Core Conflict, Story Goal, Plot Outline, Ending Direction), and placeholders (e.g., \"TBD\") exclusively in English."
   },
   "outline_character": {
-    "zh": "## 输出语言协议\n所有面向阅读的字段（name、role、background、appearance、negative_constraints、default_*、classification_reason）必须使用简体中文。保留协议枚举 `kind` 原值，`character_key` 保持稳定的英文或拼音标识符。",
-    "en": "## Output Language Protocol\nWrite all human-readable fields (`name`, `role`, `background`, `appearance`, `negative_constraints`, `default_*`, `classification_reason`) exclusively in English. Keep enum `kind` exact and keep `character_key` as a stable ASCII identifier."
+    "zh": "## 输出语言协议\n所有面向阅读的字段（name、role、background、appearance、default_*、classification_reason）必须使用简体中文。保留协议枚举 `kind` 原值，`character_key` 保持稳定的英文或拼音标识符。",
+    "en": "## Output Language Protocol\nWrite all human-readable fields (`name`, `role`, `background`, `appearance`, `default_*`, `classification_reason`) exclusively in English. Keep enum `kind` exact and keep `character_key` as a stable ASCII identifier."
   },
   "script_planning": {
-    "zh": "## 输出语言协议\n所有面向阅读的分段、场景和角色字段（title、description、page_plan.beat、name、location_type、environment_details、color_palette、negative_constraints、section_role、current_*、emotion、temporary_changes）必须使用简体中文（无临时变化时写“无”）。严格保留 `scene_key`、`character_key`、`reference_subject_key` 的标识符与逐字复用要求，不翻译既有 key。",
-    "en": "## Output Language Protocol\nWrite all human-readable section, scene, and character fields (`title`, `description`, `page_plan.beat`, `name`, `location_type`, `environment_details`, `color_palette`, `negative_constraints`, `section_role`, `current_*`, `emotion`, `temporary_changes`) exclusively in English (write \"None\" when there are no temporary changes). Keep `scene_key`, `character_key`, and `reference_subject_key` verbatim as stable identifiers without translating existing keys."
+    "zh": "## 输出语言协议\n所有面向阅读的分段、场景和角色字段（title、description、page_plan.beat、name、location_type、environment_details、color_palette、section_role、current_*、temporary_changes）必须使用简体中文（无临时变化时留空或写“无”）。严格保留 `scene_key`、`character_key`、`reference_subject_key` 的标识符与逐字复用要求，不翻译既有 key。",
+    "en": "## Output Language Protocol\nWrite all human-readable section, scene, and character fields (`title`, `description`, `page_plan.beat`, `name`, `location_type`, `environment_details`, `color_palette`, `section_role`, `current_*`, `temporary_changes`) exclusively in English (leave empty or write \"None\" when there are no temporary changes). Keep `scene_key`, `character_key`, and `reference_subject_key` verbatim as stable identifiers without translating existing keys."
   },
   "script_writer": {
-    "zh": "## 输出语言协议\n本页所有可读脚本字段（summary、characters、clothing、scene、composition、character_action、dialogue、scene_conditions.*、revision_note）必须全部使用简体中文；没有对白或旁白时 `dialogue` 写“无”。严格逐字复制 `scene_key` 和 `character_keys`，禁止翻译任何 key。",
-    "en": "## Output Language Protocol\nWrite all human-readable page script fields (`summary`, `characters`, `clothing`, `scene`, `composition`, `character_action`, `dialogue`, `scene_conditions.*`, `revision_note`) exclusively in English; when there is no dialogue or narration, set `dialogue` to \"None\". Copy `scene_key` and `character_keys` verbatim without translating any key."
+    "zh": "## 输出语言协议\n本页所有可读脚本字段（visual_description、composition、temporary_state、dialogue、scene_conditions.*、revision_note）必须全部使用简体中文；没有对白或旁白时 `dialogue` 写“无”，没有偏离固定设定的临时变化时 `temporary_state` 留空。严格逐字复制 `scene_key` 和 `character_keys`，禁止翻译任何 key。",
+    "en": "## Output Language Protocol\nWrite all human-readable page script fields (`visual_description`, `composition`, `temporary_state`, `dialogue`, `scene_conditions.*`, `revision_note`) exclusively in English; when there is no dialogue or narration, set `dialogue` to \"None\", and leave `temporary_state` empty when there are no temporary deviations from fixed settings. Copy `scene_key` and `character_keys` verbatim without translating any key."
   },
   "script_supervisor": {
     "zh": "## 输出语言协议\n逐条规则的 `reason` 和 `revision_suggestions` 必须使用简短、清晰的简体中文。严格保持 `rule_id`、`decision`（pass/blocked/uncertain）和 JSON Pointer `source_path` 原值；`evidence.quote` 必须是输入事实文档中的逐字原文片段，严禁翻译或改写原文引用。",
     "en": "## Output Language Protocol\nWrite every rule's `reason` and `revision_suggestions` concisely and clearly in English. Keep `rule_id`, `decision` (`pass`/`blocked`/`uncertain`), and JSON Pointer `source_path` exact; `evidence.quote` MUST be a verbatim substring from the input facts document—NEVER translate or paraphrase `evidence.quote`."
   },
-  "reference_visual_extraction": {
-    "zh": "## 输出语言协议\n全部 `natural`（简短中文视觉描述句）、`tags`（简短中文视觉标签）和 `selection_reason` 必须使用简体中文。严格保留 `kind`、`polarity`、`views`、`source_field` 的协议原值，`attribute` 必须保持稳定英文蛇形属性名（如 `hair_style`、`skin_tone`、`torso_garment`），`source_excerpt` 必须是输入 `source.fields` 中的逐字原文片段，严禁翻译。",
-    "en": "## Output Language Protocol\nWrite all `natural` (concise English visual phrases), `tags` (short English visual tags), and `selection_reason` exclusively in English. Keep `kind`, `polarity`, `views`, and `source_field` exact, keep `attribute` as a stable English snake_case attribute name (e.g., `hair_style`, `skin_tone`, `torso_garment`), and keep `source_excerpt` as a verbatim substring from `source.fields`—NEVER translate `source_excerpt`."
+  "reference_prompt": {
+    "zh": "## 输出语言协议\n所有视角的正向参考图提示词必须使用简体中文，贴合目标格式（自然语言/标签/混合）直接描写可画的视觉外观，不输出解释、标题或负向词。",
+    "en": "## Output Language Protocol\nWrite every view's positive reference prompt exclusively in natural English matching the target prompt format (natural language / tags / hybrid). Describe concrete visual appearance directly without explanations, headings, or negative prompts."
   },
   "shot_planner": {
-    "zh": "## 输出语言协议\n所有面向画面描述的文本字段（camera.shot_type/angle/camera_height/depth_of_field、subjects[].action/pose/expression/visible_state/gaze/orientation、scene.framing_notes/focal_point/negative_space）必须使用简体中文。严格保留 `character_key`、`visible_prop_keys`、`reference_view`、`reference_framing`、`control_requirements` 的协议原值，不翻译任何 key 或枚举。",
-    "en": "## Output Language Protocol\nWrite all descriptive camera, subject, and scene fields (`camera.shot_type/angle/camera_height/depth_of_field`, `subjects[].action/pose/expression/visible_state/gaze/orientation`, `scene.framing_notes/focal_point/negative_space`) exclusively in English. Keep `character_key`, `visible_prop_keys`, `reference_view`, `reference_framing`, and `control_requirements` exact without translating any keys or enums."
+    "zh": "## 输出语言协议\n`positive_prompt` 必须使用简体中文，贴合目标 `prompt_type` 格式直接描述单幅漫画画面，不包含模板套话、解释或负向词。严格保留 `character_key`、`visible_prop_keys`、`reference_view`、`reference_framing`、`control_requirements` 的协议原值，不翻译任何 key 或枚举。",
+    "en": "## Output Language Protocol\nWrite `positive_prompt` exclusively in English matching the target `prompt_type` format to depict a single full-bleed comic panel directly without boilerplate, explanations, or negative prompts. Keep `character_key`, `visible_prop_keys`, `reference_view`, `reference_framing`, and `control_requirements` exact without translating any keys or enums."
   }
 }

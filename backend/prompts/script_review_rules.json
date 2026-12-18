@@ -21,7 +21,7 @@
     "id": "consistent_state",
     "name": "动作与状态一致",
     "enabled": true,
-    "criterion": "summary、characters、clothing、scene、composition、character_action、dialogue 中的动作和可见状态可以同时成立。同一物品不能同时在两处。分段 current_* 是基础造型，current_state、emotion、temporary_changes 是剧情参考，本页明确局部状态覆盖基础值；不能要求段末变化提前出现。湿衣、伤痕、破损、门窗开合和物品归属应从本页与绑定设定独立还原，不能只写同前页。不重复叠加基础状态制造不存在的矛盾。",
+    "criterion": "visual_description、composition、temporary_state、dialogue 中的动作和可见状态可以同时成立。同一物品不能同时在两处。分段 current_* 是基础造型，temporary_changes 是剧情参考，本页 temporary_state 覆盖基础值；不能要求段末变化提前出现。湿衣、伤痕、破损、门窗开合和物品归属应从本页与绑定设定独立还原，不能只写同前页。不重复叠加基础状态制造不存在的矛盾。",
     "allowed_examples": "人物当前湿衣，但分段默认干燥；唯一银表只在桌面，左腕明确为空。",
     "blocked_examples": "同一支笔同时在手中和桌上；眼镜正在戴上却又已经戴好。",
     "jev_context_sources": [
@@ -33,8 +33,8 @@
     "id": "visible_bindings",
     "name": "可见人物绑定",
     "enabled": true,
-    "criterion": "本页实际可见人物与 character_keys 和已绑定角色姓名一致，characters 按完整姓名逐人列出。composition、character_action 中实际可见人物也需要绑定。画外音、对白提名及未入镜人物不要求绑定；无人页允许空人物列表，明确无角色出场即可，不要求穷举倒影和所有人物痕迹。",
-    "allowed_examples": "空房间，character_keys=[]，characters=无角色出场；对白提到画外人物。",
+    "criterion": "本页实际可见人物与 character_keys 和已绑定角色姓名一致，visual_description 按完整姓名明确可见人物。composition 中实际可见人物也需要绑定。画外音、对白提名及未入镜人物不要求绑定；无人页允许空人物列表，明确无角色出场即可，不要求穷举倒影和所有人物痕迹。",
+    "allowed_examples": "空房间，character_keys=[]，visual_description 中明确无角色出场；对白提到画外人物。",
     "blocked_examples": "两个明确入镜人物，却只绑定其中一个；绑定角色与可见人物姓名不一致。",
     "jev_context_sources": [
       "bound_characters"
@@ -44,7 +44,7 @@
     "id": "character_constraints",
     "name": "角色固定设定",
     "enabled": true,
-    "criterion": "本页人物符合实际固定身份、固定外貌、真实禁止项及当前基础造型。大纲默认发型、服装、配件可被分段造型覆盖，本页临时变化可以覆盖基础状态，不能因湿衣、伤痕或破损本身而退回。唯一配件只表示数量唯一，不自动表示永不取下；本页明确左腕空着而唯一银表只放桌面，不能再叠加基础腕表制造复制。仅明确永不取下或不得取下的配件不能取下、遗失、复制或放桌面；握住或打开且仍连接合法。",
+    "criterion": "本页人物符合实际固定身份、固定外貌及当前基础造型。大纲默认发型、服装、配件可被分段造型覆盖，本页 temporary_state 可以覆盖基础状态，不能因湿衣、伤痕或破损本身而退回。唯一配件只表示数量唯一，不自动表示永不取下；本页明确左腕空着而唯一银表只放桌面，不能再叠加基础腕表制造复制。",
     "allowed_examples": "分段换成蓝衣；唯一银表已取下放桌面且左腕为空；握住仍挂在颈部的固定吊坠。",
     "blocked_examples": "明确永不取下的吊坠被放到桌面；固定眼睛颜色被改写；唯一配件出现两件。",
     "jev_context_sources": [
@@ -56,8 +56,8 @@
     "id": "scene_constraints",
     "name": "固定场景一致",
     "enabled": true,
-    "criterion": "本页与实际 scene_key 绑定地点的建筑、布局、材质、固定陈设和地点身份一致。人工重绑按实际绑定场景复审，原 page_plan 地点不是复审禁令。版本 2 固定地点定义与本页局部状态分开；目录中的禁止固化人物、天气、光照、临时物品等定义范围说明不是画面禁令，允许实际剧情人物、物品和环境条件。真正地点身份禁止项仍需遵守。",
-    "allowed_examples": "版本 2 场景写禁止固定天气，本页允许雨天；人工将书房页重绑走廊后文字也改为走廊。",
+    "criterion": "本页与实际 scene_key 绑定地点的建筑、布局、材质、固定陈设和地点身份一致。人工重绑按实际绑定场景复审，原 page_plan 地点不是复审禁令。固定地点定义与本页局部状态、剧情人物、物品和环境条件分开。",
+    "allowed_examples": "固定地点描述建筑与陈设，本页允许雨天或新增剧情人物；人工将书房页重绑走廊后文字也改为走廊。",
     "blocked_examples": "实际绑定灰石走廊，脚本却画木墙住宅厨房；把露天连廊改成封闭房间。",
     "jev_context_sources": [
       "bound_scene"
@@ -67,7 +67,7 @@
     "id": "scene_conditions",
     "name": "页面条件一致",
     "enabled": true,
-    "criterion": "只检查本页已填写 time_of_day、weather、lighting、atmosphere 与本页文字是否矛盾。四项可分别为空，只填 atmosphere 合法；空项表示未指定，不表示禁止出现。固定地点不锁定条件，不要求同地点各页条件恒定。历史无独立条件时兼容原场景。",
+    "criterion": "只检查本页已填写 time_of_day、weather、lighting、atmosphere 与本页文字是否矛盾。四项可分别为空，只填 atmosphere 合法；空项表示未指定，不表示禁止出现。固定地点不锁定条件，不要求同地点各页条件恒定。",
     "allowed_examples": "只填写 atmosphere=宁静，其它项为空；同地点前页白天、本页夜晚。",
     "blocked_examples": "weather 明确无雨，画面却写大雨；lighting 明确明亮，本页写全黑无光。",
     "jev_context_sources": [
@@ -79,7 +79,7 @@
     "id": "core_story",
     "name": "核心剧情成立",
     "enabled": true,
-    "criterion": "本页核心剧情与逐页 page_plan.beat、大纲及当前分段成立，只审查输入的当前分段。分段描述是节奏参考，不能把未提供的历史地点、逐字站位或可选细节当硬要求。人工重绑以实际场景为准，旧 page_plan.scene_key 不阻断复审，但仍检查 beat。历史没有 page_plan 时兼容节奏描述。可选细节、措辞精简、正常重复、可理解且不改变对象的笔误及未出现的假设风险不违规。复杂因果推理或信息不足时 Jev 返回 uncertain。",
+    "criterion": "本页核心剧情与逐页 page_plan.beat、大纲及当前分段成立，只审查输入的当前分段。分段描述是节奏参考，不能把未提供的历史地点、逐字站位或可选细节当硬要求。人工重绑以实际场景为准，旧 page_plan.scene_key 不阻断复审，但仍检查 beat。可选细节、措辞精简、正常重复、可理解且不改变对象的笔误及未出现的假设风险不违规。复杂因果推理或信息不足时返回 uncertain。",
     "allowed_examples": "核心是拿到钥匙，站位与节奏描述稍有不同；人工改换场景但关键剧情保持。",
     "blocked_examples": "落点要求人物已经拿到铜钥匙，但页面完全没有这件物品或相关核心事件。",
     "jev_context_sources": [

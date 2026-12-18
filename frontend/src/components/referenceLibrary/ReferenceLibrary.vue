@@ -13,40 +13,43 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
+import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import { apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
+import {
+  listImageSpecPresets,
+  renderNegativePresetForPromptType,
+  type ImageSpecPreset,
+} from '@/api/imageSpecs'
 import type { BackgroundJob } from '@/api/jobs'
 import type { AIOutputLanguageOverride } from '@/api/settings'
 import {
   approveReferenceImage,
-  bindSceneReferenceSubject,
   continueReferenceTask,
-  createReferenceSubject,
   createReferenceTask,
   getReferenceTask,
   listReferenceCategories,
-  listReferenceSubjects,
   listReferenceTasks,
   previewReferencePrompts,
-  updateReferenceSubject,
-  visualProfileRefs,
   type ReferenceCategory,
   type ReferenceCategoryDefinition,
   type ReferenceImage,
   type ReferenceRequest,
   type ReferenceRole,
   type ReferenceSize,
-  type ReferenceSubject,
   type ReferenceTask,
-  type VisualProfile,
 } from '@/api/references'
 import {
+  createProjectProp,
+  createProjectScene,
   setVisualAssetStatus,
+  updateProjectProp,
+  updateProjectScene,
   uploadVisualAsset,
   type OutfitVariant,
-  type SceneVisualVersion,
+  type ProjectProp,
+  type ProjectScene,
   type VisualAsset,
 } from '@/api/visualSettings'
 import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
@@ -54,11 +57,15 @@ import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
+import ProjectSceneDialog, {
+  type ProjectSceneFormPayload,
+} from '@/components/visualSettings/ProjectSceneDialog.vue'
 import {
   createFocusThrottle,
   FOCUS_REFRESH_COOLDOWN_MS,
 } from '@/components/visualSettings/visualSettingsUi'
 import { useTargetJobWatchers } from '@/composables/useJob'
+import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import {
   applyReferenceRunToTask,
   createReferenceGenerationRunState,
@@ -81,16 +88,15 @@ import {
 } from './referenceLibrary'
 import ReferenceBatchGenerator from './ReferenceBatchGenerator.vue'
 import ReferenceQuickPicker from './ReferenceQuickPicker.vue'
-import VisualProfileEditor from './VisualProfileEditor.vue'
 
 const props = defineProps<{
   projectId: number | null
-  scriptTaskId: number | null
+  scriptId: number | null
   characters: Array<{ id: number; label: string }>
+  scenes: ProjectScene[]
+  propsList: ProjectProp[]
   outfits: OutfitVariant[]
-  currentCharacters?: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
-  scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>
-  sceneVersions?: SceneVisualVersion[]
+  currentCharacters?: Array<{ character_id: number; outfit_variant_id: number | null }>
   assets: VisualAsset[]
   tools: ImageGenerationTool[]
   approvingOutfitId?: number | null
@@ -98,8 +104,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   changed: []
-  task: [task: ReferenceTask, scriptTaskId: number | null]
-  bound: [sceneId: number, subjectId: number | null]
+  task: [task: ReferenceTask, scriptId: number | null]
   approveOutfit: [outfitId: number]
 }>()
 
@@ -115,7 +120,6 @@ const jobsStore = useJobsStore()
 const catalog = ref<ReferenceCategoryDefinition[]>([])
 const categories = computed(() => catalog.value.map((item) => item.entity_type))
 const catalogFailed = ref(false)
-const subjects = ref<ReferenceSubject[]>([])
 const tasks = ref<ReferenceTask[]>([])
 const category = ref<ReferenceCategory>('character')
 const selectedOwnerKey = ref<string | null>(null)
@@ -138,19 +142,23 @@ const uploadDialog = ref(false)
 const generateDialog = ref(false)
 const batchContext = ref<{
   projectId: number
-  scriptTaskId: number | null
+  scriptId: number | null
   characters: Array<{ id: number; label: string }>
-  subjects: ReferenceSubject[]
+  scenes: ProjectScene[]
+  propsList: ProjectProp[]
   catalog: ReferenceCategoryDefinition[]
   tools: ImageGenerationTool[]
   assets: VisualAsset[]
   outfits: OutfitVariant[]
-  currentCharacters: Array<{ outline_character_id: number | null; outfit_variant_id: number | null }>
-  scenes: Array<{ id: number; name: string; reference_subject_id?: number | null }>
-  sceneVersions: SceneVisualVersion[]
+  currentCharacters: Array<{ character_id: number; outfit_variant_id: number | null }>
+  negativePresets: ImageSpecPreset[]
   taskUpdates: ReferenceTask[]
 } | null>(null)
 const subjectDialog = ref(false)
+const sceneDialogVisible = ref(false)
+const editingScene = ref<ProjectScene | null>(null)
+const subjectInitialSnapshot = ref('')
+const advancedGeneratePanels = ref<string[]>([])
 const saving = ref(false)
 const promptLoading = ref(false)
 const submitting = ref(false)
@@ -165,14 +173,11 @@ const fileInputKey = ref(0)
 const uploadFileInputId = 'reference-upload-file-input'
 const selectedFiles = ref<File[]>([])
 const promptBaseline = ref('')
-const visualProfiles = ref<VisualProfile[]>([])
 const previewReady = ref(false)
-const visualDirty = ref(false)
-const visualBusy = ref(false)
-const profileRebuilt = ref(false)
+const negativePresets = ref<ImageSpecPreset[]>([])
+const negativePromptEdited = ref(false)
 const editedSubjectId = ref<number | null>(null)
-const bindSceneId = ref<number | null>(null)
-const inputContextScriptTaskId = ref<number | null>(null)
+const inputContextScriptId = ref<number | null>(null)
 let loadSequence = 0
 let promptSequence = 0
 const taskScriptContexts = new Map<number, number | null>()
@@ -181,11 +186,18 @@ const taskRefreshSequences = new Map<number, number>()
 const focusRefreshThrottle = createFocusThrottle(FOCUS_REFRESH_COOLDOWN_MS)
 
 const subjectForm = reactive({
-  entity_type: 'scene' as 'scene' | 'prop',
+  entity_type: 'prop' as 'scene' | 'prop',
   name: '',
   description: '',
-  negative_constraints: '',
 })
+const snapshotSubjectForm = () =>
+  JSON.stringify({
+    name: subjectForm.name,
+    description: subjectForm.description,
+  })
+const subjectDialogDirty = computed(
+  () => subjectDialog.value && snapshotSubjectForm() !== subjectInitialSnapshot.value,
+)
 const uploadForm = reactive({
   role: 'identity_face' as ReferenceRole,
   outfit_variant_id: null as number | null,
@@ -202,39 +214,51 @@ const generateForm = reactive({
   sizes: {} as Partial<Record<ReferenceRole, ReferenceSize>>,
   source_mode: 'auto' as 'auto' | 'none' | 'manual',
   source_asset_ids: [] as number[],
-  prompts: {} as Partial<Record<ReferenceRole, { positive: string; negative: string }>>,
+  prompts: {} as Partial<Record<ReferenceRole, string>>,
+  negative_prompt_preset_id: null as number | null,
+  negative_prompt: '',
 })
 
-const owners = computed<ReferenceOwner[]>(() =>
-  category.value === 'character'
-    ? props.characters.map((character) => ({
-        key: `character:${character.id}`,
-        category: 'character',
-        name: character.label,
-        characterId: character.id,
-        subjectId: null,
-        description: '',
-        negativeConstraints: '',
+const owners = computed<ReferenceOwner[]>(() => {
+  if (category.value === 'character') {
+    return props.characters.map((character) => ({
+      key: `character:${character.id}`,
+      category: 'character',
+      name: character.label,
+      characterId: character.id,
+      sceneId: null,
+      propId: null,
+      description: '',
+    }))
+  }
+  if (category.value === 'scene') {
+    return props.scenes
+      .filter((scene) => scene.status !== 'archived')
+      .map((scene) => ({
+        key: `scene:${scene.id}`,
+        category: 'scene',
+        name: scene.name,
+        characterId: null,
+        sceneId: scene.id,
+        propId: null,
+        description: scene.environment_details,
       }))
-    : subjects.value
-        .filter(
-          (subject) =>
-            subject.project_id === props.projectId && subject.entity_type === category.value,
-        )
-        .map((subject) => ({
-          key: `${subject.entity_type}:${subject.id}`,
-          category: subject.entity_type,
-          name: subject.name,
-          characterId: null,
-          subjectId: subject.id,
-          description: subject.description,
-          negativeConstraints: subject.negative_constraints,
-        })),
-)
+  }
+  return props.propsList
+    .filter((prop) => prop.status !== 'archived')
+    .map((prop) => ({
+      key: `prop:${prop.id}`,
+      category: 'prop',
+      name: prop.name,
+      characterId: null,
+      sceneId: null,
+      propId: prop.id,
+      description: prop.description,
+    }))
+})
 const selectedOwner = computed(
   () => owners.value.find((owner) => owner.key === selectedOwnerKey.value) ?? null,
 )
-const editingFixedScene = computed(() => subjectForm.entity_type === 'scene')
 const sceneScopeOptions = computed<Array<{ id: number; status: string; label: string }>>(() => [])
 const sceneScopeAvailable = computed(
   () =>
@@ -255,14 +279,7 @@ const availableAssets = computed(() => [
 ])
 const currentAssets = computed(() =>
   selectedOwner.value && props.projectId !== null
-    ? ownerAssets(
-        availableAssets.value,
-        {
-          ...selectedOwner.value,
-          ...(category.value === 'scene' ? { sceneVersionId: selectedSceneScope.value || null } : {}),
-        },
-        props.projectId,
-      )
+    ? ownerAssets(availableAssets.value, selectedOwner.value, props.projectId)
     : [],
 )
 
@@ -283,16 +300,18 @@ const filteredAssets = computed(() =>
 const currentTasks = computed(() =>
   selectedOwner.value
     ? tasks.value
-        .filter(
-          (task) =>
-            task.project_id === props.projectId &&
-            task.entity_type === selectedOwner.value!.category &&
-            (selectedOwner.value!.category === 'character'
-              ? task.entity_id === selectedOwner.value!.characterId
-              : task.reference_subject_id === selectedOwner.value!.subjectId &&
-                (selectedOwner.value!.category !== 'scene' ||
-                  (task.entity_id ?? null) === (selectedSceneScope.value || null))),
-        )
+        .filter((task) => {
+          if (task.project_id !== props.projectId || task.entity_type !== selectedOwner.value!.category) {
+            return false
+          }
+          if (selectedOwner.value!.category === 'character') {
+            return task.character_id === selectedOwner.value!.characterId
+          }
+          if (selectedOwner.value!.category === 'scene') {
+            return task.scene_id === selectedOwner.value!.sceneId
+          }
+          return task.prop_id === selectedOwner.value!.propId
+        })
         .sort((a, b) => b.id - a.id)
     : [],
 )
@@ -318,7 +337,7 @@ const roleOptions = computed(() => categoryRoles(editorOwner.value?.category ?? 
 const outfitOptions = computed(() =>
   editorOutfits.value.filter(
     (outfit) =>
-      outfit.outline_character_id === editorOwner.value?.characterId &&
+      outfit.character_id === editorOwner.value?.characterId &&
       outfit.status !== 'archived',
   ),
 )
@@ -328,8 +347,7 @@ const sourceOptions = computed(() =>
     (asset) =>
       asset.project_id === editorProjectId.value &&
       asset.status === 'approved' &&
-      (Boolean(asset.object_url) ||
-        (selectedTool.value?.provider === 'comfyui' && Boolean(asset.renderer_locator))) &&
+      Boolean(asset.object_url) &&
       ['character', 'scene', 'prop'].includes(asset.entity_type),
   ),
 )
@@ -426,13 +444,11 @@ const withinCapacity = computed(
 const promptsReady = computed(
   () =>
     generateForm.roles.length > 0 &&
-    generateForm.roles.every((role) => Boolean(generateForm.prompts[role]?.positive.trim())),
+    generateForm.roles.every((role) => Boolean((generateForm.prompts[role] || '').trim())),
 )
 const canSubmit = computed(
   () =>
     previewReady.value &&
-    !visualDirty.value &&
-    !visualBusy.value &&
     editorOwner.value !== null &&
     generateForm.tool_preset_id !== null &&
     promptsReady.value &&
@@ -458,23 +474,14 @@ const canCreate = computed(
       generateForm.outfit_variant_id != null),
 )
 const requestCount = computed(() => generateForm.roles.length * generateForm.candidate_count)
-const boundScenes = computed(() =>
-  props.scenes.filter((scene) => scene.reference_subject_id === selectedOwner.value?.subjectId),
-)
-const historicalAssets = computed(() =>
-  props.assets.filter(
-    (asset) =>
-      asset.entity_type === 'control' ||
-      (asset.entity_type === 'scene' && !asset.reference_subject_id),
-  ),
-)
 const locationUnavailable = computed(
   () =>
     !loading.value &&
-    (((Number(route.query.character_id) > 0 || Number(route.query.reference_subject_id) > 0) &&
+    (((Number(route.query.character_id) > 0 ||
+      Number(route.query.scene_id) > 0 ||
+      Number(route.query.prop_id) > 0) &&
       !selectedOwner.value) ||
       (Number(route.query.reference_task_id) > 0 && !displayedTask.value) ||
-      (category.value === 'scene' && !sceneScopeAvailable.value) ||
       (category.value === 'character' &&
         selectedOutfitScope.value > 0 &&
         !outfitScopeOptions.value.some((option) => option.id === selectedOutfitScope.value))),
@@ -493,38 +500,126 @@ const recompileSpecsLocation = computed<RouteLocationRaw>(() => ({
   path: '/image-specs',
   query: {
     project_id: props.projectId !== null ? String(props.projectId) : undefined,
-    script_task_id: props.scriptTaskId !== null ? String(props.scriptTaskId) : undefined,
+    script_id: props.scriptId !== null ? String(props.scriptId) : undefined,
   },
 }))
 
-// 单趟预计算各对象已确认数量，避免下拉项渲染期重复执行 O(N×M log M) 筛选排序。
+const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => ({
+  path: '/settings',
+  query: { tab: 'image-tools', section: 'negative-presets', return_to: route.fullPath },
+  hash: '#negative-presets',
+}))
+
+const isRolePromptReady = (role: ReferenceRole) => Boolean((generateForm.prompts[role] || '').trim())
+
+const hasUnsavedGenerateEdits = computed(() => {
+  if (!generateDialog.value) return false
+  if (negativePromptEdited.value) return true
+  if (promptBaseline.value && JSON.stringify(generateForm.prompts) !== promptBaseline.value) {
+    return true
+  }
+  return false
+})
+
+const hasAdvancedGenerateIssue = computed(
+  () =>
+    requiresCanvas.value ||
+    !toolSupportsSize.value ||
+    !sizesValid.value ||
+    !sourceSupported.value ||
+    !selectedSourcesAvailable.value ||
+    !withinCapacity.value,
+)
+
+const editorUnsavedGuard = useUnsavedGuard({
+  isDirty: () => subjectDialogDirty.value || hasUnsavedGenerateEdits.value,
+})
+
+const confirmDiscardEdit = async (dirty: boolean, busy: boolean): Promise<boolean> => {
+  if (busy) return false
+  if (!dirty) return true
+  return editorUnsavedGuard.confirmDiscard()
+}
+
+const handleSubjectDialogBeforeClose = async (done: () => void) => {
+  if (await confirmDiscardEdit(subjectDialogDirty.value, saving.value)) {
+    done()
+  }
+}
+
+const requestCloseSubjectDialog = async () => {
+  if (await confirmDiscardEdit(subjectDialogDirty.value, saving.value)) {
+    subjectDialog.value = false
+  }
+}
+
+const handleGenerateDialogBeforeClose = async (done: () => void) => {
+  if (await confirmDiscardEdit(hasUnsavedGenerateEdits.value, submitting.value)) {
+    done()
+  }
+}
+
+const requestCloseGenerateDialog = async () => {
+  if (await confirmDiscardEdit(hasUnsavedGenerateEdits.value, submitting.value)) {
+    generateDialog.value = false
+  }
+}
+
+const loadNegativePresets = async () => {
+  try {
+    negativePresets.value = await listImageSpecPresets('negative_prompt')
+    if (generateDialog.value && !negativePromptEdited.value) {
+      if (
+        generateForm.negative_prompt_preset_id === null ||
+        !negativePresets.value.some((item) => item.id === generateForm.negative_prompt_preset_id)
+      ) {
+        const defaultNegative =
+          negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
+        generateForm.negative_prompt_preset_id = defaultNegative?.id ?? null
+      }
+      syncGenerateNegativePromptFromPreset(false)
+    }
+  } catch {
+    negativePresets.value = []
+  }
+}
+
+const syncGenerateNegativePromptFromPreset = (force = false) => {
+  if (!force && negativePromptEdited.value) return
+  const preset =
+    negativePresets.value.find((item) => item.id === generateForm.negative_prompt_preset_id) ??
+    null
+  generateForm.negative_prompt = renderNegativePresetForPromptType(
+    preset,
+    selectedTool.value?.prompt_type,
+  )
+}
+
+const handleNegativePresetChange = () => {
+  negativePromptEdited.value = false
+  syncGenerateNegativePromptFromPreset(true)
+}
+
 const approvedCountByOwnerKey = computed(() => {
   const counts = new Map<string, number>()
   if (props.projectId === null) return counts
   for (const asset of availableAssets.value) {
     if (asset.project_id !== props.projectId || asset.status !== 'approved') continue
     const key =
-      asset.entity_type === 'character'
-        ? asset.entity_id !== null
-          ? `character:${asset.entity_id}`
-          : null
-        : asset.reference_subject_id != null
-          ? `${asset.entity_type}:${asset.reference_subject_id}`
-          : null
+      asset.entity_type === 'character' && asset.character_id !== null
+        ? `character:${asset.character_id}`
+        : asset.entity_type === 'scene' && asset.scene_id !== null
+          ? `scene:${asset.scene_id}`
+          : asset.entity_type === 'prop' && asset.prop_id !== null
+            ? `prop:${asset.prop_id}`
+            : null
     if (key) counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   return counts
 })
 
-const approvedCount = (owner: ReferenceOwner) => {
-  if (props.projectId === null) return 0
-  if (owner.sceneVersionId === undefined) {
-    return approvedCountByOwnerKey.value.get(owner.key) ?? 0
-  }
-  return ownerAssets(availableAssets.value, owner, props.projectId).filter(
-    (asset) => asset.status === 'approved',
-  ).length
-}
+const approvedCount = (owner: ReferenceOwner) =>
+  props.projectId === null ? 0 : (approvedCountByOwnerKey.value.get(owner.key) ?? 0)
 
 const taskRoles = (task: ReferenceTask) =>
   task.selected_roles?.length
@@ -550,7 +645,7 @@ const outfitScopeOptions = computed(() => {
   return props.outfits
     .filter(
       (outfit) =>
-        outfit.outline_character_id === selectedOwner.value?.characterId &&
+        outfit.character_id === selectedOwner.value?.characterId &&
         (outfit.status !== 'archived' || knownIds.has(outfit.id)),
     )
     .map((outfit) => ({
@@ -628,18 +723,21 @@ const displayedTaskRoles = computed(() => {
 const characterLabelById = computed(
   () => new Map(props.characters.map((item) => [item.id, item.label])),
 )
-const subjectNameById = computed(
-  () => new Map(subjects.value.map((item) => [item.id, item.name])),
+const sceneNameById = computed(
+  () => new Map(props.scenes.map((item) => [item.id, item.name])),
+)
+const propNameById = computed(
+  () => new Map(props.propsList.map((item) => [item.id, item.name])),
 )
 const assetLabel = (asset: VisualAsset) => {
   const ownerName =
-    asset.entity_type === 'character'
-      ? asset.entity_id !== null
-        ? characterLabelById.value.get(asset.entity_id)
-        : undefined
-      : asset.reference_subject_id != null
-        ? subjectNameById.value.get(asset.reference_subject_id)
-        : undefined
+    asset.entity_type === 'character' && asset.character_id !== null
+      ? characterLabelById.value.get(asset.character_id)
+      : asset.entity_type === 'scene' && asset.scene_id !== null
+        ? sceneNameById.value.get(asset.scene_id)
+        : asset.entity_type === 'prop' && asset.prop_id !== null
+          ? propNameById.value.get(asset.prop_id)
+          : undefined
   return `${ownerName || t(`referenceLibrary.categories.${asset.entity_type}`)} · ${roleLabel(asset.role)} · v${asset.version}`
 }
 
@@ -725,13 +823,10 @@ const syncLocation = (owner: ReferenceOwner | null, taskId: number | null = null
     ...route.query,
     tab: 'references',
     reference_category: category.value,
-    script_task_id: props.scriptTaskId ? String(props.scriptTaskId) : undefined,
+    script_id: props.scriptId ? String(props.scriptId) : undefined,
     character_id: owner?.characterId ? String(owner.characterId) : undefined,
-    reference_subject_id: owner?.subjectId ? String(owner.subjectId) : undefined,
-    scene_visual_version_id:
-      owner?.category === 'scene' && selectedSceneScope.value > 0
-        ? String(selectedSceneScope.value)
-        : undefined,
+    scene_id: owner?.sceneId ? String(owner.sceneId) : undefined,
+    prop_id: owner?.propId ? String(owner.propId) : undefined,
     reference_outfit_id:
       owner?.category === 'character' && selectedOutfitScope.value >= 0
         ? String(selectedOutfitScope.value)
@@ -748,18 +843,17 @@ const applyLocation = () => {
     category.value = requestedCategory as ReferenceCategory
   }
   const characterId = Number(route.query.character_id)
-  const subjectId = Number(route.query.reference_subject_id)
+  const sceneId = Number(route.query.scene_id)
+  const propId = Number(route.query.prop_id)
   const requestedTaskId = Number(route.query.reference_task_id)
   const requestedOutfitId =
     route.query.reference_outfit_id == null ? -1 : Number(route.query.reference_outfit_id)
-  if (subjectId > 0) {
-    const subject = subjects.value.find((item) => item.id === subjectId)
-    if (subject) {
-      category.value = subject.entity_type
-      selectedOwnerKey.value = `${subject.entity_type}:${subject.id}`
-    } else {
-      selectedOwnerKey.value = null
-    }
+  if (sceneId > 0) {
+    category.value = 'scene'
+    selectedOwnerKey.value = `scene:${sceneId}`
+  } else if (propId > 0) {
+    category.value = 'prop'
+    selectedOwnerKey.value = `prop:${propId}`
   } else if (characterId > 0) {
     category.value = 'character'
     selectedOwnerKey.value = `character:${characterId}`
@@ -771,8 +865,10 @@ const applyLocation = () => {
       category.value = exactTask.entity_type
       selectedOwnerKey.value =
         exactTask.entity_type === 'character'
-          ? `character:${exactTask.entity_id}`
-          : `${exactTask.entity_type}:${exactTask.reference_subject_id}`
+          ? `character:${exactTask.character_id}`
+          : exactTask.entity_type === 'scene'
+            ? `scene:${exactTask.scene_id}`
+            : `prop:${exactTask.prop_id}`
     } else {
       selectedOwnerKey.value = null
     }
@@ -868,34 +964,32 @@ const referenceWatchers = useTargetJobWatchers('reference_generation_task', {
 
 const watchTask = (
   task: ReferenceTask,
-  scriptTaskId = props.scriptTaskId,
+  scriptId = props.scriptId,
   explicitJob?: BackgroundJob | null,
 ) => {
   knownTasks.set(task.id, task)
-  taskScriptContexts.set(task.id, scriptTaskId)
+  taskScriptContexts.set(task.id, scriptId)
   referenceWatchers.watch(task.id, explicitJob)
 }
 
 const refresh = async () => {
   const projectId = props.projectId
-  const scriptTaskId = props.scriptTaskId
+  const scriptId = props.scriptId
   const requestedTaskId = Number(route.query.reference_task_id)
-  const requestedScriptTaskId = Number(route.query.script_task_id)
+  const requestedScriptId = Number(route.query.script_id)
   const token = ++loadSequence
   if (projectId === null) return
   loading.value = true
   try {
-    const [nextCatalog, nextSubjects, nextTasks] = await Promise.all([
+    const [nextCatalog, nextTasks] = await Promise.all([
       listReferenceCategories(),
-      listReferenceSubjects(projectId),
       listReferenceTasks(projectId),
       jobsStore.fetchActiveJobs({ projectId, targetType: 'reference_generation_task' }).catch(() => []),
     ])
     nextTasks.forEach((task) => {
       knownTasks.set(task.id, task)
-      // 项目级历史列表没有原脚本信息，不能把浏览中的批次写成每项任务的原归属。
       const requestedContext =
-        requestedTaskId === task.id && requestedScriptTaskId > 0 ? requestedScriptTaskId : null
+        requestedTaskId === task.id && requestedScriptId > 0 ? requestedScriptId : null
       emit(
         'task',
         task,
@@ -905,7 +999,6 @@ const refresh = async () => {
     if (token !== loadSequence || projectId !== props.projectId) return
     catalog.value = nextCatalog
     catalogFailed.value = false
-    subjects.value = nextSubjects
     tasks.value = nextTasks
     applyLocation()
     nextTasks
@@ -914,13 +1007,14 @@ const refresh = async () => {
           ['pending', 'running'].includes(task.status) ||
           jobsStore.getActiveJobForTarget('reference_generation_task', task.id) !== null,
       )
+      .sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running'))
       .forEach((task) =>
         watchTask(
           task,
           taskScriptContexts.has(task.id)
             ? taskScriptContexts.get(task.id)!
             : requestedTaskId === task.id
-              ? scriptTaskId
+              ? scriptId
               : null,
           jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
         ),
@@ -950,7 +1044,6 @@ const selectOwner = (key: string) => {
   selectedSceneScope.value = 0
   selectedOutfitScope.value = -1
   selectedTaskId.value = currentTasks.value[0]?.id ?? null
-  bindSceneId.value = null
   return syncLocation(selectedOwner.value)
 }
 
@@ -1046,17 +1139,50 @@ const moveQuickOwner = (direction: -1 | 1) => {
 
 const openSubjectEditor = (edit = false) => {
   editorProjectId.value = props.projectId
-  const subject = edit
-    ? subjects.value.find((item) => item.id === selectedOwner.value?.subjectId)
+  if (category.value === 'scene') {
+    const scene = edit
+      ? (props.scenes.find((item) => item.id === selectedOwner.value?.sceneId) ?? null)
+      : null
+    editingScene.value = scene
+    editedSubjectId.value = scene?.id ?? null
+    sceneDialogVisible.value = true
+    return
+  }
+  const prop = edit
+    ? props.propsList.find((item) => item.id === selectedOwner.value?.propId)
     : null
-  editedSubjectId.value = subject?.id ?? null
+  editedSubjectId.value = prop?.id ?? null
   Object.assign(subjectForm, {
-    entity_type: subject?.entity_type ?? (category.value === 'prop' ? 'prop' : 'scene'),
-    name: subject?.name ?? '',
-    description: subject?.description ?? '',
-    negative_constraints: subject?.negative_constraints ?? '',
+    entity_type: 'prop',
+    name: prop?.name ?? '',
+    description: prop?.description ?? '',
   })
+  subjectInitialSnapshot.value = snapshotSubjectForm()
   subjectDialog.value = true
+}
+
+const handleSceneDialogSubmit = async (payload: ProjectSceneFormPayload) => {
+  const projectId = editorProjectId.value
+  if (projectId === null || saving.value) return
+  saving.value = true
+  try {
+    const result =
+      editedSubjectId.value === null
+        ? await createProjectScene(projectId, payload)
+        : await updateProjectScene(editedSubjectId.value, payload)
+    sceneDialogVisible.value = false
+    if (projectId === props.projectId) {
+      emit('changed')
+      await refresh()
+      category.value = 'scene'
+      selectOwner(`scene:${result.id}`)
+    }
+    ElMessage.success(t('referenceLibrary.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.save')))
+  } finally {
+    saving.value = false
+  }
 }
 
 const saveSubject = async () => {
@@ -1066,20 +1192,20 @@ const saveSubject = async () => {
   try {
     const result =
       editedSubjectId.value === null
-        ? await createReferenceSubject(projectId, {
-            ...subjectForm,
-            name: subjectForm.name.trim(),
-          })
-        : await updateReferenceSubject(editedSubjectId.value, {
+        ? await createProjectProp(projectId, {
             name: subjectForm.name.trim(),
             description: subjectForm.description,
-            negative_constraints: subjectForm.negative_constraints,
+          })
+        : await updateProjectProp(editedSubjectId.value, {
+            name: subjectForm.name.trim(),
+            description: subjectForm.description,
           })
     subjectDialog.value = false
     if (projectId === props.projectId) {
+      emit('changed')
       await refresh()
-      category.value = result.entity_type
-      selectOwner(`${result.entity_type}:${result.id}`)
+      category.value = 'prop'
+      selectOwner(`prop:${result.id}`)
     }
     ElMessage.success(t('referenceLibrary.saved'))
   } catch (error) {
@@ -1115,7 +1241,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
   editorCurrentOutfitIds.value = [
     ...new Set(
       (props.currentCharacters || [])
-        .filter((character) => character.outline_character_id === owner.characterId)
+        .filter((character) => character.character_id === owner.characterId)
         .map((character) => character.outfit_variant_id)
         .filter(
           (value): value is number =>
@@ -1123,7 +1249,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
             editorOutfits.value.some(
               (outfit) =>
                 outfit.id === value &&
-                outfit.outline_character_id === owner.characterId &&
+                outfit.character_id === owner.characterId &&
                 outfit.status !== 'archived',
             ),
         ),
@@ -1139,7 +1265,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
     editorOutfits.value.some(
       (outfit) =>
         outfit.id === requested &&
-        outfit.outline_character_id === owner.characterId &&
+        outfit.character_id === owner.characterId &&
         outfit.status !== 'archived',
     )
   ) {
@@ -1176,8 +1302,9 @@ const saveUpload = async () => {
       form.append('entity_type', owner.category)
       form.append('role', selection.role)
       form.append('approve', 'false')
-      if (owner.characterId) form.append('entity_id', String(owner.characterId))
-      if (owner.subjectId) form.append('reference_subject_id', String(owner.subjectId))
+      if (owner.characterId) form.append('character_id', String(owner.characterId))
+      if (owner.sceneId) form.append('scene_id', String(owner.sceneId))
+      if (owner.propId) form.append('prop_id', String(owner.propId))
       if (selection.outfit_variant_id && selection.role !== 'identity_face') {
         form.append('outfit_variant_id', String(selection.outfit_variant_id))
       }
@@ -1219,8 +1346,9 @@ const requestPayload = (): ReferenceRequest | null => {
   if (!editorOwner.value || generateForm.tool_preset_id === null) return null
   return {
     entity_type: editorOwner.value.category,
-    entity_id: editorOwner.value.category === 'scene' ? null : editorOwner.value.characterId,
-    reference_subject_id: editorOwner.value.subjectId,
+    character_id: editorOwner.value.characterId,
+    scene_id: editorOwner.value.sceneId,
+    prop_id: editorOwner.value.propId,
     outfit_variant_id: generateForm.outfit_variant_id ?? null,
     tool_preset_id: generateForm.tool_preset_id,
     roles: [...generateForm.roles],
@@ -1264,16 +1392,14 @@ const refreshPrompts = async (confirmReplacement = true, force = false) => {
   try {
     const result = await previewReferencePrompts(projectId, {
       ...payload,
-      refresh_visual_profiles: force,
+      refresh_prompts: force,
     })
     if (token !== promptSequence || !generateDialog.value || projectId !== editorProjectId.value) {
       return
     }
     generateForm.prompts = result.prompts
     promptBaseline.value = JSON.stringify(result.prompts)
-    visualProfiles.value = result.visual_profiles || []
-    previewReady.value = visualProfiles.value.length > 0
-    profileRebuilt.value = result.warnings?.includes('reference.profile_rebuilt') || false
+    previewReady.value = payload.roles.every((role) => Boolean((result.prompts[role] || '').trim()))
   } catch (error) {
     if (token === promptSequence) {
       ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.prompt')))
@@ -1283,38 +1409,19 @@ const refreshPrompts = async (confirmReplacement = true, force = false) => {
   }
 }
 
-const reextractProfiles = async () => {
-  if (visualDirty.value || visualBusy.value || promptLoading.value) return
-  try {
-    await ElMessageBox.confirm(
-      t('referenceLibrary.visual.reextractConfirm'),
-      t('referenceLibrary.visual.reextract'),
-      { type: 'warning' },
-    )
-  } catch {
-    return
-  }
-  await refreshPrompts(true, true)
-}
-
-const profileUpdated = async (profiles: VisualProfile[]) => {
-  visualProfiles.value = profiles
-  visualDirty.value = false
-  previewReady.value = false
-  await refreshPrompts(false)
-}
-
 const openGenerator = (role: ReferenceRole) => {
   if (!selectedOwner.value) return
   editorProjectId.value = props.projectId
   editorOwner.value = { ...selectedOwner.value }
-  inputContextScriptTaskId.value = props.scriptTaskId
+  inputContextScriptId.value = props.scriptId
   editorAssets.value = [...props.assets]
   editorOutfits.value = [...props.outfits]
   editorTools.value = [...props.tools]
   editorSceneScopeOptions.value = [...sceneScopeOptions.value]
   generateForm.scene_scope = selectedSceneScope.value
   const sizedTools = props.tools.filter(supportsSize)
+  const defaultNegative =
+    negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
   Object.assign(generateForm, {
     tool_preset_id:
       sizedTools.find((tool) => tool.is_default)?.id ??
@@ -1329,15 +1436,17 @@ const openGenerator = (role: ReferenceRole) => {
     source_mode: 'auto',
     source_asset_ids: [],
     prompts: {},
+    negative_prompt_preset_id: defaultNegative?.id ?? null,
+    negative_prompt: '',
   })
   generateForm.canvas_asset_id = null
   const outfitId = defaultOutfitId(editorOwner.value)
   generateForm.outfit_variant_id = role === 'identity_face' ? null : outfitId
   promptBaseline.value = ''
-  visualProfiles.value = []
   previewReady.value = false
-  visualDirty.value = false
-  visualBusy.value = false
+  negativePromptEdited.value = false
+  syncGenerateNegativePromptFromPreset(true)
+  advancedGeneratePanels.value = hasAdvancedGenerateIssue.value ? ['advanced'] : []
   generateDialog.value = true
   void refreshPrompts(false)
 }
@@ -1346,7 +1455,7 @@ const configurationChanged = () => {
   promptSequence += 1
   promptLoading.value = false
   previewReady.value = false
-  if (visualDirty.value || visualBusy.value) return
+  syncGenerateNegativePromptFromPreset(false)
   if (!promptBaseline.value || JSON.stringify(generateForm.prompts) === promptBaseline.value) {
     void refreshPrompts(false)
   }
@@ -1370,20 +1479,20 @@ const submitGeneration = async () => {
     const { job, task } = await createReferenceTask(projectId, {
       ...payload,
       candidate_count: generateForm.candidate_count,
-      visual_profile_refs: visualProfileRefs(visualProfiles.value),
       prompts: Object.fromEntries(
-        generateForm.roles.map((role) => [role, { ...generateForm.prompts[role]! }]),
+        generateForm.roles.map((role) => [role, generateForm.prompts[role] || '']),
       ),
+      negative_prompt: generateForm.negative_prompt,
+      negative_prompt_preset_id: generateForm.negative_prompt_preset_id,
     })
     jobsStore.upsertJob(job)
-    receiveTask(task, inputContextScriptTaskId.value)
+    receiveTask(task, inputContextScriptId.value)
     if (projectId === props.projectId && selectedOwner.value?.key === submittedOwner?.key) {
-      if (task.entity_type === 'scene') selectedSceneScope.value = task.entity_id ?? 0
       selectedTaskId.value = task.id
       syncLocation(selectedOwner.value, task.id)
     }
     if (['pending', 'running'].includes(task.status)) {
-      watchTask(task, inputContextScriptTaskId.value, job)
+      watchTask(task, inputContextScriptId.value, job)
     }
     generateDialog.value = false
     ElMessage.success(t('referenceLibrary.taskSubmitted'))
@@ -1396,27 +1505,26 @@ const submitGeneration = async () => {
 
 const openBatchGenerator = () => {
   if (props.projectId === null || catalogFailed.value || loading.value) return
-  // 弹窗使用打开时的项目和设定快照，切换项目不能把已选主体提交到另一项目。
   batchContext.value = JSON.parse(
     JSON.stringify({
       projectId: props.projectId,
-      scriptTaskId: props.scriptTaskId,
+      scriptId: props.scriptId,
       characters: props.characters,
-      subjects: subjects.value,
+      scenes: props.scenes,
+      propsList: props.propsList,
       catalog: catalog.value,
       tools: props.tools,
       assets: props.assets,
       outfits: props.outfits,
       currentCharacters: props.currentCharacters || [],
-      scenes: props.scenes,
-      sceneVersions: props.sceneVersions || [],
+      negativePresets: negativePresets.value,
       taskUpdates: [],
     }),
   )
 }
 
 const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJob[] = []) => {
-  const scriptTaskId = batchContext.value?.scriptTaskId ?? null
+  const scriptId = batchContext.value?.scriptId ?? null
   if (createdJobs.length > 0) jobsStore.upsertJobs(createdJobs)
   const jobByTaskId = new Map(createdJobs.map((job) => [job.target_id, job]))
   if (batchContext.value) {
@@ -1430,22 +1538,23 @@ const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJo
     ]
   }
   for (const task of createdTasks) {
-    receiveTask(task, scriptTaskId)
+    receiveTask(task, scriptId)
     if (['pending', 'running'].includes(task.status)) {
       watchTask(
         task,
-        scriptTaskId,
+        scriptId,
         jobByTaskId.get(task.id) ?? jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
       )
     }
   }
-  // 保持当前人物和造型；新批次只生成其它造型时，不把当前范围定位到不相符的任务。
   const ownerTasks = createdTasks.filter(
     (task) =>
       task.entity_type === selectedOwner.value?.category &&
       (task.entity_type === 'character'
-        ? task.entity_id === selectedOwner.value?.characterId
-        : task.reference_subject_id === selectedOwner.value?.subjectId),
+        ? task.character_id === selectedOwner.value?.characterId
+        : task.entity_type === 'scene'
+          ? task.scene_id === selectedOwner.value?.sceneId
+          : task.prop_id === selectedOwner.value?.propId),
   )
   const current =
     ownerTasks.find(
@@ -1462,7 +1571,6 @@ const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJo
         taskRoles(task).some((role) => matchesOutfitScope(role, task.outfit_variant_id)),
     )
   if (current?.project_id === props.projectId) {
-    if (current.entity_type === 'scene') selectedSceneScope.value = current.entity_id ?? 0
     selectedTaskId.value = current.id
     syncLocation(selectedOwner.value, current.id)
   }
@@ -1587,7 +1695,7 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
   const context = {
     session: quickSession,
     projectId: props.projectId,
-    scriptTaskId: props.scriptTaskId,
+    scriptId: props.scriptId,
     category: category.value,
     ownerKey: selectedOwnerKey.value,
     scope: selectedSceneScope.value,
@@ -1599,7 +1707,7 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
     quickDialog.value &&
     quickSession === context.session &&
     props.projectId === context.projectId &&
-    props.scriptTaskId === context.scriptTaskId
+    props.scriptId === context.scriptId
   const selectionActive = () =>
     sessionActive() &&
     category.value === context.category &&
@@ -1638,29 +1746,18 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
 
 const taskAction = (task: ReferenceTask, resume: boolean) =>
   runAction(`task-${task.id}`, async () => {
-    const scriptTaskId = taskScriptContexts.get(task.id) ?? props.scriptTaskId
+    const scriptId = taskScriptContexts.get(task.id) ?? props.scriptId
     if (resume) {
       const { job, task: updated } = await continueReferenceTask(task.id)
       jobsStore.upsertJob(job)
-      receiveTask(updated, scriptTaskId)
-      watchTask(updated, scriptTaskId, job)
+      receiveTask(updated, scriptId)
+      watchTask(updated, scriptId, job)
       return
     }
     await referenceWatchers.suspend(task.id)
     const updated = await getReferenceTask(task.id)
-    receiveTask(updated, scriptTaskId)
+    receiveTask(updated, scriptId)
   })
-
-const bindScene = () => {
-  const subjectId = selectedOwner.value?.subjectId
-  const sceneId = bindSceneId.value
-  if (!subjectId || !sceneId) return
-  return runAction(`bind-${sceneId}`, async () => {
-    await bindSceneReferenceSubject(sceneId, subjectId)
-    emit('bound', sceneId, subjectId)
-    ElMessage.success(t('referenceLibrary.bound'))
-  })
-}
 
 watch(
   () => props.projectId,
@@ -1668,13 +1765,10 @@ watch(
     resetQuickPicker()
     approvedAssets.value = {}
     downstreamStaleNotice.value = false
-    bindSceneId.value = null
     focusRefreshThrottle.reset()
     loadSequence += 1
-    // 已打开的批量弹窗仍属于原项目，只保留其生成订阅，其余列表订阅随项目切换释放。
     const batchIds = new Set(batchContext.value?.taskUpdates.map((task) => task.id) || [])
     referenceWatchers.stopAll(batchIds)
-    subjects.value = []
     tasks.value = []
     selectedOwnerKey.value = null
     selectedTaskId.value = null
@@ -1683,11 +1777,10 @@ watch(
   { immediate: true },
 )
 watch(
-  () => props.scriptTaskId,
+  () => props.scriptId,
   () => {
     resetQuickPicker()
     downstreamStaleNotice.value = false
-    bindSceneId.value = null
   },
 )
 watch(
@@ -1706,6 +1799,7 @@ watch(
 )
 watch(() => props.characters, applyLocation)
 watch(() => props.scenes, applyLocation)
+watch(() => props.propsList, applyLocation)
 watch(
   () => route.query,
   () => {
@@ -1716,6 +1810,11 @@ watch(generateDialog, (value) => {
   if (!value) {
     promptSequence += 1
     promptLoading.value = false
+  }
+})
+watch(hasAdvancedGenerateIssue, (hasIssue) => {
+  if (generateDialog.value && hasIssue && !advancedGeneratePanels.value.includes('advanced')) {
+    advancedGeneratePanels.value = ['advanced']
   }
 })
 
@@ -1734,6 +1833,7 @@ const handleWindowFocus = () => {
 }
 
 onMounted(() => {
+  void loadNegativePresets()
   if (typeof window !== 'undefined') window.addEventListener('focus', handleWindowFocus)
 })
 onBeforeUnmount(() => {
@@ -1796,10 +1896,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="downstream-stale-banner__actions">
-        <el-button type="primary" size="small" plain @click="router.push(recompileSpecsLocation)">
+        <RouterLink :to="recompileSpecsLocation" class="downstream-stale-banner__link">
           <span>{{ t('referenceLibrary.goRecompile') }}</span>
           <el-icon class="btn-trailing-icon" aria-hidden="true"><ArrowRight /></el-icon>
-        </el-button>
+        </RouterLink>
         <el-button link size="small" @click="dismissDownstreamStaleNotice">
           {{ t('referenceLibrary.dismissNotice') }}
         </el-button>
@@ -1817,6 +1917,7 @@ onBeforeUnmount(() => {
     <div class="library-filter-bar">
       <el-segmented
         :model-value="category"
+        :aria-label="t('referenceLibrary.categoriesLabel')"
         :options="
           categories.map((value) => ({
             value,
@@ -1906,30 +2007,11 @@ onBeforeUnmount(() => {
 
     <template v-else-if="selectedOwner">
       <p
-        v-if="category !== 'character' && (selectedOwner.description || selectedOwner.negativeConstraints)"
+        v-if="category !== 'character' && selectedOwner.description"
         class="owner-summary"
       >
-        <span v-if="selectedOwner.description">{{ selectedOwner.description }}</span>
-        <span v-if="selectedOwner.negativeConstraints">
-          {{ t('referenceLibrary.constraints') }}{{ colonSeparator }}{{ selectedOwner.negativeConstraints }}
-        </span>
+        <span>{{ selectedOwner.description }}</span>
       </p>
-
-      <div v-if="category === 'scene' && scenes.length" class="scene-binding">
-        <span>
-          {{ t('referenceLibrary.boundScenes') }}{{ colonSeparator }}{{ boundScenes.map((scene) => scene.name).join(listSeparator) || t('referenceLibrary.notBound') }}
-        </span>
-        <el-select
-          v-model="bindSceneId"
-          :placeholder="t('referenceLibrary.selectScriptScene')"
-          :aria-label="t('referenceLibrary.selectScriptScene')"
-        >
-          <el-option v-for="scene in scenes" :key="scene.id" :value="scene.id" :label="scene.name" />
-        </el-select>
-        <el-button :disabled="bindSceneId === null" @click="bindScene">
-          {{ t('referenceLibrary.bind') }}
-        </el-button>
-      </div>
 
       <!-- 4 视角（或场景/道具）槽位卡片：直接内嵌已确认参考图缩略图 -->
       <div class="role-grid">
@@ -1997,6 +2079,7 @@ onBeforeUnmount(() => {
         <h3>{{ t('referenceLibrary.images') }}</h3>
         <el-segmented
           v-model="statusFilter"
+          :aria-label="t('referenceLibrary.statusFilterLabel')"
           :options="['all', 'draft', 'approved'].map((value) => ({ value, label: t(`visualSettings.review.${value}`) }))"
         />
       </div>
@@ -2136,26 +2219,6 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <el-collapse v-if="historicalAssets.length" class="historical-materials">
-      <el-collapse-item :title="t('referenceLibrary.historical')" name="historical">
-        <div class="image-grid">
-          <article v-for="asset in historicalAssets" :key="asset.id" class="asset-card">
-            <el-image
-              v-if="assetImageUrl(asset)"
-              :src="assetImageUrl(asset)!"
-              :preview-src-list="[assetImageUrl(asset)!]"
-              :alt="assetLabel(asset)"
-              fit="contain"
-              lazy
-              preview-teleported
-            />
-            <strong class="tabular">{{ roleLabel(asset.role) }} · v{{ asset.version }}</strong>
-            <el-tag>{{ t(`visualSettings.status.${asset.status}`) }}</el-tag>
-          </article>
-        </div>
-      </el-collapse-item>
-    </el-collapse>
-
     <ReferenceQuickPicker
       v-if="quickDialog"
       :categories="categories"
@@ -2188,35 +2251,37 @@ onBeforeUnmount(() => {
       @confirm="confirmQuickImage"
     />
 
+    <!-- 统一固定场景创建/编辑弹窗 -->
+    <ProjectSceneDialog
+      v-model="sceneDialogVisible"
+      :scene="editingScene"
+      :saving="saving"
+      @submit="handleSceneDialogSubmit"
+    />
+
+    <!-- 固定道具创建/编辑弹窗 -->
     <el-dialog
       v-model="subjectDialog"
-      :title="t(editedSubjectId === null ? 'referenceLibrary.newSubject' : 'referenceLibrary.editSubject')"
-      width="min(620px, 94vw)"
+      :title="t(editedSubjectId === null ? 'visualSettings.props.addButton' : 'visualSettings.props.editTitle')"
+      width="min(560px, 94vw)"
+      :close-on-click-modal="!saving"
+      :close-on-press-escape="!saving"
+      :show-close="!saving"
+      :before-close="handleSubjectDialogBeforeClose"
     >
-      <el-form label-position="top">
-        <el-form-item :label="t('referenceLibrary.name')" required>
+      <el-form label-position="top" @submit.prevent="saveSubject">
+        <el-form-item :label="t('visualSettings.props.name')" required>
           <el-input v-model="subjectForm.name" />
         </el-form-item>
-        <el-form-item
-          :label="t(editingFixedScene ? 'referenceLibrary.fixedSceneDescription' : 'referenceLibrary.appearance')"
-        >
-          <template v-if="editingFixedScene" #label>
-            <span class="field-with-info">
-              {{ t('referenceLibrary.fixedSceneDescription') }}
-              <InfoTip
-                :content="t('referenceLibrary.fixedSceneHelp')"
-                :label="t('referenceLibrary.fixedSceneDescription')"
-              />
-            </span>
-          </template>
+        <el-form-item :label="t('visualSettings.props.description')">
           <el-input v-model="subjectForm.description" type="textarea" :rows="4" />
         </el-form-item>
-        <el-form-item :label="t('referenceLibrary.constraints')">
-          <el-input v-model="subjectForm.negative_constraints" type="textarea" :rows="3" />
-        </el-form-item>
+        <button type="submit" class="dialog-hidden-submit" tabindex="-1" aria-hidden="true" />
       </el-form>
       <template #footer>
-        <el-button @click="subjectDialog = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="saving" @click="requestCloseSubjectDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :loading="saving"
@@ -2241,6 +2306,7 @@ onBeforeUnmount(() => {
         </el-form-item>
         <el-form-item
           v-if="editorOwner?.category === 'character' && uploadForm.role !== 'identity_face'"
+          for=""
           :label="t('referenceLibrary.applicability')"
         >
           <template #label>
@@ -2253,6 +2319,7 @@ onBeforeUnmount(() => {
             v-model="uploadForm.outfit_variant_id"
             clearable
             :value-on-clear="null"
+            :aria-label="t('referenceLibrary.applicability')"
             :placeholder="t('referenceLibrary.anyOutfit')"
           >
             <el-option
@@ -2263,7 +2330,7 @@ onBeforeUnmount(() => {
             />
           </el-select>
         </el-form-item>
-        <el-form-item>
+        <el-form-item for="">
           <template #label>
             <span class="field-with-info">
               {{ t('visualSettings.image') }}
@@ -2304,13 +2371,17 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
-    <!-- 单对象参考图生成弹窗：960px 双栏（左栏参数 + 紧凑 W×H，右栏视觉摘要 + 提示词） -->
+    <!-- 单对象参考图生成弹窗：960px 双栏（左栏参数 + 可折叠高级选项，右栏提示词 + 就绪指示） -->
     <el-dialog
       v-model="generateDialog"
       class="reference-generate-dialog"
       :title="t('referenceLibrary.generateTitle', { name: editorOwner?.name || '' })"
       width="min(960px, calc(100vw - 32px))"
       top="24px"
+      :close-on-click-modal="!submitting"
+      :close-on-press-escape="!submitting"
+      :show-close="!submitting"
+      :before-close="handleGenerateDialogBeforeClose"
       destroy-on-close
     >
       <el-form label-position="top" class="gen-dialog-split">
@@ -2338,7 +2409,7 @@ onBeforeUnmount(() => {
             </el-form-item>
           </div>
 
-          <el-form-item :label="t('aiOutputLanguage.label')">
+          <el-form-item for="" :label="t('aiOutputLanguage.label')">
             <template #label>
               <span class="field-with-info">
                 {{ t('aiOutputLanguage.label') }}
@@ -2348,6 +2419,7 @@ onBeforeUnmount(() => {
             <OutputLanguageSelect
               v-model="generateForm.output_language"
               variant="form"
+              :aria-label="t('aiOutputLanguage.label')"
               :disabled="promptLoading || submitting"
               test-id="reference-single-output-language"
               @change="configurationChanged"
@@ -2367,6 +2439,7 @@ onBeforeUnmount(() => {
               editorOwner?.category === 'character' &&
               generateForm.roles.some((role) => role !== 'identity_face')
             "
+            for=""
             :label="t('referenceLibrary.applicability')"
           >
             <template #label>
@@ -2379,6 +2452,7 @@ onBeforeUnmount(() => {
               v-model="generateForm.outfit_variant_id"
               clearable
               :value-on-clear="null"
+              :aria-label="t('referenceLibrary.applicability')"
               :placeholder="t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')"
               @change="configurationChanged"
             >
@@ -2394,173 +2468,185 @@ onBeforeUnmount(() => {
             </p>
           </el-form-item>
 
-          <el-form-item v-if="generateForm.roles.length" :label="t('referenceLibrary.sizeInlineLabel')">
-            <template #label>
-              <span class="field-with-info">
-                {{ t('referenceLibrary.sizeInlineLabel') }}
-                <InfoTip
-                  :content="t('referenceLibrary.sizeHelp')"
-                  :label="t('referenceLibrary.sizeInlineLabel')"
-                />
-              </span>
-            </template>
-            <div class="size-inline-list">
-              <div
-                v-for="role in generateForm.roles"
-                :key="role"
-                class="size-inline-row"
+          <el-collapse v-model="advancedGeneratePanels" class="gen-dialog-advanced">
+            <el-collapse-item name="advanced" :title="t('referenceLibrary.advancedOptionsTitle')">
+              <el-form-item
+                v-if="generateForm.roles.length"
+                for=""
+                :label="t('referenceLibrary.sizeInlineLabel')"
               >
-                <span class="size-inline-row__role">{{ roleLabel(role) }}</span>
-                <div v-if="generateForm.sizes[role]" class="size-inline-row__inputs">
-                  <el-input-number
-                    v-model="generateForm.sizes[role]!.width"
-                    class="tabular size-inline-input"
-                    size="small"
-                    controls-position="right"
-                    :min="256"
-                    :max="2048"
-                    :step="32"
-                    step-strictly
-                    :disabled="!toolSupportsSize"
-                    :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
-                  />
-                  <span class="size-inline-row__sep" aria-hidden="true">×</span>
-                  <el-input-number
-                    v-model="generateForm.sizes[role]!.height"
-                    class="tabular size-inline-input"
-                    size="small"
-                    controls-position="right"
-                    :min="256"
-                    :max="2048"
-                    :step="32"
-                    step-strictly
-                    :disabled="!toolSupportsSize"
-                    :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
-                  />
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('referenceLibrary.sizeInlineLabel') }}
+                    <InfoTip
+                      :content="t('referenceLibrary.sizeHelp')"
+                      :label="t('referenceLibrary.sizeInlineLabel')"
+                    />
+                  </span>
+                </template>
+                <div class="size-inline-list">
+                  <div
+                    v-for="role in generateForm.roles"
+                    :key="role"
+                    class="size-inline-row"
+                  >
+                    <span class="size-inline-row__role">{{ roleLabel(role) }}</span>
+                    <div v-if="generateForm.sizes[role]" class="size-inline-row__inputs">
+                      <el-input-number
+                        v-model="generateForm.sizes[role]!.width"
+                        class="tabular size-inline-input"
+                        size="small"
+                        controls-position="right"
+                        :min="256"
+                        :max="2048"
+                        :step="32"
+                        step-strictly
+                        :disabled="!toolSupportsSize"
+                        :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
+                      />
+                      <span class="size-inline-row__sep" aria-hidden="true">×</span>
+                      <el-input-number
+                        v-model="generateForm.sizes[role]!.height"
+                        class="tabular size-inline-input"
+                        size="small"
+                        controls-position="right"
+                        :min="256"
+                        :max="2048"
+                        :step="32"
+                        step-strictly
+                        :disabled="!toolSupportsSize"
+                        :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
+                      />
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-          </el-form-item>
-          <el-alert
-            v-if="!toolSupportsSize"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.sizeUnsupported')"
-          />
-
-          <el-form-item :label="t('referenceLibrary.inputImages')">
-            <template #label>
-              <span class="field-with-info">
-                {{ t('referenceLibrary.inputImages') }}
-                <InfoTip
-                  :content="t('referenceLibrary.batch.sourcesHelp')"
-                  :label="t('referenceLibrary.inputImages')"
-                />
-              </span>
-            </template>
-            <el-segmented
-              v-model="generateForm.source_mode"
-              :options="['auto', 'none', 'manual'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
-              @change="configurationChanged"
-            />
-            <p
-              v-if="
-                generateForm.source_mode === 'auto' &&
-                editorOwner?.category === 'character' &&
-                ((!toolSupportsImages && autoSource) || !autoSource)
-              "
-              class="help"
-            >
-              {{
-                t(
-                  !toolSupportsImages && autoSource
-                    ? 'referenceLibrary.autoTextFallback'
-                    : 'referenceLibrary.noAutoFace',
-                  { name: editorOwner?.name || '' },
-                )
-              }}
-            </p>
-            <el-select
-              v-if="generateForm.source_mode === 'manual'"
-              v-model="generateForm.source_asset_ids"
-              multiple
-              :placeholder="t('referenceLibrary.selectSources')"
-              @change="configurationChanged"
-            >
-              <el-option
-                v-for="asset in sourceOptions"
-                :key="asset.id"
-                :value="asset.id"
-                :label="assetLabel(asset)"
+              </el-form-item>
+              <el-alert
+                v-if="!toolSupportsSize"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.sizeUnsupported')"
               />
-            </el-select>
-            <div v-if="effectiveSourceIds.length" class="source-images">
-              <template v-for="id in effectiveSourceIds" :key="id">
-                <el-image
-                  v-if="sourcePreview(id)"
-                  :src="sourcePreview(id)!"
-                  :alt="sourcePreviewAlt(id)"
-                  fit="contain"
+
+              <el-form-item for="" :label="t('referenceLibrary.inputImages')">
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('referenceLibrary.inputImages') }}
+                    <InfoTip
+                      :content="t('referenceLibrary.batch.sourcesHelp')"
+                      :label="t('referenceLibrary.inputImages')"
+                    />
+                  </span>
+                </template>
+                <el-segmented
+                  v-model="generateForm.source_mode"
+                  :aria-label="t('referenceLibrary.inputImages')"
+                  :options="['auto', 'none', 'manual'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
+                  @change="configurationChanged"
                 />
-                <span v-else class="help tabular">
-                  #{{ id }} · {{ t('visualSettings.assets.noLocalPreview') }}
-                </span>
-              </template>
-            </div>
-          </el-form-item>
+                <p
+                  v-if="
+                    generateForm.source_mode === 'auto' &&
+                    editorOwner?.category === 'character' &&
+                    ((!toolSupportsImages && autoSource) || !autoSource)
+                  "
+                  class="help"
+                >
+                  {{
+                    t(
+                      !toolSupportsImages && autoSource
+                        ? 'referenceLibrary.autoTextFallback'
+                        : 'referenceLibrary.noAutoFace',
+                      { name: editorOwner?.name || '' },
+                    )
+                  }}
+                </p>
+                <el-select
+                  v-if="generateForm.source_mode === 'manual'"
+                  v-model="generateForm.source_asset_ids"
+                  multiple
+                  :aria-label="t('referenceLibrary.selectSources')"
+                  :placeholder="t('referenceLibrary.selectSources')"
+                  @change="configurationChanged"
+                >
+                  <el-option
+                    v-for="asset in sourceOptions"
+                    :key="asset.id"
+                    :value="asset.id"
+                    :label="assetLabel(asset)"
+                  />
+                </el-select>
+                <div v-if="effectiveSourceIds.length" class="source-images">
+                  <template v-for="id in effectiveSourceIds" :key="id">
+                    <el-image
+                      v-if="sourcePreview(id)"
+                      :src="sourcePreview(id)!"
+                      :alt="sourcePreviewAlt(id)"
+                      fit="contain"
+                      lazy
+                    />
+                    <span v-else class="help tabular">
+                      #{{ id }} · {{ t('visualSettings.assets.noLocalPreview') }}
+                    </span>
+                  </template>
+                </div>
+              </el-form-item>
 
-          <el-alert
-            v-if="!sourceSupported"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.unsupportedSources')"
-          />
-          <el-alert
-            v-if="!selectedSourcesAvailable"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.unavailableSources')"
-          />
-
-          <el-form-item v-if="requiresCanvas" :label="t('referenceInputs.canvas')" required>
-            <template #label>
-              <span class="field-with-info">
-                {{ t('referenceInputs.canvas') }}
-                <InfoTip :content="t('referenceLibrary.canvasHelp')" :label="t('referenceInputs.canvas')" />
-              </span>
-            </template>
-            <el-select
-              v-model="generateForm.canvas_asset_id"
-              clearable
-              :value-on-clear="null"
-              :placeholder="t('referenceLibrary.selectCanvas')"
-              @change="configurationChanged"
-            >
-              <el-option
-                v-for="asset in sourceOptions"
-                :key="asset.id"
-                :value="asset.id"
-                :label="assetLabel(asset)"
+              <el-alert
+                v-if="!sourceSupported"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.unsupportedSources')"
               />
-            </el-select>
-          </el-form-item>
-          <el-alert
-            v-if="requiresCanvas && generateForm.canvas_asset_id == null"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceLibrary.canvasRequired')"
-          />
-          <el-alert
-            v-if="!withinCapacity"
-            class="gen-dialog-alert"
-            type="warning"
-            :closable="false"
-            :title="t('referenceInputs.capacity', { count: imageCapacity })"
-          />
+              <el-alert
+                v-if="!selectedSourcesAvailable"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.unavailableSources')"
+              />
+
+              <el-form-item v-if="requiresCanvas" for="" :label="t('referenceInputs.canvas')" required>
+                <template #label>
+                  <span class="field-with-info">
+                    {{ t('referenceInputs.canvas') }}
+                    <InfoTip :content="t('referenceLibrary.canvasHelp')" :label="t('referenceInputs.canvas')" />
+                  </span>
+                </template>
+                <el-select
+                  v-model="generateForm.canvas_asset_id"
+                  clearable
+                  :value-on-clear="null"
+                  :aria-label="t('referenceInputs.canvas')"
+                  :placeholder="t('referenceLibrary.selectCanvas')"
+                  @change="configurationChanged"
+                >
+                  <el-option
+                    v-for="asset in sourceOptions"
+                    :key="asset.id"
+                    :value="asset.id"
+                    :label="assetLabel(asset)"
+                  />
+                </el-select>
+              </el-form-item>
+              <el-alert
+                v-if="requiresCanvas && generateForm.canvas_asset_id == null"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceLibrary.canvasRequired')"
+              />
+              <el-alert
+                v-if="!withinCapacity"
+                class="gen-dialog-alert"
+                type="warning"
+                :closable="false"
+                :title="t('referenceInputs.capacity', { count: imageCapacity })"
+              />
+            </el-collapse-item>
+          </el-collapse>
 
           <el-alert
             class="request-summary tabular"
@@ -2576,23 +2662,14 @@ onBeforeUnmount(() => {
             <div class="prompt-heading__actions">
               <el-button
                 size="small"
-                :disabled="visualDirty || visualBusy || promptLoading || submitting || !visualProfiles.length"
-                @click="reextractProfiles"
-              >
-                {{ t('referenceLibrary.visual.reextract') }}
-              </el-button>
-              <el-button
-                size="small"
                 :icon="Refresh"
                 :loading="promptLoading"
                 :disabled="
-                  visualDirty ||
-                  visualBusy ||
                   submitting ||
                   generateForm.roles.length === 0 ||
                   generateForm.tool_preset_id === null
                 "
-                @click="refreshPrompts()"
+                @click="refreshPrompts(true, true)"
               >
                 {{ t('referenceLibrary.refreshPrompts') }}
               </el-button>
@@ -2604,63 +2681,83 @@ onBeforeUnmount(() => {
             class="gen-dialog-alert"
             type="warning"
             :closable="false"
-            :title="t('referenceLibrary.visual.notReady')"
-          />
-          <el-alert
-            v-if="profileRebuilt"
-            class="gen-dialog-alert"
-            type="info"
-            :closable="false"
-            :title="t('referenceLibrary.visual.rebuilt')"
-          />
-
-          <VisualProfileEditor
-            :profiles="visualProfiles"
-            :disabled="promptLoading || submitting"
-            :confirm-replacement="confirmPromptReplacement"
-            @updated="profileUpdated"
-            @dirty="visualDirty = $event"
-            @busy="visualBusy = $event"
+            :title="t('referenceLibrary.promptsNotReady')"
           />
 
           <div v-loading="promptLoading" class="gen-dialog-prompt-tabs">
             <el-tabs>
-              <el-tab-pane v-for="role in generateForm.roles" :key="role" :label="roleLabel(role)">
+              <el-tab-pane v-for="role in generateForm.roles" :key="role" :name="role">
+                <template #label>
+                  <span class="prompt-tab-label">
+                    <span>{{ roleLabel(role) }}</span>
+                    <span
+                      class="prompt-tab-indicator"
+                      :class="isRolePromptReady(role) ? 'is-ready' : 'is-missing'"
+                    >
+                      <span class="prompt-tab-dot" aria-hidden="true" />
+                      <span>
+                        {{ t(isRolePromptReady(role) ? 'referenceLibrary.promptTabReady' : 'referenceLibrary.promptTabMissing') }}
+                      </span>
+                    </span>
+                  </span>
+                </template>
                 <el-form-item :label="t('imageSpecs.positivePrompt')">
                   <el-input
-                    :model-value="generateForm.prompts[role]?.positive || ''"
+                    :model-value="generateForm.prompts[role] || ''"
                     type="textarea"
-                    :rows="5"
-                    @update:model-value="
-                      generateForm.prompts[role] = {
-                        positive: $event,
-                        negative: generateForm.prompts[role]?.negative || '',
-                      }
-                    "
+                    :rows="6"
+                    @update:model-value="generateForm.prompts[role] = $event"
                   />
                 </el-form-item>
-                <el-collapse>
-                  <el-collapse-item :title="t('imageSpecs.negativePromptTitle')" :name="role">
-                    <el-input
-                      :model-value="generateForm.prompts[role]?.negative || ''"
-                      type="textarea"
-                      :rows="3"
-                      @update:model-value="
-                        generateForm.prompts[role] = {
-                          positive: generateForm.prompts[role]?.positive || '',
-                          negative: $event,
-                        }
-                      "
-                    />
-                  </el-collapse-item>
-                </el-collapse>
               </el-tab-pane>
             </el-tabs>
+          </div>
+
+          <div class="gen-dialog-negative">
+            <div class="gen-dialog-negative__header">
+              <span>{{ t('negativePresets.runNegativeLabel') }}</span>
+              <RouterLink
+                :to="settingsNegativePresetsLocation"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="gen-dialog-negative__link"
+              >
+                {{ t('negativePresets.manageLink') }}
+              </RouterLink>
+            </div>
+            <el-select
+              v-if="negativePresets.length > 0"
+              v-model="generateForm.negative_prompt_preset_id"
+              size="small"
+              clearable
+              :value-on-clear="null"
+              :aria-label="t('negativePresets.selectPresetPlaceholder')"
+              :placeholder="t('negativePresets.selectPresetPlaceholder')"
+              @change="handleNegativePresetChange"
+            >
+              <el-option
+                v-for="preset in negativePresets"
+                :key="preset.id"
+                :value="preset.id"
+                :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+              />
+            </el-select>
+            <el-input
+              v-model="generateForm.negative_prompt"
+              type="textarea"
+              :rows="3"
+              :aria-label="t('negativePresets.runNegativeLabel')"
+              :placeholder="t('negativePresets.runNegativePlaceholder')"
+              @input="negativePromptEdited = true"
+            />
+            <p class="help">{{ t('negativePresets.runNegativeHint') }}</p>
           </div>
         </div>
       </el-form>
       <template #footer>
-        <el-button @click="generateDialog = false">{{ t('projects.cancel') }}</el-button>
+        <el-button :disabled="submitting" @click="requestCloseGenerateDialog">
+          {{ t('projects.cancel') }}
+        </el-button>
         <el-button
           type="primary"
           :class="{ 'ai-gradient-button': canCreate && !submitting }"
@@ -2773,6 +2870,24 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.downstream-stale-banner__link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.downstream-stale-banner__link:hover {
+  border-color: var(--c-accent);
+  background: var(--c-surface);
 }
 
 .btn-trailing-icon {
@@ -3073,14 +3188,33 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
-.historical-materials {
-  margin-top: 20px;
+.gen-dialog-negative {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--c-border);
 }
 
-.historical-materials p {
-  margin: 0 0 12px;
-  color: var(--c-ink-muted);
+.gen-dialog-negative__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 13px;
+  font-weight: 600;
+  color: var(--c-ink-primary);
+}
+
+.gen-dialog-negative__link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-accent-text);
+}
+
+.gen-dialog-negative__link:hover {
+  text-decoration: underline;
 }
 
 .help {
@@ -3261,6 +3395,50 @@ onBeforeUnmount(() => {
 
 .gen-dialog-prompt-tabs {
   margin-top: 12px;
+}
+
+.gen-dialog-advanced {
+  margin-bottom: 12px;
+}
+
+.prompt-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prompt-tab-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.prompt-tab-indicator.is-ready {
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
+  border: 1px solid var(--c-job-succeeded-border);
+}
+
+.prompt-tab-indicator.is-missing {
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  border: 1px solid var(--c-job-suspended-border);
+}
+
+.prompt-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.dialog-hidden-submit {
+  display: none;
 }
 
 @media (max-width: 1023.98px) {

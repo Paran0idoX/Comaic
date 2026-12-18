@@ -102,7 +102,7 @@ export type ConsistencyTrack = {
 export type ConsistencyEvaluationTask = {
   id: number
   batch_task_id: number
-  script_task_id: number
+  script_id: number
   status: 'pending' | 'waiting_resource' | 'running' | 'suspended' | 'succeeded' | 'failed'
   source_hash: string
   thresholds: ConsistencyThresholds

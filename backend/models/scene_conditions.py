@@ -17,6 +17,7 @@ class SceneConditions(BaseModel):
 
 def page_scene_conditions(page: Any) -> dict[str, str]:
     """每页场景条件仅从页面显式记录读取；未设置时返回空条件。"""
+
     stored = getattr(page, "scene_conditions", None)
     if stored is not None:
         return SceneConditions.model_validate(stored).model_dump()
@@ -25,17 +26,29 @@ def page_scene_conditions(page: Any) -> dict[str, str]:
 
 def page_binding_payload(page: Any) -> dict[str, Any]:
     """HTTP 与 SSE 共用关联摘要，前端无需通过 key 猜测条目归属。"""
-    scene = page.script_scene
-    subject = scene.reference_subject if scene is not None else None
+
+    bound_scene = getattr(page, "bound_scene", None)
+    planned_scene = getattr(page, "planned_scene", None)
     return {
-        "scene_name": scene.name if scene is not None else None,
-        "reference_subject_id": scene.reference_subject_id if scene is not None else None,
-        "reference_subject_name": subject.name if subject is not None else None,
+        "planned_scene_key": planned_scene.scene_key if planned_scene is not None else None,
+        "planned_scene_name": planned_scene.name if planned_scene is not None else None,
+        "scene_key": bound_scene.scene_key if bound_scene is not None else None,
+        "scene_name": bound_scene.name if bound_scene is not None else None,
         "scene_conditions": page_scene_conditions(page),
-        "character_bindings": [{
-            "id": character.id,
-            "name": character.name,
-            "outline_character_id": character.outline_character_id,
-            "outfit_variant_id": character.outfit_variant_id,
-        } for character in sorted(page.visual_characters, key=lambda item: item.character_key)],
+        "character_bindings": [
+            {
+                "id": item.id,
+                "character_id": item.character_id,
+                "character_key": item.character.character_key if item.character is not None else "",
+                "name": item.character.name if item.character is not None else "",
+                "outfit_variant_id": item.outfit_variant_id,
+            }
+            for item in sorted(
+                page.visual_characters,
+                key=lambda value: (
+                    value.character.character_key if value.character is not None else "",
+                    value.id,
+                ),
+            )
+        ],
     }

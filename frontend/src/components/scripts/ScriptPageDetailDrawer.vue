@@ -6,9 +6,9 @@ import { useI18n } from 'vue-i18n'
 import type {
   PageCharacterBinding,
   SceneConditions,
-  ScriptCharacter,
   ScriptPage,
-  ScriptScene,
+  ScriptSectionCharacter,
+  ScriptSectionSceneItem,
 } from '@/api/scripts'
 import ScriptReviewAnnotationBlock from '@/components/scripts/ScriptReviewAnnotationBlock.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
@@ -19,9 +19,9 @@ const props = withDefaults(
     visible: boolean
     page: ScriptPage | null
     characterBindings: PageCharacterBinding[]
-    characterDetails: ScriptCharacter[]
+    characterDetails: ScriptSectionCharacter[]
     sceneName: string
-    sceneDetails?: ScriptScene | null
+    sceneDetails?: ScriptSectionSceneItem | null
     conditions: SceneConditions
     canEdit: boolean
     reviewStatusLabel: string
@@ -54,7 +54,6 @@ const baselineFields = [
   'default_clothing',
   'default_accessories',
   'default_color_palette',
-  'negative_constraints',
 ] as const
 
 const sectionCharacterFields = [
@@ -62,17 +61,13 @@ const sectionCharacterFields = [
   'current_hairstyle',
   'current_clothing',
   'current_accessories',
-  'current_state',
-  'emotion',
   'temporary_changes',
-  'negative_constraints',
 ] as const
 
 const fixedSceneFields = [
   'location_type',
   'environment_details',
   'color_palette',
-  'negative_constraints',
 ] as const
 
 const conditionFields: Array<keyof SceneConditions> = [
@@ -86,7 +81,7 @@ const detailFieldValue = (value: unknown) =>
   typeof value === 'string' && value.trim() ? value : t('scripts.bindings.unspecified')
 
 const characterDetailById = computed(() => {
-  const map = new Map<number, ScriptCharacter>()
+  const map = new Map<number, ScriptSectionCharacter>()
   for (const item of props.characterDetails) {
     map.set(item.id, item)
   }
@@ -122,6 +117,14 @@ const blockedAnnotations = computed(() =>
         >
           {{ reviewStatusLabel }}
         </el-tag>
+        <el-tag
+          v-if="page?.plan_outdated"
+          size="small"
+          type="warning"
+          effect="plain"
+        >
+          {{ t('scripts.write.planOutdatedBadge') }}
+        </el-tag>
         <span v-if="page?.script_source === 'manual'" class="field-with-info">
           <el-tag size="small" type="info" effect="plain">
             {{ t('scripts.scriptSource.manual') }}
@@ -134,7 +137,25 @@ const blockedAnnotations = computed(() =>
       </div>
     </template>
 
-    <div v-if="page?.summary" class="script-detail">
+    <div v-if="page" class="script-detail">
+      <el-alert
+        v-if="page.plan_outdated"
+        type="warning"
+        :title="t('scripts.detail.planOutdatedTitle')"
+        :description="t('scripts.detail.planOutdatedDesc')"
+        :closable="false"
+        show-icon
+      />
+
+      <section v-if="page.plan_beat" class="script-detail__block script-detail__block--plan">
+        <strong>{{ t('scripts.plan.pageBeatLabel') }}</strong>
+        <p class="prose-measure">{{ page.plan_beat }}</p>
+        <span v-if="page.planned_scene_name" class="script-detail__plan-scene">
+          {{ page.planned_scene_name }}
+        </span>
+      </section>
+
+      <template v-if="page.visual_description">
       <section v-if="blockedAnnotations.length > 0" class="script-detail__section">
         <h3 class="script-detail__heading">{{ t('scripts.annotations.sectionTitle') }}</h3>
         <ScriptReviewAnnotationBlock :annotations="blockedAnnotations" />
@@ -166,12 +187,12 @@ const blockedAnnotations = computed(() =>
           <template v-if="characterDetailById.get(binding.id)">
             <h4>{{ t('scripts.bindings.identity') }}</h4>
             <dl
-              v-if="characterDetailById.get(binding.id)?.outline_character"
+              v-if="characterDetailById.get(binding.id)?.baseline_character"
               class="script-detail__fields"
             >
               <div v-for="field in baselineFields" :key="field">
                 <dt>{{ t(`scripts.bindings.attributes.${field}`) }}</dt>
-                <dd>{{ detailFieldValue(characterDetailById.get(binding.id)?.outline_character?.[field]) }}</dd>
+                <dd>{{ detailFieldValue(characterDetailById.get(binding.id)?.baseline_character?.[field]) }}</dd>
               </div>
             </dl>
             <p v-else>{{ t('scripts.bindings.unbound') }}</p>
@@ -217,28 +238,16 @@ const blockedAnnotations = computed(() =>
       </section>
 
       <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.summary') }}</strong>
-        <p class="prose-measure">{{ page.summary }}</p>
-      </section>
-      <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.characters') }}</strong>
-        <p class="prose-measure">{{ page.characters }}</p>
-      </section>
-      <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.clothing') }}</strong>
-        <p class="prose-measure">{{ page.clothing }}</p>
-      </section>
-      <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.scene') }}</strong>
-        <p class="prose-measure">{{ page.scene }}</p>
+        <strong>{{ t('scripts.fields.visualDescription') }}</strong>
+        <p class="prose-measure">{{ page.visual_description }}</p>
       </section>
       <section class="script-detail__block">
         <strong>{{ t('scripts.fields.composition') }}</strong>
         <p class="prose-measure">{{ page.composition }}</p>
       </section>
       <section class="script-detail__block">
-        <strong>{{ t('scripts.fields.characterAction') }}</strong>
-        <p class="prose-measure">{{ page.character_action }}</p>
+        <strong>{{ t('scripts.fields.temporaryState') }}</strong>
+        <p class="prose-measure">{{ detailFieldValue(page.temporary_state) }}</p>
       </section>
       <section class="script-detail__block">
         <strong>{{ t('scripts.fields.dialogue') }}</strong>
@@ -256,6 +265,9 @@ const blockedAnnotations = computed(() =>
           <p class="technical-detail">{{ page.character_keys.join(', ') || '-' }}</p>
         </div>
       </details>
+      </template>
+
+      <el-empty v-else :description="t('scripts.pages.noScript')" :image-size="96" />
     </div>
 
     <el-empty v-else :description="t('scripts.pages.noScript')" :image-size="96" />
@@ -332,6 +344,17 @@ const blockedAnnotations = computed(() =>
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+  min-width: 0;
+}
+
+.script-detail__block--plan {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+}
+
+.script-detail__plan-scene {
+  font-size: 12px;
+  color: var(--c-ink-muted);
 }
 
 .script-detail__block strong {

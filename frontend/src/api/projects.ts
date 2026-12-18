@@ -5,6 +5,7 @@ export type Project = {
   title: string
   created_at: string
   updated_at: string
+  has_pending_character_extraction?: boolean
 }
 
 export type ProjectListResponse = {

@@ -6,7 +6,7 @@ from backend.i18n.errors import AppError
 from backend.models.enums import (
     ImagePromptType,
     PageScriptReviewStatus,
-    ScriptGenerationTaskStatus,
+    ScriptPlanStatus,
     SeedStrategy,
 )
 from backend.services.image_generation_service import ImageGenerationService
@@ -118,16 +118,16 @@ def test_generation_rejects_unreviewed_requested_pages() -> None:
     assert exc_info.value.params == {"pages": "2"}
 
 
-def test_generation_rejects_script_task_that_is_not_succeeded() -> None:
+def test_generation_rejects_script_whose_plan_is_not_confirmed() -> None:
     repository = SimpleNamespace(
-        get_script_task=lambda _task_id: SimpleNamespace(
-            status=ScriptGenerationTaskStatus.RUNNING
+        get_script=lambda _script_id: SimpleNamespace(
+            plan_status=ScriptPlanStatus.DRAFT
         )
     )
     service = ImageGenerationService(repository=repository)
 
     with pytest.raises(AppError) as exc_info:
-        service._get_script_task(7)
+        service._get_script(7)
 
-    assert exc_info.value.code == "script.task_not_succeeded"
+    assert exc_info.value.code == "script.plan_not_confirmed"
     assert exc_info.value.status_code == 409

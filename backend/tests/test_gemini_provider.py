@@ -119,7 +119,6 @@ def test_gemini_submit_and_wait_with_inline_references_and_thought_skip(monkeypa
             "items": [
                 {
                     "asset_id": 1,
-                    "storage_kind": "local_file",
                     "object_id": 1,
                     "object_key": ref_key,
                     "mime_type": "image/png",
@@ -146,7 +145,7 @@ def test_gemini_submit_and_wait_with_inline_references_and_thought_skip(monkeypa
     parts = captured["json"]["contents"][0]["parts"]
     assert parts[0]["inlineData"]["mimeType"] == "image/png"
     assert base64.b64decode(parts[0]["inlineData"]["data"]) == ref_bytes
-    assert "<image1>: Alice" in parts[1]["text"]
+    assert "the image: Alice" in parts[1]["text"]
     assert captured["json"]["generationConfig"]["responseModalities"] == ["TEXT", "IMAGE"]
     assert captured["json"]["generationConfig"]["imageConfig"] == {
         "aspectRatio": "2:3",
@@ -167,3 +166,80 @@ def test_gemini_rejects_extra_body_contents_override():
     prepared = prepare_renderer_spec(spec, preset)
     with pytest.raises(AppError, match="reference.input.configuration_invalid"):
         validate_renderer_spec(prepared, preset)
+
+
+def test_gemini_complete_run_artifacts_allows_aspect_ratio_resolution():
+    from io import BytesIO
+    from PIL import Image
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from backend.db.base import Base
+    from backend.models.comic import ComicProject, ProjectCharacter, ReferenceGenerationRun, ReferenceGenerationTask
+    from backend.models.enums import GenerationRunStatus, GenerationTaskStatus, VisualAssetRole, VisualEntityType
+    from backend.repositories.reference_generation_repository import ReferenceGenerationRepository
+    from backend.services.references.generation_service import ReferenceGenerationService
+    from backend.services.renderer_backends import RenderedArtifact
+    from backend.storage.memory import InMemoryObjectStore
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    store = InMemoryObjectStore()
+    buf = BytesIO()
+    Image.new("RGB", (832, 1248), (120, 140, 160)).save(buf, format="PNG")
+    image_bytes = buf.getvalue()
+
+    with Session(engine) as session:
+        project = ComicProject(title="P")
+        session.add(project)
+        session.flush()
+        character = ProjectCharacter(project_id=project.id, character_key="alice", name="Alice")
+        session.add(character)
+        session.flush()
+        preset = _gemini_preset()
+        session.add(preset)
+        session.flush()
+        task = ReferenceGenerationTask(
+            project_id=project.id,
+            entity_type=VisualEntityType.CHARACTER,
+            character_id=character.id,
+            selected_roles=[VisualAssetRole.IDENTITY_FULL_BODY.value],
+            source_asset_ids=[],
+            subject_snapshot={"name": "Alice"},
+            tool_preset_id=preset.id,
+            status=GenerationTaskStatus.RUNNING,
+            candidate_count=1,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            prompt_snapshot={VisualAssetRole.IDENTITY_FULL_BODY.value: "Alice"},
+            progress={"total": 1, "completed": 0, "failed": 0},
+        )
+        session.add(task)
+        session.flush()
+        run = ReferenceGenerationRun(
+            task_id=task.id,
+            candidate_index=1,
+            role=VisualAssetRole.IDENTITY_FULL_BODY,
+            seed=7,
+            provider=ImageGenerationProvider.GEMINI_GENERATE_CONTENT,
+            prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+            positive_prompt="Alice",
+            negative_prompt="",
+            status=GenerationRunStatus.RUNNING,
+            applied_spec={"render": {"width": 512, "height": 768}},
+        )
+        session.add(run)
+        session.commit()
+
+        service = ReferenceGenerationService(
+            ReferenceGenerationRepository(session),
+            store=store,
+        )
+        service.complete_run_artifacts(
+            run.id,
+            {"render": {"width": 512, "height": 768}},
+            [RenderedArtifact(content=image_bytes, filename="gemini.png")],
+        )
+        updated = service.repository.get_run(run.id)
+        assert updated is not None
+        assert updated.status == GenerationRunStatus.SUCCEEDED
+        assert len(updated.images) == 1
+        assert (updated.images[0].width, updated.images[0].height) == (832, 1248)

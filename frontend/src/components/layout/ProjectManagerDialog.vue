@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n'
 
 import { apiErrorMessage } from '@/api/errors'
 import { createProject, deleteProject, updateProject, type Project } from '@/api/projects'
+import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { formatLocalDateTime } from '@/utils/datetime'
 
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 
 const { locale, t } = useI18n()
 const projectContext = useProjectContextStore()
+const activityCenter = useActivityCenterStore()
 const { projects, selectedProjectId, loadingProjects } = storeToRefs(projectContext)
 
 const newProjectTitle = ref('')
@@ -161,7 +163,8 @@ const confirmDelete = async (project: Project) => {
   deletingProjectId.value = project.id
   try {
     await deleteProject(project.id)
-    projectContext.clearLastScriptTaskId(project.id)
+    projectContext.clearLastScriptId(project.id)
+    activityCenter.removeProjectActivities(project.id)
     if (editingProjectId.value === project.id) {
       editingProjectId.value = null
       editingTitle.value = ''

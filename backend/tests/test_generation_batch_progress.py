@@ -19,9 +19,10 @@ from backend.repositories.generation_repository import GenerationRepository
 from backend.tests.test_reference_batch_snapshot import _setup_batch
 
 
-def _task(session, script_task, *, parent=None, status=GenerationTaskStatus.SUSPENDED):
+def _task(session, script, preset, *, parent=None, status=GenerationTaskStatus.SUSPENDED):
     task = GenerationTask(
-        project_id=script_task.project_id, script_task_id=script_task.id,
+        project_id=script.project_id, script_id=script.id,
+        tool_preset_id=preset.id,
         task_kind=GenerationTaskKind.PAGE if parent else GenerationTaskKind.BATCH,
         parent_task_id=parent.id if parent else None, status=status,
         input_snapshot={"large_frozen_prompt": "must not be read by summary"},
@@ -65,13 +66,13 @@ def _run(session, batch, child, page, preset, *, candidate=1, status=GenerationR
 
 @pytest.mark.asyncio
 async def test_progress_deduplicates_recovered_candidate_and_counts_actual_images(tmp_path, monkeypatch):
-    session, task, pages, preset, _client, _service = await _setup_batch(tmp_path, monkeypatch)
-    batch = _task(session, task)
-    old_child = _task(session, task, parent=batch)
+    session, script, pages, preset, _client, _service = await _setup_batch(tmp_path, monkeypatch)
+    batch = _task(session, script, preset)
+    old_child = _task(session, script, preset, parent=batch)
     # 断线恢复复用旧 run；新 wrapper 没有新 run，不能增加已完成候选数。
     recovered = _run(session, batch, old_child, pages[0], preset, images=2)
-    wrapper = _task(session, task, parent=batch, status=GenerationTaskStatus.SUCCEEDED)
-    retry_child = _task(session, task, parent=batch, status=GenerationTaskStatus.SUCCEEDED)
+    wrapper = _task(session, script, preset, parent=batch, status=GenerationTaskStatus.SUCCEEDED)
+    retry_child = _task(session, script, preset, parent=batch, status=GenerationTaskStatus.SUCCEEDED)
     _run(session, batch, retry_child, pages[0], preset, images=1)
     _run(session, batch, retry_child, pages[0], preset, candidate=2, status=GenerationRunStatus.FAILED, images=1)
     _run(session, batch, retry_child, pages[0], preset, candidate=2)  # 不能借失败尝试的图算完成。
@@ -81,9 +82,9 @@ async def test_progress_deduplicates_recovered_candidate_and_counts_actual_image
     _run(session, batch, old_child, pages[0], preset, candidate=6, status=GenerationRunStatus.PENDING)
     last = _run(session, batch, retry_child, pages[1], preset, images=1)
     last_image_id = session.scalar(select(ComicImage.id).where(ComicImage.generation_run_id == last.id))
-    other = _task(session, task)
-    _run(session, other, _task(session, task, parent=other), pages[0], preset, images=1)
-    empty = _task(session, task)
+    other = _task(session, script, preset)
+    _run(session, other, _task(session, script, preset, parent=other), pages[0], preset, images=1)
+    empty = _task(session, script, preset)
     session.commit()
     batch_ids = [batch.id, other.id, empty.id]
     expected = {"completed_candidates": 2, "images_count": 6, "latest_image_id": last_image_id, "active_runs": 3}
@@ -105,13 +106,13 @@ async def test_progress_deduplicates_recovered_candidate_and_counts_actual_image
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch_count", [1, 12])
 async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapshots(tmp_path, monkeypatch, batch_count):
-    session, task, pages, preset, _client, _service = await _setup_batch(tmp_path, monkeypatch)
+    session, script, pages, preset, _client, _service = await _setup_batch(tmp_path, monkeypatch)
     for _ in range(batch_count):
-        batch = _task(session, task)
-        child = _task(session, task, parent=batch)
+        batch = _task(session, script, preset)
+        child = _task(session, script, preset, parent=batch)
         _run(session, batch, child, pages[0], preset, images=1)
     session.commit()
-    task_id = task.id
+    script_id = script.id
     engine = session.get_bind()
     queries = []
 
@@ -122,17 +123,17 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
     try:
         with Session(engine) as query_session:
             response = image_api.list_generation_batches(
-                task_id,
+                script_id,
                 Request({"type": "http", "headers": []}),
                 db_session=query_session,
             )
         assert len(response.items) == batch_count
         assert all(item.progress.completed_candidates == item.progress.images_count == 1 for item in response.items)
         assert all(item.progress.active_runs == 0 and item.progress.latest_image_id for item in response.items)
-        assert len(queries) == 4  # existence + batch metadata + 两次集合聚合，不按批次逐个查。
+        assert len(queries) == 5  # get_script(+selectinload outline_version) + batch metadata + 两次集合聚合，不按批次逐个查。
         assert all(forbidden not in sql for sql in queries for forbidden in (
             "input_snapshot", "applied_spec", "workflow", "positive_prompt",
-            "comic_image.prompt", "section_plan",
+            "comic_image.prompt",
         ))
         assert "large_frozen_prompt" not in response.model_dump_json()
         queries.clear()
@@ -141,5 +142,5 @@ async def test_batch_api_has_constant_query_count_and_never_loads_prompt_snapsho
     finally:
         event.remove(engine, "before_cursor_execute", record_query)
     with Session(engine) as fresh_session:
-        batches = ComicRepository(fresh_session).list_generation_batches(task_id)
+        batches = ComicRepository(fresh_session).list_generation_batches(script_id)
         assert all("input_snapshot" in inspect(batch).unloaded for batch in batches)

@@ -25,15 +25,16 @@ import uvicorn
 from sqlalchemy import select
 from backend.main import app
 from backend.db.session import init_db, session_scope
-from backend.models.comic import ComicProject, ConversationSession, OutlineVersion, OutlineCharacter, ScriptGenerationTask
+from backend.models.comic import ComicPage, ComicProject, ComicScript, ConversationSession, OutlineVersion, ProjectCharacter
 from backend.models.time import utc_now
 from backend.repositories.comic_repository import ComicRepository
 from backend.decision_clients.jev import JevClient
 from backend.decision_clients.models import DecisionResponse
 from backend.i18n.errors import AppError
 from backend.agents.script_supervisor_agent import ScriptSupervisorAgent
-from backend.api.scripts import page_to_response
-import backend.services.script_service as script_module
+from backend.api.serializers.scripts import page_to_response
+import backend.services.script_plan_service as script_plan_module
+import backend.services.script_writing_service as script_writing_module
 from backend.tests.jev_semantic_cases import review_context
 from backend.tests.script_review_mock import assessment_page
 
@@ -57,7 +58,7 @@ class Planner:
             scene["reference_subject_key"] = catalog[0]["key"]
         character = deepcopy(context["section_characters"][0])
         character.pop("outline_character")
-        character.update(section_role="找到钥匙", emotion="平静", temporary_changes="无")
+        character.update(section_role="找到钥匙", temporary_changes="无")
         plans = [{"section_no": 1, "page_start": min(numbers), "page_end": max(numbers),
                  "title": "找到钥匙", "description": "表现人物拿到铜钥匙的结果", "scenes": [scene],
                  "characters": [character], "page_plan": [
@@ -79,7 +80,7 @@ class Writer:
         page = deepcopy(review_context()["pages"][0])
         page.update(page_no=kwargs["target_page_no"], section_no=kwargs["current_section"]["section_no"])
         if page["page_no"] == 2 and not kwargs.get("is_revision") and not kwargs.get("feedback"):
-            page["character_action"] = "林澄先拿起钥匙，然后走出书房"
+            page["visual_description"] = "林澄先拿起钥匙，然后走出书房"
         return [page]
 
 
@@ -138,10 +139,10 @@ def supervisor(**kwargs):
             reviews = []
             for page in pages:
                 failed = [rule.id for rule in agent.rules_snapshot.enabled if
-                    (rule.id == "single_moment" and "先" in page["character_action"])
+                    (rule.id == "single_moment" and "先" in page["visual_description"])
                     or ("对白必须为无" in rule.criterion and page["dialogue"] != "无")]
                 field = "dialogue" if any("对白必须为无" in rule.criterion and rule.id in failed
-                                        for rule in agent.rules_snapshot.enabled) else "character_action"
+                                        for rule in agent.rules_snapshot.enabled) else "visual_description"
                 reviews.append(assessment_page(page, agent.rules_snapshot, blocked=failed,
                     uncertain=["consistent_state"] if CONTROL["uncertain"] else [], field=field))
             return {"structured_response": {"reviews": reviews}}
@@ -150,9 +151,9 @@ def supervisor(**kwargs):
 
 
 JevClient.evaluate = decision_evaluate
-script_module.ScriptPlanningAgent = Planner
-script_module.PageScriptWriterAgent = Writer
-script_module.ScriptSupervisorAgent = supervisor
+script_plan_module.ScriptPlanningAgent = Planner
+script_writing_module.PageScriptWriterAgent = Writer
+script_writing_module.ScriptSupervisorAgent = supervisor
 init_db()
 with session_scope() as db:
     context = review_context()
@@ -166,7 +167,7 @@ with session_scope() as db:
                              content=context["outline"], confirmed_at=utc_now())
     db.add(outline)
     db.flush()
-    db.add(OutlineCharacter(outline_version_id=outline.id, **context["outline_characters"][0]))
+    db.add(ProjectCharacter(project_id=project.id, **context["outline_characters"][0]))
     db.commit()
     PROJECT_ID, OUTLINE_ID = project.id, outline.id
 
@@ -175,17 +176,31 @@ with session_scope() as db:
 def state():
     with session_scope() as db:
         repository = ComicRepository(db)
+        scripts = list(
+            db.scalars(
+                select(ComicScript)
+                .where(ComicScript.project_id == PROJECT_ID)
+                .order_by(ComicScript.id)
+            )
+        )
         return {"project_id": PROJECT_ID, "outline_id": OUTLINE_ID, "counts": COUNTS,
                 "llm_pages": LLM_PAGES, "control": CONTROL,
                 "rule_instances": RULE_INSTANCES,
                 "requests": REQUESTS,
-                "tasks": [{"id": task.id, "status": task.status.value} for task in db.scalars(select(ScriptGenerationTask))],
-                "pages": [page_to_response(page).model_dump(mode="json") for page in repository.list_project_pages(PROJECT_ID)]}
+                "scripts": [{"id": script.id, "plan_status": script.plan_status.value} for script in scripts],
+                "tasks": [{"id": script.id, "plan_status": script.plan_status.value} for script in scripts],
+                "pages": [page_to_response(page).model_dump(mode="json") for script in scripts for page in repository.list_script_pages(script.id)]}
 
 
 @app.post("/__e2e/control")
 def control(body: dict):
     CONTROL.update({key: value for key, value in body.items() if key in CONTROL})
+    if "corrupt_page_id" in body and body["corrupt_page_id"]:
+        with session_scope() as db:
+            page = db.get(ComicPage, int(body["corrupt_page_id"]))
+            if page is not None:
+                page.composition = ""
+                db.commit()
     return {"ok": True}
 
 

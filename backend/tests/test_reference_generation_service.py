@@ -19,25 +19,21 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
-    ConversationSession,
     ImageGenerationToolPreset,
     ImageSpec,
-    OutlineCharacter,
-    OutlineVersion,
+    ProjectCharacter,
     ReferenceImage,
     VisualAsset,
 )
 from backend.models.enums import (
     ApprovalStatus,
+    EntityLifecycleStatus,
     GenerationRunStatus,
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
-    OutlineVersionStatus,
-    SessionPurpose,
     VisualAssetRole,
     VisualAssetSource,
-    VisualAssetStorageKind,
     VisualEntityType,
 )
 from backend.models.time import utc_now
@@ -45,7 +41,6 @@ from backend.repositories.reference_generation_repository import (
     ReferenceGenerationRepository,
 )
 from backend.services.references.generation_service import ReferenceGenerationService
-from backend.services.references.prompt_compiler import ReferencePromptCompiler
 from backend.services.renderer_backends import RenderedArtifact, RendererSubmission
 from backend.storage import get_object_store
 from backend.storage.ingest import ImageIngestService
@@ -110,10 +105,10 @@ class FakeRenderer:
 
 @pytest.fixture()
 def reference_fixture(tmp_path: Path, monkeypatch):
-    from backend.tests.reference_visual_fakes import FakeVisualAgent
-    import backend.agents.reference_visual_agent as visual_module
+    from backend.tests.reference_visual_fakes import FakeReferencePromptAgent
+    import backend.agents.reference_prompt_agent as prompt_module
     agent_calls = []
-    monkeypatch.setattr(visual_module, "ReferenceVisualAgent", lambda **_kw: FakeVisualAgent(agent_calls))
+    monkeypatch.setattr(prompt_module, "ReferencePromptAgent", lambda **_kw: FakeReferencePromptAgent(agent_calls))
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -123,39 +118,25 @@ def reference_fixture(tmp_path: Path, monkeypatch):
     Session = sessionmaker(bind=engine, future=True)
     with Session() as session:
         project = ComicProject(title="Character References")
-        outline_session = ConversationSession(
+        character = ProjectCharacter(
             project=project,
-            thread_id="reference-generation-test",
-            purpose=SessionPurpose.OUTLINE,
-        )
-        outline = OutlineVersion(
-            project=project,
-            session=outline_session,
-            version_no=1,
-            content="test outline",
-            status=OutlineVersionStatus.ACTIVE,
-            confirmed_at=utc_now(),
-        )
-        character = OutlineCharacter(
-            outline_version=outline,
             character_key="hero",
             name="Lin",
             role="detective",
             background="from a coastal city",
             appearance="young woman with amber eyes and a small cheek scar",
-            negative_constraints="never remove the cheek scar",
             default_hairstyle="short black bob",
             default_clothing="navy trench coat",
             default_accessories="silver compass pendant",
             default_color_palette="navy, amber, silver",
         )
-        unused_character = OutlineCharacter(
-            outline_version=outline,
+        unused_character = ProjectCharacter(
+            project=project,
             character_key="mentor",
             name="Qiao",
             appearance="older archivist",
         )
-        session.add(project)
+        session.add_all([project, character, unused_character])
         session.flush()
         tool = ImageGenerationToolPreset(
             name="Fake Hybrid Renderer",
@@ -203,12 +184,9 @@ def reference_fixture(tmp_path: Path, monkeypatch):
         }
 
 
-def _prompts(prefix: str = "edited") -> dict[str, dict[str, str]]:
+def _prompts(prefix: str = "edited") -> dict[str, str]:
     return {
-        role.value: {
-            "positive": f"  {prefix} positive {role.value}\nkeep whitespace  ",
-            "negative": f" {prefix} negative {role.value} ",
-        }
+        role.value: f"  {prefix} positive {role.value}\nkeep whitespace  "
         for role in (
             VisualAssetRole.IDENTITY_FACE,
             VisualAssetRole.IDENTITY_FULL_BODY,
@@ -216,16 +194,17 @@ def _prompts(prefix: str = "edited") -> dict[str, dict[str, str]]:
     }
 
 
-def _create_task(fixture, *, candidate_count: int = 2, prompts=None):
+def _create_task(fixture, *, candidate_count: int = 2, prompts=None, negative_prompt: str | None = None):
     return fixture["service"].create_task(
         character_id=fixture["character"].id,
         tool_preset_id=fixture["tool"].id,
         candidate_count=candidate_count,
         prompts=prompts or _prompts(),
+        negative_prompt=negative_prompt,
     )
 
 
-def test_preview_uses_visual_profiles(reference_fixture):
+def test_preview_uses_prompt_cache(reference_fixture):
     f = reference_fixture
     tool, prompts = asyncio.run(
         f["service"].preview_prompts(
@@ -234,21 +213,34 @@ def test_preview_uses_visual_profiles(reference_fixture):
         )
     )
     assert len(f["agent_calls"]) == 1
-    assert "amber eyes" in prompts["identity_face"]["positive"]
-    assert "navy trench coat" not in prompts["identity_face"]["positive"]
-    assert "navy trench coat" in prompts["identity_full_body"]["positive"]
-    assert "never remove the cheek scar" not in prompts["identity_face"]["negative"]
-    assert f["service"].preview_visual_profiles[0]["revision"] == 1
+    assert "amber eyes" in prompts["identity_face"]
+    assert "navy trench coat" not in prompts["identity_face"]
+    assert "navy trench coat" in prompts["identity_full_body"]
+    # 二次预览命中缓存，不再调用模型。
+    _, cached_prompts = asyncio.run(
+        f["service"].preview_prompts(
+            character_id=f["character"].id,
+            tool_preset_id=f["tool"].id,
+        )
+    )
+    assert cached_prompts == prompts
+    assert len(f["agent_calls"]) == 1
 
 
-def test_outline_character_list_includes_characters_without_script_appearances(
+def test_project_character_list_includes_active_characters_and_excludes_archived(
     reference_fixture,
 ) -> None:
-    characters = reference_fixture["service"].list_outline_characters(
-        reference_fixture["character"].outline_version_id
+    archived = ProjectCharacter(
+        project=reference_fixture["project"],
+        character_key="retired",
+        name="Old NPC",
+        appearance="faded coat",
+        status=EntityLifecycleStatus.ARCHIVED,
     )
-    assert [character.character_key for character in characters] == ["hero", "mentor"]
-    project_characters = reference_fixture["service"].list_project_outline_characters(
+    reference_fixture["session"].add(archived)
+    reference_fixture["session"].commit()
+
+    project_characters = reference_fixture["service"].list_project_characters(
         reference_fixture["project"].id
     )
     assert [character.character_key for character in project_characters] == [
@@ -261,7 +253,7 @@ def test_default_two_sets_create_four_runs_with_exact_prompts_and_shared_seeds(
     reference_fixture,
 ) -> None:
     prompts = _prompts("verbatim")
-    task = _create_task(reference_fixture, prompts=prompts)
+    task = _create_task(reference_fixture, prompts=prompts, negative_prompt="custom neg")
 
     assert task.candidate_count == 2
     assert len(task.runs) == 4
@@ -272,10 +264,11 @@ def test_default_two_sets_create_four_runs_with_exact_prompts_and_shared_seeds(
     assert all(len(seeds) == 1 for seeds in seeds_by_candidate.values())
     assert seeds_by_candidate[1] != seeds_by_candidate[2]
     snapshot = task.prompt_snapshot
-    assert snapshot == prompts
+    expected_prompts = {role: text.strip() for role, text in prompts.items()}
+    assert snapshot == expected_prompts
     for run in task.runs:
-        assert run.positive_prompt == prompts[run.role.value]["positive"]
-        assert run.negative_prompt == prompts[run.role.value]["negative"]
+        assert run.positive_prompt == expected_prompts[run.role.value]
+        assert run.negative_prompt == "custom neg"
 
 
 def test_fake_renderer_runs_preview_without_creating_comic_records(
@@ -425,9 +418,8 @@ def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candi
     historical = VisualAsset(
         project_id=reference_fixture["project"].id,
         entity_type=VisualEntityType.CHARACTER,
-        entity_id=reference_fixture["character"].id,
+        character_id=reference_fixture["character"].id,
         role=VisualAssetRole.IDENTITY_FACE,
-        storage_kind=VisualAssetStorageKind.LOCAL_FILE,
         object_id=ingested.stored_object.id,
         mime_type=ingested.content_type,
         sha256=ingested.sha256,
@@ -457,7 +449,7 @@ def test_whole_set_approval_is_atomic_idempotent_and_returns_old_images_to_candi
         session.scalars(
             select(VisualAsset).where(
                 VisualAsset.source == VisualAssetSource.GENERATED_IMAGE,
-                VisualAsset.entity_id == reference_fixture["character"].id,
+                VisualAsset.character_id == reference_fixture["character"].id,
             )
         )
     )
@@ -603,3 +595,71 @@ def test_reference_image_persists_stored_object_and_rejects_missing_blob(
         missing = client.get(f"/api/objects/{image.object_id}/content")
         assert missing.status_code == 404
         assert missing.json()["detail"]["code"] == "storage.object_not_found"
+
+
+def test_reference_generation_handler_builds_backend_with_default_comfy_client(
+    reference_fixture, monkeypatch
+) -> None:
+    """回归：ReferenceGenerationHandler.run 必须向 backend_for_preset 传入 default_comfy_client。"""
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+
+    from backend.jobs.handlers.reference_generation import ReferenceGenerationHandler
+    from backend.models.enums import JobStatus
+    from backend.services.renderer_backends import GeminiGenerateContentBackend
+
+    session = reference_fixture["session"]
+    service = reference_fixture["service"]
+    tool = reference_fixture["tool"]
+    tool.provider = ImageGenerationProvider.GEMINI_GENERATE_CONTENT
+    tool.model = "gemini-2.5-flash-image"
+    tool.api_base_url = "https://generativelanguage.googleapis.com/v1beta"
+    tool.endpoint_path = "/models/{model}:generateContent"
+    session.commit()
+
+    task = _create_task(reference_fixture, candidate_count=1)
+    png_b64 = base64.b64encode(_png_bytes((20, 80, 140))).decode("ascii")
+
+    def _fake_request(self, *, spec, seed):
+        return {
+            "responseId": f"gemini-{seed}",
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"inlineData": {"mimeType": "image/png", "data": png_b64}}
+                        ]
+                    }
+                }
+            ],
+        }
+
+    monkeypatch.setattr(GeminiGenerateContentBackend, "_request", _fake_request)
+
+    async def _db(fn):
+        return fn(session)
+
+    async def _progress(_payload):
+        return None
+
+    ctx = SimpleNamespace(
+        params={"task_id": task.id},
+        target_id=task.id,
+        store=service.store,
+        is_cancelled=False,
+        db=_db,
+        db_if_lease_active=_db,
+        progress=_progress,
+    )
+    handler = ReferenceGenerationHandler(
+        service_factory=lambda s, store=None: service,
+        poll_interval_seconds=0.01,
+    )
+    outcome = asyncio.run(handler.run(ctx))
+
+    assert outcome.status == JobStatus.SUCCEEDED
+    assert outcome.error_code is None
+    updated = service.get_task(task.id)
+    assert updated.progress["completed"] == len(task.runs)
+    assert updated.progress["failed"] == 0

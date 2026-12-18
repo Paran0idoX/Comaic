@@ -20,7 +20,6 @@ from backend.utils.output_language import (
     coerce_resolved_output_language,
 )
 from backend.utils.prompt_loader import PromptLoader
-from backend.utils.script_writer_prompt import load_writer_prompt
 from backend.models.script_review_rules import ScriptReviewRuleSnapshot
 from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot, render_script_review_rules
 
@@ -48,7 +47,7 @@ class PageScriptWriterAgent:
         self.rules_snapshot = rules_snapshot if rules_snapshot is not None else get_script_review_rule_snapshot()
         self.max_structured_retries = max_structured_retries
         self.prompt = "\n\n".join([
-            load_writer_prompt(prompt_name),
+            PromptLoader.load_system(prompt_name),
             PromptLoader.load("script_visual_context_protocol.md"),
             render_script_review_rules(self.rules_snapshot),
             build_output_language_protocol(self.output_language, scope="script_writer"),

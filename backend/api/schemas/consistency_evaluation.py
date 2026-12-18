@@ -58,7 +58,7 @@ class ConsistencyTrackResponse(BaseModel):
 class ConsistencyTaskResponse(BaseModel):
     id: int
     batch_task_id: int
-    script_task_id: int
+    script_id: int
     status: str
     source_hash: str
     thresholds: dict[str, float]

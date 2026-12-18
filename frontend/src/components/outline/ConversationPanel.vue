@@ -3,12 +3,10 @@ import { ArrowDown, Promotion, VideoPause } from '@element-plus/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type { AIOutputLanguageOverride } from '@/api/settings'
 import {
   FOLLOW_BOTTOM_THRESHOLD_PX,
   isScrolledAwayFromBottom,
 } from '@/components/outline/outlineUi'
-import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
 
 export type ConversationMessage = {
   id: number
@@ -18,31 +16,20 @@ export type ConversationMessage = {
   cancelled?: boolean
 }
 
-const props = withDefaults(
-  defineProps<{
-    messages: ConversationMessage[]
-    threadId: string
-    loading: boolean
-    streaming: boolean
-    disabled: boolean
-    outputLanguage?: AIOutputLanguageOverride
-  }>(),
-  {
-    outputLanguage: null,
-  },
-)
+const props = defineProps<{
+  messages: ConversationMessage[]
+  threadId: string
+  loading: boolean
+  streaming: boolean
+  disabled: boolean
+}>()
 
 const emit = defineEmits<{
   send: [message: string]
   cancel: []
-  'update:outputLanguage': [value: AIOutputLanguageOverride]
 }>()
 
 const { t } = useI18n()
-const localOutputLanguage = computed<AIOutputLanguageOverride>({
-  get: () => props.outputLanguage ?? null,
-  set: (value) => emit('update:outputLanguage', value),
-})
 const draft = ref('')
 const scrollContainerRef = ref<HTMLElement | null>(null)
 const autoFollow = ref(true)
@@ -131,11 +118,17 @@ const jumpToBottom = async () => {
     clearJumpTimer()
   }
   await scrollToBottom(useSmooth ? 'smooth' : 'auto')
-  if (el && !isScrolledAwayFromBottom({
-    scrollHeight: el.scrollHeight,
-    scrollTop: el.scrollTop,
-    clientHeight: el.clientHeight,
-  }, FOLLOW_BOTTOM_THRESHOLD_PX)) {
+  if (
+    el &&
+    !isScrolledAwayFromBottom(
+      {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+      },
+      FOLLOW_BOTTOM_THRESHOLD_PX,
+    )
+  ) {
     isJumpingToBottom = false
     clearJumpTimer()
   }
@@ -228,11 +221,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section
-    v-loading="loading"
-    class="conversation-panel sheet"
-    :aria-busy="loading"
-  >
+  <section v-loading="loading" class="conversation-panel sheet" :aria-busy="loading">
     <header class="conversation-panel__header">
       <div class="conversation-panel__heading">
         <h2>{{ t('outline.conversation.title') }}</h2>
@@ -249,7 +238,12 @@ onBeforeUnmount(() => {
         @scroll.passive="handleScroll"
         @scrollend="handleScrollEnd"
       >
-        <div class="conversation-panel__messages">
+        <div
+          class="conversation-panel__messages"
+          role="log"
+          aria-live="polite"
+          :aria-label="t('outline.conversation.messagesAriaLabel')"
+        >
           <el-empty
             v-if="!loading && messages.length === 0"
             :description="t('outline.conversation.empty')"
@@ -272,10 +266,17 @@ onBeforeUnmount(() => {
                       : t('outline.errors.stream'))
                 }}
               </p>
-              <span v-if="message.cancelled && message.content" class="conversation-panel__cancelled-note">
+              <span
+                v-if="message.cancelled && message.content"
+                class="conversation-panel__cancelled-note"
+              >
                 {{ t('outline.conversation.cancelled') }}
               </span>
-              <el-icon v-if="message.streaming" class="conversation-panel__loading" aria-hidden="true">
+              <el-icon
+                v-if="message.streaming"
+                class="conversation-panel__loading"
+                aria-hidden="true"
+              >
                 <Promotion />
               </el-icon>
             </div>
@@ -315,18 +316,7 @@ onBeforeUnmount(() => {
           {{ streaming ? t('outline.conversation.streamingHint') : t('outline.conversation.readyHint') }}
         </span>
         <div class="conversation-panel__buttons">
-          <OutputLanguageSelect
-            v-model="localOutputLanguage"
-            variant="compact"
-            :disabled="disabled || streaming"
-            test-id="outline-output-language"
-          />
-          <el-button
-            v-if="streaming"
-            plain
-            :icon="VideoPause"
-            @click="cancelStreaming"
-          >
+          <el-button v-if="streaming" plain :icon="VideoPause" @click="cancelStreaming">
             {{ t('outline.conversation.stop') }}
           </el-button>
           <el-button
@@ -378,13 +368,6 @@ onBeforeUnmount(() => {
   font-size: 15px;
   font-weight: 600;
   line-height: 1.4;
-}
-
-.conversation-panel__subtitle {
-  margin: 0;
-  color: var(--c-ink-muted);
-  font-size: 12px;
-  line-height: 1.45;
 }
 
 .conversation-panel__header :deep(.el-tag) {

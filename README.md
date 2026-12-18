@@ -11,10 +11,10 @@ The current version is not designed to automate every creative decision. Instead
 ## Features
 
 - Project management: create, edit, and delete comic projects from the global top bar.
-- Outline workspace (`/outline`): run multi-turn conversations with the Outline Agent, stream replies in real time, and persist outline versions & character baselines via background snapshot jobs (even if you leave the page right after a reply).
-- Page scripts (`/scripts`): generate comic page scripts from a confirmed outline version, with background batch/single-page generation, pause & resume, manual editing protection, and review.
-- Visual Settings (`/visual-settings`): confirm characters, outfits and scenes, prepare visual summaries in batch in the background, and generate or upload categorized original reference images.
-- Image Preparation (`/image-specs`): manage ShotPlanner/negative presets and compile tag, natural-language, and hybrid ImageSpecs for every page in the background.
+- Outline workspace (`/outline`): run multi-turn conversations with the Outline Agent or directly write/edit outline versions, manage project-level character baselines with manual CRUD, and trigger explicit background character extraction with per-field Diff review before applying.
+- Page scripts (`/scripts`): two-step workflow for multiple scripts per project — Step 1 creates and manually edits section plans, project scenes, character looks, and per-page beats before confirming; Step 2 writes and reviews page scripts (full, selected sections, or single page) with manual edit protection and `plan_outdated` tracking.
+- Visual Settings (`/visual-settings`): manage project-level character outfits, unified scenes, and props even before creating a script, prepare visual summaries in batch in the background, and generate or upload categorized original reference images.
+- Image Preparation (`/image-specs`): manage ShotPlanner/negative presets, compile tag, natural-language, and hybrid ImageSpecs for every page in the background, and manually fine-tune per-page prompts and reference images with overwrite protection and one-click reset.
 - Image generation (`/image-generation`): configure ComfyUI or OpenAI Images-compatible tools by prompt type, generate page candidates in the background, and run optional ViStoryBench consistency evaluation.
 - Resilient background tasks: closing, refreshing, or switching pages never interrupts running tasks; progress replays automatically via `/api/jobs` and the top-bar Background Tasks drawer.
 - Manual selection: choose the final image for each page.
@@ -204,22 +204,19 @@ This local MVP echoes saved API keys in the Settings page. Keys are stored in th
 Open the “Story Outline”:
 
 1. Select a project.
-2. Create or reuse an outline session.
-3. Chat with the Agent to refine genre, protagonist, setting, conflict, ending direction, and other story information.
-4. After each turn, if the Agent decides the outline should be updated, a new outline version is saved on the right.
-5. Review the “Character Baseline” area for names, roles, backgrounds, fixed appearance, and default looks.
-6. Click “Confirm Outline” to confirm both the outline version and its character baseline.
+2. Chat with the Outline Agent or write/edit the Markdown outline directly on the right; AI updates create a new outline version without overwriting your character baselines.
+3. Add or edit project characters manually, or click “Extract from Outline” to run background extraction and review/edit the per-field Diff before applying.
+4. Click “Confirm Outline” to mark the active outline version ready for script planning.
 
-Only confirmed outline versions can be used for page script generation. The outline-stage character baseline stores stable identity details; hairstyle, clothing, accessories, and colors are defaults that can be overridden later by script sections.
+Only confirmed outline versions can be used to create scripts. Project-level character baselines store stable identity traits; hairstyle, clothing, accessories, and colors act as defaults that script sections can refine.
 
-### 3. Generate page scripts
+### 3. Plan sections and write page scripts
 
 Open the “Page Scripts” page:
 
-1. Select a project.
-2. Select an outline version under that project.
-3. Enter the target page count and any extra requirements.
-4. Start batch generation.
+1. Select a project and create (or select) a comic script under a confirmed outline version.
+2. **Step 1 (Section Plan)**: Generate a draft plan with AI or build/edit sections manually (linked project scenes, section character looks, and per-page beats), then click **Confirm Plan** to lock the structure and derive outfit drafts.
+3. **Step 2 (Page Scripts)**: Write and review all unfinished/unpassed pages, selected sections, or a single page. Unlocking and updating the plan marks affected pages as `plan_outdated` so you can selectively rewrite them.
 
 The system first creates story pacing sections, then generates page scripts section by section. Page scripts currently use structured fields:
 

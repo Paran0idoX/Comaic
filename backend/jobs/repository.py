@@ -24,6 +24,18 @@ from backend.models.enums import (
 from backend.models.time import utc_now
 
 
+def active_job_error_params(job: BackgroundJob | None) -> dict[str, Any]:
+    """构造 409 任务占用错误的结构化参数，便于前端展示并跳转或暂停占用任务。"""
+
+    if job is None:
+        return {}
+    return {
+        "active_job_id": job.id,
+        "active_job_kind": job.kind.value,
+        "active_job_status": job.status.value,
+    }
+
+
 class JobRepository:
     """只负责 background_job / job_event 的跨方言数据库读写，不执行业务逻辑。"""
 
@@ -139,16 +151,20 @@ class JobRepository:
         except IntegrityError as exc:
             if commit:
                 self.session.rollback()
-            is_active_conflict = "active_key" in str(exc.orig or exc).lower()
-            if not is_active_conflict:
-                try:
-                    is_active_conflict = self.get_active_job_by_key(resolved_active_key) is not None
-                except Exception:
-                    is_active_conflict = False
+            existing_active: BackgroundJob | None = None
+            try:
+                existing_active = self.get_active_job_by_key(resolved_active_key)
+            except Exception:
+                existing_active = None
+            is_active_conflict = (
+                "active_key" in str(exc.orig or exc).lower()
+                or existing_active is not None
+            )
             if is_active_conflict:
                 raise AppError(
                     code="job.already_active",
                     status_code=409,
+                    params=active_job_error_params(existing_active),
                     debug_message=(
                         f"Active background job already exists for {resolved_active_key}"
                     ),
@@ -455,7 +471,7 @@ class JobRepository:
         *,
         target_type: str,
         target_ids: list[int],
-        kinds: tuple[JobKind, ...] = (JobKind.SCRIPT_GENERATION, JobKind.SCRIPT_REVIEW),
+        kinds: tuple[JobKind, ...] = (JobKind.SCRIPT_WRITING, JobKind.SCRIPT_REVIEW),
     ) -> list[tuple[BackgroundJob, JobEvent]]:
         """按最新 Job 与事件倒序读取目标任务的 progress 事件，用于只读聚合逐规则审查批注。"""
 

@@ -10,7 +10,7 @@ from backend.models.enums import ScriptReviewBuiltinRule, ScriptReviewContextSou
 class ScriptReviewEvidence(BaseModel):
     """可验证的业务原文引用，不保存评测历史。"""
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    source_path: str = Field(min_length=1, max_length=2048, description="事实文档中的 JSON Pointer，例如 /pages/1/character_action。")
+    source_path: str = Field(min_length=1, max_length=2048, description="事实文档中的 JSON Pointer，例如 /pages/1/visual_description。")
     quote: str = Field(min_length=1, max_length=8000, description="该字段的原文摘录；非文本值引用其 JSON 表达，不改写原文。")
 
 

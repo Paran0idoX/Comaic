@@ -7,6 +7,7 @@ from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
     ImageGenerationProvider,
     ImagePromptType,
+    ImageSpecSource,
     SeedStrategy,
 )
 
@@ -111,20 +112,22 @@ class ImageGenerationPageResponse(BaseModel):
     status: str
     selected_image_id: int | None
     latest_spec_id: int | None = None
+    spec_source: ImageSpecSource | None = None
     spec_stale: bool = False
     spec_warnings: list[dict] = Field(default_factory=list)
+    available_prompt_types: list[ImagePromptType] = Field(default_factory=list)
     completed_candidates: int = 0
     images: list[ComicImageResponse]
-    script_summary: str | None = None
-    script_character_action: str | None = None
+    script_visual_description: str | None = None
+    script_composition: str | None = None
     script_dialogue: str | None = None
     reference_images: list[ImageGenerationReferenceItem] = Field(default_factory=list)
 
 
 class ImageGenerationPageListResponse(BaseModel):
-    """脚本任务下可生成图片页面的响应。"""
+    """剧本下可生成图片页面的响应。"""
 
-    task_id: int
+    script_id: int
     project_id: int
     items: list[ImageGenerationPageResponse]
 
@@ -140,6 +143,8 @@ class GenerateImagesRequest(BaseModel):
     height: int = Field(default=1536, ge=256, le=2048, multiple_of=32, strict=True)
     seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE
     page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(default=None, min_length=1)
+    negative_prompt: str | None = None
+    negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
 
 class GenerationBatchProgress(BaseModel):
@@ -152,12 +157,12 @@ class GenerationBatchProgress(BaseModel):
 
 
 class GenerationTaskResponse(BaseModel):
-    """ComfyUI 生成任务响应体。"""
+    """图片生成任务响应体。"""
 
     id: int
     project_id: int
     page_id: int | None
-    script_task_id: int | None
+    script_id: int | None
     tool_preset_id: int | None
     parent_task_id: int | None
     task_kind: str

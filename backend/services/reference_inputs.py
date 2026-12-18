@@ -58,6 +58,17 @@ def _snapshot_preset(preset: ImageGenerationToolPreset) -> dict[str, Any]:
     }
 
 
+def _tool_params(preset: ImageGenerationToolPreset) -> dict[str, Any]:
+    return {"tool_preset_id": int(preset.id)} if preset.id is not None else {}
+
+
+def _asset_params(item: dict[str, Any]) -> dict[str, Any]:
+    raw_asset_id = item.get("asset_id") or item.get("id")
+    if isinstance(raw_asset_id, int) and not isinstance(raw_asset_id, bool) and raw_asset_id > 0:
+        return {"asset_id": raw_asset_id}
+    return {}
+
+
 def _freeze_render_dimensions(spec: dict[str, Any], preset: ImageGenerationToolPreset) -> None:
     """页面未指定尺寸时，从显式宽高绑定读取工作流默认值并冻结，避免删掉必需输入。"""
 
@@ -74,7 +85,10 @@ def _freeze_render_dimensions(spec: dict[str, Any], preset: ImageGenerationToolP
         value = workflow.get(binding.node_id, {}).get("inputs", {}).get(binding.input_name)
         # 连线和示例字符串不能当作尺寸，配置问题仍须在任何外部请求前拦截。
         if type(value) is not int or value <= 0:
-            raise AppError("reference.input.configuration_invalid")
+            raise AppError(
+                "reference.input.configuration_invalid",
+                params=_tool_params(preset),
+            )
         render[field] = value
 
 
@@ -123,7 +137,10 @@ def prepare_renderer_spec(
     if config.requires_canvas:
         canvas = result.get("reference_canvas")
         if not isinstance(canvas, dict):
-            raise AppError("reference.input.canvas_required")
+            raise AppError(
+                "reference.input.canvas_required",
+                params=_tool_params(preset),
+            )
         canvas = deepcopy(canvas)
         canvas.update(purpose="canvas", is_primary=True, is_required=True, priority=-1)
         items.insert(0, canvas)
@@ -134,7 +151,6 @@ def prepare_renderer_spec(
             item.get("asset_id", item.get("id"))
             or item.get("object_id")
             or item.get("object_key")
-            or item.get("renderer_locator")
         )
         if identity in seen:
             continue
@@ -142,7 +158,10 @@ def prepare_renderer_spec(
         valid.append(item)
     primaries = [item for item in valid if item.get("is_primary", True)]
     if strict_capacity and len(primaries) > capacity:
-        raise AppError("reference.input.capacity_exceeded", params={"capacity": capacity, "required": len(primaries)})
+        raise AppError(
+            "reference.input.capacity_exceeded",
+            params={"capacity": capacity, "required": len(primaries), **_tool_params(preset)},
+        )
     # 先为各对象主参考保留位置，辅助图片不能挤掉场景或普通可见物品。
     ranked = sorted(
         enumerate(valid),
@@ -171,7 +190,10 @@ def prepare_renderer_spec(
         item.update(order=len(selected) + 1)
         selected.append(item)
     if config.requires_canvas and (not selected or selected[0].get("purpose") != "canvas"):
-        raise AppError("reference.input.capacity_exceeded", params={"capacity": capacity, "required": 1})
+        raise AppError(
+            "reference.input.capacity_exceeded",
+            params={"capacity": capacity, "required": 1, **_tool_params(preset)},
+        )
     result["reference_inputs"] = {
         "schema_version": 1,
         "order_known": True,
@@ -211,7 +233,7 @@ def validate_renderer_spec(
 
         def check_objects(value: Any) -> None:
             if isinstance(value, dict):
-                if value.get("storage_kind") == "local_file":
+                if value.get("object_key"):
                     read_verified_object_bytes(value, require_local=True, store=resolved_store)
                 for child in value.values():
                     check_objects(child)
@@ -232,12 +254,10 @@ def validate_renderer_spec(
         checked = deepcopy(spec)
 
         def mark_upload_names(value: Any) -> None:
-            # 旧 binding 可直接指向 .renderer_name；真实上传前用占位值验证同一条路径。
+            # 真实上传前用占位值验证同一条 binding 路径。
             if isinstance(value, dict):
-                if value.get("storage_kind") == "local_file" and value.get("object_key"):
+                if value.get("object_key"):
                     value["renderer_name"] = "pending-upload.png"
-                elif value.get("storage_kind") == "renderer_locator" and value.get("renderer_locator"):
-                    value["renderer_name"] = value["renderer_locator"]
                 for child in value.values():
                     mark_upload_names(child)
             elif isinstance(value, list):
@@ -253,20 +273,20 @@ def validate_renderer_spec(
             bindings=bindings,
         )
         if any(item["code"] == "workflow.binding_source_missing" for item in compiled.degradations):
-            raise AppError("reference.input.configuration_invalid")
+            raise AppError("reference.input.configuration_invalid", params=_tool_params(preset))
     elif preset.provider == ImageGenerationProvider.GEMINI_GENERATE_CONTENT:
         if not preset.api_base_url or not preset.model:
-            raise AppError("reference.input.configuration_invalid")
+            raise AppError("reference.input.configuration_invalid", params=_tool_params(preset))
         if preset.extra_body is not None:
             extra = preset.extra_body
             if not isinstance(extra, dict) or "contents" in extra:
-                raise AppError("reference.input.configuration_invalid")
+                raise AppError("reference.input.configuration_invalid", params=_tool_params(preset))
     else:
         if not preset.api_base_url or not preset.model:
-            raise AppError("reference.input.configuration_invalid")
+            raise AppError("reference.input.configuration_invalid", params=_tool_params(preset))
         config = parse_capabilities(preset.capabilities).reference_images
         if (spec.get("reference_inputs") or {}).get("items") and config.transport not in {"multipart", "json_data_url"}:
-            raise AppError("reference.input.configuration_invalid")
+            raise AppError("reference.input.configuration_invalid", params=_tool_params(preset))
         if preset.extra_body is not None:
             extra = preset.extra_body
             protected = {
@@ -278,7 +298,7 @@ def validate_renderer_spec(
                 preset.negative_prompt_field_name,
             }
             if not isinstance(extra, dict) or protected.intersection(extra):
-                raise AppError("reference.input.configuration_invalid")
+                raise AppError("reference.input.configuration_invalid", params=_tool_params(preset))
 
 
 def read_verified_object_bytes(
@@ -289,16 +309,15 @@ def read_verified_object_bytes(
 ) -> bytes | None:
     """一次性从 ObjectStore 读取并校验 sha256，供校验和上传复用同一份字节以消除 TOCTOU。"""
 
+    asset_params = _asset_params(item)
     object_key = item.get("object_key")
     if not object_key:
-        if not require_local and item.get("renderer_locator"):
-            return None
-        raise AppError("reference.input.file_unavailable")
+        raise AppError("reference.input.file_unavailable", params=asset_params)
     resolved_store = store or get_object_store()
     try:
         content = resolved_store.read_bytes(str(object_key))
     except (ObjectStorageError, OSError) as exc:
-        raise AppError("reference.input.file_unavailable") from exc
+        raise AppError("reference.input.file_unavailable", params=asset_params) from exc
     if item.get("sha256") and hashlib.sha256(content).hexdigest() != item["sha256"]:
-        raise AppError("reference.input.file_changed")
+        raise AppError("reference.input.file_changed", params=asset_params)
     return content

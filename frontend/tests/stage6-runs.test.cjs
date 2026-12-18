@@ -28,7 +28,7 @@ const makeJob = (overrides = {}) => ({
 test('imageSpecCompile reducer handles progress, partial page errors, duplicate replay seq, and done cleanly', () => {
   const baseline = {
     id: 20,
-    task_id: 11,
+    script_id: 11,
     source_hash: 'h',
     status: 'failed',
     total_pages: 2,
@@ -58,7 +58,7 @@ test('imageSpecCompile reducer handles progress, partial page errors, duplicate 
     seq: 2,
     data: {
       kind: 'page_done',
-      task_id: 11,
+      script_id: 11,
       compilation_id: 20,
       total_pages: 2,
       completed_pages: 1,
@@ -85,7 +85,7 @@ test('imageSpecCompile reducer handles progress, partial page errors, duplicate 
     seq: 3,
     data: {
       kind: 'page_error',
-      task_id: 11,
+      script_id: 11,
       compilation_id: 20,
       page_id: 102,
       page_no: 2,
@@ -123,7 +123,7 @@ test('imageGeneration reducer builds replayable timeline, tracks live images, an
     id: 111,
     project_id: 1,
     page_id: null,
-    script_task_id: 11,
+    script_id: 11,
     tool_preset_id: 1,
     parent_task_id: null,
     task_kind: 'batch',
@@ -144,12 +144,12 @@ test('imageGeneration reducer builds replayable timeline, tracks live images, an
   state = genRun.reduceImageGenerationEvent(state, {
     type: 'progress',
     seq: 1,
-    data: { stage: 'start', task_id: 111, script_task_id: 11, total: 2, batch_size: 2, completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2 },
+    data: { stage: 'start', task_id: 111, script_id: 11, total: 2, batch_size: 2, completed: 0, succeeded: 0, failed: 0, completed_candidates: 0, total_candidates: 2 },
   })
   state = genRun.reduceImageGenerationEvent(state, {
     type: 'progress',
     seq: 2,
-    data: { stage: 'queued', task_id: 111, script_task_id: 11, page_no: 1, external_request_id: 'req-1', completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 0, total_candidates: 2 },
+    data: { stage: 'queued', task_id: 111, script_id: 11, page_no: 1, external_request_id: 'req-1', completed: 0, succeeded: 0, failed: 0, total: 2, completed_candidates: 0, total_candidates: 2 },
   })
   state = genRun.reduceImageGenerationEvent(state, {
     type: 'progress',
@@ -157,7 +157,7 @@ test('imageGeneration reducer builds replayable timeline, tracks live images, an
     data: {
       stage: 'image',
       task_id: 111,
-      script_task_id: 11,
+      script_id: 11,
       page_id: 110,
       page_no: 1,
       image: { id: 900, page_id: 110, object_id: 900, object_url: '/api/objects/900/content' },

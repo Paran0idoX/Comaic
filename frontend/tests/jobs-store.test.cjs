@@ -744,3 +744,172 @@ test('reducers fold done after stale terminal initialState and clear old error_c
   })
   assert.equal(evalRun.applyConsistencyRunToTask(staleEval, interruptedEval).error_code, 'job.interrupted')
 })
+
+test('useJob isolates concurrent kinds on the same target (comic_project and comic_script)', async () => {
+  const listCalls = []
+  const suspended = []
+  const projectExtractJob = makeJob({
+    id: 910,
+    kind: 'character_extraction',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'comic_project',
+    target_id: 1,
+    status: 'running',
+  })
+  const projectPromptBatchJob = makeJob({
+    id: 911,
+    kind: 'reference_prompt_batch',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'comic_project',
+    target_id: 1,
+    status: 'running',
+  })
+  const scriptPlanJob = makeJob({
+    id: 920,
+    kind: 'script_planning',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'comic_script',
+    target_id: 7,
+    status: 'running',
+  })
+  const scriptWriteJob = makeJob({
+    id: 921,
+    kind: 'script_writing',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'comic_script',
+    target_id: 7,
+    status: 'queued',
+  })
+  const scriptReviewJob = makeJob({
+    id: 922,
+    kind: 'script_review',
+    lane: 'llm',
+    project_id: 1,
+    target_type: 'comic_script',
+    target_id: 7,
+    status: 'running',
+  })
+
+  const env = createJobTestEnv({
+    listJobs: async (params) => {
+      listCalls.push(params)
+      if (params.targetType === 'comic_project' && params.kind === 'character_extraction') {
+        return [projectExtractJob]
+      }
+      if (params.targetType === 'comic_project' && params.kind === 'reference_prompt_batch') {
+        return [projectPromptBatchJob]
+      }
+      if (params.targetType === 'comic_script' && params.kind === 'script_planning') {
+        return [scriptPlanJob]
+      }
+      if (params.targetType === 'comic_script' && !params.kind) {
+        return [scriptReviewJob, scriptWriteJob, scriptPlanJob]
+      }
+      return []
+    },
+    suspendJob: async (id) => {
+      suspended.push(id)
+      return makeJob({ id, status: 'suspended', cancel_requested: true })
+    },
+  })
+  const scope = vue.effectScope()
+  try {
+    const extractHandle = scope.run(() =>
+      env.useJob('comic_project', () => 1, { kind: 'character_extraction', discoverActiveOnly: true }),
+    )
+    const promptBatchHandle = scope.run(() =>
+      env.useJob('comic_project', () => 1, { kind: 'reference_prompt_batch', discoverActiveOnly: true }),
+    )
+    const planHandle = scope.run(() =>
+      env.useJob('comic_script', () => 7, { kind: 'script_planning', discoverActiveOnly: true }),
+    )
+    const writeOrReviewHandle = scope.run(() =>
+      env.useJob('comic_script', () => 7, {
+        kind: ['script_writing', 'script_review'],
+        discoverActiveOnly: true,
+      }),
+    )
+
+    await flush()
+    assert.equal(extractHandle.job.value?.id, 910)
+    assert.equal(promptBatchHandle.job.value?.id, 911)
+    assert.equal(planHandle.job.value?.id, 920)
+    assert.equal(writeOrReviewHandle.job.value?.id, 922)
+
+    // 单 kind 查询传给后端 kind 参数，多 kind 列表查询后端不传 kind 但前端精确过滤
+    assert.ok(listCalls.some((c) => c.targetType === 'comic_project' && c.kind === 'character_extraction'))
+    assert.ok(listCalls.some((c) => c.targetType === 'comic_project' && c.kind === 'reference_prompt_batch'))
+    assert.ok(listCalls.some((c) => c.targetType === 'comic_script' && c.kind === 'script_planning'))
+    assert.ok(listCalls.some((c) => c.targetType === 'comic_script' && c.kind === undefined && c.limit === 5))
+
+    // attach 异类 Job 不会串入当前 kind 句柄
+    extractHandle.attach(projectPromptBatchJob)
+    assert.equal(extractHandle.job.value?.id, 910)
+
+    // suspend 仅暂停对应 kind 的 Job
+    await planHandle.suspend()
+    await writeOrReviewHandle.suspend()
+    assert.deepEqual(suspended, [920, 922])
+  } finally {
+    scope.stop()
+    env.cleanup()
+  }
+})
+
+test('useJob incrementally reduces appended SSE events in O(N) without deep-proxying event payloads', async () => {
+  const job = makeJob({
+    id: 950,
+    kind: 'script_writing',
+    lane: 'llm',
+    target_type: 'comic_script',
+    target_id: 21,
+    status: 'running',
+  })
+  const env = createJobTestEnv({
+    listJobs: async () => [job],
+  })
+  const scope = vue.effectScope()
+  try {
+    let reducerCalls = 0
+    const targetId = vue.ref(21)
+    const handle = scope.run(() =>
+      env.useJob('comic_script', targetId, {
+        kind: ['script_writing', 'script_review'],
+        initialState: () => ({ count: 0, lastSeq: 0 }),
+        reducer: (state, event) => {
+          reducerCalls += 1
+          return { count: state.count + 1, lastSeq: event.seq }
+        },
+      }),
+    )
+    await flush()
+    assert.equal(env.instances.length, 1)
+
+    // 连续推送 120 条事件且每条后读取 state，增量归约应严格线性调用 120 次（而非 O(N^2)=7260 次）
+    for (let seq = 1; seq <= 120; seq += 1) {
+      env.instances[0].emitEvent('progress', { kind: 'phase', page_no: seq, nested: { seq } }, seq)
+      assert.equal(handle.state.value.count, seq)
+    }
+    assert.equal(reducerCalls, 120)
+
+    // stores/jobs 使用 markRaw 存放事件数组与单条事件负载，避免 Vue 递归代理大负载
+    const storedRecord = env.store.getJobRecord(950)
+    assert.ok(storedRecord)
+    assert.equal(vue.isReactive(storedRecord.events), false)
+    assert.equal(vue.isReactive(storedRecord.events[0]), false)
+    assert.equal(vue.isReactive(storedRecord.events[0].data), false)
+    assert.equal(vue.isReactive(storedRecord.lastProgress), false)
+
+    // 切换目标后重置增量缓存，不串用旧目标归约状态
+    targetId.value = 99
+    await flush()
+    assert.equal(handle.state.value.count, 0)
+  } finally {
+    scope.stop()
+    env.cleanup()
+  }
+})

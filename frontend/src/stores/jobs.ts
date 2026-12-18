@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, markRaw, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ApiError } from '@/api/errors'
 import {
@@ -58,6 +58,8 @@ type SubscriptionEntry = {
 
 const MAX_RECONNECT_DELAY_MS = 10_000
 const BASE_RECONNECT_DELAY_MS = 1000
+// HTTP/1.1 同源最多 6 条并发连接；限制 SSE 并发数为 3，避免队列长任务占满连接池导致页面 fetch 一直转圈。
+const MAX_CONCURRENT_STREAMS = 3
 
 const parseSeq = (raw: string | null | undefined): number => {
   if (!raw) return 0
@@ -119,6 +121,23 @@ export const useJobsStore = defineStore('jobs', () => {
     }
   }
 
+  const activeStreamIds = new Set<number>()
+  const pendingStreamQueue: number[] = []
+
+  const dequeuePendingStream = (jobId: number) => {
+    const index = pendingStreamQueue.indexOf(jobId)
+    if (index !== -1) pendingStreamQueue.splice(index, 1)
+  }
+
+  const enqueuePendingStream = (jobId: number) => {
+    if (activeStreamIds.has(jobId) || pendingStreamQueue.includes(jobId)) return
+    if (records.value[jobId]?.job.status === 'running') {
+      pendingStreamQueue.unshift(jobId)
+    } else {
+      pendingStreamQueue.push(jobId)
+    }
+  }
+
   const closeConnection = (jobId: number, entry: SubscriptionEntry, nextState: JobConnectionState = 'closed') => {
     entry.generation += 1
     clearReconnectHooks(entry)
@@ -126,51 +145,58 @@ export const useJobsStore = defineStore('jobs', () => {
       entry.source.close()
       entry.source = null
     }
+    const hadActiveSlot = activeStreamIds.delete(jobId)
+    dequeuePendingStream(jobId)
     const record = records.value[jobId]
     if (record) {
       record.connectionState = nextState
+    }
+    if (hadActiveSlot) {
+      pumpPendingStreams()
     }
   }
 
   const applyStreamEventToRecord = (record: JobRecord, event: JobStreamEvent) => {
     if (event.type === 'done') return
-    record.lastSeq = Math.max(record.lastSeq, event.seq)
+    // SSE 事件与负载均不可变，使用 markRaw 避免 Vue 递归代理兆字节级历史事件数组导致主线程卡顿。
+    const rawEvent = markRaw(event)
+    record.lastSeq = Math.max(record.lastSeq, rawEvent.seq)
     record.streamError = null
-    record.events = [...record.events, event]
+    record.events = markRaw([...record.events, rawEvent])
 
-    if (event.type === 'status') {
-      const incomingTerminal = isTerminalJobStatus(event.data.status)
+    if (rawEvent.type === 'status') {
+      const incomingTerminal = isTerminalJobStatus(rawEvent.data.status)
       const existingTerminal = isTerminalJobStatus(record.job.status)
       const nextStatus =
         existingTerminal && !incomingTerminal
           ? record.job.status
-          : record.job.status === 'running' && event.data.status === 'queued'
+          : record.job.status === 'running' && rawEvent.data.status === 'queued'
             ? 'running'
-            : event.data.status
+            : rawEvent.data.status
       record.job = {
         ...record.job,
         status: nextStatus,
-        attempt: Math.max(record.job.attempt, event.data.attempt ?? record.job.attempt),
+        attempt: Math.max(record.job.attempt, rawEvent.data.attempt ?? record.job.attempt),
         error_code:
           nextStatus === 'running'
             ? null
-            : event.data.error_code !== undefined
-              ? event.data.error_code
+            : rawEvent.data.error_code !== undefined
+              ? rawEvent.data.error_code
               : record.job.error_code,
         error_params:
           nextStatus === 'running'
             ? {}
-            : event.data.error_params !== undefined
-              ? { ...event.data.error_params }
+            : rawEvent.data.error_params !== undefined
+              ? { ...rawEvent.data.error_params }
               : record.job.error_params,
         updated_at: new Date().toISOString(),
       }
-      const resultProgress = extractProgress(event.data.result?.progress)
+      const resultProgress = extractProgress(rawEvent.data.result?.progress)
       if (resultProgress) {
-        record.lastProgress = resultProgress
+        record.lastProgress = markRaw(resultProgress)
       }
-    } else if (event.type === 'progress') {
-      record.lastProgress = event.data
+    } else if (rawEvent.type === 'progress') {
+      record.lastProgress = markRaw(rawEvent.data)
       if (record.job.status === 'queued') {
         record.job = {
           ...record.job,
@@ -178,11 +204,11 @@ export const useJobsStore = defineStore('jobs', () => {
           updated_at: new Date().toISOString(),
         }
       }
-    } else if (event.type === 'error') {
+    } else if (rawEvent.type === 'error') {
       record.job = {
         ...record.job,
-        error_code: event.data.error_code,
-        error_params: { ...event.data.error_params },
+        error_code: rawEvent.data.error_code,
+        error_params: { ...rawEvent.data.error_params },
         updated_at: new Date().toISOString(),
       }
     }
@@ -195,7 +221,7 @@ export const useJobsStore = defineStore('jobs', () => {
       const terminal = isTerminalJobStatus(job.status)
       const record: JobRecord = {
         job: { ...job, error_params: { ...job.error_params } },
-        events: [],
+        events: markRaw([]),
         lastSeq: entry?.lastSeq ?? 0,
         lastProgress: null,
         connectionState: entry?.source ? 'open' : 'idle',
@@ -205,16 +231,18 @@ export const useJobsStore = defineStore('jobs', () => {
       records.value[job.id] = record
       const reactiveRecord = records.value[job.id]!
       if (entry && entry.pendingEvents.length > 0) {
-        const drained = entry.pendingEvents.splice(0, entry.pendingEvents.length)
+        const drained = entry.pendingEvents
+          .splice(0, entry.pendingEvents.length)
+          .map((item) => markRaw(item))
         if (terminal) {
-          reactiveRecord.events = [...drained]
+          reactiveRecord.events = markRaw([...drained])
           for (const buffered of drained) {
             reactiveRecord.lastSeq = Math.max(reactiveRecord.lastSeq, buffered.seq)
             if (buffered.type === 'progress') {
-              reactiveRecord.lastProgress = buffered.data
+              reactiveRecord.lastProgress = markRaw(buffered.data)
             } else if (buffered.type === 'status') {
               const resultProgress = extractProgress(buffered.data.result?.progress)
-              if (resultProgress) reactiveRecord.lastProgress = resultProgress
+              if (resultProgress) reactiveRecord.lastProgress = markRaw(resultProgress)
             }
           }
         } else {
@@ -253,24 +281,42 @@ export const useJobsStore = defineStore('jobs', () => {
 
   const getJobRecord = (jobId: number): JobRecord | null => records.value[jobId] ?? null
 
-  const getActiveJobForTarget = (targetType: JobTargetType, targetId: number): BackgroundJob | null => {
+  const matchesJobKind = (
+    jobKind: JobKind,
+    filter?: JobKind | readonly JobKind[],
+  ): boolean => {
+    if (!filter) return true
+    return typeof filter === 'string' ? jobKind === filter : filter.includes(jobKind)
+  }
+
+  const getActiveJobForTarget = (
+    targetType: JobTargetType,
+    targetId: number,
+    kind?: JobKind | readonly JobKind[],
+  ): BackgroundJob | null => {
     let best: BackgroundJob | null = null
     for (const record of Object.values(records.value)) {
       const job = record.job
       if (job.target_type !== targetType || job.target_id !== targetId) continue
+      if (!matchesJobKind(job.kind, kind)) continue
       if (!isActiveJobStatus(job.status)) continue
       if (best === null || job.id > best.id) best = job
     }
     return best
   }
 
-  const getLatestJobForTarget = (targetType: JobTargetType, targetId: number): BackgroundJob | null => {
-    const active = getActiveJobForTarget(targetType, targetId)
+  const getLatestJobForTarget = (
+    targetType: JobTargetType,
+    targetId: number,
+    kind?: JobKind | readonly JobKind[],
+  ): BackgroundJob | null => {
+    const active = getActiveJobForTarget(targetType, targetId, kind)
     if (active !== null) return active
     let best: BackgroundJob | null = null
     for (const record of Object.values(records.value)) {
       const job = record.job
       if (job.target_type !== targetType || job.target_id !== targetId) continue
+      if (!matchesJobKind(job.kind, kind)) continue
       if (best === null || job.id > best.id) best = job
     }
     return best
@@ -375,16 +421,21 @@ export const useJobsStore = defineStore('jobs', () => {
   const fetchTargetJobs = async (
     targetType: JobTargetType,
     targetId: number,
-    options: { activeOnly?: boolean; limit?: number } = {},
+    options: { activeOnly?: boolean; limit?: number; kind?: JobKind | readonly JobKind[] } = {},
   ): Promise<BackgroundJob[]> => {
+    const singleKind = typeof options.kind === 'string' ? options.kind : undefined
     const items = await listJobs({
       targetType,
       targetId,
+      kind: singleKind,
       active: options.activeOnly ? true : undefined,
       limit: options.limit ?? 10,
     })
-    upsertJobs(items)
-    return items
+    const filtered = options.kind
+      ? items.filter((item) => matchesJobKind(item.kind, options.kind))
+      : items
+    upsertJobs(filtered)
+    return filtered
   }
 
   const notifyEvent = (jobId: number, entry: SubscriptionEntry, event: JobStreamEvent) => {
@@ -409,14 +460,15 @@ export const useJobsStore = defineStore('jobs', () => {
       if (entry.doneReceived) return
       entry.doneReceived = true
       entry.lastSeq = Math.max(entry.lastSeq, event.seq)
-      const updatedRecord = upsertJob(event.data)
+      const rawDoneEvent = markRaw(event)
+      const updatedRecord = upsertJob(rawDoneEvent.data)
       updatedRecord.doneReceived = true
       updatedRecord.lastSeq = entry.lastSeq
       updatedRecord.streamError = null
       updatedRecord.connectionState = 'closed'
-      updatedRecord.events = [...updatedRecord.events, event]
+      updatedRecord.events = markRaw([...updatedRecord.events, rawDoneEvent])
       closeConnection(jobId, entry, 'closed')
-      notifyEvent(jobId, entry, event)
+      notifyEvent(jobId, entry, rawDoneEvent)
       return
     }
 
@@ -427,14 +479,17 @@ export const useJobsStore = defineStore('jobs', () => {
       entry.lastSeq = event.seq
     }
 
+    const rawEvent = markRaw(event)
     if (record) {
-      record.connectionState = 'open'
-      applyStreamEventToRecord(record, event)
+      if (record.connectionState !== 'open') {
+        record.connectionState = 'open'
+      }
+      applyStreamEventToRecord(record, rawEvent)
     } else {
-      entry.pendingEvents.push(event)
+      entry.pendingEvents.push(rawEvent)
     }
 
-    notifyEvent(jobId, entry, event)
+    notifyEvent(jobId, entry, rawEvent)
   }
 
   const scheduleReconnect = (jobId: number, entry: SubscriptionEntry) => {
@@ -487,12 +542,34 @@ export const useJobsStore = defineStore('jobs', () => {
     }, delay)
   }
 
+  function pumpPendingStreams() {
+    while (activeStreamIds.size < MAX_CONCURRENT_STREAMS && pendingStreamQueue.length > 0) {
+      let pickIndex = pendingStreamQueue.findIndex(
+        (id) => records.value[id]?.job.status === 'running',
+      )
+      if (pickIndex === -1) pickIndex = 0
+      const [nextJobId] = pendingStreamQueue.splice(pickIndex, 1)
+      if (nextJobId === undefined) continue
+      const nextEntry = subscriptions.get(nextJobId)
+      if (!nextEntry || nextEntry.refCount <= 0 || nextEntry.doneReceived || nextEntry.source !== null) {
+        continue
+      }
+      openConnection(nextJobId, nextEntry)
+    }
+  }
+
   const openConnection = (jobId: number, entry: SubscriptionEntry) => {
     if (entry.refCount <= 0 || entry.doneReceived || entry.source !== null) return
     if (typeof EventSource === 'undefined') {
       notifyError(jobId, entry, new ApiError('EventSource is not available'))
       return
     }
+    if (!activeStreamIds.has(jobId) && activeStreamIds.size >= MAX_CONCURRENT_STREAMS) {
+      enqueuePendingStream(jobId)
+      return
+    }
+    dequeuePendingStream(jobId)
+    activeStreamIds.add(jobId)
     clearReconnectHooks(entry)
     const generation = ++entry.generation
     const record = records.value[jobId]
@@ -560,6 +637,8 @@ export const useJobsStore = defineStore('jobs', () => {
       if (source.readyState === EventSource.CLOSED) {
         source.close()
         entry.source = null
+        activeStreamIds.delete(jobId)
+        pumpPendingStreams()
         scheduleReconnect(jobId, entry)
       } else if (current) {
         // CONNECTING 状态下浏览器原生 EventSource 会自动携带 Last-Event-ID 发起重连。
@@ -617,10 +696,15 @@ export const useJobsStore = defineStore('jobs', () => {
   const suspendTarget = async (
     targetType: JobTargetType,
     targetId: number,
+    kind?: JobKind | readonly JobKind[],
   ): Promise<BackgroundJob> => {
-    let job = getActiveJobForTarget(targetType, targetId)
+    let job = getActiveJobForTarget(targetType, targetId, kind)
     if (!job) {
-      const fetched = await fetchTargetJobs(targetType, targetId, { activeOnly: true, limit: 1 })
+      const fetched = await fetchTargetJobs(targetType, targetId, {
+        activeOnly: true,
+        limit: 5,
+        kind,
+      })
       job = fetched[0] ?? null
     }
     if (!job) {

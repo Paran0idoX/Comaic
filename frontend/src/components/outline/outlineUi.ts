@@ -1,3 +1,8 @@
+import type {
+  OutlineReferencedScript,
+  OutlineVersion,
+  ProjectCharacterUsage,
+} from '@/api/outline'
 import type { LLMConfigListResponse } from '@/api/settings'
 import type { StageStatusItem } from '@/components/workspace/stageStatus'
 
@@ -12,6 +17,12 @@ export type ScrollMetrics = {
   scrollTop: number
   clientHeight: number
 }
+
+export type TranslateFn = (
+  key: string,
+  named?: Record<string, unknown>,
+  plural?: number,
+) => string
 
 /** 解析大纲右侧面板的 ?tab= 查询参数，未知或空值统一回退到 outline。 */
 export const parseOutlineTab = (raw: unknown): OutlinePanelTab => {
@@ -53,13 +64,78 @@ export const isActiveLlmConfigReady = (response: LLMConfigListResponse): boolean
   return true
 }
 
+/** 判断大纲版本编辑保存时是否必须生成新版本（已确认或已被剧本引用时禁止原地覆盖）。 */
+export const shouldForceNewOutlineVersion = (version: OutlineVersion | null): boolean => {
+  if (!version) return false
+  return Boolean(version.confirmed_at) || (version.referenced_scripts?.length ?? 0) > 0
+}
+
+/** 计算下一个手动保存生成的大纲版本号（取历史最大版本号 + 1）。 */
+export const getNextOutlineVersionNo = (versions: readonly OutlineVersion[]): number =>
+  versions.reduce((max, item) => Math.max(max, item.version_no), 0) + 1
+
+/** 格式化引用当前大纲版本的剧本标题列表。 */
+export const formatReferencedScriptTitles = (
+  scripts: readonly OutlineReferencedScript[],
+  t: TranslateFn,
+): string => {
+  const separator = t('outline.panel.listSeparator')
+  return scripts
+    .map((script) => t('outline.panel.scriptTitleQuote', { title: script.title }))
+    .join(separator)
+}
+
+/** 格式化角色被引用的剧本及分段列表，供删除/归档二次确认展示。 */
+export const formatCharacterUsageSummary = (
+  usage: ProjectCharacterUsage,
+  t: TranslateFn,
+): string => {
+  const separator = t('outline.panel.listSeparator')
+  return usage.scripts
+    .map((script) => {
+      const quoted = t('outline.panel.scriptTitleQuote', { title: script.title })
+      if (!script.section_nos || script.section_nos.length === 0) {
+        return quoted
+      }
+      const sections = script.section_nos.map((no) => `S${no}`).join(separator)
+      return t('outline.characters.usageScriptEntry', {
+        title: quoted,
+        sections,
+      })
+    })
+    .join(separator)
+}
+
+/** 从 409 outline.character_in_use 错误对象提取结构化引用参数（兼容 payload.detail.params 与 params）。 */
+export const extractCharacterInUseParams = (
+  error: unknown,
+): { bindingCount: number; scriptTitles: string[] } | null => {
+  if (!error || typeof error !== 'object') return null
+  const record = error as Record<string, unknown>
+  const payload = record.payload as Record<string, unknown> | undefined
+  const detail = payload?.detail as Record<string, unknown> | undefined
+  const params = (record.params ?? detail?.params ?? payload?.params) as
+    | Record<string, unknown>
+    | undefined
+  if (!params || typeof params !== 'object') return null
+  const bindingCount = Number(params.binding_count)
+  const rawTitles = Array.isArray(params.script_titles) ? params.script_titles : []
+  const scriptTitles = rawTitles.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  if (!Number.isFinite(bindingCount) && scriptTitles.length === 0) return null
+  return {
+    bindingCount: Number.isFinite(bindingCount) ? bindingCount : scriptTitles.length,
+    scriptTitles,
+  }
+}
+
 export type OutlineStageStatusInput = {
   hasOutline: boolean
   characterCount: number
   isConfirmed: boolean
   confirming: boolean
   onConfirm?: () => void
-  t: (key: string, named?: Record<string, unknown>, plural?: number) => string
+  onOpenCharacters?: () => void
+  t: TranslateFn
 }
 
 /**
@@ -72,6 +148,7 @@ export const buildOutlineStageItems = ({
   isConfirmed,
   confirming,
   onConfirm,
+  onOpenCharacters,
   t,
 }: OutlineStageStatusInput): StageStatusItem[] => {
   if (!hasOutline) {
@@ -87,6 +164,8 @@ export const buildOutlineStageItems = ({
         label: t('outline.readiness.characters'),
         detail: t('outline.readiness.notGenerated'),
         status: 'notStarted',
+        actionLabel: onOpenCharacters ? t('outline.readiness.setupCharacters') : undefined,
+        onAction: onOpenCharacters,
       },
       {
         key: 'confirmation',
@@ -109,6 +188,11 @@ export const buildOutlineStageItems = ({
       label: t('outline.readiness.characters'),
       detail: t('outline.readiness.characterCount', { count: characterCount }, characterCount),
       status: characterCount > 0 ? 'ready' : isConfirmed ? 'notRequired' : 'pending',
+      actionLabel:
+        characterCount > 0
+          ? t('outline.readiness.viewCharacters')
+          : t('outline.readiness.setupCharacters'),
+      onAction: onOpenCharacters,
     },
     {
       key: 'confirmation',

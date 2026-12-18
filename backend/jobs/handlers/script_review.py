@@ -1,4 +1,4 @@
-"""分页脚本复审后台 Job 编排器：仅复审已落库脚本，绝不调用 Writer 且保持任务状态不变。"""
+"""分页脚本复审后台 Job 编排器：仅复审已落库脚本，绝不调用 Writer。"""
 
 from __future__ import annotations
 
@@ -22,19 +22,22 @@ from backend.models.enums import (
     PageScriptReviewStatus,
 )
 from backend.repositories.comic_repository import ComicRepository
-import backend.services.script_service as script_service_module
-from backend.services.script_service import ScriptConcurrency, ScriptService
+import backend.services.script_writing_service as script_writing_module
+from backend.services.script_writing_service import (
+    ScriptConcurrency,
+    ScriptWritingService,
+)
 
 
 logger = logging.getLogger(__name__)
 
 
-def _default_service_factory(session: Session) -> ScriptService:
-    return ScriptService(ComicRepository(session))
+def _default_service_factory(session: Session) -> ScriptWritingService:
+    return ScriptWritingService(ComicRepository(session))
 
 
 class ScriptReviewHandler:
-    """编排 llm 通道上的已有脚本复审任务；与生成任务共享 target active_key 互斥。"""
+    """编排 llm 通道上的已有脚本复审任务；与规划/写稿共享 comic_script 互斥锁。"""
 
     kind = JobKind.SCRIPT_REVIEW
     lane = JobLane.LLM
@@ -42,12 +45,11 @@ class ScriptReviewHandler:
     def __init__(
         self,
         *,
-        service_factory: Callable[[Session], ScriptService] | None = None,
+        service_factory: Callable[[Session], ScriptWritingService] | None = None,
     ) -> None:
         self._service_factory = service_factory or _default_service_factory
 
     def on_start(self, session: Session, job: BackgroundJob) -> None:
-        # 复审不改变 script_generation_task.status（保持 succeeded）。
         del session, job
 
     def on_finish(
@@ -60,19 +62,27 @@ class ScriptReviewHandler:
         error_params: dict[str, Any] | None = None,
     ) -> None:
         del status, error_code, error_params
-        service = self._service_factory(session)
-        service.reconcile_interrupted_review(job.target_id, commit=False)
+        self._service_factory(session).reconcile_in_flight(
+            job.target_id, reset_writing_sections=False, commit=False
+        )
 
     def reconcile_interrupted(self, session: Session, job: BackgroundJob) -> None:
-        service = self._service_factory(session)
-        service.reconcile_interrupted_review(job.target_id, commit=False)
+        self._service_factory(session).reconcile_in_flight(
+            job.target_id, reset_writing_sections=False, commit=False
+        )
 
     async def run(self, ctx: JobContext) -> JobRunOutcome:
-        task_id = int(ctx.params.get("task_id", ctx.target_id))
+        script_id = int(ctx.params.get("script_id", ctx.target_id))
         llm_config_id = ctx.params.get("llm_config_id")
-        section_max_concurrency = max(1, min(20, int(ctx.params.get("section_max_concurrency", 3))))
+        section_max_concurrency = max(
+            1, min(20, int(ctx.params.get("section_max_concurrency", 3)))
+        )
         raw_page_nos = ctx.params.get("page_nos")
-        page_nos = [int(item) for item in raw_page_nos] if isinstance(raw_page_nos, list) else None
+        page_nos = (
+            [int(item) for item in raw_page_nos]
+            if isinstance(raw_page_nos, list)
+            else None
+        )
 
         project_id = ctx.project_id
         total = 0
@@ -82,7 +92,7 @@ class ScriptReviewHandler:
 
         def _progress_fields() -> dict[str, Any]:
             return {
-                "task_id": task_id,
+                "script_id": script_id,
                 "project_id": project_id,
                 "completed": passed_count,
                 "failed": failed_count,
@@ -91,7 +101,7 @@ class ScriptReviewHandler:
 
         def _result_summary() -> dict[str, Any]:
             return {
-                "task_id": task_id,
+                "script_id": script_id,
                 "project_id": project_id,
                 "total": total,
                 "passed": passed_count,
@@ -107,7 +117,7 @@ class ScriptReviewHandler:
         try:
             plan = await ctx.db(
                 lambda session: self._service_factory(session).load_review_execution_plan(
-                    task_id,
+                    script_id,
                     page_nos=page_nos,
                     params=ctx.params,
                     llm_config_id=llm_config_id,
@@ -115,7 +125,7 @@ class ScriptReviewHandler:
             )
             project_id = int(plan["project_id"])
             outline_content = str(plan["outline_content"])
-            outline_characters = list(plan["outline_characters"])
+            project_characters = list(plan["project_characters"])
             page_id_by_no: dict[int, int] = dict(plan["page_id_by_no"])
             target_page_nos: list[int] = list(plan["target_page_nos"])
             works = list(plan["works"])
@@ -126,7 +136,6 @@ class ScriptReviewHandler:
             total = len(target_page_nos)
 
             ctx.raise_if_cancelled()
-
             await ctx.progress(
                 {
                     **_progress_fields(),
@@ -139,7 +148,7 @@ class ScriptReviewHandler:
 
             reviewing_pages = await self._mark_target_pages_reviewing(
                 ctx=ctx,
-                page_ids=[page_id_by_no[page_no] for page_no in target_page_nos],
+                page_ids=[page_id_by_no[pno] for pno in target_page_nos],
             )
             for page_payload in reviewing_pages:
                 await ctx.progress(
@@ -160,7 +169,7 @@ class ScriptReviewHandler:
 
             def _build_supervisors():
                 return [
-                    script_service_module.ScriptSupervisorAgent(
+                    script_writing_module.ScriptSupervisorAgent(
                         llm_config=llm_config if rules_snapshot.enabled else None,
                         jev_config=jev_config,
                         rules_snapshot=rules_snapshot,
@@ -177,12 +186,12 @@ class ScriptReviewHandler:
             event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             workers = [
                 asyncio.create_task(
-                    ScriptService.run_section_review_worker(
+                    ScriptWritingService.run_section_review_worker(
                         work=work,
                         event_queue=event_queue,
                         cancel_token=ctx.cancel_token,
                         outline=outline_content,
-                        outline_characters=outline_characters,
+                        project_characters=project_characters,
                         supervisor_agent=supervisor,
                         slots=slots,
                     )
@@ -197,8 +206,9 @@ class ScriptReviewHandler:
             try:
                 while completed_workers < len(workers):
                     if ctx.is_cancelled:
-                        return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
+                        return JobRunOutcome(
+                            status=JobStatus.SUSPENDED, result=_result_summary()
+                        )
                     get_task = asyncio.create_task(event_queue.get())
                     done, _ = await asyncio.wait(
                         {get_task, cancel_watcher},
@@ -210,7 +220,9 @@ class ScriptReviewHandler:
                             with suppress(asyncio.CancelledError):
                                 await get_task
                         get_task = None
-                        return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
+                        return JobRunOutcome(
+                            status=JobStatus.SUSPENDED, result=_result_summary()
+                        )
 
                     message = get_task.result()
                     get_task = None
@@ -219,29 +231,23 @@ class ScriptReviewHandler:
                     if message_type == "worker_done":
                         completed_workers += 1
                         continue
-
                     if message_type == "suspended":
-                        return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
+                        return JobRunOutcome(
+                            status=JobStatus.SUSPENDED, result=_result_summary()
+                        )
                     if message_type == "worker_error":
                         exc = message["error"]
                         if isinstance(exc, JobCancelledError) or ctx.is_cancelled:
-                            return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
+                            return JobRunOutcome(
+                                status=JobStatus.SUSPENDED, result=_result_summary()
+                            )
                         error = app_error_from_exception(exc)
-                        logger.warning(
-                            "Script review worker failed job_id=%s task_id=%s code=%s: %s",
-                            ctx.job_id,
-                            task_id,
-                            error.code,
-                            exc,
-                        )
                         return JobRunOutcome(
                             status=JobStatus.FAILED,
                             error_code=error.code,
                             error_params=dict(error.params),
                             result=_result_summary(),
                         )
-
                     if message_type == "event":
                         await ctx.progress(
                             {
@@ -251,7 +257,6 @@ class ScriptReviewHandler:
                             }
                         )
                         continue
-
                     if message_type == "page_review":
                         section = message["section"]
                         review = message["review"]
@@ -302,16 +307,14 @@ class ScriptReviewHandler:
 
             if ctx.is_cancelled:
                 return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-
             return JobRunOutcome(status=JobStatus.SUCCEEDED, result=_result_summary())
-
         except JobCancelledError:
             return JobRunOutcome(status=JobStatus.SUSPENDED, result=_result_summary())
-        except Exception as exc:  # noqa: BLE001 - 统一转换为稳定 error_code 落库
+        except Exception as exc:  # noqa: BLE001
             logger.exception(
-                "Script review job failed job_id=%s task_id=%s",
+                "Script review job failed job_id=%s script_id=%s",
                 ctx.job_id,
-                task_id,
+                script_id,
             )
             error = app_error_from_exception(exc)
             return JobRunOutcome(
@@ -322,10 +325,7 @@ class ScriptReviewHandler:
             )
 
     async def _mark_target_pages_reviewing(
-        self,
-        *,
-        ctx: JobContext,
-        page_ids: list[int],
+        self, *, ctx: JobContext, page_ids: list[int]
     ) -> list[dict[str, Any]]:
         def _write(session: Session) -> list[dict[str, Any]]:
             service = self._service_factory(session)
@@ -339,9 +339,7 @@ class ScriptReviewHandler:
                 )
                 updated.append(serialize_script_page(page))
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()
@@ -366,9 +364,7 @@ class ScriptReviewHandler:
                 commit=False,
             )
             if not JobRepository(session).has_active_lease(
-                ctx.job_id,
-                ctx.run_token,
-                for_update=True,
+                ctx.job_id, ctx.run_token, for_update=True
             ):
                 raise JobCancelledError(f"Job {ctx.job_id} lost its active lease")
             session.commit()

@@ -209,11 +209,8 @@ class WorkflowCompiler:
         binding_sources = {binding.source for binding in bindings.bindings}
 
         def require_prefix(prefix: str, label: str) -> None:
-            # 历史工作流可将整个 references 数组绑定为 JSON；该绑定覆盖数组内每一项。
-            collection = re.sub(r"\[\d+\]$", "", prefix)
             if not any(
                 source == prefix or source.startswith(f"{prefix}[") or source.startswith(f"{prefix}.")
-                or (collection != prefix and source == collection)
                 for source in binding_sources
             ):
                 degradations.append(

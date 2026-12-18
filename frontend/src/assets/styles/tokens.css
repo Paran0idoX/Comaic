@@ -11,22 +11,28 @@
 
   /* 结构边框 */
   --c-border: #e2e8f0;
+  --c-border-subtle: #edf2f7;
   --c-border-strong: #cbd5e1;
 
-  /* 文字层级 */
+  /* 文字层级（确保浅底正文与辅助文字均达到 WCAG AA >= 4.5:1 对比度） */
   --c-ink-primary: #0f172a;
   --c-ink-secondary: #475569;
-  --c-ink-muted: #64748b;
-  --c-ink-inverse: #f8fafc;
+  --c-ink-muted: #526075;
+  --c-ink-placeholder: #64748b;
+  --c-ink-inverse: #ffffff;
 
   /* 品牌主色与渐变（严格遵循 3 处渐变预算） */
-  --c-accent: #176dff;
+  --c-accent: #1565f0;
   --c-accent-text: #145ce0;
   --c-accent-hover: #1258d6;
+  --c-accent-light-3: #5b98ff;
+  --c-accent-light-5: #8eb8ff;
+  --c-accent-light-8: #dbeafe;
   --c-accent-soft: #eef4ff;
   --c-accent-border: #bfdbfe;
-  --c-brand-gradient: linear-gradient(135deg, #10b5f4 0%, #176dff 52%, #7c3aed 100%);
-  --c-brand-gradient-h: linear-gradient(90deg, #10b5f4 0%, #176dff 52%, #7c3aed 100%);
+  --c-accent-ring: rgba(21, 101, 240, 0.14);
+  --c-brand-gradient: linear-gradient(135deg, #10b5f4 0%, #1565f0 52%, #7c3aed 100%);
+  --c-brand-gradient-h: linear-gradient(90deg, #10b5f4 0%, #1565f0 52%, #7c3aed 100%);
 
   /* 暗室灯箱（仅用于选图与整本连看覆层） */
   --c-lightbox-bg: #0b0f17;
@@ -46,7 +52,7 @@
   --c-job-succeeded-bg: #ecfdf5;
   --c-job-succeeded-border: #a7f3d0;
 
-  --c-job-failed-fg: #dc2626;
+  --c-job-failed-fg: #c81e1e;
   --c-job-failed-bg: #fef2f2;
   --c-job-failed-border: #fecaca;
 
@@ -61,6 +67,9 @@
   /* 纸面微投影与圆角 */
   --shadow-sheet: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-overlay: 0 12px 32px rgba(15, 23, 42, 0.12);
+  --shadow-scroll-fade-right:
+    inset -20px 0 14px -4px var(--c-surface),
+    inset -6px 0 8px -6px rgba(15, 23, 42, 0.14);
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;

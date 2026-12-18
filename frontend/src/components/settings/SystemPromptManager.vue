@@ -42,10 +42,10 @@ const selectedId = ref('task-outline_conversation')
 const drafts = ref<Record<string, string>>({})
 const pending = ref(new Set<string>())
 const taskGroups = [
-  { key: 'outline', items: ['outline_conversation', 'outline_update', 'outline_character', 'outline_snapshot'] },
+  { key: 'outline', items: ['outline_conversation', 'outline_update', 'outline_character'] },
   { key: 'script', items: ['script_planning', 'script_writer', 'script_supervisor'] },
-  { key: 'reference', items: ['reference_visual_extraction'] },
-  { key: 'shot', items: ['shot_planner', 'shot_language'] },
+  { key: 'reference', items: ['reference_prompt'] },
+  { key: 'shot', items: ['shot_planner'] },
 ]
 
 const treeData = computed<PromptNode[]>(() => [

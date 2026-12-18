@@ -7,6 +7,7 @@ const vue = require('vue')
 const { parse, compileScript } = require('@vue/compiler-sfc')
 const ts = require('typescript')
 const { createSrcLoader, createFakeEventSource } = require('./helpers/ts-runtime.cjs')
+const errorsMod = createSrcLoader().load('api/errors.ts')
 
 const sourcePath = path.resolve(__dirname, '../src/views/ScriptWorkspaceView.vue')
 const { descriptor } = parse(fs.readFileSync(sourcePath, 'utf8'))
@@ -20,7 +21,7 @@ const deferred = () => {
   return { promise, resolve }
 }
 
-// 编译实际组件脚本并注入真实 stores/jobs + useJob + runs/scriptGeneration，覆盖无 KeepAlive 卸载重挂载与 SSE 交错。
+// 编译实际组件脚本并注入真实 stores/jobs + useJob + runs/scriptPlanning + runs/scriptWriting，覆盖两步剧本工作流与无 KeepAlive 续接。
 const harness = (options = {}) => {
   const { FakeEventSource, instances: eventSources } = createFakeEventSource()
   const originalEventSource = global.EventSource
@@ -30,68 +31,130 @@ const harness = (options = {}) => {
 
   const route = vue.reactive({
     path: '/scripts',
-    query: { project_id: '1', script_task_id: '11', ...options.query },
+    query: { project_id: '1', script_id: '11', ...options.query },
   })
-  const selectedProjectId = vue.ref(1)
-  const projects = vue.ref([{ id: 1, title: '甲' }, { id: 2, title: '乙' }])
+  const selectedProjectId = vue.ref(options.projectId ?? 1)
   const loadingProjects = vue.ref(false)
+  const lastScriptByProject = new Map(options.lastScriptByProject ?? [])
   const activities = new Map()
   const replacements = []
+  const pushes = []
   const suspendedJobs = []
-  const continued = []
-  const generated = []
+  const planGenerated = []
+  const planSaved = []
+  const planConfirmed = []
+  const planUnlocked = []
+  const written = []
   const reviewed = []
   const cleared = []
-  const saved = []
+  const approvedManual = []
+  const savedPages = []
+  const createdScripts = []
+  const updatedScripts = []
+  const deletedScripts = []
+  const createdScenes = []
   const notifications = []
 
-  const tasks = [
-    { id: 12, project_id: 1, outline_version_id: 102, status: 'succeeded', mode: 'batch', total_pages: 2, target_page_no: null, error_code: null, error_message: null },
-    { id: 11, project_id: 1, outline_version_id: 101, status: 'succeeded', mode: 'batch', total_pages: 2, target_page_no: null, error_code: null, error_message: null },
-    { id: 21, project_id: 2, outline_version_id: 201, status: 'succeeded', mode: 'batch', total_pages: 2, target_page_no: null, error_code: null, error_message: null },
-    { id: 22, project_id: 2, outline_version_id: 201, status: 'succeeded', mode: 'batch', total_pages: 2, target_page_no: null, error_code: null, error_message: null },
-  ].map((item) => ({ ...item, updated_at: '2026-10-01T00:00:00Z' }))
+  const scripts = [
+    {
+      id: 11,
+      project_id: 1,
+      outline_version_id: 101,
+      title: '第一话',
+      total_pages: 2,
+      user_requirement: '开篇',
+      plan_status: 'confirmed',
+      plan_confirmed_at: '2026-10-01T00:00:00Z',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    },
+    {
+      id: 12,
+      project_id: 1,
+      outline_version_id: 101,
+      title: '第二话',
+      total_pages: 4,
+      user_requirement: null,
+      plan_status: 'draft',
+      plan_confirmed_at: null,
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    },
+    {
+      id: 21,
+      project_id: 2,
+      outline_version_id: 201,
+      title: '乙项目剧本',
+      total_pages: 2,
+      user_requirement: null,
+      plan_status: 'confirmed',
+      plan_confirmed_at: '2026-10-01T00:00:00Z',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    },
+  ]
 
-  const page = (taskId, id = taskId * 10, overrides = {}) => ({
+  const outlinesByProject = new Map([
+    [1, [{ id: 101, project_id: 1, version_no: 2, confirmed_at: '2026-10-01T00:00:00Z', summary: '大纲一' }]],
+    [2, [{ id: 201, project_id: 2, version_no: 1, confirmed_at: '2026-10-01T00:00:00Z', summary: '大纲二' }]],
+  ])
+
+  const projectCharactersByProject = new Map([
+    [1, [{ id: 31, project_id: 1, name: '林', appearance: '短发', status: 'active' }]],
+    [2, [{ id: 41, project_id: 2, name: '周', appearance: '长发', status: 'active' }]],
+  ])
+
+  const projectScenesByProject = new Map([
+    [1, [{ id: 71, project_id: 1, name: '储物间', location_type: '室内', environment_details: '昏暗', color_palette: '冷灰', landmarks: [], spatial_relations: {}, camera_presets: [], negative_constraints: '', status: 'approved' }]],
+    [2, [{ id: 81, project_id: 2, name: '港口', location_type: '室外', environment_details: '海风', color_palette: '蓝灰', landmarks: [], spatial_relations: {}, camera_presets: [], negative_constraints: '', status: 'approved' }]],
+  ])
+
+  const makePage = (scriptId, id = scriptId * 10, overrides = {}) => ({
     id,
-    task_id: taskId,
-    project_id: Math.floor(taskId / 10),
-    section_id: taskId * 100,
+    script_id: scriptId,
+    project_id: scriptId >= 20 ? 2 : 1,
+    section_id: scriptId * 100,
     section_no: 1,
+    planned_scene_id: 71,
+    planned_scene_name: '储物间',
     scene_id: 71,
-    scene_key: 'room',
-    character_keys: [],
+    scene_name: '储物间',
+    character_bindings: [],
+    scene_conditions: { time_of_day: '白天', weather: '晴', lighting: '自然光', atmosphere: '平静' },
     page_no: 1,
-    summary: '页面',
-    characters: '林',
-    clothing: '校服',
-    scene: '教室',
+    visual_description: '林穿校服在储物间站立',
     composition: '中景',
-    character_action: '站立',
+    temporary_state: '',
     dialogue: '无',
     status: 'script_ready',
     script_source: 'generated',
     script_review_status: 'passed',
     script_review_error: null,
+    plan_outdated: false,
     created_at: '2026-10-01T00:00:00Z',
     updated_at: '2026-10-01T00:00:00Z',
     ...overrides,
   })
 
-  const pagesByTask = new Map()
-  const sectionsByTask = new Map()
+  const pagesByScript = new Map()
+  const sectionsByScript = new Map()
+  const scenesByScript = new Map()
+  const charactersByScript = new Map()
+  const imageSpecsByScript = new Map()
   let pendingPages = null
+  let pendingScriptsLoad = null
   const confirm = { current: Promise.resolve() }
   const jobList = []
   let nextJobId = 9000
-  let nextTaskId = 13
+  let nextScriptId = 13
+  let nextSceneId = 75
 
   const makeJob = (overrides = {}) => ({
     id: ++nextJobId,
-    kind: 'script_generation',
+    kind: 'script_writing',
     lane: 'llm',
     project_id: 1,
-    target_type: 'script_generation_task',
+    target_type: 'comic_script',
     target_id: 11,
     status: 'running',
     cancel_requested: false,
@@ -116,6 +179,8 @@ const harness = (options = {}) => {
           (params.projectId == null || item.project_id === params.projectId) &&
           (!params.targetType || item.target_type === params.targetType) &&
           (params.targetId == null || item.target_id === params.targetId) &&
+          (!params.kind ||
+            (Array.isArray(params.kind) ? params.kind.includes(item.kind) : item.kind === params.kind)) &&
           (params.active === undefined ||
             (params.active
               ? ['queued', 'running'].includes(item.status)
@@ -148,110 +213,167 @@ const harness = (options = {}) => {
   })
   const jobsStoreMod = srcLoader.load('stores/jobs.ts')
   const useJobMod = srcLoader.load('composables/useJob.ts')
-  const scriptRunMod = srcLoader.load('runs/scriptGeneration.ts')
+  const scriptPlanningMod = srcLoader.load('runs/scriptPlanning.ts')
+  const scriptWritingMod = srcLoader.load('runs/scriptWriting.ts')
   const workspaceActivityMod = srcLoader.load('utils/workspaceActivity.ts')
   const scriptUiMod = srcLoader.load('components/scripts/scriptUi.ts')
   const outlineUiMod = srcLoader.load('components/outline/outlineUi.ts')
-  const shellNavigationMod = srcLoader.load('components/layout/shellNavigation.ts')
   const jobsStore = jobsStoreMod.useJobsStore()
 
-  const api = {
-    listProjectScriptTasks: async (projectId, opts = {}) =>
-      tasks.filter(
-        (item) =>
-          item.project_id === projectId &&
-          (!opts.outlineVersionId || item.outline_version_id === opts.outlineVersionId),
-      ),
-    listScriptTaskPages: async (taskId) => {
-      if (pendingPages?.taskId === taskId) return pendingPages.promise
-      return pagesByTask.has(taskId) ? [...pagesByTask.get(taskId)] : [page(taskId)]
+  const scriptsApi = {
+    listProjectScripts: async (projectId) => {
+      if (pendingScriptsLoad?.projectId === projectId) return pendingScriptsLoad.promise
+      return scripts.filter((item) => item.project_id === projectId).map((item) => ({ ...item }))
     },
-    listScriptTaskSections: async (taskId) => sectionsByTask.get(taskId) ?? [],
-    listScriptTaskScenes: async () => [],
-    listScriptTaskCharacters: async () => [],
-    startBatchScriptGeneration: async (payload) => {
-      generated.push(payload)
-      const task = {
-        id: nextTaskId++,
-        project_id: payload.project_id,
+    createProjectScript: async (projectId, payload) => {
+      createdScripts.push({ projectId, payload })
+      const created = {
+        id: nextScriptId++,
+        project_id: projectId,
         outline_version_id: payload.outline_version_id ?? null,
-        status: 'pending',
-        mode: 'batch',
+        title: payload.title,
         total_pages: payload.total_pages,
-        target_page_no: null,
         user_requirement: payload.user_requirement ?? null,
-        section_plan: null,
-        error_code: null,
-        error_message: null,
+        plan_status: 'draft',
+        plan_confirmed_at: null,
         created_at: '2026-10-01T00:00:00Z',
         updated_at: '2026-10-01T00:00:00Z',
       }
-      tasks.unshift(task)
-      pagesByTask.set(task.id, [])
+      scripts.push(created)
+      pagesByScript.set(created.id, [])
+      return { ...created }
+    },
+    updateScript: async (scriptId, payload) => {
+      updatedScripts.push({ scriptId, payload })
+      const found = scripts.find((item) => item.id === scriptId)
+      if (found) Object.assign(found, payload)
+      return { ...found }
+    },
+    deleteScript: async (scriptId) => {
+      deletedScripts.push(scriptId)
+      const idx = scripts.findIndex((item) => item.id === scriptId)
+      if (idx >= 0) scripts.splice(idx, 1)
+    },
+    generateScriptPlan: async (scriptId, payload) => {
+      planGenerated.push({ scriptId, payload })
+      const script = scripts.find((item) => item.id === scriptId)
       const job = makeJob({
-        kind: 'script_generation',
-        project_id: task.project_id,
-        target_id: task.id,
+        kind: 'script_planning',
+        project_id: script?.project_id ?? 1,
+        target_id: scriptId,
         status: 'running',
       })
       jobList.push(job)
-      return { job: { ...job }, task: { ...task } }
+      return { job: { ...job }, script: { ...script } }
     },
-    continueScriptGeneration: async (id, payload) => {
-      continued.push({ id, payload })
-      const task = tasks.find((item) => item.id === id)
-      if (task) task.status = 'pending'
+    saveScriptPlan: async (scriptId, payload) => {
+      planSaved.push({ scriptId, payload })
+      const script = scripts.find((item) => item.id === scriptId)
+      const nextSections = (payload.sections || []).map((sec, idx) => ({
+        id: scriptId * 100 + idx + 1,
+        script_id: scriptId,
+        section_no: sec.section_no,
+        title: sec.title,
+        summary: sec.summary,
+        page_start: sec.page_start,
+        page_end: sec.page_end,
+        scenes: [],
+        characters: [],
+        pages: [],
+      }))
+      sectionsByScript.set(scriptId, nextSections)
+      return { script: { ...script }, sections: nextSections }
+    },
+    confirmScriptPlan: async (scriptId) => {
+      planConfirmed.push(scriptId)
+      const script = scripts.find((item) => item.id === scriptId)
+      if (script) {
+        script.plan_status = 'confirmed'
+        script.plan_confirmed_at = '2026-10-01T01:00:00Z'
+      }
+      return { script: { ...script }, created_outfits: 2, reused_outfits: 1 }
+    },
+    unlockScriptPlan: async (scriptId) => {
+      planUnlocked.push(scriptId)
+      const script = scripts.find((item) => item.id === scriptId)
+      if (script) {
+        script.plan_status = 'draft'
+        script.plan_confirmed_at = null
+      }
+      return { ...script }
+    },
+    listScriptSections: async (scriptId) => sectionsByScript.get(scriptId) ?? [],
+    listScriptPages: async (scriptId) => {
+      if (pendingPages?.scriptId === scriptId) return pendingPages.promise
+      return pagesByScript.has(scriptId) ? [...pagesByScript.get(scriptId)] : [makePage(scriptId)]
+    },
+    listScriptScenes: async (scriptId) => scenesByScript.get(scriptId) ?? [],
+    listScriptCharacters: async (scriptId) => charactersByScript.get(scriptId) ?? [],
+    writeScriptPages: async (scriptId, payload) => {
+      written.push({ scriptId, payload })
+      if (options.writeError) throw options.writeError
+      const script = scripts.find((item) => item.id === scriptId)
       const job = makeJob({
-        kind: 'script_generation',
-        project_id: task?.project_id ?? 1,
-        target_id: id,
+        kind: 'script_writing',
+        project_id: script?.project_id ?? 1,
+        target_id: scriptId,
         status: 'running',
       })
       jobList.push(job)
-      return { job: { ...job }, task: { ...task } }
+      return {
+        job: { ...job },
+        script: { ...script },
+        skipped_manual_page_nos: options.skippedManualPageNos ?? [],
+      }
     },
-    reviewScriptPages: async (id, payload) => {
-      reviewed.push({ id, payload })
-      const task = tasks.find((item) => item.id === id)
+    reviewScriptPages: async (scriptId, payload) => {
+      reviewed.push({ scriptId, payload })
+      const script = scripts.find((item) => item.id === scriptId)
       const job = makeJob({
         kind: 'script_review',
-        project_id: task?.project_id ?? 1,
-        target_id: id,
+        project_id: script?.project_id ?? 1,
+        target_id: scriptId,
         status: 'running',
       })
       jobList.push(job)
-      return { job: { ...job }, task: { ...task } }
+      return { job: { ...job }, script: { ...script } }
     },
-    clearPageScript: async (projectId, pageNo, taskId) => {
-      cleared.push({ projectId, pageNo, taskId })
-      return page(taskId, taskId * 10, { summary: null, script_source: 'generated' })
-    },
-    updatePageScript: async (projectId, pageNo, payload) => {
-      saved.push({ projectId, pageNo, payload })
+    updatePageScript: async (pageId, payload) => {
+      savedPages.push({ pageId, payload })
+      for (const [sid, list] of pagesByScript.entries()) {
+        const idx = list.findIndex((p) => p.id === pageId)
+        if (idx >= 0) {
+          const updated = {
+            ...list[idx],
+            ...payload,
+            script_source: 'manual',
+            script_review_status: 'unreviewed',
+          }
+          list[idx] = updated
+          pagesByScript.set(sid, [...list])
+          return updated
+        }
+      }
       return {
-        ...page(payload.task_id),
+        ...makePage(11, pageId),
         ...payload,
-        page_no: pageNo,
         script_source: 'manual',
         script_review_status: 'unreviewed',
       }
     },
-    createPageScript: async (projectId, payload) => {
-      saved.push({ projectId, pageNo: payload.page_no, payload })
-      return {
-        ...page(payload.task_id, payload.task_id * 10 + payload.page_no),
-        ...payload,
-        script_source: 'manual',
-        script_review_status: 'unreviewed',
-      }
+    clearPageScript: async (pageId) => {
+      cleared.push(pageId)
+      return makePage(11, pageId, { summary: null, status: 'pending', script_source: 'generated' })
     },
-    deleteAllProjectPages: async () => [],
-    deleteScriptTaskSections: async () => undefined,
+    approvePageScriptManual: async (pageId) => {
+      approvedManual.push(pageId)
+      return makePage(11, pageId, { script_source: 'manual', script_review_status: 'passed' })
+    },
   }
 
   const router = {
     replace: async (next) => { replacements.push(next); route.query = { ...next.query } },
-    push: async (next) => { route.path = next.path; route.query = { ...next.query } },
+    push: async (next) => { pushes.push(next); route.path = next.path; route.query = { ...next.query } },
   }
 
   const mountComponent = () => {
@@ -264,22 +386,22 @@ const harness = (options = {}) => {
       },
       pinia: { storeToRefs: (store) => store },
       'vue-router': { useRoute: () => route, useRouter: () => router },
-      '@/components/workspace/InfoTip.vue': {},
       '@/components/jobs/JobInlineBanner.vue': {},
       '@/components/layout/ProjectManagerDialog.vue': {},
-      '@/components/layout/shellNavigation': shellNavigationMod,
       '@/components/outline/outlineUi': outlineUiMod,
+      '@/components/scripts/ScriptCreateDialog.vue': {},
       '@/components/scripts/ScriptPageDetailDrawer.vue': {},
       '@/components/scripts/ScriptPageEditorDrawer.vue': {},
+      '@/components/scripts/ScriptPlanStep.vue': {},
       '@/components/scripts/ScriptProgressDrawer.vue': {},
-      '@/components/scripts/ScriptRunConfigDrawer.vue': {},
+      '@/components/scripts/ScriptWritingStep.vue': {},
       '@/components/scripts/scriptUi': scriptUiMod,
       '@/components/workspace/EmptyGuidance.vue': {},
-      '@/components/workspace/OutputLanguageSelect.vue': {},
-      '@/components/workspace/PageFolioBadge.vue': {},
       '@/components/workspace/StageStatusStrip.vue': {},
       '@/components/workspace/WorkspaceContextBar.vue': {},
-      '@/api/imageSpecs': { listImageSpecs: async () => [] },
+      '@/api/imageSpecs': {
+        listImageSpecs: async (scriptId) => imageSpecsByScript.get(scriptId) ?? [],
+      },
       '@/api/settings': {
         listLLMConfigs: async () => ({
           active_config_id: 1,
@@ -295,6 +417,33 @@ const harness = (options = {}) => {
           ],
         }),
       },
+      '@/api/outline': {
+        listOutlineVersions: async (projectId) => outlinesByProject.get(projectId) ?? [],
+        listProjectCharacters: async (projectId) => projectCharactersByProject.get(projectId) ?? [],
+      },
+      '@/api/visualSettings': {
+        listProjectScenes: async (projectId) => [...(projectScenesByProject.get(projectId) ?? [])],
+        createProjectScene: async (projectId, payload) => {
+          createdScenes.push({ projectId, payload })
+          const scene = {
+            id: nextSceneId++,
+            project_id: projectId,
+            location_type: '',
+            environment_details: '',
+            color_palette: '',
+            landmarks: [],
+            spatial_relations: {},
+            camera_presets: [],
+            negative_constraints: '',
+            status: 'approved',
+            ...payload,
+          }
+          const existing = projectScenesByProject.get(projectId) ?? []
+          existing.push(scene)
+          projectScenesByProject.set(projectId, existing)
+          return scene
+        },
+      },
       'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
       'element-plus': {
         ElMessage: {
@@ -306,39 +455,25 @@ const harness = (options = {}) => {
         ElMessageBox: { confirm: () => confirm.current },
       },
       '@element-plus/icons-vue': {},
-      '@/api/projects': { listProjects: async () => projects.value },
-      '@/api/outline': {
-        resolveOutlineSession: async (id) => ({
-          outline_versions: (id === 1 ? [102, 101] : [id * 100 + 1]).map((version_id) => ({
-            version_id,
-            confirmed_at: 'yes',
-            status: 'ready',
-          })),
-        }),
-      },
       '@/api/errors': {
-        ApiError: class extends Error {
-          constructor(message, opts = {}) {
-            super(message)
-            this.code = opts.code
-            this.status = opts.status
-            this.payload = opts.payload
-          }
-        },
+        ...errorsMod,
         apiErrorMessage: (error, _t, fallback) => error?.code || fallback,
       },
       '@/api/jobs': jobsApi,
-      '@/api/scripts': api,
+      '@/api/scripts': scriptsApi,
       '@/composables/useJob': useJobMod,
-      '@/runs/scriptGeneration': scriptRunMod,
-      '@/utils/datetime': { formatLocalDateTime: () => '', formatLocalNowTime: () => '' },
+      '@/runs/scriptPlanning': scriptPlanningMod,
+      '@/runs/scriptWriting': scriptWritingMod,
       '@/utils/workspaceActivity': workspaceActivityMod,
       '@/stores/projectContext': {
         useProjectContextStore: () => ({
           selectedProjectId,
-          projects,
           loadingProjects,
           refreshProjects: async () => {},
+          getLastScriptId: (projectId) => lastScriptByProject.get(projectId) ?? null,
+          setLastScriptId: (projectId, scriptId) => {
+            if (projectId != null && scriptId != null) lastScriptByProject.set(projectId, scriptId)
+          },
         }),
       },
       '@/stores/activityCenter': {
@@ -378,30 +513,46 @@ const harness = (options = {}) => {
     get lifecycle() { return current.lifecycle },
     route,
     selectedProjectId,
-    projects,
-    tasks,
-    pagesByTask,
-    sectionsByTask,
+    lastScriptByProject,
+    scripts,
+    pagesByScript,
+    sectionsByScript,
+    scenesByScript,
+    charactersByScript,
+    imageSpecsByScript,
     jobList,
     jobsStore,
     activities,
     suspendedJobs,
-    continued,
-    generated,
+    planGenerated,
+    planSaved,
+    planConfirmed,
+    planUnlocked,
+    written,
     reviewed,
+    createdScripts,
+    updatedScripts,
+    deletedScripts,
+    createdScenes,
     replacements,
+    pushes,
     confirm,
     cleared,
-    saved,
+    approvedManual,
+    savedPages,
     notifications,
     eventSources,
     latestSourceForJob,
     makeJob,
-    api,
-    page,
-    holdPages(taskId) {
-      pendingPages = { taskId, ...deferred() }
+    makePage,
+    scriptsApi,
+    holdPages(scriptId) {
+      pendingPages = { scriptId, ...deferred() }
       return pendingPages
+    },
+    holdScripts(projectId) {
+      pendingScriptsLoad = { projectId, ...deferred() }
+      return pendingScriptsLoad
     },
     remount() {
       current.unmount()
@@ -417,207 +568,147 @@ const harness = (options = {}) => {
   }
 }
 
-test('已完成批次可打开新任务配置，旧页面慢响应不回填，新提交使用当前大纲且保留历史批次', async () => {
+test('挂载加载剧本与记忆选择，新建/编辑剧本切回规划步，旧页面慢响应不覆盖新剧本', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted()
     await h.flush()
-    assert.equal(h.state.currentTask.value.id, 11)
-    assert.equal(h.state.configurationExpanded.value, false)
+    assert.equal(h.state.currentScript.value.id, 11)
+    assert.equal(h.state.activeStep.value, 'write')
+    assert.equal(h.lastScriptByProject.get(1), 11)
 
     const oldRead = h.holdPages(11)
-    const loading = h.state.loadPages()
-    h.state.startNewScriptTask()
+    const staleLoad = h.state.loadScriptDetails(11)
+    await h.state.handleSelectScript(12)
     await h.flush()
-    assert.equal(h.state.currentTask.value, null)
-    assert.equal(h.state.configurationExpanded.value, true)
-    assert.equal(h.state.selectedOutlineVersionId.value, 101)
-    assert.equal(h.route.query.script_task_id, undefined)
-    assert.equal(h.state.pages.value.length, 0)
-    assert.equal(h.generated.length, 0)
-    oldRead.resolve([h.page(11, 999)])
-    await loading
-    assert.equal(h.state.pages.value.length, 0)
+    assert.equal(h.state.selectedScriptId.value, 12)
+    assert.equal(h.route.query.script_id, '12')
+    assert.equal(h.lastScriptByProject.get(1), 12)
 
-    h.state.totalPages.value = 5
-    h.state.userRequirement.value = '  合成要求  '
-    await h.state.generateBatch()
-    await h.flush()
-    assert.deepEqual(
-      { ...h.generated[0] },
-      { project_id: 1, outline_version_id: 101, total_pages: 5, user_requirement: '合成要求' },
-    )
-    assert.equal(h.state.selectedTaskId.value, 13)
-    // 运行中禁止打开新任务配置，也禁止人工编辑
-    assert.equal(h.state.canEditScripts.value, false)
-    h.state.startNewScriptTask()
-    await h.flush()
-    assert.equal(h.state.selectedTaskId.value, 13)
+    oldRead.resolve([h.makePage(11, 999)])
+    await staleLoad
+    assert.ok(h.state.pages.value.every((p) => p.script_id === 12))
 
-    const job = h.jobList[0]
-    const es = h.latestSourceForJob(job.id)
+    await h.state.handleCreateScript({
+      title: '第三话',
+      total_pages: 5,
+      outline_version_id: 101,
+      user_requirement: '慢节奏',
+    })
+    await h.flush()
+    assert.equal(h.createdScripts.length, 1)
+    assert.equal(h.state.selectedScriptId.value, 13)
+    assert.equal(h.state.activeStep.value, 'plan')
+    assert.equal(h.route.query.script_id, '13')
+
+    await h.state.handleUpdateScriptMeta(13, { title: '第三话（修订）' })
+    await h.flush()
+    assert.equal(h.state.currentScript.value.title, '第三话（修订）')
+  } finally {
+    h.close()
+  }
+})
+
+test('Step 1 分段规划 Job 挂载、暂停、完成刷新与保存/确认/解锁/快建场景闭环', async () => {
+  const h = harness({ query: { project_id: '1', script_id: '12', tab: 'plan' } })
+  try {
+    await h.lifecycle.mounted()
+    await h.flush()
+    assert.equal(h.state.currentScript.value.id, 12)
+    assert.equal(h.state.activeStep.value, 'plan')
+    assert.equal(h.state.nextWorkspaceTo.value, null)
+
+    await h.state.handleGeneratePlan('  紧凑冲突  ')
+    await h.flush()
+    assert.deepEqual(h.planGenerated, [
+      { scriptId: 12, payload: { user_requirement: '紧凑冲突', output_language: null } },
+    ])
+    assert.equal(h.state.planningActive.value, true)
+    assert.equal(h.state.writingActive.value, false)
+    assert.equal(h.state.anyJobActive.value, true)
+    assert.equal(h.state.activeJobBanner.value.kind, 'plan')
+
+    const activity = h.activities.get('script-plan-12')
+    assert.ok(activity)
+    assert.equal(activity.kind, 'scriptPlan')
+    assert.equal(activity.scriptId, 12)
+    assert.match(activity.route, /script_id=12&tab=plan/)
+
+    // 规划运行期间阻止删除和触发写作
+    await h.state.handleDeleteScript()
+    await h.state.handleWriteAll(false)
+    assert.equal(h.deletedScripts.length, 0)
+    assert.equal(h.written.length, 0)
+
+    // 暂停规划 Job
+    const planJob = h.jobList[0]
+    await h.state.handlePauseActiveJob()
+    assert.deepEqual(h.suspendedJobs, [planJob.id])
+
+    // 规划完成事件触发详情重载与成功提示
+    const es = h.latestSourceForJob(planJob.id)
     assert.ok(es)
-    h.tasks.find((task) => task.id === 13).status = 'succeeded'
-    job.status = 'succeeded'
-    es.emitEvent('done', { ...job, status: 'succeeded' }, 2)
+    planJob.status = 'succeeded'
+    es.emitEvent('done', { ...planJob, status: 'succeeded' }, 2)
     await h.flush()
-    assert.equal(h.tasks.find((task) => task.id === 11).status, 'succeeded')
-    assert.ok(h.state.scriptTasks.value.some((task) => task.id === 11))
-    assert.equal(h.state.canEditScripts.value, true)
+    assert.equal(h.state.planningActive.value, false)
+    assert.ok(h.notifications.some((n) => n.type === 'success' && n.msg === 'scripts.plan.generateSuccess'))
+
+    // 手动保存规划、确认、解锁与快速新建固定场景
+    await h.state.handleSavePlan({
+      sections: [
+        { section_no: 1, title: '起', summary: '开场', page_start: 1, page_end: 4, scene_ids: [71], characters: [], pages: [] },
+      ],
+    })
+    assert.equal(h.planSaved.length, 1)
+    assert.equal(h.state.sections.value.length, 1)
+
+    await h.state.handleConfirmPlan()
+    assert.deepEqual(h.planConfirmed, [12])
+    assert.equal(h.state.currentScript.value.plan_status, 'confirmed')
+    assert.deepEqual(h.state.nextWorkspaceTo.value, {
+      path: '/visual-settings',
+      query: { project_id: '1', script_id: '12' },
+    })
+
+    await h.state.handleUnlockPlan()
+    assert.deepEqual(h.planUnlocked, [12])
+    assert.equal(h.state.currentScript.value.plan_status, 'draft')
+    assert.equal(h.state.nextWorkspaceTo.value, null)
+
+    await h.state.handleQuickCreateScene({ name: '天台', environment_details: '开阔' })
+    assert.equal(h.createdScenes.length, 1)
+    assert.ok(h.state.projectScenes.value.some((s) => s.name === '天台'))
   } finally {
     h.close()
   }
 })
 
-test('空任务列表和失效深链接仍可打开新任务配置，大纲未确认时不离开当前任务', async () => {
+test('Step 2 写作与复审使用独立 writingJob，无 KeepAlive 卸载重挂载后自动续接并重放页面事件', async () => {
   const h = harness()
   try {
+    h.pagesByScript.set(11, [])
     await h.lifecycle.mounted()
     await h.flush()
-    h.state.outlineVersions.value.find((version) => version.version_id === 101).confirmed_at = null
-    h.state.startNewScriptTask()
-    await h.flush()
-    assert.equal(h.state.selectedTaskId.value, 11)
 
-    h.state.outlineVersions.value.find((version) => version.version_id === 101).confirmed_at = 'yes'
-    h.tasks.length = 0
-    await h.state.loadScriptTasks()
+    await h.state.handleWriteAll(false)
     await h.flush()
-    assert.equal(h.state.unavailableTaskId.value, 11)
-    h.state.startNewScriptTask()
-    await h.flush()
-    assert.equal(h.state.unavailableTaskId.value, null)
-    assert.equal(h.route.query.script_task_id, undefined)
-    assert.equal(h.state.canGenerate.value, true)
-    assert.equal(h.state.configurationExpanded.value, true)
-    assert.equal(h.generated.length, 0)
-  } finally {
-    h.close()
-  }
-})
-
-test('脚本关联名称、详情和环境条件回填后一起保存为 manual，人物选择只包含当前分段', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted()
-    await h.flush()
-    h.state.sections.value = [
-      { id: 101, task_id: 11, section_no: 1, page_start: 1, page_end: 1 },
-      { id: 102, task_id: 11, section_no: 2, page_start: 2, page_end: 2 },
-    ]
-    h.state.scenes.value = [
-      { id: 71, scene_key: 'room', name: '储物间', time_of_day: 'night' },
-      { id: 72, scene_key: 'library', name: '图书室' },
-    ]
-    h.state.visualCharacters.value = [
-      {
-        id: 51,
-        section_id: 101,
-        section_no: 1,
-        character_key: 'lin',
-        name: '林',
-        outline_character: { appearance: '短发' },
-        current_clothing: '校服',
-      },
-      { id: 52, section_id: 102, section_no: 2, character_key: 'chen', name: '陈' },
-    ]
-    const conditions = { time_of_day: '白天', weather: '晴', lighting: '窗外自然光', atmosphere: '安静' }
-    const page = {
-      ...h.page(11),
-      section_id: 101,
-      scene_id: 71,
-      scene_name: '储物间',
-      reference_subject_name: '教学楼储物间',
-      character_bindings: [{ id: 51, name: '林', outline_character_id: 31, outfit_variant_id: 41 }],
-      scene_conditions: conditions,
-      characters: '林',
-      clothing: '校服',
-      scene: '原脚本文字',
-      composition: '全景',
-      character_action: '翻找',
-      dialogue: '无',
-    }
-    h.state.pages.value = [page]
-    assert.equal(h.state.pageSceneName(page), '教学楼储物间')
-    assert.deepEqual(h.state.pageCharacterBindings(page).map((item) => item.name), ['林'])
-    assert.equal(h.state.pageCharacterDetails(page)[0].current_clothing, '校服')
-
-    h.state.openEditScript(page)
-    await h.flush()
-    assert.deepEqual({ ...h.state.scriptForm.scene_conditions }, conditions)
-    assert.deepEqual([...h.state.scriptForm.character_ids], [51])
-    assert.deepEqual(h.state.editorCharacters.value.map((item) => item.id), [51])
-    h.state.scriptForm.scene_id = 72
-    h.state.scriptForm.character_ids = []
-    h.state.scriptForm.scene_conditions.time_of_day = '夜晚'
-    await h.state.saveManualScript()
-    assert.equal(h.saved[0].payload.scene_id, 72)
-    assert.deepEqual(h.saved[0].payload.character_ids, [])
-    assert.equal(h.saved[0].payload.scene_conditions.time_of_day, '夜晚')
-    assert.equal(h.saved[0].payload.scene, '原脚本文字')
-    assert.equal(h.state.pages.value[0].script_source, 'manual')
-    assert.equal(h.state.pages.value[0].script_review_status, 'unreviewed')
-  } finally {
-    h.close()
-  }
-})
-
-test('监督时间线显示 Jev/LLM 来源并翻译稳定结论文案，保留局部修改建议', () => {
-  const h = harness()
-  try {
-    const jev = h.state.describePayload('review', {
-      page_no: 1,
-      review_source: 'jev',
-      summary_code: 'script.review.jev_passed',
-      summary: 'raw',
-    })
-    assert.ok(jev.includes('scripts.events.reviewJev'))
-    assert.ok(jev.includes('scripts.events.jevPassed'))
-    const structural = h.state.describePayload('review', {
-      page_no: 1,
-      review_source: 'structural',
-      summary_code: 'script.review.semantic_disabled',
-      summary: 'raw',
-    })
-    assert.ok(
-      structural.includes('scripts.events.reviewStructural') &&
-        structural.includes('scripts.events.semanticDisabled'),
-    )
-    assert.equal(jev.includes('raw'), false)
-    const llm = h.state.describePayload('review', {
-      page_no: 2,
-      review_source: 'llm',
-      revision_suggestions: ['保持眼镜已戴好'],
-    })
-    assert.ok(llm.includes('scripts.events.reviewLlm') && llm.includes('保持眼镜已戴好'))
-    const uncertain = h.state.describePayload('review', {
-      page_no: 2,
-      review_source: 'llm',
-      summary_code: 'script.review.llm_uncertain',
-      summary: 'raw',
-      revision_suggestions: [],
-    })
-    assert.ok(uncertain.includes('scripts.events.llmUncertain') && !uncertain.includes('raw'))
-  } finally {
-    h.close()
-  }
-})
-
-test('无 KeepAlive 卸载重挂载后自动续接运行中 Job 并重放页面关联、条件与时间线', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted()
-    await h.flush()
-    await h.state.generateBatch()
-    await h.flush()
+    assert.deepEqual(h.written, [
+      { scriptId: 11, payload: { overwrite_passed: false, output_language: null } },
+    ])
     const job = h.jobList[0]
+    assert.equal(job.kind, 'script_writing')
+    assert.equal(h.state.writingActive.value, true)
+    assert.equal(h.state.planningActive.value, false)
+    assert.equal(h.state.activeJobBanner.value.kind, 'write')
+    assert.equal(h.activities.get('script-write-11')?.kind, 'scriptWrite')
+
     const es1 = h.latestSourceForJob(job.id)
     assert.ok(es1)
     const conditions = { time_of_day: '夜晚', weather: '雨', lighting: '室内灯光', atmosphere: '紧张' }
-    const livePage = h.page(13, 130, {
-      scene_name: '储物间',
-      reference_subject_name: '教学楼储物间',
-      character_bindings: [{ id: 51, name: '林', outline_character_id: 31, outfit_variant_id: 41 }],
+    const livePage = h.makePage(11, 110, {
+      scene_name: '教学楼储物间',
+      character_bindings: [{ id: 51, character_id: 31, name: '林', outfit_variant_id: 41 }],
       scene_conditions: conditions,
       script_review_status: 'passed',
     })
@@ -625,12 +716,11 @@ test('无 KeepAlive 卸载重挂载后自动续接运行中 Job 并重放页面�
       'progress',
       {
         kind: 'page',
-        task_id: 13,
+        script_id: 11,
         project_id: 1,
         completed: 1,
         failed: 0,
         total: 2,
-        action: 'created',
         page_no: 1,
         page: livePage,
       },
@@ -638,320 +728,241 @@ test('无 KeepAlive 卸载重挂载后自动续接运行中 Job 并重放页面�
     )
     await h.flush()
     assert.equal(h.state.mergedPages.value.length, 1)
+    assert.equal(h.state.timelineEvents.value.length, 1)
 
-    // 模拟切到其他路由导致组件完全卸载（无 KeepAlive），再导航回 /scripts 重新挂载
-    h.route.query = { project_id: '1', script_task_id: '13' }
+    // 模拟切走再切回 /scripts（无 KeepAlive 卸载重挂载）
+    h.route.query = { project_id: '1', script_id: '11', tab: 'write' }
     h.remount()
     await h.lifecycle.mounted()
     await h.flush()
 
-    assert.equal(h.state.selectedTaskId.value, 13)
-    assert.equal(h.state.selectedTaskHasActiveJob.value, true)
-    assert.equal(h.state.canEditScripts.value, false)
-    const replayed = h.state.mergedPages.value.find((p) => p.id === 130)
+    assert.equal(h.state.selectedScriptId.value, 11)
+    assert.equal(h.state.writingActive.value, true)
+    assert.equal(h.state.planningActive.value, false)
+    const replayed = h.state.mergedPages.value.find((p) => p.id === 110)
     assert.ok(replayed)
-    assert.equal(h.state.pageSceneName(replayed), '教学楼储物间')
-    assert.deepEqual({ ...h.state.pageConditions(replayed) }, conditions)
-    assert.equal(h.state.pageCharacterBindings(replayed)[0].name, '林')
-    assert.ok(h.state.progressEvents.value.length >= 1)
+    assert.equal(replayed.scene_name, '教学楼储物间')
+    assert.deepEqual(replayed.scene_conditions, conditions)
+    assert.equal(replayed.character_bindings[0].name, '林')
 
-    // 重新挂载后继续接收后续事件直至完成
     const es2 = h.latestSourceForJob(job.id)
     assert.ok(es2)
-    h.tasks.find((task) => task.id === 13).status = 'succeeded'
-    h.pagesByTask.set(13, [livePage])
+    h.pagesByScript.set(11, [livePage])
     job.status = 'succeeded'
     es2.emitEvent('done', { ...job, status: 'succeeded' }, 2)
     await h.flush()
-    assert.equal(h.state.selectedTaskHasActiveJob.value, false)
-    assert.equal(h.state.canEditScripts.value, true)
+    assert.equal(h.state.writingActive.value, false)
+    assert.ok(h.notifications.some((n) => n.type === 'success' && n.msg === 'scripts.write.writeDone'))
+
+    // 按分段、单页写作和复审调用契约 + 复审失败提示
+    await h.state.handleReviewPages([1])
+    await h.flush()
+    const revJob = h.jobList.at(-1)
+    assert.equal(revJob.kind, 'script_review')
+    assert.equal(h.state.activeJobBanner.value.title, 'scripts.write.reviewBannerTitle')
+    await h.state.handlePauseActiveJob()
+    assert.equal(h.suspendedJobs.at(-1), revJob.id)
+
+    const revEs = h.latestSourceForJob(revJob.id)
+    revJob.status = 'failed'
+    revJob.error_code = 'jev.timeout'
+    revEs.emitEvent('done', { ...revJob }, 2)
+    await h.flush()
+    assert.equal(h.state.writingActive.value, false)
+    assert.ok(h.notifications.some((n) => n.type === 'error' && n.msg === 'jev.timeout'))
+
+    await h.state.handleWriteSections([1101], true)
+    await h.flush()
+    assert.deepEqual(h.written.at(-1), {
+      scriptId: 11,
+      payload: { section_ids: [1101], overwrite_passed: true, output_language: null },
+    })
+    const secJob = h.jobList.at(-1)
+    secJob.status = 'succeeded'
+    h.latestSourceForJob(secJob.id).emitEvent('done', { ...secJob }, 2)
+    await h.flush()
+
+    await h.state.handleWriteSinglePage(2)
+    await h.flush()
+    assert.deepEqual(h.written.at(-1), {
+      scriptId: 11,
+      payload: { page_nos: [2], overwrite_passed: true, output_language: null },
+    })
   } finally {
     h.close()
   }
 })
 
-test('切项目后运行中任务通过 otherActiveScriptJob 展示且不串写当前项目，暂停走统一 /api/jobs/{id}/suspend', async () => {
+test('页面脚本编辑器回填分段角色与场景条件，按 pageId 保存并区分下游提示', async () => {
+  const h = harness()
+  try {
+    const sec1Char = { id: 51, section_id: 101, section_no: 1, character_id: 31, name: '林', current_clothing: '校服' }
+    const sec2Char = { id: 52, section_id: 102, section_no: 2, character_id: 32, name: '陈', current_clothing: '外套' }
+    const sec1Scene = { id: 71, name: '储物间' }
+    const sec2Scene = { id: 72, name: '图书室' }
+    h.sectionsByScript.set(11, [
+      { id: 101, script_id: 11, section_no: 1, title: '起', summary: '', page_start: 1, page_end: 1, scenes: [sec1Scene], characters: [sec1Char], pages: [] },
+      { id: 102, script_id: 11, section_no: 2, title: '承', summary: '', page_start: 2, page_end: 2, scenes: [sec2Scene], characters: [sec2Char], pages: [] },
+    ])
+    h.scenesByScript.set(11, [sec1Scene, sec2Scene])
+    h.charactersByScript.set(11, [sec1Char, sec2Char])
+    const conditions = { time_of_day: '白天', weather: '晴', lighting: '窗外自然光', atmosphere: '安静' }
+    const targetPage = h.makePage(11, 111, {
+      section_id: 101,
+      planned_scene_id: 71,
+      scene_id: null,
+      character_bindings: [{ id: 51, character_id: 31, name: '林', outfit_variant_id: 41 }],
+      scene_conditions: conditions,
+    })
+    h.pagesByScript.set(11, [targetPage])
+    h.imageSpecsByScript.set(11, [{ id: 501, page_id: 111, page_no: 1, spec_stale: false }])
+
+    await h.lifecycle.mounted()
+    await h.flush()
+
+    assert.deepEqual(h.state.sectionCharactersForPage(targetPage).map((c) => c.id), [51])
+    assert.deepEqual(h.state.sectionScenesForPage(targetPage).map((s) => s.id), [71])
+
+    h.state.openEditPage(targetPage)
+    assert.equal(h.state.editorForm.scene_id, 71)
+    assert.deepEqual([...h.state.editorForm.section_character_ids], [51])
+    assert.deepEqual({ ...h.state.editorForm.scene_conditions }, conditions)
+
+    h.state.editorForm.scene_id = 72
+    h.state.editorForm.section_character_ids = []
+    h.state.editorForm.scene_conditions.time_of_day = '夜晚'
+    await h.state.handleSavePageScript()
+    await h.flush()
+
+    assert.equal(h.savedPages.length, 1)
+    assert.equal(h.savedPages[0].pageId, 111)
+    assert.equal(h.savedPages[0].payload.scene_id, 72)
+    assert.deepEqual(h.savedPages[0].payload.section_character_ids, [])
+    assert.equal(h.savedPages[0].payload.scene_conditions.time_of_day, '夜晚')
+    assert.ok(
+      h.notifications.some((n) => n.type === 'success' && n.msg === 'scripts.editor.savedWithDownstreamHint'),
+    )
+    assert.equal(h.state.pages.value[0].script_source, 'manual')
+    assert.equal(h.state.pages.value[0].script_review_status, 'unreviewed')
+  } finally {
+    h.close()
+  }
+})
+
+test('切项目隔离过期请求与清空确认，删除剧本遵守确认弹窗并清空无项目状态', async () => {
   const h = harness()
   try {
     await h.lifecycle.mounted()
     await h.flush()
-    await h.state.generateBatch()
-    await h.flush()
-    const job = h.jobList[0]
-    assert.equal(h.state.selectedTaskId.value, 13)
-    assert.equal(h.state.otherActiveScriptJob.value, null)
 
-    // 切换到项目 2
+    // 切项目期间旧项目慢响应不得覆盖新项目
+    const heldProject1 = h.holdScripts(1)
+    const staleProjectLoad = h.state.loadProjectData()
     h.selectedProjectId.value = 2
     await h.flush()
-    const project2TaskId = h.state.selectedTaskId.value
-    assert.equal(project2TaskId, 21)
-    assert.equal(h.state.otherActiveScriptJob.value?.id, job.id)
-    assert.equal(h.state.otherActiveScriptJob.value?.target_id, 13)
-    assert.ok(h.state.mergedPages.value.every((item) => item.project_id === 2))
+    heldProject1.resolve([h.scripts[0]])
+    await staleProjectLoad
+    await h.flush()
+    assert.equal(h.state.selectedScriptId.value, 21)
+    assert.ok(h.state.pages.value.every((p) => p.project_id === 2))
 
-    // 在横幅中暂停原任务，应调用 /api/jobs/{job.id}/suspend
-    await h.state.suspendJob(h.state.otherActiveScriptJob.value)
-    assert.deepEqual(h.suspendedJobs, [job.id])
-  } finally {
-    h.close()
-  }
-})
-
-test('活跃复审 Job 同样锁定所有人工编辑入口，并支持暂停复审', async () => {
-  const h = harness()
-  try {
-    h.pagesByTask.set(11, [h.page(11, 110, { script_review_status: 'unreviewed', script_source: 'manual' })])
-    await h.lifecycle.mounted()
-    await h.flush()
-    assert.equal(h.state.canEditScripts.value, true)
-    assert.equal(h.state.canReviewPages.value, true)
-
-    await h.state.reviewPendingPages()
-    await h.flush()
-    const revJob = h.jobList[0]
-    assert.equal(revJob.kind, 'script_review')
-    assert.equal(h.state.reviewingPages.value, true)
-    assert.equal(h.state.canEditScripts.value, false)
-    assert.equal(h.state.canDeleteAllScripts.value, false)
-    assert.equal(h.state.canSuspendCurrentJob.value, true)
-
-    await h.state.suspendJob()
-    assert.deepEqual(h.suspendedJobs, [revJob.id])
-
-    const es = h.latestSourceForJob(revJob.id)
-    revJob.status = 'suspended'
-    es.emitEvent('done', { ...revJob, status: 'suspended' }, 2)
-    await h.flush()
-    assert.equal(h.state.selectedTaskHasActiveJob.value, false)
-    assert.equal(h.state.canEditScripts.value, true)
-    assert.equal(h.state.currentTask.value.status, 'succeeded')
-  } finally {
-    h.close()
-  }
-})
-
-test('单页任务暂停或失败后也允许继续生成', async () => {
-  const h = harness()
-  try {
-    h.tasks.push({
-      id: 19,
-      project_id: 1,
-      outline_version_id: 101,
-      status: 'suspended',
-      mode: 'single',
-      total_pages: 5,
-      target_page_no: 3,
-      error_code: null,
-      error_message: null,
-      updated_at: '2026-10-01T00:00:00Z',
-    })
-    h.route.query = { project_id: '1', script_task_id: '19' }
-    await h.lifecycle.mounted()
-    await h.flush()
-    assert.equal(h.state.currentTask.value.id, 19)
-    assert.equal(h.state.canContinueBatch.value, true)
-
-    await h.state.continueBatch()
-    await h.flush()
-    assert.equal(h.continued.length, 1)
-    assert.equal(h.continued[0].id, 19)
-    assert.equal(h.state.selectedTaskHasActiveJob.value, true)
-  } finally {
-    h.close()
-  }
-})
-
-test('脚本工作台在同路由深链接中选择原批次所属大纲', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted()
-    await h.flush()
-    assert.equal(h.state.selectedOutlineVersionId.value, 101)
-    assert.equal(h.state.selectedTaskId.value, 11)
-    h.route.query = { project_id: '1', script_task_id: '12' }
-    await h.flush()
-    assert.equal(h.state.selectedOutlineVersionId.value, 102)
-    assert.equal(h.state.selectedTaskId.value, 12)
-    assert.ok(h.state.pages.value.every((item) => item.task_id === 12))
-  } finally {
-    h.close()
-  }
-})
-
-test('缺少精确定位的旧活动只展示批次选项，不猜测或保留第一批次', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted()
-    await h.flush()
-    h.route.query = { project_id: '1', activity_legacy: '1' }
-    await h.flush()
-    assert.equal(h.state.selectedTaskId.value, null)
-    assert.equal(h.state.pages.value.length, 0)
-    assert.ok(h.state.scriptTasks.value.length > 0)
-    assert.equal(h.route.query.activity_legacy, '1')
-    h.state.selectedTaskId.value = h.state.scriptTasks.value[0].id
-    await h.flush()
-    assert.equal(h.route.query.activity_legacy, undefined)
-  } finally {
-    h.close()
-  }
-})
-
-test('精确定位的批次不存在时提示不可用，不打开其他批次', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted()
-    await h.flush()
-    h.route.query = { project_id: '1', script_task_id: '999' }
-    await h.flush()
-    assert.equal(h.state.selectedTaskId.value, null)
-    assert.equal(h.state.unavailableTaskId.value, 999)
-    assert.equal(h.state.pages.value.length, 0)
-    assert.equal(h.route.query.script_task_id, '999')
-  } finally {
-    h.close()
-  }
-})
-
-test('过期页面读取不得覆盖新批次；清空确认期间切项目仍携带最初点击页面的项目与任务', async () => {
-  const h = harness()
-  try {
-    await h.lifecycle.mounted()
-    await h.flush()
-    const oldRead = h.holdPages(11)
-    const loading = h.state.loadPages()
-    h.route.query = { project_id: '1', script_task_id: '12' }
-    await h.flush()
-    oldRead.resolve([h.page(11, 999)])
-    await loading
-    assert.ok(h.state.pages.value.every((item) => item.task_id === 12))
-
+    // 清空页面确认期间切回项目 1，仍清空原点击页面 ID 且不串写新项目列表
     const confirmation = deferred()
     h.confirm.current = confirmation.promise
-    const clearing = h.state.clearManualScript(h.page(11))
-    h.selectedProjectId.value = 2
+    const pageFromProject2 = h.makePage(21, 210)
+    const clearing = h.state.handleClearPage(pageFromProject2)
+    h.selectedProjectId.value = 1
     await h.flush()
     confirmation.resolve()
     await clearing
-    assert.deepEqual(h.cleared, [{ projectId: 1, pageNo: 1, taskId: 11 }])
-    assert.ok(h.state.pages.value.every((item) => item.project_id === 2))
+    await h.flush()
+    assert.deepEqual(h.cleared, [210])
+    assert.ok(h.state.pages.value.every((p) => p.project_id === 1))
+
+    // 取消删除不发起请求；确认删除后刷新列表
+    h.confirm.current = Promise.reject(new Error('cancel'))
+    await h.state.handleDeleteScript()
+    assert.equal(h.deletedScripts.length, 0)
+
+    h.confirm.current = Promise.resolve()
+    const deletedId = h.state.selectedScriptId.value
+    await h.state.handleDeleteScript()
+    await h.flush()
+    assert.deepEqual(h.deletedScripts, [deletedId])
+
+    // 清空选中项目后重置状态
+    h.selectedProjectId.value = null
+    await h.flush()
+    assert.equal(h.state.selectedScriptId.value, null)
+    assert.equal(h.state.scripts.value.length, 0)
+    assert.equal(h.state.pages.value.length, 0)
   } finally {
     h.close()
   }
 })
 
-test('复审失败时不改写任务主状态且任务中心保持 failed，浏览历史任务不污染任务中心', async () => {
-  const h = harness()
+test('暂停任务横幅支持一键继续与关闭，一键重写过期页提示跳过人工页，人工页支持本地校验通过，409 冲突可暂停占用任务', async () => {
+  const h = harness({ skippedManualPageNos: [2] })
   try {
-    h.pagesByTask.set(11, [h.page(11, 111, { page_no: 1, script_review_status: 'unreviewed' })])
     await h.lifecycle.mounted()
     await h.flush()
+    // 确认规划的剧本自动落 Step 2 并同步 tab=write 到 URL
+    assert.equal(h.state.activeStep.value, 'write')
+    assert.equal(h.route.query.tab, 'write')
 
-    // 仅仅打开历史任务，不应向 activityCenter 写入或复活已清理活动。
-    assert.equal(h.activities.has('script-11'), false)
-
-    await h.state.reviewPendingPages()
+    // 1. 筛选状态双向同步 URL
+    h.state.statusFilter.value = 'pending'
+    h.state.searchQuery.value = '雾港'
     await h.flush()
-    const reviewJobId = h.jobList.at(-1).id
-    const es = h.latestSourceForJob(reviewJobId)
-    assert.ok(es)
+    assert.equal(h.route.query.status, 'pending')
+    assert.equal(h.route.query.q, '雾港')
 
-    // 首个 status: running 帧先于 script.review_existing.started 到达时，任务主状态仍须保持 succeeded。
-    es.emitEvent('status', { status: 'running', attempt: 1 }, 1)
+    // 2. 一键重写规划已更新页透传 outdated_only 并提示跳过人工页
+    await h.state.handleWriteOutdated()
     await h.flush()
-    assert.equal(h.state.currentTask.value.status, 'succeeded')
-
-    // 复审失败结束：任务主状态仍为 succeeded，但活动中心必须反映 failed + jobId，不得被覆写为 succeeded。
-    const failedJob = {
-      ...h.jobList.find((j) => j.id === reviewJobId),
-      status: 'failed',
-      error_code: 'jev.timeout',
-      updated_at: '2026-10-01T00:05:00Z',
-    }
-    es.emitEvent('error', { error_code: 'jev.timeout', error_params: {} }, 2)
-    es.emitEvent('done', failedJob, 3)
-    await h.flush()
-
-    assert.equal(h.state.currentTask.value.status, 'succeeded')
-    const activity = h.activities.get('script-11')
-    assert.ok(activity)
-    assert.equal(activity.status, 'failed')
-    assert.equal(activity.jobId, reviewJobId)
-  } finally {
-    h.close()
-  }
-})
-
-test('暂停 queued 脚本任务不重复弹出 suspendRequested 与 batchSuspended 双重提示', async () => {
-  const h = harness()
-  try {
-    const queuedJob = h.makeJob({ id: 9301, kind: 'script_generation', project_id: 1, target_id: 11, status: 'queued' })
-    h.tasks.find((item) => item.id === 11).status = 'pending'
-    h.jobList.push(queuedJob)
-
-    await h.lifecycle.mounted()
-    await h.flush()
-    h.notifications.length = 0
-
-    await h.state.suspendJob()
-    await h.flush()
-    const es = h.latestSourceForJob(9301)
-    if (es) {
-      es.emitEvent('done', { ...queuedJob, status: 'suspended', cancel_requested: true }, 1)
-      await h.flush()
-    }
-
-    assert.deepEqual(h.suspendedJobs, [9301])
-    const suspendRequestedToasts = h.notifications.filter((n) => n.msg === 'scripts.messages.suspendRequested')
-    const suspendedToasts = h.notifications.filter((n) => n.msg === 'scripts.messages.batchSuspended')
-    assert.equal(suspendRequestedToasts.length, 0)
-    assert.equal(suspendedToasts.length, 1)
-  } finally {
-    h.close()
-  }
-})
-
-test('中断或失败任务展示本地化错误提示，单页任务人工编辑保留目标页码并受编辑锁保护', async () => {
-  const h = harness({ query: { project_id: '1', script_task_id: '15' } })
-  try {
-    h.tasks.unshift({
-      id: 15,
-      project_id: 1,
-      outline_version_id: 101,
-      status: 'suspended',
-      mode: 'single',
-      total_pages: 5,
-      target_page_no: 3,
-      error_code: 'job.interrupted',
-      error_message: null,
-      updated_at: '2026-10-01T00:00:00Z',
+    assert.deepEqual(h.written[0], {
+      scriptId: 11,
+      payload: { outdated_only: true, output_language: null },
     })
-    h.pagesByTask.set(15, [])
-    await h.lifecycle.mounted()
-    await h.flush()
+    assert.ok(h.notifications.some((n) => n.type === 'warning' && n.msg === 'scripts.write.skippedManualNotice'))
 
-    // 刷新后应展示 job.interrupted 错误码/本地化提示
-    assert.equal(h.state.currentTaskErrorMessage.value, 'job.interrupted')
-    // 单页任务新增脚本默认选中 target_page_no=3 而非被 taskTotalPages=1 截断为 1
-    assert.equal(h.state.firstMissingPageNo(), 3)
-    h.state.openCreateScript()
-    assert.equal(h.state.scriptFormPageNo.value, 3)
-
-    // 活跃 Job 出现后即使弹窗已开，saveManualScript 也不得发出写入请求
-    const activeJob = h.makeJob({ id: 9401, kind: 'script_generation', project_id: 1, target_id: 15, status: 'running' })
-    h.jobsStore.upsertJob(activeJob)
+    // 3. 任务转为 suspended 时，横幅仍可见并可一键继续或关闭（F9）
+    const activeJob = h.jobList[0]
+    const es = h.latestSourceForJob(activeJob.id)
+    activeJob.status = 'suspended'
+    es.emitEvent('done', { ...activeJob, status: 'suspended' }, 2)
     await h.flush()
-    assert.equal(h.state.canEditScripts.value, false)
-    h.state.scriptForm.scene_id = 71
-    h.state.scriptForm.summary = '人工尝试提交'
-    h.state.scriptForm.characters = 'Alice'
-    h.state.scriptForm.clothing = '风衣'
-    h.state.scriptForm.scene = '书房'
-    h.state.scriptForm.composition = '中景'
-    h.state.scriptForm.character_action = '站立'
-    await h.state.saveManualScript()
-    assert.equal(h.saved.length, 0)
+    assert.equal(h.state.activeJobBanner.value?.status, 'suspended')
+    assert.equal(h.state.activeJobBanner.value?.title, 'scripts.write.suspendedBannerTitle')
+
+    h.state.handleDismissBanner()
+    assert.equal(h.state.activeJobBanner.value, null)
+
+    // 4. 人工页本地校验并通过（F28）
+    const manualPage = h.makePage(11, 118, { script_source: 'manual', script_review_status: 'unreviewed' })
+    await h.state.handleApproveManualPage(manualPage)
+    await h.flush()
+    assert.deepEqual(h.approvedManual, [118])
+    assert.ok(h.notifications.some((n) => n.type === 'success' && n.msg === 'scripts.actions.approveManualSuccess'))
+
+    // 5. 409 占用任务错误浮现冲突提示并可一键暂停占用任务
+    const { ApiError } = createSrcLoader().load('api/errors.ts')
+    const conflictError = new ApiError('already active', {
+      code: 'job.already_active',
+      status: 409,
+      payload: {
+        detail: {
+          code: 'job.already_active',
+          params: { active_job_id: 9999, active_job_kind: 'script_writing', active_job_status: 'running' },
+        },
+      },
+    })
+    h.jobList.push(h.makeJob({ id: 9999, status: 'running' }))
+    h.state.handleScriptApiError(conflictError, 'fallback')
+    assert.equal(h.state.blockingJobConflict.value?.jobId, 9999)
+    await h.state.handleSuspendConflictJob()
+    assert.equal(h.suspendedJobs.at(-1), 9999)
+    assert.equal(h.state.blockingJobConflict.value, null)
   } finally {
     h.close()
   }

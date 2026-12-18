@@ -50,6 +50,22 @@ def test_debug_error_payload_redacts_api_key(monkeypatch) -> None:
     assert payload["debug_message"] == "api_key=***"
 
 
+def test_stored_naive_datetime_maps_to_internal_error_with_stack(caplog) -> None:
+    """数据库读出无时区时间属于内部数据异常，不能伪装成 400 请求参数错误。"""
+
+    try:
+        raise ValueError("stored datetime value must include timezone info.")
+    except ValueError as exc:
+        with caplog.at_level(logging.ERROR, logger="backend.i18n.errors"):
+            result = http_exception(exc, "zh")
+
+    assert result.status_code == 500
+    assert result.detail["code"] == "common.internal_error"
+    assert "status=500" in caplog.text
+    assert "code=common.internal_error" in caplog.text
+    assert "Traceback frames:" in caplog.text
+
+
 def test_checkpoint_history_load_does_not_require_llm(tmp_path) -> None:
     """恢复空会话历史不应构造 LLM，也不应要求设置 API Key。"""
     from backend.config import sqlite_url_for_path

@@ -17,26 +17,27 @@ from backend.models.comic import (
     ComicImage,
     ComicPage,
     ComicProject,
+    ComicScript,
     GenerationRun,
     GenerationTask,
     ImageGenerationToolPreset,
     ImageSpec,
     PageShotPlan,
-    ScriptGenerationTask,
-    ScriptScene,
+    ProjectScene,
     ScriptSection,
 )
 from backend.models.enums import (
+    ApprovalStatus,
     ComicPageStatus,
     GenerationRunStatus,
     GenerationTaskKind,
     GenerationTaskStatus,
     ImageGenerationProvider,
     ImagePromptType,
+    ImageSpecSource,
     ResolvedOutputLanguage,
-    ScriptGenerationMode,
-    ScriptGenerationTaskStatus,
-    ScriptSectionStatus,
+    ScriptPlanStatus,
+    ScriptSectionWritingStatus,
     SeedStrategy,
     VisualAssetRole,
 )
@@ -73,55 +74,58 @@ def _seed_two_pages(tmp_path: Path):
     session.add(project)
     session.flush()
 
-    script_task = ScriptGenerationTask(
+    script = ComicScript(
         project_id=project.id,
-        status=ScriptGenerationTaskStatus.SUCCEEDED,
-        mode=ScriptGenerationMode.BATCH,
+        title="雾港第一话",
+        plan_status=ScriptPlanStatus.CONFIRMED,
         total_pages=2,
     )
-    session.add(script_task)
+    session.add(script)
     session.flush()
 
     section = ScriptSection(
-        task_id=script_task.id,
+        script_id=script.id,
         section_no=1,
         page_start=1,
         page_end=2,
         title="第一章",
         description="维修店开端",
-        status=ScriptSectionStatus.COMPLETED,
+        writing_status=ScriptSectionWritingStatus.COMPLETED,
     )
-    scene = ScriptScene(
-        task_id=script_task.id,
+    scene = ProjectScene(
+        project_id=project.id,
         scene_key="harbor",
         name="雾港维修店",
         location_type="室内",
-        time_of_day="清晨",
-        lighting="暖灯",
-        weather="薄雾",
         environment_details="木制工作台与圆窗",
         color_palette="暖橙、灰蓝",
+        status=ApprovalStatus.APPROVED,
     )
     session.add_all([section, scene])
     session.flush()
+    section.scenes.append(scene)
 
     page1 = ComicPage(
         project_id=project.id,
+        script_id=script.id,
         section_id=section.id,
+        planned_scene_id=scene.id,
         scene_id=scene.id,
         page_no=1,
-        summary="第 1 页：林夏俯身检查发出声响的旧机器",
-        character_action="单手扶着外壳，侧耳贴近机箱倾听",
+        visual_description="第 1 页：林夏俯身检查发出声响的旧机器",
+        composition="中近景，侧耳贴近机箱倾听",
         dialogue="这声音是谁留下的？",
         status=ComicPageStatus.SPEC_READY,
     )
     page2 = ComicPage(
         project_id=project.id,
+        script_id=script.id,
         section_id=section.id,
+        planned_scene_id=scene.id,
         scene_id=scene.id,
         page_no=2,
-        summary="第 2 页：林夏举起黄铜齿轮对着圆窗端详",
-        character_action="双手捏住齿轮边缘借着晨光查看刻度",
+        visual_description="第 2 页：林夏举起黄铜齿轮对着圆窗端详",
+        composition="特写，双手捏住齿轮边缘借着晨光查看刻度",
         dialogue="刻度里刻着父亲的缩写。",
         status=ComicPageStatus.SPEC_READY,
     )
@@ -164,7 +168,6 @@ def _seed_two_pages(tmp_path: Path):
             }
         },
         positive_prompt="Lin Xia checks the brass machine.",
-        negative_prompt="",
         required_capabilities=["txt2img"],
         warnings=[],
         source_hash="src-1",
@@ -200,7 +203,6 @@ def _seed_two_pages(tmp_path: Path):
             }
         },
         positive_prompt="Lin Xia inspects the gear by the window.",
-        negative_prompt="",
         required_capabilities=["txt2img"],
         warnings=[],
         source_hash="src-2",
@@ -212,7 +214,7 @@ def _seed_two_pages(tmp_path: Path):
 
     batch = GenerationTask(
         project_id=project.id,
-        script_task_id=script_task.id,
+        script_id=script.id,
         tool_preset_id=preset.id,
         task_kind=GenerationTaskKind.BATCH,
         seed_strategy=SeedStrategy.PER_PAGE,
@@ -282,7 +284,7 @@ def _seed_two_pages(tmp_path: Path):
     return {
         "engine": engine,
         "session": session,
-        "script_task": script_task,
+        "script": script,
         "page1": page1,
         "page2": page2,
         "image1": image1,
@@ -296,7 +298,7 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
     ctx = _seed_two_pages(tmp_path)
     try:
         client = _build_client(ctx["session"])
-        resp = client.get(f"/api/image-generation/script-tasks/{ctx['script_task'].id}/pages")
+        resp = client.get(f"/api/image-generation/scripts/{ctx['script'].id}/pages")
         assert resp.status_code == 200
         raw_text = resp.text
         assert "local_path" not in raw_text
@@ -304,12 +306,15 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
         assert "plan-only.png" not in raw_text
 
         payload = resp.json()
+        assert payload["script_id"] == ctx["script"].id
         assert len(payload["items"]) == 2
         item1, item2 = payload["items"]
 
-        # 第 1 页：优先展示 GenerationRun.resolved_assets 中的实际传图
-        assert item1["script_summary"] == "第 1 页：林夏俯身检查发出声响的旧机器"
-        assert item1["script_character_action"] == "单手扶着外壳，侧耳贴近机箱倾听"
+        # 第 1 页：优先展示 GenerationRun.resolved_assets 中的实际传图，并透出 spec_source
+        assert item1["spec_source"] == ImageSpecSource.COMPILED.value
+        assert item2["spec_source"] == ImageSpecSource.COMPILED.value
+        assert item1["script_visual_description"] == "第 1 页：林夏俯身检查发出声响的旧机器"
+        assert item1["script_composition"] == "中近景，侧耳贴近机箱倾听"
         assert item1["script_dialogue"] == "这声音是谁留下的？"
         assert item1["reference_images"] == [
             {
@@ -329,8 +334,8 @@ def test_list_generation_pages_exposes_script_context_and_prioritizes_resolved_a
         ]
 
         # 第 2 页：尚无 GenerationRun，回退到 spec.spec["reference_plan"]，且跳过无 object_id/object_url 的条目
-        assert item2["script_summary"] == "第 2 页：林夏举起黄铜齿轮对着圆窗端详"
-        assert item2["script_character_action"] == "双手捏住齿轮边缘借着晨光查看刻度"
+        assert item2["script_visual_description"] == "第 2 页：林夏举起黄铜齿轮对着圆窗端详"
+        assert item2["script_composition"] == "特写，双手捏住齿轮边缘借着晨光查看刻度"
         assert item2["script_dialogue"] == "刻度里刻着父亲的缩写。"
         assert item2["reference_images"] == [
             {
@@ -350,7 +355,7 @@ def test_select_image_returns_consistent_readonly_script_and_reference_context(t
     ctx = _seed_two_pages(tmp_path)
     try:
         client = _build_client(ctx["session"])
-        list_resp = client.get(f"/api/image-generation/script-tasks/{ctx['script_task'].id}/pages")
+        list_resp = client.get(f"/api/image-generation/scripts/{ctx['script'].id}/pages")
         assert list_resp.status_code == 200
         listed_page1 = list_resp.json()["items"][0]
 
@@ -364,8 +369,8 @@ def test_select_image_returns_consistent_readonly_script_and_reference_context(t
         assert selected_page1["selected_image_id"] == ctx["image1"].id
         assert selected_page1["spec_stale"] == listed_page1["spec_stale"]
         assert selected_page1["spec_stale"] is True
-        assert selected_page1["script_summary"] == listed_page1["script_summary"]
-        assert selected_page1["script_character_action"] == listed_page1["script_character_action"]
+        assert selected_page1["script_visual_description"] == listed_page1["script_visual_description"]
+        assert selected_page1["script_composition"] == listed_page1["script_composition"]
         assert selected_page1["script_dialogue"] == listed_page1["script_dialogue"]
         assert selected_page1["reference_images"] == listed_page1["reference_images"]
     finally:
@@ -385,7 +390,7 @@ def test_run_with_empty_resolved_assets_does_not_fabricate_planned_references(tm
         session.commit()
 
         client = _build_client(session)
-        resp = client.get(f"/api/image-generation/script-tasks/{ctx['script_task'].id}/pages")
+        resp = client.get(f"/api/image-generation/scripts/{ctx['script'].id}/pages")
         assert resp.status_code == 200
         item1 = resp.json()["items"][0]
         assert item1["reference_images"] == []
@@ -411,7 +416,6 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
             prompt_type=ImagePromptType.TAG,
             spec={},
             positive_prompt="1girl, brass gear, harbor workshop",
-            negative_prompt="",
             required_capabilities=["txt2img"],
             warnings=[],
             source_hash="src-2-tag",
@@ -484,8 +488,8 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
         assert "file://" not in resp.text
         body = resp.json()
         assert body["prompt_type"] == ImagePromptType.TAG.value
-        assert body["script_summary"] == page2.summary
-        assert body["script_character_action"] == page2.character_action
+        assert body["script_visual_description"] == page2.visual_description
+        assert body["script_composition"] == page2.composition
         assert body["script_dialogue"] == page2.dialogue
         assert body["reference_images"] == [
             {
@@ -514,13 +518,15 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
         shot1 = session.query(PageShotPlan).filter(PageShotPlan.page_id == page1.id).one()
         spec_service = ImageSpecService(ImageSpecRepository(session))
         real_hash = spec_service.current_page_context_hashes(
-            ctx["script_task"].id, page_ids=[page1.id]
+            ctx["script"].id, page_ids=[page1.id]
         )[page1.id]
         shot1.context_hash = real_hash
+        shot1.prompt_type = ImagePromptType.HYBRID
         shot1.plan_hash = spec_service._shot_plan_source_hash(
             plan=shot1.plan or {},
             planner_preset=None,
             planner_model=shot1.planner_model,
+            prompt_type=ImagePromptType.HYBRID,
             output_language=ResolvedOutputLanguage.ENGLISH,
         )
         hybrid_spec = ImageSpec(
@@ -544,14 +550,12 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
                 },
             },
             positive_prompt="Hybrid prompt for page 1",
-            negative_prompt="",
             required_capabilities=["txt2img"],
             warnings=[],
             source_hash=spec_service._image_spec_source_hash(
                 context_hash=real_hash,
                 plan_hash=shot1.plan_hash,
                 prompt_type=ImagePromptType.HYBRID,
-                negative_preset=None,
                 output_language=ResolvedOutputLanguage.ENGLISH,
             ),
             spec_hash="spec-hybrid-1",

@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { Lock, WarningFilled } from '@element-plus/icons-vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type {
   SceneConditions,
-  ScriptCharacter,
   ScriptPage,
   ScriptPageReviewAnnotation,
-  ScriptScene,
+  ScriptSectionCharacter,
+  ScriptSectionSceneItem,
 } from '@/api/scripts'
 import ScriptReviewAnnotationBlock from '@/components/scripts/ScriptReviewAnnotationBlock.vue'
 import {
@@ -25,22 +25,16 @@ import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 const props = withDefaults(
   defineProps<{
     visible: boolean
-    mode: 'create' | 'edit'
-    pageNo: number
-    maxPageNo: number
-    disablePageNo?: boolean
-    page?: ScriptPage | null
+    page: ScriptPage | null
     form: ScriptEditorFormState
-    scenes: ScriptScene[]
-    characters: ScriptCharacter[]
+    scenes: ScriptSectionSceneItem[]
+    characters: ScriptSectionCharacter[]
     loadingVisualSettings?: boolean
     canSave: boolean
     saving: boolean
     isReadOnlyLocked?: boolean
   }>(),
   {
-    disablePageNo: false,
-    page: null,
     loadingVisualSettings: false,
     isReadOnlyLocked: false,
   },
@@ -48,7 +42,6 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:visible': [value: boolean]
-  'update:pageNo': [value: number]
   updateField: [field: Exclude<keyof ScriptEditorFormState, 'scene_conditions'>, value: unknown]
   updateCondition: [field: keyof SceneConditions, value: string]
   save: []
@@ -64,18 +57,30 @@ const conditionFields: Array<keyof SceneConditions> = [
 ]
 
 const baselineForm = ref<ScriptEditorFormState>(cloneScriptEditorForm(props.form))
-const baselinePageNo = ref<number>(props.pageNo)
+const attemptedSave = ref(false)
+const touchedFields = reactive({
+  scene_id: false,
+  visual_description: false,
+  composition: false,
+})
+
+const resetValidationUi = () => {
+  attemptedSave.value = false
+  touchedFields.scene_id = false
+  touchedFields.visual_description = false
+  touchedFields.composition = false
+}
 
 const syncBaseline = () => {
   baselineForm.value = cloneScriptEditorForm(props.form)
-  baselinePageNo.value = props.pageNo
+  resetValidationUi()
 }
 
 watch(
-  () => [props.visible, props.mode, props.page?.id ?? null] as const,
+  () => [props.visible, props.page?.id ?? null] as const,
   ([visible], prev) => {
     const wasVisible = prev?.[0] ?? false
-    if (visible && (!wasVisible || prev?.[1] !== props.mode || prev?.[2] !== (props.page?.id ?? null))) {
+    if (visible && (!wasVisible || prev?.[1] !== (props.page?.id ?? null))) {
       syncBaseline()
     }
   },
@@ -83,7 +88,7 @@ watch(
 )
 
 const isDirty = computed(() =>
-  props.visible && isScriptFormDirty(props.form, baselineForm.value, props.pageNo, baselinePageNo.value),
+  props.visible && isScriptFormDirty(props.form, baselineForm.value),
 )
 
 const unsavedGuard = useUnsavedGuard({
@@ -95,7 +100,7 @@ const unsavedGuard = useUnsavedGuard({
 })
 
 const pageAnnotations = computed<ScriptPageReviewAnnotation[]>(() => {
-  if (props.mode !== 'edit' || !props.page || props.page.script_review_status !== 'failed') {
+  if (!props.page || props.page.script_review_status !== 'failed') {
     return []
   }
   return props.page.script_review_annotations ?? []
@@ -108,24 +113,16 @@ const annotationsForField = (field: ScriptEditorFieldKey): ScriptPageReviewAnnot
 
 const showFallbackReviewError = computed(
   () =>
-    props.mode === 'edit' &&
     props.page?.script_review_status === 'failed' &&
     pageAnnotations.value.length === 0 &&
     Boolean(props.page.script_review_error),
 )
 
 const showManualBadge = computed(
-  () => props.mode === 'edit' && props.page?.script_source === 'manual' && Boolean(props.page?.summary),
+  () => props.page?.script_source === 'manual' && Boolean(props.page?.visual_description),
 )
 
-const localPageNo = computed({
-  get: () => props.pageNo,
-  set: (value: number | undefined) => {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      emit('update:pageNo', Math.max(1, Math.min(props.maxPageNo, Math.trunc(value))))
-    }
-  },
-})
+const pageNo = computed(() => props.page?.page_no ?? 1)
 
 const sceneIdModel = computed({
   get: () => props.form.scene_id,
@@ -133,28 +130,13 @@ const sceneIdModel = computed({
 })
 
 const characterIdsModel = computed({
-  get: () => props.form.character_ids,
-  set: (value: number[]) => emit('updateField', 'character_ids', value),
+  get: () => props.form.section_character_ids,
+  set: (value: number[]) => emit('updateField', 'section_character_ids', value),
 })
 
-const summaryModel = computed({
-  get: () => props.form.summary,
-  set: (value: string) => emit('updateField', 'summary', value),
-})
-
-const charactersModel = computed({
-  get: () => props.form.characters,
-  set: (value: string) => emit('updateField', 'characters', value),
-})
-
-const clothingModel = computed({
-  get: () => props.form.clothing,
-  set: (value: string) => emit('updateField', 'clothing', value),
-})
-
-const sceneTextModel = computed({
-  get: () => props.form.scene,
-  set: (value: string) => emit('updateField', 'scene', value),
+const visualDescriptionModel = computed({
+  get: () => props.form.visual_description,
+  set: (value: string) => emit('updateField', 'visual_description', value),
 })
 
 const compositionModel = computed({
@@ -162,9 +144,9 @@ const compositionModel = computed({
   set: (value: string) => emit('updateField', 'composition', value),
 })
 
-const characterActionModel = computed({
-  get: () => props.form.character_action,
-  set: (value: string) => emit('updateField', 'character_action', value),
+const temporaryStateModel = computed({
+  get: () => props.form.temporary_state,
+  set: (value: string) => emit('updateField', 'temporary_state', value),
 })
 
 const dialogueModel = computed({
@@ -194,8 +176,36 @@ const handleBeforeClose = (done: () => void) => {
   })
 }
 
+const sceneError = computed(() =>
+  (attemptedSave.value || touchedFields.scene_id) && props.form.scene_id === null
+    ? t('scripts.bindings.sceneRequired')
+    : '',
+)
+
+const visualDescriptionError = computed(() =>
+  (attemptedSave.value || touchedFields.visual_description) &&
+  !props.form.visual_description.trim()
+    ? t('scripts.editor.visualDescriptionRequired')
+    : '',
+)
+
+const compositionError = computed(() =>
+  (attemptedSave.value || touchedFields.composition) && !props.form.composition.trim()
+    ? t('scripts.editor.compositionRequired')
+    : '',
+)
+
 const handleSave = () => {
-  if (!props.canSave || props.saving || props.isReadOnlyLocked) return
+  if (props.saving || props.isReadOnlyLocked) return
+  attemptedSave.value = true
+  if (
+    !props.canSave ||
+    props.form.scene_id === null ||
+    !props.form.visual_description.trim() ||
+    !props.form.composition.trim()
+  ) {
+    return
+  }
   emit('save')
 }
 
@@ -224,6 +234,10 @@ defineExpose({
   syncBaseline,
   requestClose,
   handleKeydown,
+  handleSave,
+  sceneError,
+  visualDescriptionError,
+  compositionError,
 })
 </script>
 
@@ -241,11 +255,7 @@ defineExpose({
         <div class="script-editor-drawer__title-row">
           <PageFolioBadge :page-no="pageNo" tone="accent" />
           <h2 class="script-editor-drawer__title">
-            {{
-              mode === 'create'
-                ? t('scripts.editor.createTitle')
-                : t('scripts.editor.editTitle', { pageNo })
-            }}
+            {{ t('scripts.editor.editTitle', { pageNo }) }}
           </h2>
           <el-tag
             v-if="showManualBadge"
@@ -275,6 +285,14 @@ defineExpose({
         <span>{{ t('scripts.editor.readOnlyNotice') }}</span>
       </div>
 
+      <div v-if="page?.plan_beat" class="script-editor-drawer__plan-ref">
+        <strong>{{ t('scripts.plan.pageBeatLabel') }}</strong>
+        <span>{{ page.plan_beat }}</span>
+        <span v-if="page.planned_scene_name" class="script-editor-drawer__plan-scene">
+          ({{ page.planned_scene_name }})
+        </span>
+      </div>
+
       <el-form
         label-position="top"
         class="script-editor-drawer__grid"
@@ -292,17 +310,7 @@ defineExpose({
             />
           </div>
 
-          <el-form-item :label="t('scripts.pages.columns.pageNo')">
-            <el-input-number
-              v-model="localPageNo"
-              class="tabular"
-              :min="1"
-              :max="maxPageNo"
-              :disabled="disablePageNo || mode === 'edit' || isReadOnlyLocked"
-            />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.bindings.scene')" required>
+          <el-form-item :label="t('scripts.bindings.scene')" required :error="sceneError">
             <el-select
               v-model="sceneIdModel"
               filterable
@@ -310,6 +318,8 @@ defineExpose({
               :disabled="isReadOnlyLocked"
               :placeholder="t('scripts.bindings.selectScene')"
               class="script-editor-drawer__full"
+              @blur="touchedFields.scene_id = true"
+              @change="touchedFields.scene_id = true"
             >
               <el-option
                 v-for="sceneItem in scenes"
@@ -342,7 +352,7 @@ defineExpose({
               />
             </el-select>
             <ScriptReviewAnnotationBlock
-              :annotations="annotationsForField('character_ids')"
+              :annotations="annotationsForField('section_character_ids')"
               compact
             />
           </el-form-item>
@@ -398,65 +408,47 @@ defineExpose({
             show-icon
           />
 
-          <el-form-item :label="t('scripts.fields.summary')" required>
+          <el-form-item
+            :label="t('scripts.fields.visualDescription')"
+            required
+            :error="visualDescriptionError"
+          >
             <el-input
-              v-model="summaryModel"
+              v-model="visualDescriptionModel"
               type="textarea"
-              :rows="2"
+              :rows="5"
               :disabled="isReadOnlyLocked"
-              :placeholder="t('scripts.editor.summaryPlaceholder')"
+              :placeholder="t('scripts.editor.visualDescriptionPlaceholder')"
+              @blur="touchedFields.visual_description = true"
             />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('summary')" />
+            <ScriptReviewAnnotationBlock :annotations="annotationsForField('visual_description')" />
           </el-form-item>
 
-          <el-form-item :label="t('scripts.fields.characters')" required>
-            <el-input
-              v-model="charactersModel"
-              type="textarea"
-              :rows="3"
-              :disabled="isReadOnlyLocked"
-            />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('characters')" />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.fields.clothing')" required>
-            <el-input
-              v-model="clothingModel"
-              type="textarea"
-              :rows="3"
-              :disabled="isReadOnlyLocked"
-            />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('clothing')" />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.fields.scene')" required>
-            <el-input
-              v-model="sceneTextModel"
-              type="textarea"
-              :rows="3"
-              :disabled="isReadOnlyLocked"
-            />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('scene')" />
-          </el-form-item>
-
-          <el-form-item :label="t('scripts.fields.composition')" required>
+          <el-form-item
+            :label="t('scripts.fields.composition')"
+            required
+            :error="compositionError"
+          >
             <el-input
               v-model="compositionModel"
               type="textarea"
               :rows="3"
               :disabled="isReadOnlyLocked"
+              :placeholder="t('scripts.editor.compositionPlaceholder')"
+              @blur="touchedFields.composition = true"
             />
             <ScriptReviewAnnotationBlock :annotations="annotationsForField('composition')" />
           </el-form-item>
 
-          <el-form-item :label="t('scripts.fields.characterAction')" required>
+          <el-form-item :label="t('scripts.fields.temporaryState')">
             <el-input
-              v-model="characterActionModel"
+              v-model="temporaryStateModel"
               type="textarea"
-              :rows="3"
+              :rows="2"
               :disabled="isReadOnlyLocked"
+              :placeholder="t('scripts.editor.temporaryStatePlaceholder')"
             />
-            <ScriptReviewAnnotationBlock :annotations="annotationsForField('character_action')" />
+            <ScriptReviewAnnotationBlock :annotations="annotationsForField('temporary_state')" />
           </el-form-item>
 
           <el-form-item :label="t('scripts.fields.dialogue')">
@@ -483,7 +475,7 @@ defineExpose({
           <el-button
             type="primary"
             :loading="saving"
-            :disabled="!canSave || saving || isReadOnlyLocked"
+            :disabled="saving || isReadOnlyLocked"
             @click="handleSave"
           >
             {{ t('projects.save') }}
@@ -548,6 +540,24 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.script-editor-drawer__plan-ref {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  font-size: 13px;
+  color: var(--c-ink-primary);
+}
+
+.script-editor-drawer__plan-scene {
+  color: var(--c-ink-muted);
+  font-size: 12px;
 }
 
 .script-editor-drawer__lock-banner {
