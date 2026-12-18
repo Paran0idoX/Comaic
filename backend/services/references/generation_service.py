@@ -184,9 +184,12 @@ class ReferenceGenerationService:
             )
         )
         if source_mode == ReferenceSourceMode.AUTO and sources and (not supports_images or capacity == 0):
-            # 默认脸图只是便捷输入；工具未配置有效图片入口时保留文字生成路径。
+            # 默认身份图只是便捷输入；工具未配置有效图片入口时保留文字生成路径。
             sources = []
             warnings.append("reference.auto.text_only_tool")
+        elif source_mode == ReferenceSourceMode.AUTO and sources and capacity > 0 and len(sources) > capacity:
+            # 自动模式超出工具容量时保留优先序靠前的脸部主参考图，不因多角度辅助图触发超容报错。
+            sources = sources[:capacity]
         elif source_mode == ReferenceSourceMode.AUTO and entity_type == VisualEntityType.CHARACTER and not sources:
             warnings.append("reference.auto.text_only_no_face")
         canvas = None
@@ -564,6 +567,7 @@ class ReferenceGenerationService:
             prompt_type=tool.prompt_type,
             negative_prompt=negative_prompt,
             negative_prompt_preset_id=negative_prompt_preset_id,
+            tool=tool,
         )
         seeds = self._generate_unique_seeds(candidate_count)
         return self.repository.create_task(
@@ -731,6 +735,7 @@ class ReferenceGenerationService:
             prompt_type=tool.prompt_type,
             negative_prompt=negative_prompt,
             negative_prompt_preset_id=negative_prompt_preset_id,
+            tool=tool,
         )
         context["snapshot"]["prompt_language"] = resolved_language.value
         context["snapshot"]["negative_prompt"] = resolved_negative
@@ -751,8 +756,12 @@ class ReferenceGenerationService:
         actual_ids: list[int] = []
         for role in roles:
             sources = context["sources"]
-            if selection.get("source_mode", ReferenceSourceMode.AUTO) == ReferenceSourceMode.AUTO and role == VisualAssetRole.IDENTITY_FACE:
-                sources = []
+            if selection.get("source_mode", ReferenceSourceMode.AUTO) == ReferenceSourceMode.AUTO:
+                if role == VisualAssetRole.IDENTITY_FACE:
+                    sources = []
+                else:
+                    # 自动模式不为目标视角自喂同视角旧图（如重生成侧面图只用正脸图，生成全身/背面时可共用正脸+侧脸）。
+                    sources = [asset for asset in sources if asset.role != role]
             required_feature = (
                 WorkflowCapability.REFERENCE_IMAGE
                 if sources or context["canvas"]
@@ -1585,7 +1594,20 @@ class ReferenceGenerationService:
                 project_id=project_id,
                 character_id=character_id,
             )
-            return [face] if face is not None else []
+            sources = [face] if face is not None else []
+            # 若存在已确认的侧面身份图，生成全身或背面参考图时一并作为多角度辅助输入（不替代脸部主参考）。
+            if any(
+                role in {VisualAssetRole.IDENTITY_FULL_BODY, VisualAssetRole.IDENTITY_BACK}
+                for role in roles
+            ):
+                side = self.repository.get_latest_approved_character_asset_by_role(
+                    project_id=project_id,
+                    character_id=character_id,
+                    role=VisualAssetRole.IDENTITY_SIDE,
+                )
+                if side is not None and side.id not in {item.id for item in sources}:
+                    sources.append(side)
+            return sources
         if not source_asset_ids or len(set(source_asset_ids)) != len(source_asset_ids):
             raise AppError("reference.sources_invalid", status_code=422)
         result = []

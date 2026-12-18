@@ -17,15 +17,15 @@ def supports_reference_size(tool) -> bool:
 
 
 def _default_reference_size(role: VisualAssetRole) -> dict[str, int]:
-    """按参考图用途返回默认像素宽高。"""
+    """按参考图用途返回默认像素宽高，确保全身图脸部与手足保留足够清晰像素。"""
     if role == VisualAssetRole.IDENTITY_FACE:
-        return {"width": 768, "height": 768}
+        return {"width": 1024, "height": 1024}
     if role in {
         VisualAssetRole.IDENTITY_FULL_BODY,
         VisualAssetRole.IDENTITY_SIDE,
         VisualAssetRole.IDENTITY_BACK,
     }:
-        return {"width": 512, "height": 768}
+        return {"width": 896, "height": 1344}
     if role == VisualAssetRole.SCENE_MASTER:
         return {"width": 1024, "height": 1536}
     return {"width": 1024, "height": 1024}

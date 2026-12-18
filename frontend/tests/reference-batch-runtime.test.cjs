@@ -496,7 +496,7 @@ test('逐条重生成只请求目标用途和尺寸，保留同对象其它手�
     await h.state.retryPrompt(row, 'identity_face')
     const last = h.previews.at(-1).request
     assert.deepEqual(last.roles, ['identity_face'])
-    assert.deepEqual(last.sizes, { identity_face: { width: 768, height: 768 } })
+    assert.deepEqual(last.sizes, { identity_face: { width: 1024, height: 1024 } })
     assert.equal(last.outfit_variant_id, 51)
     assert.equal(last.refresh_prompts, true)
     assert.equal(row.request.prompts.identity_full_body, '保留全身编辑')

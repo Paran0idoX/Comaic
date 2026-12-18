@@ -105,7 +105,7 @@ def test_sizes_are_per_role_and_compiled_with_square_face_reference(catalog_fixt
     _face(fixture)
     task = _task(fixture, **_selection(fixture, (VisualAssetRole.IDENTITY_FACE, VisualAssetRole.IDENTITY_FULL_BODY)))
     assert reference_task_response(task).sizes == {
-        "identity_face": {"width": 768, "height": 768}, "identity_full_body": {"width": 512, "height": 768}}
+        "identity_face": {"width": 1024, "height": 1024}, "identity_full_body": {"width": 896, "height": 1344}}
     for run in task.runs:
         spec = deepcopy(run.applied_spec)
         for item in spec["reference_inputs"]["items"]:
@@ -114,7 +114,7 @@ def test_sizes_are_per_role_and_compiled_with_square_face_reference(catalog_fixt
         compiled = WorkflowCompiler().compile(workflow=preset.workflow, spec=spec,
             seed=run.seed, capabilities=parse_capabilities(preset.capabilities),
             bindings=parse_bindings(preset.bindings))
-        expected = (768, 768) if run.role == VisualAssetRole.IDENTITY_FACE else (512, 768)
+        expected = (1024, 1024) if run.role == VisualAssetRole.IDENTITY_FACE else (896, 1344)
         assert (compiled.workflow["8"]["inputs"]["width"], compiled.workflow["8"]["inputs"]["height"]) == expected
         assert compiled.workflow["5"]["inputs"]["latent_image"] == ["8", 0]
         assert len(spec["reference_inputs"]["items"]) == (0 if run.role == VisualAssetRole.IDENTITY_FACE else 1)
@@ -279,7 +279,7 @@ def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypat
         "source_mode": "none", "sizes": {"identity_full_body": {"width": 640, "height": 960}}}
     preview = client.post(f"/api/references/projects/{project_id}/prompt-preview", json=payload)
     assert preview.status_code == 200
-    expected = {"identity_face": {"width": 768, "height": 768}, "identity_full_body": {"width": 640, "height": 960}}
+    expected = {"identity_face": {"width": 1024, "height": 1024}, "identity_full_body": {"width": 640, "height": 960}}
     assert preview.json()["sizes"] == expected
     created = client.post(f"/api/references/projects/{project_id}/generation-tasks",
         json={**payload, "prompts": preview.json()["prompts"], "candidate_count": 1})
@@ -355,16 +355,43 @@ def test_automatic_face_falls_back_for_text_tool_and_freezes_actual_images(catal
     assert task.source_asset_ids == [face.id]
     spec = task.runs[0].applied_spec
     assert spec["reference_inputs"]["items"][0]["asset_id"] == face.id
-    assert spec["reference_inputs"]["items"][0]["label"] == "the image"
+    assert spec["reference_inputs"]["items"][0]["label"] == "<Picture 1>"
     assert spec["reference_inputs"]["items"][0]["object_id"] == face.object_id
     assert spec["reference_inputs"]["items"][0]["object_key"] == face.stored_object.key
     assert spec["reference_inputs"]["items"][0]["owner"]["key"] == "hero"
     assert spec["reference_inputs"]["items"][0]["purpose"] == "identity"
     assert fixture["character"].appearance not in spec["prompt"]["positive"]
-    assert "the image" in spec["prompt"]["positive"]
+    assert "<Picture 1>" in spec["prompt"]["positive"]
     assert "<image1>" not in spec["prompt"]["positive"]
     assert "\n" in spec["prompt"]["positive"]  # 用户正文和 Hybrid 顺序保留换行。
     assert task.runs[0].positive_prompt == spec["prompt"]["positive"]
+
+
+def test_automatic_mode_attaches_both_face_and_side_for_body_views(catalog_fixture):
+    """AUTO 模式生成全身/背面时，自动组合已确认的正脸与侧面图并排除自身视角。"""
+    fixture = catalog_fixture
+    face = _face(fixture)
+    side = fixture["assets"].upload_asset(
+        project_id=fixture["project"].id,
+        entity_type=VisualEntityType.CHARACTER,
+        character_id=fixture["character"].id,
+        role=VisualAssetRole.IDENTITY_SIDE,
+        content=_png_bytes((22, 88, 144)),
+        approve=True,
+    )
+    tool = _image_tool(fixture, capacity=4)
+    task = _task(
+        fixture,
+        **_selection(
+            fixture,
+            (VisualAssetRole.IDENTITY_SIDE, VisualAssetRole.IDENTITY_FULL_BODY, VisualAssetRole.IDENTITY_BACK),
+            tool_preset_id=tool.id,
+        ),
+    )
+    by_role = {run.role: [item["asset_id"] for item in run.applied_spec["reference_inputs"]["items"]] for run in task.runs}
+    assert by_role[VisualAssetRole.IDENTITY_SIDE] == [face.id]
+    assert by_role[VisualAssetRole.IDENTITY_FULL_BODY] == [face.id, side.id]
+    assert by_role[VisualAssetRole.IDENTITY_BACK] == [face.id, side.id]
 
 
 def test_face_role_does_not_implicitly_copy_face_and_none_means_text_only(catalog_fixture):

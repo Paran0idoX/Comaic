@@ -8,7 +8,7 @@
 
 - **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui`、`openai_images_compatible` 与 `gemini_generate_content`，**不得用具体图片模型定义项目级能力**。
 - **统一配置入口**：生图工具（`image_generation_tool_preset`）与全局统一负向词预设（`image_prompt_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具与预设。
-- **Prompt 类型对齐与统一负向词注入**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），漫画出图时只读取页面下同类型且未过期的最新正向 `ImageSpec`；提交生图时统一调用 `resolve_unified_negative_prompt()` 按工具 `prompt_type` 从全局负向词预设解析负向词，并允许请求级 `negative_prompt` 临时覆盖或清空（仅对本次任务生效并冻结进 `input_snapshot`，不修改全局预设）。
+- **Prompt 类型对齐与统一负向词注入**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），漫画出图时只读取页面下同类型且未过期的最新正向 `ImageSpec`；提交生图时统一调用 `resolve_unified_negative_prompt(..., tool=preset)` 按工具 `prompt_type` 从全局负向词预设解析负向词（未绑定 `prompt.negative` 或 `negative_prompt_field_name` 的工具如 CFG=1 工作流在未显式传值时自动跳过默认负向词注入，避免误报 `workflow.condition_unbound`），并允许请求级 `negative_prompt` 临时覆盖或清空（仅对本次任务生效并冻结进 `input_snapshot`，不修改全局预设）。
 - **ComfyUI 约束**：
   - 通过受限 binding 注入 `prompt.positive`（必填）、可选 `prompt.negative`、`render.seed` 与参考图条件；**禁止猜测节点，禁止任意表达式求值**。
   - 底模、LoRA、采样器、调度器保留在 workflow JSON 内，不进入 ImageSpec、项目配置或运行 manifest。
@@ -24,7 +24,8 @@
 ## 2. 参考图传输能力与冻结快照（`input_snapshot`）
 
 - **能力声明（`capabilities.reference_images`）**：
-  - 声明最大参考图容量、Prompt 编号格式（如 `image N` / `Picture N` / `[N]`）、传输方式与画布需求。
+  - 声明最大参考图容量、Prompt 编号格式（`image_N` -> `<imageN>`/单张自然指代、`picture_N` -> `<Picture N>`、`bracket_N` -> `[N]`，由 `reference_prompt_service.format_reference_label()` 严格投影）、传输方式与画布需求。
+  - 参考图 Prompt 协议（`reference_prompt` v5 / `reference_generation` v2）按角色参考用途拆分脸部与全身职责（防止串脸和照搬参考图站姿/棚拍布光），并要求场景参考图严格服从正文时段与布光。
   - ComfyUI 仅通过有序 `reference_slots` 绑定参考图，每槽独立 loader，并显式声明空槽时需断开的消费输入。
 - **传输清单冻结（`reference_inputs`）**：
   - 由按页 `reference_plan` 结合工具容量、对象可读性与绑定校验生成；容量不足时先保各可见对象主图再保辅助图，省略项记录提示。

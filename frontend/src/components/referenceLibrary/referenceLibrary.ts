@@ -95,13 +95,13 @@ export const validReferenceRoles = (
   roles: ReferenceRole[],
 ): ReferenceRole[] => REFERENCE_ROLES[category].filter((role) => roles.includes(role))
 
-/** 人物身体图与场景图使用竖幅；每种用途独立保留手动尺寸。 */
+/** 人物身体图与场景图使用竖幅；每种用途独立保留手动尺寸，确保脸部与手足像素清晰。 */
 export const defaultReferenceSize = (role: string) => {
   if (role === 'identity_face') {
-    return { width: 768, height: 768 }
+    return { width: 1024, height: 1024 }
   }
   if (['identity_full_body', 'identity_side', 'identity_back'].includes(role)) {
-    return { width: 512, height: 768 }
+    return { width: 896, height: 1344 }
   }
   if (role === 'scene_master') {
     return { width: 1024, height: 1536 }

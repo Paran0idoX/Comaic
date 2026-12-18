@@ -18,6 +18,7 @@ from backend.services.image_spec_service import ImageSpecService
 from backend.services.negative_prompt_resolver import (
     render_negative_preset_for_prompt_type,
     resolve_unified_negative_prompt,
+    supports_negative_prompt,
 )
 from backend.tests.test_reference_generation_service import reference_fixture  # noqa: F401
 from backend.tests.test_reference_image_service import _selection, catalog_fixture  # noqa: F401
@@ -146,6 +147,15 @@ def test_resolve_unified_negative_prompt_supports_preset_override_and_clear(cata
 def test_reference_task_injects_unified_negative_prompt_and_supports_per_run_override(catalog_fixture):
     f = catalog_fixture
     session = f["session"]
+    # 为默认 ComfyUI 测试工具绑定 prompt.negative，模拟支持负向词的工作流
+    f["tool"].bindings = {
+        "schema_version": 1,
+        "bindings": [
+            {"source": "prompt.positive", "node_id": "1", "input_name": "text"},
+            {"source": "prompt.negative", "node_id": "1", "input_name": "negative"},
+        ],
+    }
+    f["tool"].workflow = {"1": {"inputs": {"text": "placeholder", "negative": ""}}}
     preset = ImagePromptPreset(
         name="Global Neg",
         kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
@@ -190,6 +200,41 @@ def test_reference_task_injects_unified_negative_prompt_and_supports_per_run_ove
     )
     assert empty_task.runs[0].negative_prompt == ""
     assert empty_task.runs[0].applied_spec["prompt"]["negative"] == ""
+
+
+def test_tool_without_negative_binding_skips_auto_default_negative_prompt(catalog_fixture):
+    """未绑定 prompt.negative / negative_prompt_field_name 的工具（如 CFG=1 工作流）不自动注入全局默认负向词。"""
+    f = catalog_fixture
+    session = f["session"]
+    preset = ImagePromptPreset(
+        name="Global Neg",
+        kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
+        content="bad anatomy",
+        tag_content="bad anatomy",
+        natural_language_content="Avoid bad anatomy.",
+        is_default=True,
+    )
+    session.add(preset)
+    session.commit()
+
+    assert supports_negative_prompt(f["tool"]) is False
+    assert supports_negative_prompt(f["openai_tool"]) is False
+
+    # 未显式传负向词时返回空串，避免无意义降级警告
+    preset_id, neg_text = resolve_unified_negative_prompt(
+        session, prompt_type=ImagePromptType.NATURAL_LANGUAGE, tool=f["tool"]
+    )
+    assert preset_id is None
+    assert neg_text == ""
+
+    # 显式覆盖时仍保留调用方传入值
+    _, explicit_text = resolve_unified_negative_prompt(
+        session,
+        prompt_type=ImagePromptType.NATURAL_LANGUAGE,
+        negative_prompt="explicit override",
+        tool=f["tool"],
+    )
+    assert explicit_text == "explicit override"
 
 
 def test_ensure_default_presets_seeds_chinese_default_and_english_negative_presets(catalog_fixture):

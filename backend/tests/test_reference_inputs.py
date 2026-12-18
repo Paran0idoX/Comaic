@@ -275,12 +275,16 @@ def test_reference_identity_instructions_preserve_original_positive_prompt(tmp_p
     prepared = prepare_renderer_spec(spec, _preset(capacity=2))
     prompt = prepared["prompt"]["positive"]
     assert prompt.endswith("\n" + original_positive)
-    assert "Keep Alice's identity consistent with <image1>." in prompt
+    assert "Keep Alice's identity consistent with <image1>, following the prompt for pose, gaze, and lighting." in prompt
     assert "Use prop references" not in prompt
     assert "<image1>" in prompt and "<image2>" in prompt and "<image3>" not in prompt
     assert "<image1>: Alice" in prompt and "<image2>: Room" in prompt
     assert "UNIQUE_IDENTITY_DESCRIPTION" in prepared["subjects"][0]["identity"]["appearance"]
-    assert prepared["reference_inputs"]["prompt_protocol"] == {"name": "qwen_image_2_1", "version": 4}
+    assert prepared["reference_inputs"]["prompt_protocol"] == {
+        "name": "reference_prompt",
+        "version": 5,
+        "label_format": "image_N",
+    }
     assert "reference_instruction" not in spec["subjects"][0]["identity"]
 
 
@@ -348,5 +352,51 @@ def test_chinese_reference_prompt_is_concise_and_conditional(tmp_path):
     assert "归属标识" not in prompt
     assert "同名参考图属于同一主体" not in prompt
     assert "物品参考图" not in prompt
-    assert "苏晚的外貌参考<image1>。" in prompt
+    assert "苏晚的五官与外貌身份严格以<image1>为准" in prompt
+    assert "忽略参考图原有衣着与棚拍背景" in prompt
     assert prompt.endswith("\n中景，苏晚站在客厅窗边看向桌面。")
+
+
+@pytest.mark.parametrize(
+    "label_format,expected_single,expected_multi",
+    [
+        ("picture_N", "<Picture 1>", ["<Picture 1>", "<Picture 2>"]),
+        ("bracket_N", "[1]", ["[1]", "[2]"]),
+        ("image_N", "该参考图", ["<image1>", "<image2>"]),
+    ],
+)
+def test_label_format_and_face_body_split_instructions(
+    tmp_path, label_format, expected_single, expected_multi
+):
+    """按工具声明的 label_format 投影编号，且同角色同时有脸部与全身参考图时拆分职责。"""
+    preset = _preset(capacity=4)
+    preset.capabilities = deepcopy(preset.capabilities)
+    preset.capabilities["reference_images"]["label_format"] = label_format
+
+    # 单张图测试
+    single_spec = _spec(tmp_path, count=1)
+    single_spec["prompt_language"] = "zh"
+    single_spec["prompt"]["positive"] = "近景，苏晚微微侧头看向窗外。"
+    single_spec["subjects"] = [{"character_key": "alice", "name": "苏晚", "shot": {"reference_view": "front"}}]
+    single_spec["reference_plan"]["items"][0]["owner"]["name"] = "苏晚"
+    single_spec["reference_plan"]["items"][0]["role"] = "identity_face"
+    prepared_single = prepare_renderer_spec(single_spec, preset)
+    assert prepared_single["reference_inputs"]["items"][0]["label"] == expected_single
+    assert expected_single in prepared_single["prompt"]["positive"]
+    assert prepared_single["reference_inputs"]["prompt_protocol"]["label_format"] == label_format
+
+    # 同角色脸部 + 全身参考图拆分职责测试
+    multi_spec = _spec(tmp_path, count=2)
+    multi_spec["prompt_language"] = "zh"
+    multi_spec["prompt"]["positive"] = "中景，苏晚站在雨夜画廊中。"
+    multi_spec["subjects"] = [{"character_key": "alice", "name": "苏晚", "shot": {"reference_view": "front"}}]
+    multi_spec["reference_plan"]["items"][0]["owner"]["name"] = "苏晚"
+    multi_spec["reference_plan"]["items"][0]["role"] = "identity_full_body"
+    multi_spec["reference_plan"]["items"][1]["owner"]["name"] = "苏晚"
+    multi_spec["reference_plan"]["items"][1]["role"] = "identity_face"
+    prepared_multi = prepare_renderer_spec(multi_spec, preset)
+    labels = [item["label"] for item in prepared_multi["reference_inputs"]["items"]]
+    assert labels == expected_multi
+    positive = prepared_multi["prompt"]["positive"]
+    assert f"五官、年龄感与发际线严格以{expected_multi[1]}为准" in positive
+    assert f"体型比例与穿着结构参考{expected_multi[0]}" in positive

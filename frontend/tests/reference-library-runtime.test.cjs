@@ -575,19 +575,19 @@ test('脸部和全身各自默认尺寸，修改尺寸在切换用途后保留�
     await h.flush()
     h.state.openGenerator('identity_full_body')
     await h.flush()
-    assert.deepEqual({ ...h.state.generateForm.sizes.identity_full_body }, { width: 512, height: 768 })
+    assert.deepEqual({ ...h.state.generateForm.sizes.identity_full_body }, { width: 896, height: 1344 })
     h.state.generateForm.sizes.identity_full_body = { width: 640, height: 960 }
     h.state.generateForm.roles = ['identity_face', 'identity_full_body']
     h.state.rolesChanged()
     await h.flush()
     assert.deepEqual(h.state.requestPayload().sizes, {
-      identity_face: { width: 768, height: 768 },
+      identity_face: { width: 1024, height: 1024 },
       identity_full_body: { width: 640, height: 960 },
     })
     h.state.generateForm.roles = ['identity_face']
     h.state.rolesChanged()
     await h.flush()
-    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 768, height: 768 } })
+    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 1024, height: 1024 } })
     h.state.generateForm.roles = ['identity_face', 'identity_full_body']
     h.state.rolesChanged()
     await h.flush()
@@ -595,7 +595,7 @@ test('脸部和全身各自默认尺寸，修改尺寸在切换用途后保留�
     assert.deepEqual(h.calls.created[0].payload.sizes.identity_full_body, { width: 640, height: 960 })
     h.state.openGenerator('identity_face')
     await h.flush()
-    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 768, height: 768 } })
+    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 1024, height: 1024 } })
   } finally {
     h.close()
   }

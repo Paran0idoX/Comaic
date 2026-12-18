@@ -5,11 +5,25 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from backend.i18n.errors import AppError
-from backend.models.comic import ImagePromptPreset
-from backend.models.enums import ImagePromptPresetKind, ImagePromptType
+from backend.models.comic import ImageGenerationToolPreset, ImagePromptPreset
+from backend.models.enums import ImageGenerationProvider, ImagePromptPresetKind, ImagePromptType
 from backend.repositories.image_spec_repository import ImageSpecRepository
+from backend.services.workflow_compiler import parse_bindings
 
 MAX_NEGATIVE_PROMPT_LENGTH = 8000
+
+
+def supports_negative_prompt(tool: ImageGenerationToolPreset | None) -> bool:
+    """判断生图工具是否声明了负向词消费入口（CFG=1 工作流或无负向字段的外部 API 返回 False）。"""
+
+    if tool is None:
+        return True
+    if tool.provider == ImageGenerationProvider.COMFYUI:
+        return any(
+            binding.source == "prompt.negative"
+            for binding in parse_bindings(tool.bindings).bindings
+        )
+    return bool((tool.negative_prompt_field_name or "").strip())
 
 
 def render_negative_preset_for_prompt_type(
@@ -37,12 +51,15 @@ def resolve_unified_negative_prompt(
     prompt_type: ImagePromptType,
     negative_prompt: str | None = None,
     negative_prompt_preset_id: int | None = None,
+    tool: ImageGenerationToolPreset | None = None,
 ) -> tuple[int | None, str]:
     """解析本次生图使用的负向词。
 
     - negative_prompt 不为 None（含空字符串 ""）：直接采用本次提交的覆盖文本（清空即本次不发负向词），
       仅作用于本次任务，不改写全局预设。
-    - negative_prompt 为 None：按 negative_prompt_preset_id 或全局默认 ImagePromptPreset(kind=NEGATIVE_PROMPT)
+    - negative_prompt 为 None 且工具不消费负向词（未绑定 prompt.negative / negative_prompt_field_name）
+      且未显式指定预设：返回空串，避免给 CFG=1 等工具制造误导性降级警告。
+    - 其余情况：按 negative_prompt_preset_id 或全局默认 ImagePromptPreset(kind=NEGATIVE_PROMPT)
       与当前工具的 prompt_type 解析。
     """
 
@@ -64,6 +81,9 @@ def resolve_unified_negative_prompt(
                 debug_message="negative_prompt exceeds maximum length",
             )
         return (preset.id if preset is not None else None), cleaned
+
+    if preset is None and tool is not None and not supports_negative_prompt(tool):
+        return None, ""
 
     if preset is None:
         preset = repo.get_default_prompt_preset(ImagePromptPresetKind.NEGATIVE_PROMPT)

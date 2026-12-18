@@ -680,6 +680,7 @@ def test_reference_prompt_cache_isolates_zh_and_en_and_applies_bilingual_protoco
         apply_reference_prompt(spec_zh, deepcopy(items))
         assert "仅使用以下实际提供的输入图片" in spec_zh["prompt"]["positive"]
         assert "该参考图" in spec_zh["prompt"]["positive"]
+        assert "归属" not in spec_zh["prompt"]["positive"]
         assert "the image" not in spec_zh["prompt"]["positive"]
 
         spec_en = {
@@ -689,9 +690,10 @@ def test_reference_prompt_cache_isolates_zh_and_en_and_applies_bilingual_protoco
             "prompt": {"positive": "English reference body", "negative": ""},
         }
         apply_reference_prompt(spec_en, deepcopy(items))
-        assert "Use only the actually supplied images listed below to generate the requested single reference image." in spec_en["prompt"]["positive"]
+        assert "Use only the actually supplied images listed below to generate the requested single reference image:" in spec_en["prompt"]["positive"]
         assert "the image" in spec_en["prompt"]["positive"]
-        assert "rear head shape" in spec_en["prompt"]["positive"]
+        assert "rear head silhouette" in spec_en["prompt"]["positive"]
+        assert "owner character:" not in spec_en["prompt"]["positive"]
     finally:
         session.close()
 
