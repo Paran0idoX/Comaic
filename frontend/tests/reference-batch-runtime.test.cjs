@@ -26,7 +26,7 @@ const harness = (overrides = {}) => {
     scenes: [{ id: 21, project_id: 1, name: '车站', location_type: '', environment_details: '站台', color_palette: '', landmarks: [], spatial_relations: {}, camera_presets: [], negative_constraints: '', status: 'approved' }],
     propsList: [{ id: 22, project_id: 1, name: '怀表', description: '黄铜', negative_constraints: '', status: 'approved' }],
     catalog: Object.entries(roles).map(([entity_type, list]) => ({ entity_type, roles: list.map(role => ({ role, label_key: role })) })),
-    tools: [{ id: 1, name: '工具', provider: 'openai_images_compatible', is_default: true, capabilities: { features: ['txt2img'] } }],
+    tools: [{ id: 1, name: '工具', provider: 'openai_images_compatible', is_default: true, negative_prompt_field_name: 'negative_prompt', capabilities: { features: ['txt2img'] } }],
     outfits: [{ id: 51, character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'], status: 'approved' }, { id: 52, character_id: 11, name: '旅行装', version: 1, accessories: ['胸针'], status: 'draft' }],
     currentCharacters: [{ character_id: 11, outfit_variant_id: 51 }],
     assets: [{ id: 81, project_id: 1, status: 'approved', entity_type: 'scene', character_id: null, scene_id: 21, prop_id: null, role: 'scene_master', object_id: 81, object_url: '/api/objects/81/content' }],
@@ -169,6 +169,7 @@ const harness = (overrides = {}) => {
     '@/api/jobs': jobsApiHelpers,
     '@/runs/referencePromptBatch': promptBatchRun,
     '@/utils/workspaceActivity': activityUtils,
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (item) => activities.push(item) }) },
     '@/stores/jobs': {
       useJobsStore: () => ({

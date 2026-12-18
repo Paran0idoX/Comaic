@@ -41,6 +41,7 @@ import {
 } from '@/runs/referencePromptBatch'
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
+import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
 
@@ -311,6 +312,10 @@ const currentInput = computed(() =>
 const draftChanged = computed(() => currentInput.value !== submittedInput.value)
 const selectionLocked = computed(
   () => preparing.value || submitting.value || rows.value.some((row) => row.running),
+)
+
+const selectedToolSupportsNegative = computed(() =>
+  toolSupportsNegativePrompt(selectedTool.value),
 )
 
 const syncBatchNegativePrompt = (force = false) => {
@@ -1055,10 +1060,17 @@ const submit = async () => {
       negative_prompt: string
       negative_prompt_preset_id: number | null
     }
-    const submissions = await createReferenceBatch(props.projectId, parsed.items, form.outputLanguage, {
-      negative_prompt: parsed.negative_prompt,
-      negative_prompt_preset_id: parsed.negative_prompt_preset_id,
-    })
+    const submissions = await createReferenceBatch(
+      props.projectId,
+      parsed.items,
+      form.outputLanguage,
+      selectedToolSupportsNegative.value
+        ? {
+            negative_prompt: parsed.negative_prompt,
+            negative_prompt_preset_id: parsed.negative_prompt_preset_id,
+          }
+        : undefined,
+    )
     const jobs = submissions.map((entry) => entry.job)
     const tasks = submissions.map((entry) => entry.task)
     jobsStore.upsertJobs(jobs)
@@ -1435,6 +1447,7 @@ onBeforeUnmount(() => cleanupSubscription())
         <div class="batch-negative-panel__header">
           <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
           <RouterLink
+            v-if="selectedToolSupportsNegative"
             :to="settingsNegativePresetsLocation"
             target="_blank"
             rel="noopener noreferrer"
@@ -1443,34 +1456,39 @@ onBeforeUnmount(() => cleanupSubscription())
             {{ t('negativePresets.manageLink') }}
           </RouterLink>
         </div>
-        <el-select
-          v-if="negativePresetsList.length > 0"
-          v-model="form.negativePresetId"
-          size="small"
-          clearable
-          :value-on-clear="null"
-          :disabled="submitting"
-          :aria-label="t('negativePresets.selectPresetPlaceholder')"
-          :placeholder="t('negativePresets.selectPresetPlaceholder')"
-          @change="handleBatchNegativePresetChange"
-        >
-          <el-option
-            v-for="preset in negativePresetsList"
-            :key="preset.id"
-            :value="preset.id"
-            :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+        <p v-if="!selectedToolSupportsNegative" class="batch-help">
+          {{ t('imageGeneration.negativePrompt.unsupportedHint') }}
+        </p>
+        <template v-else>
+          <el-select
+            v-if="negativePresetsList.length > 0"
+            v-model="form.negativePresetId"
+            size="small"
+            clearable
+            :value-on-clear="null"
+            :disabled="submitting"
+            :aria-label="t('negativePresets.selectPresetPlaceholder')"
+            :placeholder="t('negativePresets.selectPresetPlaceholder')"
+            @change="handleBatchNegativePresetChange"
+          >
+            <el-option
+              v-for="preset in negativePresetsList"
+              :key="preset.id"
+              :value="preset.id"
+              :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+            />
+          </el-select>
+          <el-input
+            v-model="form.negativePrompt"
+            type="textarea"
+            :rows="2"
+            :disabled="submitting"
+            :aria-label="t('negativePresets.runNegativeLabel')"
+            :placeholder="t('negativePresets.runNegativePlaceholder')"
+            @input="negativePromptEdited = true"
           />
-        </el-select>
-        <el-input
-          v-model="form.negativePrompt"
-          type="textarea"
-          :rows="2"
-          :disabled="submitting"
-          :aria-label="t('negativePresets.runNegativeLabel')"
-          :placeholder="t('negativePresets.runNegativePlaceholder')"
-          @input="negativePromptEdited = true"
-        />
-        <p class="batch-help">{{ t('negativePresets.runNegativeHint') }}</p>
+          <p class="batch-help">{{ t('negativePresets.runNegativeHint') }}</p>
+        </template>
       </div>
       <el-collapse>
         <el-collapse-item

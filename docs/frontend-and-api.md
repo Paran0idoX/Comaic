@@ -14,7 +14,7 @@ frontend/src/
 ├── router/       # index.ts 路由定义（/outline /scripts /visual-settings /image-specs /image-generation /settings）
 ├── runs/         # 后台 Job 事件流的纯函数 reducer（types.ts、characterExtraction.ts、scriptPlanning.ts、scriptWriting.ts、referenceGeneration.ts、referencePromptBatch.ts、consistencyEvaluation.ts、imageSpecCompile.ts、imageGeneration.ts）
 ├── stores/       # Pinia 全局状态（projectContext.ts 当前项目与按项目记忆的 script_id、appSettings.ts 全局运行设置缓存、jobs.ts 后台 Job 注册表、activityCenter.ts 派生任务中心）
-├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动路由与唯一状态归一化入口
+├── utils/        # datetime.ts 时区格式化、workspaceActivity.ts 活动路由与状态归一化、comfyWorkflowParser.ts 通用 ComfyUI 图解析与工具能力辅助
 └── views/        # 6 大工作台视图（Outline / Script / VisualSettings / ImageSpec / ImageGeneration / Settings）
 ```
 
@@ -31,7 +31,8 @@ frontend/src/
 - **设计体系与三层样式（[`DESIGN.md`](../DESIGN.md)）**：
   - `frontend/src/main.ts` 按序加载 `tokens.css` → `element-overrides.css` → `surfaces.css`（已移除 `global.css` 与历史 `--color-*` 别名），采用浅色冷蓝灰侧栏（`#EEF2F8`）、纯纸面边框、最多 3 处渐变预算、`clip-path` 整轨定锚渐变进度条（`JobProgressBar.vue`）、`tabular-nums` 等宽数字、4 档响应式断点（`wide >=1440`、`desktop 1024-1439`、`tablet 768-1023`、`mobile <768`），并禁用系统 Emoji 与普通计数场景的红色 `el-badge`。
 - **外壳与共享业务组件**：
-  - `TopBar.vue` 仅保留页面唯一 `<h1>`、纯净项目切换（新建/重命名/删除收拢至独立 `ProjectManagerDialog.vue`；在 `/settings` 隐藏项目下拉并显示全局作用域胶囊）、后台任务聚合胶囊（点击打开 `JobActivityDrawer.vue`，无 5 秒定时轮询）和语言切换；`SettingsView.vue` 采用吸顶水平 5 项分段导航（`api` / `image-tools` / `prompts` / `review-rules` / `evaluation`，其中 `image-tools` 页同时挂载 `NegativePromptPresetManager.vue` 管理全局负向词预设，支持 `#negative-presets` / `section=negative-presets` 自动切换滚动与高亮）、卡片独立保存配合 `useUnsavedGuard` 切页拦截；`AppShell.vue` 同步 `<html lang>` 并移除 `<KeepAlive>`；`projectContext.ts` 按 `projectId` 记住最近操作的 `script_id`，切页自动继承并在深链目标失效时清理残留缓存。
+  - `TopBar.vue` 仅保留页面唯一 `<h1>`、纯净项目切换（新建/重命名/删除收拢至独立 `ProjectManagerDialog.vue`；在 `/settings` 隐藏项目下拉并显示全局作用域胶囊）、后台任务聚合胶囊（点击打开 `JobActivityDrawer.vue`，无 5 秒定时轮询）和语言切换；`SettingsView.vue` 采用吸顶水平 5 项分段导航（`api` / `image-tools` / `prompts` / `review-rules` / `evaluation`，其中 `image-tools` 页同时挂载 `NegativePromptPresetManager.vue` 管理全局负向词预设，支持 `#negative-presets` / `section=negative-presets` 自动切换滚动与高亮；`ImageToolManager.vue` 通过 `comfyWorkflowParser.ts` 自动从 ComfyUI 工作流图结构推导正向/负向/ZeroOut、种子、宽高及 `LoadImage` 参考图槽位并支持调用 `POST /api/image-generation/tools/check-comfyui` 预检节点；`SystemPromptManager.vue` / `SystemPromptEditor.vue` 支持已自定义计数筛选与行级默认模板 Diff 对比）、卡片独立保存配合 `useUnsavedGuard` 切页拦截；`AppShell.vue` 同步 `<html lang>` 并移除 `<KeepAlive>`；`projectContext.ts` 按 `projectId` 记住最近操作的 `script_id`，切页自动继承并在深链目标失效时清理残留缓存。
+  - 漫画出图工作台（`ImageGenerationWorkspaceView.vue`）与参考图生成弹窗（`ReferenceLibrary.vue`、`ReferenceBatchGenerator.vue`）通过 `toolSupportsNegativePrompt()` 按所选工具能力动态决定是否展示与提交负向词；出图参数栏提供常用画幅预设与宽高互换按钮；`ImageSpecEditorDrawer.vue` 按默认工具 `label_format` 预览每张参考图编号标签（如 `<Picture 1>` / `<image1>` / `[1]`）。
   - 各工作台统一复用 `WorkspaceContextBar.vue`（单行上下文与下一工序交接）、`StageStatusStrip.vue`（40px 单行状态条，替代已移除的 `WorkflowReadiness.vue`，全部就绪自动收折）、`JobInlineBanner.vue`、`OutputLanguageSelect.vue`（全站统一的运行前 AI 输出语言选择器，接入 `stores/appSettings.ts` 实时显示全局默认与界面语言，支持 `inheritedLanguage` 显式展示剧本上次冻结语言）、`PageFolioBadge.vue`、`UnifiedQuickPicker.vue`（暗室选图，统一承接 `ComicQuickPicker.vue` 与 `ReferenceQuickPicker.vue`）、`ComicStripPreviewModal.vue`（整本终稿暗室连看）、`EmptyGuidance.vue`（缺项目/大纲/LLM/生图工具前置引导，跳转 `/settings` 时带 `return_to` 供 `ReturnToWorkspaceBar.vue` 返回）及 `useUnsavedGuard.ts`（统一路由离开与关闭拦截）。
 - **无组件级 `KeepAlive`**：[`frontend/src/components/layout/AppShell.vue`](../frontend/src/components/layout/AppShell.vue) 不再缓存 `ScriptWorkspaceView` 实例；长任务状态与重放全部由后端 `background_job` / `job_event` 与前端 `stores/jobs` 接管。
 - **富文本安全渲染**：大纲、脚本等 LLM 输出按 Markdown 展示时使用 `markdown-it` 等成熟库，默认关闭原始 HTML 解析（`html: false`），禁止将模型输出当可执行 HTML 渲染。

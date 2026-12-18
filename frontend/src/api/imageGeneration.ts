@@ -185,6 +185,23 @@ export type GenerationTaskJobResponse = {
   task: GenerationTask
 }
 
+export type ComfyUICheckResponse = {
+  reachable: boolean
+  base_url: string
+  checked_node_types: number
+  missing_node_types: string[]
+  error: string | null
+}
+
+export const checkComfyUITool = (payload: {
+  comfy_base_url?: string | null
+  workflow_json?: string | null
+}): Promise<ComfyUICheckResponse> =>
+  request<ComfyUICheckResponse>('/api/image-generation/tools/check-comfyui', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
 export const listImageGenerationTools = async (): Promise<ImageGenerationTool[]> => {
   const result = await request<{ items: ImageGenerationTool[] }>('/api/image-generation/tools')
   return result.items

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Delete, EditPen, Plus, Search, Upload } from '@element-plus/icons-vue'
+import { Connection, Delete, EditPen, Plus, Search, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { InputInstance, UploadFile } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -7,10 +7,12 @@ import { useI18n } from 'vue-i18n'
 
 import { apiErrorMessage } from '@/api/errors'
 import {
+  checkComfyUITool,
   createImageGenerationTool,
   deleteImageGenerationTool,
   listImageGenerationTools,
   updateImageGenerationTool,
+  type ComfyUICheckResponse,
   type ImageGenerationTool,
 } from '@/api/imageGeneration'
 import {
@@ -23,6 +25,7 @@ import {
 } from '@/components/settings/settingsUi'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import ReferenceToolConfiguration from '@/components/workspace/ReferenceToolConfiguration.vue'
+import { parseComfyWorkflowGraph, type ComfyWorkflowNode } from '@/utils/comfyWorkflowParser'
 
 // 设置页集中维护工具；参考图和漫画工作台只读取并选择已有配置。
 const emit = defineEmits<{
@@ -44,28 +47,13 @@ const loadWorkflows = async () => {
   workflows.value = await listImageGenerationTools()
 }
 
-type WorkflowNode = {
-  class_type?: unknown
-  inputs?: Record<string, unknown>
-}
-
-type PromptNodeCandidate = {
-  nodeId: string
-  inputName: string
-  text: string
-}
-
-type SeedNodeCandidate = {
-  nodeId: string
-  inputName: string
-  classType: string
-}
-
 const workflowDialogVisible = ref(false)
 const workflowDialogMode = ref<'create' | 'edit'>('create')
 const activeDialogTab = ref<ImageToolDialogTab>('basic')
 const workflowAdvancedSections = ref<string[]>([])
 const savingWorkflow = ref(false)
+const checkingComfyui = ref(false)
+const comfyCheckResult = ref<ComfyUICheckResponse | null>(null)
 const editingWorkflowId = ref<number | null>(null)
 const bindingsJsonEdited = ref(false)
 const initialDialogSnapshot = ref('')
@@ -129,6 +117,10 @@ const workflowForm = reactive({
   negativeInputName: '',
   seedNodeId: '',
   seedInputName: '',
+  widthNodeId: '',
+  widthInputName: '',
+  heightNodeId: '',
+  heightInputName: '',
   api_base_url: '',
   endpoint_path: '/images/generations',
   api_key: '',
@@ -212,6 +204,11 @@ const resetWorkflowForm = () => {
   workflowForm.negativeInputName = ''
   workflowForm.seedNodeId = ''
   workflowForm.seedInputName = ''
+  workflowForm.widthNodeId = ''
+  workflowForm.widthInputName = ''
+  workflowForm.heightNodeId = ''
+  workflowForm.heightInputName = ''
+  comfyCheckResult.value = null
   workflowForm.api_base_url = ''
   workflowForm.endpoint_path = '/images/generations'
   workflowForm.api_key = ''
@@ -233,127 +230,138 @@ const parseWorkflowJson = (content: string) => {
     if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
       throw new Error('Workflow JSON must be an object.')
     }
-    return parsed as Record<string, WorkflowNode>
+    return parsed as Record<string, ComfyWorkflowNode>
   } catch {
     ElMessage.error(t('imageGeneration.errors.workflowJsonInvalid'))
     return null
   }
 }
 
-const isTextEncodeNode = (node: WorkflowNode) => {
-  const classType = String(node.class_type ?? '')
-  const inputs = node.inputs
-  return (
-    inputs !== undefined &&
-    typeof inputs.text === 'string' &&
-    (classType === 'CLIPTextEncode' || classType.includes('TextEncode'))
-  )
-}
+/** 通用图结构解析：一次同步正向/负向（含 ZeroOut）、种子、宽高与 LoadImage 参考图槽位。 */
+const applyWorkflowCandidates = (workflow: Record<string, ComfyWorkflowNode>) => {
+  const parsed = parseComfyWorkflowGraph(workflow)
+  const summaryParts: string[] = []
 
-const looksLikeNegativePrompt = (text: string) => {
-  const normalized = text.toLowerCase()
-  return ['negative', 'low quality', 'bad anatomy', 'blurry', 'watermark', 'worst quality'].some(
-    (keyword) => normalized.includes(keyword),
-  )
-}
-
-const findPositivePromptCandidate = (workflow: Record<string, WorkflowNode>) => {
-  const candidates: PromptNodeCandidate[] = Object.entries(workflow)
-    .filter(([, node]) => isTextEncodeNode(node))
-    .map(([nodeId, node]) => ({
-      nodeId,
-      inputName: 'text',
-      text: String(node.inputs?.text ?? ''),
-    }))
-
-  if (candidates.length === 0) {
-    return { candidate: null, multiple: false }
-  }
-
-  const positiveCandidates = candidates.filter(
-    (candidate) => !looksLikeNegativePrompt(candidate.text),
-  )
-  const candidate = positiveCandidates[0] ?? candidates[0] ?? null
-  return {
-    candidate,
-    multiple: candidates.length > 1,
-  }
-}
-
-const isSeedNode = (node: WorkflowNode) => {
-  const classType = String(node.class_type ?? '')
-  const inputs = node.inputs
-  return (
-    inputs !== undefined &&
-    ('seed' in inputs || 'noise_seed' in inputs) &&
-    (classType === 'KSampler' || classType === 'KSamplerAdvanced' || classType.includes('Sampler'))
-  )
-}
-
-const findSeedCandidate = (workflow: Record<string, WorkflowNode>) => {
-  const candidates: SeedNodeCandidate[] = Object.entries(workflow)
-    .filter(([, node]) => isSeedNode(node))
-    .map(([nodeId, node]) => ({
-      nodeId,
-      inputName:
-        String(node.class_type ?? '') === 'KSamplerAdvanced' && 'noise_seed' in (node.inputs ?? {})
-          ? 'noise_seed'
-          : 'seed' in (node.inputs ?? {})
-            ? 'seed'
-            : 'noise_seed',
-      classType: String(node.class_type ?? ''),
-    }))
-
-  if (candidates.length === 0) {
-    return { candidate: null, multiple: false }
-  }
-
-  const candidate =
-    candidates.find((item) => item.classType === 'KSampler') ??
-    candidates.find((item) => item.classType === 'KSamplerAdvanced') ??
-    candidates[0] ??
-    null
-  return {
-    candidate,
-    multiple: candidates.length > 1,
-  }
-}
-
-const applyPositivePromptCandidate = (workflow: Record<string, WorkflowNode>) => {
-  const { candidate, multiple } = findPositivePromptCandidate(workflow)
-  if (candidate === null) {
+  if (parsed.positive) {
+    workflowForm.positiveNodeId = parsed.positive.nodeId
+    workflowForm.positiveInputName = parsed.positive.inputName
+    summaryParts.push(
+      t('imageGeneration.workflows.parsedPositive', { node: parsed.positive.nodeId }),
+    )
+  } else {
     ElMessage.warning(t('imageGeneration.messages.workflowPositiveNotFound'))
-    return
   }
 
-  workflowForm.positiveNodeId = candidate.nodeId
-  workflowForm.positiveInputName = candidate.inputName
-  ElMessage.success(
-    multiple
-      ? t('imageGeneration.messages.workflowPositiveMultiple')
-      : t('imageGeneration.messages.workflowPositiveParsed'),
-  )
-}
+  if (parsed.negativeZeroedOut) {
+    workflowForm.negativeNodeId = ''
+    workflowForm.negativeInputName = ''
+    summaryParts.push(t('imageGeneration.workflows.parsedNegativeZeroOut'))
+  } else if (parsed.negative) {
+    workflowForm.negativeNodeId = parsed.negative.nodeId
+    workflowForm.negativeInputName = parsed.negative.inputName
+    summaryParts.push(
+      t('imageGeneration.workflows.parsedNegative', { node: parsed.negative.nodeId }),
+    )
+  }
 
-const applySeedCandidate = (workflow: Record<string, WorkflowNode>) => {
-  const { candidate, multiple } = findSeedCandidate(workflow)
-  if (candidate === null) {
+  if (parsed.seed) {
+    workflowForm.seedNodeId = parsed.seed.nodeId
+    workflowForm.seedInputName = parsed.seed.inputName
+    summaryParts.push(t('imageGeneration.workflows.parsedSeed', { node: parsed.seed.nodeId }))
+  } else {
     ElMessage.warning(t('imageGeneration.messages.workflowSeedNotFound'))
-    return
   }
 
-  workflowForm.seedNodeId = candidate.nodeId
-  workflowForm.seedInputName = candidate.inputName
-  ElMessage.success(
-    multiple
-      ? t('imageGeneration.messages.workflowSeedMultiple')
-      : t('imageGeneration.messages.workflowSeedParsed'),
-  )
+  if (parsed.width && parsed.height) {
+    workflowForm.widthNodeId = parsed.width.nodeId
+    workflowForm.widthInputName = parsed.width.inputName
+    workflowForm.heightNodeId = parsed.height.nodeId
+    workflowForm.heightInputName = parsed.height.inputName
+    summaryParts.push(t('imageGeneration.workflows.parsedSize', { node: parsed.width.nodeId }))
+  }
+
+  if (parsed.referenceSlots.length > 0) {
+    const existingBindings = parseJsonObjectValue(workflowForm.bindings_json) ?? {
+      schema_version: 1,
+      bindings: [],
+    }
+    const nextBindings = mergeStandardBindings({
+      ...existingBindings,
+      reference_slots: parsed.referenceSlots,
+    })
+    workflowForm.bindings_json = JSON.stringify(nextBindings, null, 2)
+    bindingsJsonEdited.value = false
+
+    const existingCaps = parseJsonObjectValue(workflowForm.capabilities_json) ?? {
+      features: ['txt2img'],
+      limits: {},
+    }
+    const existingFeatures = Array.isArray(existingCaps.features)
+      ? (existingCaps.features as string[])
+      : ['txt2img']
+    const existingRefCfg =
+      existingCaps.reference_images && typeof existingCaps.reference_images === 'object'
+        ? (existingCaps.reference_images as Record<string, unknown>)
+        : {}
+    const nextCaps = {
+      ...existingCaps,
+      features: [...new Set([...existingFeatures, 'txt2img', 'reference_image'])],
+      reference_images: {
+        requires_canvas: false,
+        transport: 'none',
+        ...existingRefCfg,
+        max_images: parsed.referenceSlots.length,
+        label_format: parsed.suggestedLabelFormat ?? existingRefCfg.label_format ?? 'image_N',
+      },
+    }
+    workflowForm.capabilities_json = JSON.stringify(nextCaps, null, 2)
+    summaryParts.push(
+      t('imageGeneration.workflows.parsedRefSlots', { count: parsed.referenceSlots.length }),
+    )
+  }
+
+  if (summaryParts.length > 0) {
+    ElMessage.success(
+      t('imageGeneration.workflows.parsedSummary', { summary: summaryParts.join(' · ') }),
+    )
+  }
 }
 
-const applyWorkflowCandidates = (workflow: Record<string, WorkflowNode>) => {
-  applyPositivePromptCandidate(workflow)
-  applySeedCandidate(workflow)
+const runComfyUICheck = async () => {
+  if (checkingComfyui.value) return
+  checkingComfyui.value = true
+  comfyCheckResult.value = null
+  try {
+    const result = await checkComfyUITool({
+      comfy_base_url: workflowForm.comfy_base_url.trim() || null,
+      workflow_json: workflowJsonValid.value ? workflowForm.workflow_json : null,
+    })
+    comfyCheckResult.value = result
+    if (!result.reachable) {
+      ElMessage.error(
+        t('imageGeneration.workflows.checkComfyuiUnreachable', {
+          url: result.base_url,
+          error: result.error ?? '',
+        }),
+      )
+    } else if (result.missing_node_types.length > 0) {
+      ElMessage.warning(
+        t('imageGeneration.workflows.checkComfyuiMissingNodes', {
+          nodes: result.missing_node_types.join(', '),
+        }),
+      )
+    } else {
+      ElMessage.success(
+        result.checked_node_types > 0
+          ? t('imageGeneration.workflows.checkComfyuiOk', { count: result.checked_node_types })
+          : t('imageGeneration.workflows.checkComfyuiReachableNoNodes', { url: result.base_url }),
+      )
+    }
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.workflowJsonInvalid')))
+  } finally {
+    checkingComfyui.value = false
+  }
 }
 
 const parseWorkflowNodesFromTextarea = () => {
@@ -408,7 +416,13 @@ const mergeStandardBindings = (parsed: Record<string, unknown>) => {
   const existing = Array.isArray(parsed.bindings)
     ? (parsed.bindings as Array<Record<string, unknown>>)
     : []
-  const standardSources = new Set(['prompt.positive', 'prompt.negative', 'render.seed'])
+  const standardSources = new Set([
+    'prompt.positive',
+    'prompt.negative',
+    'render.seed',
+    'render.width',
+    'render.height',
+  ])
   const preserved = existing.filter(
     (item) => typeof item?.source === 'string' && !standardSources.has(item.source),
   )
@@ -417,6 +431,8 @@ const mergeStandardBindings = (parsed: Record<string, unknown>) => {
     ['prompt.positive', workflowForm.positiveNodeId.trim(), workflowForm.positiveInputName.trim()],
     ['prompt.negative', workflowForm.negativeNodeId.trim(), workflowForm.negativeInputName.trim()],
     ['render.seed', workflowForm.seedNodeId.trim(), workflowForm.seedInputName.trim()],
+    ['render.width', workflowForm.widthNodeId.trim(), workflowForm.widthInputName.trim()],
+    ['render.height', workflowForm.heightNodeId.trim(), workflowForm.heightInputName.trim()],
   ] as const) {
     if (nodeId && inputName) {
       merged.push({ source, node_id: nodeId, input_name: inputName })
@@ -546,6 +562,11 @@ const openEditWorkflow = (workflow: ImageGenerationTool) => {
   workflowForm.negativeInputName = bindingFor('prompt.negative')?.input_name ?? ''
   workflowForm.seedNodeId = bindingFor('render.seed')?.node_id ?? ''
   workflowForm.seedInputName = bindingFor('render.seed')?.input_name ?? ''
+  workflowForm.widthNodeId = bindingFor('render.width')?.node_id ?? ''
+  workflowForm.widthInputName = bindingFor('render.width')?.input_name ?? ''
+  workflowForm.heightNodeId = bindingFor('render.height')?.node_id ?? ''
+  workflowForm.heightInputName = bindingFor('render.height')?.input_name ?? ''
+  comfyCheckResult.value = null
   workflowForm.api_base_url = workflow.api_base_url ?? ''
   workflowForm.endpoint_path = workflow.endpoint_path ?? '/images/generations'
   workflowForm.api_key = workflow.api_key ?? ''
@@ -955,6 +976,18 @@ defineExpose({
                   >
                     {{ t('imageGeneration.actions.parseWorkflowNodes') }}
                   </el-button>
+                  <el-button
+                    size="small"
+                    :icon="Connection"
+                    :loading="checkingComfyui"
+                    @click="runComfyUICheck"
+                  >
+                    {{
+                      checkingComfyui
+                        ? t('imageGeneration.workflows.checkingComfyui')
+                        : t('imageGeneration.workflows.checkComfyui')
+                    }}
+                  </el-button>
                 </div>
                 <span
                   class="json-validation json-validation--inline"
@@ -977,6 +1010,37 @@ defineExpose({
                 :spellcheck="false"
                 :aria-label="t('imageGeneration.workflows.workflowJson')"
                 :aria-invalid="invalidFieldKey === 'workflow_json'"
+              />
+              <el-alert
+                v-if="comfyCheckResult"
+                class="comfy-check-alert"
+                :type="
+                  !comfyCheckResult.reachable
+                    ? 'error'
+                    : comfyCheckResult.missing_node_types.length > 0
+                      ? 'warning'
+                      : 'success'
+                "
+                :closable="false"
+                show-icon
+                :title="
+                  !comfyCheckResult.reachable
+                    ? t('imageGeneration.workflows.checkComfyuiUnreachable', {
+                        url: comfyCheckResult.base_url,
+                        error: comfyCheckResult.error ?? '',
+                      })
+                    : comfyCheckResult.missing_node_types.length > 0
+                      ? t('imageGeneration.workflows.checkComfyuiMissingNodes', {
+                          nodes: comfyCheckResult.missing_node_types.join(', '),
+                        })
+                      : comfyCheckResult.checked_node_types > 0
+                        ? t('imageGeneration.workflows.checkComfyuiOk', {
+                            count: comfyCheckResult.checked_node_types,
+                          })
+                        : t('imageGeneration.workflows.checkComfyuiReachableNoNodes', {
+                            url: comfyCheckResult.base_url,
+                          })
+                "
               />
             </el-form-item>
 
@@ -1037,6 +1101,18 @@ defineExpose({
                     :spellcheck="false"
                     :aria-invalid="invalidFieldKey === 'seedInputName'"
                   />
+                </el-form-item>
+                <el-form-item :label="t('imageGeneration.workflows.widthNode')">
+                  <el-input v-model="workflowForm.widthNodeId" :spellcheck="false" />
+                </el-form-item>
+                <el-form-item :label="t('imageGeneration.workflows.widthInput')">
+                  <el-input v-model="workflowForm.widthInputName" :spellcheck="false" />
+                </el-form-item>
+                <el-form-item :label="t('imageGeneration.workflows.heightNode')">
+                  <el-input v-model="workflowForm.heightNodeId" :spellcheck="false" />
+                </el-form-item>
+                <el-form-item :label="t('imageGeneration.workflows.heightInput')">
+                  <el-input v-model="workflowForm.heightInputName" :spellcheck="false" />
                 </el-form-item>
               </div>
             </section>
@@ -1488,6 +1564,10 @@ defineExpose({
 
 .json-validation--invalid {
   color: var(--c-job-failed-fg);
+}
+
+.comfy-check-alert {
+  margin-top: 8px;
 }
 
 @media (max-width: 767.98px) {

@@ -25,8 +25,66 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const mode = ref<'edit' | 'default'>('edit')
+const mode = ref<'edit' | 'default' | 'diff'>('edit')
 const dirty = computed(() => props.draft !== props.item.content)
+const differsFromDefault = computed(
+  () => props.draft.replace(/\r\n/g, '\n') !== props.item.default_content.replace(/\r\n/g, '\n'),
+)
+type DiffLine = { kind: 'same' | 'add' | 'del'; text: string }
+const diffLines = computed<DiffLine[]>(() => {
+  const base = props.item.default_content.replace(/\r\n/g, '\n').split('\n')
+  const cur = props.draft.replace(/\r\n/g, '\n').split('\n')
+  const n = base.length
+  const m = cur.length
+  // 轻量 LCS 行级差异：保护超长文本（>400 行回退首尾切片对比），无第三方依赖。
+  if (n * m > 160000) {
+    const out: DiffLine[] = []
+    const max = Math.max(n, m)
+    for (let i = 0; i < max; i += 1) {
+      if (base[i] === cur[i]) {
+        if (base[i] !== undefined) out.push({ kind: 'same', text: base[i]! })
+      } else {
+        if (base[i] !== undefined) out.push({ kind: 'del', text: base[i]! })
+        if (cur[i] !== undefined) out.push({ kind: 'add', text: cur[i]! })
+      }
+    }
+    return out
+  }
+  const dp: number[][] = Array.from({ length: n + 1 }, () => Array<number>(m + 1).fill(0))
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[i]![j] =
+        base[i] === cur[j]
+          ? dp[i + 1]![j + 1]! + 1
+          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!)
+    }
+  }
+  const result: DiffLine[] = []
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (base[i] === cur[j]) {
+      result.push({ kind: 'same', text: base[i]! })
+      i += 1
+      j += 1
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      result.push({ kind: 'del', text: base[i]! })
+      i += 1
+    } else {
+      result.push({ kind: 'add', text: cur[j]! })
+      j += 1
+    }
+  }
+  while (i < n) {
+    result.push({ kind: 'del', text: base[i]! })
+    i += 1
+  }
+  while (j < m) {
+    result.push({ kind: 'add', text: cur[j]! })
+    j += 1
+  }
+  return result
+})
 const text = computed({
   get: () => props.draft,
   set: (value) => emit('change', { nodeId: props.nodeId, value }),
@@ -103,6 +161,16 @@ const save = async (content: string | null) => {
           >
             {{ t('systemPrompts.viewDefault') }}
           </button>
+          <button
+            v-if="item.is_overridden || differsFromDefault"
+            type="button"
+            role="tab"
+            :aria-selected="mode === 'diff'"
+            :class="{ active: mode === 'diff' }"
+            @click="mode = 'diff'"
+          >
+            {{ t('systemPrompts.diffDefault') }}
+          </button>
         </div>
         <span class="prompt-editor__length tabular">
           {{ t('systemPrompts.characters', { count: currentCharCount }, currentCharCount) }}
@@ -118,7 +186,24 @@ const save = async (content: string | null) => {
         class="prompt-editor__text"
         :spellcheck="false"
       />
-      <pre v-else class="prompt-editor__default">{{ item.default_content || t('systemPrompts.emptyDefault') }}</pre>
+      <pre v-else-if="mode === 'default'" class="prompt-editor__default">{{ item.default_content || t('systemPrompts.emptyDefault') }}</pre>
+      <div v-else class="prompt-editor__diff" role="region" :aria-label="t('systemPrompts.diffDefault')">
+        <p v-if="!differsFromDefault" class="prompt-editor__diff-empty">
+          {{ t('systemPrompts.diffUnchanged') }}
+        </p>
+        <div
+          v-for="(line, idx) in diffLines"
+          v-else
+          :key="idx"
+          class="prompt-editor__diff-line"
+          :class="`prompt-editor__diff-line--${line.kind}`"
+        >
+          <span class="prompt-editor__diff-sign" aria-hidden="true">
+            {{ line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' ' }}
+          </span>
+          <span class="prompt-editor__diff-text">{{ line.text || ' ' }}</span>
+        </div>
+      </div>
     </div>
     <div class="prompt-editor__metadata">
       <el-icon aria-hidden="true"><Document /></el-icon>
@@ -334,6 +419,55 @@ const save = async (content: string | null) => {
   font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.7;
+}
+
+.prompt-editor__diff {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.prompt-editor__diff-empty {
+  margin: 0;
+  padding: 16px 18px;
+  color: var(--c-ink-muted);
+}
+
+.prompt-editor__diff-line {
+  display: flex;
+  gap: 10px;
+  padding: 1px 16px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.prompt-editor__diff-line--same {
+  color: var(--c-ink-muted);
+}
+
+.prompt-editor__diff-line--add {
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
+}
+
+.prompt-editor__diff-line--del {
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
+}
+
+.prompt-editor__diff-sign {
+  flex: 0 0 12px;
+  user-select: none;
+  font-weight: 700;
+}
+
+.prompt-editor__diff-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .prompt-editor__metadata {

@@ -871,6 +871,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
       }),
     },
     '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/workspaceActivity': workspaceActivityMod,
   })
 
@@ -993,7 +994,8 @@ test('ImageSpecEditorDrawer 支持编辑与手动创建模式、脏数据拦截�
   let confirmDiscardCalls = 0
   const comp = compileSfcSetup('components/imageSpecs/ImageSpecEditorDrawer.vue', {
     '@element-plus/icons-vue': {},
-    'vue-i18n': { useI18n: () => ({ t: (k) => k, te: () => true }) },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k, te: () => true }) },
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/composables/useUnsavedGuard': {
       useUnsavedGuard: ({ isDirty }) => ({
@@ -1459,8 +1461,22 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
     },
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [
-        { id: 1, name: 'TagFlow', provider: 'comfyui', prompt_type: 'tag', is_default: true, bindings: { bindings: [] } },
-        { id: 2, name: 'Qwen21', provider: 'comfyui', prompt_type: 'natural_language', is_default: false, bindings: { bindings: [] } },
+        {
+          id: 1,
+          name: 'TagFlow',
+          provider: 'comfyui',
+          prompt_type: 'tag',
+          is_default: true,
+          bindings: { bindings: [{ source: 'prompt.negative', node_id: '3', input_name: 'text' }] },
+        },
+        {
+          id: 2,
+          name: 'Qwen21',
+          provider: 'comfyui',
+          prompt_type: 'natural_language',
+          is_default: false,
+          bindings: { bindings: [{ source: 'prompt.negative', node_id: '3', input_name: 'prompt' }] },
+        },
       ],
       listGenerationBatches: async () => [],
       listImageGenerationPages: async (_scriptId, options) => [
@@ -1522,6 +1538,7 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
       }),
     },
     '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/workspaceActivity': workspaceActivityMod,
   })
 

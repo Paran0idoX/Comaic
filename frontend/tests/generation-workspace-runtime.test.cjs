@@ -340,6 +340,7 @@ const harness = (kind = 'image', query = {}) => {
       }),
     },
     '@/utils/datetime': { formatLocalNowTime: () => '' },
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/workspaceActivity': workspaceActivityMod,
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },

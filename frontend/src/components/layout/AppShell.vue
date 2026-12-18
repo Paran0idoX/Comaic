@@ -274,6 +274,7 @@ watch(
 .app-shell {
   display: flex;
   min-height: 100dvh;
+  overflow-x: clip;
   background: var(--c-canvas);
 }
 

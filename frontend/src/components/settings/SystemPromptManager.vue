@@ -37,6 +37,7 @@ const modelGroups = ref<{ id: number; name: string; prompts: SystemPrompt[] }[]>
 const tree = ref<TreeInstance>()
 const treeScrollRef = ref<HTMLElement | null>(null)
 const search = ref('')
+const customOnly = ref(false)
 const selectedId = ref('task-outline_conversation')
 // 草稿按节点保留，切换树节点和折叠目录不会丢失正在编辑的内容。
 const drafts = ref<Record<string, string>>({})
@@ -99,6 +100,9 @@ const countLeafPrompts = (node: PromptNode): number => {
 const allNodes = computed(() => flatten(treeData.value))
 const selected = computed(() => allNodes.value.find((node) => node.id === selectedId.value && node.item))
 const promptCount = computed(() => allNodes.value.filter((node) => node.item).length)
+const overriddenCount = computed(
+  () => allNodes.value.filter((node) => node.item?.is_overridden).length,
+)
 const expandedKeys = computed(() => [
   'models',
   'tasks',
@@ -118,11 +122,17 @@ const hasDirty = computed(() => dirtyCount.value > 0)
 
 const visibleTreeData = computed(() => {
   const query = search.value.trim().toLowerCase()
-  if (!query) return treeData.value
+  const onlyCustom = customOnly.value
+  if (!query && !onlyCustom) return treeData.value
   // 直接筛选目录数据并保留父级，避免快速搜索/清空时异步树过滤留下隐藏节点。
   const filter = (nodes: PromptNode[]): PromptNode[] =>
     nodes.flatMap((node) => {
-      if ([...node.path, node.label].join(' ').toLowerCase().includes(query)) return [node]
+      if (node.item) {
+        const matchesCustom = !onlyCustom || node.item.is_overridden || isDirty(node)
+        const matchesQuery =
+          !query || [...node.path, node.label].join(' ').toLowerCase().includes(query)
+        return matchesCustom && matchesQuery ? [node] : []
+      }
       const children = filter(node.children ?? [])
       return children.length ? [{ ...node, children }] : []
     })
@@ -358,6 +368,9 @@ defineExpose({
           <span v-if="promptCount > 0" class="count-pill tabular">
             {{ t('systemPrompts.count', { count: promptCount }, promptCount) }}
           </span>
+          <span v-if="overriddenCount > 0" class="prompt-manager__custom-pill tabular">
+            {{ t('systemPrompts.customCount', { count: overriddenCount }, overriddenCount) }}
+          </span>
         </div>
       </div>
     </header>
@@ -374,7 +387,15 @@ defineExpose({
           :aria-label="t('systemPrompts.search')"
         />
         <div class="prompt-manager__tree-toolbar">
-          <span>{{ t('systemPrompts.directory') }}</span>
+          <button
+            type="button"
+            class="prompt-manager__filter-chip"
+            :class="{ 'is-active': customOnly }"
+            :aria-pressed="customOnly"
+            @click="customOnly = !customOnly"
+          >
+            {{ t('systemPrompts.customOnly') }}
+          </button>
           <div class="prompt-manager__tree-controls">
             <button
               type="button"
@@ -485,6 +506,42 @@ defineExpose({
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.prompt-manager__custom-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.prompt-manager__filter-chip {
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+
+.prompt-manager__filter-chip:hover {
+  border-color: var(--c-border-strong);
+  color: var(--c-ink-primary);
+}
+
+.prompt-manager__filter-chip.is-active {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-weight: 600;
 }
 
 .prompt-manager__heading h2 {

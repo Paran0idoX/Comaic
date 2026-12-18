@@ -88,6 +88,34 @@ export const autoFaceAsset = (
       asset.role === 'identity_face' && asset.status === 'approved' && Boolean(asset.object_url),
   ) ?? null
 
+/** 与后端 AUTO 模式对齐：生成身体/背面参考图时按序预览已确认的正脸与侧面图，并排除当前正在生成的视角本身。 */
+export const autoIdentityAssets = (
+  assets: VisualAsset[],
+  owner: ReferenceOwner,
+  projectId: number,
+  targetRoles: readonly ReferenceRole[],
+  capacity = 2,
+): VisualAsset[] => {
+  if (owner.category !== 'character' || capacity <= 0) return []
+  const nonFaceRoles = targetRoles.filter((role) => role !== 'identity_face')
+  if (nonFaceRoles.length === 0) return []
+  const scoped = ownerAssets(assets, owner, projectId).filter(
+    (asset) => asset.status === 'approved' && Boolean(asset.object_url),
+  )
+  const face = scoped.find((asset) => asset.role === 'identity_face') ?? null
+  const side =
+    nonFaceRoles.some((role) => role !== 'identity_side')
+      ? (scoped.find((asset) => asset.role === 'identity_side') ?? null)
+      : null
+  const picked: VisualAsset[] = []
+  for (const candidate of [face, side]) {
+    if (candidate && picked.length < capacity && !picked.some((item) => item.id === candidate.id)) {
+      picked.push(candidate)
+    }
+  }
+  return picked
+}
+
 export const assetImageUrl = (asset: VisualAsset): string | null => asset.object_url || null
 
 export const validReferenceRoles = (

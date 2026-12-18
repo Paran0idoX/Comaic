@@ -379,8 +379,14 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
         ? t('visualSettings.readiness.propsReady', { approved: approvedProps })
         : t('visualSettings.readiness.propsOptional')
 
+  const allCharsHaveRefs =
+    activeCharacters.value.length === 0 || coveredCharsCount >= activeCharacters.value.length
   const referencesStatus: StageStatusItem['status'] =
-    draftAssetsCount > 0 ? 'pending' : approvedAssets.length > 0 ? 'ready' : 'notRequired'
+    draftAssetsCount > 0
+      ? 'pending'
+      : approvedAssets.length > 0 && allCharsHaveRefs
+        ? 'ready'
+        : 'notRequired'
   const referencesDetail =
     draftAssetsCount > 0
       ? t('visualSettings.readiness.referencesPending', {

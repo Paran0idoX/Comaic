@@ -6,6 +6,7 @@ import {
   Search,
   Select,
   Setting,
+  Switch,
   VideoPause,
   View,
 } from '@element-plus/icons-vue'
@@ -57,6 +58,7 @@ import {
   type ReferenceCharacter,
 } from '@/api/references'
 import { listProjectScripts, type ComicScript } from '@/api/scripts'
+import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
 import {
   listOutfits,
   listProjectProps,
@@ -354,13 +356,50 @@ const pageFormatMismatchText = (page: ImageGenerationPage): string | null => {
   })
 }
 
-const negativePromptStatus = computed<'default' | 'custom' | 'empty'>(() => {
+const selectedWorkflowSupportsNegative = computed(() =>
+  toolSupportsNegativePrompt(selectedWorkflow.value),
+)
+
+const aspectRatioPresets = [
+  { label: '2:3 · 1024×1536', width: 1024, height: 1536 },
+  { label: '3:4 · 1152×1536', width: 1152, height: 1536 },
+  { label: '1:1 · 1024×1024', width: 1024, height: 1024 },
+  { label: '3:2 · 1536×1024', width: 1536, height: 1024 },
+  { label: '9:16 · 896×1600', width: 896, height: 1600 },
+] as const
+
+const activeAspectPreset = computed(() => {
+  const match = aspectRatioPresets.find(
+    (item) => item.width === generationForm.width && item.height === generationForm.height,
+  )
+  return match ? `${match.width}x${match.height}` : ''
+})
+
+const applyAspectPreset = (value: string) => {
+  const match = aspectRatioPresets.find((item) => `${item.width}x${item.height}` === value)
+  if (!match) return
+  generationForm.width = match.width
+  generationForm.height = match.height
+}
+
+const swapDimensions = () => {
+  const nextWidth = generationForm.height
+  const nextHeight = generationForm.width
+  generationForm.width = nextWidth
+  generationForm.height = nextHeight
+}
+
+const negativePromptStatus = computed<'default' | 'custom' | 'empty' | 'unsupported'>(() => {
+  if (!selectedWorkflowSupportsNegative.value) return 'unsupported'
   if (negativePromptText.value.trim().length === 0) return 'empty'
   if (negativePromptEdited.value) return 'custom'
   return 'default'
 })
 
 const negativePromptStatusLabel = computed(() => {
+  if (negativePromptStatus.value === 'unsupported') {
+    return t('imageGeneration.negativePrompt.statusUnsupported')
+  }
   if (negativePromptStatus.value === 'empty') {
     return t('imageGeneration.negativePrompt.statusEmpty')
   }
@@ -372,6 +411,7 @@ const negativePromptStatusLabel = computed(() => {
 
 const negativePromptFormatMismatch = computed(
   () =>
+    selectedWorkflowSupportsNegative.value &&
     negativePromptEdited.value &&
     negativePromptEditedFormat.value !== null &&
     selectedWorkflow.value !== null &&
@@ -1225,8 +1265,12 @@ const streamPayload = () => ({
       : 600,
   candidates_per_page: normalizedCandidatesPerPage.value,
   seed_strategy: generationForm.seed_strategy,
-  negative_prompt: negativePromptText.value,
-  negative_prompt_preset_id: selectedNegativePresetId.value,
+  ...(selectedWorkflowSupportsNegative.value
+    ? {
+        negative_prompt: negativePromptText.value,
+        negative_prompt_preset_id: selectedNegativePresetId.value,
+      }
+    : {}),
 })
 
 const continuationPayload = (batch: GenerationTask) => ({
@@ -2607,6 +2651,32 @@ onBeforeUnmount(() => {
             :disabled="generationRunning || !selectedWorkflowSupportsSize"
             :aria-label="t('imageGeneration.paramBar.heightLabel')"
           />
+          <el-button
+            size="small"
+            text
+            class="generation-param-bar__swap"
+            :icon="Switch"
+            :disabled="generationRunning || !selectedWorkflowSupportsSize"
+            :title="t('imageGeneration.paramBar.swapDimensions')"
+            :aria-label="t('imageGeneration.paramBar.swapDimensions')"
+            @click="swapDimensions"
+          />
+          <el-select
+            :model-value="activeAspectPreset"
+            size="small"
+            class="generation-param-bar__preset"
+            :disabled="generationRunning || !selectedWorkflowSupportsSize"
+            :placeholder="t('imageGeneration.paramBar.aspectPresets')"
+            :aria-label="t('imageGeneration.paramBar.aspectPresets')"
+            @change="applyAspectPreset"
+          >
+            <el-option
+              v-for="preset in aspectRatioPresets"
+              :key="preset.label"
+              :label="preset.label"
+              :value="`${preset.width}x${preset.height}`"
+            />
+          </el-select>
         </div>
 
         <div class="generation-param-bar__scope">
@@ -2639,16 +2709,24 @@ onBeforeUnmount(() => {
           <el-button
             size="small"
             plain
-            :type="
-              negativePromptFormatMismatch
-                ? 'warning'
-                : negativePromptEdited
-                  ? 'primary'
-                  : undefined
+            :disabled="!selectedWorkflowSupportsNegative"
+            :title="
+              !selectedWorkflowSupportsNegative
+                ? t('imageGeneration.negativePrompt.unsupportedHint')
+                : undefined
             "
-            :aria-expanded="negativePanelExpanded"
+            :type="
+              !selectedWorkflowSupportsNegative
+                ? undefined
+                : negativePromptFormatMismatch
+                  ? 'warning'
+                  : negativePromptEdited
+                    ? 'primary'
+                    : undefined
+            "
+            :aria-expanded="selectedWorkflowSupportsNegative && negativePanelExpanded"
             aria-controls="generation-negative-panel"
-            @click="negativePanelExpanded = !negativePanelExpanded"
+            @click="selectedWorkflowSupportsNegative && (negativePanelExpanded = !negativePanelExpanded)"
           >
             <span>{{ t('negativePresets.runNegativeButton') }}</span>
             <span
@@ -2666,6 +2744,7 @@ onBeforeUnmount(() => {
 
       <section
         v-if="
+          selectedWorkflowSupportsNegative &&
           negativePanelExpanded &&
           workflows.length > 0 &&
           selectedTaskId !== null &&
@@ -3780,6 +3859,11 @@ onBeforeUnmount(() => {
   color: var(--c-job-suspended-fg);
 }
 
+.negative-status-pill--unsupported {
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-muted);
+}
+
 .generation-tool-option {
   display: flex;
   align-items: center;
@@ -3932,11 +4016,21 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__dims {
+  flex-wrap: wrap;
   gap: 5px;
 }
 
 .generation-param-bar__dim {
   width: 72px;
+}
+
+.generation-param-bar__swap {
+  padding: 4px 5px;
+}
+
+.generation-param-bar__preset {
+  width: 132px;
+  max-width: 100%;
 }
 
 .generation-param-bar__times {
@@ -3947,14 +4041,18 @@ onBeforeUnmount(() => {
 .generation-param-bar__scope {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .generation-param-bar__right {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .generation-view-tabs {

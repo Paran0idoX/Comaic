@@ -716,6 +716,7 @@ test('settingsUi 与 ImageToolManager 校验失败自动展开折叠区、聚焦
       },
     },
     '@/components/settings/settingsUi': settingsUi,
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/ReferenceToolConfiguration.vue': {},
   })
@@ -987,6 +988,7 @@ test('SettingsView 双向同步 ?tab=、保留 return_to，并将全部 5 个页
     '@/components/settings/ScriptReviewRuleManager.vue': {},
     '@/components/settings/SystemPromptManager.vue': {},
     '@/components/settings/settingsUi': settingsUi,
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/components/workspace/InfoTip.vue': {},
     '@/stores/appSettings': {
       useAppSettingsStore: () => ({

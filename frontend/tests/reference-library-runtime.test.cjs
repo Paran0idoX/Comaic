@@ -133,11 +133,12 @@ const harness = (query = {}) => {
     currentCharacters: [],
     assets: [asset(1)],
     tools: [
-      { id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, capabilities: { features: ['txt2img'] } },
+      { id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, negative_prompt_field_name: 'negative_prompt', capabilities: { features: ['txt2img'] } },
       {
         id: 2,
         provider: 'openai_images_compatible',
         name: '图片工具',
+        negative_prompt_field_name: 'negative_prompt',
         capabilities: { features: ['txt2img', 'img2img'], reference_images: { max_images: 3, transport: 'multipart' } },
       },
     ],
@@ -368,6 +369,7 @@ const harness = (query = {}) => {
     '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/utils/datetime': datetimeMod,
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
     'vue-router': {
       RouterLink: {},

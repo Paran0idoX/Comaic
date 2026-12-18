@@ -8,6 +8,7 @@ import type { VisualAsset, VisualEntityType } from '@/api/visualSettings'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import type { ReferencePlanData } from '@/components/workspace/referencePlan'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+import { formatReferenceSlotLabel } from '@/utils/comfyWorkflowParser'
 
 export type ManualSpecCreateTarget = {
   page_id: number
@@ -28,6 +29,7 @@ const props = defineProps<{
   pageContext?: Partial<ManualSpecCreateTarget> | null
   approvedAssets: VisualAsset[]
   assetOwnerLabel: (asset: VisualAsset) => string
+  labelFormat?: 'image_N' | 'picture_N' | 'bracket_N'
   saving?: boolean
   resetting?: boolean
 }>()
@@ -52,7 +54,15 @@ const emit = defineEmits<{
   reset: [specId: number]
 }>()
 
-const { t, te } = useI18n()
+const { locale, t, te } = useI18n()
+
+const referenceSlotLabel = (index: number) =>
+  formatReferenceSlotLabel(
+    index + 1,
+    selectedAssets.value.length,
+    props.labelFormat ?? 'image_N',
+    locale.value === 'en' ? 'en' : 'zh',
+  )
 
 const positivePrompt = ref('')
 const selectedAssetIds = ref<number[]>([])
@@ -514,6 +524,7 @@ defineExpose({
                 class="spec-editor-refs__item"
               >
                 <span class="spec-editor-refs__order tabular">#{{ index + 1 }}</span>
+                <span class="spec-editor-refs__slot-tag">{{ referenceSlotLabel(index) }}</span>
                 <el-image
                   :src="asset.object_url"
                   :alt="assetOptionLabel(asset)"
@@ -812,6 +823,18 @@ defineExpose({
   font-size: 12px;
   font-weight: 600;
   min-width: 24px;
+}
+
+.spec-editor-refs__slot-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .spec-editor-refs__thumb {

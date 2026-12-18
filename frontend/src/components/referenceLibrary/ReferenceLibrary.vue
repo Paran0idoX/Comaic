@@ -72,10 +72,12 @@ import {
   reduceReferenceGenerationEvent,
 } from '@/runs/referenceGeneration'
 import { useJobsStore } from '@/stores/jobs'
+import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
 import { formatLocalDateTime } from '@/utils/datetime'
 import {
   assetImageUrl,
   autoFaceAsset,
+  autoIdentityAssets,
   buildApprovedSlotMap,
   defaultReferenceSize,
   outfitLabel,
@@ -351,16 +353,10 @@ const sourceOptions = computed(() =>
       ['character', 'scene', 'prop'].includes(asset.entity_type),
   ),
 )
-const autoSource = computed(() =>
-  editorOwner.value?.category === 'character' &&
-  editorProjectId.value !== null &&
-  generateForm.roles.some((role) => role !== 'identity_face')
-    ? autoFaceAsset(editorAssets.value, editorOwner.value, editorProjectId.value)
-    : null,
-)
 const selectedTool = computed(() =>
   editorTools.value.find((tool) => tool.id === generateForm.tool_preset_id),
 )
+const toolSupportsNegative = computed(() => toolSupportsNegativePrompt(selectedTool.value))
 const supportsSize = (tool: ImageGenerationTool) =>
   tool.provider === 'openai_images_compatible' ||
   tool.provider === 'gemini_generate_content' ||
@@ -405,14 +401,30 @@ const toolSupportsImages = computed(
       ),
     ),
 )
+const autoSource = computed(() =>
+  editorOwner.value?.category === 'character' &&
+  editorProjectId.value !== null &&
+  generateForm.roles.some((role) => role !== 'identity_face')
+    ? autoFaceAsset(editorAssets.value, editorOwner.value, editorProjectId.value)
+    : null,
+)
+const autoSources = computed(() =>
+  editorOwner.value && editorProjectId.value !== null && toolSupportsImages.value
+    ? autoIdentityAssets(
+        editorAssets.value,
+        editorOwner.value,
+        editorProjectId.value,
+        generateForm.roles,
+        Math.max(0, imageCapacity.value - (effectiveCanvasId.value ? 1 : 0)),
+      )
+    : [],
+)
 const effectiveSourceIds = computed(() =>
   generateForm.source_mode === 'none'
     ? []
     : generateForm.source_mode === 'manual'
       ? generateForm.source_asset_ids
-      : autoSource.value && toolSupportsImages.value
-        ? [autoSource.value.id]
-        : [],
+      : autoSources.value.map((asset) => asset.id),
 )
 const selectedSourcesAvailable = computed(() =>
   [...effectiveSourceIds.value, ...(effectiveCanvasId.value ? [effectiveCanvasId.value] : [])].every(
@@ -1482,8 +1494,12 @@ const submitGeneration = async () => {
       prompts: Object.fromEntries(
         generateForm.roles.map((role) => [role, generateForm.prompts[role] || '']),
       ),
-      negative_prompt: generateForm.negative_prompt,
-      negative_prompt_preset_id: generateForm.negative_prompt_preset_id,
+      ...(toolSupportsNegative.value
+        ? {
+            negative_prompt: generateForm.negative_prompt,
+            negative_prompt_preset_id: generateForm.negative_prompt_preset_id,
+          }
+        : {}),
     })
     jobsStore.upsertJob(job)
     receiveTask(task, inputContextScriptId.value)
@@ -2717,6 +2733,7 @@ onBeforeUnmount(() => {
             <div class="gen-dialog-negative__header">
               <span>{{ t('negativePresets.runNegativeLabel') }}</span>
               <RouterLink
+                v-if="toolSupportsNegative"
                 :to="settingsNegativePresetsLocation"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -2725,32 +2742,37 @@ onBeforeUnmount(() => {
                 {{ t('negativePresets.manageLink') }}
               </RouterLink>
             </div>
-            <el-select
-              v-if="negativePresets.length > 0"
-              v-model="generateForm.negative_prompt_preset_id"
-              size="small"
-              clearable
-              :value-on-clear="null"
-              :aria-label="t('negativePresets.selectPresetPlaceholder')"
-              :placeholder="t('negativePresets.selectPresetPlaceholder')"
-              @change="handleNegativePresetChange"
-            >
-              <el-option
-                v-for="preset in negativePresets"
-                :key="preset.id"
-                :value="preset.id"
-                :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+            <p v-if="!toolSupportsNegative" class="help">
+              {{ t('imageGeneration.negativePrompt.unsupportedHint') }}
+            </p>
+            <template v-else>
+              <el-select
+                v-if="negativePresets.length > 0"
+                v-model="generateForm.negative_prompt_preset_id"
+                size="small"
+                clearable
+                :value-on-clear="null"
+                :aria-label="t('negativePresets.selectPresetPlaceholder')"
+                :placeholder="t('negativePresets.selectPresetPlaceholder')"
+                @change="handleNegativePresetChange"
+              >
+                <el-option
+                  v-for="preset in negativePresets"
+                  :key="preset.id"
+                  :value="preset.id"
+                  :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+                />
+              </el-select>
+              <el-input
+                v-model="generateForm.negative_prompt"
+                type="textarea"
+                :rows="3"
+                :aria-label="t('negativePresets.runNegativeLabel')"
+                :placeholder="t('negativePresets.runNegativePlaceholder')"
+                @input="negativePromptEdited = true"
               />
-            </el-select>
-            <el-input
-              v-model="generateForm.negative_prompt"
-              type="textarea"
-              :rows="3"
-              :aria-label="t('negativePresets.runNegativeLabel')"
-              :placeholder="t('negativePresets.runNegativePlaceholder')"
-              @input="negativePromptEdited = true"
-            />
-            <p class="help">{{ t('negativePresets.runNegativeHint') }}</p>
+              <p class="help">{{ t('negativePresets.runNegativeHint') }}</p>
+            </template>
           </div>
         </div>
       </el-form>
