@@ -38,7 +38,6 @@ ROLE_FALLBACKS = {
         VisualAssetRole.IDENTITY_BACK.value,
         VisualAssetRole.IDENTITY_FULL_BODY.value,
         VisualAssetRole.IDENTITY_SIDE.value,
-        VisualAssetRole.IDENTITY_FACE.value,
     ],
 }
 
@@ -46,7 +45,7 @@ ROLE_FALLBACKS = {
 class ReferenceSelectionService:
     """确定性挑选本页相关原图，并冻结可被 Provider 直接消费的顺序和说明。"""
 
-    VERSION = "4"
+    VERSION = "5"
 
     @staticmethod
     def normalize_view(subject: dict[str, Any]) -> SubjectReferenceView:

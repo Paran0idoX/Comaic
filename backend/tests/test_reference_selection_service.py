@@ -85,7 +85,7 @@ def _plan(view="front", framing="full_body") -> dict:
         (
             "back",
             "full_body",
-            ["identity_back", "identity_full_body", "identity_side", "identity_face"],
+            ["identity_back", "identity_full_body", "identity_side"],
         ),
     ],
 )
@@ -290,6 +290,25 @@ def test_back_prefers_matching_outfit_identity_back_and_never_adds_face_detail()
     ]
     assert [item["role"] for item in char_items] == ["identity_back"]
     assert char_items[0]["asset_id"] == 41
+
+
+def test_back_view_does_not_fallback_to_frontal_identity_face() -> None:
+    """背面视角仅剩正面脸图时不再回退传脸图，避免正面大头照污染背面镜头。"""
+    snapshot = _snapshot()
+    snapshot["characters"][0]["identity_assets"] = [_asset(1, "identity_face")]
+    selected = ReferenceSelectionService.select(
+        snapshot=snapshot, shot_plan=_plan("back", "full_body")
+    )
+    assert not any(item["owner"]["category"] == "character" for item in selected["items"])
+    assert any(
+        item["code"] == "image_spec.identity_asset_missing"
+        for item in selected["warnings"]
+    )
+    assert {
+        item["asset_id"]
+        for item in selected["omitted"]
+        if item["reason_code"] == "reference.selection.not_needed"
+    } == {1}
 
 
 def test_scene_omits_assets_from_other_scene_id_and_warns_when_none_match() -> None:

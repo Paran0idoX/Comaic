@@ -9,7 +9,8 @@
 - 固定场景提供建筑、布局、材质和固定陈设；`snapshot.scene_conditions` 提供本页时段、天气、光照和氛围，未指定项保持未指定。
 - 所有人物动作、姿态、表情、视线与场景状态必须对应本页脚本选定的同一瞬间；已完成动作只描绘当前可见结果，不因 `dialogue` 扩展未写出的动作。
 - `section_context.temporary_changes` 仅为分段剧情背景，不得直接当成本页已发生状态；本页伤污、湿损等临时状态以 `page.temporary_state` 和 `page.visual_description` 为准。
-- 当人物 `reference_view` 为 `back` 时，不描写不可见的正面五官。
+- 当人物 `reference_view` 为 `back` 时，不描写不可见的正面五官、胸前领口、腹前手势或正面细小饰品。
+- 仅描写当前景别内实际可见的身体部位与穿着，被镜头裁切出画的部位（如过肩/半身镜头的脚与鞋履）不写入 `positive_prompt`；默认面向竖版构图，不写冲突的横版构图词；正脸或侧脸入镜人物须写清视线落点。
 - 封闭容器（合上的盒子、袋子等）内部物品不可见，不得写入 `visible_prop_keys` 或在 `positive_prompt` 中描绘其露出。
 
 3. 参考目录协议（适用于所有 `subjects[].visible_prop_keys` 和 `scene.visible_prop_keys`）：

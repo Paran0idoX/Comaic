@@ -35,7 +35,7 @@
 核心文件：`backend/agents/reference_prompt_agent.py`、`backend/models/reference_prompt.py`、`backend/services/references/profiles.py`、`backend/repositories/reference_prompt_cache_repository.py`、`backend/services/negative_prompt_resolver.py`、`backend/services/reference_prompt_service.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
 
 - **流水线**：`source settings → direct per-view positive prompt cache → manual review → frozen generation (+ unified global negative prompt)`。
-- 首次准备按本次冻结的 `prompt_type`（`tag` / `natural_language` / `hybrid`）与 `output_language`（`zh` / `en`）调用当前 active 语言模型直接生成各视角正向提示词（人物 4 视角 `identity_face` / `identity_full_body` / `identity_side` / `identity_back`，场景 `scene_master`，物品 `prop_reference`），写入强外键缓存表 `reference_prompt_cache`（不再维护视觉事实树或逐视角负向词）。任务系统提示词（`SystemPromptKey.REFERENCE_PROMPT`，默认模板 `reference_prompt_generation_prompt.md`）已纳入设置页可配置白名单，在短会话规划阶段冻结传给 `ReferencePromptAgent`；模板要求只描述静态外观特征，保持风格中立（不附加画风、渲染媒介或质感约束，以适配写实、二次元等不同生图模型），并禁止描写任何神态、表情、情绪、眼神/目光、动作或手持互动。
+- 首次准备按本次冻结的 `prompt_type`（`tag` / `natural_language` / `hybrid`）与 `output_language`（`zh` / `en`）调用当前 active 语言模型直接生成各视角正向提示词（人物 4 视角 `identity_face` / `identity_full_body` / `identity_side` / `identity_back`，场景 `scene_master`，物品 `prop_reference`），写入强外键缓存表 `reference_prompt_cache`（不再维护视觉事实树或逐视角负向词）。任务系统提示词（`SystemPromptKey.REFERENCE_PROMPT`，默认模板 `reference_prompt_generation_prompt.md`）已纳入设置页可配置白名单，在短会话规划阶段冻结传给 `ReferencePromptAgent`；模板要求只描述静态外观特征，保持风格中立（不附加画风、渲染媒介或质感约束，以适配写实、二次元等不同生图模型），并禁止描写任何神态、表情、情绪、眼神/目光、动作或手持互动；其中 `identity_face` 保留简洁常规衣领与自然肤质（不裸肩、不过度磨皮），`scene_master` 保持建筑构件符合常识、地面桌面整洁无临时杂物。
 - 预览结果直接填充到各视角正向提示词框供人工编辑；源设定、格式、语言或自定义系统提示词变更会使缓存失效；准备失败须保留人工编辑并阻止提交。批量弹窗阶段 1 支持单个视角「重新准备」、多视角单个对象「重试/重新生成此对象」与顶部「全部重新生成」（均传 `refresh_prompts: true` 跳过缓存强制重算）。
 - **统一全局负向词注入与本次可编辑**：参考图不让 AI 生成负向词；单次与批量参考图提交接口接收可选 `negative_prompt` 与 `negative_prompt_preset_id`，创建冻结 `applied_spec` 时统一调用 `resolve_unified_negative_prompt()` 按所选工具 `prompt_type` 从全局负向词预设带出，支持本次临时修改或清空（仅作用于本次任务，不改写全局预设）并记入 `ReferenceGenerationRun.negative_prompt`。
 - **异步两阶段预览与后台批处理（`reference_prompt_batch`）**：
@@ -55,7 +55,7 @@
   - 脸部：`[脸, 全身]`
   - 半身镜头 & 全身/未知：`[全身, 脸]`（半身仅作镜头景别，不对应独立参考图用途）
   - 侧面：`[侧面, 全身, 脸]`
-  - 背面：`[背面, 全身, 侧面, 脸]`
+  - 背面：`[背面, 全身, 侧面]`（不回退至正面脸部图，避免正面大头照条件污染背面视角）
 - **造型与场景隔离**：
   - 明确属于不同造型的身体图必须排除；未标造型的身体图仅作身份/视角参考，不能覆盖本页确认服装。
   - 每个人物最多选 **1 张主图 + 1 张辅助图**；**背面镜头不加脸部辅助图**。
@@ -72,7 +72,7 @@
 - **按需单轨模型无关 Prompt**：统一使用 `ImagePromptType`（`tag`、`natural_language`、`hybrid`），**不得以具体图片模型、checkpoint 或模型家族做业务分支**。
   - 每次编译只生成用户选定的 **1 种 `prompt_type`**（前端默认对齐当前默认生图工具的 `prompt_type`），每页仅发起 **1 次 LLM 调用**并落库 **1 条正向 `ImageSpec`**；切换不同格式工具时再按需编译目标格式即可，同页不同格式独立共存，同页同类型只保留 1 条当前有效规格。
   - `ImageSpec` 只保存正向提示词与参考图方案，不保存 `negative_prompt` 或 `negative_prompt_preset_id`。
-  - 全局 Negative Prompt preset 在「设置 → 生图工具」统一管理（允许 `tag_content` 或 `natural_language_content` 单独留空，至少一项非空），出图提交时按工具 `prompt_type` 解析注入（`hybrid` 按“自然语言 + 换行 + tag”拼接非空部分）；ShotPlanner 规则预设仍在生图准备页管理。
+  - 全局 Negative Prompt preset 在「设置 → 生图工具」统一管理（允许 `tag_content` 或 `natural_language_content` 单独留空，至少一项非空；初始化默认提供中文默认预设与英文备选预设），出图提交时按工具 `prompt_type` 解析注入（`hybrid` 按“自然语言 + 换行 + tag”拼接非空部分）；ShotPlanner 规则预设仍在生图准备页管理。
 - **确定性逐页上下文**：
   - 组合项目级 `project_character`、分段级 `script_section_character`、项目级 `project_scene`、已批准视觉资产、单页 4 字段脚本与本页 `scene_conditions`（固定场景与本页条件分别组织）。
   - **按页直接构建确定性上下文**，上下文与 Hash 直接保存在 `page_shot_plan.context` / `context_hash` 与 `image_spec.context_hash` 中；动作、表情、湿衣/破损等本页变化由 `visual_description` 与 `temporary_state` 直接表达。

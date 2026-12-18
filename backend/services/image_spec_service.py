@@ -92,14 +92,34 @@ class ImageSpecService:
         )
         self.repository.ensure_default_prompt_preset(
             kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
-            name="Default negative prompt",
-            description="Generic negative prompt for structured comic image generation.",
-            content="low quality, blurry, bad anatomy, extra fingers, text, watermark",
-            tag_content="low quality, blurry, bad anatomy, extra fingers, text, watermark",
+            name="默认负向词（中文）",
+            description="中文正向生图默认负向词预设，适配标签、自然语言与混合模式。",
+            content="低质量，模糊，解剖错误，多余手指，扭曲肢体，人脸崩坏，画面文字，乱码，水印，分镜框，对白气泡",
+            tag_content="低质量，模糊，解剖错误，多余手指，扭曲肢体，人脸崩坏，画面文字，乱码，水印，分镜框，对白气泡",
             natural_language_content=(
-                "Avoid low quality, blur, incorrect anatomy, extra fingers, text, and watermarks."
+                "避免画面模糊、低质量、人体比例或肢体扭曲、多余手指、人脸崩坏、违背物理的悬浮物、"
+                "多余或畸变文字乱码、水印、分镜边框与对白气泡。"
             ),
         )
+        existing_negatives = self.repository.list_prompt_presets(
+            ImagePromptPresetKind.NEGATIVE_PROMPT
+        )
+        if not any(
+            item.name in {"Default negative prompt", "Default negative prompt (EN)"}
+            for item in existing_negatives
+        ):
+            self.repository.create_prompt_preset(
+                name="Default negative prompt (EN)",
+                description="English negative prompt preset for English positive prompts.",
+                kind=ImagePromptPresetKind.NEGATIVE_PROMPT,
+                content="low quality, blurry, bad anatomy, extra fingers, distorted limbs, garbled text, watermark, comic panel borders, speech bubbles",
+                tag_content="low quality, blurry, bad anatomy, extra fingers, distorted limbs, garbled text, watermark, comic panel borders, speech bubbles",
+                natural_language_content=(
+                    "Avoid low quality, blur, bad anatomy, extra fingers, distorted limbs, "
+                    "garbled text, watermarks, panel borders, and speech bubbles."
+                ),
+                is_default=False,
+            )
 
     def list_presets(
         self,

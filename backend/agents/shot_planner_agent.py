@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Any
 
 from langchain_core.messages import HumanMessage
@@ -20,12 +21,13 @@ _PROMPT_TYPE_GUIDANCE: dict[ImagePromptType, str] = {
         "出场人物方位/身份/核心造型/动作/表情/本页临时状态、可见道具与场景环境/光照/天气氛围；禁止写成整段长散文或带标题列表。"
     ),
     ImagePromptType.NATURAL_LANGUAGE: (
-        "输出连贯、具体的自然语言画面描述，按“镜头构图 → 动作与表情交互 → 本页临时状态覆写 → 核心外貌与造型锚点 → "
-        "可见道具与场景光影氛围”顺序展开；多人时标明各自画面方位防止串位，不要输出标签堆砌、质量套话或编号清单。"
+        "输出精炼连贯的自然语言画面描述（中文约 150–280 字，英文约 80–160 词），按“竖版镜头构图 → "
+        "核心动作与明确视线 → 本页临时状态覆写 → 画面内可见的外貌与造型锚点 → 道具与场景光影氛围”顺序展开；"
+        "只写当前景别内实际可见的部位，多人标明画面方位，不要输出标签堆砌、质量套话或冗长散文。"
     ),
     ImagePromptType.HYBRID: (
-        "第一段输出自然语言画面描述（突出镜头层次、动作交互与临时状态覆写），换行后第二段输出精炼的逗号分隔原子视觉标签短语，"
-        "两段内容一致且互补，不包含标题前缀。"
+        "第一段输出精炼自然语言画面描述（突出竖版镜头层次、核心动作交互、视线落点与临时状态覆写，只写景别内可见部位），"
+        "换行后第二段输出精炼的逗号分隔原子视觉标签短语，两段内容一致且互补，不包含标题前缀。"
     ),
 }
 
@@ -33,7 +35,7 @@ _PROMPT_TYPE_GUIDANCE: dict[ImagePromptType, str] = {
 class ShotPlannerAgent:
     """单次调用规划当前页参考选图元数据并直接生成目标格式的正向生图 Prompt。"""
 
-    VERSION = "11"
+    VERSION = "12"
 
     def __init__(
         self,
@@ -128,7 +130,8 @@ class ShotPlannerAgent:
                     content="\n\n".join(
                         [
                             "本页结构化脚本：\n" + canonical_json(page),
-                            "本页只读角色基准、当前造型和场景设定：\n" + canonical_json(snapshot),
+                            "本页只读角色基准、当前造型和场景设定：\n"
+                            + canonical_json(self._visual_snapshot_for_planner(snapshot)),
                             "可用结构控制：\n" + canonical_json(available_controls),
                             self.reference_protocol.format(
                                 allowed_visible_prop_keys=canonical_json(sorted(known_prop_keys)),
@@ -165,6 +168,19 @@ class ShotPlannerAgent:
         else:
             plan["warnings"] = []
         return plan
+
+    @staticmethod
+    def _visual_snapshot_for_planner(snapshot: dict[str, Any]) -> dict[str, Any]:
+        """过滤角色身份/故事背景等非视觉叙事字段，让 ShotPlanner 聚焦可画视觉信息。"""
+        cleaned = deepcopy(snapshot)
+        for character in cleaned.get("characters") or []:
+            if not isinstance(character, dict):
+                continue
+            identity = character.get("identity")
+            if isinstance(identity, dict):
+                identity.pop("role", None)
+                identity.pop("background", None)
+        return cleaned
 
     @staticmethod
     def _build_llm(llm_config: Any | None) -> Any:

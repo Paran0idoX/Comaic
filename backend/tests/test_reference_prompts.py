@@ -190,3 +190,39 @@ def test_reference_task_injects_unified_negative_prompt_and_supports_per_run_ove
     )
     assert empty_task.runs[0].negative_prompt == ""
     assert empty_task.runs[0].applied_spec["prompt"]["negative"] == ""
+
+
+def test_ensure_default_presets_seeds_chinese_default_and_english_negative_presets(catalog_fixture):
+    session = catalog_fixture["session"]
+    spec_service = ImageSpecService(ImageSpecRepository(session))
+    spec_service.ensure_default_presets()
+    negatives = spec_service.list_presets(ImagePromptPresetKind.NEGATIVE_PROMPT)
+    by_name = {item.name: item for item in negatives}
+    assert "默认负向词（中文）" in by_name
+    assert by_name["默认负向词（中文）"].is_default is True
+    assert "避免" in by_name["默认负向词（中文）"].natural_language_content
+    assert "Default negative prompt (EN)" in by_name
+    assert by_name["Default negative prompt (EN)"].is_default is False
+    assert "Avoid" in by_name["Default negative prompt (EN)"].natural_language_content
+
+
+def test_shot_planner_filters_non_visual_identity_fields_before_llm_call():
+    from backend.agents.shot_planner_agent import ShotPlannerAgent
+
+    raw = {
+        "characters": [
+            {
+                "character_key": "su_wan",
+                "name": "苏晚",
+                "identity": {
+                    "role": "女主",
+                    "background": "长段背景故事",
+                    "appearance": "30岁女性，整齐盘发",
+                },
+            }
+        ]
+    }
+    filtered = ShotPlannerAgent._visual_snapshot_for_planner(raw)
+    assert filtered["characters"][0]["identity"] == {"appearance": "30岁女性，整齐盘发"}
+    # 不修改调用方原快照对象
+    assert raw["characters"][0]["identity"]["role"] == "女主"

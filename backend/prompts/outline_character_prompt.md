@@ -27,4 +27,4 @@
 - role：角色身份、叙事功能或关系。
 - background：角色背景设定。
 - appearance：具体可画的固定样貌，例如大致年龄段、体型比例、五官特征、发色瞳色、固定疤痕/胎记等不可变识别特征；若大纲只写了抽象气质（如“清秀、冷漠”），在不违背大纲的前提下转化为可直接绘制的视觉外观特征。
-- default_hairstyle / default_clothing / default_accessories / default_color_palette：默认造型，只作为脚本阶段的默认参考；非人类角色按实际可见外观填写色彩，不适用项留空字符串。
+- default_hairstyle / default_clothing / default_accessories / default_color_palette：默认造型，只作为脚本阶段的默认参考；`default_clothing` 与 `default_color_palette` 只写单一、具体、可直接绘制的款式与配色（写明袖长、裙长或裤长、鞋履以及每件衣物的唯一主色），禁止写“灰白、藏蓝、黑色为主”等多色备选范围，也禁止混入“仅作居家默认基准，外出装或弄乱一律视为临时变化”等规则备注；非人类角色按实际可见外观填写色彩，不适用项留空字符串。
