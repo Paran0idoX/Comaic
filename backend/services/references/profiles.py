@@ -125,14 +125,25 @@ class ReferencePromptCacheService:
                     or outfit.status in {ApprovalStatus.ARCHIVED, ApprovalStatus.DELETED}
                 ):
                     raise AppError("reference.outfit_invalid", status_code=422)
+                outfit_garments = list(outfit.garment_components or [])
+                outfit_layers = list(outfit.layer_order or [])
+                outfit_colors = list(outfit.colors or [])
+                outfit_accessories = list(outfit.accessories or [])
+                # 指定服装造型时剥离角色默认服装与默认色彩摘要，防止居家/默认衣着污染换装提示词。
+                if outfit_garments or outfit_layers:
+                    fields["default_clothing"] = ""
+                    if not outfit_colors:
+                        fields["default_color_palette"] = ""
+                if outfit_accessories:
+                    fields["default_accessories"] = ""
                 fields["outfit_variant"] = {
                     "name": outfit.name or "",
-                    "garment_components": list(outfit.garment_components or []),
-                    "layer_order": list(outfit.layer_order or []),
-                    "colors": list(outfit.colors or []),
+                    "garment_components": outfit_garments,
+                    "layer_order": outfit_layers,
+                    "colors": outfit_colors,
                     "materials": list(outfit.materials or []),
                     "patterns": list(outfit.patterns or []),
-                    "accessories": list(outfit.accessories or []),
+                    "accessories": outfit_accessories,
                     "trigger_tokens": list(outfit.trigger_tokens or []),
                 }
             return fields

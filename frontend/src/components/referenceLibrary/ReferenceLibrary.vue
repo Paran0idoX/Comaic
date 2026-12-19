@@ -72,12 +72,22 @@ import {
   reduceReferenceGenerationEvent,
 } from '@/runs/referenceGeneration'
 import { useJobsStore } from '@/stores/jobs'
+import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
+import {
+  inferReferenceTierForTool,
+  isValidRenderSize,
+  MAX_RENDER_DIMENSION,
+  MIN_RENDER_DIMENSION,
+  referenceSizeForTier,
+  RENDER_DIMENSION_STEP,
+  type ReferenceSizeTierKey,
+} from '@/utils/resolutionPresets'
 import { formatLocalDateTime } from '@/utils/datetime'
 import {
   assetImageUrl,
   autoFaceAsset,
+  autoIdentityAssets,
   buildApprovedSlotMap,
-  defaultReferenceSize,
   outfitLabel,
   ownerAssets,
   sameReferenceSlot,
@@ -351,16 +361,10 @@ const sourceOptions = computed(() =>
       ['character', 'scene', 'prop'].includes(asset.entity_type),
   ),
 )
-const autoSource = computed(() =>
-  editorOwner.value?.category === 'character' &&
-  editorProjectId.value !== null &&
-  generateForm.roles.some((role) => role !== 'identity_face')
-    ? autoFaceAsset(editorAssets.value, editorOwner.value, editorProjectId.value)
-    : null,
-)
 const selectedTool = computed(() =>
   editorTools.value.find((tool) => tool.id === generateForm.tool_preset_id),
 )
+const toolSupportsNegative = computed(() => toolSupportsNegativePrompt(selectedTool.value))
 const supportsSize = (tool: ImageGenerationTool) =>
   tool.provider === 'openai_images_compatible' ||
   tool.provider === 'gemini_generate_content' ||
@@ -371,13 +375,23 @@ const toolSupportsSize = computed(() => Boolean(selectedTool.value && supportsSi
 const sizesValid = computed(() =>
   generateForm.roles.every((role) => {
     const size = generateForm.sizes[role]
-    return (
-      size &&
-      [size.width, size.height].every(
-        (value) => Number.isInteger(value) && value >= 256 && value <= 2048 && value % 32 === 0,
-      )
-    )
+    return Boolean(size && isValidRenderSize(size.width, size.height))
   }),
+)
+
+const referenceSizeTiers: readonly ReferenceSizeTierKey[] = ['1k', '2k', '3k']
+const applyReferenceSizeTier = (tier: ReferenceSizeTierKey) => {
+  for (const role of roleOptions.value) {
+    generateForm.sizes[role] = referenceSizeForTier(role, tier)
+  }
+}
+
+watch(
+  () => generateForm.tool_preset_id,
+  () => {
+    if (!generateDialog.value) return
+    applyReferenceSizeTier(inferReferenceTierForTool(selectedTool.value))
+  },
 )
 const requiresCanvas = computed(() =>
   Boolean(selectedTool.value?.capabilities.reference_images?.requires_canvas),
@@ -405,14 +419,30 @@ const toolSupportsImages = computed(
       ),
     ),
 )
+const autoSource = computed(() =>
+  editorOwner.value?.category === 'character' &&
+  editorProjectId.value !== null &&
+  generateForm.roles.some((role) => role !== 'identity_face')
+    ? autoFaceAsset(editorAssets.value, editorOwner.value, editorProjectId.value)
+    : null,
+)
+const autoSources = computed(() =>
+  editorOwner.value && editorProjectId.value !== null && toolSupportsImages.value
+    ? autoIdentityAssets(
+        editorAssets.value,
+        editorOwner.value,
+        editorProjectId.value,
+        generateForm.roles,
+        Math.max(0, imageCapacity.value - (effectiveCanvasId.value ? 1 : 0)),
+      )
+    : [],
+)
 const effectiveSourceIds = computed(() =>
   generateForm.source_mode === 'none'
     ? []
     : generateForm.source_mode === 'manual'
       ? generateForm.source_asset_ids
-      : autoSource.value && toolSupportsImages.value
-        ? [autoSource.value.id]
-        : [],
+      : autoSources.value.map((asset) => asset.id),
 )
 const selectedSourcesAvailable = computed(() =>
   [...effectiveSourceIds.value, ...(effectiveCanvasId.value ? [effectiveCanvasId.value] : [])].every(
@@ -1422,14 +1452,15 @@ const openGenerator = (role: ReferenceRole) => {
   const sizedTools = props.tools.filter(supportsSize)
   const defaultNegative =
     negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
+  const initialTool =
+    sizedTools.find((tool) => tool.is_default) ?? sizedTools[0] ?? props.tools[0] ?? null
+  const initialTier = inferReferenceTierForTool(initialTool)
   Object.assign(generateForm, {
-    tool_preset_id:
-      sizedTools.find((tool) => tool.is_default)?.id ??
-      sizedTools[0]?.id ??
-      props.tools[0]?.id ??
-      null,
+    tool_preset_id: initialTool?.id ?? null,
     roles: [role],
-    sizes: Object.fromEntries(roleOptions.value.map((item) => [item, defaultReferenceSize(item)])),
+    sizes: Object.fromEntries(
+      roleOptions.value.map((item) => [item, referenceSizeForTier(item, initialTier)]),
+    ),
     candidate_count: 2,
     output_language: null,
     outfit_variant_id: null,
@@ -1482,8 +1513,12 @@ const submitGeneration = async () => {
       prompts: Object.fromEntries(
         generateForm.roles.map((role) => [role, generateForm.prompts[role] || '']),
       ),
-      negative_prompt: generateForm.negative_prompt,
-      negative_prompt_preset_id: generateForm.negative_prompt_preset_id,
+      ...(toolSupportsNegative.value
+        ? {
+            negative_prompt: generateForm.negative_prompt,
+            negative_prompt_preset_id: generateForm.negative_prompt_preset_id,
+          }
+        : {}),
     })
     jobsStore.upsertJob(job)
     receiveTask(task, inputContextScriptId.value)
@@ -2007,14 +2042,17 @@ onBeforeUnmount(() => {
 
     <template v-else-if="selectedOwner">
       <p
-        v-if="category !== 'character' && selectedOwner.description"
+        v-if="category !== 'character' && selectedOwner.description && activeCategoryRoles.length > 1"
         class="owner-summary"
       >
         <span>{{ selectedOwner.description }}</span>
       </p>
 
-      <!-- 4 视角（或场景/道具）槽位卡片：直接内嵌已确认参考图缩略图 -->
-      <div class="role-grid">
+      <!-- 4 视角（或单槽场景/道具左图右文布局）：消除场景/道具 1 槽位套 4 列网格留下的 75% 空白死区 -->
+      <div
+        class="role-grid"
+        :class="{ 'role-grid--single': activeCategoryRoles.length === 1 }"
+      >
         <article v-for="role in activeCategoryRoles" :key="role" class="role-card">
           <div class="role-card__header">
             <strong>{{ roleLabel(role) }}</strong>
@@ -2073,6 +2111,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </article>
+        <aside
+          v-if="activeCategoryRoles.length === 1"
+          class="role-single-context"
+        >
+          <div class="role-single-context__header">
+            <strong>{{ selectedOwner.name }}</strong>
+            <span class="role-single-context__kind">
+              {{ t(`referenceLibrary.categories.${category}`) }}
+            </span>
+          </div>
+          <p class="role-single-context__desc">
+            {{ selectedOwner.description || t('referenceLibrary.fixedSceneHelp') }}
+          </p>
+        </aside>
       </div>
 
       <div class="assets-heading">
@@ -2262,6 +2314,7 @@ onBeforeUnmount(() => {
     <!-- 固定道具创建/编辑弹窗 -->
     <el-dialog
       v-model="subjectDialog"
+      append-to-body
       :title="t(editedSubjectId === null ? 'visualSettings.props.addButton' : 'visualSettings.props.editTitle')"
       width="min(560px, 94vw)"
       :close-on-click-modal="!saving"
@@ -2295,6 +2348,7 @@ onBeforeUnmount(() => {
 
     <el-dialog
       v-model="uploadDialog"
+      append-to-body
       :title="t('referenceLibrary.uploadTitle', { name: editorOwner?.name || '' })"
       width="min(620px, 94vw)"
     >
@@ -2374,6 +2428,7 @@ onBeforeUnmount(() => {
     <!-- 单对象参考图生成弹窗：960px 双栏（左栏参数 + 可折叠高级选项，右栏提示词 + 就绪指示） -->
     <el-dialog
       v-model="generateDialog"
+      append-to-body
       class="reference-generate-dialog"
       :title="t('referenceLibrary.generateTitle', { name: editorOwner?.name || '' })"
       width="min(960px, calc(100vw - 32px))"
@@ -2485,6 +2540,20 @@ onBeforeUnmount(() => {
                   </span>
                 </template>
                 <div class="size-inline-list">
+                  <div v-if="toolSupportsSize" class="size-tier-row">
+                    <span class="size-tier-row__label">{{ t('referenceLibrary.sizeTierLabel') }}</span>
+                    <div class="size-tier-row__actions">
+                      <el-button
+                        v-for="tier in referenceSizeTiers"
+                        :key="tier"
+                        size="small"
+                        plain
+                        @click="applyReferenceSizeTier(tier)"
+                      >
+                        {{ t(`referenceLibrary.sizeTiers.${tier}`) }}
+                      </el-button>
+                    </div>
+                  </div>
                   <div
                     v-for="role in generateForm.roles"
                     :key="role"
@@ -2497,9 +2566,9 @@ onBeforeUnmount(() => {
                         class="tabular size-inline-input"
                         size="small"
                         controls-position="right"
-                        :min="256"
-                        :max="2048"
-                        :step="32"
+                        :min="MIN_RENDER_DIMENSION"
+                        :max="MAX_RENDER_DIMENSION"
+                        :step="RENDER_DIMENSION_STEP"
                         step-strictly
                         :disabled="!toolSupportsSize"
                         :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
@@ -2510,9 +2579,9 @@ onBeforeUnmount(() => {
                         class="tabular size-inline-input"
                         size="small"
                         controls-position="right"
-                        :min="256"
-                        :max="2048"
-                        :step="32"
+                        :min="MIN_RENDER_DIMENSION"
+                        :max="MAX_RENDER_DIMENSION"
+                        :step="RENDER_DIMENSION_STEP"
                         step-strictly
                         :disabled="!toolSupportsSize"
                         :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
@@ -2717,6 +2786,7 @@ onBeforeUnmount(() => {
             <div class="gen-dialog-negative__header">
               <span>{{ t('negativePresets.runNegativeLabel') }}</span>
               <RouterLink
+                v-if="toolSupportsNegative"
                 :to="settingsNegativePresetsLocation"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -2725,32 +2795,37 @@ onBeforeUnmount(() => {
                 {{ t('negativePresets.manageLink') }}
               </RouterLink>
             </div>
-            <el-select
-              v-if="negativePresets.length > 0"
-              v-model="generateForm.negative_prompt_preset_id"
-              size="small"
-              clearable
-              :value-on-clear="null"
-              :aria-label="t('negativePresets.selectPresetPlaceholder')"
-              :placeholder="t('negativePresets.selectPresetPlaceholder')"
-              @change="handleNegativePresetChange"
-            >
-              <el-option
-                v-for="preset in negativePresets"
-                :key="preset.id"
-                :value="preset.id"
-                :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+            <p v-if="!toolSupportsNegative" class="help">
+              {{ t('imageGeneration.negativePrompt.unsupportedHint') }}
+            </p>
+            <template v-else>
+              <el-select
+                v-if="negativePresets.length > 0"
+                v-model="generateForm.negative_prompt_preset_id"
+                size="small"
+                clearable
+                :value-on-clear="null"
+                :aria-label="t('negativePresets.selectPresetPlaceholder')"
+                :placeholder="t('negativePresets.selectPresetPlaceholder')"
+                @change="handleNegativePresetChange"
+              >
+                <el-option
+                  v-for="preset in negativePresets"
+                  :key="preset.id"
+                  :value="preset.id"
+                  :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+                />
+              </el-select>
+              <el-input
+                v-model="generateForm.negative_prompt"
+                type="textarea"
+                :rows="3"
+                :aria-label="t('negativePresets.runNegativeLabel')"
+                :placeholder="t('negativePresets.runNegativePlaceholder')"
+                @input="negativePromptEdited = true"
               />
-            </el-select>
-            <el-input
-              v-model="generateForm.negative_prompt"
-              type="textarea"
-              :rows="3"
-              :aria-label="t('negativePresets.runNegativeLabel')"
-              :placeholder="t('negativePresets.runNegativePlaceholder')"
-              @input="negativePromptEdited = true"
-            />
-            <p class="help">{{ t('negativePresets.runNegativeHint') }}</p>
+              <p class="help">{{ t('negativePresets.runNegativeHint') }}</p>
+            </template>
           </div>
         </div>
       </el-form>
@@ -2983,12 +3058,56 @@ onBeforeUnmount(() => {
   max-width: 100%;
 }
 
-/* 4 视角槽位卡片：内嵌已确认参考图缩略图 */
+/* 4 视角槽位卡片：内嵌已确认参考图缩略图；单槽位（场景/道具）采用左图右设定描述布局，消除右侧 75% 空置。 */
 .role-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 22px;
+}
+
+.role-grid--single {
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.role-single-context {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.role-single-context__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.role-single-context__header strong {
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.role-single-context__kind {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.role-single-context__desc {
+  margin: 0;
+  max-width: 72ch;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .role-card {
@@ -3314,6 +3433,29 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
+.size-tier-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.size-tier-row__label {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.size-tier-row__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.size-tier-row__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
 .size-inline-row {
   display: flex;
   align-items: center;
@@ -3476,7 +3618,8 @@ onBeforeUnmount(() => {
     margin-left: 0;
   }
 
-  .role-grid {
+  .role-grid,
+  .role-grid--single {
     grid-template-columns: minmax(0, 1fr);
   }
 

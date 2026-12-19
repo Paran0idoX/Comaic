@@ -363,7 +363,13 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
 .job-drawer__toolbar-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  max-width: 100%;
+}
+
+.job-drawer__toolbar-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .scope-filter {

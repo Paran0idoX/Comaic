@@ -79,7 +79,7 @@ def _plan(view="front", framing="full_body") -> dict:
     "view,framing,roles",
     [
         ("front", "face", ["identity_face", "identity_full_body"]),
-        ("front", "half_body", ["identity_full_body", "identity_face"]),
+        ("front", "half_body", ["identity_face", "identity_full_body"]),
         ("front", "full_body", ["identity_full_body", "identity_face"]),
         ("side", "full_body", ["identity_side", "identity_full_body", "identity_face"]),
         (
@@ -119,6 +119,29 @@ def test_unknown_framing_uses_full_body_and_explicit_back_view_skips_face() -> N
     selected_back = ReferenceSelectionService.select(snapshot=_snapshot(), shot_plan=back_plan)
     assert selected_back["items"][0]["role"] == "identity_back"
     assert not any(item["role"] == "identity_face" for item in selected_back["items"])
+
+
+def test_half_body_prioritizes_face_primary_and_attaches_matching_body_auxiliary() -> None:
+    """半身镜头优先将清晰脸部作为主参考，同时附带对应造型的全身图作辅助穿搭锚点；纯脸部特写不附带全身图。"""
+    snapshot = _snapshot()
+    half_selected = ReferenceSelectionService.select(
+        snapshot=snapshot, shot_plan=_plan("three_quarter", "half_body")
+    )
+    char_items = [
+        item for item in half_selected["items"] if item["owner"]["category"] == "character"
+    ]
+    assert [item["role"] for item in char_items] == ["identity_face", "identity_full_body"]
+    assert char_items[0]["is_primary"] is True
+    assert char_items[1]["is_primary"] is False
+    assert char_items[1]["reason_code"] == "reference.selection.body_outfit_detail"
+
+    face_selected = ReferenceSelectionService.select(
+        snapshot=snapshot, shot_plan=_plan("front", "face")
+    )
+    face_char_items = [
+        item for item in face_selected["items"] if item["owner"]["category"] == "character"
+    ]
+    assert [item["role"] for item in face_char_items] == ["identity_face"]
 
 
 @pytest.mark.parametrize(

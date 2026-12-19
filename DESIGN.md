@@ -111,6 +111,6 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
   - 浅冰灰蓝底 `#EEF2F8`，宽 `236px`，可折叠至 `64px`，`< 768px` 收为顶栏抽屉。
   - 使用原生 `<RouterLink>` 呈现 `01–05` 工序与底部 `系统设置`，不放任何彩色状态圆点；激活项为纯白卡 `#FFFFFF` + `#145CE0` 文字 + 左侧 `3px` 品牌渐变竖条。
 - **顶部栏（`TopBar.vue`）**：
-  - 固定 `56px` 高度：左侧为页面唯一 `<h1>` 与纯粹项目下拉（管理增删改统一进入独立 `ProjectManagerDialog`）；右侧为后台任务聚合胶囊（打开 `JobActivityDrawer`，移除 5 秒轮询）与 `中 / EN` 切换。
+  - 固定 `56px` 高度，内层容器与 `.app-shell__content` 统一对齐 `--workspace-max-width: 2160px`（兼顾 `1440×900` 与 4K 逻辑视口 `2560×1440`）：左侧为页面唯一 `<h1>` 与纯粹项目下拉（管理增删改统一进入独立 `ProjectManagerDialog`）；右侧为后台任务聚合胶囊（打开 `JobActivityDrawer`，移除 5 秒轮询）与 `中 / EN` 切换。
 - **项目与脚本上下文继承（`stores/projectContext.ts`）**：
   - 按 `projectId` 持久化记住最近操作的 `script_task_id`，并在项目删除或刷新列表后清理已删除项目残留，在 `/scripts`、`/visual-settings`、`/image-specs`、`/image-generation` 之间切换时自动携带。

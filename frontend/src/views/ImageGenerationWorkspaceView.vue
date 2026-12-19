@@ -6,6 +6,7 @@ import {
   Search,
   Select,
   Setting,
+  Switch,
   VideoPause,
   View,
 } from '@element-plus/icons-vue'
@@ -57,6 +58,23 @@ import {
   type ReferenceCharacter,
 } from '@/api/references'
 import { listProjectScripts, type ComicScript } from '@/api/scripts'
+import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
+import {
+  applyAspectRatioChange,
+  applyResolutionTierChange,
+  ASPECT_RATIO_OPTIONS,
+  detectAspectRatio,
+  detectResolutionTier,
+  extractComfyWorkflowDefaultSize,
+  formatMegapixels,
+  isValidRenderSize,
+  MAX_RENDER_DIMENSION,
+  MIN_RENDER_DIMENSION,
+  normalizeRenderDimension,
+  RENDER_DIMENSION_STEP,
+  RESOLUTION_PRESET_GROUPS,
+  type ResolutionTierKey,
+} from '@/utils/resolutionPresets'
 import {
   listOutfits,
   listProjectProps,
@@ -354,13 +372,73 @@ const pageFormatMismatchText = (page: ImageGenerationPage): string | null => {
   })
 }
 
-const negativePromptStatus = computed<'default' | 'custom' | 'empty'>(() => {
+const selectedWorkflowSupportsNegative = computed(() =>
+  toolSupportsNegativePrompt(selectedWorkflow.value),
+)
+
+const aspectRatioOptions = ASPECT_RATIO_OPTIONS
+const resolutionTierOptions = RESOLUTION_PRESET_GROUPS
+
+const activeAspectRatio = computed(() =>
+  detectAspectRatio(generationForm.width, generationForm.height),
+)
+
+const activeResolutionTier = computed(() =>
+  detectResolutionTier(generationForm.width, generationForm.height),
+)
+
+const currentMegapixels = computed(() =>
+  formatMegapixels(generationForm.width, generationForm.height),
+)
+
+const sizeWithinPixelBudget = computed(
+  () =>
+    !selectedWorkflowSupportsSize.value ||
+    isValidRenderSize(
+      normalizeRenderDimension(generationForm.width, 1024),
+      normalizeRenderDimension(generationForm.height, 1536),
+    ),
+)
+
+const handleAspectRatioChange = (ratio: string) => {
+  if (!ratio) return
+  const next = applyAspectRatioChange(generationForm.width, generationForm.height, ratio)
+  generationForm.width = next.width
+  generationForm.height = next.height
+}
+
+const handleResolutionTierChange = (tier: ResolutionTierKey) => {
+  if (!tier) return
+  const next = applyResolutionTierChange(generationForm.width, generationForm.height, tier)
+  generationForm.width = next.width
+  generationForm.height = next.height
+}
+
+const swapDimensions = () => {
+  const nextWidth = generationForm.height
+  const nextHeight = generationForm.width
+  generationForm.width = nextWidth
+  generationForm.height = nextHeight
+}
+
+const syncDimensionsFromWorkflowDefault = () => {
+  const workflowDefault = extractComfyWorkflowDefaultSize(selectedWorkflow.value)
+  if (!workflowDefault) return
+  generationForm.width = workflowDefault.width
+  generationForm.height = workflowDefault.height
+}
+
+const negativePromptStatus = computed<'default' | 'custom' | 'empty' | 'unsupported'>(() => {
+  if (!selectedWorkflowSupportsNegative.value) return 'unsupported'
   if (negativePromptText.value.trim().length === 0) return 'empty'
   if (negativePromptEdited.value) return 'custom'
   return 'default'
 })
 
 const negativePromptStatusLabel = computed(() => {
+  if (negativePromptStatus.value === 'unsupported') {
+    return t('imageGeneration.negativePrompt.statusUnsupported')
+  }
   if (negativePromptStatus.value === 'empty') {
     return t('imageGeneration.negativePrompt.statusEmpty')
   }
@@ -372,6 +450,7 @@ const negativePromptStatusLabel = computed(() => {
 
 const negativePromptFormatMismatch = computed(
   () =>
+    selectedWorkflowSupportsNegative.value &&
     negativePromptEdited.value &&
     negativePromptEditedFormat.value !== null &&
     selectedWorkflow.value !== null &&
@@ -479,7 +558,11 @@ const openQuickPickerForPage = (pageId: number) => {
   const target = sortedPages.value.find((page) => page.page_id === pageId)
   if (!target || target.images.length === 0) return
   closeQuickPicker()
-  quickPageIds.value = sortedPages.value.map((page) => page.page_id)
+  // 从单页卡片直进暗室选图时仅载入有候选图的页，避免 100 页长篇在空页间打转。
+  const withCandidates = sortedPages.value.filter((page) => page.images.length > 0)
+  quickPageIds.value = (withCandidates.length > 0 ? withCandidates : sortedPages.value).map(
+    (page) => page.page_id,
+  )
   quickPageId.value = pageId
   quickDialog.value = true
 }
@@ -525,10 +608,8 @@ const handleViewTabKeydown = (event: KeyboardEvent) => {
   }
 }
 
-const normalizedDimension = (value: unknown, fallback: number) => {
-  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value / 32) * 32 : fallback
-  return Math.max(256, Math.min(2048, num))
-}
+const normalizedDimension = (value: unknown, fallback: number) =>
+  normalizeRenderDimension(value, fallback)
 
 const normalizedCandidatesPerPage = computed(() => {
   const raw = generationForm.candidates_per_page
@@ -540,6 +621,7 @@ const canGenerate = computed(
   () =>
     selectedTaskId.value !== null &&
     selectedWorkflowId.value !== null &&
+    sizeWithinPixelBudget.value &&
     targetPages.value.length > 0 &&
     targetPages.value.every(pageSpecificationReady) &&
     !generationRunning.value,
@@ -547,6 +629,9 @@ const canGenerate = computed(
 
 const generateDisabledHint = computed(() => {
   if (canGenerate.value || generationRunning.value) return undefined
+  if (!sizeWithinPixelBudget.value) {
+    return t('imageGeneration.paramBar.pixelBudgetExceeded')
+  }
   if (targetPages.value.some((page) => page.spec_stale)) {
     return t('imageGeneration.pages.staleHelp')
   }
@@ -1225,8 +1310,12 @@ const streamPayload = () => ({
       : 600,
   candidates_per_page: normalizedCandidatesPerPage.value,
   seed_strategy: generationForm.seed_strategy,
-  negative_prompt: negativePromptText.value,
-  negative_prompt_preset_id: selectedNegativePresetId.value,
+  ...(selectedWorkflowSupportsNegative.value
+    ? {
+        negative_prompt: negativePromptText.value,
+        negative_prompt_preset_id: selectedNegativePresetId.value,
+      }
+    : {}),
 })
 
 const continuationPayload = (batch: GenerationTask) => ({
@@ -2004,8 +2093,12 @@ const confirmQuickImage = async (imageId: number) => {
     return
   }
   const index = quickPages.value.findIndex((item) => item.page_id === page.page_id)
-  const next = index >= 0 ? quickPages.value[index + 1] : undefined
-  if (next) changeQuickPage(next.page_id)
+  // 优先跳过无候选空页直达下一张有候选图的页；若后方均为无候选空页，则视当前已选完。
+  const nextWithCandidates =
+    index >= 0
+      ? quickPages.value.slice(index + 1).find((item) => item.images.length > 0)
+      : undefined
+  if (nextWithCandidates) changeQuickPage(nextWithCandidates.page_id)
   else quickReachedEnd.value = true
 }
 
@@ -2345,6 +2438,7 @@ watch([selectedBatchId, () => selectedBatch.value?.id ?? null], () => {
 
 watch(selectedWorkflowId, () => {
   generationActionError.value = null
+  syncDimensionsFromWorkflowDefault()
   syncNegativePromptFromPreset(false)
   if (negativePromptFormatMismatch.value) {
     negativePanelExpanded.value = true
@@ -2584,9 +2678,9 @@ onBeforeUnmount(() => {
             v-model="generationForm.width"
             size="small"
             class="generation-param-bar__dim tabular"
-            :min="256"
-            :max="2048"
-            :step="32"
+            :min="MIN_RENDER_DIMENSION"
+            :max="MAX_RENDER_DIMENSION"
+            :step="RENDER_DIMENSION_STEP"
             :value-on-clear="1024"
             step-strictly
             :controls="false"
@@ -2598,19 +2692,75 @@ onBeforeUnmount(() => {
             v-model="generationForm.height"
             size="small"
             class="generation-param-bar__dim tabular"
-            :min="256"
-            :max="2048"
-            :step="32"
+            :min="MIN_RENDER_DIMENSION"
+            :max="MAX_RENDER_DIMENSION"
+            :step="RENDER_DIMENSION_STEP"
             :value-on-clear="1536"
             step-strictly
             :controls="false"
             :disabled="generationRunning || !selectedWorkflowSupportsSize"
             :aria-label="t('imageGeneration.paramBar.heightLabel')"
           />
+          <el-button
+            size="small"
+            plain
+            class="generation-param-bar__swap"
+            :icon="Switch"
+            :disabled="generationRunning || !selectedWorkflowSupportsSize"
+            :title="t('imageGeneration.paramBar.swapDimensions')"
+            :aria-label="t('imageGeneration.paramBar.swapDimensions')"
+            @click="swapDimensions"
+          />
+          <span class="generation-param-bar__presets">
+            <el-select
+              :model-value="activeAspectRatio"
+              size="small"
+              class="generation-param-bar__ratio"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :placeholder="t('imageGeneration.paramBar.aspectPresets')"
+              :aria-label="t('imageGeneration.paramBar.aspectPresets')"
+              @change="handleAspectRatioChange"
+            >
+              <el-option
+                v-for="item in aspectRatioOptions"
+                :key="item.ratio"
+                :label="item.ratio"
+                :value="item.ratio"
+              />
+            </el-select>
+            <el-select
+              :model-value="activeResolutionTier"
+              size="small"
+              class="generation-param-bar__tier"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :placeholder="t('imageGeneration.paramBar.resolutionTier')"
+              :aria-label="t('imageGeneration.paramBar.resolutionTier')"
+              @change="handleResolutionTierChange"
+            >
+              <el-option
+                v-for="tier in resolutionTierOptions"
+                :key="tier.key"
+                :label="t(`imageGeneration.paramBar.resolutionTiers.${tier.key}`)"
+                :value="tier.key"
+              />
+            </el-select>
+          </span>
+          <span
+            v-if="selectedWorkflowSupportsSize && currentMegapixels && (!activeResolutionTier || !sizeWithinPixelBudget)"
+            class="generation-param-bar__mp tabular"
+            :class="{ 'is-exceeded': !sizeWithinPixelBudget }"
+            :title="
+              !sizeWithinPixelBudget
+                ? t('imageGeneration.paramBar.pixelBudgetExceeded')
+                : undefined
+            "
+          >
+            {{ currentMegapixels }}
+          </span>
         </div>
 
         <div class="generation-param-bar__scope">
-          <span class="count-pill tabular">
+          <span v-if="canGenerate || selectedPageIds.length > 0" class="count-pill tabular">
             {{
               t(
                 'imageGeneration.paramBar.scopeSummary',
@@ -2622,6 +2772,9 @@ onBeforeUnmount(() => {
                 targetPages.length * normalizedCandidatesPerPage,
               )
             }}
+          </span>
+          <span v-else class="generation-param-bar__hint">
+            {{ t('imageGeneration.paramBar.selectPagesHint') }}
           </span>
           <el-button
             v-if="selectedPageIds.length > 0"
@@ -2637,6 +2790,7 @@ onBeforeUnmount(() => {
 
         <div class="generation-param-bar__right">
           <el-button
+            v-if="selectedWorkflowSupportsNegative"
             size="small"
             plain
             :type="
@@ -2666,6 +2820,7 @@ onBeforeUnmount(() => {
 
       <section
         v-if="
+          selectedWorkflowSupportsNegative &&
           negativePanelExpanded &&
           workflows.length > 0 &&
           selectedTaskId !== null &&
@@ -3134,15 +3289,6 @@ onBeforeUnmount(() => {
         aria-labelledby="gen-view-tab-results"
         class="sheet result-panel"
       >
-        <header class="panel-header result-panel__header">
-          <h2>{{ t('imageGeneration.tabs.results') }}</h2>
-          <span class="muted tabular">
-            {{
-              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
-            }}
-          </span>
-        </header>
-
         <div class="result-toolbar workspace-toolbar">
           <el-input
             v-model="pageSearch"
@@ -3263,6 +3409,12 @@ onBeforeUnmount(() => {
               )
             }}
           </el-button>
+          <span class="workspace-toolbar__spacer" />
+          <span class="muted tabular result-toolbar__count">
+            {{
+              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
+            }}
+          </span>
         </div>
 
         <div v-if="paginatedPages.length > 0" v-loading="loadingPages" class="page-results">
@@ -3382,6 +3534,12 @@ onBeforeUnmount(() => {
                   class="image-card__img"
                 />
                 <div class="image-card__actions">
+                  <div class="image-card__meta tabular">
+                    <span class="image-card__meta-id">#{{ image.id }}</span>
+                    <span v-if="image.width && image.height" class="image-card__meta-size">
+                      {{ image.width }}×{{ image.height }}
+                    </span>
+                  </div>
                   <el-tag v-if="image.is_selected" class="image-card__selection" type="success">
                     {{ t('imageGeneration.pages.selected') }}
                   </el-tag>
@@ -3722,7 +3880,7 @@ onBeforeUnmount(() => {
 }
 
 .context-select--task {
-  width: 210px;
+  width: 250px;
   max-width: 100%;
 }
 
@@ -3778,6 +3936,11 @@ onBeforeUnmount(() => {
 .negative-status-pill--empty {
   background: var(--c-job-suspended-bg);
   color: var(--c-job-suspended-fg);
+}
+
+.negative-status-pill--unsupported {
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-muted);
 }
 
 .generation-tool-option {
@@ -3899,7 +4062,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 14px;
+  gap: 8px 10px;
   min-height: 48px;
   padding: 6px 14px;
   min-width: 0;
@@ -3913,7 +4076,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: 260px;
+  width: 220px;
   max-width: 100%;
 }
 
@@ -3928,15 +4091,54 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__num {
-  width: 88px;
+  width: 80px;
 }
 
 .generation-param-bar__dims {
+  flex-wrap: wrap;
   gap: 5px;
 }
 
 .generation-param-bar__dim {
-  width: 72px;
+  width: 64px;
+}
+
+.generation-param-bar__swap {
+  padding: 4px 5px;
+}
+
+.generation-param-bar__presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.generation-param-bar__ratio {
+  width: 78px;
+  max-width: 100%;
+}
+
+.generation-param-bar__tier {
+  width: 112px;
+  max-width: 100%;
+}
+
+.generation-param-bar__mp {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.generation-param-bar__mp.is-exceeded {
+  border-color: var(--el-color-danger-light-5);
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
 }
 
 .generation-param-bar__times {
@@ -3944,17 +4146,32 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
+.generation-param-bar__hint {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.result-toolbar__count {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .generation-param-bar__scope {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .generation-param-bar__right {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .generation-view-tabs {
@@ -4147,13 +4364,13 @@ onBeforeUnmount(() => {
 }
 
 .result-toolbar :deep(.el-input) {
-  flex: 1 1 180px;
+  flex: 1 1 150px;
   min-width: 0;
-  max-width: 240px;
+  max-width: 200px;
 }
 
 .result-toolbar :deep(.el-select) {
-  width: 140px;
+  width: 124px;
 }
 
 .page-range-popover {
@@ -4216,7 +4433,7 @@ onBeforeUnmount(() => {
 .page-results {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  align-items: start;
+  align-items: stretch;
   gap: 14px;
 }
 
@@ -4225,6 +4442,8 @@ onBeforeUnmount(() => {
 }
 
 .page-result {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   padding: 14px;
   border: 1px solid var(--c-border);
@@ -4242,7 +4461,12 @@ onBeforeUnmount(() => {
 
 .page-result__header {
   justify-content: space-between;
+  flex-wrap: nowrap;
   margin-bottom: 10px;
+}
+
+.page-result__header > .el-button {
+  flex-shrink: 0;
 }
 
 .page-result__title h3 {
@@ -4258,6 +4482,10 @@ onBeforeUnmount(() => {
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .page-result__empty {
@@ -4273,6 +4501,9 @@ onBeforeUnmount(() => {
 .page-prompt summary {
   cursor: pointer;
   line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .page-prompt summary span {
@@ -4294,15 +4525,15 @@ onBeforeUnmount(() => {
 
 .image-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 300px));
-  justify-content: center;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 380px));
+  justify-content: start;
   gap: 12px;
   align-items: start;
+  margin-top: auto;
 }
 
 .image-strip--single {
-  grid-template-columns: minmax(0, 300px);
-  justify-content: center;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .image-card {
@@ -4320,7 +4551,7 @@ onBeforeUnmount(() => {
 
 .image-card__img {
   width: 100%;
-  aspect-ratio: 4 / 5;
+  aspect-ratio: 3 / 4;
   display: block;
   background: var(--c-surface-subtle);
 }
@@ -4329,6 +4560,21 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 8px;
   padding: 10px;
+}
+
+.image-card__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--c-ink-muted);
+  line-height: 1.3;
+}
+
+.image-card__meta-id {
+  font-weight: 600;
+  color: var(--c-ink-secondary);
 }
 
 .image-card__selection {
@@ -4418,9 +4664,31 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 
-@container (min-width: 820px) {
+@container (min-width: 760px) {
   .page-results {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1100px) {
+  .page-results {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1500px) {
+  .page-results {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1680px) {
+  .context-select--task {
+    width: 340px;
+  }
+
+  .generation-param-bar__item--tool {
+    width: 310px;
   }
 }
 

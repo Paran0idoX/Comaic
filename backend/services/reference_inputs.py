@@ -210,7 +210,7 @@ def prepare_renderer_spec(
         required.append("reference_image")
     result["required_capabilities"] = required
     if selected:
-        apply_reference_prompt(result, selected)
+        apply_reference_prompt(result, selected, label_format=config.label_format)
     result["renderer_config"] = _snapshot_preset(preset)
     return result
 

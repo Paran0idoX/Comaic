@@ -8,11 +8,11 @@
 
 - **Provider 分类**：仅按 `ImageGenerationProvider` 分为 `comfyui`、`openai_images_compatible` 与 `gemini_generate_content`，**不得用具体图片模型定义项目级能力**。
 - **统一配置入口**：生图工具（`image_generation_tool_preset`）与全局统一负向词预设（`image_prompt_preset`）仅在“设置 → 生图工具”新增、编辑和删除；参考图生成（含批量）与漫画出图只选择已有工具与预设。
-- **Prompt 类型对齐与统一负向词注入**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），漫画出图时只读取页面下同类型且未过期的最新正向 `ImageSpec`；提交生图时统一调用 `resolve_unified_negative_prompt()` 按工具 `prompt_type` 从全局负向词预设解析负向词，并允许请求级 `negative_prompt` 临时覆盖或清空（仅对本次任务生效并冻结进 `input_snapshot`，不修改全局预设）。
+- **Prompt 类型对齐与统一负向词注入**：每个工具必须绑定自己消费的 `ImagePromptType`（`tag` / `natural_language` / `hybrid`），漫画出图时只读取页面下同类型且未过期的最新正向 `ImageSpec`；提交生图时统一调用 `resolve_unified_negative_prompt(..., tool=preset)` 按工具 `prompt_type` 从全局负向词预设解析负向词（未绑定 `prompt.negative` 或 `negative_prompt_field_name` 的工具如 CFG=1 工作流在未显式传值时自动跳过默认负向词注入，避免误报 `workflow.condition_unbound`），并允许请求级 `negative_prompt` 临时覆盖或清空（仅对本次任务生效并冻结进 `input_snapshot`，不修改全局预设）。
 - **ComfyUI 约束**：
   - 通过受限 binding 注入 `prompt.positive`（必填）、可选 `prompt.negative`、`render.seed` 与参考图条件；**禁止猜测节点，禁止任意表达式求值**。
   - 底模、LoRA、采样器、调度器保留在 workflow JSON 内，不进入 ImageSpec、项目配置或运行 manifest。
-  - ComfyUI 调用只允许出现在 Tool/Service 层，Agent 不得直接调用 ComfyUI。
+  - ComfyUI 调用只允许出现在 Tool/Service 层，Agent 不得直接调用 ComfyUI；`ComfyUIClient` 对本机回环地址（`127.0.0.1` / `localhost` / `::1`）自动关闭环境代理继承，并提供 `POST /api/image-generation/tools/check-comfyui` 连通性与工作流节点存在性预检接口。
 - **OpenAI Images 兼容 Provider 约束**：
   - 允许在工具配置内保存具体 `model`，但该值不得反向影响 ImageSpec 编译或项目数据模型。
   - 仅按配置的 multipart 原图数组或 JSON data URL 数组及编辑接口传输，**不按模型名称写条件分支**。
@@ -24,7 +24,8 @@
 ## 2. 参考图传输能力与冻结快照（`input_snapshot`）
 
 - **能力声明（`capabilities.reference_images`）**：
-  - 声明最大参考图容量、Prompt 编号格式（如 `image N` / `Picture N` / `[N]`）、传输方式与画布需求。
+  - 声明最大参考图容量、Prompt 编号格式（`image_N` -> `<imageN>`/单张自然指代、`picture_N` -> `<Picture N>`、`bracket_N` -> `[N]`，由 `reference_prompt_service.format_reference_label()` 严格投影）、传输方式与画布需求。
+  - 参考图 Prompt 协议（`reference_prompt` v5 / `reference_generation` v2）按角色参考用途拆分脸部与全身职责（防止串脸和照搬参考图站姿/棚拍布光），并要求场景参考图严格服从正文时段与布光。
   - ComfyUI 仅通过有序 `reference_slots` 绑定参考图，每槽独立 loader，并显式声明空槽时需断开的消费输入。
 - **传输清单冻结（`reference_inputs`）**：
   - 由按页 `reference_plan` 结合工具容量、对象可读性与绑定校验生成；容量不足时先保各可见对象主图再保辅助图，省略项记录提示。
@@ -56,7 +57,7 @@
   - `probe_runtime()` 通过独立子进程 [`backend/evaluation/probe_worker.py`](../../backend/evaluation/probe_worker.py) 探测 PyTorch/CUDA 与 ONNX Runtime GPU 可用性并缓存结果，**Web 进程不再 `import torch`**。
 - **运行范围与输入**：
   - 任意已完成且包含完整候选套组的批次均可评测。
-  - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图。
+  - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图，并固定按 `identity_face -> identity_full_body -> identity_side` 排序，确保 ViStoryBench 首张参考图始终为正面正脸，避免侧面图充当镜像基准造成 `Copy-paste` 偏置。
   - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
   - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
 - **选图上下文与采用规则**：

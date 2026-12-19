@@ -133,11 +133,12 @@ const harness = (query = {}) => {
     currentCharacters: [],
     assets: [asset(1)],
     tools: [
-      { id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, capabilities: { features: ['txt2img'] } },
+      { id: 1, provider: 'openai_images_compatible', name: '文字工具', is_default: true, negative_prompt_field_name: 'negative_prompt', capabilities: { features: ['txt2img'] } },
       {
         id: 2,
         provider: 'openai_images_compatible',
         name: '图片工具',
+        negative_prompt_field_name: 'negative_prompt',
         capabilities: { features: ['txt2img', 'img2img'], reference_images: { max_images: 3, transport: 'multipart' } },
       },
     ],
@@ -368,6 +369,8 @@ const harness = (query = {}) => {
     '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/utils/datetime': datetimeMod,
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
     'vue-router': {
       RouterLink: {},
@@ -575,19 +578,19 @@ test('脸部和全身各自默认尺寸，修改尺寸在切换用途后保留�
     await h.flush()
     h.state.openGenerator('identity_full_body')
     await h.flush()
-    assert.deepEqual({ ...h.state.generateForm.sizes.identity_full_body }, { width: 512, height: 768 })
+    assert.deepEqual({ ...h.state.generateForm.sizes.identity_full_body }, { width: 896, height: 1344 })
     h.state.generateForm.sizes.identity_full_body = { width: 640, height: 960 }
     h.state.generateForm.roles = ['identity_face', 'identity_full_body']
     h.state.rolesChanged()
     await h.flush()
     assert.deepEqual(h.state.requestPayload().sizes, {
-      identity_face: { width: 768, height: 768 },
+      identity_face: { width: 1024, height: 1024 },
       identity_full_body: { width: 640, height: 960 },
     })
     h.state.generateForm.roles = ['identity_face']
     h.state.rolesChanged()
     await h.flush()
-    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 768, height: 768 } })
+    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 1024, height: 1024 } })
     h.state.generateForm.roles = ['identity_face', 'identity_full_body']
     h.state.rolesChanged()
     await h.flush()
@@ -595,7 +598,7 @@ test('脸部和全身各自默认尺寸，修改尺寸在切换用途后保留�
     assert.deepEqual(h.calls.created[0].payload.sizes.identity_full_body, { width: 640, height: 960 })
     h.state.openGenerator('identity_face')
     await h.flush()
-    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 768, height: 768 } })
+    assert.deepEqual(h.state.requestPayload().sizes, { identity_face: { width: 1024, height: 1024 } })
   } finally {
     h.close()
   }

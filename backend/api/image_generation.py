@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session
 
 from backend.api.schemas.image_generation import (
+    ComfyUICheckRequest,
+    ComfyUICheckResponse,
     ComicImageResponse,
     GenerateImagesRequest,
     GenerationBatchListResponse,
@@ -20,6 +22,7 @@ from backend.api.schemas.image_generation import (
     ImageGenerationToolPresetResponse,
 )
 from backend.api.schemas.jobs import job_to_response
+from backend.config import get_settings
 from backend.db.session import get_session
 from backend.i18n.errors import AppError, http_exception
 from backend.i18n.locale import request_locale
@@ -39,6 +42,7 @@ from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.services.image_generation_service import ImageGenerationService
 from backend.services.image_spec_service import ImageSpecService
 from backend.storage import object_url
+from backend.tools.comfyui_client import ComfyUIClient
 
 
 router = APIRouter(prefix="/api/image-generation", tags=["image-generation"])
@@ -391,6 +395,42 @@ def update_tool(
     except (ValueError, AppError) as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     return tool_to_response(preset)
+
+
+@router.post("/tools/check-comfyui", response_model=ComfyUICheckResponse)
+def check_comfyui_tool(
+    request: ComfyUICheckRequest,
+    http_request: Request,
+) -> ComfyUICheckResponse:
+    """探测 ComfyUI 服务连通性并校验工作流中所有节点类型是否已安装。"""
+
+    base_url = (request.comfy_base_url or "").strip() or get_settings().comfyui_base_url
+    parsed_workflow: dict[str, Any] | None = None
+    raw_workflow = (request.workflow_json or "").strip()
+    if raw_workflow:
+        try:
+            loaded = json.loads(raw_workflow)
+        except json.JSONDecodeError as exc:
+            raise http_exception(
+                AppError(
+                    "common.validation_error",
+                    status_code=400,
+                    debug_message=f"Invalid workflow_json: {exc}",
+                ),
+                request_locale(http_request),
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise http_exception(
+                AppError(
+                    "common.validation_error",
+                    status_code=400,
+                    debug_message="workflow_json must be a JSON object.",
+                ),
+                request_locale(http_request),
+            )
+        parsed_workflow = loaded
+    result = ComfyUIClient(base_url).check_workflow_nodes(parsed_workflow)
+    return ComfyUICheckResponse(**result)
 
 
 @router.delete("/tools/{tool_id}", status_code=status.HTTP_204_NO_CONTENT)

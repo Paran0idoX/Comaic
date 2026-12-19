@@ -252,8 +252,55 @@ defineExpose({
 <template>
   <section v-loading="loading" class="outline-panel sheet" :aria-busy="loading">
     <header class="outline-panel__header">
-      <div class="outline-panel__heading title-with-info">
-        <h2>{{ t('outline.panel.title') }}</h2>
+      <div class="outline-panel__header-tabs">
+        <div
+          class="outline-panel__tablist"
+          role="tablist"
+          :aria-label="t('outline.panel.title')"
+        >
+          <button
+            id="outline-tab-outline"
+            type="button"
+            role="tab"
+            class="outline-panel__tab-btn"
+            :class="{ 'is-active': currentTab === 'outline' }"
+            :aria-selected="currentTab === 'outline'"
+            aria-controls="outline-tabpanel-outline"
+            @click="currentTab = 'outline'"
+          >
+            <span>{{ t('outline.panel.title') }}</span>
+          </button>
+          <button
+            id="outline-tab-characters"
+            type="button"
+            role="tab"
+            class="outline-panel__tab-btn"
+            :class="{ 'is-active': currentTab === 'characters' }"
+            :aria-selected="currentTab === 'characters'"
+            aria-controls="outline-tabpanel-characters"
+            @click="currentTab = 'characters'"
+          >
+            <span>{{ t('outline.characters.title') }}</span>
+            <span v-if="activeCharacters.length > 0" class="count-pill tabular">
+              {{ activeCharacters.length }}
+            </span>
+          </button>
+          <button
+            id="outline-tab-versions"
+            type="button"
+            role="tab"
+            class="outline-panel__tab-btn"
+            :class="{ 'is-active': currentTab === 'versions' }"
+            :aria-selected="currentTab === 'versions'"
+            aria-controls="outline-tabpanel-versions"
+            @click="currentTab = 'versions'"
+          >
+            <span>{{ t('outline.panel.recentVersions') }}</span>
+            <span v-if="versions.length > 0" class="count-pill tabular">
+              {{ versions.length }}
+            </span>
+          </button>
+        </div>
         <InfoTip :content="t('outline.panel.description')" :label="t('outline.panel.title')" />
         <el-tag v-if="isOutlineDirty" type="warning" effect="plain" size="small">
           {{ t('outline.panel.unsavedBadge') }}
@@ -311,8 +358,13 @@ defineExpose({
     </div>
 
     <div class="outline-panel__content">
-      <el-tabs v-model="currentTab" class="outline-panel__tabs">
-        <el-tab-pane :label="t('outline.panel.title')" name="outline">
+      <div
+        v-if="currentTab === 'outline'"
+        id="outline-tabpanel-outline"
+        role="tabpanel"
+        aria-labelledby="outline-tab-outline"
+        class="outline-panel__pane"
+      >
           <div v-if="editingOutline" class="outline-panel__editor">
             <div
               v-if="incomingVersionNotice"
@@ -425,17 +477,15 @@ defineExpose({
               v-html="renderedOutline"
             />
           </div>
-        </el-tab-pane>
+      </div>
 
-        <el-tab-pane name="characters">
-          <template #label>
-            <span class="outline-panel__tab-label">
-              <span>{{ t('outline.characters.title') }}</span>
-              <span v-if="activeCharacters.length > 0" class="count-pill tabular">
-                {{ activeCharacters.length }}
-              </span>
-            </span>
-          </template>
+      <div
+        v-else-if="currentTab === 'characters'"
+        id="outline-tabpanel-characters"
+        role="tabpanel"
+        aria-labelledby="outline-tab-characters"
+        class="outline-panel__pane"
+      >
 
           <div class="outline-panel__char-toolbar">
             <el-button
@@ -580,17 +630,15 @@ defineExpose({
               </article>
             </div>
           </div>
-        </el-tab-pane>
+      </div>
 
-        <el-tab-pane name="versions">
-          <template #label>
-            <span class="outline-panel__tab-label">
-              <span>{{ t('outline.panel.recentVersions') }}</span>
-              <span v-if="versions.length > 0" class="count-pill tabular">
-                {{ versions.length }}
-              </span>
-            </span>
-          </template>
+      <div
+        v-else
+        id="outline-tabpanel-versions"
+        role="tabpanel"
+        aria-labelledby="outline-tab-versions"
+        class="outline-panel__pane"
+      >
           <div class="outline-panel__tab-scroll">
             <el-empty
               v-if="versions.length === 0"
@@ -683,8 +731,7 @@ defineExpose({
               </div>
             </div>
           </div>
-        </el-tab-pane>
-      </el-tabs>
+      </div>
     </div>
   </section>
 </template>
@@ -704,22 +751,64 @@ defineExpose({
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px 12px;
   flex-shrink: 0;
-  padding: 12px 16px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--c-border);
 }
 
-.outline-panel__heading {
+.outline-panel__header-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   min-width: 0;
 }
 
-.outline-panel__header h2 {
-  margin: 0;
+.outline-panel__tablist {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.outline-panel__tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.outline-panel__tab-btn:hover {
   color: var(--c-ink-primary);
-  font-size: 15px;
+}
+
+.outline-panel__tab-btn.is-active {
+  background: var(--c-surface);
+  color: var(--c-accent-text);
   font-weight: 600;
-  line-height: 1.4;
+  box-shadow: var(--shadow-sheet);
+}
+
+.outline-panel__pane {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
 }
 
 .outline-panel__header-actions {
@@ -880,6 +969,7 @@ defineExpose({
 
 .outline-panel__outline {
   margin: 0;
+  max-width: 76ch;
   color: var(--c-ink-primary);
   font-size: 14px;
   overflow-wrap: anywhere;

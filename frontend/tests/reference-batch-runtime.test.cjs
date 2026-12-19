@@ -26,7 +26,7 @@ const harness = (overrides = {}) => {
     scenes: [{ id: 21, project_id: 1, name: '车站', location_type: '', environment_details: '站台', color_palette: '', landmarks: [], spatial_relations: {}, camera_presets: [], negative_constraints: '', status: 'approved' }],
     propsList: [{ id: 22, project_id: 1, name: '怀表', description: '黄铜', negative_constraints: '', status: 'approved' }],
     catalog: Object.entries(roles).map(([entity_type, list]) => ({ entity_type, roles: list.map(role => ({ role, label_key: role })) })),
-    tools: [{ id: 1, name: '工具', provider: 'openai_images_compatible', is_default: true, capabilities: { features: ['txt2img'] } }],
+    tools: [{ id: 1, name: '工具', provider: 'openai_images_compatible', is_default: true, negative_prompt_field_name: 'negative_prompt', capabilities: { features: ['txt2img'] } }],
     outfits: [{ id: 51, character_id: 11, name: '旅行装', version: 1, accessories: ['围巾'], status: 'approved' }, { id: 52, character_id: 11, name: '旅行装', version: 1, accessories: ['胸针'], status: 'draft' }],
     currentCharacters: [{ character_id: 11, outfit_variant_id: 51 }],
     assets: [{ id: 81, project_id: 1, status: 'approved', entity_type: 'scene', character_id: null, scene_id: 21, prop_id: null, role: 'scene_master', object_id: 81, object_url: '/api/objects/81/content' }],
@@ -169,6 +169,8 @@ const harness = (overrides = {}) => {
     '@/api/jobs': jobsApiHelpers,
     '@/runs/referencePromptBatch': promptBatchRun,
     '@/utils/workspaceActivity': activityUtils,
+    '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (item) => activities.push(item) }) },
     '@/stores/jobs': {
       useJobsStore: () => ({
@@ -496,7 +498,7 @@ test('逐条重生成只请求目标用途和尺寸，保留同对象其它手�
     await h.state.retryPrompt(row, 'identity_face')
     const last = h.previews.at(-1).request
     assert.deepEqual(last.roles, ['identity_face'])
-    assert.deepEqual(last.sizes, { identity_face: { width: 768, height: 768 } })
+    assert.deepEqual(last.sizes, { identity_face: { width: 1024, height: 1024 } })
     assert.equal(last.outfit_variant_id, 51)
     assert.equal(last.refresh_prompts, true)
     assert.equal(row.request.prompts.identity_full_body, '保留全身编辑')
@@ -999,5 +1001,33 @@ test('仅重试失败项只重跑失败视角与失败行，保留同对象与�
     assert.equal(propRow.states.prop_reference.status, 'ready')
     assert.equal(h.state.progress.value.failed, 0)
     assert.equal(h.state.ready.value, true)
+  } finally { h.close() }
+})
+
+test('勾选仅补齐尚未确认用途时跳过已有确认图的脸部或造型槽位，避免误覆已上传原图', async () => {
+  const h = harness({
+    assets: [
+      { id: 91, project_id: 1, status: 'approved', entity_type: 'character', character_id: 11, scene_id: null, prop_id: null, outfit_variant_id: null, role: 'identity_face', object_id: 91, object_url: '/api/objects/91/content' },
+      { id: 92, project_id: 1, status: 'approved', entity_type: 'scene', character_id: null, scene_id: 21, prop_id: null, outfit_variant_id: null, role: 'scene_master', object_id: 92, object_url: '/api/objects/92/content' },
+    ],
+  })
+  try {
+    h.state.form.keys.character = ['character:11', 'character:12']
+    h.state.form.keys.scene = ['scene:21']
+    assert.equal(h.state.approvedOverlapCount.value, 2)
+    assert.equal(h.state.plannedTasks.value.length, 3)
+
+    h.state.form.skipApproved = true
+    assert.equal(h.state.plannedTasks.value.length, 2)
+    const char11Task = h.state.plannedTasks.value.find(item => item.request.character_id === 11)
+    const char12Task = h.state.plannedTasks.value.find(item => item.request.character_id === 12)
+    assert.deepEqual(char11Task.request.roles, ['identity_full_body'])
+    assert.deepEqual(char12Task.request.roles, ['identity_face', 'identity_full_body'])
+    assert.equal(h.state.plannedTasks.value.some(item => item.request.scene_id === 21), false)
+
+    // 仅选已有确认图的场景且开启跳过时，不能提交空批次
+    h.state.form.keys.character = []
+    assert.equal(h.state.plannedTasks.value.length, 0)
+    assert.equal(h.state.selectionValid.value, false)
   } finally { h.close() }
 })

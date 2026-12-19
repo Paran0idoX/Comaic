@@ -1,17 +1,73 @@
-"""实际传图顺序冻结后生成参考图编号与身份绑定指令；不按模型名或 Provider 分支。"""
+"""实际传图顺序冻结后生成参考图编号与身份绑定指令；按工具声明的 label_format 投影，不按模型名硬编码分支。"""
 
 import json
 from collections import defaultdict
 from typing import Any
 
-from backend.models.enums import ResolvedOutputLanguage, SubjectReferenceView, VisualAssetRole
+from backend.models.enums import (
+    ReferenceImageLabelFormat,
+    ResolvedOutputLanguage,
+    SubjectReferenceView,
+    VisualAssetRole,
+)
 from backend.utils.prompt_loader import PromptLoader
 
+_FACE_DETAIL_ROLES = frozenset(
+    {
+        VisualAssetRole.IDENTITY_FACE.value,
+        VisualAssetRole.IDENTITY_SIDE.value,
+    }
+)
+_BODY_STRUCTURE_ROLES = frozenset(
+    {
+        VisualAssetRole.IDENTITY_FULL_BODY.value,
+        VisualAssetRole.IDENTITY_BACK.value,
+    }
+)
 
-def apply_reference_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) -> None:
-    """只描述实际保留的参考输入；单图自然引用，多图编号，按实际素材类型精简拼接正向说明。"""
+
+def _coerce_label_format(
+    label_format: ReferenceImageLabelFormat | str | None,
+) -> ReferenceImageLabelFormat:
+    if isinstance(label_format, ReferenceImageLabelFormat):
+        return label_format
+    if isinstance(label_format, str):
+        try:
+            return ReferenceImageLabelFormat(label_format)
+        except ValueError:
+            pass
+    return ReferenceImageLabelFormat.IMAGE_N
+
+
+def format_reference_label(
+    index: int,
+    *,
+    total: int,
+    label_format: ReferenceImageLabelFormat | str | None = ReferenceImageLabelFormat.IMAGE_N,
+    chinese: bool = False,
+) -> str:
+    """按工具声明的 label_format 生成单张或多张参考图的编号标签。"""
+
+    resolved = _coerce_label_format(label_format)
+    if resolved == ReferenceImageLabelFormat.PICTURE_N:
+        return f"<Picture {index}>"
+    if resolved == ReferenceImageLabelFormat.BRACKET_N:
+        return f"[{index}]"
+    if total > 1:
+        return f"<image{index}>"
+    return "该参考图" if chinese else "the image"
+
+
+def apply_reference_prompt(
+    spec: dict[str, Any],
+    items: list[dict[str, Any]],
+    *,
+    label_format: ReferenceImageLabelFormat | str | None = ReferenceImageLabelFormat.IMAGE_N,
+) -> None:
+    """只描述实际保留的参考输入；按工具 label_format 编号，并拆分人物脸部与身形职责防止串脸和照搬站姿。"""
+    resolved_label_format = _coerce_label_format(label_format)
     if spec.get("reference_target"):
-        _apply_reference_generation_prompt(spec, items)
+        _apply_reference_generation_prompt(spec, items, label_format=resolved_label_format)
         return
     chinese = spec.get("prompt_language") == ResolvedOutputLanguage.CHINESE.value
     templates = json.loads(
@@ -21,14 +77,19 @@ def apply_reference_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) ->
             else "qwen21_reference_prompt.json"
         )
     )
-    multiple = len(items) > 1
+    total = len(items)
     identities: dict[str, list[str]] = defaultdict(list)
+    face_refs: dict[str, list[str]] = defaultdict(list)
+    body_refs: dict[str, list[str]] = defaultdict(list)
     owner_counts: dict[tuple[str, str], int] = defaultdict(int)
     categories_present: set[str] = set()
     lines: list[str] = []
     for index, item in enumerate(items, 1):
-        item["label"] = (
-            f"<image{index}>" if multiple else ("该参考图" if chinese else "the image")
+        item["label"] = format_reference_label(
+            index,
+            total=total,
+            label_format=resolved_label_format,
+            chinese=chinese,
         )
         owner = item.get("owner") or {}
         raw_category = str(owner.get("category") or "canvas")
@@ -64,14 +125,15 @@ def apply_reference_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) ->
                     role=role_label,
                 )
             )
-        if raw_category == "character" and item.get("role") in {
-            VisualAssetRole.IDENTITY_FACE.value,
-            VisualAssetRole.IDENTITY_FULL_BODY.value,
-            VisualAssetRole.IDENTITY_SIDE.value,
-            VisualAssetRole.IDENTITY_BACK.value,
-        }:
+        role_value = str(item.get("role") or "")
+        if raw_category == "character" and role_value in (_FACE_DETAIL_ROLES | _BODY_STRUCTURE_ROLES):
             identities[owner_key].append(item["label"])
+            if role_value in _FACE_DETAIL_ROLES:
+                face_refs[owner_key].append(item["label"])
+            elif role_value in _BODY_STRUCTURE_ROLES:
+                body_refs[owner_key].append(item["label"])
 
+    ref_joiner = "和" if chinese else " and "
     identity_instructions: list[str] = []
     for subject in spec.get("subjects") or []:
         char_key = subject.get("character_key")
@@ -79,13 +141,36 @@ def apply_reference_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) ->
             continue
         shot = subject.get("shot") or {}
         is_back = shot.get("reference_view") == SubjectReferenceView.BACK.value
-        template_key = "back_identity" if is_back else "identity"
-        identity_instructions.append(
-            templates[template_key].format(
-                name=subject.get("name") or char_key,
-                reference=("和" if chinese else " and ").join(identities[char_key]),
+        subject_name = subject.get("name") or char_key
+        if is_back:
+            identity_instructions.append(
+                templates["back_identity"].format(
+                    name=subject_name,
+                    reference=ref_joiner.join(identities[char_key]),
+                )
             )
-        )
+        elif face_refs.get(char_key) and body_refs.get(char_key) and "identity_split" in templates:
+            identity_instructions.append(
+                templates["identity_split"].format(
+                    name=subject_name,
+                    face_reference=ref_joiner.join(face_refs[char_key]),
+                    body_reference=ref_joiner.join(body_refs[char_key]),
+                )
+            )
+        elif face_refs.get(char_key) and not body_refs.get(char_key) and "identity_face_only" in templates:
+            identity_instructions.append(
+                templates["identity_face_only"].format(
+                    name=subject_name,
+                    face_reference=ref_joiner.join(face_refs[char_key]),
+                )
+            )
+        else:
+            identity_instructions.append(
+                templates["identity"].format(
+                    name=subject_name,
+                    reference=ref_joiner.join(identities[char_key]),
+                )
+            )
 
     canvas = next((item for item in items if item.get("purpose") == "canvas"), None)
     guidance_parts: list[str] = [
@@ -113,11 +198,20 @@ def apply_reference_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) ->
     )
     prompt = spec.setdefault("prompt", {})
     prompt["positive"] = instructions + "\n" + str(prompt.get("positive") or "")
-    spec["reference_inputs"]["prompt_protocol"] = {"name": "qwen_image_2_1", "version": 4}
+    spec["reference_inputs"]["prompt_protocol"] = {
+        "name": "reference_prompt",
+        "version": 5,
+        "label_format": resolved_label_format.value,
+    }
 
 
-def _apply_reference_generation_prompt(spec: dict[str, Any], items: list[dict[str, Any]]) -> None:
-    """参考原图没有漫画页面动作；按冻结语言一次编号说明，保留用户原 Prompt 的换行和文字。"""
+def _apply_reference_generation_prompt(
+    spec: dict[str, Any],
+    items: list[dict[str, Any]],
+    *,
+    label_format: ReferenceImageLabelFormat = ReferenceImageLabelFormat.IMAGE_N,
+) -> None:
+    """参考原图没有漫画页面动作；按冻结语言与工具 label_format 一次编号说明，保留用户原 Prompt。"""
     chinese = (
         str(spec.get("prompt_language") or ResolvedOutputLanguage.ENGLISH.value)
         == ResolvedOutputLanguage.CHINESE.value
@@ -130,29 +224,25 @@ def _apply_reference_generation_prompt(spec: dict[str, Any], items: list[dict[st
         )
     )
     target = spec["reference_target"]
+    total = len(items)
     identities: list[str] = []
     lines = [templates["header"]]
     for index, item in enumerate(items, 1):
-        item["label"] = (
-            f"<image{index}>" if len(items) > 1 else ("该参考图" if chinese else "the image")
+        item["label"] = format_reference_label(
+            index,
+            total=total,
+            label_format=label_format,
+            chinese=chinese,
         )
         owner = item.get("owner") or {}
-        category = (
-            templates["categories"].get(
-                owner.get("category", "canvas"), owner.get("category", "canvas")
-            )
-            if chinese
-            else owner.get("category", "canvas")
+        category = templates.get("categories", {}).get(
+            owner.get("category", "canvas"), owner.get("category", "canvas")
         )
-        purpose = (
-            templates["purposes"].get(item.get("purpose", ""), item.get("purpose", ""))
-            if chinese
-            else item.get("purpose", "")
+        purpose = templates.get("purposes", {}).get(
+            item.get("purpose", ""), item.get("purpose", "")
         )
-        role = (
-            templates["role_names"].get(item.get("role", ""), item.get("role", ""))
-            if chinese
-            else item.get("role", "")
+        role = templates.get("role_names", {}).get(
+            item.get("role", ""), item.get("role", "")
         )
         lines.append(
             templates["source"].format(
@@ -185,4 +275,8 @@ def _apply_reference_generation_prompt(spec: dict[str, Any], items: list[dict[st
         )
     joiner = "\n" if chinese else " "
     spec["prompt"]["positive"] = joiner.join(lines) + "\n" + spec["prompt"]["positive"]
-    spec["reference_inputs"]["prompt_protocol"] = {"name": "reference_generation", "version": 1}
+    spec["reference_inputs"]["prompt_protocol"] = {
+        "name": "reference_generation",
+        "version": 2,
+        "label_format": label_format.value,
+    }

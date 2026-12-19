@@ -163,6 +163,7 @@ const jobPillCompactCount = computed<number | null>(() => {
 
 <template>
   <header class="top-bar">
+    <div class="top-bar__inner">
     <div class="top-bar__left">
       <button
         v-if="showMenuButton"
@@ -280,6 +281,7 @@ const jobPillCompactCount = computed<number | null>(() => {
         </button>
       </div>
     </div>
+    </div>
 
     <JobActivityDrawer v-model="activityDrawerVisible" />
 
@@ -296,11 +298,21 @@ const jobPillCompactCount = computed<number | null>(() => {
 .top-bar {
   display: flex;
   align-items: center;
+  height: var(--topbar-height);
+  background: var(--c-surface);
+}
+
+.top-bar__inner {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  height: var(--topbar-height);
+  width: 100%;
+  max-width: var(--workspace-max-width);
+  min-width: 0;
+  height: 100%;
+  margin: 0 auto;
   padding: 0 24px;
-  background: var(--c-surface);
 }
 
 .top-bar__left {
@@ -371,7 +383,7 @@ const jobPillCompactCount = computed<number | null>(() => {
 }
 
 .top-bar__project {
-  width: 220px;
+  width: clamp(220px, 24vw, 300px);
   flex-shrink: 0;
 }
 
@@ -542,7 +554,7 @@ const jobPillCompactCount = computed<number | null>(() => {
 }
 
 @media (max-width: 1023.98px) {
-  .top-bar {
+  .top-bar__inner {
     padding: 0 16px;
   }
 
@@ -552,9 +564,9 @@ const jobPillCompactCount = computed<number | null>(() => {
 }
 
 @media (max-width: 767.98px) {
-  .top-bar {
+  .top-bar__inner {
     gap: 6px;
-    padding: 0 10px;
+    padding: 0 12px;
   }
 
   .top-bar__left {

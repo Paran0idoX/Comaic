@@ -35,7 +35,7 @@ _PROMPT_TYPE_GUIDANCE: dict[ImagePromptType, str] = {
 class ShotPlannerAgent:
     """单次调用规划当前页参考选图元数据并直接生成目标格式的正向生图 Prompt。"""
 
-    VERSION = "12"
+    VERSION = "19"
 
     def __init__(
         self,

@@ -41,8 +41,18 @@ import {
 } from '@/runs/referencePromptBatch'
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
+import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
+import {
+  inferReferenceTierForTool,
+  isValidRenderSize,
+  MAX_RENDER_DIMENSION,
+  MIN_RENDER_DIMENSION,
+  referenceSizeForTier,
+  RENDER_DIMENSION_STEP,
+  type ReferenceSizeTierKey,
+} from '@/utils/resolutionPresets'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
-import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
+import { outfitLabel, ownerAssets, type ReferenceOwner } from './referenceLibrary'
 
 const props = defineProps<{
   projectId: number
@@ -97,11 +107,23 @@ const form = reactive({
   ) as Record<ReferenceCategory, ReferenceRole[]>,
   sizes: Object.fromEntries(
     props.catalog.flatMap((item) =>
-      item.roles.map(({ role }) => [role, defaultReferenceSize(role)]),
+      item.roles.map(({ role }) => [
+        role,
+        referenceSizeForTier(
+          role,
+          inferReferenceTierForTool(
+            props.tools.filter(supportsSize).find((tool) => tool.is_default) ??
+              props.tools.filter(supportsSize)[0] ??
+              props.tools[0] ??
+              null,
+          ),
+        ),
+      ]),
     ),
   ) as Record<ReferenceRole, ReferenceSize>,
   negativePresetId: null as number | null,
   negativePrompt: '',
+  skipApproved: false,
 })
 
 const negativePresetsList = ref<ImageSpecPreset[]>(props.negativePresets ? [...props.negativePresets] : [])
@@ -248,14 +270,50 @@ const ownersWithExtraOptions = computed(() =>
   ),
 )
 
+const ownerApprovedCount = (owner: ReferenceOwner) =>
+  ownerAssets(props.assets, owner, props.projectId).filter((asset) => asset.status === 'approved')
+    .length
+
+const hasApprovedSlot = (
+  owner: ReferenceOwner,
+  role: ReferenceRole,
+  outfitId: number | null | undefined,
+): boolean =>
+  ownerAssets(props.assets, owner, props.projectId).some((asset) => {
+    if (asset.status !== 'approved' || asset.role !== role) return false
+    if (owner.category !== 'character' || role === 'identity_face') return true
+    return (asset.outfit_variant_id ?? null) === (outfitId ?? null)
+  })
+
+const approvedOverlapCount = computed(() =>
+  rawRequests().reduce(
+    (sum, item) =>
+      sum +
+      item.request.roles.filter((role) =>
+        hasApprovedSlot(item.owner, role, item.request.outfit_variant_id),
+      ).length,
+    0,
+  ),
+)
+
 const plannedTasks = computed(() => requests())
 const requestCount = computed(() =>
   plannedTasks.value.reduce((count, item) => count + item.request.roles.length * form.candidateCount, 0),
 )
 
+const referenceSizeTiers: readonly ReferenceSizeTierKey[] = ['1k', '2k', '3k']
+const applyBatchSizeTier = (tier: ReferenceSizeTierKey) => {
+  for (const item of props.catalog) {
+    for (const entry of item.roles) {
+      form.sizes[entry.role] = referenceSizeForTier(entry.role, tier)
+    }
+  }
+}
+
 const selectionValid = computed(
   () =>
     selectedOwners.value.length > 0 &&
+    plannedTasks.value.length > 0 &&
     plannedTasks.value.length <= 100 &&
     Boolean(selectedTool.value) &&
     selectedOwners.value.every(
@@ -272,9 +330,7 @@ const selectionValid = computed(
     ) &&
     (!customSizes.value ||
       selectedRoles.value.every((role) =>
-        [form.sizes[role]?.width, form.sizes[role]?.height].every(
-          (value) => Number.isInteger(value) && value >= 256 && value <= 2048 && value % 32 === 0,
-        ),
+        isValidRenderSize(form.sizes[role]?.width, form.sizes[role]?.height),
       )),
 )
 
@@ -311,6 +367,10 @@ const currentInput = computed(() =>
 const draftChanged = computed(() => currentInput.value !== submittedInput.value)
 const selectionLocked = computed(
   () => preparing.value || submitting.value || rows.value.some((row) => row.running),
+)
+
+const selectedToolSupportsNegative = computed(() =>
+  toolSupportsNegativePrompt(selectedTool.value),
 )
 
 const syncBatchNegativePrompt = (force = false) => {
@@ -368,6 +428,7 @@ watch(
   () => form.toolId,
   () => {
     syncBatchNegativePrompt(false)
+    applyBatchSizeTier(inferReferenceTierForTool(selectedTool.value))
   },
 )
 
@@ -501,7 +562,7 @@ const syncRow = (row: PreparedRow) => {
   row.ready = row.request.roles.every((role) => row.states[role]?.status === 'ready')
 }
 
-function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }> {
+function rawRequests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }> {
   return selectedOwners.value.flatMap((owner) => {
     const selection = selections[owner.key]!
     const roles = [...form.roles[owner.category]]
@@ -538,6 +599,29 @@ function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }>
         ...(form.outputLanguage ? { output_language: form.outputLanguage } : {}),
       },
     }))
+  })
+}
+
+function requests(): Array<{ owner: ReferenceOwner; request: ReferenceRequest }> {
+  const items = rawRequests()
+  if (!form.skipApproved) return items
+  return items.flatMap((item) => {
+    const remainingRoles = item.request.roles.filter(
+      (role) => !hasApprovedSlot(item.owner, role, item.request.outfit_variant_id),
+    )
+    if (!remainingRoles.length) return []
+    return [
+      {
+        owner: item.owner,
+        request: {
+          ...item.request,
+          roles: remainingRoles,
+          sizes: customSizes.value
+            ? Object.fromEntries(remainingRoles.map((role) => [role, { ...form.sizes[role] }]))
+            : {},
+        },
+      },
+    ]
   })
 }
 
@@ -1055,10 +1139,17 @@ const submit = async () => {
       negative_prompt: string
       negative_prompt_preset_id: number | null
     }
-    const submissions = await createReferenceBatch(props.projectId, parsed.items, form.outputLanguage, {
-      negative_prompt: parsed.negative_prompt,
-      negative_prompt_preset_id: parsed.negative_prompt_preset_id,
-    })
+    const submissions = await createReferenceBatch(
+      props.projectId,
+      parsed.items,
+      form.outputLanguage,
+      selectedToolSupportsNegative.value
+        ? {
+            negative_prompt: parsed.negative_prompt,
+            negative_prompt_preset_id: parsed.negative_prompt_preset_id,
+          }
+        : undefined,
+    )
     const jobs = submissions.map((entry) => entry.job)
     const tasks = submissions.map((entry) => entry.task)
     jobsStore.upsertJobs(jobs)
@@ -1126,6 +1217,7 @@ onBeforeUnmount(() => cleanupSubscription())
 <template>
   <el-dialog
     class="reference-batch-dialog"
+    append-to-body
     :model-value="true"
     :title="t('referenceLibrary.batch.title')"
     width="min(980px, calc(100vw - 28px))"
@@ -1236,7 +1328,14 @@ onBeforeUnmount(() => cleanupSubscription())
             :key="owner.key"
             :value="owner.key"
             :label="owner.name"
-          />
+          >
+            <div class="batch-owner-option">
+              <span>{{ owner.name }}</span>
+              <span v-if="ownerApprovedCount(owner) > 0" class="batch-owner-option__badge tabular">
+                {{ t('referenceLibrary.confirmedCount', { count: ownerApprovedCount(owner) }) }}
+              </span>
+            </div>
+          </el-option>
         </el-select>
         <el-checkbox-group
           v-if="form.keys[kind].length"
@@ -1268,14 +1367,26 @@ onBeforeUnmount(() => cleanupSubscription())
       <el-collapse v-if="selectedRoles.length && customSizes" class="batch-sizes-collapse">
         <el-collapse-item name="sizes" :title="t('referenceLibrary.batch.sizes')">
           <p class="batch-help">{{ t('referenceLibrary.sizeHelp') }}</p>
+          <div class="batch-size-tiers">
+            <span class="batch-size-tiers__label">{{ t('referenceLibrary.sizeTierLabel') }}</span>
+            <el-button
+              v-for="tier in referenceSizeTiers"
+              :key="tier"
+              size="small"
+              plain
+              @click="applyBatchSizeTier(tier)"
+            >
+              {{ t(`referenceLibrary.sizeTiers.${tier}`) }}
+            </el-button>
+          </div>
           <div v-for="role in selectedRoles" :key="role" class="batch-size-row">
             <strong>{{ roleLabel(role) }}</strong>
             <el-input-number
               v-model="form.sizes[role].width"
               class="tabular"
-              :min="256"
-              :max="2048"
-              :step="32"
+              :min="MIN_RENDER_DIMENSION"
+              :max="MAX_RENDER_DIMENSION"
+              :step="RENDER_DIMENSION_STEP"
               step-strictly
               :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
             />
@@ -1283,9 +1394,9 @@ onBeforeUnmount(() => cleanupSubscription())
             <el-input-number
               v-model="form.sizes[role].height"
               class="tabular"
-              :min="256"
-              :max="2048"
-              :step="32"
+              :min="MIN_RENDER_DIMENSION"
+              :max="MAX_RENDER_DIMENSION"
+              :step="RENDER_DIMENSION_STEP"
               step-strictly
               :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
             />
@@ -1351,6 +1462,14 @@ onBeforeUnmount(() => cleanupSubscription())
             />
           </el-select>
         </el-form-item>
+      </div>
+      <div v-if="approvedOverlapCount > 0" class="batch-skip-approved">
+        <el-checkbox v-model="form.skipApproved">
+          {{ t('referenceLibrary.batch.skipApprovedLabel', { count: approvedOverlapCount }) }}
+        </el-checkbox>
+        <p v-if="form.skipApproved && plannedTasks.length === 0" class="batch-help batch-skip-approved__hint">
+          {{ t('referenceLibrary.batch.allSkippedHint') }}
+        </p>
       </div>
       <el-alert
         v-if="plannedTasks.length > 100"
@@ -1435,6 +1554,7 @@ onBeforeUnmount(() => cleanupSubscription())
         <div class="batch-negative-panel__header">
           <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
           <RouterLink
+            v-if="selectedToolSupportsNegative"
             :to="settingsNegativePresetsLocation"
             target="_blank"
             rel="noopener noreferrer"
@@ -1443,34 +1563,39 @@ onBeforeUnmount(() => cleanupSubscription())
             {{ t('negativePresets.manageLink') }}
           </RouterLink>
         </div>
-        <el-select
-          v-if="negativePresetsList.length > 0"
-          v-model="form.negativePresetId"
-          size="small"
-          clearable
-          :value-on-clear="null"
-          :disabled="submitting"
-          :aria-label="t('negativePresets.selectPresetPlaceholder')"
-          :placeholder="t('negativePresets.selectPresetPlaceholder')"
-          @change="handleBatchNegativePresetChange"
-        >
-          <el-option
-            v-for="preset in negativePresetsList"
-            :key="preset.id"
-            :value="preset.id"
-            :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+        <p v-if="!selectedToolSupportsNegative" class="batch-help">
+          {{ t('imageGeneration.negativePrompt.unsupportedHint') }}
+        </p>
+        <template v-else>
+          <el-select
+            v-if="negativePresetsList.length > 0"
+            v-model="form.negativePresetId"
+            size="small"
+            clearable
+            :value-on-clear="null"
+            :disabled="submitting"
+            :aria-label="t('negativePresets.selectPresetPlaceholder')"
+            :placeholder="t('negativePresets.selectPresetPlaceholder')"
+            @change="handleBatchNegativePresetChange"
+          >
+            <el-option
+              v-for="preset in negativePresetsList"
+              :key="preset.id"
+              :value="preset.id"
+              :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+            />
+          </el-select>
+          <el-input
+            v-model="form.negativePrompt"
+            type="textarea"
+            :rows="2"
+            :disabled="submitting"
+            :aria-label="t('negativePresets.runNegativeLabel')"
+            :placeholder="t('negativePresets.runNegativePlaceholder')"
+            @input="negativePromptEdited = true"
           />
-        </el-select>
-        <el-input
-          v-model="form.negativePrompt"
-          type="textarea"
-          :rows="2"
-          :disabled="submitting"
-          :aria-label="t('negativePresets.runNegativeLabel')"
-          :placeholder="t('negativePresets.runNegativePlaceholder')"
-          @input="negativePromptEdited = true"
-        />
-        <p class="batch-help">{{ t('negativePresets.runNegativeHint') }}</p>
+          <p class="batch-help">{{ t('negativePresets.runNegativeHint') }}</p>
+        </template>
       </div>
       <el-collapse>
         <el-collapse-item
@@ -1937,6 +2062,23 @@ onBeforeUnmount(() => cleanupSubscription())
   width: 100%;
 }
 
+.batch-size-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.batch-size-tiers__label {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.batch-size-tiers :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
 .batch-category {
   margin-bottom: 14px;
   padding: 14px;
@@ -1987,6 +2129,30 @@ onBeforeUnmount(() => cleanupSubscription())
 
 .batch-owner-options .el-form-item:last-child {
   margin-bottom: 0;
+}
+
+.batch-owner-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.batch-owner-option__badge {
+  font-size: 12px;
+  color: var(--c-ink-muted);
+}
+
+.batch-skip-approved {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.batch-skip-approved__hint {
+  margin: 6px 0 0;
 }
 
 .batch-summary {

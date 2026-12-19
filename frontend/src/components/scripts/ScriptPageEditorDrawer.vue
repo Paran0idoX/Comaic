@@ -245,7 +245,7 @@ defineExpose({
   <el-drawer
     v-model="drawerVisible"
     direction="rtl"
-    size="min(880px, 100vw)"
+    size="min(780px, 94vw)"
     class="script-editor-drawer"
     :before-close="handleBeforeClose"
     append-to-body

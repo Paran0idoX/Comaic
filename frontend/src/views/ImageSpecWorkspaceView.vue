@@ -817,13 +817,18 @@ const selectPresetDefaults = () => {
   }
 }
 
+const defaultToolLabelFormat = ref<'image_N' | 'picture_N' | 'bracket_N'>('image_N')
+
 const alignDefaultToolPromptType = async () => {
-  if (parseOptionalPromptType(route.query.prompt_type) !== null || storedPromptType !== null) return
   try {
     const tools = await listImageGenerationTools()
     const defaultTool = tools.find((tool) => tool.is_default) ?? tools[0]
     if (defaultTool) {
-      selectedPromptType.value = parsePromptType(defaultTool.prompt_type)
+      defaultToolLabelFormat.value =
+        defaultTool.capabilities?.reference_images?.label_format ?? 'image_N'
+      if (parseOptionalPromptType(route.query.prompt_type) === null && storedPromptType === null) {
+        selectedPromptType.value = parsePromptType(defaultTool.prompt_type)
+      }
     }
   } catch {
     // 工具列表不可用时保持默认 natural_language。
@@ -1856,16 +1861,6 @@ onBeforeUnmount(() => {
             :aria-label="t('imageSpecs.search')"
           />
           <span class="workspace-toolbar__spacer" />
-          <el-button
-            v-if="staleSpecPageCount > 0"
-            size="small"
-            plain
-            type="warning"
-            :disabled="!canCompile"
-            @click="recompileStalePages"
-          >
-            {{ t('imageSpecs.actions.recompileStale') }}
-          </el-button>
           <span class="spec-result-toolbar__count tabular">
             {{
               t('imageSpecs.resultCount', { count: filteredPageEntries.length }, filteredPageEntries.length)
@@ -2197,6 +2192,7 @@ onBeforeUnmount(() => {
       :page-context="editingPageContext"
       :approved-assets="approvedAssets"
       :asset-owner-label="assetOwnerLabel"
+      :label-format="defaultToolLabelFormat"
       :saving="specSaving"
       :resetting="specResetting"
       @update:visible="editorVisible = $event"
@@ -2260,6 +2256,18 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
+}
+
+@media (min-width: 1440px) {
+  .spec-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 2100px) {
+  .spec-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .spec-card {

@@ -274,6 +274,7 @@ watch(
 .app-shell {
   display: flex;
   min-height: 100dvh;
+  overflow-x: clip;
   background: var(--c-canvas);
 }
 
@@ -365,7 +366,7 @@ watch(
 
 .app-shell__content {
   width: 100%;
-  max-width: 1680px;
+  max-width: var(--workspace-max-width);
   min-width: 0;
   margin: 0 auto;
   padding: 20px 24px;

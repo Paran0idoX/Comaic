@@ -96,7 +96,8 @@ const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
       <div v-if="keyedOmitted.length" class="reference-notes">
         <h4>{{ t('referenceInputs.omitted') }}</h4>
         <p v-for="entry in keyedOmitted" :key="entry.key">
-          {{ entry.item.owner?.name || entry.item.owner?.key }} · {{ reason(entry.item) }}
+          {{ entry.item.owner?.name || entry.item.owner?.key
+          }}<template v-if="entry.item.role"> · {{ roleText(entry.item.role) }}</template> · {{ reason(entry.item) }}
         </p>
       </div>
       <div v-if="keyedFallbacks.length" class="reference-notes">
@@ -137,7 +138,7 @@ const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
 
 .reference-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 320px));
   gap: 12px;
   min-width: 0;
 }

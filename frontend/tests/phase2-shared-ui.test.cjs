@@ -442,7 +442,7 @@ test('WorkspaceContextBar 支持右侧工序交接按钮、禁用拦截与无项
   }
 })
 
-test('StageStatusStrip 全部就绪自动收折，存在阻塞/待办/过期自动展开并支持行内操作', async () => {
+test('StageStatusStrip 默认保持 40px 单行收折，仅硬阻塞自动展开并支持行内快捷操作', async () => {
   const loader = createSrcLoader()
   const stageStatus = loader.load('components/workspace/stageStatus.ts')
 
@@ -507,11 +507,12 @@ test('StageStatusStrip 全部就绪自动收折，存在阻塞/待办/过期自�
     state.toggleExpanded()
     assert.equal(state.expanded.value, false)
 
-    // 出现过期页时自动展开，且无自定义标题的单类待办不重复渲染同文案胶囊
+    // 出现非阻塞过期页时默认保持单行收折，并通过行内摘要和直达操作减少首屏占位
     const staleItem = {
       key: 'specs',
       label: '生图准备',
       status: 'stale',
+      detail: '3 页提示词已过期',
       actionLabel: '仅重编过期页',
       onAction: () => {
         callbackCount += 1
@@ -520,14 +521,13 @@ test('StageStatusStrip 全部就绪自动收折，存在阻塞/待办/过期自�
     }
     props.items = [...props.items, staleItem]
     await flush()
-    assert.equal(state.expanded.value, true)
-    assert.equal(state.summary.value.overallTone, 'stale')
-    assert.equal(state.summaryHeadline.value, 'stageStatus.staleSummary:{"count":1}')
-    assert.equal(state.attentionBadges.value.length, 0)
-
-    // 手动收折后若升级为出现阻塞，必须重新展开，且混合多类待办时主摘要与分类胶囊清晰分工
-    state.toggleExpanded()
     assert.equal(state.expanded.value, false)
+    assert.equal(state.summary.value.overallTone, 'stale')
+    assert.equal(state.summaryHeadline.value, '3 页提示词已过期')
+    assert.equal(state.attentionBadges.value.length, 0)
+    assert.equal(state.collapsedInlineDetail.value, '')
+
+    // 升级为存在硬阻塞（blocked）时自动展开，且混合多类待办时主摘要与分类胶囊清晰分工
     props.items = [
       ...props.items,
       { key: 'tool', label: '生图工具', status: 'blocked' },

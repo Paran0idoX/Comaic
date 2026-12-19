@@ -26,12 +26,14 @@
     "segmentation": "segmentation",
     "mask": "edit mask"
   },
-  "source_scope": "Construct a new coherent composition from these references following the prompt's camera, pose, expression, lighting, and clothing.",
+  "source_scope": "Construct a new coherent composition from these references following the prompt's camera angle, dynamic pose, gaze, lighting, time of day, and clothing; never copy static upright poses, direct camera stares, or flat studio backdrops from the references.",
   "canvas_scope": "{canvas} is the editing canvas; preserve untargeted areas and apply only the requested edits.",
   "shared_owner": "References sharing the same name depict the same subject.",
-  "character_guidance": "Use character references for identity; follow the prompt for clothing, pose, and page-specific state.",
-  "scene_guidance": "Use scene references for architecture, layout, and fixed furnishings; follow the prompt for time, lighting, and atmosphere.",
-  "prop_guidance": "Use prop references for the visible object's design.",
-  "identity": "Keep {name}'s identity consistent with {reference}.",
+  "character_guidance": "Use character references for identity; follow the prompt for clothing, pose, expression, lighting, and page-specific state.",
+  "scene_guidance": "Use scene references strictly for architecture, materials, and fixed layout; completely override their original daylight, flat lighting, and straight-on symmetrical wide-angle camera framing with the prompt's exact time of day, lighting, and camera composition.",
+  "prop_guidance": "Use prop references for the visible object's design, materials, and continuous straps/handles, re-rendering it in natural non-frontal 3D perspective, grip, and gravity instead of pasting a flat frontal view or severing straps.",
+  "identity": "Keep {name}'s identity consistent with {reference}, following the prompt for pose, gaze, and lighting.",
+  "identity_split": "Anchor {name}'s facial structure, age, and hairline strictly to {face_reference}; use {body_reference} only for body proportions and outfit structure without copying its static standing pose or studio lighting.",
+  "identity_face_only": "Keep {name}'s facial identity strictly consistent with {face_reference}; follow the prompt for clothing, pose, and lighting instead of the reference photo's clothing or studio backdrop.",
   "back_identity": "Show {name} in the requested rear view, using {reference} for silhouette, hairstyle, and rear appearance."
 }

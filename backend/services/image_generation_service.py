@@ -562,6 +562,7 @@ class ImageGenerationService:
             prompt_type=preset.prompt_type,
             negative_prompt=negative_prompt,
             negative_prompt_preset_id=negative_prompt_preset_id,
+            tool=preset,
         )
         page_specs: dict[int, ImageSpec] = {}
         for page in pages:

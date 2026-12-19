@@ -315,7 +315,7 @@ _REFERENCE_ERROR_MESSAGES = {
     "reference.roles_invalid": ("请选择当前类型下有效且不重复的参考图类别。", "Choose distinct reference roles belonging to this category."),
     "reference.sources_invalid": ("输入参考图必须为当前项目已确认的素材。", "Input references must be approved assets from this project."),
     "reference.prompts_invalid": ("请为每个所选类别填写有效提示词。", "Provide a valid prompt for every selected reference role."),
-    "reference.size_invalid": ("参考图宽高须为 256–2048 像素内的 32 的倍数，且用途必须属于本次选择。", "Reference dimensions must be multiples of 32 between 256 and 2048 pixels, for selected roles only."),
+    "reference.size_invalid": ("参考图宽高须为 256–6144 像素内的 32 的倍数（总像素不超过 2500 万），且用途必须属于本次选择。", "Reference dimensions must be multiples of 32 between 256 and 6144 pixels (max 25 MP), for selected roles only."),
     "reference.size_unsupported": ("当前工具没有同时绑定宽度和高度，请选择支持自定义尺寸的工具。", "This tool does not bind both width and height. Choose a tool that supports custom dimensions."),
     "reference.size_mismatch": ("生成结果尺寸与本次设置不符，请检查工具的尺寸配置。", "The generated dimensions differ from the requested size. Check the tool's size configuration."),
     "reference.tool_capability_missing": ("所选工具不能应用当前输入条件，请更换工具或调整输入。", "The selected tool cannot apply these inputs; choose another tool or adjust the input."),

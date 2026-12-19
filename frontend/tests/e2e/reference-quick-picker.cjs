@@ -139,7 +139,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
   await page.addInitScript(() => localStorage.setItem('comaic-locale', 'zh'))
   await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort())
   await page.goto(`${base}/visual-settings?project_id=1&script_id=101&tab=references&reference_category=scene&scene_id=51`)
-  await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
+  await page.getByRole('button', { name: '逐张挑图', exact: true }).click(); await ready()
 
   await check('默认最新候选和上传草稿，无默认选中，支持历史记录切换', async () => {
     assert.equal(await cards().count(), 5); assert.equal(await dialog().locator('.quick-image.is-selected').count(), 0)
@@ -215,7 +215,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     await dialog().getByText('已到本类别最后一个对象', { exact: true }).waitFor()
     await dialog().getByRole('button', { name: '关闭', exact: true }).click()
     await page.locator('.reference-quick-dialog').waitFor({ state: 'hidden' })
-    await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
+    await page.getByRole('button', { name: '逐张挑图', exact: true }).click(); await ready()
     assert.equal(new URL(page.url()).searchParams.get('reference_category'), 'prop')
     assert.equal(await dialog().locator('.quick-image.is-selected').count(), 0)
   })
@@ -241,7 +241,7 @@ async function check(name, fn) { await fn(); checks.push(name); console.log(`PAS
     assert.equal(history.filter(task => task.selected_roles.includes('identity_face')).length, 1)
     assert.deepEqual(history.filter(task => task.selected_roles.includes('identity_full_body')).map(task => task.outfit_variant_id).sort((a, b) => a - b), [601, secondOutfit.id])
     await batch.getByRole('button', { name: '关闭', exact: true }).click()
-    await page.getByRole('button', { name: '快速选图', exact: true }).click(); await ready()
+    await page.getByRole('button', { name: '逐张挑图', exact: true }).click(); await ready()
     await dialog().getByText('人物', { exact: true }).click(); await ready()
     await choose('适用造型', '维修工作服 · v1 · 工具包 · 已确认 0 张')
     const body = history.find(task => task.outfit_variant_id === 601)

@@ -8,6 +8,7 @@ import {
   MagicStick,
   MoreFilled,
   Refresh,
+  Setting,
   View,
   WarningFilled,
 } from '@element-plus/icons-vue'
@@ -110,12 +111,38 @@ const selectedSectionIds = ref<number[]>([])
 
 const STATUS_FILTER_KEYS: readonly ScriptPageStatusFilter[] = [
   'all',
-  'passed',
+  'unwritten',
   'pending',
+  'passed',
   'failed',
   'manual',
   'outdated',
 ]
+
+// 零计数的次要状态筛选胶囊自动隐藏（激活态除外），避免全排空按钮造成视觉噪声。
+const visibleStatusFilterKeys = computed(() =>
+  STATUS_FILTER_KEYS.filter(
+    (key) => key === 'all' || statusFilter.value === key || filterCounts.value[key] > 0,
+  ),
+)
+
+const writtenPageCount = computed(() =>
+  props.pages.filter((page) => Boolean(page.visual_description?.trim())).length,
+)
+
+const unpassedTotalCount = computed(
+  () => props.pages.filter((page) => page.script_review_status !== 'passed').length,
+)
+
+const writePrimaryLabel = computed(() => {
+  if (writtenPageCount.value === 0) {
+    return t('scripts.write.writeStart')
+  }
+  if (unpassedTotalCount.value > 0) {
+    return t('scripts.write.writeRemaining', { count: unpassedTotalCount.value })
+  }
+  return t('scripts.write.writeUnpassed')
+})
 
 const pagesInSelectedSection = computed(() => {
   if (sectionFilter.value === null) return props.pages
@@ -286,23 +313,23 @@ defineExpose({
       <!-- Step 2 顶部动作栏 -->
       <div class="write-step__toolbar sheet">
         <div class="write-step__toolbar-left">
-          <OutputLanguageSelect
-            v-model="localOutputLanguage"
-            :inherited-language="inheritedLanguage"
-            variant="compact"
-            :disabled="writingActive || llmConfigMissing"
-          />
-          <el-button
-            size="small"
-            class="ai-gradient-button"
-            type="primary"
-            :icon="MagicStick"
-            :loading="writingActive"
-            :disabled="writingActive || llmConfigMissing"
-            @click="emit('write-all', false)"
+          <el-tooltip
+            :content="t('scripts.write.writeUnpassedTooltip')"
+            placement="top"
+            :show-after="400"
           >
-            {{ t('scripts.write.writeUnpassed') }}
-          </el-button>
+            <el-button
+              size="small"
+              class="ai-gradient-button"
+              type="primary"
+              :icon="MagicStick"
+              :loading="writingActive"
+              :disabled="writingActive || llmConfigMissing"
+              @click="emit('write-all', false)"
+            >
+              {{ writePrimaryLabel }}
+            </el-button>
+          </el-tooltip>
           <el-button
             v-if="outdatedCount > 0"
             size="small"
@@ -343,6 +370,36 @@ defineExpose({
         </div>
 
         <div class="write-step__toolbar-right">
+          <el-popover placement="bottom-end" :width="260" trigger="click">
+            <template #reference>
+              <el-button
+                size="small"
+                :plain="localOutputLanguage !== null"
+                :text="localOutputLanguage === null"
+                :type="localOutputLanguage !== null ? 'primary' : undefined"
+                :icon="Setting"
+                :disabled="writingActive || llmConfigMissing"
+                :aria-label="t('aiOutputLanguage.label')"
+              >
+                <span v-if="localOutputLanguage !== null">
+                  {{
+                    t('aiOutputLanguage.overrideBadge', {
+                      lang: t(`aiOutputLanguage.names.${localOutputLanguage}`),
+                    })
+                  }}
+                </span>
+              </el-button>
+            </template>
+            <div class="write-step__lang-popover">
+              <strong class="write-step__lang-title">{{ t('aiOutputLanguage.label') }}</strong>
+              <OutputLanguageSelect
+                v-model="localOutputLanguage"
+                :inherited-language="inheritedLanguage"
+                variant="form"
+                :disabled="writingActive || llmConfigMissing"
+              />
+            </div>
+          </el-popover>
           <el-button
             size="small"
             plain
@@ -363,7 +420,7 @@ defineExpose({
       <div class="write-step__filters sheet">
         <div class="write-step__filter-pills" role="group" :aria-label="t('scripts.filters.status')">
           <el-button
-            v-for="filterKey in STATUS_FILTER_KEYS"
+            v-for="filterKey in visibleStatusFilterKeys"
             :key="filterKey"
             size="small"
             :type="statusFilter === filterKey ? 'primary' : undefined"
@@ -631,15 +688,33 @@ defineExpose({
 }
 
 .write-step__sections-select {
-  width: min(220px, 100%);
+  width: 176px;
+  max-width: 100%;
+  flex-shrink: 0;
 }
 
 .write-step__section-filter {
-  width: min(180px, 100%);
+  width: 156px;
+  max-width: 100%;
+  flex-shrink: 0;
 }
 
 .write-step__search {
-  width: min(300px, 100%);
+  width: 240px;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+
+.write-step__lang-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.write-step__lang-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink-secondary);
 }
 
 .write-step__list {
@@ -648,10 +723,23 @@ defineExpose({
 }
 
 .page-cards {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
+}
+
+@media (min-width: 1280px) {
+  .page-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+@media (min-width: 2000px) {
+  .page-cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .write-step__pagination {

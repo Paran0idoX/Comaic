@@ -45,7 +45,7 @@ ROLE_FALLBACKS = {
 class ReferenceSelectionService:
     """确定性挑选本页相关原图，并冻结可被 Provider 直接消费的顺序和说明。"""
 
-    VERSION = "5"
+    VERSION = "6"
 
     @staticmethod
     def normalize_view(subject: dict[str, Any]) -> SubjectReferenceView:
@@ -102,7 +102,7 @@ class ReferenceSelectionService:
             framing = cls.normalize_framing(subject)
             framing_role = {
                 SubjectReferenceFraming.FACE: VisualAssetRole.IDENTITY_FACE.value,
-                SubjectReferenceFraming.HALF_BODY: VisualAssetRole.IDENTITY_FULL_BODY.value,
+                SubjectReferenceFraming.HALF_BODY: VisualAssetRole.IDENTITY_FACE.value,
                 SubjectReferenceFraming.FULL_BODY: VisualAssetRole.IDENTITY_FULL_BODY.value,
                 SubjectReferenceFraming.UNKNOWN: VisualAssetRole.IDENTITY_FULL_BODY.value,
             }[framing]
@@ -219,6 +219,41 @@ class ReferenceSelectionService:
                             60,
                             False,
                             "reference.selection.face_detail",
+                        )
+                        selected.add(int(auxiliary.get("id") or auxiliary["asset_id"]))
+                elif (
+                    primary["role"] == VisualAssetRole.IDENTITY_FACE.value
+                    and framing == SubjectReferenceFraming.HALF_BODY
+                    and view != SubjectReferenceView.BACK
+                ):
+                    # 半身/中景镜头以高清脸部作主参考（保护 CIDS 且降低立正站姿照搬），同时挂对应造型的全身图作辅助穿搭锚点。
+                    bodies = [
+                        asset
+                        for asset in usable
+                        if asset["role"] == VisualAssetRole.IDENTITY_FULL_BODY.value
+                    ]
+                    if bodies:
+                        auxiliary = min(
+                            bodies,
+                            key=lambda asset: (
+                                0
+                                if (
+                                    current_outfit is not None
+                                    and asset.get("outfit_variant_id") == current_outfit
+                                )
+                                else 1,
+                                -int(asset.get("version") or 1),
+                                -int(asset.get("id") or asset.get("asset_id") or 0),
+                            ),
+                        )
+                        cls._append(
+                            result,
+                            auxiliary,
+                            owner,
+                            ReferencePurpose.APPEARANCE,
+                            60,
+                            False,
+                            "reference.selection.body_outfit_detail",
                         )
                         selected.add(int(auxiliary.get("id") or auxiliary["asset_id"]))
 
@@ -419,6 +454,7 @@ class ReferenceSelectionService:
             "reference.selection.identity_fallback": "The requested reference view is unavailable; use the closest allowed identity reference and follow the requested camera view in the prompt.",
             "reference.selection.outfit_unspecified": "This image has no confirmed clothing association; use it for identity only and preserve the page's confirmed clothing.",
             "reference.selection.face_detail": "Use this auxiliary reference to preserve the same character's facial identity; do not add another person or viewpoint.",
+            "reference.selection.body_outfit_detail": "Use this auxiliary reference for the same character's body proportions and outfit structure; follow the prompt for pose and framing.",
             "reference.selection.scene_subject": "Use this reference for the page's bound scene and its persistent landmarks.",
             "reference.selection.visible_prop": "Use this reference for the catalog object visible in this page; preserve its shape and appearance.",
             "reference.selection.outfit_mismatch": "Omitted because this body reference belongs to a different confirmed clothing version.",

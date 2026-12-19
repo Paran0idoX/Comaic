@@ -48,7 +48,7 @@ async function prepare(query, { language: value } = {}) {
   const drawer = page.locator('.el-drawer:visible')
   const languageSelect = page.getByTestId('image-spec-output-language')
   if (!(await languageSelect.isVisible())) {
-    await page.getByRole('button', { name: '编译配置', exact: true }).first().click()
+    await page.getByRole('button', { name: '整理设置', exact: true }).first().click()
     await drawer.waitFor({ state: 'visible' })
   }
   if (value) {

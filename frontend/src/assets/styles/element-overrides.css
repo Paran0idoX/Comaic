@@ -52,16 +52,20 @@
 
 /* 核心 AI 生成主按钮（每页至多 1 处）：严禁发光投影，禁用态回退纯灰。 */
 .ai-gradient-button.el-button {
-  border-color: transparent;
+  border: 0;
   background: var(--c-brand-gradient);
+  background-origin: border-box;
+  background-clip: border-box;
   color: var(--c-ink-inverse);
   box-shadow: none;
 }
 
 .ai-gradient-button.el-button:hover,
 .ai-gradient-button.el-button:focus-visible {
-  border-color: transparent;
+  border: 0;
   background: var(--c-brand-gradient);
+  background-origin: border-box;
+  background-clip: border-box;
   color: var(--c-ink-inverse);
   filter: brightness(0.95);
   box-shadow: none;
@@ -73,7 +77,7 @@
 .ai-gradient-button.el-button:disabled,
 .ai-gradient-button.el-button:disabled:hover,
 .ai-gradient-button.el-button:disabled:focus-visible {
-  border-color: var(--c-border);
+  border: 1px solid var(--c-border);
   background: var(--c-disabled-bg);
   color: var(--c-disabled-fg);
   filter: none;
@@ -130,7 +134,15 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* 对话框与抽屉统一使用 100dvh、防滚动穿透与顶部锚点留白；全屏灯箱对话窗单独保持 100dvh 无外边距。 */
+/* 对话框、抽屉与下拉浮层统一使用纯白不透明纸面，杜绝透底或层级穿透。 */
+.el-dialog:not(.comic-strip-dialog):not(.unified-quick-dialog),
+.el-drawer,
+.el-popper.is-light,
+.el-select__popper.el-popper,
+.el-dropdown__popper.el-popper {
+  background-color: var(--c-surface);
+}
+
 .el-dialog {
   display: flex;
   flex-direction: column;

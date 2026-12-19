@@ -8,6 +8,7 @@ import type { VisualAsset, VisualEntityType } from '@/api/visualSettings'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import type { ReferencePlanData } from '@/components/workspace/referencePlan'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
+import { formatReferenceSlotLabel } from '@/utils/comfyWorkflowParser'
 
 export type ManualSpecCreateTarget = {
   page_id: number
@@ -28,6 +29,7 @@ const props = defineProps<{
   pageContext?: Partial<ManualSpecCreateTarget> | null
   approvedAssets: VisualAsset[]
   assetOwnerLabel: (asset: VisualAsset) => string
+  labelFormat?: 'image_N' | 'picture_N' | 'bracket_N'
   saving?: boolean
   resetting?: boolean
 }>()
@@ -52,7 +54,15 @@ const emit = defineEmits<{
   reset: [specId: number]
 }>()
 
-const { t, te } = useI18n()
+const { locale, t, te } = useI18n()
+
+const referenceSlotLabel = (index: number) =>
+  formatReferenceSlotLabel(
+    index + 1,
+    selectedAssets.value.length,
+    props.labelFormat ?? 'image_N',
+    locale.value === 'en' ? 'en' : 'zh',
+  )
 
 const positivePrompt = ref('')
 const selectedAssetIds = ref<number[]>([])
@@ -170,6 +180,31 @@ watch(
   },
   { immediate: true },
 )
+
+/** 将后端告警（含原始 code 前缀）翻译为普通创作者易懂的提示文案，避免界面裸露内部错误码。 */
+const formatSpecWarning = (warning: { code?: string | null; message?: string | null }): string => {
+  const rawCode = (warning.code ?? '').trim()
+  const rawMsg = (warning.message ?? '').trim()
+  const codeFromMsg =
+    !rawCode && rawMsg.includes(':') ? rawMsg.slice(0, rawMsg.indexOf(':')).trim() : ''
+  const effectiveCode = rawCode || codeFromMsg
+  const shortCode = effectiveCode.startsWith('image_spec.')
+    ? effectiveCode.slice('image_spec.'.length)
+    : effectiveCode
+  const subject =
+    rawMsg.includes(':') && (rawMsg.startsWith(effectiveCode) || rawMsg.startsWith('image_spec.'))
+      ? rawMsg.slice(rawMsg.indexOf(':') + 1).trim()
+      : ''
+  if (shortCode && te(`referenceInputs.${shortCode}`)) {
+    const label = t(`referenceInputs.${shortCode}`)
+    return subject ? `${label}：${subject}` : label
+  }
+  if (shortCode && te(`imageSpecs.warnings.${shortCode}`)) {
+    const label = t(`imageSpecs.warnings.${shortCode}`)
+    return subject ? `${label}：${subject}` : label
+  }
+  return rawMsg || rawCode || t('imageSpecs.editor.contextFields.planWarnings')
+}
 
 const isDirty = computed(
   () =>
@@ -406,7 +441,7 @@ defineExpose({
               :key="`${warning.code ?? 'warn'}-${idx}`"
               type="warning"
               :closable="false"
-              :title="warning.message || warning.code || t('imageSpecs.editor.contextFields.planWarnings')"
+              :title="formatSpecWarning(warning)"
             />
           </div>
           <dl v-if="hasScriptFields" class="spec-editor-context__fields">
@@ -514,6 +549,7 @@ defineExpose({
                 class="spec-editor-refs__item"
               >
                 <span class="spec-editor-refs__order tabular">#{{ index + 1 }}</span>
+                <span class="spec-editor-refs__slot-tag">{{ referenceSlotLabel(index) }}</span>
                 <el-image
                   :src="asset.object_url"
                   :alt="assetOptionLabel(asset)"
@@ -703,6 +739,8 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 10px;
+  max-height: 170px;
+  overflow-y: auto;
   padding: 0 12px 12px;
   border-top: 1px solid var(--c-border);
   background: var(--c-surface);
@@ -812,6 +850,18 @@ defineExpose({
   font-size: 12px;
   font-weight: 600;
   min-width: 24px;
+}
+
+.spec-editor-refs__slot-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .spec-editor-refs__thumb {

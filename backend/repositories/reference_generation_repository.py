@@ -267,8 +267,12 @@ class ReferenceGenerationRepository:
             .options(selectinload(VisualAsset.stored_object))
         )
 
-    def get_latest_approved_character_face_asset(
-        self, *, project_id: int, character_id: int
+    def get_latest_approved_character_asset_by_role(
+        self,
+        *,
+        project_id: int,
+        character_id: int,
+        role: VisualAssetRole,
     ) -> VisualAsset | None:
         return self.session.scalar(
             select(VisualAsset)
@@ -276,12 +280,21 @@ class ReferenceGenerationRepository:
                 VisualAsset.project_id == project_id,
                 VisualAsset.entity_type == VisualEntityType.CHARACTER,
                 VisualAsset.character_id == character_id,
-                VisualAsset.role == VisualAssetRole.IDENTITY_FACE,
+                VisualAsset.role == role,
                 VisualAsset.status == ApprovalStatus.APPROVED,
             )
             .options(selectinload(VisualAsset.stored_object))
             .order_by(VisualAsset.version.desc(), VisualAsset.id.desc())
             .limit(1)
+        )
+
+    def get_latest_approved_character_face_asset(
+        self, *, project_id: int, character_id: int
+    ) -> VisualAsset | None:
+        return self.get_latest_approved_character_asset_by_role(
+            project_id=project_id,
+            character_id=character_id,
+            role=VisualAssetRole.IDENTITY_FACE,
         )
 
     def list_project_task_ids(

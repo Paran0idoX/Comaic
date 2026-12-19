@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
@@ -9,6 +9,12 @@ from backend.models.enums import (
     ImagePromptType,
     ImageSpecSource,
     SeedStrategy,
+)
+from backend.services.reference_render_size import (
+    MAX_RENDER_DIMENSION,
+    MAX_RENDER_PIXELS,
+    MIN_RENDER_DIMENSION,
+    RENDER_DIMENSION_STEP,
 )
 
 
@@ -69,6 +75,23 @@ class ImageGenerationToolPresetListResponse(BaseModel):
     """生图工具配置列表响应体。"""
 
     items: list[ImageGenerationToolPresetResponse]
+
+
+class ComfyUICheckRequest(BaseModel):
+    """ComfyUI 连通性与节点校验请求体。"""
+
+    comfy_base_url: str | None = None
+    workflow_json: str | None = None
+
+
+class ComfyUICheckResponse(BaseModel):
+    """ComfyUI 连通性与节点校验响应体。"""
+
+    reachable: bool
+    base_url: str
+    checked_node_types: int = 0
+    missing_node_types: list[str] = Field(default_factory=list)
+    error: str | None = None
 
 
 class ComicImageResponse(BaseModel):
@@ -139,12 +162,30 @@ class GenerateImagesRequest(BaseModel):
     poll_interval_seconds: float = Field(default=2.0, ge=0.5, le=20)
     wait_timeout_seconds: float = Field(default=600.0, ge=30, le=3600)
     candidates_per_page: int = Field(default=1, ge=1, le=4)
-    width: int = Field(default=1024, ge=256, le=2048, multiple_of=32, strict=True)
-    height: int = Field(default=1536, ge=256, le=2048, multiple_of=32, strict=True)
+    width: int = Field(
+        default=1024,
+        ge=MIN_RENDER_DIMENSION,
+        le=MAX_RENDER_DIMENSION,
+        multiple_of=RENDER_DIMENSION_STEP,
+        strict=True,
+    )
+    height: int = Field(
+        default=1536,
+        ge=MIN_RENDER_DIMENSION,
+        le=MAX_RENDER_DIMENSION,
+        multiple_of=RENDER_DIMENSION_STEP,
+        strict=True,
+    )
     seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE
     page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(default=None, min_length=1)
     negative_prompt: str | None = None
     negative_prompt_preset_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def validate_pixel_budget(self) -> "GenerateImagesRequest":
+        if self.width * self.height > MAX_RENDER_PIXELS:
+            raise ValueError(f"Total pixel count cannot exceed {MAX_RENDER_PIXELS}.")
+        return self
 
 
 class GenerationBatchProgress(BaseModel):

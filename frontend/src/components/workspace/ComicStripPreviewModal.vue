@@ -32,7 +32,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
-const filterMode = ref<'all' | 'missing'>('all')
+const filterMode = ref<'all' | 'selected' | 'missing'>('all')
 const viewerIndex = ref<number | null>(null)
 const stripContainer = ref<HTMLElement | null>(null)
 
@@ -44,11 +44,15 @@ const visible = computed({
 const entries = computed<ComicStripEntry[]>(() => buildComicStripEntries(props.pages))
 const summary = computed(() => summarizeComicStrip(entries.value))
 
-const displayedEntries = computed(() =>
-  filterMode.value === 'missing'
-    ? entries.value.filter((entry) => entry.state !== 'selected')
-    : entries.value,
-)
+const displayedEntries = computed(() => {
+  if (filterMode.value === 'missing') {
+    return entries.value.filter((entry) => entry.state !== 'selected')
+  }
+  if (filterMode.value === 'selected') {
+    return entries.value.filter((entry) => entry.state === 'selected')
+  }
+  return entries.value
+})
 
 const selectedEntries = computed(() =>
   entries.value.filter(
@@ -88,9 +92,12 @@ const jumpToPage = (pageId: number) => {
   target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
-// 仅看空缺页时点击已选页签需先切回全部并等待 DOM 刷新，再滚动定位到目标页。
+// 仅当目标页不在当前筛选结果中时才切回全部，避免在“仅看已定稿/仅看空缺页”下点可见页码重置筛选。
 const handleFolioJump = async (pageId: number) => {
-  if (filterMode.value !== 'all') {
+  if (
+    filterMode.value !== 'all' &&
+    !displayedEntries.value.some((entry) => entry.pageId === pageId)
+  ) {
     filterMode.value = 'all'
     await nextTick()
   }
@@ -225,6 +232,16 @@ onBeforeUnmount(() => {
                 {{ t('comicStrip.filterAll') }}
               </button>
               <button
+                v-if="summary.selected > 0"
+                type="button"
+                class="comic-strip-filter__btn"
+                :class="{ 'is-active': filterMode === 'selected' }"
+                :aria-pressed="filterMode === 'selected'"
+                @click="filterMode = 'selected'"
+              >
+                {{ t('comicStrip.filterSelected') }}
+              </button>
+              <button
                 type="button"
                 class="comic-strip-filter__btn"
                 :class="{ 'is-active': filterMode === 'missing' }"
@@ -238,12 +255,12 @@ onBeforeUnmount(() => {
         </div>
 
         <nav
-          v-if="entries.length > 0"
+          v-if="displayedEntries.length > 0"
           class="comic-strip-folio-rail"
           :aria-label="resolvedTitle"
         >
           <button
-            v-for="entry in entries"
+            v-for="entry in displayedEntries"
             :key="entry.pageId"
             type="button"
             class="comic-strip-folio-btn tabular"

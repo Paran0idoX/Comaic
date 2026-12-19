@@ -208,7 +208,8 @@ onBeforeUnmount(() => {
             :content="`${step.code} ${t(step.labelKey)}`"
             placement="right"
             :disabled="!isCollapsed"
-            :show-after="180"
+            :show-after="220"
+            :hide-after="0"
           >
             <RouterLink
               :to="stepLocation(step.path)"
@@ -216,7 +217,7 @@ onBeforeUnmount(() => {
               :class="{ 'is-active': isActivePath(step.path) }"
               :aria-current="isActivePath(step.path) ? 'page' : undefined"
               :aria-label="isCollapsed ? `${step.code} ${t(step.labelKey)}` : undefined"
-              @click="emit('navigate')"
+              @click="(event: MouseEvent) => { (event.currentTarget as HTMLElement | null)?.blur?.(); emit('navigate') }"
             >
               <el-icon class="sidebar-nav__icon" aria-hidden="true">
                 <component :is="step.icon" />

@@ -12,7 +12,7 @@ Comaic 将所有持久化二进制产物（漫画生成图 `comic_image`、独�
 | `local.py` | `LocalObjectStore`（MVP 默认后端）：路径逃逸与软链接逃逸校验、临时文件 `fsync` + `os.replace` 原子写、幂等删除与零拷贝 `materialize()` |
 | `memory.py` | `InMemoryObjectStore`：线程安全内存实现，供单测和 `url_for()` 307 跳转测试使用 |
 | `factory.py` | 根据 [`backend/config.py`](../backend/config.py) 的 `Settings` 创建/缓存单例 `get_object_store()`，支持测试注入 `configure_object_store()` / `reset_object_store()` |
-| `ingest.py` | `ImageIngestService`：统一图片校验（25 MB 大小上限、单边 16384 px / 64M 像素分辨率上限、防解压炸弹、PNG/JPEG/WebP 白名单、PIL `verify()` + `load()` 解码验证）、内容寻址键生成与 `stored_object` 去重登记 |
+| `ingest.py` | `ImageIngestService`：统一图片校验（50 MB 大小上限以兼容 8MP/16MP 4K 无损 PNG、单边 16384 px / 64M 像素分辨率上限、防解压炸弹、PNG/JPEG/WebP 白名单、PIL `verify()` + `load()` 解码验证）、内容寻址键生成与 `stored_object` 去重登记 |
 | `gc.py` | `collect_unreferenced_objects()` 与命令行入口 `python -m backend.storage.gc` |
 
 环境变量（配置于 [`backend/.env.example`](../backend/.env.example)）：
