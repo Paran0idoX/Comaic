@@ -558,7 +558,11 @@ const openQuickPickerForPage = (pageId: number) => {
   const target = sortedPages.value.find((page) => page.page_id === pageId)
   if (!target || target.images.length === 0) return
   closeQuickPicker()
-  quickPageIds.value = sortedPages.value.map((page) => page.page_id)
+  // 从单页卡片直进暗室选图时仅载入有候选图的页，避免 100 页长篇在空页间打转。
+  const withCandidates = sortedPages.value.filter((page) => page.images.length > 0)
+  quickPageIds.value = (withCandidates.length > 0 ? withCandidates : sortedPages.value).map(
+    (page) => page.page_id,
+  )
   quickPageId.value = pageId
   quickDialog.value = true
 }
@@ -2089,8 +2093,12 @@ const confirmQuickImage = async (imageId: number) => {
     return
   }
   const index = quickPages.value.findIndex((item) => item.page_id === page.page_id)
-  const next = index >= 0 ? quickPages.value[index + 1] : undefined
-  if (next) changeQuickPage(next.page_id)
+  // 优先跳过无候选空页直达下一张有候选图的页；若后方均为无候选空页，则视当前已选完。
+  const nextWithCandidates =
+    index >= 0
+      ? quickPages.value.slice(index + 1).find((item) => item.images.length > 0)
+      : undefined
+  if (nextWithCandidates) changeQuickPage(nextWithCandidates.page_id)
   else quickReachedEnd.value = true
 }
 

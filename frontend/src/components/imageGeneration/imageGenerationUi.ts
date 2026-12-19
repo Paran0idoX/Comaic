@@ -119,11 +119,16 @@ export const buildImageGenerationStageItems = (
     })
   } else {
     const specsReady = input.totalPages > 0 && input.specReadyPageCount === input.totalPages
+    const specsStatus = specsReady
+      ? 'ready'
+      : input.specReadyPageCount > 0
+        ? 'pending'
+        : 'blocked'
     items.push({
       key: 'specs',
       label: input.specsLabel,
       detail: input.specsDetail,
-      status: specsReady ? 'ready' : 'blocked',
+      status: specsStatus,
       to: specsReady ? undefined : input.imageSpecsLocation,
       actionLabel: specsReady ? undefined : input.openSpecsLabel,
     })

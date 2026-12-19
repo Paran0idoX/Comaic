@@ -1166,6 +1166,7 @@ onBeforeUnmount(() => cleanupSubscription())
 <template>
   <el-dialog
     class="reference-batch-dialog"
+    append-to-body
     :model-value="true"
     :title="t('referenceLibrary.batch.title')"
     width="min(980px, calc(100vw - 28px))"

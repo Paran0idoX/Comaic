@@ -181,6 +181,27 @@ watch(
   { immediate: true },
 )
 
+/** 将后端告警（含原始 code 前缀）翻译为普通创作者易懂的提示文案，避免界面裸露内部错误码。 */
+const formatSpecWarning = (warning: { code?: string | null; message?: string | null }): string => {
+  const rawCode = (warning.code ?? '').trim()
+  const rawMsg = (warning.message ?? '').trim()
+  const codeFromMsg =
+    !rawCode && rawMsg.includes(':') ? rawMsg.slice(0, rawMsg.indexOf(':')).trim() : ''
+  const effectiveCode = rawCode || codeFromMsg
+  const shortCode = effectiveCode.startsWith('image_spec.')
+    ? effectiveCode.slice('image_spec.'.length)
+    : effectiveCode
+  const subject =
+    rawMsg.includes(':') && (rawMsg.startsWith(effectiveCode) || rawMsg.startsWith('image_spec.'))
+      ? rawMsg.slice(rawMsg.indexOf(':') + 1).trim()
+      : ''
+  if (shortCode && te(`imageSpecs.warnings.${shortCode}`)) {
+    const label = t(`imageSpecs.warnings.${shortCode}`)
+    return subject ? `${label}：${subject}` : label
+  }
+  return rawMsg || rawCode || t('imageSpecs.editor.contextFields.planWarnings')
+}
+
 const isDirty = computed(
   () =>
     props.visible &&
@@ -416,7 +437,7 @@ defineExpose({
               :key="`${warning.code ?? 'warn'}-${idx}`"
               type="warning"
               :closable="false"
-              :title="warning.message || warning.code || t('imageSpecs.editor.contextFields.planWarnings')"
+              :title="formatSpecWarning(warning)"
             />
           </div>
           <dl v-if="hasScriptFields" class="spec-editor-context__fields">
@@ -714,6 +735,8 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 10px;
+  max-height: 170px;
+  overflow-y: auto;
   padding: 0 12px 12px;
   border-top: 1px solid var(--c-border);
   background: var(--c-surface);

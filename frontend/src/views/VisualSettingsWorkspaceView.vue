@@ -99,6 +99,23 @@ const tools = ref<ImageGenerationTool[]>([])
 const scripts = ref<ComicScript[]>([])
 const selectedScriptId = ref<number | null>(null)
 const sectionCharacters = ref<ScriptSectionCharacter[]>([])
+const sectionBindingsExpanded = ref(false)
+const sectionBindingFilter = ref('')
+const filteredSectionCharacters = computed(() => {
+  const kw = sectionBindingFilter.value.trim().toLowerCase()
+  if (!kw) return sectionCharacters.value
+  return sectionCharacters.value.filter((sc) =>
+    `s${sc.section_no} ${sc.name} ${sc.current_clothing || ''}`.toLowerCase().includes(kw),
+  )
+})
+watch(
+  () => [selectedScriptId.value, sectionCharacters.value.length] as const,
+  ([, count]) => {
+    // 分段绑定条目较多（如 100 页长篇 20+ 项）时默认收起，避免画面设定页被矩阵淹没。
+    sectionBindingsExpanded.value = count > 0 && count <= 6
+  },
+  { immediate: true },
+)
 
 const approvingOutfitId = ref<number | null>(null)
 const approvingAllDrafts = ref(false)
@@ -1554,9 +1571,30 @@ watch(
                   <h2>{{ t('visualSettings.sectionBindingsTitle') }}</h2>
                   <span class="count-pill tabular">{{ sectionCharacters.length }}</span>
                 </div>
+                <div class="visual-card__header-actions">
+                  <el-input
+                    v-if="sectionBindingsExpanded && sectionCharacters.length > 6"
+                    v-model="sectionBindingFilter"
+                    size="small"
+                    clearable
+                    class="binding-filter-input"
+                    :placeholder="t('visualSettings.filterBindingsPlaceholder')"
+                  />
+                  <el-button
+                    size="small"
+                    plain
+                    @click="sectionBindingsExpanded = !sectionBindingsExpanded"
+                  >
+                    {{
+                      sectionBindingsExpanded
+                        ? t('visualSettings.collapseBindings')
+                        : t('visualSettings.expandBindings', { count: sectionCharacters.length })
+                    }}
+                  </el-button>
+                </div>
               </header>
-              <div class="binding-list">
-                <div v-for="sc in sectionCharacters" :key="sc.id" class="binding-row">
+              <div v-if="sectionBindingsExpanded" class="binding-list">
+                <div v-for="sc in filteredSectionCharacters" :key="sc.id" class="binding-row">
                   <div class="binding-row__info">
                     <span class="binding-row__sec tabular">S{{ sc.section_no }}</span>
                     <strong>{{ sc.name }}</strong>
@@ -2276,6 +2314,11 @@ watch(
 
 .entity-item__actions :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+.binding-filter-input {
+  width: 180px;
+  max-width: 100%;
 }
 
 .binding-list {

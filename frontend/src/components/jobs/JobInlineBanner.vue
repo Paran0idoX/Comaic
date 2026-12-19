@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Close, Lock, VideoPause, WarningFilled } from '@element-plus/icons-vue'
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { JobLane, JobStatus } from '@/api/jobs'
@@ -86,6 +86,51 @@ const resolvedError = computed<string | null>(() => {
 
 const clampedPercentage = computed<number | null>(() => clampProgress(props.percentage))
 
+// 不确定进度长任务（如 100 页规划）实时计时，缓解等待焦虑。
+const startedAtMs = ref<number | null>(null)
+const elapsedSeconds = ref(0)
+let elapsedTimer: ReturnType<typeof setInterval> | null = null
+
+const stopElapsedTimer = () => {
+  if (elapsedTimer !== null) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+watch(
+  isActive,
+  (active) => {
+    if (active) {
+      if (startedAtMs.value === null) {
+        startedAtMs.value = Date.now()
+        elapsedSeconds.value = 0
+      }
+      if (elapsedTimer === null && typeof setInterval === 'function') {
+        elapsedTimer = setInterval(() => {
+          if (startedAtMs.value !== null) {
+            elapsedSeconds.value = Math.max(0, Math.floor((Date.now() - startedAtMs.value) / 1000))
+          }
+        }, 1000)
+      }
+    } else {
+      stopElapsedTimer()
+      startedAtMs.value = null
+      elapsedSeconds.value = 0
+    }
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(stopElapsedTimer)
+
+const elapsedLabel = computed(() => {
+  if (!isActive.value || clampedPercentage.value !== null || elapsedSeconds.value < 1) return ''
+  const mins = Math.floor(elapsedSeconds.value / 60)
+  const secs = elapsedSeconds.value % 60
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+})
+
 const shouldRenderProgress = computed(() => {
   if (props.showProgress === false) return false
   if (props.showProgress === true) return true
@@ -123,6 +168,9 @@ const handlePause = () => {
         </span>
         <strong class="job-inline-banner__title">{{ resolvedTitle }}</strong>
         <span v-if="summary" class="job-inline-banner__summary tabular">{{ summary }}</span>
+        <span v-if="elapsedLabel" class="job-inline-banner__elapsed tabular">
+          {{ t('jobs.banner.elapsed', { time: elapsedLabel }) }}
+        </span>
       </div>
 
       <div class="job-inline-banner__actions">
@@ -272,6 +320,16 @@ const handlePause = () => {
   font-size: 12px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.job-inline-banner__elapsed {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--c-accent-border);
+  background: var(--c-surface);
+  color: var(--c-accent-text);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .job-inline-banner__actions {

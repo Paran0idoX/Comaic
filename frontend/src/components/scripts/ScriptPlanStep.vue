@@ -223,7 +223,16 @@ const mapSectionToDraft = (sec: ScriptSection): EditableSection => {
 const syncFromProps = () => {
   draftTotalPages.value = props.script.total_pages
   planRequirement.value = props.script.user_requirement ?? ''
-  draftSections.value = props.sections.map(mapSectionToDraft)
+  const nextSections = props.sections.map(mapSectionToDraft)
+  draftSections.value = nextSections
+  // 长篇规划（≥4 个分段）默认仅展开首段，其余折叠，降低 100 页场景的瞬间心智负担。
+  if (nextSections.length >= 4) {
+    nextSections.forEach((sec, idx) => {
+      if (collapsedByKey[sec._key] === undefined) {
+        collapsedByKey[sec._key] = idx > 0
+      }
+    })
+  }
   planDirty.value = false
   if (props.sections.length === 0) {
     configExpanded.value = true

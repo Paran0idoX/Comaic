@@ -2297,6 +2297,7 @@ onBeforeUnmount(() => {
     <!-- 固定道具创建/编辑弹窗 -->
     <el-dialog
       v-model="subjectDialog"
+      append-to-body
       :title="t(editedSubjectId === null ? 'visualSettings.props.addButton' : 'visualSettings.props.editTitle')"
       width="min(560px, 94vw)"
       :close-on-click-modal="!saving"
@@ -2330,6 +2331,7 @@ onBeforeUnmount(() => {
 
     <el-dialog
       v-model="uploadDialog"
+      append-to-body
       :title="t('referenceLibrary.uploadTitle', { name: editorOwner?.name || '' })"
       width="min(620px, 94vw)"
     >
@@ -2409,6 +2411,7 @@ onBeforeUnmount(() => {
     <!-- 单对象参考图生成弹窗：960px 双栏（左栏参数 + 可折叠高级选项，右栏提示词 + 就绪指示） -->
     <el-dialog
       v-model="generateDialog"
+      append-to-body
       class="reference-generate-dialog"
       :title="t('referenceLibrary.generateTitle', { name: editorOwner?.name || '' })"
       width="min(960px, calc(100vw - 32px))"

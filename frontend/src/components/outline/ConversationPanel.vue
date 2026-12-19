@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ArrowDown, Promotion, VideoPause } from '@element-plus/icons-vue'
+import MarkdownIt from 'markdown-it'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
@@ -7,6 +8,14 @@ import {
   FOLLOW_BOTTOM_THRESHOLD_PX,
   isScrolledAwayFromBottom,
 } from '@/components/outline/outlineUi'
+
+// 对话回复仅做安全 Markdown 渲染（禁用原始 HTML），避免把 **加粗** / 列表原样露给用户。
+const chatMarkdown = new MarkdownIt({
+  html: false,
+  linkify: true,
+  breaks: true,
+})
+const renderChatMarkdown = (content: string): string => chatMarkdown.render(content)
 
 export type ConversationMessage = {
   id: number
@@ -256,7 +265,12 @@ onBeforeUnmount(() => {
             :class="`conversation-panel__message--${message.role}`"
           >
             <div class="conversation-panel__bubble">
-              <p>
+              <div
+                v-if="message.role === 'agent' && message.content"
+                class="conversation-panel__markdown"
+                v-html="renderChatMarkdown(message.content)"
+              />
+              <p v-else>
                 {{
                   message.content ||
                   (message.cancelled
@@ -429,6 +443,32 @@ onBeforeUnmount(() => {
 
 .conversation-panel__bubble p {
   margin: 0;
+}
+
+.conversation-panel__markdown {
+  white-space: normal;
+  word-break: break-word;
+}
+
+.conversation-panel__markdown :deep(p),
+.conversation-panel__markdown :deep(ul),
+.conversation-panel__markdown :deep(ol) {
+  margin: 0 0 6px;
+}
+
+.conversation-panel__markdown :deep(p:last-child),
+.conversation-panel__markdown :deep(ul:last-child),
+.conversation-panel__markdown :deep(ol:last-child) {
+  margin-bottom: 0;
+}
+
+.conversation-panel__markdown :deep(ul),
+.conversation-panel__markdown :deep(ol) {
+  padding-left: 18px;
+}
+
+.conversation-panel__markdown :deep(strong) {
+  font-weight: 600;
 }
 
 .conversation-panel__message--user .conversation-panel__bubble {

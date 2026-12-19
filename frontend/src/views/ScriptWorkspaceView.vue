@@ -895,9 +895,18 @@ const notifySkippedManualPages = (skipped?: number[]) => {
   }
 }
 
+type LastWriteScope =
+  | { mode: 'all' }
+  | { mode: 'outdated' }
+  | { mode: 'sections'; sectionIds: number[] }
+  | { mode: 'page'; pageNo: number }
+
+const lastWriteScope = ref<LastWriteScope | null>(null)
+
 const handleWriteAll = async (overwritePassed: boolean) => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
+  lastWriteScope.value = { mode: 'all' }
   try {
     const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       overwrite_passed: overwritePassed,
@@ -914,6 +923,7 @@ const handleWriteAll = async (overwritePassed: boolean) => {
 const handleWriteOutdated = async () => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
+  lastWriteScope.value = { mode: 'outdated' }
   try {
     const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       outdated_only: true,
@@ -930,6 +940,7 @@ const handleWriteOutdated = async () => {
 const handleWriteSections = async (sectionIds: number[], overwritePassed: boolean) => {
   const script = currentScript.value
   if (!script || anyJobActive.value || sectionIds.length === 0) return
+  lastWriteScope.value = { mode: 'sections', sectionIds: [...sectionIds] }
   try {
     const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       section_ids: sectionIds,
@@ -947,6 +958,7 @@ const handleWriteSections = async (sectionIds: number[], overwritePassed: boolea
 const handleWriteSinglePage = async (pageNo: number) => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
+  lastWriteScope.value = { mode: 'page', pageNo }
   try {
     const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
       page_nos: [pageNo],
@@ -1000,7 +1012,17 @@ const handleResumeFromBanner = () => {
   } else if (activeJobBanner.value.job?.kind === 'script_review') {
     void handleReviewPages()
   } else {
-    void handleWriteAll(false)
+    // 暂停单段或指定页写作后点“继续”，严格沿用上次写作范围，避免意外扩散到全本 100 页。
+    const scope = lastWriteScope.value
+    if (scope?.mode === 'sections' && scope.sectionIds.length > 0) {
+      void handleWriteSections(scope.sectionIds, false)
+    } else if (scope?.mode === 'page') {
+      void handleWriteSinglePage(scope.pageNo)
+    } else if (scope?.mode === 'outdated') {
+      void handleWriteOutdated()
+    } else {
+      void handleWriteAll(false)
+    }
   }
 }
 
