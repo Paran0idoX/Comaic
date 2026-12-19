@@ -161,8 +161,17 @@ def test_scene_default_size_is_1024x1536_and_prop_remains_1024x1024(catalog_fixt
     assert (prop_spec["render"]["width"], prop_spec["render"]["height"]) == (1024, 1024)
 
 
-@pytest.mark.parametrize("size", [{"width": 513, "height": 768}, {"width": 256, "height": 4096},
-    {"width": True, "height": 768}, {"width": 512}, {"width": 512, "height": 768, "ignored": 1}])
+@pytest.mark.parametrize(
+    "size",
+    [
+        {"width": 513, "height": 768},
+        {"width": 256, "height": 6176},
+        {"width": 6144, "height": 6144},
+        {"width": True, "height": 768},
+        {"width": 512},
+        {"width": 512, "height": 768, "ignored": 1},
+    ],
+)
 def test_invalid_sizes_fail_before_task_creation(catalog_fixture, size):
     fixture = catalog_fixture
     _sized_tool(fixture)
@@ -170,6 +179,15 @@ def test_invalid_sizes_fail_before_task_creation(catalog_fixture, size):
         _task(fixture, **_selection(fixture, sizes={"identity_side": size}))
     assert error.value.code == "reference.size_invalid"
     assert fixture["service"].list_project_tasks(fixture["project"].id) == []
+
+
+def test_high_resolution_reference_sizes_accepted(catalog_fixture):
+    """参考图支持 2K/3K/4K（单边 256–6144 且总像素不超过 25MP）的 32 倍数尺寸。"""
+    fixture = catalog_fixture
+    _sized_tool(fixture)
+    task = _task(fixture, **_selection(fixture, sizes={"identity_side": {"width": 2112, "height": 3776}}))
+    render = task.runs[0].applied_spec["render"]
+    assert (render["width"], render["height"]) == (2112, 3776)
 
 
 @pytest.mark.parametrize("provider", [ImageGenerationProvider.COMFYUI, ImageGenerationProvider.OPENAI_IMAGES_COMPATIBLE])

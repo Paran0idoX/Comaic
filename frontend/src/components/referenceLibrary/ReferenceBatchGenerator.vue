@@ -42,8 +42,17 @@ import {
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
+import {
+  inferReferenceTierForTool,
+  isValidRenderSize,
+  MAX_RENDER_DIMENSION,
+  MIN_RENDER_DIMENSION,
+  referenceSizeForTier,
+  RENDER_DIMENSION_STEP,
+  type ReferenceSizeTierKey,
+} from '@/utils/resolutionPresets'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
-import { defaultReferenceSize, outfitLabel, type ReferenceOwner } from './referenceLibrary'
+import { outfitLabel, type ReferenceOwner } from './referenceLibrary'
 
 const props = defineProps<{
   projectId: number
@@ -98,7 +107,18 @@ const form = reactive({
   ) as Record<ReferenceCategory, ReferenceRole[]>,
   sizes: Object.fromEntries(
     props.catalog.flatMap((item) =>
-      item.roles.map(({ role }) => [role, defaultReferenceSize(role)]),
+      item.roles.map(({ role }) => [
+        role,
+        referenceSizeForTier(
+          role,
+          inferReferenceTierForTool(
+            props.tools.filter(supportsSize).find((tool) => tool.is_default) ??
+              props.tools.filter(supportsSize)[0] ??
+              props.tools[0] ??
+              null,
+          ),
+        ),
+      ]),
     ),
   ) as Record<ReferenceRole, ReferenceSize>,
   negativePresetId: null as number | null,
@@ -254,6 +274,15 @@ const requestCount = computed(() =>
   plannedTasks.value.reduce((count, item) => count + item.request.roles.length * form.candidateCount, 0),
 )
 
+const referenceSizeTiers: readonly ReferenceSizeTierKey[] = ['1k', '2k', '3k']
+const applyBatchSizeTier = (tier: ReferenceSizeTierKey) => {
+  for (const item of props.catalog) {
+    for (const entry of item.roles) {
+      form.sizes[entry.role] = referenceSizeForTier(entry.role, tier)
+    }
+  }
+}
+
 const selectionValid = computed(
   () =>
     selectedOwners.value.length > 0 &&
@@ -273,9 +302,7 @@ const selectionValid = computed(
     ) &&
     (!customSizes.value ||
       selectedRoles.value.every((role) =>
-        [form.sizes[role]?.width, form.sizes[role]?.height].every(
-          (value) => Number.isInteger(value) && value >= 256 && value <= 2048 && value % 32 === 0,
-        ),
+        isValidRenderSize(form.sizes[role]?.width, form.sizes[role]?.height),
       )),
 )
 
@@ -373,6 +400,7 @@ watch(
   () => form.toolId,
   () => {
     syncBatchNegativePrompt(false)
+    applyBatchSizeTier(inferReferenceTierForTool(selectedTool.value))
   },
 )
 
@@ -1280,14 +1308,26 @@ onBeforeUnmount(() => cleanupSubscription())
       <el-collapse v-if="selectedRoles.length && customSizes" class="batch-sizes-collapse">
         <el-collapse-item name="sizes" :title="t('referenceLibrary.batch.sizes')">
           <p class="batch-help">{{ t('referenceLibrary.sizeHelp') }}</p>
+          <div class="batch-size-tiers">
+            <span class="batch-size-tiers__label">{{ t('referenceLibrary.sizeTierLabel') }}</span>
+            <el-button
+              v-for="tier in referenceSizeTiers"
+              :key="tier"
+              size="small"
+              plain
+              @click="applyBatchSizeTier(tier)"
+            >
+              {{ t(`referenceLibrary.sizeTiers.${tier}`) }}
+            </el-button>
+          </div>
           <div v-for="role in selectedRoles" :key="role" class="batch-size-row">
             <strong>{{ roleLabel(role) }}</strong>
             <el-input-number
               v-model="form.sizes[role].width"
               class="tabular"
-              :min="256"
-              :max="2048"
-              :step="32"
+              :min="MIN_RENDER_DIMENSION"
+              :max="MAX_RENDER_DIMENSION"
+              :step="RENDER_DIMENSION_STEP"
               step-strictly
               :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
             />
@@ -1295,9 +1335,9 @@ onBeforeUnmount(() => cleanupSubscription())
             <el-input-number
               v-model="form.sizes[role].height"
               class="tabular"
-              :min="256"
-              :max="2048"
-              :step="32"
+              :min="MIN_RENDER_DIMENSION"
+              :max="MAX_RENDER_DIMENSION"
+              :step="RENDER_DIMENSION_STEP"
               step-strictly
               :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
             />
@@ -1953,6 +1993,23 @@ onBeforeUnmount(() => cleanupSubscription())
 
 .batch-candidate-count {
   width: 100%;
+}
+
+.batch-size-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.batch-size-tiers__label {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.batch-size-tiers :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .batch-category {

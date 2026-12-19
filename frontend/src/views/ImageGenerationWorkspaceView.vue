@@ -60,6 +60,17 @@ import {
 import { listProjectScripts, type ComicScript } from '@/api/scripts'
 import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
 import {
+  ALL_RESOLUTION_PRESETS,
+  extractComfyWorkflowDefaultSize,
+  formatMegapixels,
+  isValidRenderSize,
+  MAX_RENDER_DIMENSION,
+  MIN_RENDER_DIMENSION,
+  normalizeRenderDimension,
+  RENDER_DIMENSION_STEP,
+  RESOLUTION_PRESET_GROUPS,
+} from '@/utils/resolutionPresets'
+import {
   listOutfits,
   listProjectProps,
   listProjectScenes,
@@ -360,23 +371,30 @@ const selectedWorkflowSupportsNegative = computed(() =>
   toolSupportsNegativePrompt(selectedWorkflow.value),
 )
 
-const aspectRatioPresets = [
-  { label: '2:3 · 1024×1536', width: 1024, height: 1536 },
-  { label: '3:4 · 1152×1536', width: 1152, height: 1536 },
-  { label: '1:1 · 1024×1024', width: 1024, height: 1024 },
-  { label: '3:2 · 1536×1024', width: 1536, height: 1024 },
-  { label: '9:16 · 896×1600', width: 896, height: 1600 },
-] as const
+const resolutionPresetGroups = RESOLUTION_PRESET_GROUPS
 
 const activeAspectPreset = computed(() => {
-  const match = aspectRatioPresets.find(
+  const match = ALL_RESOLUTION_PRESETS.find(
     (item) => item.width === generationForm.width && item.height === generationForm.height,
   )
   return match ? `${match.width}x${match.height}` : ''
 })
 
+const currentMegapixels = computed(() =>
+  formatMegapixels(generationForm.width, generationForm.height),
+)
+
+const sizeWithinPixelBudget = computed(
+  () =>
+    !selectedWorkflowSupportsSize.value ||
+    isValidRenderSize(
+      normalizeRenderDimension(generationForm.width, 1024),
+      normalizeRenderDimension(generationForm.height, 1536),
+    ),
+)
+
 const applyAspectPreset = (value: string) => {
-  const match = aspectRatioPresets.find((item) => `${item.width}x${item.height}` === value)
+  const match = ALL_RESOLUTION_PRESETS.find((item) => `${item.width}x${item.height}` === value)
   if (!match) return
   generationForm.width = match.width
   generationForm.height = match.height
@@ -387,6 +405,13 @@ const swapDimensions = () => {
   const nextHeight = generationForm.width
   generationForm.width = nextWidth
   generationForm.height = nextHeight
+}
+
+const syncDimensionsFromWorkflowDefault = () => {
+  const workflowDefault = extractComfyWorkflowDefaultSize(selectedWorkflow.value)
+  if (!workflowDefault) return
+  generationForm.width = workflowDefault.width
+  generationForm.height = workflowDefault.height
 }
 
 const negativePromptStatus = computed<'default' | 'custom' | 'empty' | 'unsupported'>(() => {
@@ -565,10 +590,8 @@ const handleViewTabKeydown = (event: KeyboardEvent) => {
   }
 }
 
-const normalizedDimension = (value: unknown, fallback: number) => {
-  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value / 32) * 32 : fallback
-  return Math.max(256, Math.min(2048, num))
-}
+const normalizedDimension = (value: unknown, fallback: number) =>
+  normalizeRenderDimension(value, fallback)
 
 const normalizedCandidatesPerPage = computed(() => {
   const raw = generationForm.candidates_per_page
@@ -580,6 +603,7 @@ const canGenerate = computed(
   () =>
     selectedTaskId.value !== null &&
     selectedWorkflowId.value !== null &&
+    sizeWithinPixelBudget.value &&
     targetPages.value.length > 0 &&
     targetPages.value.every(pageSpecificationReady) &&
     !generationRunning.value,
@@ -587,6 +611,9 @@ const canGenerate = computed(
 
 const generateDisabledHint = computed(() => {
   if (canGenerate.value || generationRunning.value) return undefined
+  if (!sizeWithinPixelBudget.value) {
+    return t('imageGeneration.paramBar.pixelBudgetExceeded')
+  }
   if (targetPages.value.some((page) => page.spec_stale)) {
     return t('imageGeneration.pages.staleHelp')
   }
@@ -2389,6 +2416,7 @@ watch([selectedBatchId, () => selectedBatch.value?.id ?? null], () => {
 
 watch(selectedWorkflowId, () => {
   generationActionError.value = null
+  syncDimensionsFromWorkflowDefault()
   syncNegativePromptFromPreset(false)
   if (negativePromptFormatMismatch.value) {
     negativePanelExpanded.value = true
@@ -2628,9 +2656,9 @@ onBeforeUnmount(() => {
             v-model="generationForm.width"
             size="small"
             class="generation-param-bar__dim tabular"
-            :min="256"
-            :max="2048"
-            :step="32"
+            :min="MIN_RENDER_DIMENSION"
+            :max="MAX_RENDER_DIMENSION"
+            :step="RENDER_DIMENSION_STEP"
             :value-on-clear="1024"
             step-strictly
             :controls="false"
@@ -2642,9 +2670,9 @@ onBeforeUnmount(() => {
             v-model="generationForm.height"
             size="small"
             class="generation-param-bar__dim tabular"
-            :min="256"
-            :max="2048"
-            :step="32"
+            :min="MIN_RENDER_DIMENSION"
+            :max="MAX_RENDER_DIMENSION"
+            :step="RENDER_DIMENSION_STEP"
             :value-on-clear="1536"
             step-strictly
             :controls="false"
@@ -2670,13 +2698,31 @@ onBeforeUnmount(() => {
             :aria-label="t('imageGeneration.paramBar.aspectPresets')"
             @change="applyAspectPreset"
           >
-            <el-option
-              v-for="preset in aspectRatioPresets"
-              :key="preset.label"
-              :label="preset.label"
-              :value="`${preset.width}x${preset.height}`"
-            />
+            <el-option-group
+              v-for="group in resolutionPresetGroups"
+              :key="group.key"
+              :label="t(`imageGeneration.paramBar.resolutionTiers.${group.key}`)"
+            >
+              <el-option
+                v-for="preset in group.items"
+                :key="`${group.key}-${preset.width}x${preset.height}`"
+                :label="preset.label"
+                :value="`${preset.width}x${preset.height}`"
+              />
+            </el-option-group>
           </el-select>
+          <span
+            v-if="selectedWorkflowSupportsSize && currentMegapixels"
+            class="generation-param-bar__mp tabular"
+            :class="{ 'is-exceeded': !sizeWithinPixelBudget }"
+            :title="
+              !sizeWithinPixelBudget
+                ? t('imageGeneration.paramBar.pixelBudgetExceeded')
+                : undefined
+            "
+          >
+            {{ currentMegapixels }}
+          </span>
         </div>
 
         <div class="generation-param-bar__scope">
@@ -4029,8 +4075,25 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__preset {
-  width: 132px;
+  width: 148px;
   max-width: 100%;
+}
+
+.generation-param-bar__mp {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.generation-param-bar__mp.is-exceeded {
+  border-color: var(--el-color-danger-light-5);
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
 }
 
 .generation-param-bar__times {

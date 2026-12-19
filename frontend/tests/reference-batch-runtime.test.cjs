@@ -170,6 +170,7 @@ const harness = (overrides = {}) => {
     '@/runs/referencePromptBatch': promptBatchRun,
     '@/utils/workspaceActivity': activityUtils,
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (item) => activities.push(item) }) },
     '@/stores/jobs': {
       useJobsStore: () => ({

@@ -187,11 +187,17 @@ def test_comic_size_request_defaults_and_validation():
     request = GenerateImagesRequest(tool_preset_id=1)
     assert (request.width, request.height) == (1024, 1536)
     assert GenerateImagesRequest(tool_preset_id=1, width=768, height=1024).width == 768
-    for invalid in [0, 255, 1025, 2080, True, "1024"]:
+    # 支持 2K(4MP)、3K(8MP, 如 9:16 2112x3776) 与 4K(16MP, 如 3008x5344 / 4096x4096) 高分辨率模型。
+    for valid_w, valid_h in [(1632, 2464), (2112, 3776), (2304, 3456), (3008, 5344), (4096, 4096)]:
+        high_res = GenerateImagesRequest(tool_preset_id=1, width=valid_w, height=valid_h)
+        assert (high_res.width, high_res.height) == (valid_w, valid_h)
+    for invalid in [0, 255, 1025, 6176, True, "1024"]:
         with pytest.raises(ValidationError):
             GenerateImagesRequest(tool_preset_id=1, width=invalid)
         with pytest.raises(ValidationError):
             GenerateImagesRequest(tool_preset_id=1, height=invalid)
+    with pytest.raises(ValidationError):
+        GenerateImagesRequest(tool_preset_id=1, width=6144, height=6144)
 
 
 @pytest.mark.asyncio

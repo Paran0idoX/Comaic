@@ -872,6 +872,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     },
     '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
   })
 
@@ -996,6 +997,7 @@ test('ImageSpecEditorDrawer 支持编辑与手动创建模式、脏数据拦截�
     '@element-plus/icons-vue': {},
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (k) => k, te: () => true }) },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/composables/useUnsavedGuard': {
       useUnsavedGuard: ({ isDirty }) => ({
@@ -1539,6 +1541,7 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
     },
     '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
   })
 

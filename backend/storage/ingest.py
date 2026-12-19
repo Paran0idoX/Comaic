@@ -16,7 +16,8 @@ from backend.models.comic import StoredObject
 from backend.storage.base import ObjectStore
 from backend.storage.factory import get_object_store
 
-MAX_IMAGE_BYTES = 25 * 1024 * 1024
+# 兼容 8MP/16MP 高分辨率无损 PNG 输出，避免 4K 成图触发入库超限。
+MAX_IMAGE_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 16384
 MAX_IMAGE_PIXELS = 64_000_000
 ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {

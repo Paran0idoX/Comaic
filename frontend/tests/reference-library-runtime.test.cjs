@@ -370,6 +370,7 @@ const harness = (query = {}) => {
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
     '@/utils/datetime': datetimeMod,
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
     'vue-router': {
       RouterLink: {},

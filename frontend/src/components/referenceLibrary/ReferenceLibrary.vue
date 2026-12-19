@@ -73,13 +73,21 @@ import {
 } from '@/runs/referenceGeneration'
 import { useJobsStore } from '@/stores/jobs'
 import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
+import {
+  inferReferenceTierForTool,
+  isValidRenderSize,
+  MAX_RENDER_DIMENSION,
+  MIN_RENDER_DIMENSION,
+  referenceSizeForTier,
+  RENDER_DIMENSION_STEP,
+  type ReferenceSizeTierKey,
+} from '@/utils/resolutionPresets'
 import { formatLocalDateTime } from '@/utils/datetime'
 import {
   assetImageUrl,
   autoFaceAsset,
   autoIdentityAssets,
   buildApprovedSlotMap,
-  defaultReferenceSize,
   outfitLabel,
   ownerAssets,
   sameReferenceSlot,
@@ -367,13 +375,23 @@ const toolSupportsSize = computed(() => Boolean(selectedTool.value && supportsSi
 const sizesValid = computed(() =>
   generateForm.roles.every((role) => {
     const size = generateForm.sizes[role]
-    return (
-      size &&
-      [size.width, size.height].every(
-        (value) => Number.isInteger(value) && value >= 256 && value <= 2048 && value % 32 === 0,
-      )
-    )
+    return Boolean(size && isValidRenderSize(size.width, size.height))
   }),
+)
+
+const referenceSizeTiers: readonly ReferenceSizeTierKey[] = ['1k', '2k', '3k']
+const applyReferenceSizeTier = (tier: ReferenceSizeTierKey) => {
+  for (const role of roleOptions.value) {
+    generateForm.sizes[role] = referenceSizeForTier(role, tier)
+  }
+}
+
+watch(
+  () => generateForm.tool_preset_id,
+  () => {
+    if (!generateDialog.value) return
+    applyReferenceSizeTier(inferReferenceTierForTool(selectedTool.value))
+  },
 )
 const requiresCanvas = computed(() =>
   Boolean(selectedTool.value?.capabilities.reference_images?.requires_canvas),
@@ -1434,14 +1452,15 @@ const openGenerator = (role: ReferenceRole) => {
   const sizedTools = props.tools.filter(supportsSize)
   const defaultNegative =
     negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
+  const initialTool =
+    sizedTools.find((tool) => tool.is_default) ?? sizedTools[0] ?? props.tools[0] ?? null
+  const initialTier = inferReferenceTierForTool(initialTool)
   Object.assign(generateForm, {
-    tool_preset_id:
-      sizedTools.find((tool) => tool.is_default)?.id ??
-      sizedTools[0]?.id ??
-      props.tools[0]?.id ??
-      null,
+    tool_preset_id: initialTool?.id ?? null,
     roles: [role],
-    sizes: Object.fromEntries(roleOptions.value.map((item) => [item, defaultReferenceSize(item)])),
+    sizes: Object.fromEntries(
+      roleOptions.value.map((item) => [item, referenceSizeForTier(item, initialTier)]),
+    ),
     candidate_count: 2,
     output_language: null,
     outfit_variant_id: null,
@@ -2501,6 +2520,20 @@ onBeforeUnmount(() => {
                   </span>
                 </template>
                 <div class="size-inline-list">
+                  <div v-if="toolSupportsSize" class="size-tier-row">
+                    <span class="size-tier-row__label">{{ t('referenceLibrary.sizeTierLabel') }}</span>
+                    <div class="size-tier-row__actions">
+                      <el-button
+                        v-for="tier in referenceSizeTiers"
+                        :key="tier"
+                        size="small"
+                        plain
+                        @click="applyReferenceSizeTier(tier)"
+                      >
+                        {{ t(`referenceLibrary.sizeTiers.${tier}`) }}
+                      </el-button>
+                    </div>
+                  </div>
                   <div
                     v-for="role in generateForm.roles"
                     :key="role"
@@ -2513,9 +2546,9 @@ onBeforeUnmount(() => {
                         class="tabular size-inline-input"
                         size="small"
                         controls-position="right"
-                        :min="256"
-                        :max="2048"
-                        :step="32"
+                        :min="MIN_RENDER_DIMENSION"
+                        :max="MAX_RENDER_DIMENSION"
+                        :step="RENDER_DIMENSION_STEP"
                         step-strictly
                         :disabled="!toolSupportsSize"
                         :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.width')}`"
@@ -2526,9 +2559,9 @@ onBeforeUnmount(() => {
                         class="tabular size-inline-input"
                         size="small"
                         controls-position="right"
-                        :min="256"
-                        :max="2048"
-                        :step="32"
+                        :min="MIN_RENDER_DIMENSION"
+                        :max="MAX_RENDER_DIMENSION"
+                        :step="RENDER_DIMENSION_STEP"
                         step-strictly
                         :disabled="!toolSupportsSize"
                         :aria-label="`${roleLabel(role)} · ${t('referenceLibrary.height')}`"
@@ -3334,6 +3367,29 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 8px;
   width: 100%;
+}
+
+.size-tier-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.size-tier-row__label {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.size-tier-row__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.size-tier-row__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .size-inline-row {

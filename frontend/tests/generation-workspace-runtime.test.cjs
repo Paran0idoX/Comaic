@@ -341,6 +341,7 @@ const harness = (kind = 'image', query = {}) => {
     },
     '@/utils/datetime': { formatLocalNowTime: () => '' },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
+    '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
     '@/stores/projectContext': { useProjectContextStore: () => projectContext },
     '@/stores/activityCenter': { useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }) },

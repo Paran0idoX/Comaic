@@ -4,6 +4,12 @@ from backend.i18n.errors import AppError
 from backend.models.enums import ImageGenerationProvider, VisualAssetRole
 from backend.services.workflow_compiler import parse_bindings
 
+# 统一渲染宽高边界：覆盖 1K / 2K(4MP) / 3K(8MP) / 4K(16MP) 常见多比例 32 倍数画幅，同时防止单张超大像素 OOM。
+MIN_RENDER_DIMENSION = 256
+MAX_RENDER_DIMENSION = 6144
+RENDER_DIMENSION_STEP = 32
+MAX_RENDER_PIXELS = 25_000_000
+
 
 def supports_reference_size(tool) -> bool:
     """宽高必须同时绑定；外部图片 API 通过其 size 参数传递。"""
@@ -44,9 +50,17 @@ def reference_sizes(tool, roles, sizes=None) -> dict:
     for role in roles:
         default = _default_reference_size(role)
         size = sizes.get(role.value, default)
-        if (not isinstance(size, dict) or set(size) != {"width", "height"}
-                or any(type(value) is not int or not 256 <= value <= 2048 or value % 32
-                       for value in size.values())):
+        if (
+            not isinstance(size, dict)
+            or set(size) != {"width", "height"}
+            or any(
+                type(value) is not int
+                or not MIN_RENDER_DIMENSION <= value <= MAX_RENDER_DIMENSION
+                or value % RENDER_DIMENSION_STEP
+                for value in size.values()
+            )
+            or size["width"] * size["height"] > MAX_RENDER_PIXELS
+        ):
             raise AppError("reference.size_invalid", status_code=422)
         result[role.value] = dict(size)
     return result
