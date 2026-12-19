@@ -60,7 +60,11 @@ import {
 import { listProjectScripts, type ComicScript } from '@/api/scripts'
 import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
 import {
-  ALL_RESOLUTION_PRESETS,
+  applyAspectRatioChange,
+  applyResolutionTierChange,
+  ASPECT_RATIO_OPTIONS,
+  detectAspectRatio,
+  detectResolutionTier,
   extractComfyWorkflowDefaultSize,
   formatMegapixels,
   isValidRenderSize,
@@ -69,6 +73,7 @@ import {
   normalizeRenderDimension,
   RENDER_DIMENSION_STEP,
   RESOLUTION_PRESET_GROUPS,
+  type ResolutionTierKey,
 } from '@/utils/resolutionPresets'
 import {
   listOutfits,
@@ -371,14 +376,16 @@ const selectedWorkflowSupportsNegative = computed(() =>
   toolSupportsNegativePrompt(selectedWorkflow.value),
 )
 
-const resolutionPresetGroups = RESOLUTION_PRESET_GROUPS
+const aspectRatioOptions = ASPECT_RATIO_OPTIONS
+const resolutionTierOptions = RESOLUTION_PRESET_GROUPS
 
-const activeAspectPreset = computed(() => {
-  const match = ALL_RESOLUTION_PRESETS.find(
-    (item) => item.width === generationForm.width && item.height === generationForm.height,
-  )
-  return match ? `${match.width}x${match.height}` : ''
-})
+const activeAspectRatio = computed(() =>
+  detectAspectRatio(generationForm.width, generationForm.height),
+)
+
+const activeResolutionTier = computed(() =>
+  detectResolutionTier(generationForm.width, generationForm.height),
+)
 
 const currentMegapixels = computed(() =>
   formatMegapixels(generationForm.width, generationForm.height),
@@ -393,11 +400,18 @@ const sizeWithinPixelBudget = computed(
     ),
 )
 
-const applyAspectPreset = (value: string) => {
-  const match = ALL_RESOLUTION_PRESETS.find((item) => `${item.width}x${item.height}` === value)
-  if (!match) return
-  generationForm.width = match.width
-  generationForm.height = match.height
+const handleAspectRatioChange = (ratio: string) => {
+  if (!ratio) return
+  const next = applyAspectRatioChange(generationForm.width, generationForm.height, ratio)
+  generationForm.width = next.width
+  generationForm.height = next.height
+}
+
+const handleResolutionTierChange = (tier: ResolutionTierKey) => {
+  if (!tier) return
+  const next = applyResolutionTierChange(generationForm.width, generationForm.height, tier)
+  generationForm.width = next.width
+  generationForm.height = next.height
 }
 
 const swapDimensions = () => {
@@ -2689,30 +2703,42 @@ onBeforeUnmount(() => {
             :aria-label="t('imageGeneration.paramBar.swapDimensions')"
             @click="swapDimensions"
           />
-          <el-select
-            :model-value="activeAspectPreset"
-            size="small"
-            class="generation-param-bar__preset"
-            :disabled="generationRunning || !selectedWorkflowSupportsSize"
-            :placeholder="t('imageGeneration.paramBar.aspectPresets')"
-            :aria-label="t('imageGeneration.paramBar.aspectPresets')"
-            @change="applyAspectPreset"
-          >
-            <el-option-group
-              v-for="group in resolutionPresetGroups"
-              :key="group.key"
-              :label="t(`imageGeneration.paramBar.resolutionTiers.${group.key}`)"
+          <span class="generation-param-bar__presets">
+            <el-select
+              :model-value="activeAspectRatio"
+              size="small"
+              class="generation-param-bar__ratio"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :placeholder="t('imageGeneration.paramBar.aspectPresets')"
+              :aria-label="t('imageGeneration.paramBar.aspectPresets')"
+              @change="handleAspectRatioChange"
             >
               <el-option
-                v-for="preset in group.items"
-                :key="`${group.key}-${preset.width}x${preset.height}`"
-                :label="preset.label"
-                :value="`${preset.width}x${preset.height}`"
+                v-for="item in aspectRatioOptions"
+                :key="item.ratio"
+                :label="item.ratio"
+                :value="item.ratio"
               />
-            </el-option-group>
-          </el-select>
+            </el-select>
+            <el-select
+              :model-value="activeResolutionTier"
+              size="small"
+              class="generation-param-bar__tier"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :placeholder="t('imageGeneration.paramBar.resolutionTier')"
+              :aria-label="t('imageGeneration.paramBar.resolutionTier')"
+              @change="handleResolutionTierChange"
+            >
+              <el-option
+                v-for="tier in resolutionTierOptions"
+                :key="tier.key"
+                :label="t(`imageGeneration.paramBar.resolutionTiers.${tier.key}`)"
+                :value="tier.key"
+              />
+            </el-select>
+          </span>
           <span
-            v-if="selectedWorkflowSupportsSize && currentMegapixels"
+            v-if="selectedWorkflowSupportsSize && currentMegapixels && (!activeResolutionTier || !sizeWithinPixelBudget)"
             class="generation-param-bar__mp tabular"
             :class="{ 'is-exceeded': !sizeWithinPixelBudget }"
             :title="
@@ -4074,8 +4100,20 @@ onBeforeUnmount(() => {
   padding: 4px 5px;
 }
 
-.generation-param-bar__preset {
-  width: 148px;
+.generation-param-bar__presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.generation-param-bar__ratio {
+  width: 78px;
+  max-width: 100%;
+}
+
+.generation-param-bar__tier {
+  width: 112px;
   max-width: 100%;
 }
 

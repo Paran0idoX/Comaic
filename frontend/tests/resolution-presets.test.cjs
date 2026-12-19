@@ -66,3 +66,19 @@ test('extractComfyWorkflowDefaultSize reads bound width/height and infers high-r
   assert.deepEqual(mod.extractComfyWorkflowDefaultSize(standardTool), { width: 1024, height: 1536 })
   assert.equal(mod.inferReferenceTierForTool(standardTool), '1k')
 })
+
+test('independent aspect-ratio and resolution-tier changes preserve the orthogonal axis', () => {
+  assert.equal(mod.detectAspectRatio(2112, 3776), '9:16')
+  assert.equal(mod.detectResolutionTier(2112, 3776), 'uhd_3k')
+
+  // 3K 9:16 -> 切比例为 2:3，保持 3K(8MP)
+  assert.deepEqual(mod.applyAspectRatioChange(2112, 3776, '2:3'), { width: 2304, height: 3456 })
+  // 3K 2:3 -> 切分辨率为 2K(4MP)，保持 2:3
+  assert.deepEqual(mod.applyResolutionTierChange(2304, 3456, 'hd_2k'), { width: 1632, height: 2464 })
+  // 2K 2:3 -> 切分辨率为 4K(16MP)，保持 2:3
+  assert.deepEqual(mod.applyResolutionTierChange(1632, 2464, 'ultra_4k'), { width: 3264, height: 4896 })
+  // 自定义 4:5 比例 -> 切分辨率为 3K(8MP)，按 32 倍数保留 4:5 比例
+  assert.deepEqual(mod.applyResolutionTierChange(1024, 1280, 'uhd_3k'), { width: 2528, height: 3168 })
+  // 互换 3:4 <-> 4:3
+  assert.equal(mod.detectAspectRatio(1536, 1152), '4:3')
+})

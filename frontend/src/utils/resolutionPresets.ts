@@ -9,6 +9,12 @@ export const MAX_RENDER_PIXELS = 25_000_000
 export type ResolutionTierKey = 'standard_1k' | 'hd_2k' | 'uhd_3k' | 'ultra_4k'
 export type ReferenceSizeTierKey = '1k' | '2k' | '3k'
 
+export interface AspectRatioOption {
+  ratio: string
+  rw: number
+  rh: number
+}
+
 export interface ResolutionPresetItem {
   ratio: string
   width: number
@@ -21,6 +27,16 @@ export interface ResolutionPresetGroup {
   megapixels: number
   items: ResolutionPresetItem[]
 }
+
+export const ASPECT_RATIO_OPTIONS: readonly AspectRatioOption[] = [
+  { ratio: '2:3', rw: 2, rh: 3 },
+  { ratio: '3:4', rw: 3, rh: 4 },
+  { ratio: '1:1', rw: 1, rh: 1 },
+  { ratio: '4:3', rw: 4, rh: 3 },
+  { ratio: '3:2', rw: 3, rh: 2 },
+  { ratio: '9:16', rw: 9, rh: 16 },
+  { ratio: '16:9', rw: 16, rh: 9 },
+]
 
 const snapToStep = (value: number, step = RENDER_DIMENSION_STEP): number =>
   Math.round(value / step) * step
@@ -79,20 +95,11 @@ const makePreset = (ratio: string, width: number, height: number): ResolutionPre
   label: `${ratio} · ${width}×${height}`,
 })
 
-const STANDARD_RATIOS: ReadonlyArray<readonly [string, number, number]> = [
-  ['2:3', 2, 3],
-  ['3:4', 3, 4],
-  ['1:1', 1, 1],
-  ['3:2', 3, 2],
-  ['9:16', 9, 16],
-  ['16:9', 16, 9],
-]
-
 const buildTierItems = (
   megapixels: number,
   squareOverride?: number,
 ): ResolutionPresetItem[] =>
-  STANDARD_RATIOS.map(([ratio, rw, rh]) => {
+  ASPECT_RATIO_OPTIONS.map(({ ratio, rw, rh }) => {
     if (ratio === '1:1' && squareOverride) {
       return makePreset(ratio, squareOverride, squareOverride)
     }
@@ -109,6 +116,7 @@ export const RESOLUTION_PRESET_GROUPS: readonly ResolutionPresetGroup[] = [
       makePreset('2:3', 1024, 1536),
       makePreset('3:4', 1152, 1536),
       makePreset('1:1', 1024, 1024),
+      makePreset('4:3', 1536, 1152),
       makePreset('3:2', 1536, 1024),
       makePreset('9:16', 896, 1600),
       makePreset('16:9', 1600, 896),
@@ -133,6 +141,93 @@ export const RESOLUTION_PRESET_GROUPS: readonly ResolutionPresetGroup[] = [
 
 export const ALL_RESOLUTION_PRESETS: readonly ResolutionPresetItem[] =
   RESOLUTION_PRESET_GROUPS.flatMap((group) => group.items)
+
+/** 根据指定比例与分辨率档位解析 32 倍数像素尺寸。 */
+export const resolvePresetSize = (
+  ratio: string,
+  tier: ResolutionTierKey,
+): { width: number; height: number } => {
+  const group = RESOLUTION_PRESET_GROUPS.find((item) => item.key === tier)
+  const exact = group?.items.find((item) => item.ratio === ratio)
+  if (exact) return { width: exact.width, height: exact.height }
+  const ratioOpt = ASPECT_RATIO_OPTIONS.find((item) => item.ratio === ratio)
+  const mp = group?.megapixels ?? 1.5
+  return computeDimensionsForMegapixels(ratioOpt?.rw ?? 2, ratioOpt?.rh ?? 3, mp)
+}
+
+/** 识别当前像素宽高对应的标准比例；未命中标准比例返回空字符串。 */
+export const detectAspectRatio = (width: number, height: number): string => {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return ''
+  const exact = ALL_RESOLUTION_PRESETS.find((item) => item.width === width && item.height === height)
+  if (exact) return exact.ratio
+  const actual = width / height
+  let bestRatio = ''
+  let bestDelta = Infinity
+  for (const option of ASPECT_RATIO_OPTIONS) {
+    const target = option.rw / option.rh
+    const relDiff = Math.abs(actual - target) / target
+    if (relDiff <= 0.025 && relDiff < bestDelta) {
+      bestDelta = relDiff
+      bestRatio = option.ratio
+    }
+  }
+  return bestRatio
+}
+
+/** 识别当前像素宽高对应的分辨率档位；自定义面积未落在各档容差内时返回空字符串。 */
+export const detectResolutionTier = (width: number, height: number): ResolutionTierKey | '' => {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return ''
+  for (const group of RESOLUTION_PRESET_GROUPS) {
+    if (group.items.some((item) => item.width === width && item.height === height)) {
+      return group.key
+    }
+  }
+  const mp = (width * height) / 1_000_000
+  let bestKey: ResolutionTierKey | '' = ''
+  let bestDelta = Infinity
+  for (const group of RESOLUTION_PRESET_GROUPS) {
+    const relDiff = Math.abs(mp - group.megapixels) / group.megapixels
+    if (relDiff <= 0.1 && relDiff < bestDelta) {
+      bestDelta = relDiff
+      bestKey = group.key
+    }
+  }
+  return bestKey
+}
+
+/** 切换比例时保持当前分辨率档位（若为自定义像素面积则沿用当前面积按 32 倍数重算）。 */
+export const applyAspectRatioChange = (
+  currentWidth: number,
+  currentHeight: number,
+  nextRatio: string,
+): { width: number; height: number } => {
+  const currentTier = detectResolutionTier(currentWidth, currentHeight)
+  if (currentTier) {
+    return resolvePresetSize(nextRatio, currentTier)
+  }
+  const ratioOpt = ASPECT_RATIO_OPTIONS.find((item) => item.ratio === nextRatio)
+  const currentMp =
+    Number.isFinite(currentWidth) && Number.isFinite(currentHeight) && currentWidth > 0 && currentHeight > 0
+      ? (currentWidth * currentHeight) / 1_000_000
+      : 1.5
+  return computeDimensionsForMegapixels(ratioOpt?.rw ?? 2, ratioOpt?.rh ?? 3, currentMp)
+}
+
+/** 切换分辨率档位时保持当前比例（含手填自定义比例）。 */
+export const applyResolutionTierChange = (
+  currentWidth: number,
+  currentHeight: number,
+  nextTier: ResolutionTierKey,
+): { width: number; height: number } => {
+  const currentRatio = detectAspectRatio(currentWidth, currentHeight)
+  if (currentRatio) {
+    return resolvePresetSize(currentRatio, nextTier)
+  }
+  const group = RESOLUTION_PRESET_GROUPS.find((item) => item.key === nextTier)
+  const safeW = Number.isFinite(currentWidth) && currentWidth > 0 ? currentWidth : 2
+  const safeH = Number.isFinite(currentHeight) && currentHeight > 0 ? currentHeight : 3
+  return computeDimensionsForMegapixels(safeW, safeH, group?.megapixels ?? 1.5)
+}
 
 /** 从 ComfyUI 工具的工作流模板与 render.width/height 绑定读取默认像素尺寸。 */
 export const extractComfyWorkflowDefaultSize = (
