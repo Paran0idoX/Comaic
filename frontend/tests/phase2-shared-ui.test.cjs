@@ -523,9 +523,9 @@ test('StageStatusStrip 默认保持 40px 单行收折，仅硬阻塞自动展开
     await flush()
     assert.equal(state.expanded.value, false)
     assert.equal(state.summary.value.overallTone, 'stale')
-    assert.equal(state.summaryHeadline.value, 'stageStatus.staleSummary:{"count":1}')
+    assert.equal(state.summaryHeadline.value, '3 页提示词已过期')
     assert.equal(state.attentionBadges.value.length, 0)
-    assert.equal(state.collapsedInlineDetail.value, '生图准备：3 页提示词已过期')
+    assert.equal(state.collapsedInlineDetail.value, '')
 
     // 升级为存在硬阻塞（blocked）时自动展开，且混合多类待办时主摘要与分类胶囊清晰分工
     props.items = [

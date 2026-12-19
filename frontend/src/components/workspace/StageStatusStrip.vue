@@ -84,11 +84,36 @@ const primaryAttentionItem = computed<StageStatusItem | null>(() => {
   )[0] ?? null
 })
 
-// 收折态单行内联呈现最关键待处理项的简短细节，帮助创作者一眼扫读无需先点开 4 张卡。
+const summaryHeadline = computed(() => {
+  if (customTitle.value) {
+    return customTitle.value
+  }
+  if (summary.value.allReady) {
+    return t('stageStatus.allReady')
+  }
+  // 收折且仅存在单条待处理项时，直接以该项具体明细作为主标题（如“3 页提示词已过期”），避免“1 项已过期 · 3 页提示词已过期”数字打架。
+  if (
+    !expanded.value &&
+    summary.value.attentionCount === 1 &&
+    primaryAttentionItem.value?.detail?.trim()
+  ) {
+    return primaryAttentionItem.value.detail.trim()
+  }
+  if (rawAttentionBuckets.value.length === 1) {
+    return rawAttentionBuckets.value[0]!.text
+  }
+  if (rawAttentionBuckets.value.length > 1) {
+    return t('stageStatus.attentionSummary', { count: summary.value.attentionCount })
+  }
+  return t('stageStatus.overview')
+})
+
+// 收折态单行内联呈现次级明细：当主标题本身已直接使用该明细时不再重复展示。
 const collapsedInlineDetail = computed(() => {
   if (expanded.value || summary.value.allReady) return ''
   const item = primaryAttentionItem.value
   if (!item?.detail?.trim()) return ''
+  if (!customTitle.value && summary.value.attentionCount === 1) return ''
   return `${item.label}：${item.detail.trim()}`
 })
 
@@ -145,22 +170,6 @@ const rawAttentionBuckets = computed<AttentionBadge[]>(() => {
 })
 
 const customTitle = computed(() => props.title?.trim() || '')
-
-const summaryHeadline = computed(() => {
-  if (customTitle.value) {
-    return customTitle.value
-  }
-  if (summary.value.allReady) {
-    return t('stageStatus.allReady')
-  }
-  if (rawAttentionBuckets.value.length === 1) {
-    return rawAttentionBuckets.value[0]!.text
-  }
-  if (rawAttentionBuckets.value.length > 1) {
-    return t('stageStatus.attentionSummary', { count: summary.value.attentionCount })
-  }
-  return t('stageStatus.overview')
-})
 
 // 无自定义标题且仅存在单类待处理项时，标题本身已给出该摘要，不再并排重复渲染同文案胶囊。
 const attentionBadges = computed<AttentionBadge[]>(() => {
