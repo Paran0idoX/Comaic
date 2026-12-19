@@ -195,6 +195,10 @@ const formatSpecWarning = (warning: { code?: string | null; message?: string | n
     rawMsg.includes(':') && (rawMsg.startsWith(effectiveCode) || rawMsg.startsWith('image_spec.'))
       ? rawMsg.slice(rawMsg.indexOf(':') + 1).trim()
       : ''
+  if (shortCode && te(`referenceInputs.${shortCode}`)) {
+    const label = t(`referenceInputs.${shortCode}`)
+    return subject ? `${label}：${subject}` : label
+  }
   if (shortCode && te(`imageSpecs.warnings.${shortCode}`)) {
     const label = t(`imageSpecs.warnings.${shortCode}`)
     return subject ? `${label}：${subject}` : label

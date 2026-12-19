@@ -1534,7 +1534,7 @@ watch(
 }
 
 .scripts-page__selector {
-  width: min(340px, 65vw);
+  width: min(260px, 62vw);
 }
 
 .scripts-page__empty {

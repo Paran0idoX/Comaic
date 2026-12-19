@@ -92,9 +92,12 @@ const jumpToPage = (pageId: number) => {
   target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
-// 仅看空缺页时点击已选页签需先切回全部并等待 DOM 刷新，再滚动定位到目标页。
+// 仅当目标页不在当前筛选结果中时才切回全部，避免在“仅看已定稿/仅看空缺页”下点可见页码重置筛选。
 const handleFolioJump = async (pageId: number) => {
-  if (filterMode.value !== 'all') {
+  if (
+    filterMode.value !== 'all' &&
+    !displayedEntries.value.some((entry) => entry.pageId === pageId)
+  ) {
     filterMode.value = 'all'
     await nextTick()
   }
