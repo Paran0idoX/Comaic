@@ -366,7 +366,7 @@ watch(
 
 .app-shell__content {
   width: 100%;
-  max-width: 1680px;
+  max-width: var(--workspace-max-width);
   min-width: 0;
   margin: 0 auto;
   padding: 20px 24px;

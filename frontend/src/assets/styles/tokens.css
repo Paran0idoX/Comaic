@@ -79,6 +79,7 @@
   --rail-width: 236px;
   --rail-width-collapsed: 64px;
   --topbar-height: 56px;
+  --workspace-max-width: 2160px;
 
   /* 排版字体栈 */
   --font-sans:

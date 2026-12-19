@@ -18,7 +18,7 @@ import {
   type StageStatusTone,
 } from '@/components/workspace/stageStatus'
 
-// 40px 单行阶段状态条：替代旧多卡 WorkflowReadiness；全部就绪自动收折，存在阻塞/待办/过期时自动展开。
+// 40px 单行阶段状态条：默认保持单行收折并露出最关键的一条行内操作，仅在存在硬阻塞（blocked）时自动展开明细卡。
 const props = withDefaults(
   defineProps<{
     title?: string
@@ -44,21 +44,66 @@ const router = useRouter()
 const { t } = useI18n()
 
 const summary = computed(() => summarizeStageItems(props.items))
-const expanded = ref(summary.value.hasAttention)
+const expanded = ref(summary.value.blockedCount > 0)
 
-// 存在待办/阻塞/过期时自动展开，全部就绪时自动收折；若从非阻塞升级为出现阻塞也重新展开，其余场景尊重用户手动收折。
+// 仅在出现硬阻塞（blocked）时自动展开明细；全部就绪或无阻塞切换时保持轻盈单行收折，避免每个页面首屏都被 4 张状态卡压低。
 watch(
-  () => [summary.value.hasAttention, summary.value.blockedCount > 0] as const,
-  ([hasAttention, hasBlocked], [prevAttention, prevBlocked]) => {
-    if (hasAttention !== prevAttention) {
-      expanded.value = hasAttention
-      return
-    }
+  () => [summary.value.blockedCount > 0, summary.value.allReady] as const,
+  ([hasBlocked, allReady], [prevBlocked, prevAllReady]) => {
     if (hasBlocked && !prevBlocked) {
       expanded.value = true
+      return
+    }
+    if (allReady && !prevAllReady) {
+      expanded.value = false
+      return
+    }
+    if (!hasBlocked && prevBlocked) {
+      expanded.value = false
     }
   },
 )
+
+const ATTENTION_PRIORITY: Record<StageStatusTone, number> = {
+  blocked: 0,
+  stale: 1,
+  pending: 2,
+  info: 3,
+  notStarted: 4,
+  ready: 5,
+  notRequired: 6,
+}
+
+const primaryAttentionItem = computed<StageStatusItem | null>(() => {
+  const candidates = props.items.filter((item) =>
+    item.status === 'blocked' || item.status === 'stale' || item.status === 'pending',
+  )
+  if (candidates.length === 0) return null
+  return [...candidates].sort(
+    (a, b) => ATTENTION_PRIORITY[a.status] - ATTENTION_PRIORITY[b.status],
+  )[0] ?? null
+})
+
+// 收折态单行内联呈现最关键待处理项的简短细节，帮助创作者一眼扫读无需先点开 4 张卡。
+const collapsedInlineDetail = computed(() => {
+  if (expanded.value || summary.value.allReady) return ''
+  const item = primaryAttentionItem.value
+  if (!item?.detail?.trim()) return ''
+  return `${item.label}：${item.detail.trim()}`
+})
+
+const collapsedActionItem = computed<StageStatusItem | null>(() => {
+  if (expanded.value || props.primaryActionLabel) return null
+  const candidates = props.items.filter(
+    (item) =>
+      (item.status === 'blocked' || item.status === 'stale' || item.status === 'pending') &&
+      Boolean(item.actionLabel?.trim()),
+  )
+  if (candidates.length === 0) return null
+  return [...candidates].sort(
+    (a, b) => ATTENTION_PRIORITY[a.status] - ATTENTION_PRIORITY[b.status],
+  )[0] ?? null
+})
 
 const toneIcon = (tone: StageStatusTone) => {
   if (tone === 'ready') return CircleCheck
@@ -181,6 +226,9 @@ const handlePrimaryAction = async () => {
         <span v-if="showReadyNote" class="stage-strip__ready-note">
           {{ t('stageStatus.statuses.ready') }}
         </span>
+        <span v-if="collapsedInlineDetail" class="stage-strip__inline-detail tabular">
+          {{ collapsedInlineDetail }}
+        </span>
         <el-icon v-if="items.length > 0" class="stage-strip__chevron" aria-hidden="true">
           <component :is="expanded ? ArrowUp : ArrowDown" />
         </el-icon>
@@ -189,8 +237,22 @@ const handlePrimaryAction = async () => {
         </span>
       </button>
 
-      <div v-if="$slots.actions || primaryActionLabel" class="stage-strip__bar-actions">
+      <div
+        v-if="$slots.actions || primaryActionLabel || collapsedActionItem"
+        class="stage-strip__bar-actions"
+      >
         <slot name="actions" />
+        <el-button
+          v-if="!$slots.actions && collapsedActionItem"
+          link
+          type="primary"
+          size="small"
+          :disabled="collapsedActionItem.actionDisabled"
+          @click="handleItemAction(collapsedActionItem)"
+        >
+          <span>{{ collapsedActionItem.actionLabel }}</span>
+          <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
+        </el-button>
         <el-button
           v-if="primaryActionLabel"
           size="small"
@@ -364,6 +426,15 @@ const handlePrimaryAction = async () => {
   font-weight: 500;
 }
 
+.stage-strip__inline-detail {
+  min-width: 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .stage-strip__chevron {
   flex: 0 0 auto;
   margin-left: 2px;
@@ -466,6 +537,7 @@ const handlePrimaryAction = async () => {
     padding: 6px 10px;
   }
 
+  .stage-strip__inline-detail,
   .stage-strip__toggle-hint {
     display: none;
   }
