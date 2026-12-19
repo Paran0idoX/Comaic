@@ -972,16 +972,7 @@ defineExpose({
     </div>
 
     <el-alert
-      v-if="isConfirmed"
-      type="success"
-      :closable="false"
-      show-icon
-      :title="t('scripts.plan.confirmedNoticeTitle')"
-      :description="t('scripts.plan.confirmedNoticeDesc')"
-    />
-
-    <el-alert
-      v-else-if="confirmValidationError && draftSections.length > 0"
+      v-if="!isConfirmed && confirmValidationError && draftSections.length > 0"
       type="warning"
       role="alert"
       :closable="false"

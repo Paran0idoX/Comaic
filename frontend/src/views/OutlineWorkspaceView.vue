@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Setting } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -937,12 +938,37 @@ watch(routeProjectId, (nextProjectId) => {
         </span>
 
         <template #actions>
-          <OutputLanguageSelect
-            v-model="outputLanguage"
-            variant="compact"
-            :disabled="loading || streaming || extracting"
-            test-id="outline-output-language"
-          />
+          <el-popover placement="bottom-end" :width="260" trigger="click">
+            <template #reference>
+              <el-button
+                size="small"
+                :plain="outputLanguage !== null"
+                :text="outputLanguage === null"
+                :type="outputLanguage !== null ? 'primary' : undefined"
+                :icon="Setting"
+                :disabled="loading || streaming || extracting"
+                :aria-label="t('aiOutputLanguage.label')"
+                data-testid="outline-output-language-trigger"
+              >
+                <span v-if="outputLanguage !== null">
+                  {{
+                    t('aiOutputLanguage.overrideBadge', {
+                      lang: t(`aiOutputLanguage.names.${outputLanguage}`),
+                    })
+                  }}
+                </span>
+              </el-button>
+            </template>
+            <div class="outline-lang-popover">
+              <strong class="outline-lang-popover__title">{{ t('aiOutputLanguage.label') }}</strong>
+              <OutputLanguageSelect
+                v-model="outputLanguage"
+                variant="form"
+                :disabled="loading || streaming || extracting"
+                test-id="outline-output-language"
+              />
+            </div>
+          </el-popover>
         </template>
       </WorkspaceContextBar>
 
@@ -1138,6 +1164,18 @@ watch(routeProjectId, (nextProjectId) => {
 .outline-context__meta {
   color: var(--c-ink-secondary);
   font-size: 12px;
+}
+
+.outline-lang-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.outline-lang-popover__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink-secondary);
 }
 
 .outline-mobile-tabs {
