@@ -747,3 +747,40 @@ test('固定物品 ProjectProp CRUD、详情抽屉及强外键跳转参考图库
     h.close()
   }
 })
+
+test('项目固定场景与项目固定道具支持批量确认可用', async () => {
+  const h = harness()
+  try {
+    h.scenes.push(
+      { ...h.scenes[0], id: 202, scene_key: 'scene_202', name: '草稿场景一', status: 'draft' },
+      { ...h.scenes[0], id: 203, scene_key: 'scene_203', name: '草稿场景二', status: 'draft' },
+    )
+    h.propsList.push(
+      { ...h.propsList[0], id: 302, prop_key: 'prop_302', name: '草稿道具一', status: 'draft' },
+      { ...h.propsList[0], id: 303, prop_key: 'prop_303', name: '草稿道具二', status: 'draft' },
+    )
+    await h.lifecycle.mounted()
+    await h.flush()
+
+    assert.equal(h.state.draftScenes.value.length, 2)
+    assert.equal(h.state.draftProps.value.length, 2)
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'scenes').status, 'pending')
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'props').status, 'pending')
+
+    await h.state.handleApproveAllDraftScenes()
+    await h.flush()
+    assert.equal(h.state.draftScenes.value.length, 0)
+    assert.ok(h.saved.sceneStatuses.some((s) => s.sceneId === 202 && s.status === 'approved'))
+    assert.ok(h.saved.sceneStatuses.some((s) => s.sceneId === 203 && s.status === 'approved'))
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'scenes').status, 'ready')
+
+    await h.state.handleApproveAllDraftProps()
+    await h.flush()
+    assert.equal(h.state.draftProps.value.length, 0)
+    assert.ok(h.saved.propStatuses.some((s) => s.propId === 302 && s.status === 'approved'))
+    assert.ok(h.saved.propStatuses.some((s) => s.propId === 303 && s.status === 'approved'))
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'props').status, 'ready')
+  } finally {
+    h.close()
+  }
+})

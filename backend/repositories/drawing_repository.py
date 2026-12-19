@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from sqlalchemy import event, select, update
+from sqlalchemy import event, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -430,7 +430,11 @@ class DrawingRepository:
         )
 
     def sync(
-        self, version: DrawingVersion, *, source: DrawingVersion | None = None
+        self,
+        version: DrawingVersion,
+        *,
+        source: DrawingVersion | None = None,
+        derived_outfit_members: set[tuple[int, int]] | None = None,
     ) -> None:
         """同一事务更新绘制输入。保留版本页主键、素材、手稿、选图和冻结批次。"""
         db = self.session
@@ -482,6 +486,7 @@ class DrawingRepository:
                     template_outfits[
                         (section.section_no, characters[member.character_id].id)
                     ] = member.outfit_variant_id
+        derived_members = derived_outfit_members or set()
         section_by_source = {}
         members = {}
         for item in sections:
@@ -515,6 +520,13 @@ class DrawingRepository:
                         (item.section_no, char_id), member.outfit_variant_id
                     )
                     binding.outfit_variant = outfits.get(outfit_id)
+                elif (
+                    binding.outfit_variant_id is None
+                    and member.outfit_variant_id is not None
+                    and (item.id, member.character_id) in derived_members
+                ):
+                    # 确认分段规划派生造型后，承接源剧本的新绑定，但不覆盖绘制版已有人工选择。
+                    binding.outfit_variant = outfits.get(member.outfit_variant_id)
                 _copy_columns(member, binding)
                 active.append(binding)
                 members[member.id] = binding
@@ -594,12 +606,21 @@ def _collect_script_edits(session, _context, _instances):
     if session.info.get("projecting"):
         return
     dirty = session.info.setdefault("drawing_sources", set())
+    derived = session.info.setdefault("derived_outfit_members", set())
     for obj in session.new | session.dirty | session.deleted:
         if isinstance(obj, (ComicPage, ScriptSection)):
             if obj.script_id:
                 dirty.add(obj.script_id)
         elif isinstance(obj, ComicScript) and obj.id:
             dirty.add(obj.id)
+        elif isinstance(obj, ScriptSectionCharacter) and obj not in session.deleted:
+            history = inspect(obj).attrs.outfit_variant_id.history
+            if history.has_changes() and obj.outfit_variant_id is not None:
+                if obj.section_id and obj.character_id:
+                    derived.add((obj.section_id, obj.character_id))
+                    section = session.get(ScriptSection, obj.section_id)
+                    if section is not None and section.script_id:
+                        dirty.add(section.script_id)
 
 
 @event.listens_for(Session, "before_commit")
@@ -608,6 +629,7 @@ def _sync_before_commit(session):
         return
     session.flush()
     ids = session.info.pop("drawing_sources", set())
+    derived_members = session.info.pop("derived_outfit_members", set())
     if not ids:
         return
     session.info["projecting"] = True
@@ -621,7 +643,7 @@ def _sync_before_commit(session):
             .order_by(DrawingVersion.id)
         ).all()
         for version in versions:
-            repo.sync(version)
+            repo.sync(version, derived_outfit_members=derived_members)
     finally:
         session.info.pop("projecting", None)
 
@@ -630,3 +652,4 @@ def _sync_before_commit(session):
 def _clear_sources(session, transaction):
     if transaction.parent is None:
         session.info.pop("drawing_sources", None)
+        session.info.pop("derived_outfit_members", None)

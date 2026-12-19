@@ -202,6 +202,8 @@ const savingAppearance = ref(false)
 
 const approvingOutfitId = ref<number | null>(null)
 const approvingAllDrafts = ref(false)
+const approvingAllDraftScenes = ref(false)
+const approvingAllDraftProps = ref(false)
 const savingModal = ref(false)
 
 // 归档项显隐开关（服装、场景、道具保持生命周期对称）
@@ -261,10 +263,12 @@ const referenceCharacters = computed(() =>
 )
 
 const activeScenes = computed(() => scenes.value.filter((s) => s.status !== 'archived'))
+const draftScenes = computed(() => scenes.value.filter((s) => s.status === 'draft'))
 const archivedScenesCount = computed(() => scenes.value.length - activeScenes.value.length)
 const visibleScenes = computed(() => (showArchivedScenes.value ? scenes.value : activeScenes.value))
 
 const activeProps = computed(() => propsList.value.filter((p) => p.status !== 'archived'))
+const draftProps = computed(() => propsList.value.filter((p) => p.status === 'draft'))
 const archivedPropsCount = computed(() => propsList.value.length - activeProps.value.length)
 const visibleProps = computed(() => (showArchivedProps.value ? propsList.value : activeProps.value))
 
@@ -1071,6 +1075,44 @@ const handleSceneStatus = async (
   }
 }
 
+const handleApproveAllDraftScenes = async () => {
+  const targets = [...draftScenes.value]
+  if (targets.length === 0 || approvingAllDraftScenes.value) return
+  try {
+    await ElMessageBox.confirm(
+      t('visualSettings.review.approveAllConfirm', { count: targets.length }, targets.length),
+      t('visualSettings.review.approveAll'),
+      { type: 'info' },
+    )
+  } catch {
+    return
+  }
+  approvingAllDraftScenes.value = true
+  let approvedCount = 0
+  let firstError: unknown = null
+  try {
+    for (const scene of targets) {
+      try {
+        await setProjectSceneStatus(scene.id, 'approved')
+        approvedCount += 1
+      } catch (error) {
+        if (!firstError) firstError = error
+      }
+    }
+    await loadProjectData()
+    if (approvedCount > 0) {
+      ElMessage.success(
+        t('visualSettings.review.approvedCount', { count: approvedCount }, approvedCount),
+      )
+    }
+    if (firstError) {
+      ElMessage.error(apiErrorMessage(firstError, t, t('visualSettings.errors.save')))
+    }
+  } finally {
+    approvingAllDraftScenes.value = false
+  }
+}
+
 const handleDeleteScene = async (scene: ProjectScene) => {
   let usage: { binding_count: number; asset_count: number; scripts: SceneUsageScript[] }
   try {
@@ -1236,6 +1278,44 @@ const handlePropStatus = async (prop: ProjectProp, status: 'draft' | 'approved' 
     }
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
+  }
+}
+
+const handleApproveAllDraftProps = async () => {
+  const targets = [...draftProps.value]
+  if (targets.length === 0 || approvingAllDraftProps.value) return
+  try {
+    await ElMessageBox.confirm(
+      t('visualSettings.review.approveAllConfirm', { count: targets.length }, targets.length),
+      t('visualSettings.review.approveAll'),
+      { type: 'info' },
+    )
+  } catch {
+    return
+  }
+  approvingAllDraftProps.value = true
+  let approvedCount = 0
+  let firstError: unknown = null
+  try {
+    for (const prop of targets) {
+      try {
+        await setProjectPropStatus(prop.id, 'approved')
+        approvedCount += 1
+      } catch (error) {
+        if (!firstError) firstError = error
+      }
+    }
+    await loadProjectData()
+    if (approvedCount > 0) {
+      ElMessage.success(
+        t('visualSettings.review.approvedCount', { count: approvedCount }, approvedCount),
+      )
+    }
+    if (firstError) {
+      ElMessage.error(apiErrorMessage(firstError, t, t('visualSettings.errors.save')))
+    }
+  } finally {
+    approvingAllDraftProps.value = false
   }
 }
 
@@ -1682,6 +1762,32 @@ const coverFor = (id: number) =>
                   </el-button>
                 </div>
               </header>
+              <div
+                v-if="draftScenes.length > 0"
+                class="draft-inline-bar"
+                role="status"
+                aria-live="polite"
+              >
+                <span class="draft-inline-bar__text">
+                  {{
+                    t(
+                      'visualSettings.draftScenesInlineNotice',
+                      { count: draftScenes.length },
+                      draftScenes.length,
+                    )
+                  }}
+                </span>
+                <el-button
+                  size="small"
+                  type="success"
+                  plain
+                  :icon="Check"
+                  :loading="approvingAllDraftScenes"
+                  @click="handleApproveAllDraftScenes"
+                >
+                  {{ t('visualSettings.review.approveAll') }}
+                </el-button>
+              </div>
               <el-empty
                 v-if="visibleScenes.length === 0"
                 :description="t('visualSettings.scenes.empty')"
@@ -1804,6 +1910,32 @@ const coverFor = (id: number) =>
                   </el-button>
                 </div>
               </header>
+              <div
+                v-if="draftProps.length > 0"
+                class="draft-inline-bar"
+                role="status"
+                aria-live="polite"
+              >
+                <span class="draft-inline-bar__text">
+                  {{
+                    t(
+                      'visualSettings.draftPropsInlineNotice',
+                      { count: draftProps.length },
+                      draftProps.length,
+                    )
+                  }}
+                </span>
+                <el-button
+                  size="small"
+                  type="success"
+                  plain
+                  :icon="Check"
+                  :loading="approvingAllDraftProps"
+                  @click="handleApproveAllDraftProps"
+                >
+                  {{ t('visualSettings.review.approveAll') }}
+                </el-button>
+              </div>
               <el-empty
                 v-if="visibleProps.length === 0"
                 :description="t('visualSettings.props.empty')"

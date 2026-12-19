@@ -273,3 +273,44 @@ def test_explicit_reference_reuse_is_unapproved_and_version_local(studio):
     finally:
         client.close()
         app.dependency_overrides.pop(get_session)
+
+
+def test_confirm_plan_syncs_derived_outfits_without_overwriting_manual_clears(studio):
+    from backend.models.comic import ScriptSection, ScriptSectionCharacter
+    from backend.services.script_plan_service import ScriptPlanService
+
+    db, script, source_pages, _repo, a, _b = studio
+    # 模拟规划落库时源剧本与绘制版 A 均尚未绑定造型。
+    source_section = db.scalar(
+        select(ScriptSection).where(ScriptSection.script_id == script.id)
+    )
+    render_section = db.scalar(
+        select(ScriptSection).where(ScriptSection.script_id == a.render_script_id)
+    )
+    for sec in (source_section, render_section):
+        for sc in sec.characters:
+            sc.outfit_variant_id = None
+    db.commit()
+
+    # 确认分段规划派生造型并绑定到源剧本，绘制版 A 应自动同步承接对应造型绑定。
+    ScriptPlanService(ComicRepository(db)).confirm_plan(script_id=script.id)
+    render_bindings = list(
+        db.scalars(
+            select(ScriptSectionCharacter).where(
+                ScriptSectionCharacter.section_id == render_section.id
+            )
+        )
+    )
+    assert render_bindings and all(
+        row.outfit_variant_id is not None for row in render_bindings
+    )
+    render_outfit = db.get(OutfitVariant, render_bindings[0].outfit_variant_id)
+    assert render_outfit is not None and render_outfit.project_id == a.render_project_id
+
+    # 若用户在绘制版 A 手动清空造型绑定，后续共享改稿不得把源剧本绑定重新写回。
+    render_bindings[0].outfit_variant_id = None
+    db.commit()
+    source_pages[0].dialogue = "Edited shared dialogue"
+    db.commit()
+    db.refresh(render_bindings[0])
+    assert render_bindings[0].outfit_variant_id is None
