@@ -56,6 +56,7 @@ class OutlineAgent:
         self._current_characters: list[dict[str, Any]] = []
         self._current_user_prompt = ""
         self._last_updated_outline: str | None = None
+        self._inside_update_tool = False
 
     async def __aenter__(self) -> "OutlineAgent":
         """打开注入或工厂创建的 checkpointer，并基于 create_agent 构建可对话 Agent。"""
@@ -269,12 +270,17 @@ class OutlineAgent:
             llm=self.llm,
             output_language=self._current_output_language,
         )
-        updated_outline = await update_agent.update_outline(
-            current_outline=self._current_outline,
-            user_prompt=self._current_user_prompt,
-            update_reason=update_reason,
-            conversation_context=conversation_context,
-        )
+        # 屏蔽子 Agent 的流式事件，避免大纲正文直接透传到主对话聊天气泡中。
+        self._inside_update_tool = True
+        try:
+            updated_outline = await update_agent.update_outline(
+                current_outline=self._current_outline,
+                user_prompt=self._current_user_prompt,
+                update_reason=update_reason,
+                conversation_context=conversation_context,
+            )
+        finally:
+            self._inside_update_tool = False
         self._last_updated_outline = updated_outline
         logger.info("OutlineAgent update_outline tool completed outline_chars=%s", len(updated_outline))
         if self._current_output_language == ResolvedOutputLanguage.ENGLISH:
@@ -341,6 +347,8 @@ class OutlineAgent:
             version="v2",
         ):
             if event.get("event") != "on_chat_model_stream":
+                continue
+            if self._inside_update_tool:
                 continue
             langgraph_node = event.get("metadata", {}).get("langgraph_node")
             if langgraph_node is not None and langgraph_node != "model":

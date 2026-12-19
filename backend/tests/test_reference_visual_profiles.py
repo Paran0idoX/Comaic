@@ -136,3 +136,42 @@ def test_prompt_cache_enforces_strong_owner_check_constraint(catalog_fixture):
     )
     assert fields["environment_details"] == "glass roof"
     assert "negative_constraints" not in fields
+
+
+def test_build_source_fields_strips_default_clothing_when_outfit_variant_specified(catalog_fixture):
+    """指定换装造型时剥离角色默认居家服与默认色彩摘要，防止旧服装词污染新造型提示词。"""
+    f = catalog_fixture
+    f["character"].default_clothing = "米白色居家针织开衫配浅灰阔腿裤"
+    f["character"].default_color_palette = "米白开衫、浅灰长裤、居家布拖"
+    f["character"].default_accessories = "小巧银色单钻耳环"
+    f["session"].commit()
+
+    from backend.models.comic import OutfitVariant
+    from backend.models.enums import ApprovalStatus
+
+    outdoor = OutfitVariant(
+        project_id=f["project"].id,
+        character_id=f["character"].id,
+        key="outdoor_camel_coat",
+        name="外出驼色风衣",
+        garment_components=["浅驼色中长风衣配米白针织裙和黑色低跟短靴"],
+        colors=[],
+        accessories=[],
+        status=ApprovalStatus.APPROVED,
+    )
+    f["session"].add(outdoor)
+    f["session"].commit()
+
+    service = ReferencePromptCacheService(f["session"])
+    fields = service.build_source_fields(
+        project_id=f["project"].id,
+        entity_type=VisualEntityType.CHARACTER,
+        character_id=f["character"].id,
+        outfit_variant_id=outdoor.id,
+    )
+    assert fields["default_clothing"] == ""
+    assert fields["default_color_palette"] == ""
+    assert fields["default_accessories"] == "小巧银色单钻耳环"
+    assert fields["outfit_variant"]["garment_components"] == [
+        "浅驼色中长风衣配米白针织裙和黑色低跟短靴"
+    ]
