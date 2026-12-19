@@ -371,7 +371,7 @@ const jobPillCompactCount = computed<number | null>(() => {
 }
 
 .top-bar__project {
-  width: 220px;
+  width: clamp(220px, 24vw, 300px);
   flex-shrink: 0;
 }
 

@@ -3541,6 +3541,12 @@ onBeforeUnmount(() => {
                   class="image-card__img"
                 />
                 <div class="image-card__actions">
+                  <div class="image-card__meta tabular">
+                    <span class="image-card__meta-id">#{{ image.id }}</span>
+                    <span v-if="image.width && image.height" class="image-card__meta-size">
+                      {{ image.width }}×{{ image.height }}
+                    </span>
+                  </div>
                   <el-tag v-if="image.is_selected" class="image-card__selection" type="success">
                     {{ t('imageGeneration.pages.selected') }}
                   </el-tag>
@@ -4534,7 +4540,7 @@ onBeforeUnmount(() => {
 
 .image-card__img {
   width: 100%;
-  aspect-ratio: 4 / 5;
+  aspect-ratio: 3 / 4;
   display: block;
   background: var(--c-surface-subtle);
 }
@@ -4543,6 +4549,21 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 8px;
   padding: 10px;
+}
+
+.image-card__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--c-ink-muted);
+  line-height: 1.3;
+}
+
+.image-card__meta-id {
+  font-weight: 600;
+  color: var(--c-ink-secondary);
 }
 
 .image-card__selection {
