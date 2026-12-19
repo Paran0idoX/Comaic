@@ -2760,7 +2760,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="generation-param-bar__scope">
-          <span class="count-pill tabular">
+          <span v-if="canGenerate || selectedPageIds.length > 0" class="count-pill tabular">
             {{
               t(
                 'imageGeneration.paramBar.scopeSummary',
@@ -2772,6 +2772,9 @@ onBeforeUnmount(() => {
                 targetPages.length * normalizedCandidatesPerPage,
               )
             }}
+          </span>
+          <span v-else class="generation-param-bar__hint">
+            {{ t('imageGeneration.paramBar.selectPagesHint') }}
           </span>
           <el-button
             v-if="selectedPageIds.length > 0"
@@ -2787,26 +2790,19 @@ onBeforeUnmount(() => {
 
         <div class="generation-param-bar__right">
           <el-button
+            v-if="selectedWorkflowSupportsNegative"
             size="small"
             plain
-            :disabled="!selectedWorkflowSupportsNegative"
-            :title="
-              !selectedWorkflowSupportsNegative
-                ? t('imageGeneration.negativePrompt.unsupportedHint')
-                : undefined
-            "
             :type="
-              !selectedWorkflowSupportsNegative
-                ? undefined
-                : negativePromptFormatMismatch
-                  ? 'warning'
-                  : negativePromptEdited
-                    ? 'primary'
-                    : undefined
+              negativePromptFormatMismatch
+                ? 'warning'
+                : negativePromptEdited
+                  ? 'primary'
+                  : undefined
             "
-            :aria-expanded="selectedWorkflowSupportsNegative && negativePanelExpanded"
+            :aria-expanded="negativePanelExpanded"
             aria-controls="generation-negative-panel"
-            @click="selectedWorkflowSupportsNegative && (negativePanelExpanded = !negativePanelExpanded)"
+            @click="negativePanelExpanded = !negativePanelExpanded"
           >
             <span>{{ t('negativePresets.runNegativeButton') }}</span>
             <span
@@ -3293,15 +3289,6 @@ onBeforeUnmount(() => {
         aria-labelledby="gen-view-tab-results"
         class="sheet result-panel"
       >
-        <header class="panel-header result-panel__header">
-          <h2>{{ t('imageGeneration.tabs.results') }}</h2>
-          <span class="muted tabular">
-            {{
-              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
-            }}
-          </span>
-        </header>
-
         <div class="result-toolbar workspace-toolbar">
           <el-input
             v-model="pageSearch"
@@ -3422,6 +3409,12 @@ onBeforeUnmount(() => {
               )
             }}
           </el-button>
+          <span class="workspace-toolbar__spacer" />
+          <span class="muted tabular result-toolbar__count">
+            {{
+              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
+            }}
+          </span>
         </div>
 
         <div v-if="paginatedPages.length > 0" v-loading="loadingPages" class="page-results">
@@ -4069,7 +4062,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 14px;
+  gap: 8px 10px;
   min-height: 48px;
   padding: 6px 14px;
   min-width: 0;
@@ -4083,7 +4076,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: 300px;
+  width: 248px;
   max-width: 100%;
 }
 
@@ -4098,7 +4091,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__num {
-  width: 88px;
+  width: 80px;
 }
 
 .generation-param-bar__dims {
@@ -4107,7 +4100,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__dim {
-  width: 72px;
+  width: 64px;
 }
 
 .generation-param-bar__swap {
@@ -4151,6 +4144,17 @@ onBeforeUnmount(() => {
 .generation-param-bar__times {
   color: var(--c-ink-muted);
   font-size: 12px;
+}
+
+.generation-param-bar__hint {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.result-toolbar__count {
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .generation-param-bar__scope {
@@ -4521,8 +4525,7 @@ onBeforeUnmount(() => {
 }
 
 .image-strip--single {
-  grid-template-columns: minmax(0, 300px);
-  justify-content: center;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .image-card {
@@ -4653,9 +4656,27 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 
-@container (min-width: 820px) {
+@container (min-width: 760px) {
   .page-results {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1100px) {
+  .page-results {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1500px) {
+  .page-results {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1900px) {
+  .page-results {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 
