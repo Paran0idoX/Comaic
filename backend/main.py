@@ -6,6 +6,10 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from fastapi import Depends
+from backend.api.author_decisions import router as author_router
+from backend.api.drawings import authoring_only, router as drawings_router
+from backend.api.visual_settings import story_router
 from backend.api.consistency_evaluation import router as consistency_evaluation_router
 from backend.api.image_generation import router as image_generation_router
 from backend.api.image_specs import router as image_specs_router
@@ -74,10 +78,13 @@ async def handle_unhandled_api_exception(request: Request, call_next):
         )
 
 
-app.include_router(outline_router)
-app.include_router(projects_router)
-app.include_router(scripts_router)
-app.include_router(project_pages_router)
+app.include_router(drawings_router)
+app.include_router(story_router)
+app.include_router(author_router, dependencies=[Depends(authoring_only)])
+app.include_router(outline_router, dependencies=[Depends(authoring_only)])
+app.include_router(projects_router, dependencies=[Depends(authoring_only)])
+app.include_router(scripts_router, dependencies=[Depends(authoring_only)])
+app.include_router(project_pages_router, dependencies=[Depends(authoring_only)])
 app.include_router(image_specs_router)
 app.include_router(image_generation_router)
 app.include_router(references_router)

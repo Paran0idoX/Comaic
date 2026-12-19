@@ -6,9 +6,10 @@ import { useI18n } from 'vue-i18n'
 import type { ReferenceCategory, ReferenceTask } from '@/api/references'
 import UnifiedQuickPicker from '@/components/workspace/UnifiedQuickPicker.vue'
 import type { QuickPickerItem, QuickPickerSection } from '@/components/workspace/quickPicker'
+import { formatLocalDateTime } from '@/utils/datetime'
 import type { QuickReferenceImage, ReferenceOwner } from './referenceLibrary'
 
-// 对象与图片选择由素材库统一维护；弹窗委托 UnifiedQuickPicker 提供暗室灯箱、快捷键与无障碍卡片。
+// 对象与图片选择由素材库统一维护；弹窗委托 UnifiedQuickPicker 提供统一浅色挑图工作台与快捷键。
 const props = defineProps<{
   categories: ReferenceCategory[]
   category: ReferenceCategory
@@ -43,7 +44,7 @@ const emit = defineEmits<{
   confirm: [key: string]
 }>()
 
-const { t } = useI18n()
+const { locale, t } = useI18n()
 
 const ownerIndex = computed(() => props.owners.findIndex((owner) => owner.key === props.ownerKey))
 const locked = computed(() => props.busy || props.loading)
@@ -52,13 +53,18 @@ const outfitIndex = computed(() =>
 )
 
 const taskLabel = (task: ReferenceTask) => {
-  const label = `#${task.id} · ${task.tool_name} · ${t(`visualSettings.references.status.${task.status}`)}`
-  if (props.category !== 'character') return label
+  const timeText = task.updated_at ? formatLocalDateTime(task.updated_at, locale.value) : ''
+  const parts = [
+    timeText,
+    task.tool_name,
+    t(`visualSettings.references.status.${task.status}`),
+  ].filter(Boolean)
+  if (props.category !== 'character') return parts.join(' · ')
   const applicability = task.selected_roles.some((role) => role !== 'identity_face')
     ? props.outfitScopeOptions.find((option) => option.id === task.outfit_variant_id)?.label ||
       t('referenceLibrary.anyOutfit')
     : t('referenceLibrary.quick.sharedFace')
-  return `${label} · ${applicability}`
+  return `${parts.join(' · ')} · ${applicability}`
 }
 
 const mapReferenceItem = (image: QuickReferenceImage): QuickPickerItem => ({
@@ -261,7 +267,7 @@ const resetScrollKey = computed(() => [
   display: grid;
   min-width: 0;
   gap: 4px;
-  color: #cbd5e1;
+  color: var(--c-ink-secondary);
   font-size: 12px;
 }
 
@@ -291,23 +297,7 @@ const resetScrollKey = computed(() => [
 }
 
 .quick-outfit-btn {
-  border-color: var(--c-lightbox-border);
-  background: var(--c-lightbox-bg);
-  color: var(--c-ink-inverse);
-}
-
-.quick-outfit-btn:hover:not(:disabled) {
-  border-color: #475569;
-  background: #1e293b;
-  color: var(--c-ink-inverse);
-}
-
-.quick-outfit-btn:disabled,
-.quick-outfit-btn.is-disabled {
-  border-color: var(--c-lightbox-border);
-  background: var(--c-lightbox-bg);
-  color: var(--c-ink-muted);
-  opacity: 0.55;
+  flex-shrink: 0;
 }
 
 @media (max-width: 767.98px) {

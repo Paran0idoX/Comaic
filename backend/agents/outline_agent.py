@@ -248,6 +248,7 @@ class OutlineAgent:
             if content:
                 conversation_messages.append(
                     {
+                        **({"message_id": str(message.id)} if message.id else {}),
                         "role": role,
                         "content": cls._display_message_text(message),
                     }

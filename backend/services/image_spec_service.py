@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from backend.repositories.drawing_repository import DrawingRepository
 from backend.agents.shot_planner_agent import ShotPlannerAgent
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.models import BackgroundJob
@@ -216,7 +217,7 @@ class ImageSpecService:
         prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE,
         concurrency: int = 8,
         resume_existing: bool = True,
-        overwrite_manual: bool = False,
+        propose_manual: bool = False,
         page_ids: list[int] | None = None,
         output_language: AIOutputLanguage | ResolvedOutputLanguage | str | None = None,
         ui_locale: str | None = None,
@@ -258,7 +259,7 @@ class ImageSpecService:
             context=context,
             contexts_by_page=contexts_by_page,
             resume_existing=resume_existing,
-            overwrite_manual=overwrite_manual,
+            propose_manual=propose_manual,
         )
         completed_pages = len(reusable)
         completed_specs = completed_pages
@@ -266,6 +267,14 @@ class ImageSpecService:
             page.page_no for page in pages if page.id in reusable
         )
 
+        page_results = {
+            str(page.id): {
+                "page_no": page.page_no,
+                "outcome": ("protected" if reusable[page.id][0].source == ImageSpecSource.MANUAL else "reused")
+                if page.id in reusable else "pending",
+            }
+            for page in pages
+        }
         planner_preset: ImagePromptPreset = context["planner_preset"]
         planner_preset_snapshot = {
             "id": planner_preset.id,
@@ -320,7 +329,7 @@ class ImageSpecService:
             "output_language": resolved_language.value,
             "concurrency": normalized_concurrency,
             "resume_existing": resume_existing,
-            "overwrite_manual": overwrite_manual,
+            "propose_manual": propose_manual,
             "total_pages": total_pages,
             "total_specs": total_specs,
             "initial_completed_pages": completed_pages,
@@ -356,6 +365,7 @@ class ImageSpecService:
                     status=CompilationStatus.PENDING,
                     commit=False,
                 )
+                self.repository.record_page_results(compilation, page_results)
                 job_params = {**base_params, "compilation_id": compilation.id}
                 job = job_repo.create_job(
                     kind=JobKind.IMAGE_SPEC_COMPILE,
@@ -448,7 +458,7 @@ class ImageSpecService:
         completed_pages: int,
         completed_specs: int,
         failed_pages: list[dict[str, Any]],
-        overwrite_manual: bool = False,
+        propose_manual: bool = False,
         commit: bool = False,
     ) -> dict[str, Any]:
         """在独立短会话中原子持久化单页 ShotPlan、目标 prompt_type 的 ImageSpec 及编译进度。"""
@@ -494,38 +504,36 @@ class ImageSpecService:
             shot_plan=plan_data,
         )
         compilation = self.repository.get_image_spec_compilation(compilation_id)
-        existing_latest: ImageSpec | None = None
-        if not overwrite_manual and compilation is not None:
-            for item in self.repository.list_latest_specs(
-                script_id=compilation.script_id,
-                prompt_type=prompt_type,
-            ):
-                if item.page_id == page_id:
-                    existing_latest = item
-                    break
-
+        existing_latest = self.repository.current_spec(page_id, prompt_type)
         spec_ids: list[int] = []
-        if (
-            not overwrite_manual
-            and existing_latest is not None
-            and existing_latest.source == ImageSpecSource.MANUAL
-        ):
+        result = {"page_no": page_snapshot["page_no"], "outcome": "updated"}
+        combined_source_hash = self._image_spec_source_hash(
+            context_hash=page_context_hash,
+            plan_hash=shot_plan_hash,
+            prompt_type=prompt_type,
+            output_language=output_language,
+        )
+        compiler = compiler_for_prompt_type(prompt_type)
+        compiled = compiler.compile(
+            snapshot=page_context,
+            shot_plan=deepcopy(plan_data),
+            source_hash=combined_source_hash,
+            reference_plan=reference_plan,
+            output_language=output_language,
+        )
+        if existing_latest is not None and existing_latest.source == ImageSpecSource.MANUAL:
+            # 单页重新准备只写入建议，真正替换或合并必须由作者在当前修订上执行。
             spec_ids.append(existing_latest.id)
+            result["outcome"] = "protected"
+            if propose_manual:
+                baseline = self.repository.get_latest_compiled_spec(page_id=page_id, prompt_type=prompt_type)
+                result.update(
+                    outcome="proposal", manual_id=existing_latest.id, context_hash=page_context_hash,
+                    baseline=baseline.positive_prompt if baseline is not None else None,
+                    positive_prompt=compiled.positive_prompt,
+                    references=deepcopy(compiled.spec.get("reference_plan", {}).get("items", [])),
+                )
         else:
-            combined_source_hash = self._image_spec_source_hash(
-                context_hash=page_context_hash,
-                plan_hash=shot_plan_hash,
-                prompt_type=prompt_type,
-                output_language=output_language,
-            )
-            compiler = compiler_for_prompt_type(prompt_type)
-            compiled = compiler.compile(
-                snapshot=page_context,
-                shot_plan=deepcopy(plan_data),
-                source_hash=combined_source_hash,
-                reference_plan=reference_plan,
-                output_language=output_language,
-            )
             spec = self.repository.add_image_spec(
                 page_id=page_id,
                 shot_plan_id=shot_plan_id,
@@ -544,6 +552,8 @@ class ImageSpecService:
             )
             spec_ids.append(spec.id)
 
+        if compilation is not None:
+            self.repository.record_page_results(compilation, {str(page_id): result})
         self.repository.mark_pages_spec_ready([page_id], commit=False)
         if compilation is not None:
             self.repository.update_image_spec_compilation_progress(
@@ -647,9 +657,9 @@ class ImageSpecService:
         context: dict[str, Any],
         contexts_by_page: dict[int, tuple[dict[str, Any], str]],
         resume_existing: bool = True,
-        overwrite_manual: bool = False,
+        propose_manual: bool = False,
     ) -> dict[int, list[ImageSpec]]:
-        """复用目标 prompt_type 下未过期页，以及未开启 overwrite_manual 时已被人工锁定的页。"""
+        """复用目标 prompt_type 下未过期页，以及未开启 propose_manual 时已被人工锁定的页。"""
 
         prompt_type: ImagePromptType = context["prompt_type"]
         latest = self.repository.list_latest_specs(
@@ -664,10 +674,10 @@ class ImageSpecService:
             spec = by_page.get(page.id)
             if spec is None:
                 continue
-            if not overwrite_manual and spec.source == ImageSpecSource.MANUAL:
+            if not propose_manual and spec.source == ImageSpecSource.MANUAL:
                 reusable[page.id] = [spec]
                 continue
-            if overwrite_manual and spec.source == ImageSpecSource.MANUAL:
+            if propose_manual and spec.source == ImageSpecSource.MANUAL:
                 continue
             if not resume_existing:
                 continue
@@ -790,6 +800,11 @@ class ImageSpecService:
             "completed_pages": item.completed_pages,
             "total_specs": item.total_specs,
             "completed_specs": item.completed_specs,
+            "page_results": {
+                **(item.page_results or {}),
+                **{str(row["page_id"]): {"page_no": row["page_no"], "outcome": "failed"}
+                   for row in (item.failed_pages or []) if "page_id" in row and "page_no" in row},
+            },
             "failed_pages": deepcopy(item.failed_pages or []),
             "error_code": item.error_code,
             "error_message": item.error_message,
@@ -1022,6 +1037,7 @@ class ImageSpecService:
         self,
         *,
         spec_id: int,
+        proposal_id: int | None = None,
         positive_prompt: str,
         reference_asset_ids: list[int] | None = None,
     ) -> dict[str, Any]:
@@ -1034,6 +1050,14 @@ class ImageSpecService:
                 status_code=404,
                 debug_message=f"ImageSpec not found: {spec_id}",
             )
+        self._require_current(spec)
+        if proposal_id is not None:
+            proposal = self.repository.get_image_spec_compilation(proposal_id)
+            row = (proposal.page_results or {}).get(str(spec.page_id)) if proposal else None
+            if (not row or row.get("manual_id") != spec.id or proposal.script_id != spec.page.script_id
+                    or reference_asset_ids is None or self.current_page_context_hashes(
+                        spec.page.script_id, page_ids=[spec.page_id]).get(spec.page_id) != row["context_hash"]):
+                raise AppError("drawing.conflict", status_code=409)
         normalized_positive = positive_prompt.strip()
         if not normalized_positive:
             raise AppError("image_spec.prompt_invalid", status_code=422)
@@ -1108,6 +1132,11 @@ class ImageSpecService:
         payload.update(spec_stale=False, stale_reasons=[])
         return payload
 
+    def _require_current(self, spec: ImageSpec) -> None:
+        current = self.repository.current_spec(spec.page_id, spec.prompt_type)
+        if current is None or current.id != spec.id:
+            raise AppError("drawing.conflict", status_code=409)
+
     def reset_image_spec(self, *, spec_id: int) -> dict[str, Any]:
         """放弃手工微调，基于同页同类型最近一次自动编译规格恢复为 compiled 版本。"""
 
@@ -1118,6 +1147,7 @@ class ImageSpecService:
                 status_code=404,
                 debug_message=f"ImageSpec not found: {spec_id}",
             )
+        self._require_current(spec)
         target = spec
         if spec.source == ImageSpecSource.MANUAL:
             compiled = self.repository.get_latest_compiled_spec(
@@ -1347,6 +1377,7 @@ class ImageSpecService:
     def _build_page_contexts(self, context: dict[str, Any]) -> list[dict[str, Any]]:
         """逐页读取项目级角色、场景与服装绑定，不继承上一页临时状态。"""
 
+        version = DrawingRepository(self.repository.session).for_render(script_id=context["script"].id)
         scenes_by_id = self._scene_baselines(context)
         page_contexts = []
         for page in context["pages"]:
@@ -1443,6 +1474,7 @@ class ImageSpecService:
                     "context_builder_version": self.PAGE_CONTEXT_VERSION,
                     "page_id": page.id,
                     "page_no": page.page_no,
+                    "style_revision": version.style_revision if version else None,
                     "page_script": self._page_payload(page),
                     "characters": characters,
                     "scene": page_scene,

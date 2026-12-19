@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from backend.tests.job_test_helpers import review_preview
 from backend.agents.script_supervisor_agent import (
     JEV_REVIEW_CONCURRENCY,
     LLM_REVIEW_CONCURRENCY,
@@ -821,7 +822,7 @@ async def test_existing_script_review_runs_sections_concurrently_without_changin
         "backend.services.script_writing_service.ScriptSupervisorAgent", supervisor
     )
 
-    _, job = service.submit_review_job(script_id=script.id)
+    _, job = service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
     run_task = asyncio.create_task(run_script_review_job(db_session, job.id))
     try:
         await asyncio.wait_for(probe.ready.wait(), 5)
@@ -882,7 +883,7 @@ async def test_existing_review_keeps_completed_pages_and_closes_remaining_work(
         "backend.services.script_writing_service.ScriptSupervisorAgent",
         lambda **kwargs: Supervisor(),
     )
-    _, job = service.submit_review_job(script_id=script.id)
+    _, job = service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
     cancel_token = asyncio.Event()
     run_task = asyncio.create_task(
         run_script_review_job(db_session, job.id, cancel_token=cancel_token)
@@ -1034,7 +1035,7 @@ async def test_job_cancel_token_stops_children_and_cleans_up_in_flight_pages(
             "backend.services.script_writing_service.ScriptSupervisorAgent",
             lambda **kwargs: Supervisor(),
         )
-        _, job = service.submit_review_job(script_id=script.id)
+        _, job = service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
         cancel_token = asyncio.Event()
         runner = asyncio.create_task(
             run_script_review_job(db_session, job.id, cancel_token=cancel_token)

@@ -60,7 +60,8 @@ assert '/api/image-generation/runs/{run_id}' in paths
 assert '/api/image-generation/scripts/{script_id}/batches' in paths
 assert '/api/image-generation/batches/{batch_task_id}' in paths
 assert '/api/image-generation/scripts/{script_id}/generate' in paths
-assert '/api/image-generation/scripts/{script_id}/continue' in paths
+assert '/api/image-generation/scripts/{script_id}/continue' not in paths
+assert '/api/scripts/{script_id}/drawing-versions' in paths
 assert '/api/image-generation/batches/{batch_task_id}/continue' in paths
 assert '/api/image-generation/pages/{page_id}/generate' in paths
 assert '/api/image-generation/script-tasks/{task_id}/generate' not in paths

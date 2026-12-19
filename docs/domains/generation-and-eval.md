@@ -39,11 +39,13 @@
 ## 3. 后台执行、出图提交、候选保留与暂停约定
 
 - **后台 Job 编排（`render` 通道）**：
-  - `POST /api/image-generation/scripts/{id}/generate`、`/scripts/{id}/continue`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
+  - `POST /api/image-generation/scripts/{id}/generate`、`/batches/{id}/continue` 与 `/pages/{id}/generate` 在单事务内同步完成校验、冻结 `input_snapshot` 与提交 `background_job`，返回 `202 { job, task }`；同一批次活跃期重复续跑由 `active_key = "generation_task:{batch_id}"` 原子拦截返回 `409 job.already_active`。
   - 所有外部请求提交与等待在无数据库会话状态下执行，全部落库动作经 `ctx.db_if_lease_active` + `run_token` 租约检查在短会话内提交；数据库仅落稳定错误码（`generation_task.error_code` / `generation_run.error_code`），不落原文或本地化报错。
   - 租约过期对账将批次及运行中页子任务置为 `suspended`（`image_generation.runtime_interrupted`）并保留遗留 `generation_run`；下次续跑先向 Provider 探测队列与历史记录，若原请求仍在执行或无法确认状态则返回对应保护错误码（`batch_busy` / `batch_recovery_unavailable` / `batch_recovery_unsupported`）并保持原批次可续跑状态，绝不重复提交。
 - **逐页提交**：批量出图按“每页一次请求（如 ComfyUI `/prompt`）”提交，不一次性打包全部页面；结果统一经 `ImageIngestService` 写入 `ObjectStore` 并以 `object_id` 追加保存到 `comic_image`，**绝不自动删除旧候选图**。
-- **默认生成范围**：工作台默认仅生成尚无任何候选图的页面，也支持勾选指定页面追加重画（没有选定最终图不等于缺图）。
+- 出图按核对清单提交。未勾选且筛选唯一命中时可试画或重画本页。未筛选或多项命中时不会自动补缺。全书补缺只选择没有候选图的页。界面与提交均按稳定页 ID 排序去重。
+- 列表与冻结快照校验使用相同的页修订计算，涵盖页序、规划版本、提示词、候选与当前选择。缺少修订或目标页时拒绝请求。
+- `selected_image_id` 在数据库中保留上次选择。状态为 `IMAGE_SELECTED` 时才计入终稿。脚本改写、清空使页面回到此前阶段，出图 DTO 通过 `review_image_id` 提供上次选择，`selected_image_id` 此时为空。作者明确沿用或改选后重新计为定稿。撤销用当前图片 ID、选择修订与状态做条件更新并验证候选归属，保留所有候选。
 - **暂停语义**：统一通过 `POST /api/jobs/{id}/suspend` 暂停：`queued` 批次立即转为 `suspended`；`running` 批次仅阻止后续页面或候选提交，**不调用 ComfyUI interrupt**，不中断已提交的当前请求，当前页完成后正常保存并转入 `suspended`。
 
 ## 4. 旁路一致性评测（ViStoryBench）
@@ -56,10 +58,15 @@
   - 评测子进程通过 `asyncio.create_subprocess_exec` 运行，调用 `POST /api/jobs/{id}/suspend` 可立即终止运行中的评测子进程并清理临时工作目录。
   - `probe_runtime()` 通过独立子进程 [`backend/evaluation/probe_worker.py`](../../backend/evaluation/probe_worker.py) 探测 PyTorch/CUDA 与 ONNX Runtime GPU 可用性并缓存结果，**Web 进程不再 `import torch`**。
 - **运行范围与输入**：
-  - 任意已完成且包含完整候选套组的批次均可评测。
+  - 任意已完成且包含完整候选套组的批次均可评测。整本评测沿用所选批次作为历史入口，跨批次按该剧本的稳定页 ID 读取成功出图记录。默认只用已定稿图片，显式开启补位后按生成时间与 ID 倒序取未定稿页的最新候选。缺页时无法提交。评测快照保存每页来源、图片 ID 和补位标记。
   - 人脸一致性基准排除背面图，保留可检测到脸的脸部、全身和侧面已确认原图，并固定按 `identity_face -> identity_full_body -> identity_side` 排序，确保 ViStoryBench 首张参考图始终为正面正脸，避免侧面图充当镜像基准造成 `Copy-paste` 偏置。
   - 模型权重默认放在已忽略的 `data/models/vistorybench/`，运行时只读本地文件、不隐式下载；通过 `python -m backend.evaluation.setup_runtime` 校验环境。评测执行前通过 `store.materialize(keys)` 将待评图片与参考图局部物化到临时路径，并在 `WORK_DIR` 下创建单次评测工作目录（成功后自动清理，失败保留排障）。
   - 若 ComfyUI 繁忙，评测等待队列空闲再请求释放显存（受 `CONSISTENCY_COMFYUI_WAIT_TIMEOUT` 控制），**绝不中断正在进行的出图**。
 - **选图上下文与采用规则**：
-  - `GET /api/image-generation/scripts/{script_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `available_prompt_types`（该页跨格式未过期的可用规格类型）、`spec_source`（`compiled` / `manual`）、`script_visual_description`、`script_composition`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供暗室选图与格式诊断对照。
+  - `GET /api/image-generation/scripts/{script_id}/pages` 与 `POST /api/image-generation/pages/{page_id}/images/{image_id}/select`（支持可选 `prompt_type` 查询参数）在 `ImageGenerationPageResponse` 中只读透出 `available_prompt_types`（该页跨格式未过期的可用规格类型）、`spec_source`（`compiled` / `manual`）、`script_visual_description`、`script_composition`、`script_dialogue` 与 `reference_images`（优先取最近成功 `GenerationRun.resolved_assets` 实际传入图并保留准确 `spec_stale`），供挑图弹窗与格式诊断对照。
   - 参考值仅作达标标记；环境或评测失败不影响逐页选图；用户可人工采用任意完整套组，低分不阻止采用（前端在调用 `adoptTrack` 覆盖多页终稿前执行二次确认；整套采用仍校验输入未过期，逐页选图不查评测）。
+  - 评测清单的 `selection_snapshot` 记录每页的选图、状态和更新时间并参与 `source_hash`。整套采用在写入事务再次逐页匹配，任一页发生改稿、选图或撤销时整套回滚并返回 `409 consistency.result_stale`。旧评测仍可查看，缺少快照的结果须重新评测后再采用。
+
+### 版本归属与整本复核
+
+生成时把本版画风在最终正向提示词中追加一次，冻结版本及画风修订。批次只通过 `POST /api/image-generation/batches/{id}/continue` 恢复，严格按快照 `page_order` 执行。整本预览只读当前版本的各页，可以跨生成批次。预览未定稿页不改变选图。采用评测时逐页核对原选图 ID、状态和修订，任何一页冲突都回滚整套操作。恢复阅读时先确定画风版本再定位页。

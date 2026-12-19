@@ -11,16 +11,20 @@ import {
   type ComicStripPage,
 } from '@/components/workspace/comicStrip'
 
-// 整本终稿暗室连看弹窗：按 P01→Pn 连续排布终稿画面，显式标注未选终稿与尚未生图的空缺页并支持直跳选图。
+// 整本终稿浅色连看弹窗：按 P01→Pn 连续排布终稿画面，显式标注未选终稿与尚未生图的空缺页并支持直跳选图。
 const props = withDefaults(
   defineProps<{
     modelValue: boolean
     pages: ComicStripPage[]
     title?: string
+    scriptId?: number | null
+    dialogues?: Record<number, string>
     initialPageId?: number | null
   }>(),
   {
     title: undefined,
+    scriptId: null,
+    dialogues: undefined,
     initialPageId: null,
   },
 )
@@ -34,6 +38,59 @@ const { t } = useI18n()
 
 const filterMode = ref<'all' | 'selected' | 'missing'>('all')
 const viewerIndex = ref<number | null>(null)
+// 临时补位只投影到阅读视图。终稿、缺口、放大浏览与评测仍只认正式选择。
+const fillGaps = ref(false)
+const showWords = ref(false)
+const readPageNo = ref<number | null>(null)
+const readingKey = computed(() => (props.scriptId ? 'comaic:reading:' + props.scriptId : ''))
+const temporaryImages = computed(
+  () =>
+    new Map(
+      props.pages.map((page) => [
+        page.page_id,
+        page.images.find((img) => Boolean(img.object_url))?.object_url,
+      ]),
+    ),
+)
+const currentLocation = () => {
+  if (!readingKey.value) return null
+  try {
+    const last = Number(localStorage.getItem(readingKey.value))
+    return props.pages.some((page) => page.page_id === last) ? last : null
+  } catch {
+    return null
+  }
+}
+const rememberPage = (id: number) => {
+  if (!readingKey.value) return
+  try {
+    localStorage.setItem(readingKey.value, String(id))
+  } catch {
+    /* 仅影响下次定位。 */
+  }
+}
+const rememberVisiblePage = () => {
+  const box = stripContainer.value?.parentElement
+  if (!box || !props.modelValue || !box.clientHeight) return
+  const top = box.getBoundingClientRect().top
+  const target = Array.from(box.querySelectorAll<HTMLElement>('[data-strip-page-id]')).find(
+    (el) => el.getBoundingClientRect().bottom > top + 48,
+  )
+  const id = Number(target?.dataset.stripPageId)
+  if (id) rememberPage(id)
+}
+let scrollBox: HTMLElement | null = null
+let scrollTimer: ReturnType<typeof setTimeout> | undefined
+const onStripScroll = () => {
+  clearTimeout(scrollTimer)
+  scrollTimer = setTimeout(rememberVisiblePage, 160)
+}
+const releaseScroll = () => {
+  clearTimeout(scrollTimer)
+  scrollBox?.removeEventListener('scroll', onStripScroll)
+  scrollBox = null
+}
+
 const stripContainer = ref<HTMLElement | null>(null)
 
 const visible = computed({
@@ -105,12 +162,19 @@ const handleFolioJump = async (pageId: number) => {
 }
 
 const handleDialogOpened = () => {
-  if (props.initialPageId !== null) {
-    jumpToPage(props.initialPageId)
-  }
+  releaseScroll()
+  const target = props.initialPageId ?? currentLocation()
+  if (target) jumpToPage(target)
+  scrollBox = stripContainer.value?.parentElement ?? null
+  scrollBox?.addEventListener('scroll', onStripScroll, { passive: true })
+}
+const jumpToNumber = () => {
+  const page = entries.value.find((entry) => entry.pageNo === readPageNo.value)
+  if (page) void handleFolioJump(page.pageId)
 }
 
 const handleSelectPage = (pageId: number) => {
+  rememberPage(pageId)
   emit('selectPage', pageId)
 }
 
@@ -155,10 +219,13 @@ watch(
   () => props.modelValue,
   async (open) => {
     if (!open) {
+      releaseScroll()
       unbindKeydown()
       closeZoom()
       return
     }
+    fillGaps.value = false
+    readPageNo.value = null
     bindKeydown()
     filterMode.value = 'all'
     if (props.initialPageId !== null) {
@@ -179,6 +246,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  releaseScroll()
   unbindKeydown()
 })
 </script>
@@ -202,6 +270,39 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="comic-strip-header__metrics">
+            <form class="comic-strip-jump" @submit.prevent="jumpToNumber">
+              <el-input-number
+                v-model="readPageNo"
+                size="small"
+                :min="1"
+                :max="Math.max(1, summary.total)"
+                :controls="false"
+                class="comic-strip-jump__input tabular"
+                :placeholder="t('workbench.readAt')"
+                :aria-label="t('workbench.readAt')"
+              />
+              <el-button size="small" native-type="submit">{{ t('workbench.go') }}</el-button>
+            </form>
+            <el-button
+              v-if="summary.unselected"
+              size="small"
+              :type="fillGaps ? 'primary' : undefined"
+              :plain="fillGaps"
+              :aria-pressed="fillGaps"
+              @click="fillGaps = !fillGaps"
+            >
+              {{ t('workbench.previewFill') }}
+            </el-button>
+            <el-button
+              v-if="dialogues"
+              size="small"
+              :type="showWords ? 'primary' : undefined"
+              :plain="showWords"
+              :aria-pressed="showWords"
+              @click="showWords = !showWords"
+            >
+              {{ t('workbench.showWords') }}
+            </el-button>
             <span class="comic-strip-pill tabular">{{ progressText }}</span>
             <span
               v-if="summary.gapCount > 0"
@@ -209,10 +310,7 @@ onBeforeUnmount(() => {
             >
               {{ t('comicStrip.missingCount', { count: summary.gapCount }) }}
             </span>
-            <span
-              v-else-if="summary.total > 0"
-              class="comic-strip-pill comic-strip-pill--ready"
-            >
+            <span v-else-if="summary.total > 0" class="comic-strip-pill comic-strip-pill--ready">
               {{ t('comicStrip.allFinalized') }}
             </span>
 
@@ -289,7 +387,7 @@ onBeforeUnmount(() => {
             <div class="comic-strip-page__meta">
               <PageFolioBadge
                 :page-no="entry.pageNo"
-                :tone="entry.state === 'selected' ? 'dark' : 'warning'"
+                :tone="entry.state === 'selected' ? 'success' : 'warning'"
               />
               <span v-if="entry.summary" class="comic-strip-page__summary">
                 {{ entry.summary }}
@@ -337,6 +435,14 @@ onBeforeUnmount(() => {
             />
           </button>
 
+          <div v-else-if="fillGaps && temporaryImages.get(entry.pageId)" class="comic-strip-temp">
+            <strong>{{ t('workbench.temporaryArt') }}</strong>
+            <img
+              loading="lazy"
+              :src="temporaryImages.get(entry.pageId) || undefined"
+              :alt="t('workbench.page', { n: entry.pageNo })"
+            />
+          </div>
           <div v-else class="comic-strip-gap">
             <el-icon class="comic-strip-gap__icon" aria-hidden="true">
               <component :is="entry.state === 'unselected' ? Picture : Warning" />
@@ -360,6 +466,9 @@ onBeforeUnmount(() => {
               {{ t('comicStrip.selectNow') }}
             </el-button>
           </div>
+          <p class="strip-dialogue" v-if="showWords">
+            {{ dialogues?.[entry.pageId] || t('workbench.noDialogue') }}
+          </p>
         </li>
       </ol>
     </div>
@@ -387,24 +496,16 @@ onBeforeUnmount(() => {
 :global(.comic-strip-dialog) {
   display: flex;
   flex-direction: column;
-  background: var(--c-lightbox-bg) !important;
-  color: var(--c-ink-inverse);
+  background: var(--c-canvas) !important;
+  color: var(--c-ink-primary);
 }
 
 :global(.comic-strip-dialog .el-dialog__header) {
   flex-shrink: 0;
   margin-right: 0;
   padding: 14px 20px 12px;
-  border-bottom: 1px solid var(--c-lightbox-border);
-  background: var(--c-lightbox-surface);
-}
-
-:global(.comic-strip-dialog .el-dialog__headerbtn .el-dialog__close) {
-  color: #cbd5e1;
-}
-
-:global(.comic-strip-dialog .el-dialog__headerbtn:hover .el-dialog__close) {
-  color: var(--c-ink-inverse);
+  border-bottom: 1px solid var(--c-border);
+  background: var(--c-surface);
 }
 
 :global(.comic-strip-dialog .el-dialog__body) {
@@ -413,18 +514,14 @@ onBeforeUnmount(() => {
   padding: 20px 16px 32px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: var(--c-lightbox-bg);
+  background: var(--c-canvas);
 }
 
 :global(.comic-strip-dialog .el-dialog__footer) {
   flex-shrink: 0;
   padding: 10px 20px;
-  border-top: 1px solid var(--c-lightbox-border);
-  background: var(--c-lightbox-surface);
-}
-
-:global(.comic-strip-dialog .el-empty__description p) {
-  color: #cbd5e1;
+  border-top: 1px solid var(--c-border);
+  background: var(--c-surface);
 }
 
 .comic-strip-header {
@@ -444,14 +541,14 @@ onBeforeUnmount(() => {
 
 .comic-strip-header__titles h2 {
   margin: 0;
-  color: var(--c-ink-inverse);
+  color: var(--c-ink-primary);
   font-size: 16px;
   font-weight: 600;
 }
 
 .comic-strip-header__titles p {
   margin: 2px 0 0;
-  color: #94a3b8;
+  color: var(--c-ink-muted);
   font-size: 12px;
 }
 
@@ -467,49 +564,50 @@ onBeforeUnmount(() => {
   align-items: center;
   height: 24px;
   padding: 0 9px;
-  border: 1px solid var(--c-lightbox-border);
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-pill);
-  background: var(--c-lightbox-bg);
-  color: #cbd5e1;
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
   font-size: 12px;
   font-weight: 500;
 }
 
 .comic-strip-pill--gap {
-  border-color: rgba(245, 158, 11, 0.5);
-  background: rgba(180, 83, 9, 0.2);
-  color: #fcd34d;
+  border-color: var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
 }
 
 .comic-strip-pill--ready {
-  border-color: rgba(34, 197, 94, 0.45);
-  background: rgba(21, 128, 61, 0.22);
-  color: #86efac;
+  border-color: var(--c-job-succeeded-border);
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
 }
 
 .comic-strip-filter {
   display: inline-flex;
   padding: 2px;
-  border: 1px solid var(--c-lightbox-border);
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
-  background: var(--c-lightbox-bg);
+  background: var(--c-surface-subtle);
 }
 
 .comic-strip-filter__btn {
-  padding: 3px 9px;
+  padding: 4px 10px;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: #94a3b8;
+  color: var(--c-ink-secondary);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
 .comic-strip-filter__btn.is-active {
-  background: var(--c-accent);
-  color: var(--c-ink-inverse);
+  background: var(--c-surface);
+  color: var(--c-accent-text);
   font-weight: 600;
+  box-shadow: var(--shadow-sheet);
 }
 
 .comic-strip-folio-rail {
@@ -524,10 +622,10 @@ onBeforeUnmount(() => {
   min-width: 40px;
   height: 24px;
   padding: 0 7px;
-  border: 1px solid var(--c-lightbox-border);
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  background: var(--c-lightbox-bg);
-  color: #cbd5e1;
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
@@ -535,19 +633,21 @@ onBeforeUnmount(() => {
 }
 
 .comic-strip-folio-btn--unselected {
-  border-color: rgba(245, 158, 11, 0.55);
-  color: #fcd34d;
+  border-color: var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
 }
 
 .comic-strip-folio-btn--missing {
   border-style: dashed;
-  border-color: rgba(248, 113, 113, 0.6);
-  color: #fca5a5;
+  border-color: var(--c-job-failed-border);
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
 }
 
 .comic-strip-folio-btn:hover {
   border-color: var(--c-accent);
-  color: var(--c-ink-inverse);
+  color: var(--c-accent-text);
 }
 
 .comic-strip-body {
@@ -567,20 +667,20 @@ onBeforeUnmount(() => {
 .comic-strip-page {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--c-lightbox-border);
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
-  background: var(--c-lightbox-surface);
+  background: var(--c-surface);
   overflow: hidden;
   scroll-margin-top: 16px;
 }
 
 .comic-strip-page--unselected {
-  border-color: rgba(245, 158, 11, 0.45);
+  border-color: var(--c-job-suspended-border);
 }
 
 .comic-strip-page--missing {
   border-style: dashed;
-  border-color: rgba(248, 113, 113, 0.5);
+  border-color: var(--c-job-failed-border);
 }
 
 .comic-strip-page__bar {
@@ -590,7 +690,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 8px 12px;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--c-lightbox-border);
+  border-bottom: 1px solid var(--c-border);
 }
 
 .comic-strip-page__meta {
@@ -602,7 +702,7 @@ onBeforeUnmount(() => {
 }
 
 .comic-strip-page__summary {
-  color: #cbd5e1;
+  color: var(--c-ink-secondary);
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
@@ -626,9 +726,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   width: 100%;
-  padding: 12px;
+  padding: 14px;
   border: 0;
-  background: var(--c-lightbox-bg);
+  background: var(--c-surface-subtle);
   cursor: zoom-in;
 }
 
@@ -644,21 +744,21 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 8px;
   padding: 40px 20px;
-  background: var(--c-lightbox-bg);
+  background: var(--c-surface-subtle);
   text-align: center;
 }
 
 .comic-strip-gap__icon {
   font-size: 24px;
-  color: #fbbf24;
+  color: var(--c-job-suspended-fg);
 }
 
 .comic-strip-page--missing .comic-strip-gap__icon {
-  color: #f87171;
+  color: var(--c-job-failed-fg);
 }
 
 .comic-strip-gap__title {
-  color: var(--c-ink-inverse);
+  color: var(--c-ink-primary);
   font-size: 14px;
   font-weight: 600;
 }
@@ -666,29 +766,9 @@ onBeforeUnmount(() => {
 .comic-strip-gap__hint {
   max-width: 44ch;
   margin: 0;
-  color: #94a3b8;
+  color: var(--c-ink-muted);
   font-size: 12px;
   line-height: 1.5;
-}
-
-.comic-strip-dark-btn {
-  border-color: var(--c-lightbox-border);
-  background: var(--c-lightbox-bg);
-  color: var(--c-ink-inverse);
-}
-
-.comic-strip-dark-btn:hover:not(:disabled) {
-  border-color: #475569;
-  background: #1e293b;
-  color: var(--c-ink-inverse);
-}
-
-.comic-strip-dark-btn:disabled,
-.comic-strip-dark-btn.is-disabled {
-  border-color: var(--c-lightbox-border);
-  background: var(--c-lightbox-bg);
-  color: var(--c-ink-muted);
-  opacity: 0.55;
 }
 
 .comic-strip-footer {
@@ -700,7 +780,55 @@ onBeforeUnmount(() => {
 }
 
 .comic-strip-footer__meta {
-  color: #cbd5e1;
+  color: var(--c-ink-secondary);
   font-size: 12px;
+}
+
+.comic-strip-jump {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.comic-strip-jump__input {
+  width: 78px;
+}
+
+.comic-strip-temp {
+  position: relative;
+  padding: 14px;
+  background: var(--c-surface-subtle);
+  text-align: center;
+}
+
+.comic-strip-temp strong {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  border: 1px solid var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  font-size: 12px;
+}
+
+.comic-strip-temp img {
+  display: block;
+  margin: auto;
+  width: 100%;
+  height: min(78dvh, 960px);
+  object-fit: contain;
+}
+
+.strip-dialogue {
+  margin: 0;
+  border-top: 1px solid var(--c-border-subtle);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  white-space: pre-wrap;
+  line-height: 1.65;
+  padding: 12px 16px;
 }
 </style>

@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import {
+  ArrowDown,
+  Close,
   MoreFilled,
   Picture,
   Reading,
+  Refresh,
   Search,
   Select,
   Setting,
@@ -38,6 +41,7 @@ import {
   listImageGenerationPages,
   listImageGenerationTools,
   selectGeneratedImage,
+  restoreImageSelection,
   type GeneratedImage,
   type GenerationRun,
   type GenerationTask,
@@ -102,6 +106,7 @@ import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import { buildSettingsTabLocation } from '@/components/layout/shellNavigation'
 import ComicQuickPicker from '@/components/workspace/ComicQuickPicker.vue'
 import ComicStripPreviewModal from '@/components/workspace/ComicStripPreviewModal.vue'
+import DrawingVersionSelector from '@/components/workspace/DrawingVersionSelector.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
@@ -124,12 +129,12 @@ import {
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
-import { formatLocalNowTime } from '@/utils/datetime'
+import { formatLocalDateTime, formatLocalNowTime } from '@/utils/datetime'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 
 type TimelineLevel = 'primary' | 'success' | 'warning' | 'danger' | 'info'
 
-type LegacyReadinessItem = {
+type ReadinessItem = {
   key: string
   label: string
   detail: string
@@ -213,6 +218,23 @@ const promotionOutfits = ref<OutfitVariant[]>([])
 const promoting = ref(false)
 const consistencyReadiness = ref<ConsistencyReadiness | null>(null)
 const consistencyTask = ref<ConsistencyEvaluationTask | null>(null)
+const evaluateBook = ref(false)
+const includePreviews = ref(false)
+const bookSources = computed(() => {
+  const byId = new Map(pages.value.map((page) => [page.page_id, page]))
+  return (consistencyReadiness.value?.book_pages ?? []).map((row) => ({
+    ...row,
+    url: byId.get(row.page_id)?.images.find((image) => image.id === row.image_id)?.object_url,
+  }))
+})
+const previewPages = computed(() =>
+  bookSources.value.filter((row) => row.temporary).map((row) => row.page_no),
+)
+const missingForBook = computed(() =>
+  sortedPages.value
+    .filter((page) => !page.selected_image_id && (!includePreviews.value || !page.images.length))
+    .map((page) => page.page_no),
+)
 const consistencyLoading = ref(false)
 const consistencySubmitting = ref(false)
 const consistencySuspending = ref(false)
@@ -223,12 +245,16 @@ const activeGenerationTab = ref<'consistency' | 'results'>(
     ? (String(route.query.tab) as 'consistency' | 'results')
     : 'results',
 )
-const pageSearch = ref(
-  typeof localStorage !== 'undefined' ? (localStorage.getItem('comaic-image-page-search') ?? '') : '',
-)
-const pageStatusFilter = ref<'all' | 'ready' | 'missing' | 'generated' | 'selected'>('all')
+const pageSearch = ref('')
+const pageStatusFilter = ref<
+  'all' | 'ready' | 'missing' | 'generated' | 'selected' | 'needsReview' | 'pendingPick' | 'undrawn'
+>('all')
 const pageTablePage = ref(1)
 const pageTablePageSize = ref(20)
+const batchSelectPopoverVisible = ref(false)
+const activePreviewImageIdByPage = reactive<Record<number, number>>({})
+const scriptDrawerVisible = ref(false)
+const scriptDrawerPage = ref<ImageGenerationPage | null>(null)
 let consistencyLoadToken = 0
 let projectLoadToken = 0
 let pageLoadToken = 0
@@ -244,13 +270,14 @@ const advancedDrawerVisible = ref(false)
 const advancedDrawerTab = ref<ImageGenerationAdvancedTab>('params')
 const taskLocationUnavailable = ref(false)
 const batchLocationUnavailable = ref(false)
-const targetUnavailable = computed(() => taskLocationUnavailable.value || batchLocationUnavailable.value)
+const targetUnavailable = computed(
+  () => taskLocationUnavailable.value || batchLocationUnavailable.value,
+)
 
 const queryId = (value: unknown) => {
   const id = Number(value)
   return Number.isInteger(id) && id > 0 ? id : null
 }
-const legacyActivityLocation = computed(() => route.query.activity_legacy === '1')
 
 const generationForm = reactive({
   width: 1024,
@@ -329,6 +356,7 @@ const selectPageRange = () => {
 const applyPageRangeSelection = () => {
   if (!canSelectPageRange.value) return
   selectPageRange()
+  batchSelectPopoverVisible.value = false
   pageRangePopoverVisible.value = false
 }
 
@@ -342,7 +370,9 @@ const availableOtherFormatsForPage = (page: ImageGenerationPage): ImagePromptTyp
   return [...new Set(available)].filter((type) => type !== currentType)
 }
 
-const formatMismatchDiagnosticForPages = (target: readonly ImageGenerationPage[]): string | null => {
+const formatMismatchDiagnosticForPages = (
+  target: readonly ImageGenerationPage[],
+): string | null => {
   const tool = selectedWorkflow.value
   if (!tool) return null
   const missingPages = target.filter((page) => !pageSpecificationReady(page) && !page.spec_stale)
@@ -357,9 +387,7 @@ const formatMismatchDiagnosticForPages = (target: readonly ImageGenerationPage[]
   })
 }
 
-const promptFormatMismatchDiagnostic = computed(() =>
-  formatMismatchDiagnosticForPages(pages.value),
-)
+const promptFormatMismatchDiagnostic = computed(() => formatMismatchDiagnosticForPages(pages.value))
 
 const pageFormatMismatchText = (page: ImageGenerationPage): string | null => {
   const tool = selectedWorkflow.value
@@ -463,16 +491,29 @@ const pageSpecificationReady = (page: ImageGenerationPage) =>
 const specReadyPageCount = computed(
   () => pages.value.filter((page) => pageSpecificationReady(page)).length,
 )
-const staleSpecPageCount = computed(() => pages.value.filter((page) => Boolean(page.spec_stale)).length)
+const staleSpecPageCount = computed(
+  () => pages.value.filter((page) => Boolean(page.spec_stale)).length,
+)
 const generatedPageCount = computed(
   () => pages.value.filter((page) => page.images.length > 0).length,
 )
-// 未选终稿不代表缺图，默认只补齐没有任何候选的页面。
-const targetPages = computed(() =>
-  selectedPageIds.value.length > 0
-    ? sortedPages.value.filter((page) => selectedPageIds.value.includes(page.page_id))
-    : sortedPages.value.filter((page) => page.images.length === 0),
+// 选页、预览和提交共享目标清单，只有主动补缺时才扫描整本。
+const targetPages = computed(() => {
+  if (selectedPageIds.value.length) {
+    const ids = new Set(selectedPageIds.value)
+    return sortedPages.value.filter((page) => ids.has(page.page_id))
+  }
+  if (!pageSearch.value.trim() && pageStatusFilter.value === 'all') return []
+  return filteredPages.value.length === 1 ? filteredPages.value : []
+})
+const hiddenSelections = computed(
+  () =>
+    targetPages.value.filter((p) => !filteredPages.value.some((f) => f.page_id === p.page_id))
+      .length,
 )
+function selectMissing() {
+  selectedPageIds.value = sortedPages.value.filter((p) => !p.images.length).map((p) => p.page_id)
+}
 const togglePageSelection = (pageId: number, checked: boolean) => {
   selectedPageIds.value = checked
     ? [...new Set([...selectedPageIds.value, pageId])]
@@ -490,13 +531,52 @@ const filteredPages = computed(() => {
       (pageStatusFilter.value === 'ready' && pageSpecificationReady(page)) ||
       (pageStatusFilter.value === 'missing' && !pageSpecificationReady(page)) ||
       (pageStatusFilter.value === 'generated' && page.images.length > 0) ||
-      (pageStatusFilter.value === 'selected' && page.selected_image_id !== null)
+      (pageStatusFilter.value === 'selected' && page.selected_image_id !== null) ||
+      (pageStatusFilter.value === 'needsReview' && Boolean(page.review_image_id)) ||
+      (pageStatusFilter.value === 'pendingPick' &&
+        page.images.length > 0 &&
+        !page.selected_image_id &&
+        !page.review_image_id) ||
+      (pageStatusFilter.value === 'undrawn' && page.images.length === 0)
     if (!statusMatches) return false
     if (!query) return true
+    if (/^\d+$/.test(query)) return page.page_no === Number(query)
     return [page.page_no, page.positive_prompt, page.script_visual_description ?? null]
       .filter((value) => value !== null)
       .some((value) => String(value).toLowerCase().includes(query))
   })
+})
+
+const getActiveCardImage = (page: ImageGenerationPage): GeneratedImage | null => {
+  if (page.images.length === 0) return null
+  const pickedId = activePreviewImageIdByPage[page.page_id]
+  return (
+    page.images.find((img) => img.id === pickedId) ??
+    page.images.find((img) => img.is_selected) ??
+    page.images[0] ??
+    null
+  )
+}
+
+const getActiveCardImageIndex = (page: ImageGenerationPage, image: GeneratedImage): number => {
+  const idx = page.images.findIndex((item) => item.id === image.id)
+  return idx >= 0 ? idx + 1 : 1
+}
+
+const selectCardPreviewImage = (pageId: number, imageId: number) => {
+  activePreviewImageIdByPage[pageId] = imageId
+}
+
+const paramsSummaryText = computed(() => {
+  const parts: string[] = []
+  if (selectedWorkflow.value?.name) parts.push(selectedWorkflow.value.name)
+  if (activeResolutionTier.value) {
+    parts.push(t(`imageGeneration.paramBar.resolutionTiers.${activeResolutionTier.value}`))
+  } else {
+    parts.push(`${generationForm.width}×${generationForm.height}`)
+  }
+  parts.push(`${normalizedCandidatesPerPage.value}${t('workbench.perPage')}`)
+  return parts.join(' · ')
 })
 const paginatedPages = computed(() => {
   const start = (pageTablePage.value - 1) * pageTablePageSize.value
@@ -624,7 +704,8 @@ const canGenerate = computed(
     sizeWithinPixelBudget.value &&
     targetPages.value.length > 0 &&
     targetPages.value.every(pageSpecificationReady) &&
-    !generationRunning.value,
+    !generationRunning.value &&
+    !loadingPages.value,
 )
 
 const generateDisabledHint = computed(() => {
@@ -642,8 +723,13 @@ const generateDisabledHint = computed(() => {
       t('imageGeneration.errors.prepareFirst')
     )
   }
-  if (selectedTaskId.value && selectedWorkflowId.value && pages.value.length && !targetPages.value.length) {
-    return t('imageGeneration.generation.allHaveImages')
+  if (
+    selectedTaskId.value &&
+    selectedWorkflowId.value &&
+    pages.value.length &&
+    !targetPages.value.length
+  ) {
+    return t('workbench.emptyScope')
   }
   return t('imageGeneration.readiness.completeSelections')
 })
@@ -696,7 +782,7 @@ const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => {
   }
 })
 
-const generationReadinessItems = computed<LegacyReadinessItem[]>(() => [
+const generationReadinessItems = computed<ReadinessItem[]>(() => [
   {
     key: 'task',
     label: t('imageGeneration.readiness.scriptTask'),
@@ -717,7 +803,10 @@ const generationReadinessItems = computed<LegacyReadinessItem[]>(() => [
         { ready: specReadyPageCount.value, total: pages.value.length },
         pages.value.length,
       ),
-    status: pages.value.length > 0 && specReadyPageCount.value === pages.value.length ? 'ready' : 'blocked',
+    status:
+      pages.value.length > 0 && specReadyPageCount.value === pages.value.length
+        ? 'ready'
+        : 'blocked',
     to: imageSpecsLocation.value,
     actionLabel: t('imageGeneration.readiness.openSpecs'),
   },
@@ -811,6 +900,7 @@ const consistencyResultCurrent = computed(
 const canEvaluateConsistency = computed(
   () =>
     selectedBatch.value !== null &&
+    !consistencyLoading.value &&
     consistencyReadiness.value?.ready === true &&
     !consistencyRunning.value &&
     !consistencyResultCurrent.value &&
@@ -826,41 +916,27 @@ const consistencyMetricKeys: ConsistencyMetricKey[] = [
 ]
 const nowLabel = () => formatLocalNowTime(locale.value)
 
-const shortText = (value: string | null, maxLength = 120) => {
-  if (!value) {
-    return t('imageGeneration.emptyText')
-  }
-  const compact = value.replace(/\s+/g, ' ').trim()
-  return compact.length > maxLength ? `${compact.slice(0, maxLength)}…` : compact
-}
-
-const imagePreviewUrls = (images: GeneratedImage[]) =>
-  images.map((item) => item.object_url || '').filter((url) => url.length > 0)
-
-// 预先按分页结果缓存候选预览 URL 列表与索引，避免在嵌套 v-for 内重复构造数组。
-const pagePreviewDataById = computed(() => {
-  const map = new Map<number, { urls: string[]; indexByImageId: Map<number, number> }>()
-  for (const page of paginatedPages.value) {
-    const urls = imagePreviewUrls(page.images)
-    const indexByImageId = new Map<number, number>()
-    for (const image of page.images) {
-      const idx = image.object_url ? urls.indexOf(image.object_url) : -1
-      indexByImageId.set(image.id, Math.max(0, idx))
-    }
-    map.set(page.page_id, { urls, indexByImageId })
-  }
-  return map
-})
+const appliedPrompt = computed(
+  () => generationRun.value?.applied_spec?.prompt as Record<string, unknown> | undefined,
+)
 
 const taskLabel = (task: ComicScript) =>
-  `${task.title || `#${task.id}`} (#${task.id}) · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
+  `${task.title || `#${task.id}`} · ${task.total_pages} ${t('imageGeneration.generation.pagesUnit', task.total_pages)}`
 
-const batchLabel = (batch: GenerationTask) =>
-  `#${batch.id} · ${t(
-    'imageGeneration.consistency.candidateCount',
-    { count: batch.candidate_count },
-    batch.candidate_count,
-  )} · ${t(`imageGeneration.batchStatuses.${batch.status}`)}`
+const batchLabel = (batch: GenerationTask) => {
+  const idx = batches.value.findIndex((item) => item.id === batch.id)
+  const ordinal = idx >= 0 ? Math.max(1, batches.value.length - idx) : 1
+  const toolName =
+    batch.tool_preset_id !== null
+      ? workflows.value.find((w) => w.id === batch.tool_preset_id)?.name
+      : undefined
+  const timeText = formatLocalDateTime(batch.updated_at, locale?.value ?? 'zh')
+  const parts = [t('imageGeneration.advancedDrawer.batchOrdinal', { n: ordinal })]
+  if (toolName) parts.push(toolName)
+  parts.push(t(`imageGeneration.batchStatuses.${batch.status}`))
+  if (timeText && timeText !== '-') parts.push(timeText)
+  return parts.join(' · ')
+}
 
 const consistencyStatusType = (status: string): TimelineLevel => {
   if (status === 'succeeded' || status === 'passed') return 'success'
@@ -1003,7 +1079,7 @@ const describePayload = (event: string, payload: Record<string, unknown>) => {
   if (event === 'queued') {
     return t('imageGeneration.events.queuedText', {
       pageNo: String(payload.page_no ?? '-'),
-      promptId: String(payload.external_request_id ?? payload.comfy_prompt_id ?? '-'),
+      promptId: String(payload.external_request_id ?? '-'),
     })
   }
   if (event === 'polling') {
@@ -1095,7 +1171,10 @@ const generationJob = useJob(
             current.progress || runState.totalCandidates > 0 || completedCandidates > 0
               ? {
                   completed_candidates: completedCandidates,
-                  images_count: Math.max(current.progress?.images_count ?? 0, runState.images.length),
+                  images_count: Math.max(
+                    current.progress?.images_count ?? 0,
+                    runState.images.length,
+                  ),
                   latest_image_id:
                     runState.images.at(-1)?.id ?? current.progress?.latest_image_id ?? null,
                   active_runs: current.progress?.active_runs ?? 1,
@@ -1138,9 +1217,7 @@ const generationJob = useJob(
       try {
         const current = batches.value.find((item) => item.id === targetId)
         if (current) {
-          replaceBatch(
-            applyImageGenerationRunToBatch(current, runState, { fallbackStatus }),
-          )
+          replaceBatch(applyImageGenerationRunToBatch(current, runState, { fallbackStatus }))
         }
         let refreshed: GenerationTask | null = null
         try {
@@ -1166,10 +1243,16 @@ const generationJob = useJob(
         if (lastNotifiedTerminalJobId === doneJob.id) return
         lastNotifiedTerminalJobId = doneJob.id
         const errorCode = doneJob.error_code ?? runState.errorCode
-        if (doneJob.status === 'failed' && errorCode && GENERATION_RECOVERY_GUARD_CODES.has(errorCode)) {
+        if (
+          doneJob.status === 'failed' &&
+          errorCode &&
+          GENERATION_RECOVERY_GUARD_CODES.has(errorCode)
+        ) {
           const key = `backendErrors.${errorCode}`
           const translated = t(key)
-          ElMessage.warning(translated !== key ? translated : t('imageGeneration.errors.continueFailed'))
+          ElMessage.warning(
+            translated !== key ? translated : t('imageGeneration.errors.continueFailed'),
+          )
           return
         }
         if (doneJob.status === 'suspended' || refreshed?.status === 'suspended') {
@@ -1177,7 +1260,11 @@ const generationJob = useJob(
           return
         }
         activeGenerationTab.value = 'results'
-        if (doneJob.status === 'failed' || refreshed?.status === 'failed' || runState.failedPages > 0) {
+        if (
+          doneJob.status === 'failed' ||
+          refreshed?.status === 'failed' ||
+          runState.failedPages > 0
+        ) {
           ElMessage.warning(t('imageGeneration.messages.generatedWithFailures'))
         } else {
           ElMessage.success(t('imageGeneration.messages.generated'))
@@ -1259,7 +1346,9 @@ const progressEvents = computed<GenerationTimelineEvent[]>(() => {
       timelineTimestamps.set(stampKey, timestamp)
     }
     const titleKey = `imageGeneration.events.${
-      entry.kind === 'done' && generationHasFailures(entry.payload) ? 'doneWithFailures' : entry.kind
+      entry.kind === 'done' && generationHasFailures(entry.payload)
+        ? 'doneWithFailures'
+        : entry.kind
     }`
     const translated = t(titleKey)
     return {
@@ -1274,10 +1363,7 @@ const progressEvents = computed<GenerationTimelineEvent[]>(() => {
 
 const workflowSupportsCustomSize = (tool: ImageGenerationTool | null | undefined) => {
   if (!tool) return false
-  if (
-    tool.provider === 'openai_images_compatible' ||
-    tool.provider === 'gemini_generate_content'
-  ) {
+  if (tool.provider === 'openai_images_compatible' || tool.provider === 'gemini_generate_content') {
     return true
   }
   const bindings = tool.bindings?.bindings ?? []
@@ -1407,13 +1493,9 @@ const loadTasks = async () => {
         ? queryId(route.query.script_id)
         : null
     taskLocationUnavailable.value =
-      !legacyActivityLocation.value &&
-      requested !== null &&
-      !items.some((item) => item.id === requested)
+      requested !== null && !items.some((item) => item.id === requested)
     if (taskLocationUnavailable.value) {
       projectContext.clearLastScriptId?.(projectId)
-      selectedTaskId.value = null
-    } else if (legacyActivityLocation.value) {
       selectedTaskId.value = null
     } else if (requested !== null && items.some((item) => item.id === requested)) {
       selectedTaskId.value = requested
@@ -1559,7 +1641,9 @@ const consistencyJob = useJob(
           token === consistencyLoadToken &&
           consistencyTask.value?.id === targetId
         ) {
-          ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.consistency.errors.loadTask')))
+          ElMessage.error(
+            apiErrorMessage(error, t, t('imageGeneration.consistency.errors.loadTask')),
+          )
         }
       }
     },
@@ -1580,7 +1664,14 @@ const consistencyBannerPercentage = computed<number | null>(() => {
   return Math.min(100, Math.round((completed * 100) / total))
 })
 
-const loadConsistencyState = async () => {
+const changeBookSource = () => {
+  if (!evaluateBook.value) includePreviews.value = false
+  consistencyReadiness.value = null
+  setConsistencyTask(null)
+  void loadConsistencyState(false)
+}
+
+const loadConsistencyState = async (followTask: boolean | Event = true) => {
   if (activeGenerationTab.value !== 'consistency') return
   const batchId = selectedBatchId.value
   const scriptTaskId = selectedTaskId.value
@@ -1596,7 +1687,7 @@ const loadConsistencyState = async () => {
   consistencyLoading.value = true
   try {
     const [readiness, taskItems] = await Promise.all([
-      getConsistencyReadiness(batchId),
+      getConsistencyReadiness(batchId, evaluateBook.value, includePreviews.value),
       listConsistencyEvaluations(batchId),
       projectId !== null
         ? jobsStore
@@ -1605,10 +1696,29 @@ const loadConsistencyState = async () => {
         : Promise.resolve([]),
     ])
     if (token !== consistencyLoadToken) return
+    const target =
+      followTask === true
+        ? taskItems.find((item) => item.id === queryId(route.query.evaluation_task_id))
+        : undefined
+    if (
+      target &&
+      (Boolean(target.whole_book) !== evaluateBook.value ||
+        Boolean(target.include_previews) !== includePreviews.value)
+    ) {
+      evaluateBook.value = Boolean(target.whole_book)
+      includePreviews.value = Boolean(target.include_previews)
+      await loadConsistencyState()
+      return
+    }
     consistencyReadiness.value = readiness
+    const matching = taskItems.filter(
+      (item) =>
+        Boolean(item.whole_book) === evaluateBook.value &&
+        Boolean(item.include_previews) === includePreviews.value,
+    )
     setConsistencyTask(
-      taskItems.find((item) => item.id === queryId(route.query.evaluation_task_id)) ??
-        [...taskItems].sort(
+      target ??
+        matching.sort(
           (left, right) => Date.parse(right.created_at) - Date.parse(left.created_at),
         )[0] ??
         null,
@@ -1641,9 +1751,7 @@ const loadBatches = async () => {
     const [items] = await Promise.all([
       listGenerationBatches(taskId),
       projectId !== null
-        ? jobsStore
-            .fetchActiveJobs({ projectId, targetType: 'generation_task' })
-            .catch(() => [])
+        ? jobsStore.fetchActiveJobs({ projectId, targetType: 'generation_task' }).catch(() => [])
         : Promise.resolve([]),
     ])
     if (
@@ -1656,18 +1764,15 @@ const loadBatches = async () => {
     batches.value = items
     const requested = queryId(route.query.batch_id)
     batchLocationUnavailable.value =
-      !legacyActivityLocation.value &&
-      requested !== null &&
-      !items.some((batch) => batch.id === requested)
+      requested !== null && !items.some((batch) => batch.id === requested)
     if (batchLocationUnavailable.value) pages.value = []
-    const next =
-      legacyActivityLocation.value || batchLocationUnavailable.value
-        ? null
-        : items.some((batch) => batch.id === requested)
-          ? requested
-          : batches.value.some((batch) => batch.id === previous)
-            ? previous
-            : (batches.value[0]?.id ?? null)
+    const next = batchLocationUnavailable.value
+      ? null
+      : items.some((batch) => batch.id === requested)
+        ? requested
+        : batches.value.some((batch) => batch.id === previous)
+          ? previous
+          : (batches.value[0]?.id ?? null)
     selectedBatchId.value = next
     syncGenerationBaseline(items, next)
     syncContextQuery()
@@ -1726,6 +1831,8 @@ const submitGenerationJob = async (
     ) {
       return
     }
+    // 范围仅供本次提交，失败或返回时保留，成功入队后避免下次意外再次重画。
+    if (action === 'generate') selectedPageIds.value = []
     batchLocationUnavailable.value = false
     selectedBatchId.value = task.id
     replaceBatch(task, { updateBaseline: true })
@@ -1752,6 +1859,12 @@ const submitGenerationJob = async (
         extractActiveJobConflict(error)?.jobId ??
         (typeof errorParams.active_job_id === 'number' ? errorParams.active_job_id : null)
       const message = apiErrorMessage(error, t, t(failureKey))
+      if (code === 'image_generation.scope_changed') {
+        await loadPages()
+        if (projectId === selectedProjectId.value && scriptTaskId === selectedTaskId.value) {
+          checkScope.value = true
+        }
+      }
       const shouldShowPersistentAlert =
         assetId !== null ||
         toolPresetId !== null ||
@@ -1778,6 +1891,10 @@ const submitGenerationJob = async (
   }
 }
 
+// 单页与批量使用相同的预览修订，防止另一个窗口换页或重画后按旧范围提交。
+const expectedScope = (items: ImageGenerationPage[]) =>
+  Object.fromEntries(items.map((page) => [page.page_id, page.scope_revision]))
+
 const generateBatch = async () => {
   if (targetPages.value.some((page) => !pageSpecificationReady(page))) {
     ElMessage.warning(t('imageGeneration.errors.prepareFirst'))
@@ -1791,7 +1908,11 @@ const generateBatch = async () => {
   const projectId = selectedProjectId.value
   const scriptTaskId = selectedTaskId.value
   const pageIds = targetPages.value.map((page) => page.page_id)
-  const payload = { ...streamPayload(), page_ids: pageIds }
+  const payload = {
+    ...streamPayload(),
+    page_ids: pageIds,
+    expected_scope: expectedScope(targetPages.value),
+  }
   await submitGenerationJob('generate', projectId, scriptTaskId, () =>
     generateImagesForScript(scriptTaskId, payload),
   )
@@ -1834,7 +1955,12 @@ const evaluateConsistency = async () => {
   }
   consistencySubmitting.value = true
   try {
-    const { job, task } = await createConsistencyEvaluation(batchId)
+    const { job, task } = await createConsistencyEvaluation(
+      batchId,
+      evaluateBook.value,
+      includePreviews.value,
+      consistencyReadiness.value?.source_hash,
+    )
     if (job !== null) {
       jobsStore.upsertJob(job)
     }
@@ -1913,11 +2039,13 @@ const adoptTrack = async (track: ConsistencyTrack) => {
   adoptConfirming.value = true
   try {
     await ElMessageBox.confirm(
-      t(
-        'imageGeneration.consistency.adoptConfirm',
-        { candidate: track.candidate_index, count: affectedCount },
-        affectedCount,
-      ),
+      evaluateBook.value
+        ? t('workbench.adoptBook', { numbers: previewPages.value.join('、') })
+        : t(
+            'imageGeneration.consistency.adoptConfirm',
+            { candidate: track.candidate_index, count: affectedCount },
+            affectedCount,
+          ),
       t('imageGeneration.consistency.adoptConfirmTitle'),
       {
         type: 'warning',
@@ -1953,6 +2081,7 @@ const adoptTrack = async (track: ConsistencyTrack) => {
       if (index >= 0) consistencyTask.value.tracks.splice(index, 1, adopted)
     }
     await loadPages()
+    await loadConsistencyState(false)
     ElMessage.success(
       t('imageGeneration.consistency.messages.adopted', {
         candidate: track.candidate_index,
@@ -1980,7 +2109,7 @@ const generatePage = async (page: ImageGenerationPage) => {
   if (selectedProjectId.value === null || selectedTaskId.value === null) return
   const projectId = selectedProjectId.value
   const scriptTaskId = selectedTaskId.value
-  const payload = streamPayload()
+  const payload = { ...streamPayload(), expected_scope: expectedScope([page]) }
   await submitGenerationJob('generate', projectId, scriptTaskId, () =>
     generateImagesForPage(page.page_id, payload),
   )
@@ -1998,9 +2127,7 @@ const suspendGeneration = async () => {
   suspending.value = true
   try {
     if (!generationJob.job.value && projectId !== null) {
-      await jobsStore
-        .fetchActiveJobs({ projectId, targetType: 'generation_task' })
-        .catch(() => [])
+      await jobsStore.fetchActiveJobs({ projectId, targetType: 'generation_task' }).catch(() => [])
     }
     const updatedJob = await generationJob.suspend()
     if (updatedJob === null) {
@@ -2041,6 +2168,40 @@ const suspendGeneration = async () => {
   }
 }
 
+const lastChoice = ref<{
+  pageId: number
+  pageNo: number
+  expected_revision: number
+  expected_image_id: number
+  previous_image_id: number | null
+  previous_under_review: boolean
+} | null>(null)
+const undoSelection = async () => {
+  const choice = lastChoice.value
+  const scriptId = selectedTaskId.value
+  if (!choice || selectingImageId.value !== null) return
+  selectingImageId.value = choice.expected_image_id
+  const { pageId, expected_image_id, previous_image_id, previous_under_review } = choice
+  try {
+    await restoreImageSelection(pageId, {
+      expected_revision: choice.expected_revision,
+      expected_image_id,
+      previous_image_id,
+      previous_under_review,
+    })
+    if (scriptId === selectedTaskId.value) {
+      lastChoice.value = null
+      await loadPages()
+    }
+  } catch (error) {
+    if (scriptId === selectedTaskId.value) {
+      ElMessage.error(apiErrorMessage(error, t, t('imageGeneration.errors.selectImageFailed')))
+      await loadPages()
+    }
+  } finally {
+    selectingImageId.value = null
+  }
+}
 const selectFinalImage = async (page: ImageGenerationPage, image: GeneratedImage) => {
   if (selectingImageId.value !== null || page.selected_image_id === image.id) return false
   const projectId = selectedProjectId.value
@@ -2048,6 +2209,7 @@ const selectFinalImage = async (page: ImageGenerationPage, image: GeneratedImage
   selectingImageId.value = image.id
   try {
     const nextPage = await selectGeneratedImage(page.page_id, image.id, {
+      expectedRevision: page.selection_revision,
       promptType: selectedWorkflow.value?.prompt_type,
     })
     if (
@@ -2060,6 +2222,15 @@ const selectFinalImage = async (page: ImageGenerationPage, image: GeneratedImage
     const index = pages.value.findIndex((item) => item.page_id === nextPage.page_id)
     if (index >= 0) {
       pages.value.splice(index, 1, nextPage)
+    }
+    activePreviewImageIdByPage[page.page_id] = image.id
+    lastChoice.value = {
+      pageId: page.page_id,
+      pageNo: page.page_no,
+      expected_revision: nextPage.selection_revision,
+      expected_image_id: image.id,
+      previous_image_id: page.selected_image_id ?? page.review_image_id ?? null,
+      previous_under_review: Boolean(page.review_image_id),
     }
     ElMessage.success(t('imageGeneration.messages.imageSelected'))
     return true
@@ -2102,11 +2273,6 @@ const confirmQuickImage = async (imageId: number) => {
   else quickReachedEnd.value = true
 }
 
-const openDetail = (image: GeneratedImage) => {
-  detailImage.value = image
-  detailVisible.value = true
-}
-
 const openProvenance = async (image: GeneratedImage) => {
   if (image.generation_run_id === null) return
   provenanceVisible.value = true
@@ -2122,7 +2288,9 @@ const openProvenance = async (image: GeneratedImage) => {
 }
 
 const promotionRoles = computed(
-  () => promotionCatalog.value.find((item) => item.entity_type === promoteForm.entity_type)?.roles ?? [],
+  () =>
+    promotionCatalog.value.find((item) => item.entity_type === promoteForm.entity_type)?.roles ??
+    [],
 )
 const promotionOwners = computed(() => {
   if (promoteForm.entity_type === 'character') {
@@ -2198,7 +2366,8 @@ const syncGenerationActivity = (batch: GenerationTask, pageCount: number, jobId?
     route: `/image-generation?project_id=${batch.project_id}&script_id=${batch.script_id ?? ''}&batch_id=${batch.id}&tab=results`,
     projectId: batch.project_id,
     jobId:
-      jobId ?? (generationJob.job.value?.target_id === batch.id ? generationJob.job.value.id : undefined),
+      jobId ??
+      (generationJob.job.value?.target_id === batch.id ? generationJob.job.value.id : undefined),
     scriptId: batch.script_id ?? undefined,
     batchId: batch.id,
     updatedAt: batch.updated_at,
@@ -2213,10 +2382,14 @@ const syncConsistencyActivity = () => {
     selectedProjectId.value
   const completed = Number(task.progress.completed_tracks ?? task.progress.completed ?? 0)
   const total = Number(task.progress.total_tracks ?? task.progress.total ?? task.tracks.length ?? 0)
+  const scriptTitle =
+    tasks.value.find((item) => item.id === task.script_id)?.title ||
+    tasks.value.find((item) => item.id === selectedTaskId.value)?.title ||
+    `#${task.id}`
   activityCenter.upsertActivity({
     id: `consistency-${task.id}`,
     kind: 'consistencyEvaluation',
-    label: `#${task.id} · ${completed}/${total}`,
+    label: `${scriptTitle} · ${completed}/${total}`,
     status: normalizeActivityStatus(task.status),
     progress: total > 0 ? (completed / total) * 100 : null,
     route: `/image-generation?project_id=${projectId}&script_id=${task.script_id}&batch_id=${task.batch_task_id}&evaluation_task_id=${task.id}&tab=consistency`,
@@ -2280,7 +2453,6 @@ const syncContextQuery = () => {
         ? route.query.batch_id
         : selectedBatchId.value?.toString(),
     tab: activeGenerationTab.value,
-    activity_legacy: selectedTaskId.value === null ? route.query.activity_legacy : undefined,
   }
   if (Object.entries(query).some(([key, value]) => route.query[key] !== value)) {
     void router.replace({ query })
@@ -2299,18 +2471,6 @@ const applyRouteContext = () => {
     return
   }
   const taskId = queryId(route.query.script_id)
-  if (legacyActivityLocation.value) {
-    taskLocationUnavailable.value = false
-    batchLocationUnavailable.value = false
-    selectedTaskId.value = null
-    selectedBatchId.value = null
-    pages.value = []
-    batches.value = []
-    if (['generate', 'consistency', 'results'].includes(String(route.query.tab))) {
-      activeGenerationTab.value = route.query.tab === 'consistency' ? 'consistency' : 'results'
-    }
-    return
-  }
   if (taskId !== null && !loadingTasks.value && !tasks.value.some((item) => item.id === taskId)) {
     taskLocationUnavailable.value = true
     if (selectedProjectId.value !== null) {
@@ -2386,7 +2546,19 @@ watch(selectedProjectId, () => {
 })
 
 watch(selectedTaskId, () => {
+  evaluateBook.value = false
+  includePreviews.value = false
+  lastChoice.value = null
   generationActionError.value = null
+  checkScope.value = false
+  pageStatusFilter.value = 'all'
+  try {
+    pageSearch.value = selectedTaskId.value
+      ? (localStorage.getItem('comaic-image-page-search:' + route.query.drawing_version_id) ?? '')
+      : ''
+  } catch {
+    pageSearch.value = ''
+  }
   selectedPageIds.value = []
   pageRangeStart.value = null
   pageRangeEnd.value = null
@@ -2418,19 +2590,12 @@ watch(selectedTaskId, () => {
   void Promise.all([loadPages(), loadBatches()])
 })
 
-// 深链先恢复 ID，批次对象随后才返回；继续入口沿用原冻结输入。
-// 只跟踪对象 ID，常规状态刷新不会覆盖用户为下一次生成修改的配置。
+// 深链先恢复 ID，批次对象随后才返回；只读切换历史批次时绝不静默覆盖用户当前选中的出图工具与候选数。
 watch([selectedBatchId, () => selectedBatch.value?.id ?? null], () => {
   if (selectedBatchId.value !== null && queryId(route.query.batch_id) !== selectedBatchId.value) {
     batchLocationUnavailable.value = false
   }
-  const batch = selectedBatch.value
   syncGenerationBaseline(batches.value, selectedBatchId.value)
-  if (batch !== null) {
-    if (batch.tool_preset_id !== null) selectedWorkflowId.value = batch.tool_preset_id
-    if (batch.seed_strategy !== null) generationForm.seed_strategy = batch.seed_strategy
-    generationForm.candidates_per_page = batch.candidate_count
-  }
   syncContextQuery()
   if (selectedBatchId.value !== null) void loadPages()
   void loadConsistencyState()
@@ -2447,6 +2612,7 @@ watch(selectedWorkflowId, () => {
 })
 
 watch(activeGenerationTab, (tab) => {
+  batchSelectPopoverVisible.value = false
   if (route.query.tab !== tab) syncContextQuery()
   if (tab === 'consistency') void loadConsistencyState()
 })
@@ -2463,7 +2629,11 @@ watch(() => route.query, applyRouteContext, { deep: true })
 watch([pageSearch, pageStatusFilter], () => {
   pageTablePage.value = 1
   try {
-    localStorage.setItem('comaic-image-page-search', pageSearch.value)
+    if (selectedTaskId.value)
+      localStorage.setItem(
+        'comaic-image-page-search:' + route.query.drawing_version_id,
+        pageSearch.value,
+      )
   } catch {
     // 忽略禁用本地存储时的写入失败。
   }
@@ -2492,7 +2662,10 @@ onMounted(async () => {
   if (requestedProject !== null) selectedProjectId.value = requestedProject
   await refreshAll()
   applyRouteContext()
-  if (typeof window !== 'undefined') window.addEventListener('focus', refreshOnFocus)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', refreshOnFocus)
+    window.addEventListener('keydown', handleGenerationEscape)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -2500,7 +2673,10 @@ onBeforeUnmount(() => {
   closeQuickPicker()
   narrowMediaQuery?.removeEventListener?.('change', updateNarrowState)
   narrowMediaQuery = null
-  if (typeof window !== 'undefined') window.removeEventListener('focus', refreshOnFocus)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', refreshOnFocus)
+    window.removeEventListener('keydown', handleGenerationEscape)
+  }
   ++projectLoadToken
   ++pageLoadToken
   ++batchLoadToken
@@ -2508,16 +2684,62 @@ onBeforeUnmount(() => {
   generationJob.stop()
   consistencyJob.stop()
 })
+
+const checkScope = ref(false)
+const showParams = ref(false)
+
+const openScopeForPage = (page: ImageGenerationPage) => {
+  selectedPageIds.value = [page.page_id]
+  checkScope.value = true
+}
+
+const handleQuickRegenerate = (pageId: number) => {
+  const page = pages.value.find((item) => item.page_id === pageId)
+  if (!page) return
+  closeQuickPicker()
+  openScopeForPage(page)
+}
+
+const openPageScriptDrawer = (page: ImageGenerationPage) => {
+  scriptDrawerPage.value = page
+  scriptDrawerVisible.value = true
+}
+
+function submitScope() {
+  if (!canGenerate.value) return
+  checkScope.value = false
+  if (targetPages.value.length === 1) void generatePage(targetPages.value[0]!)
+  else void generateBatch()
+}
+
+const handleGenerationEscape = (event: KeyboardEvent) => {
+  if (event.key !== 'Escape') return
+  batchSelectPopoverVisible.value = false
+  pageRangePopoverVisible.value = false
+}
+
+const pageCardStatus = (
+  page: ImageGenerationPage,
+): { label: string; tone: 'final' | 'verify' | 'pending' | 'warn' | 'muted' } => {
+  if (page.review_image_id) return { label: t('workbench.verify'), tone: 'verify' }
+  if (page.selected_image_id) return { label: t('workbench.final'), tone: 'final' }
+  if (page.images.length > 0) return { label: t('workbench.pending'), tone: 'pending' }
+  if (page.spec_stale) return { label: t('workbench.outdated'), tone: 'warn' }
+  if (!page.latest_spec_id) return { label: t('workbench.noPrompt'), tone: 'warn' }
+  return { label: t('imageGeneration.pages.filters.undrawn'), tone: 'muted' }
+}
+
+const pageFolioTone = (
+  page: ImageGenerationPage,
+): 'default' | 'success' | 'warning' => {
+  if (page.selected_image_id) return 'success'
+  if (page.spec_stale || !page.latest_spec_id || page.spec_warnings.length > 0) return 'warning'
+  return 'default'
+}
 </script>
 
 <template>
   <section v-loading="loading" class="image-generation-page">
-    <el-alert
-      v-if="legacyActivityLocation"
-      type="info"
-      :closable="false"
-      :title="t('activityCenter.legacyLocation')"
-    />
     <el-alert
       v-if="targetUnavailable"
       type="warning"
@@ -2537,46 +2759,54 @@ onBeforeUnmount(() => {
         <el-option v-for="task in tasks" :key="task.id" :label="taskLabel(task)" :value="task.id" />
       </el-select>
 
-      <el-select
-        v-model="selectedBatchId"
-        class="context-select context-select--batch"
-        clearable
-        filterable
-        :placeholder="t('imageGeneration.generation.batchPlaceholder')"
-        :aria-label="t('imageGeneration.generation.batch')"
-      >
-        <el-option
-          v-for="batch in batches"
-          :key="batch.id"
-          :label="batchLabel(batch)"
-          :value="batch.id"
-        />
-      </el-select>
+      <DrawingVersionSelector />
 
       <template #actions>
         <el-button
+          v-if="workflows.length && selectedTaskId !== null && !targetUnavailable"
+          size="small"
+          :type="showParams ? 'primary' : undefined"
+          plain
+          :icon="Setting"
+          class="params-summary-btn"
+          :aria-expanded="showParams"
+          :title="paramsSummaryText"
+          @click="showParams = !showParams"
+        >
+          <span>{{ t('imageGeneration.actions.generationSettings') }}</span>
+          <span class="params-summary-btn__meta tabular">{{ paramsSummaryText }}</span>
+        </el-button>
+        <el-button
+          size="small"
           :icon="Reading"
           :disabled="!canOpenStripPreview"
           @click="stripPreviewVisible = true"
         >
           {{ t('imageGeneration.actions.stripPreview') }}
         </el-button>
-        <el-button :icon="Select" :disabled="!canOpenQuickPicker" @click="openQuickPicker">
-          {{ t('imageGeneration.quick.title') }}
-        </el-button>
         <el-button
+          size="small"
           :class="{ 'ai-gradient-button': canGenerate }"
           type="primary"
           :icon="Picture"
           :loading="visibleGenerationRunning && generating"
-          :disabled="!canGenerate"
+          :disabled="generationRunning || !pages.length"
           :title="generateDisabledHint"
-          @click="generateBatch"
+          @click="checkScope = true"
         >
-          {{ t('imageGeneration.actions.generate') }}
+          {{
+            selectedPageIds.length > 0
+              ? t(
+                  'imageGeneration.actions.generateSelected',
+                  { count: selectedPageIds.length },
+                  selectedPageIds.length,
+                )
+              : t('imageGeneration.actions.startGeneration')
+          }}
         </el-button>
         <el-button
           v-if="batchCanContinue"
+          size="small"
           type="primary"
           plain
           :icon="Picture"
@@ -2588,6 +2818,7 @@ onBeforeUnmount(() => {
         </el-button>
         <el-button
           v-if="generationBatchActive"
+          size="small"
           type="warning"
           :icon="VideoPause"
           :loading="suspending"
@@ -2597,6 +2828,7 @@ onBeforeUnmount(() => {
           {{ t('imageGeneration.actions.suspend') }}
         </el-button>
       </template>
+      <StageStatusStrip v-if="selectedProjectId" :items="stageStatusItems" />
     </WorkspaceContextBar>
 
     <EmptyGuidance
@@ -2606,309 +2838,388 @@ onBeforeUnmount(() => {
     />
 
     <template v-else>
-      <StageStatusStrip :items="stageStatusItems" />
+      <el-dialog
+        v-model="checkScope"
+        :title="t('workbench.checkScope')"
+        width="min(640px,94vw)"
+        append-to-body
+      >
+        <div class="editor-version">
+          <b
+            >{{
+              t(selectedPageIds.length ? 'workbench.selectedPages' : 'workbench.currentMatch')
+            }}　{{
+              t('workbench.count', {
+                n: targetPages.length,
+                k: normalizedCandidatesPerPage,
+                total: targetPages.length * normalizedCandidatesPerPage,
+              })
+            }}</b
+          >
+          <p>
+            {{ selectedWorkflow?.name }} · {{ generationForm.width }} × {{ generationForm.height }}
+          </p>
+          <div class="editor-wrap">
+            {{
+              targetPages.length
+                ? t('workbench.scopePages', {
+                    numbers: targetPages.map((p) => p.page_no).join('、'),
+                  })
+                : t('workbench.emptyScope')
+            }}
+          </div>
+          <p v-if="hiddenSelections" class="diff-removed">
+            {{ t('workbench.hiddenSelected', { n: hiddenSelections }) }}
+          </p>
+          <p>
+            {{
+              t('workbench.existing', {
+                drawn: targetPages.filter((p) => p.images.length).length,
+                chosen: targetPages.filter((p) => p.selected_image_id).length,
+              })
+            }}
+          </p>
+          <div class="editor-row">
+            <el-button
+              size="small"
+              plain
+              :disabled="pages.length === generatedPageCount"
+              @click="selectMissing"
+            >
+              {{ t('workbench.fillMissing') }}
+            </el-button>
+            <el-button
+              size="small"
+              plain
+              :disabled="!filteredPages.length"
+              @click="selectedPageIds = filteredPages.map((p) => p.page_id)"
+            >
+              {{ t('workbench.matched') }}
+            </el-button>
+            <el-button
+              size="small"
+              plain
+              :disabled="!sortedPages.length"
+              @click="selectedPageIds = sortedPages.map((x) => x.page_id)"
+            >
+              {{ t('workbench.book') }}
+            </el-button>
+          </div>
+          <p v-if="targetPages.some((p) => !pageSpecificationReady(p))" class="diff-removed">
+            {{ t('workbench.checkSpec') }}
+          </p>
+          <div class="editor-row">
+            <el-button @click="checkScope = false">{{ t('workbench.back') }}</el-button>
+            <el-button type="primary" :disabled="!canGenerate" @click="submitScope">
+              {{ t('workbench.submitPages', { n: targetPages.length }) }}
+            </el-button>
+          </div>
+        </div>
+      </el-dialog>
+
+      <EmptyGuidance v-if="!loading && workflows.length === 0" kind="missing-image-tool" compact />
 
       <EmptyGuidance
-        v-if="!loading && workflows.length === 0"
-        kind="missing-image-tool"
-        compact
-      />
-
-      <EmptyGuidance
-        v-else-if="
-          !loading &&
-          !loadingTasks &&
-          tasks.length === 0 &&
-          !legacyActivityLocation &&
-          !taskLocationUnavailable
-        "
+        v-else-if="!loading && !loadingTasks && tasks.length === 0 && !taskLocationUnavailable"
         kind="missing-script"
       />
 
-      <section
-        v-if="workflows.length > 0 && selectedTaskId !== null && !targetUnavailable"
-        class="sheet generation-param-bar"
-        :aria-label="t('imageGeneration.generation.title')"
+      <div
+        v-if="workflows.length && selectedTaskId !== null && !targetUnavailable && showParams"
+        class="workspace-params"
       >
-        <div class="generation-param-bar__item generation-param-bar__item--tool">
-          <el-select
-            v-model="selectedWorkflowId"
-            size="small"
-            filterable
-            :placeholder="t('imageGeneration.generation.workflow')"
-            :aria-label="t('imageGeneration.generation.workflow')"
-          >
-            <el-option
-              v-for="workflow in workflows"
-              :key="workflow.id"
-              :label="workflowOptionLabel(workflow)"
-              :value="workflow.id"
-            >
-              <div class="generation-tool-option">
-                <span class="generation-tool-option__name">{{ workflow.name }}</span>
-                <el-tag size="small" effect="plain" class="generation-tool-option__tag">
-                  {{ promptTypeLabel(workflow.prompt_type) }}
-                </el-tag>
-              </div>
-            </el-option>
-          </el-select>
-        </div>
-
-        <div class="generation-param-bar__item">
-          <span class="generation-param-bar__label">
-            {{ t('imageGeneration.generation.candidates') }}
-          </span>
-          <el-input-number
-            v-model="generationForm.candidates_per_page"
-            size="small"
-            class="generation-param-bar__num tabular"
-            :min="1"
-            :max="4"
-            :value-on-clear="1"
-            :disabled="generationRunning"
-            :aria-label="t('imageGeneration.generation.candidates')"
-          />
-        </div>
-
-        <div class="generation-param-bar__item generation-param-bar__dims">
-          <span class="generation-param-bar__label">
-            {{ t('imageGeneration.paramBar.dimensions') }}
-          </span>
-          <el-input-number
-            v-model="generationForm.width"
-            size="small"
-            class="generation-param-bar__dim tabular"
-            :min="MIN_RENDER_DIMENSION"
-            :max="MAX_RENDER_DIMENSION"
-            :step="RENDER_DIMENSION_STEP"
-            :value-on-clear="1024"
-            step-strictly
-            :controls="false"
-            :disabled="generationRunning || !selectedWorkflowSupportsSize"
-            :aria-label="t('imageGeneration.paramBar.widthLabel')"
-          />
-          <span class="generation-param-bar__times" aria-hidden="true">×</span>
-          <el-input-number
-            v-model="generationForm.height"
-            size="small"
-            class="generation-param-bar__dim tabular"
-            :min="MIN_RENDER_DIMENSION"
-            :max="MAX_RENDER_DIMENSION"
-            :step="RENDER_DIMENSION_STEP"
-            :value-on-clear="1536"
-            step-strictly
-            :controls="false"
-            :disabled="generationRunning || !selectedWorkflowSupportsSize"
-            :aria-label="t('imageGeneration.paramBar.heightLabel')"
-          />
-          <el-button
-            size="small"
-            plain
-            class="generation-param-bar__swap"
-            :icon="Switch"
-            :disabled="generationRunning || !selectedWorkflowSupportsSize"
-            :title="t('imageGeneration.paramBar.swapDimensions')"
-            :aria-label="t('imageGeneration.paramBar.swapDimensions')"
-            @click="swapDimensions"
-          />
-          <span class="generation-param-bar__presets">
-            <el-select
-              :model-value="activeAspectRatio"
-              size="small"
-              class="generation-param-bar__ratio"
-              :disabled="generationRunning || !selectedWorkflowSupportsSize"
-              :placeholder="t('imageGeneration.paramBar.aspectPresets')"
-              :aria-label="t('imageGeneration.paramBar.aspectPresets')"
-              @change="handleAspectRatioChange"
-            >
-              <el-option
-                v-for="item in aspectRatioOptions"
-                :key="item.ratio"
-                :label="item.ratio"
-                :value="item.ratio"
-              />
-            </el-select>
-            <el-select
-              :model-value="activeResolutionTier"
-              size="small"
-              class="generation-param-bar__tier"
-              :disabled="generationRunning || !selectedWorkflowSupportsSize"
-              :placeholder="t('imageGeneration.paramBar.resolutionTier')"
-              :aria-label="t('imageGeneration.paramBar.resolutionTier')"
-              @change="handleResolutionTierChange"
-            >
-              <el-option
-                v-for="tier in resolutionTierOptions"
-                :key="tier.key"
-                :label="t(`imageGeneration.paramBar.resolutionTiers.${tier.key}`)"
-                :value="tier.key"
-              />
-            </el-select>
-          </span>
-          <span
-            v-if="selectedWorkflowSupportsSize && currentMegapixels && (!activeResolutionTier || !sizeWithinPixelBudget)"
-            class="generation-param-bar__mp tabular"
-            :class="{ 'is-exceeded': !sizeWithinPixelBudget }"
-            :title="
-              !sizeWithinPixelBudget
-                ? t('imageGeneration.paramBar.pixelBudgetExceeded')
-                : undefined
-            "
-          >
-            {{ currentMegapixels }}
-          </span>
-        </div>
-
-        <div class="generation-param-bar__scope">
-          <span v-if="canGenerate || selectedPageIds.length > 0" class="count-pill tabular">
-            {{
-              t(
-                'imageGeneration.paramBar.scopeSummary',
-                {
-                  pages: targetPages.length,
-                  candidates: normalizedCandidatesPerPage,
-                  total: targetPages.length * normalizedCandidatesPerPage,
-                },
-                targetPages.length * normalizedCandidatesPerPage,
-              )
-            }}
-          </span>
-          <span v-else class="generation-param-bar__hint">
-            {{ t('imageGeneration.paramBar.selectPagesHint') }}
-          </span>
-          <el-button
-            v-if="selectedPageIds.length > 0"
-            link
-            size="small"
-            type="primary"
-            :disabled="generationRunning"
-            @click="selectedPageIds = []"
-          >
-            {{ t('imageGeneration.actions.clearSelection') }}
-          </el-button>
-        </div>
-
-        <div class="generation-param-bar__right">
-          <el-button
-            v-if="selectedWorkflowSupportsNegative"
-            size="small"
-            plain
-            :type="
-              negativePromptFormatMismatch
-                ? 'warning'
-                : negativePromptEdited
-                  ? 'primary'
-                  : undefined
-            "
-            :aria-expanded="negativePanelExpanded"
-            aria-controls="generation-negative-panel"
-            @click="negativePanelExpanded = !negativePanelExpanded"
-          >
-            <span>{{ t('negativePresets.runNegativeButton') }}</span>
-            <span
-              class="negative-status-pill"
-              :class="`negative-status-pill--${negativePromptStatus}`"
-            >
-              {{ negativePromptStatusLabel }}
-            </span>
-          </el-button>
-          <el-button size="small" :icon="Setting" @click="openAdvancedDrawer('params')">
-            {{ t('imageGeneration.actions.advancedParams') }}
-          </el-button>
-        </div>
-      </section>
-
-      <section
-        v-if="
-          selectedWorkflowSupportsNegative &&
-          negativePanelExpanded &&
-          workflows.length > 0 &&
-          selectedTaskId !== null &&
-          !targetUnavailable
-        "
-        id="generation-negative-panel"
-        class="sheet generation-negative-bar"
-        :aria-label="t('negativePresets.runNegativeLabel')"
-      >
-        <div
-          v-if="negativePromptFormatMismatch && negativePromptEditedFormat && selectedWorkflow"
-          class="generation-negative-bar__mismatch"
-          role="alert"
+        <section
+          v-if="workflows.length > 0 && selectedTaskId !== null && !targetUnavailable"
+          class="sheet generation-param-bar"
+          :aria-label="t('imageGeneration.generation.title')"
         >
-          <span>
-            {{
-              t('imageGeneration.negativePrompt.formatMismatchWarning', {
-                editedFormat: promptTypeLabel(negativePromptEditedFormat),
-                currentFormat: promptTypeLabel(selectedWorkflow.prompt_type),
-              })
-            }}
-          </span>
-          <el-button
-            size="small"
-            type="warning"
-            plain
-            :disabled="generationRunning"
-            @click="resetNegativePromptToPreset"
-          >
-            {{ t('imageGeneration.negativePrompt.resetForNewFormat') }}
-          </el-button>
-        </div>
-        <div class="generation-negative-bar__header">
-          <div class="generation-negative-bar__title">
-            <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
+          <div class="generation-param-bar__item generation-param-bar__item--tool">
             <el-select
-              v-if="negativePresets.length > 0"
-              v-model="selectedNegativePresetId"
+              v-model="selectedWorkflowId"
               size="small"
-              clearable
-              :value-on-clear="null"
-              :disabled="generationRunning"
-              :placeholder="t('negativePresets.selectPresetPlaceholder')"
-              :aria-label="t('imageGeneration.negativePrompt.presetSelectAria')"
-              class="generation-negative-bar__preset"
-              @change="handleNegativePresetChange"
+              filterable
+              :placeholder="t('imageGeneration.generation.workflow')"
+              :aria-label="t('imageGeneration.generation.workflow')"
             >
               <el-option
-                v-for="preset in negativePresets"
-                :key="preset.id"
-                :value="preset.id"
-                :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
-              />
+                v-for="workflow in workflows"
+                :key="workflow.id"
+                :label="workflowOptionLabel(workflow)"
+                :value="workflow.id"
+              >
+                <div class="generation-tool-option">
+                  <span class="generation-tool-option__name">{{ workflow.name }}</span>
+                  <el-tag size="small" effect="plain" class="generation-tool-option__tag">
+                    {{ promptTypeLabel(workflow.prompt_type) }}
+                  </el-tag>
+                </div>
+              </el-option>
             </el-select>
           </div>
-          <div class="generation-negative-bar__actions">
+
+          <div class="generation-param-bar__item">
+            <span class="generation-param-bar__label">
+              {{ t('imageGeneration.generation.candidates') }}
+            </span>
+            <el-input-number
+              v-model="generationForm.candidates_per_page"
+              size="small"
+              class="generation-param-bar__num tabular"
+              :min="1"
+              :max="4"
+              :value-on-clear="1"
+              :disabled="generationRunning"
+              :aria-label="t('imageGeneration.generation.candidates')"
+            />
+          </div>
+
+          <div class="generation-param-bar__item generation-param-bar__dims">
+            <span class="generation-param-bar__label">
+              {{ t('imageGeneration.paramBar.dimensions') }}
+            </span>
+            <el-input-number
+              v-model="generationForm.width"
+              size="small"
+              class="generation-param-bar__dim tabular"
+              :min="MIN_RENDER_DIMENSION"
+              :max="MAX_RENDER_DIMENSION"
+              :step="RENDER_DIMENSION_STEP"
+              :value-on-clear="1024"
+              step-strictly
+              :controls="false"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :aria-label="t('imageGeneration.paramBar.widthLabel')"
+            />
+            <span class="generation-param-bar__times" aria-hidden="true">×</span>
+            <el-input-number
+              v-model="generationForm.height"
+              size="small"
+              class="generation-param-bar__dim tabular"
+              :min="MIN_RENDER_DIMENSION"
+              :max="MAX_RENDER_DIMENSION"
+              :step="RENDER_DIMENSION_STEP"
+              :value-on-clear="1536"
+              step-strictly
+              :controls="false"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :aria-label="t('imageGeneration.paramBar.heightLabel')"
+            />
             <el-button
-              v-if="negativePromptEdited && selectedNegativePresetId !== null"
+              size="small"
+              plain
+              class="generation-param-bar__swap"
+              :icon="Switch"
+              :disabled="generationRunning || !selectedWorkflowSupportsSize"
+              :title="t('imageGeneration.paramBar.swapDimensions')"
+              :aria-label="t('imageGeneration.paramBar.swapDimensions')"
+              @click="swapDimensions"
+            />
+            <span class="generation-param-bar__presets">
+              <el-select
+                :model-value="activeAspectRatio"
+                size="small"
+                class="generation-param-bar__ratio"
+                :disabled="generationRunning || !selectedWorkflowSupportsSize"
+                :placeholder="t('imageGeneration.paramBar.aspectPresets')"
+                :aria-label="t('imageGeneration.paramBar.aspectPresets')"
+                @change="handleAspectRatioChange"
+              >
+                <el-option
+                  v-for="item in aspectRatioOptions"
+                  :key="item.ratio"
+                  :label="item.ratio"
+                  :value="item.ratio"
+                />
+              </el-select>
+              <el-select
+                :model-value="activeResolutionTier"
+                size="small"
+                class="generation-param-bar__tier"
+                :disabled="generationRunning || !selectedWorkflowSupportsSize"
+                :placeholder="t('imageGeneration.paramBar.resolutionTier')"
+                :aria-label="t('imageGeneration.paramBar.resolutionTier')"
+                @change="handleResolutionTierChange"
+              >
+                <el-option
+                  v-for="tier in resolutionTierOptions"
+                  :key="tier.key"
+                  :label="t(`imageGeneration.paramBar.resolutionTiers.${tier.key}`)"
+                  :value="tier.key"
+                />
+              </el-select>
+            </span>
+            <span
+              v-if="
+                selectedWorkflowSupportsSize &&
+                currentMegapixels &&
+                (!activeResolutionTier || !sizeWithinPixelBudget)
+              "
+              class="generation-param-bar__mp tabular"
+              :class="{ 'is-exceeded': !sizeWithinPixelBudget }"
+              :title="
+                !sizeWithinPixelBudget
+                  ? t('imageGeneration.paramBar.pixelBudgetExceeded')
+                  : undefined
+              "
+            >
+              {{ currentMegapixels }}
+            </span>
+          </div>
+
+          <div class="generation-param-bar__scope">
+            <span v-if="canGenerate || selectedPageIds.length > 0" class="count-pill tabular">
+              {{
+                t(
+                  'imageGeneration.paramBar.scopeSummary',
+                  {
+                    pages: targetPages.length,
+                    candidates: normalizedCandidatesPerPage,
+                    total: targetPages.length * normalizedCandidatesPerPage,
+                  },
+                  targetPages.length * normalizedCandidatesPerPage,
+                )
+              }}
+            </span>
+            <span v-else class="generation-param-bar__hint">
+              {{ t('imageGeneration.paramBar.selectPagesHint') }}
+            </span>
+            <el-button
+              v-if="selectedPageIds.length > 0"
               link
               size="small"
               type="primary"
               :disabled="generationRunning"
+              @click="selectedPageIds = []"
+            >
+              {{ t('imageGeneration.actions.clearSelection') }}
+            </el-button>
+          </div>
+
+          <div class="generation-param-bar__right">
+            <el-button
+              v-if="selectedWorkflowSupportsNegative"
+              size="small"
+              plain
+              :type="
+                negativePromptFormatMismatch
+                  ? 'warning'
+                  : negativePromptEdited
+                    ? 'primary'
+                    : undefined
+              "
+              :aria-expanded="negativePanelExpanded"
+              aria-controls="generation-negative-panel"
+              @click="negativePanelExpanded = !negativePanelExpanded"
+            >
+              <span>{{ t('negativePresets.runNegativeButton') }}</span>
+              <span
+                class="negative-status-pill"
+                :class="`negative-status-pill--${negativePromptStatus}`"
+              >
+                {{ negativePromptStatusLabel }}
+              </span>
+            </el-button>
+            <el-button size="small" :icon="Setting" @click="openAdvancedDrawer('params')">
+              {{ t('imageGeneration.actions.advancedParams') }}
+            </el-button>
+          </div>
+        </section>
+
+        <section
+          v-if="
+            selectedWorkflowSupportsNegative &&
+            negativePanelExpanded &&
+            workflows.length > 0 &&
+            selectedTaskId !== null &&
+            !targetUnavailable
+          "
+          id="generation-negative-panel"
+          class="sheet generation-negative-bar"
+          :aria-label="t('negativePresets.runNegativeLabel')"
+        >
+          <div
+            v-if="negativePromptFormatMismatch && negativePromptEditedFormat && selectedWorkflow"
+            class="generation-negative-bar__mismatch"
+            role="alert"
+          >
+            <span>
+              {{
+                t('imageGeneration.negativePrompt.formatMismatchWarning', {
+                  editedFormat: promptTypeLabel(negativePromptEditedFormat),
+                  currentFormat: promptTypeLabel(selectedWorkflow.prompt_type),
+                })
+              }}
+            </span>
+            <el-button
+              size="small"
+              type="warning"
+              plain
+              :disabled="generationRunning"
               @click="resetNegativePromptToPreset"
             >
-              {{ t('negativePresets.resetToPreset') }}
+              {{ t('imageGeneration.negativePrompt.resetForNewFormat') }}
             </el-button>
-            <RouterLink
-              :to="settingsNegativePresetsLocation"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="generation-negative-bar__link"
-            >
-              {{ t('negativePresets.manageLink') }}
-            </RouterLink>
           </div>
-        </div>
-        <el-input
-          v-model="negativePromptText"
-          type="textarea"
-          :rows="2"
-          :disabled="generationRunning"
-          :placeholder="t('negativePresets.runNegativePlaceholder')"
-          :aria-label="t('imageGeneration.negativePrompt.inputAria')"
-          @input="handleNegativePromptInput"
-        />
-        <p class="generation-negative-bar__hint">{{ t('negativePresets.runNegativeHint') }}</p>
-      </section>
-
+          <div class="generation-negative-bar__header">
+            <div class="generation-negative-bar__title">
+              <strong>{{ t('negativePresets.runNegativeLabel') }}</strong>
+              <el-select
+                v-if="negativePresets.length > 0"
+                v-model="selectedNegativePresetId"
+                size="small"
+                clearable
+                :value-on-clear="null"
+                :disabled="generationRunning"
+                :placeholder="t('negativePresets.selectPresetPlaceholder')"
+                :aria-label="t('imageGeneration.negativePrompt.presetSelectAria')"
+                class="generation-negative-bar__preset"
+                @change="handleNegativePresetChange"
+              >
+                <el-option
+                  v-for="preset in negativePresets"
+                  :key="preset.id"
+                  :value="preset.id"
+                  :label="
+                    preset.is_default
+                      ? `${preset.name} (${t('negativePresets.defaultBadge')})`
+                      : preset.name
+                  "
+                />
+              </el-select>
+            </div>
+            <div class="generation-negative-bar__actions">
+              <el-button
+                v-if="negativePromptEdited && selectedNegativePresetId !== null"
+                link
+                size="small"
+                type="primary"
+                :disabled="generationRunning"
+                @click="resetNegativePromptToPreset"
+              >
+                {{ t('negativePresets.resetToPreset') }}
+              </el-button>
+              <RouterLink
+                :to="settingsNegativePresetsLocation"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="generation-negative-bar__link"
+              >
+                {{ t('negativePresets.manageLink') }}
+              </RouterLink>
+            </div>
+          </div>
+          <el-input
+            v-model="negativePromptText"
+            type="textarea"
+            :rows="2"
+            :disabled="generationRunning"
+            :placeholder="t('negativePresets.runNegativePlaceholder')"
+            :aria-label="t('imageGeneration.negativePrompt.inputAria')"
+            @input="handleNegativePromptInput"
+          />
+          <p class="generation-negative-bar__hint">{{ t('negativePresets.runNegativeHint') }}</p>
+        </section>
+      </div>
       <el-alert
         v-if="generationActionError && !targetUnavailable"
         type="error"
@@ -2920,7 +3231,11 @@ onBeforeUnmount(() => {
           <p class="generation-preflight-alert__message">
             {{ generationActionError.message }}
             <span v-if="generationActionError.activeJobId !== null" class="tabular">
-              ({{ t('imageGeneration.preflight.activeJobNote', { id: generationActionError.activeJobId }) }})
+              ({{
+                t('imageGeneration.preflight.activeJobNote', {
+                  id: generationActionError.activeJobId,
+                })
+              }})
             </span>
           </p>
           <div class="generation-preflight-alert__links">
@@ -2963,11 +3278,7 @@ onBeforeUnmount(() => {
         :title="promptFormatMismatchDiagnostic"
         class="generation-mismatch-alert"
       >
-        <RouterLink
-          v-if="selectedWorkflow"
-          :to="imageSpecsLocation"
-          class="generation-inline-link"
-        >
+        <RouterLink v-if="selectedWorkflow" :to="imageSpecsLocation" class="generation-inline-link">
           {{
             t('imageGeneration.generation.prepareRequiredFormat', {
               type: promptTypeLabel(selectedWorkflow.prompt_type),
@@ -3009,54 +3320,243 @@ onBeforeUnmount(() => {
         </template>
       </JobInlineBanner>
 
+      <!-- 第 2 层：视图切签 + 筛选与批量勾选 + 逐张挑图合并为单行工具栏 -->
       <div
         v-if="selectedTaskId !== null && !targetUnavailable"
-        class="generation-view-tabs sheet"
-        role="tablist"
-        :aria-label="t('imageGeneration.tabs.switchLabel')"
-        @keydown="handleViewTabKeydown"
+        class="generation-unified-bar sheet"
       >
-        <button
-          id="gen-view-tab-results"
-          ref="resultsTabRef"
-          type="button"
-          role="tab"
-          class="generation-view-tabs__btn"
-          :class="{ 'is-active': activeGenerationTab === 'results' }"
-          :aria-selected="activeGenerationTab === 'results'"
-          :tabindex="activeGenerationTab === 'results' ? 0 : -1"
-          aria-controls="gen-view-panel-results"
-          @click="activeGenerationTab = 'results'"
+        <div
+          class="generation-view-tabs__group"
+          role="tablist"
+          :aria-label="t('imageGeneration.tabs.switchLabel')"
+          @keydown="handleViewTabKeydown"
         >
-          <span>{{ t('imageGeneration.tabs.results') }}</span>
-          <span v-if="generatedPageCount > 0" class="count-pill tabular">
-            {{ generatedPageCount }}
-          </span>
-        </button>
-        <button
-          id="gen-view-tab-consistency"
-          ref="consistencyTabRef"
-          type="button"
-          role="tab"
-          class="generation-view-tabs__btn"
-          :class="{ 'is-active': activeGenerationTab === 'consistency' }"
-          :aria-selected="activeGenerationTab === 'consistency'"
-          :tabindex="activeGenerationTab === 'consistency' ? 0 : -1"
-          aria-controls="gen-view-panel-consistency"
-          @click="activeGenerationTab = 'consistency'"
+          <button
+            id="gen-view-tab-results"
+            ref="resultsTabRef"
+            type="button"
+            role="tab"
+            class="generation-view-tabs__btn"
+            :class="{ 'is-active': activeGenerationTab === 'results' }"
+            :aria-selected="activeGenerationTab === 'results'"
+            :tabindex="activeGenerationTab === 'results' ? 0 : -1"
+            aria-controls="gen-view-panel-results"
+            @click="activeGenerationTab = 'results'"
+          >
+            <span>{{ t('imageGeneration.tabs.results') }}</span>
+            <span v-if="pages.length > 0" class="count-pill tabular">
+              {{ selectedImagePageCount }}/{{ pages.length }}
+            </span>
+          </button>
+          <button
+            id="gen-view-tab-consistency"
+            ref="consistencyTabRef"
+            type="button"
+            role="tab"
+            class="generation-view-tabs__btn"
+            :class="{ 'is-active': activeGenerationTab === 'consistency' }"
+            :aria-selected="activeGenerationTab === 'consistency'"
+            :tabindex="activeGenerationTab === 'consistency' ? 0 : -1"
+            aria-controls="gen-view-panel-consistency"
+            @click="activeGenerationTab = 'consistency'"
+          >
+            <span>{{ t('imageGeneration.tabs.consistency') }}</span>
+            <JobStatusBadge
+              v-if="consistencyTask"
+              :status="consistencyJobUiStatus(consistencyTask.status)"
+              :label="t(`imageGeneration.consistency.statuses.${consistencyTask.status}`)"
+              size="sm"
+            />
+          </button>
+        </div>
+
+        <div
+          v-if="activeGenerationTab === 'results'"
+          class="generation-unified-bar__filters"
         >
-          <span>{{ t('imageGeneration.tabs.consistency') }}</span>
-          <JobStatusBadge
-            v-if="consistencyTask"
-            :status="consistencyJobUiStatus(consistencyTask.status)"
-            :label="t(`imageGeneration.consistency.statuses.${consistencyTask.status}`)"
-            size="sm"
+          <el-input
+            v-model="pageSearch"
+            size="small"
+            clearable
+            class="generation-filter-search"
+            :prefix-icon="Search"
+            :placeholder="t('imageGeneration.pages.search')"
+            :aria-label="t('imageGeneration.pages.search')"
           />
-        </button>
+          <el-select
+            v-model="pageStatusFilter"
+            size="small"
+            class="generation-filter-status"
+            :aria-label="t('imageGeneration.pages.filter')"
+          >
+            <el-option :label="t('imageGeneration.pages.filters.all')" value="all" />
+            <el-option :label="t('imageGeneration.pages.filters.needsReview')" value="needsReview" />
+            <el-option :label="t('imageGeneration.pages.filters.pendingPick')" value="pendingPick" />
+            <el-option :label="t('imageGeneration.pages.filters.undrawn')" value="undrawn" />
+            <el-option :label="t('imageGeneration.pages.filters.selected')" value="selected" />
+            <el-option :label="t('imageGeneration.pages.filters.missing')" value="missing" />
+          </el-select>
+
+          <el-popover
+            v-model:visible="batchSelectPopoverVisible"
+            trigger="click"
+            placement="bottom-start"
+            :width="310"
+          >
+            <template #reference>
+              <el-button
+                size="small"
+                :disabled="generationRunning || loadingPages || !pages.length"
+              >
+                <span>
+                  {{
+                    selectedPageIds.length > 0
+                      ? t('imageGeneration.actions.batchSelectCount', {
+                          count: selectedPageIds.length,
+                        })
+                      : t('imageGeneration.actions.batchSelect')
+                  }}
+                </span>
+                <el-icon class="workspace-down" aria-hidden="true"><ArrowDown /></el-icon>
+              </el-button>
+            </template>
+            <div class="batch-select-popover">
+              <div class="batch-select-popover__quick">
+                <el-button
+                  size="small"
+                  plain
+                  :disabled="generationRunning || !filteredPages.length"
+                  @click="
+                    () => {
+                      selectedPageIds = [
+                        ...new Set([...selectedPageIds, ...filteredPages.map((page) => page.page_id)]),
+                      ]
+                      batchSelectPopoverVisible = false
+                    }
+                  "
+                >
+                  {{ t('imageGeneration.actions.selectFiltered') }}
+                </el-button>
+                <el-button
+                  v-if="selectedPageIds.length > 0"
+                  size="small"
+                  text
+                  type="danger"
+                  :disabled="generationRunning"
+                  @click="
+                    () => {
+                      selectedPageIds = []
+                      batchSelectPopoverVisible = false
+                    }
+                  "
+                >
+                  {{ t('imageGeneration.actions.clearSelection') }}
+                </el-button>
+              </div>
+              <form class="page-range-popover" @submit.prevent="applyPageRangeSelection">
+                <span class="batch-select-popover__label">{{ t('imageGeneration.pageRange.label') }}</span>
+                <div class="page-range-popover__inputs">
+                  <el-input-number
+                    v-model="pageRangeStart"
+                    size="small"
+                    class="tabular"
+                    :min="1"
+                    :max="maxPageNumber || 1"
+                    :step="1"
+                    step-strictly
+                    :controls="false"
+                    :disabled="generationRunning || loadingPages || !pages.length"
+                    :placeholder="t('imageGeneration.pageRange.start')"
+                    :aria-label="t('imageGeneration.pageRange.start')"
+                  />
+                  <span class="page-range-popover__sep">{{ t('imageGeneration.pageRange.to') }}</span>
+                  <el-input-number
+                    v-model="pageRangeEnd"
+                    size="small"
+                    class="tabular"
+                    :min="1"
+                    :max="maxPageNumber || 1"
+                    :step="1"
+                    step-strictly
+                    :controls="false"
+                    :disabled="generationRunning || loadingPages || !pages.length"
+                    :placeholder="t('imageGeneration.pageRange.end')"
+                    :aria-label="t('imageGeneration.pageRange.end')"
+                  />
+                  <el-button
+                    size="small"
+                    type="primary"
+                    native-type="submit"
+                    :disabled="!canSelectPageRange"
+                  >
+                    {{ t('imageGeneration.pageRange.select') }}
+                  </el-button>
+                </div>
+                <p class="page-range-popover__hint">{{ t('imageGeneration.pageRange.hint') }}</p>
+                <p
+                  v-if="pageRangeStart !== null && pageRangeEnd !== null && !pageRangeValid"
+                  class="page-range-error tabular"
+                  role="alert"
+                  aria-live="polite"
+                >
+                  {{ t('imageGeneration.pageRange.invalid', { max: maxPageNumber }) }}
+                </p>
+              </form>
+            </div>
+          </el-popover>
+        </div>
+
+        <div
+          v-if="activeGenerationTab === 'results'"
+          class="generation-unified-bar__right"
+        >
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :icon="Select"
+            :disabled="!canOpenQuickPicker"
+            @click="openQuickPicker"
+          >
+            {{ t('imageGeneration.quick.title') }}
+          </el-button>
+        </div>
+      </div>
+
+      <!-- 选图后的临时撤销轻提示条 -->
+      <div
+        v-if="lastChoice && activeGenerationTab === 'results' && selectedTaskId !== null && !targetUnavailable"
+        class="undo-choice-strip"
+        role="status"
+        aria-live="polite"
+      >
+        <span>
+          {{ t('imageGeneration.messages.selectedPageUndoHint', { page: lastChoice.pageNo }) }}
+        </span>
+        <div class="undo-choice-strip__actions">
+          <el-button
+            size="small"
+            link
+            type="primary"
+            :disabled="selectingImageId !== null"
+            @click="undoSelection"
+          >
+            {{ t('workbench.undo') }}
+          </el-button>
+          <el-button
+            size="small"
+            link
+            :icon="Close"
+            :aria-label="t('common.close')"
+            @click="lastChoice = null"
+          />
+        </div>
       </div>
 
       <section
-        v-if="activeGenerationTab === 'consistency' && selectedTaskId !== null && !targetUnavailable"
+        v-if="
+          activeGenerationTab === 'consistency' && selectedTaskId !== null && !targetUnavailable
+        "
         id="gen-view-panel-consistency"
         role="tabpanel"
         aria-labelledby="gen-view-tab-consistency"
@@ -3087,41 +3587,126 @@ onBeforeUnmount(() => {
           :description="t('imageGeneration.consistency.noBatch')"
         />
         <div v-else v-loading="consistencyLoading" class="consistency-content">
-          <div class="consistency-meta">
-            <el-tag effect="plain" class="tabular">{{ batchLabel(selectedBatch) }}</el-tag>
-            <el-tag
-              :type="consistencyReadiness?.runtime?.ready ? 'success' : 'danger'"
-              effect="plain"
+          <div class="editor-row">
+            <el-radio-group
+              v-model="evaluateBook"
+              :disabled="consistencyRunning || consistencySubmitting || adoptingTrackId !== null"
+              @change="changeBookSource"
             >
-              {{
-                consistencyReadiness?.runtime?.ready
-                  ? t('imageGeneration.consistency.runtimeReady', {
-                      device: consistencyReadiness.runtime.cuda_device,
-                    })
-                  : t('imageGeneration.consistency.runtimeNotReady')
-              }}
-            </el-tag>
-            <el-tag v-if="consistencyReadiness?.reference_baseline" type="success" effect="plain">
-              {{
-                t(
-                  'imageGeneration.consistency.referenceBaseline',
-                  { count: consistencyReadiness.reference_baseline.reference_count },
-                  consistencyReadiness.reference_baseline.reference_count,
-                )
-              }}
-            </el-tag>
-            <span class="muted tabular">
-              {{ t('imageGeneration.consistency.sourceHash') }}
-              {{ shortHash(consistencyReadiness?.source_hash ?? null) }}
-            </span>
+              <el-radio-button :value="false">{{ t('workbench.currentBatch') }}</el-radio-button>
+              <el-radio-button :value="true">{{ t('workbench.acrossBatches') }}</el-radio-button>
+            </el-radio-group>
+            <el-checkbox
+              v-if="evaluateBook"
+              v-model="includePreviews"
+              :disabled="consistencyRunning || consistencySubmitting || adoptingTrackId !== null"
+              @change="changeBookSource"
+            >
+              {{ t('workbench.previewGaps') }}
+            </el-checkbox>
           </div>
+          <template v-if="evaluateBook">
+            <span>{{ t('workbench.bookNote') }}</span>
+            <span v-if="missingForBook.length" class="diff-removed">{{
+              t('workbench.noBook', { numbers: missingForBook.join('、') })
+            }}</span>
+            <details v-if="bookSources.length" class="book-sources">
+              <summary>
+                {{ t('workbench.bookSources', { n: bookSources.length, k: previewPages.length }) }}
+              </summary>
+              <div>
+                <figure v-for="row in bookSources" :key="row.page_id">
+                  <img v-if="row.url" :src="row.url" loading="lazy" :alt="String(row.page_no)" />
+                  <figcaption>
+                    {{
+                      row.batch_task_id
+                        ? t('workbench.fromBatch', { n: row.page_no, id: row.batch_task_id })
+                        : t('workbench.redrawnSource', { n: row.page_no })
+                    }}
+                    <strong v-if="row.temporary">{{ t('workbench.previewFill') }}</strong>
+                  </figcaption>
+                </figure>
+              </div>
+            </details>
+          </template>
+          <details
+            class="book-evaluation-details"
+            :open="!consistencyReadiness?.runtime?.ready || consistencyRunning"
+          >
+            <summary>{{ t('workbench.evalDetails') }}</summary>
+            <div class="consistency-meta">
+              <el-tag v-if="!evaluateBook" effect="plain" class="tabular">{{
+                batchLabel(selectedBatch)
+              }}</el-tag>
+              <el-tag
+                :type="consistencyReadiness?.runtime?.ready ? 'success' : 'danger'"
+                effect="plain"
+              >
+                {{
+                  consistencyReadiness?.runtime?.ready
+                    ? t('imageGeneration.consistency.runtimeReady', {
+                        device: consistencyReadiness.runtime.cuda_device,
+                      })
+                    : t('imageGeneration.consistency.runtimeNotReady')
+                }}
+              </el-tag>
+              <el-tag v-if="consistencyReadiness?.reference_baseline" type="success" effect="plain">
+                {{
+                  t(
+                    'imageGeneration.consistency.referenceBaseline',
+                    { count: consistencyReadiness.reference_baseline.reference_count },
+                    consistencyReadiness.reference_baseline.reference_count,
+                  )
+                }}
+              </el-tag>
+              <span class="muted tabular">
+                {{ t('imageGeneration.consistency.sourceHash') }}
+                {{ shortHash(consistencyReadiness?.source_hash ?? null) }}
+              </span>
+            </div>
 
+            <div v-if="consistencyTask" class="consistency-task-meta tabular">
+              <JobStatusBadge
+                :status="consistencyJobUiStatus(consistencyTask.status)"
+                :label="t(`imageGeneration.consistency.statuses.${consistencyTask.status}`)"
+                size="sm"
+              />
+              <span>{{ t('imageGeneration.consistency.taskId', { id: consistencyTask.id }) }}</span>
+              <span>{{ consistencyTask.metric_version }}</span>
+              <span>
+                {{ t('imageGeneration.consistency.phase') }} ·
+                {{ consistencyTask.progress.phase ?? '-' }}
+              </span>
+            </div>
+          </details>
           <el-alert
-            v-for="issue in consistencyReadiness?.errors ?? []"
+            v-if="
+              consistencyTask?.status === 'succeeded' &&
+              !consistencyResultCurrent &&
+              !consistencyLoading &&
+              !consistencyTask.tracks.some((track) => track.adopted_at)
+            "
+            type="warning"
+            :closable="false"
+            :title="t('workbench.evalOlder')"
+          />
+          <el-alert
+            v-for="issue in (consistencyReadiness?.errors ?? []).filter(
+              (item) =>
+                !(
+                  evaluateBook &&
+                  missingForBook.length &&
+                  item.code === 'consistency.no_complete_track'
+                ),
+            )"
             :key="`error-${issue.code}-${JSON.stringify(issue.details ?? {})}`"
             type="error"
             :closable="false"
-            :title="consistencyIssueText(issue)"
+            :title="
+              evaluateBook && issue.code === 'consistency.no_complete_track'
+                ? t('workbench.bookIncomplete')
+                : consistencyIssueText(issue)
+            "
           />
           <el-alert
             v-for="issue in consistencyReadiness?.warnings ?? []"
@@ -3151,7 +3736,7 @@ onBeforeUnmount(() => {
             </el-tag>
           </div>
 
-          <div class="consistency-actions">
+          <div v-if="!consistencyResultCurrent" class="consistency-actions">
             <el-button
               type="primary"
               :loading="consistencySubmitting || consistencyRunning"
@@ -3199,20 +3784,6 @@ onBeforeUnmount(() => {
             @pause="suspendConsistencyEvaluation"
           />
 
-          <div v-if="consistencyTask" class="consistency-task-meta tabular">
-            <JobStatusBadge
-              :status="consistencyJobUiStatus(consistencyTask.status)"
-              :label="t(`imageGeneration.consistency.statuses.${consistencyTask.status}`)"
-              size="sm"
-            />
-            <span>{{ t('imageGeneration.consistency.taskId', { id: consistencyTask.id }) }}</span>
-            <span>{{ consistencyTask.metric_version }}</span>
-            <span>
-              {{ t('imageGeneration.consistency.phase') }} ·
-              {{ consistencyTask.progress.phase ?? '-' }}
-            </span>
-          </div>
-
           <div v-if="(consistencyTask?.tracks.length ?? 0) > 0" class="consistency-tracks">
             <article
               v-for="track in consistencyTask?.tracks ?? []"
@@ -3221,7 +3792,10 @@ onBeforeUnmount(() => {
             >
               <header class="consistency-track__header">
                 <div class="consistency-track__title">
-                  <strong class="tabular">
+                  <strong v-if="consistencyTask?.whole_book">{{
+                    t('workbench.acrossBatches')
+                  }}</strong>
+                  <strong v-else class="tabular">
                     {{ t('imageGeneration.consistency.candidate') }} #{{ track.candidate_index }}
                   </strong>
                   <el-tag :type="consistencyStatusType(track.status)" size="small">
@@ -3235,12 +3809,17 @@ onBeforeUnmount(() => {
                 <el-tag v-if="track.adopted_at" type="success" size="small">
                   {{ t('imageGeneration.consistency.adopted') }}
                 </el-tag>
+                <span
+                  v-else-if="evaluateBook && consistencyResultCurrent && !previewPages.length"
+                  >{{ t('workbench.bookAlreadyFinal') }}</span
+                >
                 <el-button
                   v-else
                   plain
                   type="success"
                   :loading="adoptingTrackId === track.id"
                   :disabled="
+                    !consistencyResultCurrent ||
                     adoptingTrackId !== null ||
                     adoptConfirming ||
                     !['passed', 'failed'].includes(track.status) ||
@@ -3252,9 +3831,7 @@ onBeforeUnmount(() => {
                 </el-button>
               </header>
               <p v-if="track.error_code || track.error_message" class="track-error">
-                {{
-                  consistencyIssueText({ code: track.error_code, message: track.error_message })
-                }}
+                {{ consistencyIssueText({ code: track.error_code, message: track.error_message }) }}
               </p>
               <div class="consistency-metrics">
                 <div
@@ -3289,140 +3866,12 @@ onBeforeUnmount(() => {
         aria-labelledby="gen-view-tab-results"
         class="sheet result-panel"
       >
-        <div class="result-toolbar workspace-toolbar">
-          <el-input
-            v-model="pageSearch"
-            size="small"
-            clearable
-            :prefix-icon="Search"
-            :placeholder="t('imageGeneration.pages.search')"
-            :aria-label="t('imageGeneration.pages.search')"
-          />
-          <el-select
-            v-model="pageStatusFilter"
-            size="small"
-            :aria-label="t('imageGeneration.pages.filter')"
-          >
-            <el-option :label="t('imageGeneration.pages.filters.all')" value="all" />
-            <el-option :label="t('imageGeneration.pages.filters.ready')" value="ready" />
-            <el-option :label="t('imageGeneration.pages.filters.missing')" value="missing" />
-            <el-option :label="t('imageGeneration.pages.filters.generated')" value="generated" />
-            <el-option :label="t('imageGeneration.pages.filters.selected')" value="selected" />
-          </el-select>
-          <el-button
-            size="small"
-            :disabled="generationRunning || !filteredPages.length"
-            @click="
-              selectedPageIds = [
-                ...new Set([...selectedPageIds, ...filteredPages.map((page) => page.page_id)]),
-              ]
-            "
-          >
-            {{ t('imageGeneration.actions.selectFiltered') }}
-          </el-button>
-
-          <el-popover
-            v-model:visible="pageRangePopoverVisible"
-            trigger="click"
-            placement="bottom-start"
-            :width="300"
-          >
-            <template #reference>
-              <el-button
-                size="small"
-                :disabled="generationRunning || loadingPages || !pages.length"
-              >
-                {{ t('imageGeneration.pageRange.label') }}
-              </el-button>
-            </template>
-            <form class="page-range-popover" @submit.prevent="applyPageRangeSelection">
-              <div class="page-range-popover__inputs">
-                <el-input-number
-                  v-model="pageRangeStart"
-                  size="small"
-                  class="tabular"
-                  :min="1"
-                  :max="maxPageNumber || 1"
-                  :step="1"
-                  step-strictly
-                  :controls="false"
-                  :disabled="generationRunning || loadingPages || !pages.length"
-                  :placeholder="t('imageGeneration.pageRange.start')"
-                  :aria-label="t('imageGeneration.pageRange.start')"
-                />
-                <span class="page-range-popover__sep">{{ t('imageGeneration.pageRange.to') }}</span>
-                <el-input-number
-                  v-model="pageRangeEnd"
-                  size="small"
-                  class="tabular"
-                  :min="1"
-                  :max="maxPageNumber || 1"
-                  :step="1"
-                  step-strictly
-                  :controls="false"
-                  :disabled="generationRunning || loadingPages || !pages.length"
-                  :placeholder="t('imageGeneration.pageRange.end')"
-                  :aria-label="t('imageGeneration.pageRange.end')"
-                />
-                <el-button
-                  size="small"
-                  type="primary"
-                  native-type="submit"
-                  :disabled="!canSelectPageRange"
-                >
-                  {{ t('imageGeneration.pageRange.select') }}
-                </el-button>
-              </div>
-              <p class="page-range-popover__hint">{{ t('imageGeneration.pageRange.hint') }}</p>
-              <p
-                v-if="pageRangeStart !== null && pageRangeEnd !== null && !pageRangeValid"
-                class="page-range-error tabular"
-                role="alert"
-                aria-live="polite"
-              >
-                {{ t('imageGeneration.pageRange.invalid', { max: maxPageNumber }) }}
-              </p>
-            </form>
-          </el-popover>
-
-          <el-button
-            v-if="selectedPageIds.length"
-            size="small"
-            :disabled="generationRunning"
-            @click="selectedPageIds = []"
-          >
-            {{ t('imageGeneration.actions.clearSelection') }}
-          </el-button>
-          <el-button
-            v-if="selectedPageIds.length"
-            size="small"
-            type="primary"
-            plain
-            :disabled="!canGenerate"
-            @click="generateBatch"
-          >
-            {{
-              t(
-                'imageGeneration.actions.generateSelected',
-                { count: selectedPageIds.length },
-                selectedPageIds.length,
-              )
-            }}
-          </el-button>
-          <span class="workspace-toolbar__spacer" />
-          <span class="muted tabular result-toolbar__count">
-            {{
-              t('imageGeneration.pages.resultCount', { count: filteredPages.length }, filteredPages.length)
-            }}
-          </span>
-        </div>
-
         <div v-if="paginatedPages.length > 0" v-loading="loadingPages" class="page-results">
           <article
             v-for="page in paginatedPages"
             :key="page.page_id"
             class="page-result"
-            :class="{ 'page-result--multiple': page.images.length > 1 }"
+            :class="{ 'page-result--final': Boolean(page.selected_image_id) }"
           >
             <header class="page-result__header">
               <div class="page-result__title">
@@ -3432,56 +3881,58 @@ onBeforeUnmount(() => {
                   :aria-label="t('imageGeneration.actions.selectPage', { page: page.page_no })"
                   @change="togglePageSelection(page.page_id, Boolean($event))"
                 />
-                <PageFolioBadge
-                  :page-no="page.page_no"
-                  :tone="
-                    page.spec_stale
-                      ? 'warning'
-                      : page.selected_image_id !== null
-                        ? 'success'
-                        : 'default'
-                  "
-                />
-                <h3>{{ t('imageGeneration.pages.pageLabel', { page: page.page_no }) }}</h3>
-                <el-tag
-                  size="small"
-                  :type="page.spec_stale ? 'warning' : page.latest_spec_id ? 'success' : 'info'"
+                <h3>
+                  <PageFolioBadge :page-no="page.page_no" :tone="pageFolioTone(page)" />
+                </h3>
+                <span
+                  class="page-result__state"
+                  :class="`page-result__state--${pageCardStatus(page).tone}`"
                 >
-                  {{
-                    page.spec_stale
-                      ? t('imageGeneration.pages.specStale')
-                      : page.latest_spec_id
-                        ? t('imageGeneration.pages.promptReady')
-                        : t('imageGeneration.pages.specMissing')
-                  }}
-                </el-tag>
-                <el-tag
-                  v-if="page.spec_source === 'manual'"
-                  size="small"
-                  type="primary"
-                  effect="plain"
-                >
-                  {{ t('imageSpecs.source.manual') }}
-                </el-tag>
-                <el-tag v-if="page.spec_warnings.length" size="small" type="warning" class="tabular">
-                  {{
-                    t(
-                      'imageGeneration.pages.warningCount',
-                      { count: page.spec_warnings.length },
-                      page.spec_warnings.length,
-                    )
-                  }}
-                </el-tag>
+                  {{ pageCardStatus(page).label }}
+                </span>
               </div>
-              <el-button
-                size="small"
-                plain
-                type="primary"
-                :disabled="generationRunning || !selectedWorkflowId || !pageSpecificationReady(page)"
-                @click="generatePage(page)"
-              >
-                {{ t('imageGeneration.actions.generatePage') }}
-              </el-button>
+              <el-dropdown trigger="click" placement="bottom-end">
+                <el-button
+                  size="small"
+                  link
+                  :icon="MoreFilled"
+                  :aria-label="t('imageGeneration.actions.more')"
+                />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item
+                      :icon="Refresh"
+                      :disabled="
+                        generationRunning || !selectedWorkflowId || !pageSpecificationReady(page)
+                      "
+                      @click="openScopeForPage(page)"
+                    >
+                      {{
+                        page.images.length > 0
+                          ? t('imageGeneration.actions.redrawPage')
+                          : t('imageGeneration.actions.generatePage')
+                      }}
+                    </el-dropdown-item>
+                    <el-dropdown-item :icon="View" @click="openPageScriptDrawer(page)">
+                      {{ t('imageGeneration.actions.viewScriptAndPrompt') }}
+                    </el-dropdown-item>
+                    <template v-if="getActiveCardImage(page)">
+                      <el-dropdown-item
+                        divided
+                        @click="openPromote(getActiveCardImage(page)!)"
+                      >
+                        {{ t('imageGeneration.actions.promote') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        v-if="getActiveCardImage(page)!.generation_run_id"
+                        @click="openProvenance(getActiveCardImage(page)!)"
+                      >
+                        {{ t('imageGeneration.actions.provenance') }}
+                      </el-dropdown-item>
+                    </template>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </header>
 
             <p v-if="pageFormatMismatchText(page)" class="page-result__mismatch">
@@ -3497,96 +3948,116 @@ onBeforeUnmount(() => {
               </RouterLink>
             </p>
 
-            <p v-if="page.script_visual_description" class="page-result__summary">
-              {{ page.script_visual_description }}
-            </p>
-
-            <details v-if="page.positive_prompt" class="page-prompt">
-              <summary>
-                {{ t('imageGeneration.pages.prompt') }}
-                <span>{{ shortText(page.positive_prompt, 90) }}</span>
-              </summary>
-              <p>{{ page.positive_prompt }}</p>
-            </details>
-
-            <div class="image-strip" :class="{ 'image-strip--single': page.images.length === 1 }">
-              <article
-                v-for="(image, index) in page.images"
-                :key="image.id"
-                class="image-card"
-                :class="{ 'image-card--selected': image.is_selected }"
+            <!-- 等宽 3:4 主画布 + 卡内微型候选切换轨 -->
+            <template v-if="getActiveCardImage(page)">
+              <button
+                type="button"
+                class="card-canvas"
+                :aria-label="
+                  t('imageGeneration.pages.candidateImage', {
+                    page: page.page_no,
+                    index: getActiveCardImageIndex(page, getActiveCardImage(page)!),
+                  })
+                "
+                @click="openQuickPickerForPage(page.page_id)"
               >
                 <el-image
-                  :src="image.object_url || ''"
-                  :preview-src-list="pagePreviewDataById.get(page.page_id)?.urls ?? []"
-                  :initial-index="
-                    pagePreviewDataById.get(page.page_id)?.indexByImageId.get(image.id) ?? 0
-                  "
+                  :src="getActiveCardImage(page)!.object_url || ''"
                   :alt="
                     t('imageGeneration.pages.candidateImage', {
                       page: page.page_no,
-                      index: index + 1,
+                      index: getActiveCardImageIndex(page, getActiveCardImage(page)!),
                     })
                   "
                   fit="contain"
                   lazy
-                  preview-teleported
-                  class="image-card__img"
+                  class="card-canvas__img"
                 />
-                <div class="image-card__actions">
-                  <div class="image-card__meta tabular">
-                    <span class="image-card__meta-id">#{{ image.id }}</span>
-                    <span v-if="image.width && image.height" class="image-card__meta-size">
-                      {{ image.width }}×{{ image.height }}
-                    </span>
-                  </div>
-                  <el-tag v-if="image.is_selected" class="image-card__selection" type="success">
-                    {{ t('imageGeneration.pages.selected') }}
-                  </el-tag>
+                <span v-if="page.images.length > 1" class="card-canvas__count tabular">
+                  {{
+                    t(
+                      'imageGeneration.quick.candidateCount',
+                      { count: page.images.length },
+                      page.images.length,
+                    )
+                  }}
+                </span>
+              </button>
+
+              <div v-if="page.images.length > 1" class="mini-thumb-strip">
+                <button
+                  v-for="(img, idx) in page.images"
+                  :key="img.id"
+                  type="button"
+                  class="mini-thumb"
+                  :class="{
+                    'is-active': getActiveCardImage(page)?.id === img.id,
+                    'is-selected': img.is_selected,
+                  }"
+                  :aria-label="`${t('workbench.candidate')} ${idx + 1}`"
+                  @click="selectCardPreviewImage(page.page_id, img.id)"
+                >
+                  <img :src="img.object_url || ''" :alt="`${t('workbench.candidate')} ${idx + 1}`" loading="lazy" />
+                  <span v-if="img.is_selected" class="mini-thumb__final-dot" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div class="card-footer">
+                <span class="card-footer__meta tabular">
+                  {{ t('workbench.candidate') }}
+                  {{ getActiveCardImageIndex(page, getActiveCardImage(page)!) }}
+                </span>
+                <div class="card-footer__actions">
                   <el-button
-                    v-else
-                    class="image-card__selection"
+                    v-if="!getActiveCardImage(page)!.is_selected"
+                    size="small"
                     type="success"
                     plain
                     :icon="Select"
-                    :loading="selectingImageId === image.id"
+                    :loading="selectingImageId === getActiveCardImage(page)!.id"
                     :disabled="selectingImageId !== null"
-                    @click="selectFinalImage(page, image)"
+                    @click="selectFinalImage(page, getActiveCardImage(page)!)"
                   >
-                    {{ t('imageGeneration.actions.select') }}
+                    {{
+                      page.review_image_id === getActiveCardImage(page)!.id
+                        ? t('workbench.keepSelection')
+                        : t('imageGeneration.actions.select')
+                    }}
                   </el-button>
-                  <div class="image-card__secondary">
-                    <el-button link type="primary" :icon="View" @click="openDetail(image)">
-                      {{ t('imageGeneration.actions.view') }}
-                    </el-button>
-                    <el-dropdown trigger="click">
-                      <el-button
-                        link
-                        :icon="MoreFilled"
-                        :aria-label="t('imageGeneration.actions.more')"
-                      >
-                        {{ t('imageGeneration.actions.more') }}
-                      </el-button>
-                      <template #dropdown>
-                        <el-dropdown-menu>
-                          <el-dropdown-item
-                            v-if="image.generation_run_id"
-                            @click="openProvenance(image)"
-                          >
-                            {{ t('imageGeneration.actions.provenance') }}
-                          </el-dropdown-item>
-                          <el-dropdown-item @click="openPromote(image)">
-                            {{ t('imageGeneration.actions.promote') }}
-                          </el-dropdown-item>
-                        </el-dropdown-menu>
-                      </template>
-                    </el-dropdown>
-                  </div>
+                  <el-button
+                    size="small"
+                    link
+                    type="primary"
+                    @click="openQuickPickerForPage(page.page_id)"
+                  >
+                    {{ t('workbench.compare') }}
+                  </el-button>
                 </div>
-              </article>
-              <span v-if="page.images.length === 0" class="muted page-result__empty">
-                {{ t('imageGeneration.pages.noImages') }}
+              </div>
+            </template>
+
+            <div v-else class="page-result__empty">
+              <span class="page-result__empty-title">{{ t('imageGeneration.pages.noImages') }}</span>
+              <span class="page-result__empty-sub">
+                {{
+                  page.spec_stale
+                    ? t('imageGeneration.pages.specStale')
+                    : page.latest_spec_id
+                      ? t('imageGeneration.pages.promptReady')
+                      : t('imageGeneration.pages.specMissing')
+                }}
               </span>
+              <el-button
+                size="small"
+                plain
+                type="primary"
+                :disabled="
+                  generationRunning || !selectedWorkflowId || !pageSpecificationReady(page)
+                "
+                @click="openScopeForPage(page)"
+              >
+                {{ t('imageGeneration.actions.generatePage') }}
+              </el-button>
             </div>
           </article>
         </div>
@@ -3629,15 +4100,83 @@ onBeforeUnmount(() => {
       :loading="loadingPages"
       :reached-end="quickReachedEnd"
       :page-context="quickPageContext"
+      :can-regenerate="
+        !generationRunning &&
+        selectedWorkflowId !== null &&
+        quickPage !== null &&
+        pageSpecificationReady(quickPage)
+      "
+      :regenerating="generationRunning"
       @close="closeQuickPicker"
       @page="changeQuickPage"
       @move="moveQuickPage"
       @confirm="confirmQuickImage"
+      @regenerate="(page: ImageGenerationPage) => handleQuickRegenerate(page.page_id)"
     />
+
+    <!-- 页面脚本与提示词抽屉 -->
+    <el-drawer
+      v-model="scriptDrawerVisible"
+      :title="
+        scriptDrawerPage
+          ? `${t('workbench.page', { n: scriptDrawerPage.page_no })} · ${t('imageGeneration.actions.viewScriptAndPrompt')}`
+          : t('imageGeneration.actions.viewScriptAndPrompt')
+      "
+      size="min(560px, 94vw)"
+      append-to-body
+    >
+      <div v-if="scriptDrawerPage" class="script-prompt-drawer">
+        <div class="script-prompt-drawer__meta">
+          <PageFolioBadge :page-no="scriptDrawerPage.page_no" :tone="pageFolioTone(scriptDrawerPage)" />
+          <el-tag
+            size="small"
+            :type="
+              scriptDrawerPage.spec_stale
+                ? 'warning'
+                : scriptDrawerPage.latest_spec_id
+                  ? 'success'
+                  : 'info'
+            "
+          >
+            {{
+              scriptDrawerPage.spec_stale
+                ? t('imageGeneration.pages.specStale')
+                : scriptDrawerPage.latest_spec_id
+                  ? t('imageGeneration.pages.promptReady')
+                  : t('imageGeneration.pages.specMissing')
+            }}
+          </el-tag>
+          <el-tag
+            v-if="scriptDrawerPage.spec_source === 'manual'"
+            size="small"
+            type="primary"
+            effect="plain"
+          >
+            {{ t('imageSpecs.source.manual') }}
+          </el-tag>
+        </div>
+        <div v-if="scriptDrawerPage.script_visual_description" class="script-prompt-drawer__block">
+          <h4>{{ t('workbench.script') }}</h4>
+          <p>{{ scriptDrawerPage.script_visual_description }}</p>
+        </div>
+        <div v-if="scriptDrawerPage.script_dialogue" class="script-prompt-drawer__block">
+          <h4>{{ t('workbench.dialogue') }}</h4>
+          <p>{{ scriptDrawerPage.script_dialogue }}</p>
+        </div>
+        <div v-if="scriptDrawerPage.positive_prompt" class="script-prompt-drawer__block">
+          <h4>{{ t('imageSpecs.positivePrompt') }}</h4>
+          <pre class="script-prompt-drawer__code">{{ scriptDrawerPage.positive_prompt }}</pre>
+        </div>
+      </div>
+    </el-drawer>
 
     <ComicStripPreviewModal
       v-model="stripPreviewVisible"
       :pages="comicStripPages"
+      :script-id="Number(route.query.drawing_version_id)"
+      :dialogues="
+        Object.fromEntries(pages.map((page) => [page.page_id, page.script_dialogue || '']))
+      "
       :title="stripPreviewTitle"
       @select-page="openQuickPickerForPage"
     />
@@ -3652,6 +4191,7 @@ onBeforeUnmount(() => {
       :provider-label="selectedWorkflow ? providerLabel(selectedWorkflow.provider) : ''"
       :settings-tools-location="settingsToolsLocation"
       :batches="batches"
+      :workflows="workflows"
       :selected-batch-id="selectedBatchId"
       :progress-events="progressEvents"
       :generation-running="generationRunning"
@@ -3684,11 +4224,7 @@ onBeforeUnmount(() => {
       </el-collapse>
     </el-dialog>
 
-    <el-drawer
-      v-model="provenanceVisible"
-      size="min(860px, 94vw)"
-      append-to-body
-    >
+    <el-drawer v-model="provenanceVisible" size="min(860px, 94vw)" append-to-body>
       <template #header>
         <h2 class="provenance-drawer-title">
           {{
@@ -3730,23 +4266,19 @@ onBeforeUnmount(() => {
               <span class="tabular">{{ generationRun.external_request_id || '-' }}</span>
             </el-descriptions-item>
           </el-descriptions>
-          <h3>{{ t('imageGeneration.provenance.degradations') }}</h3>
-          <pre>{{ JSON.stringify(generationRun.degradations, null, 2) }}</pre>
           <ReferenceImagePlan :plan="generationRun.applied_spec.reference_inputs" actual />
           <h3>{{ t('imageSpecs.positivePrompt') }}</h3>
-          <pre>{{
-            (generationRun.applied_spec.prompt as Record<string, unknown> | undefined)?.positive
-          }}</pre>
-          <template
-            v-if="(generationRun.applied_spec.prompt as Record<string, unknown> | undefined)?.negative"
-          >
+          <pre>{{ appliedPrompt?.positive }}</pre>
+          <template v-if="appliedPrompt?.negative">
             <h3>{{ t('imageSpecs.negativePromptTitle') }}</h3>
-            <pre>{{
-              (generationRun.applied_spec.prompt as Record<string, unknown> | undefined)?.negative
-            }}</pre>
+            <pre>{{ appliedPrompt?.negative }}</pre>
           </template>
           <el-collapse>
-            <el-collapse-item :title="`${t('ux.advancedSettings')} · JSON`" name="json">
+            <el-collapse-item :title="t('imageGeneration.provenance.techDetails')" name="json">
+              <template v-if="generationRun.degradations?.length">
+                <h3>{{ t('imageGeneration.provenance.degradations') }}</h3>
+                <pre>{{ JSON.stringify(generationRun.degradations, null, 2) }}</pre>
+              </template>
               <h3>{{ t('imageGeneration.provenance.bindings') }}</h3>
               <pre>{{ JSON.stringify(generationRun.bindings, null, 2) }}</pre>
               <h3>{{ t('imageGeneration.provenance.workflowJson') }}</h3>
@@ -4057,14 +4589,14 @@ onBeforeUnmount(() => {
   color: var(--c-ink-muted);
 }
 
-/* 48px 单行紧凑参数条：将工具、候选数与宽高收拢于一行，保障 1440×900 首屏直接看到候选图画廊首行。 */
+/* 48px 单行紧凑参数条：将工具、候选数与宽高收拢于一行，保障 1280/1440 首屏直接看到候选图画廊首行。 */
 .generation-param-bar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 10px;
-  min-height: 48px;
-  padding: 6px 14px;
+  gap: 6px 8px;
+  min-height: 46px;
+  padding: 6px 12px;
   min-width: 0;
 }
 
@@ -4076,7 +4608,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: 220px;
+  width: 172px;
   max-width: 100%;
 }
 
@@ -4091,16 +4623,16 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__num {
-  width: 80px;
+  width: 72px;
 }
 
 .generation-param-bar__dims {
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px;
 }
 
 .generation-param-bar__dim {
-  width: 64px;
+  width: 68px;
 }
 
 .generation-param-bar__swap {
@@ -4110,17 +4642,17 @@ onBeforeUnmount(() => {
 .generation-param-bar__presets {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   max-width: 100%;
 }
 
 .generation-param-bar__ratio {
-  width: 78px;
+  width: 72px;
   max-width: 100%;
 }
 
 .generation-param-bar__tier {
-  width: 112px;
+  width: 96px;
   max-width: 100%;
 }
 
@@ -4174,12 +4706,104 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.generation-view-tabs {
+.params-summary-btn__meta {
+  margin-left: 6px;
+  color: var(--c-ink-muted);
+  font-size: 11px;
+  font-weight: 400;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generation-unified-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
   min-width: 0;
+}
+
+.generation-view-tabs__group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.generation-unified-bar__filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.generation-filter-search {
+  width: 164px;
+  max-width: 100%;
+}
+
+.generation-filter-status {
+  width: 128px;
+  max-width: 100%;
+}
+
+.generation-unified-bar__right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.batch-select-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.batch-select-popover__quick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.batch-select-popover__label {
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.undo-choice-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 12px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 12px;
+}
+
+.undo-choice-strip__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.workspace-down {
+  margin-left: 4px;
+  font-size: 12px;
 }
 
 .generation-view-tabs__btn {
@@ -4437,59 +5061,260 @@ onBeforeUnmount(() => {
   gap: 14px;
 }
 
-.page-result--multiple {
-  grid-column: 1 / -1;
-}
-
 .page-result {
   display: flex;
   flex-direction: column;
+  gap: 8px;
   min-width: 0;
-  padding: 14px;
+  padding: 10px 12px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+  transition: border-color 140ms ease;
 }
 
-.page-result__header,
-.page-result__title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+.page-result--final {
+  border-color: var(--c-job-succeeded-border);
 }
 
 .page-result__header {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  flex-wrap: nowrap;
-  margin-bottom: 10px;
+  gap: 6px;
+  min-width: 0;
 }
 
-.page-result__header > .el-button {
-  flex-shrink: 0;
+.page-result__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .page-result__title h3 {
   margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--c-ink-primary);
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 
-.page-result__summary {
-  margin: 0 0 10px;
+.page-result__state {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.page-result__state--final {
+  border: 1px solid var(--c-job-succeeded-border);
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
+}
+
+.page-result__state--verify,
+.page-result__state--warn {
+  border: 1px solid var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+}
+
+.page-result__state--pending {
+  border: 1px solid var(--c-accent-border);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+}
+
+.page-result__state--muted {
+  border: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-muted);
+}
+
+.card-canvas {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  padding: 0;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--c-surface-subtle);
+  cursor: pointer;
+}
+
+.card-canvas:hover {
+  border-color: var(--c-accent);
+}
+
+.card-canvas__img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.card-canvas__count {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--c-border);
+  color: var(--c-ink-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.mini-thumb-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.mini-thumb {
+  position: relative;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 48px;
+  padding: 0;
+  border: 1.5px solid var(--c-border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  background: var(--c-surface-subtle);
+  cursor: pointer;
+}
+
+.mini-thumb.is-active {
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 1px var(--c-accent-soft);
+}
+
+.mini-thumb.is-selected {
+  border-color: var(--c-job-succeeded-fg);
+}
+
+.mini-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mini-thumb__final-dot {
+  position: absolute;
+  bottom: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--c-job-succeeded-fg);
+  border: 1px solid var(--c-surface);
+}
+
+.card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.card-footer__meta {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.card-footer__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card-footer__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.page-result__empty-title {
   color: var(--c-ink-secondary);
   font-size: 13px;
-  line-height: 1.5;
+  font-weight: 500;
+}
+
+.page-result__empty-sub {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.script-prompt-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.script-prompt-drawer__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.script-prompt-drawer__block h4 {
+  margin: 0 0 6px;
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.script-prompt-drawer__block p {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+}
+
+.script-prompt-drawer__code {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .page-result__empty {
-  padding: 14px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  padding: 16px;
+  border: 1px dashed var(--c-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-muted);
+  font-size: 13px;
+  text-align: center;
 }
 
 .page-prompt {
@@ -4525,11 +5350,10 @@ onBeforeUnmount(() => {
 
 .image-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 380px));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   justify-content: start;
   gap: 12px;
   align-items: start;
-  margin-top: auto;
 }
 
 .image-strip--single {
@@ -4557,16 +5381,27 @@ onBeforeUnmount(() => {
 }
 
 .image-card__actions {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  min-width: 0;
 }
 
-.image-card__meta {
+.image-card__bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+}
+
+.image-card__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 11px;
   color: var(--c-ink-muted);
   line-height: 1.3;
@@ -4577,16 +5412,26 @@ onBeforeUnmount(() => {
   color: var(--c-ink-secondary);
 }
 
+/* 防止“最终图”徽标或“设为终稿”按钮在窄列下被压缩裁切。 */
 .image-card__selection {
-  width: 100%;
-  min-height: 30px;
+  flex-shrink: 0;
+  width: auto;
+  white-space: nowrap;
+}
+
+.image-card__selection--tag {
+  height: 24px;
+  padding: 0 8px;
 }
 
 .image-card__secondary {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--c-border);
 }
 
 .image-card__actions .el-button + .el-button {
@@ -4611,7 +5456,8 @@ onBeforeUnmount(() => {
   width: 100%;
   max-height: 76vh;
   overflow: hidden;
-  background: var(--c-lightbox-bg);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface-subtle);
   border-radius: var(--radius-md);
 }
 
@@ -4639,10 +5485,10 @@ onBeforeUnmount(() => {
   overflow: auto;
   overscroll-behavior: contain;
   padding: 12px;
-  border: 1px solid var(--c-lightbox-border);
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
-  background: var(--c-lightbox-surface);
-  color: var(--c-ink-inverse);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
   font-family: var(--font-mono);
   font-size: 12px;
   white-space: pre-wrap;
@@ -4664,19 +5510,19 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 
-@container (min-width: 760px) {
+@container (min-width: 720px) {
   .page-results {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@container (min-width: 1100px) {
+@container (min-width: 1080px) {
   .page-results {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-@container (min-width: 1500px) {
+@container (min-width: 1440px) {
   .page-results {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
@@ -4688,7 +5534,7 @@ onBeforeUnmount(() => {
   }
 
   .generation-param-bar__item--tool {
-    width: 310px;
+    width: 260px;
   }
 }
 

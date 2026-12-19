@@ -13,12 +13,28 @@ The current version is not designed to automate every creative decision. Instead
 - Project management: create, edit, and delete comic projects from the global top bar.
 - Outline workspace (`/outline`): run multi-turn conversations with the Outline Agent or directly write/edit outline versions, manage project-level character baselines with manual CRUD, and trigger explicit background character extraction with per-field Diff review before applying.
 - Page scripts (`/scripts`): two-step workflow for multiple scripts per project — Step 1 creates and manually edits section plans, project scenes, character looks, and per-page beats before confirming; Step 2 writes and reviews page scripts (full, selected sections, or single page) with manual edit protection and `plan_outdated` tracking.
-- Visual Settings (`/visual-settings`): manage project-level character outfits, unified scenes, and props even before creating a script, prepare visual summaries in batch in the background, and generate or upload categorized original reference images.
-- Image Preparation (`/image-specs`): manage ShotPlanner/negative presets, compile tag, natural-language, and hybrid ImageSpecs for every page in the background, and manually fine-tune per-page prompts and reference images with overwrite protection and one-click reset.
+- Visual Settings (`/visual-settings`): manage appearances, outfits, scenes, and props separately for each drawing of a script, prepare visual summaries in batch in the background, and generate or upload categorized original reference images.
+- Image Preparation (`/image-specs`): manage ShotPlanner/negative presets, prepare the chosen prompt format for an explicit list of pages, and manually fine-tune per-page prompts and reference images with overwrite protection and one-click reset.
 - Image generation (`/image-generation`): configure ComfyUI or OpenAI Images-compatible tools by prompt type, generate page candidates in the background, and run optional ViStoryBench consistency evaluation.
 - Resilient background tasks: closing, refreshing, or switching pages never interrupts running tasks; progress replays automatically via `/api/jobs` and the top-bar Background Tasks drawer.
 - Manual selection: choose the final image for each page.
 - Multilingual UI & AI output language: Chinese and English UI with a global default AI output language (Follow UI / Chinese / English) and per-run overrides across all AI text-generation workflows.
+
+### Reading and revising a project
+
+Search the full conversation, navigate the outline by heading, and compare two drafts. Character details and version history stay next to the complete outline. Optional notes stay in this browser, scoped to the conversation, and are never sent to the model.
+
+In **Decisions**, quote a conversation message and mark the idea as accepted, undecided, or discarded. The assistant receives accepted decisions as constraints. Confirming an outline saves those decisions and the optional target length with the draft.
+
+Every script starts with drawing A. Use the version menu in Visual Settings, Image Preparation or Image Generation to create another drawing. Type a style description or leave it empty. The new drawing copies appearances, outfits and scenes. References, prompts, candidates and final selections start empty. In Visual Settings you can bring approved references into another drawing for review.
+
+A shared script edit preserves the previous choices for each drawing. Review the script once, compare prompt suggestions with manual edits, and confirm the text and references to keep. In the strip reader you can jump to a page, check dialogue and preview unfinished pages without finalizing them. Rework notes belong to individual pages in the current drawing.
+
+By default, Comaic uses `data/comaic.sqlite3` for projects, `data/outline_agent_memory.sqlite3` for conversation checkpoints, and `data/objects/` for images. Startup reuses the current database and creates a new one only if it is missing. Older data is never imported automatically.
+
+The script dialog suggests a page count when the confirmed outline specifies one clearly. Compare adjacent beats before confirming a plan. Written and approved pages have separate counts. After editing a script, review that page before refreshing its prompts.
+
+In consistency evaluation, choose **Book across batches** to inspect the selected artwork from the current drawing. You can include the latest candidates for unfinished pages. Review the thumbnails before starting. Adopting the results requires confirmation and stops if any selection changed after the evaluation started.
 
 ## Tech Stack
 
@@ -240,7 +256,7 @@ First use “Visual Settings” (`/visual-settings`) to review outfit and scene 
 
 The script list shows linked character and scene names. Details show character identity, current section outfits, the scene catalog entry, and page conditions: time of day, weather, lighting and atmosphere. Editing can select characters locked in the current section and a scene locked in the current batch. Text, bindings and conditions save together without rewriting text, then require review through the existing action. New manual pages must select a scene; an empty character selection is valid.
 
-New scenes describe fixed places: architecture, layout, materials, permanent furnishings and intrinsic colors. Daytime and nighttime pages share one location and its references; each page stores its own conditions for all three prompt forms. Planning reuses neutral catalog entries through explicit keys. Existing day/night entries are not merged, and legacy pages inherit old conditions until their own conditions are saved. Editing bindings or conditions invalidates only that page's preparation and clears its final selection while keeping candidates. Frozen batches use their original snapshots.
+New scenes describe fixed places: architecture, layout, materials, permanent furnishings and intrinsic colors. Daytime and nighttime pages share one location and its references; each page stores its own conditions for all three prompt forms. Planning reuses neutral catalog entries through explicit keys. Existing day/night entries are not merged, and legacy pages inherit old conditions until their own conditions are saved. Editing bindings or conditions invalidates only that page's preparation and marks its previous choice for review while keeping all candidates. Frozen batches use their original snapshots.
 
 Confirming a reference is a single choice per subject, purpose and applicability scope. Confirming another image returns the previous image to draft candidates; reconfirming generated originals reuses their saved asset. Character views are independent, with body views also scoped to an outfit. New scene uploads, generation, batch generation and Quick Image Selection use the catalog entry directly, without an applicability selector. Scene references show fixed architecture and materials without consuming page weather, time, lighting or temporary object states. Legacy generic and version-specific scopes remain readable; props use their catalog entry.
 
@@ -280,8 +296,10 @@ Open the “Comic Images” page:
 1. Select a project.
 2. Select a completed script task.
 3. Select a generation tool and candidate count per page.
-4. By default, fill pages with no candidate images. Select pages explicitly to redraw them; the page and candidate counts show the requested scope.
+4. Search for a single page number to try one page. For batches, check pages, use all matches, fill pages without candidates, or explicitly select the entire book. Review page numbers and image counts before confirming. If the inputs change, review the updated scope again.
 5. Complete Image Preparation first, then generate images. Polling and seed controls remain in advanced settings.
+
+Compare candidates side by side and choose the final image yourself. Undo the last selection in this view. The book reader remembers the page in this browser and can show dialogue or temporarily display an unselected candidate. Temporary previews never count as final images.
 
 Before generation, the backend calculates each page's source hash from its live script, characters, outfits, scene and references, and rejects missing or stale prompts before uploading or submitting any image request. Prepare changed pages explicitly; character and scene changes affect pages that reference those settings. The three prompt forms still share one ShotPlan, and generation uses the form required by the tool. Existing preparation retains its chosen prompt presets. Seeds follow the selected per-page or shared-candidate strategy; the shared strategy reuses one seed for the same candidate index across pages. Results from either provider are normalized and persisted via the configured `ObjectStore` (local default: `data/objects/`).
 
@@ -362,16 +380,9 @@ Frontend UI text and progress timeline text are managed by `vue-i18n`. Backend b
 - Temporary subprocess work directories default to `data/work/` (`WORK_DIR`)
 - `.env`, `data/`, `outputs/`, `frontend/node_modules/`, and `frontend/dist/` should not be committed to Git
 
-> **Development-phase upgrade notice**: This architecture baseline (`0001_initial`) is not compatible with pre-refactor local SQLite databases or legacy `outputs/` directories. Delete local `data/` and `outputs/` before restarting when upgrading from an earlier development build.
+**Resetting the development database erases projects, settings, and conversation history.** This release uses the single Alembic baseline `0001_initial`. To reset the default SQLite database, stop the backend and confirm you can discard the data. Delete `data/comaic.sqlite3`, `data/outline_agent_memory.sqlite3`, and their corresponding `-wal` and `-shm` files. Keep the model and image directories. Run `python start.py` to create a fresh database. If you configured custom database paths, check your local settings first.
 
-Comaic uses Alembic to manage the database schema and upgrades to the current revision during backend startup. If development data is disposable, you can delete `data/` and rebuild from scratch:
-
-```bash
-rm -rf data/ outputs/
-python start.py
-```
-
-Time fields are stored as UTC ISO8601 strings with `+00:00` and displayed in the browser’s local timezone. Back up the database first if it contains important data.
+Time fields are stored as UTC ISO8601 strings with `+00:00` and displayed in the browser’s local timezone.
 
 ## FAQ
 

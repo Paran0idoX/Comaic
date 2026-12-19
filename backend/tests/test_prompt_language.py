@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from backend.tests.job_test_helpers import preview_generation
 from backend.api.schemas.image_spec import CompileImageSpecsRequest
 from backend.models.comic import GenerationTask, ImagePromptPreset, ImageSpec
 from backend.models.enums import (
@@ -188,9 +189,9 @@ async def test_generation_consumes_prepared_language_and_injects_unified_negativ
     LanguagePlanner.fail_plan = True
     common = dict(tool_preset_id=preset.id)
     batch, job = (
-        service.submit_generate_for_page(page_id=pages[1].id, **common)
+        service.submit_generate_for_page(**preview_generation(service, preset.id, page_id=pages[1].id), page_id=pages[1].id, **common)
         if single_page
-        else service.submit_generate_for_script(script_id=script.id, page_ids=[pages[1].id], **common)
+        else service.submit_generate_for_script(**preview_generation(service, preset.id, script_id=script.id, page_ids=[pages[1].id]), script_id=script.id,  **common)
     )
     final_job, events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
     assert final_job.status == JobStatus.SUCCEEDED
@@ -210,11 +211,11 @@ async def test_generation_consumes_prepared_language_and_injects_unified_negativ
 
 
 def test_language_request_validation():
-    assert CompileImageSpecsRequest().output_language is None
-    assert CompileImageSpecsRequest(output_language="follow_ui").output_language == AIOutputLanguage.FOLLOW_UI
-    assert CompileImageSpecsRequest(output_language="zh").output_language == AIOutputLanguage.CHINESE
-    assert CompileImageSpecsRequest(output_language="en").output_language == AIOutputLanguage.ENGLISH
+    assert CompileImageSpecsRequest(page_ids=[1]).output_language is None
+    assert CompileImageSpecsRequest(page_ids=[1], output_language="follow_ui").output_language == AIOutputLanguage.FOLLOW_UI
+    assert CompileImageSpecsRequest(page_ids=[1], output_language="zh").output_language == AIOutputLanguage.CHINESE
+    assert CompileImageSpecsRequest(page_ids=[1], output_language="en").output_language == AIOutputLanguage.ENGLISH
     with pytest.raises(ValidationError):
-        CompileImageSpecsRequest(output_language="original")
+        CompileImageSpecsRequest(page_ids=[1], output_language="original")
     with pytest.raises(ValidationError):
-        CompileImageSpecsRequest(output_language="unsupported")
+        CompileImageSpecsRequest(page_ids=[1], output_language="unsupported")

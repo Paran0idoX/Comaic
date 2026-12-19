@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from backend.repositories.drawing_repository import DrawingRepository
 from backend.i18n.errors import AppError
 from backend.models.comic import (
     OutfitVariant,
@@ -226,8 +227,9 @@ class ReferencePromptCacheService:
             prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
         )
+        version = DrawingRepository(self.session).for_render(project_id=project_id)
         expected_hash = compute_source_hash(
-            source_fields,
+            {**source_fields, "style_revision": version.style_revision} if version else source_fields,
             prompt_type=prompt_type,
             output_language=resolved_language,
             system_prompt_hash=system_prompt_hash,
@@ -347,8 +349,9 @@ class ReferencePromptCacheService:
                 prop_id=plan.get("prop_id"),
                 outfit_variant_id=plan.get("outfit_variant_id"),
             )
+            version = DrawingRepository(self.session).for_render(project_id=project_id)
             current_hash = compute_source_hash(
-                current_source,
+                {**current_source, "style_revision": version.style_revision} if version else current_source,
                 prompt_type=prompt_type,
                 output_language=resolved_language,
                 system_prompt_hash=current_prompt_hash,

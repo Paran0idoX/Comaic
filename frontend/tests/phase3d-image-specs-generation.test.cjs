@@ -406,7 +406,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     },
     '@/api/scripts': {
       listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
-      listScriptPages: async () => [],
+      listScriptPages: async () => [{id:1001,page_no:1},{id:1002,page_no:2}],
     },
     '@/api/settings': {
       listLLMConfigs: async () => ({
@@ -499,7 +499,9 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/layout/shellNavigation': shellNavigationMod,
     '@/components/outline/outlineUi': outlineUiMod,
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
@@ -531,11 +533,11 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     await mountedHook()
     await flush()
 
-    // 过期缓存 999 必须被清理并落到可用任务 101；尚无 specs 时自动打开配置抽屉
+    // 过期缓存 999 必须被清理并落到可用任务 101；尚无 specs 时保持抽屉收起不自动弹开抢占首屏
     assert.ok(clearedProjects.includes(1))
     assert.equal(state.selectedTaskId.value, 101)
     assert.equal(cachedTasks.get(1), 101)
-    assert.equal(state.configDrawerVisible.value, true)
+    assert.equal(state.configDrawerVisible.value, false)
     assert.equal(state.llmConfigMissing.value, false)
 
     // 有已编译过期规格时抽屉保持收起，阶段条提供「仅重编过期页」且提交 resume_existing=true
@@ -562,7 +564,7 @@ test('ImageSpecWorkspaceView 过期缓存自动清理、默认直达结果列表
     await flush()
     assert.equal(compilePayloads.length, 1)
     assert.equal(compilePayloads[0].payload.resume_existing, true)
-    assert.equal(compilePayloads[0].payload.overwrite_manual, false)
+    assert.equal(compilePayloads[0].payload.propose_manual, false)
 
     // 人工编辑与重置单页 ImageSpec：从详情抽屉打开编辑器自动关闭详情抽屉，保存后标记 manual 并替换列表，重置恢复 compiled
     state.openDetail(state.specs.value[1])
@@ -743,7 +745,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     '@/api/jobs': jobsApi,
     '@/api/scripts': {
       listProjectScripts: async () => [{ id: 101, project_id: 1, title: '第 1 话', total_pages: 2, plan_status: 'confirmed' }],
-      listScriptPages: async () => [],
+      listScriptPages: async () => [{id:1001,page_no:1},{id:1002,page_no:2}],
     },
     '@/api/imageGeneration': {
       listImageGenerationTools: async () => [
@@ -786,6 +788,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
       listImageGenerationPages: async () => [
         {
           page_id: 1002,
+          selection_revision: 3,
           page_no: 2,
           prompt_type: 'natural_language',
           positive_prompt: '第二页提示词',
@@ -846,6 +849,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     '@/components/layout/shellNavigation': shellNavigationMod,
     '@/components/workspace/ComicQuickPicker.vue': {},
     '@/components/workspace/ComicStripPreviewModal.vue': {},
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
@@ -870,7 +874,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
         },
       }),
     },
-    '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
+    '@/utils/datetime': { formatLocalNowTime: () => '09:00', formatLocalDateTime: () => '2026-10-01 09:00' },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
@@ -956,7 +960,7 @@ test('ImageGenerationWorkspaceView 透出暗室选图脚本与参考上下文、
     assert.deepEqual(selectedImageCalls[0], {
       pageId: 1002,
       imageId: 902,
-      options: { promptType: 'hybrid' },
+      options: { expectedRevision: 3, promptType: 'hybrid' },
     })
     assert.equal(state.pages.value.find((p) => p.page_id === 1002).spec_stale, true)
 
@@ -1126,7 +1130,7 @@ test('ImageSpecEditorDrawer 支持编辑与手动创建模式、脏数据拦截�
   }
 })
 
-test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建规格、单页重编与 overwriteManual 二次确认及自动复位', async () => {
+test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建规格、单页重编与 proposeManual 二次确认及自动复位', async () => {
   const { FakeEventSource } = createFakeEventSource()
   const originalEventSource = global.EventSource
   global.EventSource = FakeEventSource
@@ -1268,7 +1272,9 @@ test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建
     '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/layout/shellNavigation': shellNavigationMod,
     '@/components/outline/outlineUi': outlineUiMod,
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
+    '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/components/workspace/ReferenceImagePlan.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
@@ -1328,9 +1334,9 @@ test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建
     assert.equal(compilePayloads.length, 1)
     assert.deepEqual(compilePayloads[0].payload.page_ids, [1002])
     assert.equal(compilePayloads[0].payload.resume_existing, false)
-    assert.equal(compilePayloads[0].payload.overwrite_manual, false)
+    assert.equal(compilePayloads[0].payload.propose_manual, false)
 
-    // 清除上一轮 pending 编译状态，模拟单页重编人工页（即使未勾 overwriteManual 也应弹出确认并提交 resume_existing: false + overwrite_manual: true）
+    // 清除上一轮 pending 编译状态，模拟单页重编人工页（即使未勾 proposeManual 也应弹出确认并提交 resume_existing: false + propose_manual: true）
     state.specCompilations.value = []
     state.selectedCompilationId.value = null
     confirmResult = false
@@ -1345,27 +1351,27 @@ test('ImageSpecWorkspaceView 支持 query prompt_type 优先、无 LLM 手动建
     assert.equal(compilePayloads.length, 2)
     assert.deepEqual(compilePayloads[1].payload.page_ids, [1001])
     assert.equal(compilePayloads[1].payload.resume_existing, false)
-    assert.equal(compilePayloads[1].payload.overwrite_manual, true)
+    assert.equal(compilePayloads[1].payload.propose_manual, true)
 
-    // 整本编译勾选 overwriteManual 时列出人工页码确认，提交 resume_existing: true 后立即复位 overwriteManual
+    // 整本编译勾选 proposeManual 时列出人工页码确认，提交 resume_existing: true 后立即复位 proposeManual
     state.specCompilations.value = []
     state.selectedCompilationId.value = null
-    state.overwriteManual.value = true
+    state.proposeManual.value = true
     confirmResult = false
     await state.compile()
     assert.equal(confirmCalls.length, 3)
     assert.match(confirmCalls[2].message, /P01/)
     assert.equal(compilePayloads.length, 2)
-    assert.equal(state.overwriteManual.value, true)
+    assert.equal(state.proposeManual.value, true)
 
     confirmResult = true
     await state.compile()
     assert.equal(confirmCalls.length, 4)
     assert.equal(compilePayloads.length, 3)
-    assert.equal(compilePayloads[2].payload.page_ids, undefined)
+    assert.deepEqual(compilePayloads[2].payload.page_ids, [1001,1002])
     assert.equal(compilePayloads[2].payload.resume_existing, true)
-    assert.equal(compilePayloads[2].payload.overwrite_manual, true)
-    assert.equal(state.overwriteManual.value, false, '编译提交后必须立即复位 overwriteManual')
+    assert.equal(compilePayloads[2].payload.propose_manual, true)
+    assert.equal(state.proposeManual.value, false, '编译提交后必须立即复位 proposeManual')
 
     // 4. 预设编辑弹窗脏数据拦截与内联必填校验
     state.openCreatePreset()
@@ -1518,6 +1524,7 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
     '@/components/layout/shellNavigation': shellNavigationMod,
     '@/components/workspace/ComicQuickPicker.vue': {},
     '@/components/workspace/ComicStripPreviewModal.vue': {},
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
@@ -1539,7 +1546,7 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
         clearLastScriptId: () => {},
       }),
     },
-    '@/utils/datetime': { formatLocalNowTime: () => '09:00' },
+    '@/utils/datetime': { formatLocalNowTime: () => '09:00', formatLocalDateTime: () => '2026-10-01 09:00' },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
@@ -1551,6 +1558,7 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
     await mountedHook()
     await flush()
 
+    state.selectMissing()
     // 1. 当前默认工具为 tag，但页面已有 natural_language -> 展示格式不匹配诊断且 imageSpecsLocation 携带 prompt_type=tag
     assert.match(state.workflowOptionLabel(state.workflows.value[0]), /TagFlow/)
     assert.match(state.promptFormatMismatchDiagnostic.value, /imageGeneration\.generation\.formatMismatchSummary/)
@@ -1583,9 +1591,6 @@ test('ImageGenerationWorkspaceView 透出格式不匹配诊断与 prompt_type �
     assert.ok(state.generationActionError.value)
     assert.equal(state.generationActionError.value.assetId, 88)
     assert.equal(state.generationActionError.value.toolPresetId, 2)
-
-    // 4. shortText 使用标准省略号 …
-    assert.equal(state.shortText('a'.repeat(10), 5), 'aaaaa…')
   } finally {
     unmountedHook?.()
     scope.stop()
@@ -1610,7 +1615,7 @@ test('ImageSpecConfigDrawer 键盘导航切换 Tab 后自动将焦点移至目�
     promptLanguage: null,
     shotPresetId: 1,
     concurrency: 8,
-    overwriteManual: false,
+    proposeManual: false,
     shotPresets: [],
     totalPages: 2,
     expectedSpecCount: 2,
@@ -1688,7 +1693,7 @@ test('Phase 3D 静态红线校验：零 el-badge、零空 el-tab-pane、零 110p
   assert.equal(emojiRe.test(JSON.stringify(exportsObj.messages.zh.imageGeneration)), false)
   assert.equal(emojiRe.test(JSON.stringify(exportsObj.messages.en.imageGeneration)), false)
   assert.equal(exportsObj.messages.zh.imageSpecs.actions.recompileStale, '更新过期页')
-  assert.equal(exportsObj.messages.zh.imageGeneration.actions.stripPreview, '整本连看')
+  assert.equal(exportsObj.messages.zh.imageGeneration.actions.stripPreview, '整本预览')
   assert.equal(exportsObj.messages.zh.imageGeneration.actions.advancedParams, '高级参数')
 
   // 验证 InfoTip-in-label 统一使用 for="" 模式，不保留死样式与旧省略号
@@ -1699,7 +1704,7 @@ test('Phase 3D 静态红线校验：零 el-badge、零空 el-tab-pane、零 110p
   assert.equal(configDrawerSrc.includes('spec-config-drawer__subtitle'), false)
   assert.equal(configDrawerSrc.includes('spec-config-drawer__format-list'), false)
   assert.equal(configDrawerSrc.includes("t('imageSpecs.readiness.scopeHint')"), true)
-  assert.equal((configDrawerSrc.match(/<el-form-item\s+for=""/g) ?? []).length, 2)
+  assert.equal((configDrawerSrc.match(/<el-form-item\s+for=""/g) ?? []).length, 1)
 
   const genViewSrc = fs.readFileSync(
     path.join(SRC_ROOT, 'views/ImageGenerationWorkspaceView.vue'),

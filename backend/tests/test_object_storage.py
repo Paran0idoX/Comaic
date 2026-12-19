@@ -359,6 +359,8 @@ def test_local_store_put_while_open_and_concurrent_identical_ingests(tmp_path: P
 
 def _build_api_client(db_session: Session) -> TestClient:
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(objects_router)
     app.include_router(visual_settings_router)
     app.include_router(image_generation_router)

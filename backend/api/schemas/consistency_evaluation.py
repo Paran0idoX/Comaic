@@ -26,7 +26,16 @@ class ConsistencySettingsResponse(ConsistencyThresholdsResponse):
     metric_version: str
 
 
+class BookEvaluationPage(BaseModel):
+    page_id: int
+    page_no: int
+    image_id: int
+    batch_task_id: int | None
+    temporary: bool
+
+
 class ConsistencyReadinessResponse(BaseModel):
+    book_pages: list[BookEvaluationPage] = Field(default_factory=list)
     ready: bool
     batch_task_id: int
     metric_version: str
@@ -56,6 +65,8 @@ class ConsistencyTrackResponse(BaseModel):
 
 
 class ConsistencyTaskResponse(BaseModel):
+    whole_book: bool = False
+    include_previews: bool = False
     id: int
     batch_task_id: int
     script_id: int

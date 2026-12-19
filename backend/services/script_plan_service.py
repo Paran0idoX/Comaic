@@ -405,22 +405,6 @@ class ScriptPlanService:
     # Step 1：人工编辑、影响预览、确认与解锁分段规划
     # ------------------------------------------------------------------
 
-    def save_manual_plan(
-        self,
-        *,
-        script_id: int,
-        sections: list[dict[str, Any]],
-        total_pages: int | None = None,
-    ) -> tuple[ComicScript, list[ScriptSection]]:
-        """人工保存分段规划草稿（兼容旧 2-tuple 返回契约）。"""
-
-        script, saved_sections, _impact = self.save_manual_plan_with_impact(
-            script_id=script_id,
-            sections=sections,
-            total_pages=total_pages,
-        )
-        return script, saved_sections
-
     def save_manual_plan_with_impact(
         self,
         *,
@@ -768,6 +752,10 @@ class ScriptPlanService:
             "section_changed_flags": section_changed_flags,
             "matched_page_by_key": matched_page_by_key,
             "claimed_page_ids": claimed_page_ids,
+            "protected_page_ids": (
+                spec_page_ids | {page.id for page in existing_pages if page.images}
+                | self.repository.pages_with_generation_history(script.id)
+            ),
             "page_plan_modified_by_key": page_plan_modified_by_key,
             "deleted_pages": deleted_pages,
             "outdated_page_nos": sorted(outdated_page_nos),
@@ -814,6 +802,16 @@ class ScriptPlanService:
             existing_pages=existing_pages,
         )
         sorted_inputs: list[dict[str, Any]] = analysis["sorted_inputs"]
+        # 一旦有提示词、在途任务或历史图，禁止靠同号页接管旧数据或级联删除。
+        protected_ids = analysis["protected_page_ids"]
+        if protected_ids - analysis["claimed_page_ids"]:
+            raise AppError("script.plan_history_protected", status_code=409)
+        explicit_ids = {
+            int(plan["page_id"]) for section in section_inputs
+            for plan in section.get("page_plans", []) if plan.get("page_id") is not None
+        }
+        if protected_ids - explicit_ids:
+            raise AppError("script.plan_history_protected", status_code=409)
         matched_sections: list[ScriptSection | None] = analysis["matched_sections"]
         matched_page_by_key: dict[tuple[int, int], ComicPage | None] = analysis[
             "matched_page_by_key"

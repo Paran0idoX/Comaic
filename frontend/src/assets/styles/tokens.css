@@ -75,11 +75,13 @@
   --radius-lg: 12px;
   --radius-pill: 9999px;
 
-  /* 外壳尺寸 */
-  --rail-width: 236px;
+  /* 外壳与控件尺寸 */
+  --rail-width: 208px;
   --rail-width-collapsed: 64px;
   --topbar-height: 56px;
   --workspace-max-width: 2160px;
+  --control-h-sm: 28px;
+  --control-h-md: 32px;
 
   /* 排版字体栈 */
   --font-sans:

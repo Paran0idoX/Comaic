@@ -66,12 +66,17 @@ async function capture(name) {
     if (pathname.startsWith('/api/fixtures/')) return route.fulfill({ contentType: 'image/svg+xml', body:
       '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="480"><rect width="360" height="480" fill="#dfebf4"/><rect x="24" y="24" width="312" height="300" rx="12" fill="#97bcd0"/><circle cx="180" cy="160" r="65" fill="#f9d7a6"/><path d="M85 310Q180 190 275 310" fill="#466477"/><text x="30" y="420" font-size="26" fill="#466477">Offline comic candidate</text></svg>' })
     if (pathname === '/api/projects') return send({ items: [{ id: 1, title: '漫画快速选图验收', ...stamp }] })
-    if (pathname === '/api/projects/1/scripts') return send([{ id: 11, project_id: 1, title: '第一话', total_pages: 4, plan_status: 'confirmed', ...stamp }])
+    if (pathname === '/api/projects/1/scripts' || pathname === '/api/projects/1/script-tasks') {
+      return send([{ id: 11, project_id: 1, title: '第一话', total_pages: 4, plan_status: 'confirmed', ...stamp }])
+    }
+    if (pathname === '/api/scripts/11/drawing-versions') {
+      return send([{ id: 1, script_id: 11, name: '默认版', style_text: null, revision: 1, style_revision: 1, render_project_id: 1, render_script_id: 11 }])
+    }
     if (pathname === '/api/image-generation/tools') return send({ items: [{ id: 1, name: '离线工具', provider: 'comfyui', prompt_type: 'natural_language', is_default: true, capabilities: {}, ...stamp }] })
     if (pathname === '/api/image-specs/presets') return send({ items: [{ id: 1, name: 'Default negative prompt', kind: 'negative_prompt', content: 'low quality', tag_content: 'low quality', natural_language_content: 'Avoid low quality.', description: null, is_default: true, ...stamp }] })
     if (pathname === '/api/jobs') return send({ items: [] })
     if (pathname.endsWith('/batches')) return send({ items: [] })
-    if (pathname === '/api/image-generation/scripts/11/pages') return send({ items: pages })
+    if (pathname === '/api/image-generation/scripts/11/pages' || pathname === '/api/image-generation/script-tasks/11/pages') return send({ items: pages })
     const match = pathname.match(/^\/api\/image-generation\/pages\/(\d+)\/images\/(\d+)\/select$/)
     if (match) {
       assert.equal(request.method(), 'POST')
@@ -107,13 +112,11 @@ async function capture(name) {
     await page.locator('.el-image-viewer__close').click()
     assert.equal(selections.length, 0)
   })
-  await check('成功确认同步列表并进入空页，下一页可跳过空候选', async () => {
+  await check('成功确认同步列表并自动跳过无候选空页，进入下一个有候选页', async () => {
     await dialog().locator('.el-dialog__body').evaluate(el => { el.scrollTop = 400 })
     await confirm(1000).click()
-    await dialog().getByText('暂无图片', { exact: true }).waitFor()
-    assert.equal(await dialog().locator('.el-dialog__body').evaluate(el => el.scrollTop), 0)
-    await dialog().getByRole('button', { name: '下一页', exact: true }).click()
     await card(1200).waitFor()
+    assert.equal(await dialog().locator('.el-dialog__body').evaluate(el => el.scrollTop), 0)
     assert.equal(pages[0].selected_image_id, 1000)
   })
   await check('保存失败留在原页，重试成功才前进，末页不循环', async () => {
@@ -128,13 +131,13 @@ async function capture(name) {
     assert.equal(await card(1300).locator('.quick-confirm').count(), 0)
     await dialog().getByRole('button', { name: '关闭', exact: true }).click()
     await page.locator('.comic-quick-dialog').waitFor({ state: 'hidden' })
-    assert.equal(await page.locator('.image-card--selected').count(), 3)
+    assert.equal(await page.locator('.page-result--final').count(), 3)
   })
   await check('英文手机布局与页面下拉搜索', async () => {
     await page.evaluate(() => localStorage.setItem('comaic-locale', 'en'))
     await context.addInitScript(() => localStorage.setItem('comaic-locale', 'en'))
     await page.reload()
-    await page.getByRole('button', { name: 'Quick image selection', exact: true }).click()
+    await page.getByRole('button', { name: 'Pick Images', exact: true }).click()
     await card(1000).waitFor()
     await dialog().locator('.el-select__wrapper').click()
     await dialog().getByRole('combobox', { name: 'Comic page', exact: true }).fill('Page 4')

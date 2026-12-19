@@ -2,14 +2,9 @@
 import {
   Check,
   CircleCheck,
-  Delete,
   EditPen,
-  List,
   MagicStick,
-  MoreFilled,
   Refresh,
-  Setting,
-  View,
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
@@ -35,7 +30,6 @@ const props = withDefaults(
     llmConfigMissing: boolean
     outputLanguage: AIOutputLanguageOverride
     inheritedLanguage?: 'zh' | 'en' | null
-    timelineCount: number
     approvingPageId?: number | null
     statusFilter?: ScriptPageStatusFilter
     sectionFilter?: number | null
@@ -62,10 +56,7 @@ const emit = defineEmits<{
   'write-page': [pageNo: number]
   'review-pages': [pageNos?: number[]]
   'approve-manual': [page: ScriptPage]
-  'open-progress': []
-  'view-page': [page: ScriptPage]
   'edit-page': [page: ScriptPage]
-  'clear-page': [page: ScriptPage]
 }>()
 
 const i18n = useI18n()
@@ -90,7 +81,8 @@ const statusFilter = computed<ScriptPageStatusFilter>({
 })
 
 const sectionFilter = computed<number | null>({
-  get: () => (props.sectionFilter !== undefined ? props.sectionFilter : internalSectionFilter.value),
+  get: () =>
+    props.sectionFilter !== undefined ? props.sectionFilter : internalSectionFilter.value,
   set: (value) => {
     const normalized = typeof value === 'number' ? value : null
     internalSectionFilter.value = normalized
@@ -108,6 +100,70 @@ const searchQuery = computed<string>({
 
 const isPlanConfirmed = computed(() => props.script.plan_status === 'confirmed')
 const selectedSectionIds = ref<number[]>([])
+const writeScopeDialogVisible = ref(false)
+const writeScopeMode = ref<'unwritten' | 'sections' | 'outdated'>('unwritten')
+
+const listSeparator = computed(() =>
+  String(currentLocale.value).toLowerCase().startsWith('zh') ? '、' : ', ',
+)
+
+const sectionById = computed(() => new Map(props.sections.map((sec) => [sec.id, sec])))
+const sectionByNo = computed(() => new Map(props.sections.map((sec) => [sec.section_no, sec])))
+
+const formatSectionLabel = (sec: ScriptSection, includeRange = false): string => {
+  const head = t('workbench.section', { n: sec.section_no })
+  const title = sec.title?.trim()
+  const base = title ? `${head} · ${title}` : head
+  return includeRange ? `${base} (P${sec.page_start}–P${sec.page_end})` : base
+}
+
+const pageSectionLabel = (page: ScriptPage): string => {
+  const sec =
+    (page.section_id ? sectionById.value.get(page.section_id) : undefined) ??
+    (page.section_no ? sectionByNo.value.get(page.section_no) : undefined)
+  if (sec) return formatSectionLabel(sec, false)
+  return page.section_no ? t('workbench.section', { n: page.section_no }) : ''
+}
+
+const openWriteScopeDialog = () => {
+  writeScopeMode.value =
+    unpassedTotalCount.value > 0
+      ? 'unwritten'
+      : outdatedCount.value > 0
+        ? 'outdated'
+        : 'sections'
+  writeScopeDialogVisible.value = true
+}
+
+const canConfirmWriteScope = computed(() => {
+  if (props.writingActive || props.llmConfigMissing) return false
+  if (writeScopeMode.value === 'sections') return selectedSectionIds.value.length > 0
+  if (writeScopeMode.value === 'outdated') return outdatedCount.value > 0
+  return true
+})
+
+const submitWriteScope = () => {
+  if (!canConfirmWriteScope.value) return
+  writeScopeDialogVisible.value = false
+  if (writeScopeMode.value === 'sections') {
+    emit('write-sections', [...selectedSectionIds.value], false)
+    return
+  }
+  if (writeScopeMode.value === 'outdated') {
+    emit('write-outdated')
+    return
+  }
+  emit('write-all', false)
+}
+
+const folioToneForPage = (
+  page: ScriptPage,
+): 'default' | 'success' | 'warning' | 'danger' => {
+  if (page.script_review_status === 'passed') return 'success'
+  if (page.script_review_status === 'failed') return 'danger'
+  if (page.plan_outdated || page.script_review_status === 'reviewing') return 'warning'
+  return 'default'
+}
 
 const STATUS_FILTER_KEYS: readonly ScriptPageStatusFilter[] = [
   'all',
@@ -126,8 +182,8 @@ const visibleStatusFilterKeys = computed(() =>
   ),
 )
 
-const writtenPageCount = computed(() =>
-  props.pages.filter((page) => Boolean(page.visual_description?.trim())).length,
+const writtenPageCount = computed(
+  () => props.pages.filter((page) => Boolean(page.visual_description?.trim())).length,
 )
 
 const unpassedTotalCount = computed(
@@ -156,6 +212,7 @@ const filteredPages = computed(() => {
   return pagesInSelectedSection.value.filter((page) => {
     if (!matchesScriptPageStatusFilter(page, statusFilter.value)) return false
     if (kw) {
+      if (/^p?\d+$/.test(kw)) return page.page_no === Number(kw.replace(/^p/, ''))
       const hay = [
         `p${page.page_no}`,
         page.plan_beat,
@@ -175,8 +232,8 @@ const filteredPages = computed(() => {
   })
 })
 
-const PAGE_SIZE_OPTIONS = [30, 50, 100] as const
-const pageSize = ref<number>(30)
+const PAGE_SIZE_OPTIONS = [5, 10, 20, 50, 100] as const
+const pageSize = ref<number>(5)
 const currentPage = ref<number>(1)
 
 const totalFilteredPages = computed(() => filteredPages.value.length)
@@ -184,12 +241,9 @@ const totalPageCount = computed(() =>
   Math.max(1, Math.ceil(totalFilteredPages.value / pageSize.value)),
 )
 
-watch(
-  [() => props.script.id, statusFilter, sectionFilter, searchQuery, pageSize],
-  () => {
-    currentPage.value = 1
-  },
-)
+watch([() => props.script.id, statusFilter, sectionFilter, searchQuery, pageSize], () => {
+  currentPage.value = 1
+})
 
 watch(totalPageCount, (maxPage) => {
   if (currentPage.value > maxPage) {
@@ -263,22 +317,19 @@ const handleWriteSinglePage = async (page: ScriptPage) => {
   emit('write-page', page.page_no)
 }
 
-type CardMenuCommand = 'view' | 'rewrite' | 'review' | 'clear'
-
-const handleCardMenuCommand = (command: CardMenuCommand, page: ScriptPage) => {
-  if (command === 'view') {
-    emit('view-page', page)
-  } else if (command === 'rewrite') {
-    void handleWriteSinglePage(page)
-  } else if (command === 'review') {
-    if (!props.writingActive && !props.llmConfigMissing) {
-      emit('review-pages', [page.page_no])
-    }
-  } else if (command === 'clear') {
-    if (!props.writingActive) {
-      emit('clear-page', page)
-    }
+const pageMetaSummary = (page: ScriptPage): string[] => {
+  const items: string[] = []
+  const cast = page.character_bindings.map((c) => c.name).filter(Boolean)
+  if (cast.length > 0) {
+    items.push(`${t('workbench.cast')} ${cast.join(listSeparator.value)}`)
   }
+  const conditions = Object.values(page.scene_conditions || {})
+    .map((v) => v?.trim())
+    .filter(Boolean)
+  if (conditions.length > 0) {
+    items.push(conditions.join(' · '))
+  }
+  return items
 }
 
 defineExpose({
@@ -295,6 +346,11 @@ defineExpose({
   canApproveManual,
   failedInlineSummary,
   handleWriteSinglePage,
+  writeScopeDialogVisible,
+  writeScopeMode,
+  selectedSectionIds,
+  openWriteScopeDialog,
+  submitWriteScope,
 })
 </script>
 
@@ -310,96 +366,26 @@ defineExpose({
     </div>
 
     <template v-else>
-      <!-- Step 2 顶部动作栏 -->
+      <!-- Step 2 顶部动作栏：全部高频操作直接外置，点击继续写作后选择写作范围 -->
       <div class="write-step__toolbar sheet">
         <div class="write-step__toolbar-left">
-          <el-tooltip
-            :content="t('scripts.write.writeUnpassedTooltip')"
-            placement="top"
-            :show-after="400"
-          >
-            <el-button
-              size="small"
-              class="ai-gradient-button"
-              type="primary"
-              :icon="MagicStick"
-              :loading="writingActive"
-              :disabled="writingActive || llmConfigMissing"
-              @click="emit('write-all', false)"
-            >
-              {{ writePrimaryLabel }}
-            </el-button>
-          </el-tooltip>
           <el-button
-            v-if="outdatedCount > 0"
             size="small"
-            type="warning"
-            plain
-            :icon="Refresh"
+            class="ai-gradient-button"
+            type="primary"
+            :icon="MagicStick"
+            :loading="writingActive"
             :disabled="writingActive || llmConfigMissing"
-            @click="emit('write-outdated')"
+            @click="openWriteScopeDialog"
           >
-            {{ t('scripts.write.rewriteOutdated', { count: outdatedCount }) }}
+            {{ writePrimaryLabel }}
           </el-button>
-          <el-select
-            v-model="selectedSectionIds"
-            multiple
-            collapse-tags
-            size="small"
-            class="write-step__sections-select"
-            :disabled="writingActive"
-            :aria-label="t('scripts.write.selectSectionsPlaceholder')"
-            :placeholder="t('scripts.write.selectSectionsPlaceholder')"
-          >
-            <el-option
-              v-for="sec in sections"
-              :key="sec.id"
-              :value="sec.id"
-              :label="`S${sec.section_no} ${sec.title || ''} (P${sec.page_start}-${sec.page_end})`"
-            />
-          </el-select>
-          <el-button
-            v-if="selectedSectionIds.length > 0"
-            size="small"
-            plain
+          <OutputLanguageSelect
+            v-model="localOutputLanguage"
+            :inherited-language="inheritedLanguage"
+            variant="compact"
             :disabled="writingActive || llmConfigMissing"
-            @click="emit('write-sections', selectedSectionIds, false)"
-          >
-            {{ t('scripts.write.writeSelectedSections', { count: selectedSectionIds.length }) }}
-          </el-button>
-        </div>
-
-        <div class="write-step__toolbar-right">
-          <el-popover placement="bottom-end" :width="260" trigger="click">
-            <template #reference>
-              <el-button
-                size="small"
-                :plain="localOutputLanguage !== null"
-                :text="localOutputLanguage === null"
-                :type="localOutputLanguage !== null ? 'primary' : undefined"
-                :icon="Setting"
-                :disabled="writingActive || llmConfigMissing"
-                :aria-label="t('aiOutputLanguage.label')"
-              >
-                <span v-if="localOutputLanguage !== null">
-                  {{
-                    t('aiOutputLanguage.overrideBadge', {
-                      lang: t(`aiOutputLanguage.names.${localOutputLanguage}`),
-                    })
-                  }}
-                </span>
-              </el-button>
-            </template>
-            <div class="write-step__lang-popover">
-              <strong class="write-step__lang-title">{{ t('aiOutputLanguage.label') }}</strong>
-              <OutputLanguageSelect
-                v-model="localOutputLanguage"
-                :inherited-language="inheritedLanguage"
-                variant="form"
-                :disabled="writingActive || llmConfigMissing"
-              />
-            </div>
-          </el-popover>
+          />
           <el-button
             size="small"
             plain
@@ -409,30 +395,22 @@ defineExpose({
           >
             {{ t('scripts.actions.reviewPending', { count: unpassedWrittenPages.length }) }}
           </el-button>
-          <el-button size="small" plain :icon="List" @click="emit('open-progress')">
-            {{ t('scripts.progress.title') }}
-            <span v-if="timelineCount > 0" class="tabular">({{ timelineCount }})</span>
-          </el-button>
         </div>
-      </div>
 
-      <!-- 筛选栏 -->
-      <div class="write-step__filters sheet">
-        <div class="write-step__filter-pills" role="group" :aria-label="t('scripts.filters.status')">
-          <el-button
-            v-for="filterKey in visibleStatusFilterKeys"
-            :key="filterKey"
-            size="small"
-            :type="statusFilter === filterKey ? 'primary' : undefined"
-            :plain="statusFilter !== filterKey"
-            :aria-pressed="statusFilter === filterKey"
-            @click="statusFilter = filterKey"
-          >
-            {{ t(`scripts.filters.${filterKey}`) }}
-            <span class="write-step__pill-count tabular">({{ filterCounts[filterKey] }})</span>
-          </el-button>
-        </div>
         <div class="write-step__filter-controls">
+          <el-select
+            v-model="statusFilter"
+            size="small"
+            class="write-step__status-filter"
+            :aria-label="t('workbench.reviewFilter')"
+          >
+            <el-option
+              v-for="k in visibleStatusFilterKeys"
+              :key="k"
+              :value="k"
+              :label="`${t('scripts.filters.' + k)} (${filterCounts[k]})`"
+            />
+          </el-select>
           <el-select
             v-model="sectionFilter"
             clearable
@@ -445,7 +423,7 @@ defineExpose({
               v-for="sec in sections"
               :key="sec.id"
               :value="sec.id"
-              :label="`S${sec.section_no} ${sec.title}`"
+              :label="formatSectionLabel(sec, true)"
             />
           </el-select>
           <el-input
@@ -459,7 +437,97 @@ defineExpose({
         </div>
       </div>
 
-      <!-- 页面脚本列表 -->
+      <el-dialog
+        v-model="writeScopeDialogVisible"
+        append-to-body
+        :title="t('scripts.write.scopeDialogTitle')"
+        width="min(520px, 94vw)"
+      >
+        <div class="write-scope-dialog">
+          <label
+            class="write-scope-option"
+            :class="{ 'is-selected': writeScopeMode === 'unwritten' }"
+          >
+            <input
+              v-model="writeScopeMode"
+              type="radio"
+              name="script-write-scope"
+              value="unwritten"
+            />
+            <div class="write-scope-option__copy">
+              <strong>{{ t('scripts.write.scopeAllUnwritten', { count: unpassedTotalCount }) }}</strong>
+              <span>{{ t('scripts.write.writeUnpassedTooltip') }}</span>
+            </div>
+          </label>
+
+          <label
+            class="write-scope-option"
+            :class="{ 'is-selected': writeScopeMode === 'sections' }"
+          >
+            <input
+              v-model="writeScopeMode"
+              type="radio"
+              name="script-write-scope"
+              value="sections"
+            />
+            <div class="write-scope-option__copy">
+              <strong>{{ t('scripts.write.scopeBySections') }}</strong>
+              <span>{{ t('scripts.write.scopeBySectionsHint') }}</span>
+            </div>
+          </label>
+
+          <div v-if="writeScopeMode === 'sections'" class="write-scope-sections">
+            <el-select
+              v-model="selectedSectionIds"
+              multiple
+              filterable
+              collapse-tags
+              collapse-tags-tooltip
+              class="write-scope-sections__select"
+              :aria-label="t('scripts.write.selectSectionsPlaceholder')"
+              :placeholder="t('scripts.write.selectSectionsPlaceholder')"
+            >
+              <el-option
+                v-for="sec in sections"
+                :key="sec.id"
+                :value="sec.id"
+                :label="formatSectionLabel(sec, true)"
+              />
+            </el-select>
+          </div>
+
+          <label
+            v-if="outdatedCount > 0"
+            class="write-scope-option"
+            :class="{ 'is-selected': writeScopeMode === 'outdated' }"
+          >
+            <input
+              v-model="writeScopeMode"
+              type="radio"
+              name="script-write-scope"
+              value="outdated"
+            />
+            <div class="write-scope-option__copy">
+              <strong>{{ t('scripts.write.rewriteOutdated', { count: outdatedCount }) }}</strong>
+              <span>{{ t('scripts.write.scopeOutdatedHint') }}</span>
+            </div>
+          </label>
+        </div>
+
+        <template #footer>
+          <el-button @click="writeScopeDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+          <el-button
+            type="primary"
+            class="ai-gradient-button"
+            :icon="MagicStick"
+            :disabled="!canConfirmWriteScope"
+            @click="submitWriteScope"
+          >
+            {{ t('scripts.write.startScopeAction') }}
+          </el-button>
+        </template>
+      </el-dialog>
+
       <div class="write-step__list sheet">
         <el-empty v-if="filteredPages.length === 0" :description="t('scripts.pages.empty')" />
         <div v-else class="page-cards">
@@ -473,38 +541,43 @@ defineExpose({
               approvingPageId === page.id,
               approvingPageId !== null,
               currentLocale,
+              sections.length,
             ]"
             class="page-row"
           >
             <div class="page-row__meta">
-              <PageFolioBadge :page-no="page.page_no" />
-              <span v-if="page.section_no" class="page-row__sec tabular">S{{ page.section_no }}</span>
-              <el-tag
-                size="small"
-                :type="reviewTagType(page.script_review_status)"
-                effect="light"
-              >
-                {{ t(`scripts.reviewStatus.${page.script_review_status}`) }}
-              </el-tag>
-              <el-tag
-                v-if="page.script_source === 'manual' && page.visual_description"
-                size="small"
-                type="info"
-                effect="plain"
-              >
-                {{ t('scripts.scriptSource.manual') }}
-              </el-tag>
-              <el-tag v-if="page.plan_outdated" size="small" type="warning" effect="plain">
-                {{ t('scripts.write.planOutdatedBadge') }}
-              </el-tag>
+              <div class="page-row__meta-top">
+                <PageFolioBadge :page-no="page.page_no" :tone="folioToneForPage(page)" />
+                <el-tag size="small" :type="reviewTagType(page.script_review_status)" effect="light">
+                  {{ t(`scripts.reviewStatus.${page.script_review_status}`) }}
+                </el-tag>
+              </div>
+              <span v-if="pageSectionLabel(page)" class="page-row__sec" :title="pageSectionLabel(page)">
+                {{ pageSectionLabel(page) }}
+              </span>
               <span class="page-row__scene">
                 {{ page.scene_name || page.planned_scene_name || '-' }}
               </span>
+              <div
+                v-if="(page.script_source === 'manual' && page.visual_description) || page.plan_outdated"
+                class="page-row__meta-tags"
+              >
+                <el-tag
+                  v-if="page.script_source === 'manual' && page.visual_description"
+                  size="small"
+                  type="info"
+                  effect="plain"
+                >
+                  {{ t('scripts.scriptSource.manual') }}
+                </el-tag>
+                <el-tag v-if="page.plan_outdated" size="small" type="warning" effect="plain">
+                  {{ t('scripts.write.planOutdatedBadge') }}
+                </el-tag>
+              </div>
             </div>
 
             <div class="page-row__body">
-              <p v-if="page.plan_beat" class="page-row__beat">
-                <strong>{{ t('scripts.plan.pageBeatShort') }}{{ t('reviewRules.labelSeparator') }}</strong>
+              <p v-if="page.plan_beat && !page.visual_description" class="page-row__beat">
                 {{ page.plan_beat }}
               </p>
               <p v-if="page.visual_description" class="page-row__summary">
@@ -513,55 +586,95 @@ defineExpose({
               <p v-else class="page-row__empty-script">
                 {{ t('scripts.pages.noScript') }}
               </p>
-              <div
-                v-if="failedInlineSummary(page)"
-                class="page-row__failed-summary"
-                role="alert"
-              >
+              <div v-if="page.dialogue" class="editor-line">{{ page.dialogue }}</div>
+              <div v-if="pageMetaSummary(page).length > 0" class="page-row__inline-meta">
+                <span v-for="(meta, idx) in pageMetaSummary(page)" :key="idx" class="page-row__meta-chip">
+                  {{ meta }}
+                </span>
+              </div>
+              <div v-if="failedInlineSummary(page)" class="page-row__failed-summary" role="alert">
                 <el-icon aria-hidden="true"><WarningFilled /></el-icon>
                 <span>{{ failedInlineSummary(page) }}</span>
               </div>
             </div>
 
-            <!-- 每张卡片至多 3 个可见按钮，次要操作收纳至“更多操作”菜单，零无标签图标按钮 -->
+            <!-- 按页面状态只保留 2–3 个高频竖排动作；完整详情与清空脚本统一归入编辑抽屉 -->
             <div class="page-row__actions">
-              <el-button
-                v-if="canApproveManual(page)"
-                size="small"
-                type="success"
-                plain
-                :icon="CircleCheck"
-                :loading="approvingPageId === page.id"
-                :disabled="writingActive || (approvingPageId !== null && approvingPageId !== page.id)"
-                @click="emit('approve-manual', page)"
-              >
-                {{ t('scripts.actions.approveManual') }}
-              </el-button>
+              <template v-if="!page.visual_description">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :icon="MagicStick"
+                  :disabled="writingActive || llmConfigMissing"
+                  @click="handleWriteSinglePage(page)"
+                >
+                  {{ t('scripts.write.writePage') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  text
+                  :icon="EditPen"
+                  :disabled="writingActive"
+                  @click="emit('edit-page', page)"
+                >
+                  {{ t('scripts.actions.manualWrite') }}
+                </el-button>
+              </template>
 
-              <el-button
-                size="small"
-                text
-                type="primary"
-                :icon="EditPen"
-                :disabled="writingActive"
-                @click="emit('edit-page', page)"
-              >
-                {{ t('scripts.actions.editPage') }}
-              </el-button>
+              <template v-else-if="canApproveManual(page)">
+                <el-button
+                  size="small"
+                  text
+                  type="success"
+                  :icon="CircleCheck"
+                  :loading="approvingPageId === page.id"
+                  :disabled="
+                    writingActive || (approvingPageId !== null && approvingPageId !== page.id)
+                  "
+                  @click="emit('approve-manual', page)"
+                >
+                  {{ t('scripts.actions.approveManual') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :icon="EditPen"
+                  :disabled="writingActive"
+                  @click="emit('edit-page', page)"
+                >
+                  {{ t('scripts.actions.editPage') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  text
+                  :icon="Check"
+                  :disabled="writingActive || llmConfigMissing"
+                  @click="emit('review-pages', [page.page_no])"
+                >
+                  {{ t('scripts.actions.reviewPage') }}
+                </el-button>
+              </template>
 
-              <template v-if="!canApproveManual(page)">
+              <template v-else>
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  :icon="EditPen"
+                  :disabled="writingActive"
+                  @click="emit('edit-page', page)"
+                >
+                  {{ t('scripts.actions.editPage') }}
+                </el-button>
                 <el-tooltip
                   v-if="isManualProtected(page)"
                   :content="t('scripts.write.manualRewriteProtectedTooltip')"
                   placement="top"
                 >
                   <span class="page-row__tooltip-wrap">
-                    <el-button
-                      size="small"
-                      text
-                      :icon="Refresh"
-                      disabled
-                    >
+                    <el-button size="small" text :icon="Refresh" disabled>
                       {{ t('scripts.write.rewritePage') }}
                     </el-button>
                   </span>
@@ -574,59 +687,25 @@ defineExpose({
                   :disabled="writingActive || llmConfigMissing"
                   @click="handleWriteSinglePage(page)"
                 >
-                  {{
-                    page.visual_description
-                      ? t('scripts.write.rewritePage')
-                      : t('scripts.write.writePage')
-                  }}
+                  {{ t('scripts.write.rewritePage') }}
+                </el-button>
+                <el-button
+                  v-if="page.script_review_status !== 'passed'"
+                  size="small"
+                  text
+                  type="warning"
+                  :icon="Check"
+                  :disabled="writingActive || llmConfigMissing"
+                  @click="emit('review-pages', [page.page_no])"
+                >
+                  {{ t('scripts.actions.reviewPage') }}
                 </el-button>
               </template>
-
-              <el-dropdown
-                v-if="page.visual_description"
-                trigger="click"
-                @command="(cmd: CardMenuCommand) => handleCardMenuCommand(cmd, page)"
-              >
-                <el-button size="small" text :icon="MoreFilled">
-                  {{ t('scripts.actions.more') }}
-                </el-button>
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item command="view" :icon="View">
-                      {{ t('scripts.actions.view') }}
-                    </el-dropdown-item>
-                    <el-dropdown-item
-                      v-if="canApproveManual(page)"
-                      command="rewrite"
-                      :icon="Refresh"
-                      disabled
-                      :title="t('scripts.write.manualRewriteProtectedTooltip')"
-                    >
-                      {{ t('scripts.write.rewritePage') }}
-                    </el-dropdown-item>
-                    <el-dropdown-item
-                      command="review"
-                      :icon="Check"
-                      :disabled="writingActive || llmConfigMissing"
-                    >
-                      {{ t('scripts.actions.reviewPage') }}
-                    </el-dropdown-item>
-                    <el-dropdown-item
-                      command="clear"
-                      :icon="Delete"
-                      divided
-                      :disabled="writingActive"
-                    >
-                      {{ t('scripts.actions.clearScript') }}
-                    </el-dropdown-item>
-                  </el-dropdown-menu>
-                </template>
-              </el-dropdown>
             </div>
           </article>
         </div>
 
-        <div v-if="totalFilteredPages > pageSize" class="write-step__pagination">
+        <div v-if="totalFilteredPages > PAGE_SIZE_OPTIONS[0]" class="write-step__pagination">
           <el-pagination
             v-model:current-page="currentPage"
             v-model:page-size="pageSize"
@@ -676,106 +755,154 @@ defineExpose({
   min-width: 0;
 }
 
-.write-step__toolbar-left :deep(.el-button + .el-button),
-.write-step__toolbar-right :deep(.el-button + .el-button),
-.write-step__filter-pills :deep(.el-button + .el-button) {
+.write-step__toolbar-left :deep(.el-button + .el-button) {
   margin-left: 0;
 }
 
-.write-step__pill-count {
-  margin-left: 2px;
-  opacity: 0.85;
-}
-
-.write-step__sections-select {
-  width: 176px;
+.write-step__status-filter {
+  width: 148px;
   max-width: 100%;
   flex-shrink: 0;
 }
 
 .write-step__section-filter {
-  width: 156px;
+  width: 210px;
   max-width: 100%;
   flex-shrink: 0;
 }
 
 .write-step__search {
-  width: 240px;
+  width: 200px;
   max-width: 100%;
   flex-shrink: 0;
 }
 
-.write-step__lang-popover {
+.write-scope-dialog {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
-.write-step__lang-title {
-  font-size: 12px;
+.write-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.write-scope-option.is-selected {
+  border-color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+
+.write-scope-option input {
+  margin-top: 3px;
+  accent-color: var(--c-accent);
+}
+
+.write-scope-option__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.write-scope-option__copy strong {
+  color: var(--c-ink-primary);
+  font-size: 13px;
   font-weight: 600;
-  color: var(--c-ink-secondary);
+}
+
+.write-scope-option__copy span {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.write-scope-sections {
+  padding: 4px 0 2px;
+}
+
+.write-scope-sections__select {
+  width: 100%;
 }
 
 .write-step__list {
-  padding: 14px 16px;
+  padding: 6px 18px 14px;
   min-width: 0;
 }
 
 .page-cards {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
-}
-
-@media (min-width: 1280px) {
-  .page-cards {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-  }
-}
-
-@media (min-width: 2000px) {
-  .page-cards {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 .write-step__pagination {
   display: flex;
   justify-content: flex-end;
   padding-top: 12px;
-  margin-top: 12px;
+  margin-top: 8px;
   border-top: 1px solid var(--c-border);
 }
 
+/* 单层白卡片内用 1px 细分隔线排布宽行，右列定宽竖向排列 2–3 个高频按钮。 */
 .page-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-md);
-  background: var(--c-surface);
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr) 108px;
+  align-items: start;
+  gap: 8px 18px;
+  padding: 14px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--c-border);
+  border-radius: 0;
+  background: transparent;
   min-width: 0;
   content-visibility: auto;
   contain-intrinsic-size: auto 136px;
+  transition: background-color 140ms ease;
+}
+
+.page-row:last-child {
+  border-bottom: 0;
+}
+
+.page-row:hover {
+  background: var(--c-surface-subtle);
 }
 
 .page-row__meta {
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.page-row__meta-top,
+.page-row__meta-tags {
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
 .page-row__sec {
-  font-family: var(--font-mono);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
-  color: var(--c-ink-muted);
+  color: var(--c-ink-secondary);
 }
 
 .page-row__scene {
@@ -834,12 +961,37 @@ defineExpose({
   font-size: 14px;
 }
 
-.page-row__actions {
+.page-row__inline-meta {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+.page-row__meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.page-row__actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding-left: 10px;
+  border-left: 1px solid var(--c-border-subtle);
+}
+
+.page-row__actions :deep(.el-button) {
+  min-height: 26px;
+  padding: 2px 6px;
 }
 
 .page-row__actions :deep(.el-button + .el-button) {
@@ -848,6 +1000,21 @@ defineExpose({
 
 .page-row__tooltip-wrap {
   display: inline-flex;
+}
+
+@media (max-width: 960px) {
+  .page-row {
+    grid-template-columns: 164px minmax(0, 1fr);
+  }
+
+  .page-row__actions {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    padding-left: 0;
+    border-left: 0;
+  }
 }
 
 @media (max-width: 767.98px) {
@@ -861,6 +1028,7 @@ defineExpose({
     width: 100%;
   }
 
+  .write-step__status-filter,
   .write-step__sections-select,
   .write-step__section-filter,
   .write-step__search {
@@ -868,7 +1036,8 @@ defineExpose({
   }
 
   .page-row {
-    padding: 10px 12px;
+    grid-template-columns: 1fr;
+    padding: 12px 2px;
   }
 
   .page-row__actions {

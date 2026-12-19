@@ -19,6 +19,7 @@ export type WorkspaceActivity = {
   status: ActivityStatus
   progress: number | null
   route: string
+  drawingVersionId?: number
   projectId: number | null
   jobId?: number
   scriptId?: number
@@ -44,6 +45,7 @@ export const positiveId = (value: unknown): number | null => {
 
 const locatorFields = {
   projectId: 'project_id',
+  drawingVersionId: 'drawing_version_id',
   scriptId: 'script_id',
   batchId: 'batch_id',
   characterId: 'character_id',
@@ -92,6 +94,8 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
   }
   const params = new URLSearchParams()
   if (ids.projectId) params.set('project_id', String(ids.projectId))
+  if (ids.drawingVersionId) params.set('drawing_version_id', String(ids.drawingVersionId))
+  if (ids.scriptId) params.set('script_id', String(ids.scriptId))
   const original = new URL(activity.route, 'http://workspace.local')
   const defaultTab =
     activity.kind === 'characterExtraction'
@@ -114,8 +118,6 @@ export const activityRoute = (activity: WorkspaceActivity): string => {
       const id = ids[field as keyof typeof locatorFields]
       if (id) params.set(key, String(id))
     }
-  } else {
-    params.set('activity_legacy', '1')
   }
   return `${pathByKind[activity.kind]}?${params}`
 }
@@ -282,7 +284,7 @@ export const deriveActivityFromJob = (
       ? positiveId(lastProgress?.script_id)
       : null
   const resolvedScriptId =
-    existing?.scriptId ??
+    job.script_id ?? existing?.scriptId ??
     (kind === 'scriptPlan' || kind === 'scriptWrite' ? job.target_id : progressScriptId ?? undefined)
 
   return {
@@ -294,6 +296,7 @@ export const deriveActivityFromJob = (
     route: existing?.route || defaultRouteForJob(job, resolvedScriptId ?? null),
     projectId: existing?.projectId ?? job.project_id,
     jobId: job.id,
+    drawingVersionId: job.drawing_version_id ?? existing?.drawingVersionId,
     scriptId: resolvedScriptId,
     batchId: existing?.batchId ?? (kind === 'imageGeneration' ? job.target_id : undefined),
     characterId: existing?.characterId,

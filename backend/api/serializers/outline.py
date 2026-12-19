@@ -73,6 +73,8 @@ def outline_version_to_response(
         refs = []
     return OutlineVersionResponse(
         version_id=version.id,
+        target_pages=version.target_pages,
+        author_decisions=version.author_decisions,
         project_id=version.project_id,
         version_no=version.version_no,
         outline=version.content,

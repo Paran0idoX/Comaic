@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
+from backend.tests.job_test_helpers import review_preview
 from backend.api.scripts import project_pages_router, router as scripts_router
 from backend.api.serializers.scripts import (
     extract_blocked_review_annotations,
@@ -199,7 +200,7 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
 
     with db_session_factory() as session:
         service = ScriptWritingService(ComicRepository(session))
-        _script, job = service.submit_review_job(script_id=script_id)
+        _script, job = service.submit_review_job(expected_pages=review_preview(service, script_id), script_id=script_id)
         final_job, events = await run_script_review_job(session, job.id)
         assert final_job.status == JobStatus.SUCCEEDED
 
@@ -240,6 +241,7 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
         edit_resp = client.put(
             f"/api/scripts/pages/{page1_id}",
             json={
+                "expected_updated_at": script_pages[1]["updated_at"],
                 "scene_id": scene_id,
                 "section_character_ids": [hero_id],
                 "scene_conditions": {
@@ -270,7 +272,7 @@ async def test_blocked_annotations_exposed_in_events_and_http_and_cleared_on_edi
             session.commit()
 
             service = ScriptWritingService(ComicRepository(session))
-            _script, structural_job = service.submit_review_job(script_id=script_id, page_nos=[1])
+            _script, structural_job = service.submit_review_job(expected_pages=review_preview(service, script_id, [1]), script_id=script_id)
             final_structural_job, _ = await run_script_review_job(session, structural_job.id)
             assert final_structural_job.status == JobStatus.SUCCEEDED
 

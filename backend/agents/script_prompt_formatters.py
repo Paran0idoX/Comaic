@@ -80,6 +80,10 @@ def format_previous_context(previous_context: dict[str, Any] | None) -> str:
         parts.append("最近两个已完成分段的完整页面脚本：")
         parts.extend(_format_recent_section(section) for section in recent_sections)
 
+    opening = previous_context.get("next_section")
+    if opening:
+        parts.append(f"下段开场（只读） {opening['title']}\n"
+                     f"{opening.get('opening_beat') or ''}\n{opening.get('opening_visual') or ''}")
     known_scenes = previous_context.get("known_scenes") or []
     if known_scenes:
         parts.append("此前已经出现过的场景设定：")

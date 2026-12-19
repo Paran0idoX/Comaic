@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from copy import deepcopy
+from datetime import datetime
 from dataclasses import dataclass
 import logging
 import time
@@ -223,6 +224,7 @@ class ScriptWritingService:
         self,
         *,
         page_id: int,
+        expected_updated_at: datetime | None = None,
         visual_description: str,
         composition: str,
         temporary_state: str = "",
@@ -275,6 +277,8 @@ class ScriptWritingService:
                 else SceneConditions.model_validate(scene_conditions).model_dump()
             )
 
+        if expected_updated_at is not None:
+            self.repository.claim_page_edit(page.id, expected_updated_at)
         return self.repository.save_page_script(
             page_id=page.id,
             scene_id=resolved_scene_id,
@@ -472,7 +476,7 @@ class ScriptWritingService:
         self,
         *,
         script_id: int,
-        page_nos: list[int] | None = None,
+        expected_pages: dict[int, tuple[int, int]],
         output_language: AIOutputLanguage | str | None = None,
         ui_locale: str | None = None,
     ) -> tuple[ComicScript, BackgroundJob]:
@@ -483,20 +487,11 @@ class ScriptWritingService:
         if script.outline_version_id is None or script.outline_version is None:
             raise AppError("outline.version_not_found", status_code=404)
 
-        normalized_requested: list[int] | None = None
-        if page_nos is not None:
-            normalized_requested = [int(pno) for pno in page_nos]
-            if (
-                not normalized_requested
-                or any(pno <= 0 for pno in normalized_requested)
-                or len(normalized_requested) != len(set(normalized_requested))
-            ):
-                raise AppError("common.validation_error", status_code=422)
-
-        target_pages = self._select_pages_for_review(
-            script_id=script.id,
-            page_nos=normalized_requested,
-        )
+        if not expected_pages:
+            raise AppError("common.validation_error", status_code=422)
+        target_pages = self._select_pages_for_review(script_id=script.id, page_nos=list(expected_pages))
+        if {page.page_no: (page.id, page.plan_version) for page in target_pages} != expected_pages:
+            raise AppError("script.review_pages_changed", status_code=409)
         frozen = self._freeze_common_job_params(
             output_language=output_language,
             ui_locale=ui_locale,
@@ -730,6 +725,13 @@ class ScriptWritingService:
             pages_by_section_id.setdefault(page.section_id, []).append(page)
 
         works: list[SectionReviewWork] = []
+        # 以全剧本实际页序寻找相邻页。相邻页只读，不扩大复审目标或写入范围。
+        ordered = sorted(self.repository.list_script_pages(script.id), key=lambda page: page.page_no)
+        neighbours = {
+            page.id: [self._page_to_writer_payload(other) for other in
+                      ordered[max(0, index - 1):index + 2] if other.id != page.id and other.visual_description]
+            for index, page in enumerate(ordered) if page.section_id in pages_by_section_id
+        }
         for section in self.repository.list_script_sections(script.id, include_pages=True):
             sec_pages = pages_by_section_id.get(section.id)
             if not sec_pages:
@@ -742,6 +744,7 @@ class ScriptWritingService:
                         page.bound_scene
                     )
             visual["scenes"] = list(scene_map.values())
+            visual["adjacent"] = {p.page_no: neighbours[p.id] for p in sec_pages}
             works.append(
                 SectionReviewWork(
                     section=self._section_snapshot(section),
@@ -1547,7 +1550,8 @@ class ScriptWritingService:
                             pages=valid_pages,
                             on_page_review=emit,
                             outline=outline,
-                            current_section=section.to_agent_payload(visual["page_plan"]),
+                            current_section={**section.to_agent_payload(visual["page_plan"]),
+                                             "adjacent": visual["adjacent"]},
                             section_scenes=visual["scenes"],
                             section_characters=visual["characters"],
                             outline_characters=project_characters,
@@ -1713,11 +1717,11 @@ class ScriptWritingService:
     def _build_previous_sections_context(
         self, *, script_id: int, current_section_no: int
     ) -> dict[str, Any]:
-        sections = [
-            sec
-            for sec in self.repository.list_script_sections(script_id, include_pages=True)
-            if sec.section_no < current_section_no
-        ]
+        ordered = sorted(self.repository.list_script_sections(script_id, include_pages=True),
+                         key=lambda item: item.section_no)
+        sections = [sec for sec in ordered if sec.section_no < current_section_no]
+        next_section = next((sec for sec in ordered if sec.section_no > current_section_no), None)
+        opening = min(next_section.pages, key=lambda item: item.page_no, default=None) if next_section else None
         summaries: list[dict[str, Any]] = []
         for sec in sections:
             sec_pages = sorted(sec.pages, key=lambda item: item.page_no)
@@ -1780,6 +1784,12 @@ class ScriptWritingService:
             )
 
         return {
+            "next_section": {
+                "section_no": next_section.section_no,
+                "title": next_section.title,
+                "opening_beat": opening.plan_beat if opening else None,
+                "opening_visual": opening.visual_description if opening else None,
+            } if next_section else None,
             "completed_section_summaries": summaries,
             "recent_full_sections": recent_full,
             "known_scenes": [

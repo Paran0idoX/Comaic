@@ -134,6 +134,9 @@ class ImageGenerationPageResponse(BaseModel):
     positive_prompt: str | None
     status: str
     selected_image_id: int | None
+    review_image_id: int | None = None
+    scope_revision: str
+    selection_revision: int
     latest_spec_id: int | None = None
     spec_source: ImageSpecSource | None = None
     spec_stale: bool = False
@@ -155,13 +158,28 @@ class ImageGenerationPageListResponse(BaseModel):
     items: list[ImageGenerationPageResponse]
 
 
-class GenerateImagesRequest(BaseModel):
-    """批量或单页图片生成请求体。"""
+class RestoreSelectionRequest(BaseModel, extra="forbid"):
+    """恢复本次选图前的状态。当前选择必须仍与用户看到的一致。"""
+
+    expected_revision: int = Field(ge=0)
+    expected_image_id: int = Field(gt=0)
+    previous_image_id: int | None = Field(default=None, gt=0)
+    previous_under_review: bool = False
+
+
+class ContinueBatchRequest(BaseModel, extra="forbid"):
+    """仅接受本批次的冻结参数，续跑不允许改变范围。"""
 
     tool_preset_id: int = Field(gt=0)
     poll_interval_seconds: float = Field(default=2.0, ge=0.5, le=20)
     wait_timeout_seconds: float = Field(default=600.0, ge=30, le=3600)
     candidates_per_page: int = Field(default=1, ge=1, le=4)
+    seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE
+
+
+class GeneratePageRequest(ContinueBatchRequest):
+    """逐页生成必须校验预览修订。"""
+
     width: int = Field(
         default=1024,
         ge=MIN_RENDER_DIMENSION,
@@ -176,15 +194,26 @@ class GenerateImagesRequest(BaseModel):
         multiple_of=RENDER_DIMENSION_STEP,
         strict=True,
     )
-    seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE
-    page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(default=None, min_length=1)
+    expected_scope: dict[
+        Annotated[int, Field(gt=0)], Annotated[str, Field(min_length=1, max_length=128)]
+    ] = Field(min_length=1)
     negative_prompt: str | None = None
     negative_prompt_preset_id: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
-    def validate_pixel_budget(self) -> "GenerateImagesRequest":
+    def validate_pixel_budget(self) -> "GeneratePageRequest":
         if self.width * self.height > MAX_RENDER_PIXELS:
             raise ValueError(f"Total pixel count cannot exceed {MAX_RENDER_PIXELS}.")
+        return self
+
+
+class GenerateImagesRequest(GeneratePageRequest):
+    page_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_page_scope(self) -> "GenerateImagesRequest":
+        if len(self.page_ids) != len(set(self.page_ids)) or set(self.page_ids) != set(self.expected_scope):
+            raise ValueError("Page IDs must match the preview exactly.")
         return self
 
 
@@ -209,7 +238,7 @@ class GenerationTaskResponse(BaseModel):
     task_kind: str
     seed_strategy: str | None
     candidate_count: int
-    comfy_prompt_id: str | None
+    external_request_id: str | None
     status: str
     batch_size: int
     error_code: str | None = None

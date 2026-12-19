@@ -7,6 +7,7 @@ import asyncio
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.api.drawings import require_drawing
 from backend.api.schemas.jobs import job_to_response
 from backend.api.schemas.references import (
     CreateReferenceBatchRequest,
@@ -236,8 +237,7 @@ def catalog():
 
 @router.get(
     "/projects/{project_id}/characters",
-    response_model=ReferenceCharacterListResponse,
-)
+    response_model=ReferenceCharacterListResponse, dependencies=[Depends(require_drawing)])
 def list_project_characters(
     project_id: int,
     http_request: Request,
@@ -313,8 +313,7 @@ async def prepare_preview(
 
 @router.post(
     "/projects/{project_id}/prompt-preview",
-    response_model=ReferencePromptPreviewResponse,
-)
+    response_model=ReferencePromptPreviewResponse, dependencies=[Depends(require_drawing)])
 async def preview(
     project_id: int,
     payload: ReferencePromptPreviewRequest,
@@ -336,8 +335,7 @@ async def preview(
 @router.post(
     "/projects/{project_id}/prompt-preview/batch",
     response_model=ReferencePromptBatchJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def preview_batch(
     project_id: int,
     payload: ReferencePromptBatchPreviewRequest,
@@ -367,8 +365,7 @@ def preview_batch(
 
 @router.get(
     "/projects/{project_id}/generation-tasks",
-    response_model=ReferenceTaskListResponse,
-)
+    response_model=ReferenceTaskListResponse, dependencies=[Depends(require_drawing)])
 def list_tasks(
     project_id: int,
     request: Request,
@@ -396,8 +393,7 @@ def list_tasks(
 @router.post(
     "/projects/{project_id}/generation-tasks",
     response_model=ReferenceTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def create_task(
     project_id: int,
     payload: CreateReferenceTaskRequest,
@@ -425,8 +421,7 @@ def create_task(
 @router.post(
     "/projects/{project_id}/generation-tasks/batch",
     response_model=ReferenceTaskBatchJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def create_batch(
     project_id: int,
     payload: CreateReferenceBatchRequest,
@@ -459,7 +454,7 @@ def create_batch(
     return result
 
 
-@router.get("/generation-tasks/{task_id}", response_model=ReferenceTaskResponse)
+@router.get("/generation-tasks/{task_id}", response_model=ReferenceTaskResponse, dependencies=[Depends(require_drawing)])
 def get_task(
     task_id: int,
     request: Request,
@@ -474,8 +469,7 @@ def get_task(
 @router.post(
     "/generation-tasks/{task_id}/continue",
     response_model=ReferenceTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def continue_task(
     task_id: int,
     request: Request,
@@ -496,8 +490,7 @@ def continue_task(
 
 @router.post(
     "/generation-tasks/{task_id}/candidate-sets/{candidate_index}/approve",
-    response_model=ReferenceTaskResponse,
-)
+    response_model=ReferenceTaskResponse, dependencies=[Depends(require_drawing)])
 def approve_candidate_set(
     task_id: int,
     candidate_index: int,
@@ -514,7 +507,7 @@ def approve_candidate_set(
         raise http_exception(exc, request_locale(http_request)) from exc
 
 
-@router.post("/images/{image_id}/approve", response_model=VisualAssetResponse)
+@router.post("/images/{image_id}/approve", response_model=VisualAssetResponse, dependencies=[Depends(require_drawing)])
 def approve_image(
     image_id: int,
     request: Request,

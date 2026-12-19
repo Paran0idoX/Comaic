@@ -23,6 +23,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.tests.job_test_helpers import preview_generation
 from backend.api.image_generation import router as image_generation_router
 from backend.api.image_specs import router as image_specs_router
 from backend.api.jobs import router as jobs_router
@@ -470,6 +471,21 @@ def _seed_generation_assets_and_preset(session: Session, store: LocalObjectStore
     return script.id, [page.id for page in pages], preset.id
 
 
+def _render_fixture(factory, render_id):
+    """这些测试从已有绘制素材开始，为合成的绘制数据创建作者端归属。"""
+    from backend.models.comic import ComicScript, ComicProject, DrawingVersion
+    with factory() as db:
+        target = db.get(ComicScript, render_id)
+        source = ComicScript(project=ComicProject(title="Source"), title="Script", total_pages=target.total_pages)
+        db.add(source)
+        db.flush()
+        version = DrawingVersion(script_id=source.id, render_project_id=target.project_id,
+                                 render_script_id=target.id, name="A")
+        db.add(version)
+        db.commit()
+        return {"drawing_version_id": version.id}
+
+
 def _build_stage6_app(
     factory,
     store: LocalObjectStore,
@@ -545,9 +561,11 @@ def test_image_spec_compile_202_sse_replay_and_single_get(tmp_path: Path, monkey
         with factory() as session:
             task, _pages = _seed_project(session, store=store)
             task_id = task.id
+            page_ids = [page.id for page in _pages]
 
         app, _runtime, _client = _build_stage6_app(factory, store, monkeypatch)
         with TestClient(app) as http:
+            http.params = _render_fixture(factory, task_id)
             # 旧路由与 POST-SSE 路由均已移除。
             legacy = http.post(f"/api/image-specs/script-tasks/{task_id}/compile/stream", json={})
             assert legacy.status_code == 404
@@ -556,7 +574,7 @@ def test_image_spec_compile_202_sse_replay_and_single_get(tmp_path: Path, monkey
 
             resp = http.post(
                 f"/api/image-specs/scripts/{task_id}/compile",
-                json={"concurrency": 2},
+                json={"concurrency": 2, "page_ids": page_ids},
             )
             assert resp.status_code == 202
             body = resp.json()
@@ -628,12 +646,14 @@ def test_image_spec_compile_duplicate_409_and_cooperative_suspend_under_1s(
         with factory() as session:
             task, _pages = _seed_project(session, store=store)
             task_id = task.id
+            page_ids = [page.id for page in _pages]
 
         app, _runtime, _client = _build_stage6_app(factory, store, monkeypatch)
         with TestClient(app) as http:
+            http.params = _render_fixture(factory, task_id)
             first = http.post(
                 f"/api/image-specs/scripts/{task_id}/compile",
-                json={"concurrency": 2},
+                json={"concurrency": 2, "page_ids": page_ids},
             )
             assert first.status_code == 202
             job_id = first.json()["job"]["id"]
@@ -643,7 +663,7 @@ def test_image_spec_compile_duplicate_409_and_cooperative_suspend_under_1s(
             # 同一 script 重复提交必须返回 409 且不留孤儿 compilation 行。
             dup = http.post(
                 f"/api/image-specs/scripts/{task_id}/compile",
-                json={"concurrency": 2},
+                json={"concurrency": 2, "page_ids": page_ids},
             )
             assert dup.status_code == 409
             assert dup.json()["detail"]["code"] == "job.already_active"
@@ -856,6 +876,9 @@ async def test_image_spec_compile_lease_fencing_rejects_stale_writes(
         engine.dispose()
 
 
+from backend.tests.job_test_helpers import generation_input
+
+
 def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -867,6 +890,7 @@ def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
 
         app, _runtime, client = _build_stage6_app(factory, store, monkeypatch)
         with TestClient(app) as http:
+            http.params = _render_fixture(factory, task_id)
             # 确认旧 /stream 与旧 /tasks/{id}/suspend 路由已删除。
             for legacy_path in (
                 f"/api/image-generation/script-tasks/{task_id}/generate/stream",
@@ -880,7 +904,7 @@ def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
             # 先通过后台 Job 编译 ImageSpec。
             compile_resp = http.post(
                 f"/api/image-specs/scripts/{task_id}/compile",
-                json={"concurrency": 2},
+                json={"concurrency": 2, "page_ids": page_ids},
             )
             assert compile_resp.status_code == 202
             compile_job_id = compile_resp.json()["job"]["id"]
@@ -892,7 +916,7 @@ def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
             # 1) 整批出图 POST -> 202
             gen_resp = http.post(
                 f"/api/image-generation/scripts/{task_id}/generate",
-                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+                json=generation_input(http, task_id, preset_id),
             )
             assert gen_resp.status_code == 202
             gen_body = gen_resp.json()
@@ -934,7 +958,7 @@ def test_image_generation_202_endpoints_sse_replay_and_removed_routes(
             # 2) 单页追加生成 POST -> 202
             page_resp = http.post(
                 f"/api/image-generation/pages/{page_ids[0]}/generate",
-                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+                json=generation_input(http, task_id, preset_id, page_ids[0]),
             )
             assert page_resp.status_code == 202
             page_job_id = page_resp.json()["job"]["id"]
@@ -961,6 +985,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
             factory, store, monkeypatch, start_runtime=False
         )
         with TestClient(app) as http:
+            http.params = _render_fixture(factory, task_id)
             # 用同步测试 helper 先编译好规格。
             with factory() as session:
                 spec_service = ImageSpecService(ImageSpecRepository(session))
@@ -976,7 +1001,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
 
             gen_resp = http.post(
                 f"/api/image-generation/scripts/{task_id}/generate",
-                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+                json=generation_input(http, task_id, preset_id),
             )
             assert gen_resp.status_code == 202
             batch_id = gen_resp.json()["task"]["id"]
@@ -993,7 +1018,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
                 == GenerationTaskStatus.SUSPENDED.value
             )
 
-            # 续跑提交 202；在活跃期间再通过 script-tasks/{id}/continue 或 batches/{id}/continue 提交必须 409。
+            # 续跑提交 202；同批次再次续跑为 409，按剧本续跑的入口不存在。
             cont1 = http.post(
                 f"/api/image-generation/batches/{batch_id}/continue",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
@@ -1012,8 +1037,7 @@ def test_image_generation_suspend_queued_under_1s_and_continue_conflict(
                 f"/api/image-generation/scripts/{task_id}/continue",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
-            assert cont_dup2.status_code == 409
-            assert cont_dup2.json()["detail"]["code"] == "job.already_active"
+            assert cont_dup2.status_code == 404
 
             # 执行续跑 Job 完成两页。
             with factory() as session:
@@ -1068,6 +1092,7 @@ async def test_image_generation_lease_fencing_rejects_stale_worker_writes(
         with factory() as session:
             service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
             batch, job = service.submit_generate_for_script(
+                **preview_generation(service, preset_id, script_id=task_id),
                 script_id=task_id,
                 tool_preset_id=preset_id,
                 candidates_per_page=1,
@@ -1181,6 +1206,7 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
     try:
         with factory() as session:
             task_id, _page_ids, preset_id = _seed_generation_assets_and_preset(session, store)
+            scope = _render_fixture(factory, task_id)
             spec_service = ImageSpecService(ImageSpecRepository(session))
             _comp, spec_job = spec_service.submit_compile_task(
                 script_id=task_id,
@@ -1196,9 +1222,10 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
             factory, store, monkeypatch, start_runtime=False
         )
         with TestClient(app) as http:
+            http.params = scope
             gen_resp = http.post(
                 f"/api/image-generation/scripts/{task_id}/generate",
-                json={"tool_preset_id": preset_id, "candidates_per_page": 1},
+                json=generation_input(http, task_id, preset_id),
             )
             assert gen_resp.status_code == 202
             batch_id = gen_resp.json()["task"]["id"]
@@ -1225,8 +1252,7 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
                 f"/api/image-generation/scripts/{task_id}/continue",
                 json={"tool_preset_id": preset_id, "candidates_per_page": 1},
             )
-            assert cont_task.status_code == 409
-            assert cont_task.json()["detail"]["code"] == "image_generation.no_batch_to_continue"
+            assert cont_task.status_code == 404
 
             # 原批次保持 SUCCEEDED，且未留下任何新的活跃 Job。
             assert (
@@ -1234,7 +1260,7 @@ def test_image_generation_continue_rejects_already_succeeded_batch(
                 == GenerationTaskStatus.SUCCEEDED.value
             )
             assert (
-                http.get(f"/api/jobs?target_type=generation_task&target_id={batch_id}&active=true").json()["items"]
+                http.get("/api/jobs", params={"target_type":"generation_task", "target_id":batch_id, "active":"true"}).json()["items"]
                 == []
             )
     finally:
@@ -1279,6 +1305,7 @@ async def test_image_generation_multicandidate_recovery_guard_and_cancel_during_
         with factory() as session:
             service = ImageGenerationService(ComicRepository(session), comfy_client=client, store=store)
             batch, job1 = service.submit_generate_for_page(
+                **preview_generation(service, preset_id, page_id=page_ids[0]),
                 page_id=page_ids[0],
                 tool_preset_id=preset_id,
                 candidates_per_page=2,

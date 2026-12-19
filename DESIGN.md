@@ -46,13 +46,9 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
 | `--c-disabled-bg` | `#E2E8F0` | 禁用按钮纯灰底色（严禁使用渐变） |
 | `--c-disabled-fg` | `#94A3B8` | 禁用按钮纯灰文字 |
 
-### 2.3 暗室灯箱（仅用于选图与整本连看覆层）
+### 2.3 选图与整本预览覆层（统一浅色纸面）
 
-| Token | 色值 | 用途 |
-| --- | --- | --- |
-| `--c-lightbox-bg` | `#0B0F17` | 暗室选图与整本连看背景 |
-| `--c-lightbox-surface` | `#151B27` | 暗室内侧栏、工具栏与信息卡底色 |
-| `--c-lightbox-border` | `#263042` | 暗室内结构分隔线 |
+- `UnifiedQuickPicker.vue`（承接漫画 `ComicQuickPicker` 与参考图 `ReferenceQuickPicker`）与 `ComicStripPreviewModal.vue`（整本预览）统一采用与主工作台一致的浅色纸面配色（弹窗壳 `--c-surface`、图片浏览衬底 `--c-canvas`、图槽衬底 `--c-surface-subtle`、边框 `--c-border`），仅在图片局部快捷键角标保留半透明深色胶囊保证可读性，不再使用暗室背景 `--c-lightbox-bg`。
 
 ### 2.4 5 态后台 Job 语义（三通道：颜色 + 图标 + 文案）
 
@@ -99,7 +95,7 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
 
 1. [`frontend/src/assets/styles/tokens.css`](frontend/src/assets/styles/tokens.css)：全站唯一 CSS 变量源（色彩、阴影、圆角、布局尺寸、字体栈）。
 2. [`frontend/src/assets/styles/element-overrides.css`](frontend/src/assets/styles/element-overrides.css)：将 `--c-*` 映射到 Element Plus `--el-*` 变量；统一 `.el-dialog` / `.el-drawer` 的 `100dvh`、`overscroll-behavior: contain` 与 `scroll-padding-top: 16px`；统一 `:focus-visible` 为 `2px solid var(--c-accent)`；约束 `.ai-gradient-button` 无发光投影且禁用态为纯灰。
-3. [`frontend/src/assets/styles/surfaces.css`](frontend/src/assets/styles/surfaces.css)：定义基础排版重置与语义类 `.sheet`、`.workspace-bar`、`.folio-badge`、`.count-pill`、`.tabular`、`.prose-measure`、`.skip-link`，全局交互元素启用 `touch-action: manipulation`，并在 `prefers-reduced-motion: reduce` 下收敛动效。
+3. [`frontend/src/assets/styles/surfaces.css`](frontend/src/assets/styles/surfaces.css)：定义基础排版重置、语义类（`.sheet`、`.workspace-bar`、`.folio-badge`、`.count-pill`、`.tabular`、`.prose-measure`、`.skip-link`）以及跨工作台共享的渐进式披露样式（`.workspace-quiet`、`.workspace-facts`、`.workspace-refs`、`.workspace-drafts`、`.editor-*`），全部基于 `tokens.css` 变量（不再维护独立的 `workspace.css` 覆盖表）；全局交互元素启用 `touch-action: manipulation`，并在 `prefers-reduced-motion: reduce` 下收敛动效。
 
 ## 5. 应用外壳与交互约定
 
@@ -108,9 +104,9 @@ Comaic 是面向漫剧创作的长链路生产工具（大纲 → 分页脚本 �
   - `AppShell.vue` 顶部放置 `.skip-link` 直达 `#main-content`，并根据当前语言实时同步 `<html lang="zh-CN|en">`。
   - 所有交互控件保留可见 `:focus-visible` 焦点环；禁止按钮嵌套按钮或在 `<article role="button">` 内嵌套 `<el-button>`。
 - **左侧导航轨（`SidebarNav.vue`）**：
-  - 浅冰灰蓝底 `#EEF2F8`，宽 `236px`，可折叠至 `64px`，`< 768px` 收为顶栏抽屉。
+  - 浅冰灰蓝底 `#EEF2F8`，宽 `208px`，可折叠至 `64px`（`768px – 1279.98px` 默认自动折叠），`< 768px` 收为顶栏抽屉。
   - 使用原生 `<RouterLink>` 呈现 `01–05` 工序与底部 `系统设置`，不放任何彩色状态圆点；激活项为纯白卡 `#FFFFFF` + `#145CE0` 文字 + 左侧 `3px` 品牌渐变竖条。
 - **顶部栏（`TopBar.vue`）**：
-  - 固定 `56px` 高度，内层容器与 `.app-shell__content` 统一对齐 `--workspace-max-width: 2160px`（兼顾 `1440×900` 与 4K 逻辑视口 `2560×1440`）：左侧为页面唯一 `<h1>` 与纯粹项目下拉（管理增删改统一进入独立 `ProjectManagerDialog`）；右侧为后台任务聚合胶囊（打开 `JobActivityDrawer`，移除 5 秒轮询）与 `中 / EN` 切换。
+  - 固定 `56px` 高度（移动端按需折行），内层容器与 `.app-shell__content` 统一对齐 `--workspace-max-width: 2160px`（兼顾 `1440×900` 与 4K 逻辑视口 `2560×1440`）：左侧为页面唯一 `<h1>` 与纯净项目下拉（管理增删改统一进入独立 `ProjectManagerDialog`）；右侧为后台任务聚合胶囊（打开 `JobActivityDrawer`，移除 5 秒轮询）与 `中 / EN` 切换。画风版本选择（`DrawingVersionSelector.vue`）下沉至 03/04/05 各工作台 `WorkspaceContextBar` 紧邻剧本下拉，不再占用全局顶栏。
 - **项目与脚本上下文继承（`stores/projectContext.ts`）**：
   - 按 `projectId` 持久化记住最近操作的 `script_task_id`，并在项目删除或刷新列表后清理已删除项目残留，在 `/scripts`、`/visual-settings`、`/image-specs`、`/image-generation` 之间切换时自动携带。

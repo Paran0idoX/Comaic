@@ -11,6 +11,8 @@ export type OutlineReferencedScript = {
 }
 
 export type OutlineVersion = {
+  target_pages: number | null
+  author_decisions: Array<{content:string;message_id:string|null;revision:number}>
   version_id: number
   project_id: number
   version_no: number
@@ -145,6 +147,7 @@ export type ApplyCharacterExtractionResponse = {
 }
 
 export type OutlineMessage = {
+  message_id: string | null
   role: 'user' | 'agent'
   content: string
 }
@@ -299,6 +302,7 @@ export const streamOutlineChat = async ({
 }: StreamOutlineChatOptions): Promise<void> => {
   const body: Record<string, unknown> = {
     thread_id: threadId,
+    request_id: crypto.randomUUID(),
     message,
   }
   if (outputLanguage) {

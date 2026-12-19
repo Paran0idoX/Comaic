@@ -34,12 +34,15 @@ async function capture(name, modal = false) {
     const visible = selector => [...document.querySelectorAll(selector)].filter(el => el.getBoundingClientRect().width && el.getBoundingClientRect().height)
     const rect = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom } }
     return { width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth,
+      offenders: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
+        ? [...document.querySelectorAll('*')].map(el => { const r = el.getBoundingClientRect(); return { tag: el.tagName, cls: String(el.className).slice(0, 60), id: el.id, right: Math.round(r.right), w: Math.round(r.width) } }).filter(x => x.right > document.documentElement.clientWidth + 1 && x.w > 0).slice(0, 8)
+        : [],
       dialogs: visible('.el-dialog').map(el => ({ ...rect(el), scrollWidth: el.scrollWidth, width: el.clientWidth,
         footer: el.querySelector('.el-dialog__footer') ? rect(el.querySelector('.el-dialog__footer')) : null })) }
   })
   snapshots.push({ name, size, geometry })
   await page.screenshot({ path: path.join(artifacts, `${name}.png`) })
-  assert.ok(geometry.scrollWidth <= geometry.width + 1, `${name}: document overflows (${geometry.scrollWidth} > ${geometry.width})`)
+  assert.ok(geometry.scrollWidth <= geometry.width + 1, `${name}: document overflows (${geometry.scrollWidth} > ${geometry.width}) ${JSON.stringify(geometry.offenders)}`)
   if (modal) {
     assert.equal(geometry.dialogs.length, 1, `${name}: one visible dialog`)
     const dialog = geometry.dialogs[0]
@@ -48,10 +51,10 @@ async function capture(name, modal = false) {
     if (dialog.footer) assert.ok(dialog.footer.bottom <= size.height, `${name}: footer hidden`)
   }
   const missing = await page.locator('body').innerText()
-  assert.equal(/\b(?:ux|settings|referenceLibrary|visualSettings|outline|scripts|imageSpecs|imageGeneration|activityCenter|toolReference|referenceInputs|projects)\.[a-zA-Z]+/.test(missing), false, `${name}: untranslated UI key`)
+  assert.equal(/\b(?:workbench|ux|settings|referenceLibrary|visualSettings|outline|scripts|imageSpecs|imageGeneration|activityCenter|toolReference|referenceInputs|projects)\.[a-zA-Z]+/.test(missing), false, `${name}: untranslated UI key`)
 }
 async function widths(name, modal = false) {
-  for (const width of [1440, 1280, 390]) {
+  for (const width of [1440, 1280, 1024, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 })
     await page.waitForTimeout(150)
     await capture(`${name}-${width}`, modal)
@@ -87,28 +90,25 @@ async function check(name, fn) {
     await open('/outline?project_id=1'); await widths('01-outline')
     const composer = await page.locator('.conversation-panel__composer').boundingBox()
     assert.ok(composer.y + composer.height <= 1000, 'Desktop composer must remain in the viewport')
-    const tip = page.getByRole('button', { name: '当前大纲说明', exact: true })
+    const tip = page.getByRole('button', { name: '当前生效大纲说明', exact: true })
     assert.equal(await page.locator('.info-tip-popper:visible').count(), 0)
     await tip.hover(); await page.locator('.info-tip-popper:visible').waitFor(); await capture('01-hover')
     await page.mouse.move(0, 0); await page.waitForTimeout(350)
     await tip.focus(); await page.locator('.info-tip-popper:visible').waitFor()
     await page.keyboard.press('Tab'); await page.waitForTimeout(350)
     await tip.click(); await page.locator('.info-tip-popper:visible').waitFor()
-    await page.keyboard.press('Escape'); await page.getByRole('tab', { name: /角色基准设定/ }).click()
+    await page.keyboard.press('Escape'); await page.getByRole('tab', { name: /角色设定/ }).click()
     await widths('01-characters')
   })
-  await check('项目新建、修改和删除确认弹窗', async () => {
+  await check('项目新建弹窗与行内编辑删除', async () => {
     await open('/outline?project_id=1')
     await page.locator('.top-bar__project .el-select__wrapper').click()
-    await page.getByRole('button', { name: /管理项目/ }).click()
-    await widths('02-project-manager', true); await closeDialog()
+    await page.getByRole('button', { name: '新建项目', exact: true }).click()
+    await widths('02-project-create', true); await closeDialog()
   })
-  await check('剧本规划步、写作步、详情与编辑抽屉', async () => {
+  await check('剧本规划步、写作步与编辑抽屉', async () => {
     await open(`/scripts?${query}&tab=plan`); await widths('03-scripts-plan')
     await open(`/scripts?${query}&tab=write`); await widths('03-scripts-write')
-    await page.getByRole('button', { name: '查看详情', exact: true }).first().click()
-    await widths('03-script-detail')
-    await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
     await page.getByRole('button', { name: '编辑本页', exact: true }).first().click()
     await widths('03-script-edit')
     await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
@@ -128,7 +128,6 @@ async function check(name, fn) {
     await page.getByRole('button', { name: '生成图片', exact: true }).first().click(); await page.waitForTimeout(300)
     await widths('05-single-reference', true); await closeDialog()
     await page.getByText('场景', { exact: true }).first().click(); await widths('05-scene-library')
-    await page.getByRole('button', { name: '新增场景', exact: true }).click(); await widths('05-new-subject', true); await closeDialog()
     await page.getByText('道具', { exact: true }).first().click(); await widths('05-prop-library')
     await page.getByRole('button', { name: '批量生成参考图', exact: true }).click(); await widths('05-batch-select', true)
     const batch = page.locator('.reference-batch-dialog')
@@ -143,15 +142,17 @@ async function check(name, fn) {
   await check('准备提示词、规则管理与提示词详情', async () => {
     await open(`/image-specs?${query}`)
     await widths('06-prepare')
-    assert.equal(await page.getByRole('button', { name: '准备当前格式提示词', exact: true }).count(), 1)
-    await page.getByRole('button', { name: /提示词规则/ }).first().click()
+    assert.equal(await page.getByRole('button', { name: /^准备.+提示词$/ }).count(), 1)
+    await page.getByRole('button', { name: '生成设置', exact: true }).first().click()
+    await page.getByRole('tab', {name: '提示词规则'}).click()
     await page.locator('.el-drawer:visible').waitFor({ state: 'visible' })
     await widths('06-rules')
     await page.getByRole('button', { name: '新增配置', exact: true }).click(); await widths('06-rule-editor', true); await closeDialog()
     await page.locator('.el-drawer:visible .el-drawer__close-btn').click()
-    await page.getByRole('button', { name: '查看提示词', exact: true }).first().click(); await widths('06-prompt-detail')
+    await page.locator('.spec-card').first().getByRole('button', { name: '更多', exact: true }).click()
+    await page.getByRole('menuitem', { name: '查看提示词', exact: true }).click(); await widths('06-prompt-detail')
   })
-  await check('漫画出图、评测、候选图片、查看图片与保存参考图弹窗', async () => {
+  await check('漫画出图、评测、画面画廊、挑图与保存参考图弹窗', async () => {
     // 内存素材使 mock 返回可展示的候选图，生产数据不受影响。
     const form = new FormData()
     form.append('file', new Blob([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Z1kAAAAASUVORK5CYII=', 'base64')], { type: 'image/png' }), 'layout.png')
@@ -162,12 +163,12 @@ async function check(name, fn) {
     assert.ok((await fetch(`${api}/api/visual-settings/assets/${asset.id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'approved' }) })).ok)
     await open(`/image-generation?${query}&tab=generate`); await widths('07-generation')
     await page.getByRole('tab', { name: /一致性评测/ }).click(); await widths('07-evaluation')
-    await page.getByRole('tab', { name: /^候选图片/ }).click(); await widths('07-candidates')
-    await page.locator('.image-card').first().getByRole('button', { name: '查看', exact: true }).click(); await widths('07-image-detail', true); await closeDialog()
-    await page.locator('.image-card').first().getByRole('button', { name: /更多/ }).click()
+    await page.getByRole('tab', { name: /^画面画廊/ }).click(); await widths('07-candidates')
+    await page.locator('.page-result').first().getByRole('button', { name: '放大挑图', exact: true }).click(); await widths('07-quick-picker', true); await closeDialog()
+    await page.locator('.page-result').first().getByRole('button', { name: /更多操作/ }).click()
     await page.getByRole('menuitem', { name: '保存为参考图', exact: true }).click(); await widths('07-save-reference', true); await closeDialog()
-    await page.locator('.image-card').first().getByRole('button', { name: /更多/ }).click()
-    await page.getByRole('menuitem', { name: '生成溯源', exact: true }).click(); await widths('07-provenance')
+    await page.locator('.page-result').first().getByRole('button', { name: /更多操作/ }).click()
+    await page.getByRole('menuitem', { name: '查看生成信息', exact: true }).click(); await widths('07-provenance')
   })
   await check('设置模型 API、一致性评测与两类生图工具弹窗', async () => {
     await open('/settings?tab=api'); await widths('08-api-settings')

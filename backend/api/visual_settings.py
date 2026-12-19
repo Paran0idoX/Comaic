@@ -5,6 +5,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
+from pydantic import AwareDatetime, BaseModel, Field
+from backend.api.drawings import authoring_only, require_drawing
 from backend.api.schemas.visual_settings import (
     ApprovalRequest,
     AssignOutfitRequest,
@@ -45,6 +47,7 @@ from backend.services.visual_settings_service import (
 from backend.storage import object_url
 
 
+story_router = APIRouter(prefix="/api/story-settings", tags=["scripts"], dependencies=[Depends(authoring_only)])
 router = APIRouter(prefix="/api/visual-settings", tags=["visual-settings"])
 
 
@@ -138,8 +141,7 @@ def asset_response(item: VisualAsset) -> VisualAssetResponse:
 
 @router.put(
     "/characters/{character_id}/visual-type",
-    response_model=CharacterVisualTypeResponse,
-)
+    response_model=CharacterVisualTypeResponse, dependencies=[Depends(require_drawing)])
 def update_character_visual_type(
     character_id: int,
     payload: UpdateCharacterVisualTypeRequest,
@@ -165,7 +167,8 @@ def update_character_visual_type(
 # ------------------------------------------------------------------
 
 
-@router.get("/projects/{project_id}/scenes", response_model=list[ProjectSceneResponse])
+@story_router.get("/projects/{project_id}/scenes", response_model=list[ProjectSceneResponse])
+@router.get("/projects/{project_id}/scenes", response_model=list[ProjectSceneResponse], dependencies=[Depends(require_drawing)])
 def list_scenes(
     project_id: int,
     request: Request,
@@ -183,11 +186,15 @@ def list_scenes(
     return [scene_response(item) for item in items]
 
 
-@router.post(
+@story_router.post(
     "/projects/{project_id}/scenes",
     response_model=ProjectSceneResponse,
     status_code=status.HTTP_201_CREATED,
 )
+@router.post(
+    "/projects/{project_id}/scenes",
+    response_model=ProjectSceneResponse,
+    status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_drawing)])
 def create_scene(
     project_id: int,
     payload: ProjectSceneCreateRequest,
@@ -202,7 +209,7 @@ def create_scene(
     return scene_response(item)
 
 
-@router.put("/scenes/{scene_id}", response_model=ProjectSceneResponse)
+@router.put("/scenes/{scene_id}", response_model=ProjectSceneResponse, dependencies=[Depends(require_drawing)])
 def update_scene(
     scene_id: int,
     payload: ProjectSceneUpdateRequest,
@@ -219,7 +226,7 @@ def update_scene(
     return scene_response(item)
 
 
-@router.post("/scenes/{scene_id}/status", response_model=ProjectSceneResponse)
+@router.post("/scenes/{scene_id}/status", response_model=ProjectSceneResponse, dependencies=[Depends(require_drawing)])
 def set_scene_status(
     scene_id: int,
     payload: ApprovalRequest,
@@ -234,7 +241,7 @@ def set_scene_status(
     return scene_response(item)
 
 
-@router.get("/scenes/{scene_id}/usage", response_model=ProjectSceneUsageResponse)
+@router.get("/scenes/{scene_id}/usage", response_model=ProjectSceneUsageResponse, dependencies=[Depends(require_drawing)])
 def scene_usage(
     scene_id: int,
     request: Request,
@@ -249,7 +256,7 @@ def scene_usage(
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.delete("/scenes/{scene_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/scenes/{scene_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_drawing)])
 def delete_scene(
     scene_id: int,
     request: Request,
@@ -268,7 +275,7 @@ def delete_scene(
 # ------------------------------------------------------------------
 
 
-@router.get("/projects/{project_id}/props", response_model=list[ProjectPropResponse])
+@router.get("/projects/{project_id}/props", response_model=list[ProjectPropResponse], dependencies=[Depends(require_drawing)])
 def list_props(
     project_id: int,
     request: Request,
@@ -289,8 +296,7 @@ def list_props(
 @router.post(
     "/projects/{project_id}/props",
     response_model=ProjectPropResponse,
-    status_code=status.HTTP_201_CREATED,
-)
+    status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_drawing)])
 def create_prop(
     project_id: int,
     payload: ProjectPropCreateRequest,
@@ -305,7 +311,7 @@ def create_prop(
     return prop_response(item)
 
 
-@router.put("/props/{prop_id}", response_model=ProjectPropResponse)
+@router.put("/props/{prop_id}", response_model=ProjectPropResponse, dependencies=[Depends(require_drawing)])
 def update_prop(
     prop_id: int,
     payload: ProjectPropUpdateRequest,
@@ -322,7 +328,7 @@ def update_prop(
     return prop_response(item)
 
 
-@router.post("/props/{prop_id}/status", response_model=ProjectPropResponse)
+@router.post("/props/{prop_id}/status", response_model=ProjectPropResponse, dependencies=[Depends(require_drawing)])
 def set_prop_status(
     prop_id: int,
     payload: ApprovalRequest,
@@ -337,7 +343,7 @@ def set_prop_status(
     return prop_response(item)
 
 
-@router.get("/props/{prop_id}/usage", response_model=ProjectPropUsageResponse)
+@router.get("/props/{prop_id}/usage", response_model=ProjectPropUsageResponse, dependencies=[Depends(require_drawing)])
 def prop_usage(
     prop_id: int,
     request: Request,
@@ -352,7 +358,7 @@ def prop_usage(
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.delete("/props/{prop_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/props/{prop_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_drawing)])
 def delete_prop(
     prop_id: int,
     request: Request,
@@ -371,7 +377,7 @@ def delete_prop(
 # ------------------------------------------------------------------
 
 
-@router.get("/projects/{project_id}/outfits", response_model=list[OutfitVariantResponse])
+@router.get("/projects/{project_id}/outfits", response_model=list[OutfitVariantResponse], dependencies=[Depends(require_drawing)])
 def list_outfits(
     project_id: int,
     request: Request,
@@ -392,8 +398,7 @@ def list_outfits(
 @router.post(
     "/projects/{project_id}/outfits",
     response_model=OutfitVariantResponse,
-    status_code=status.HTTP_201_CREATED,
-)
+    status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_drawing)])
 def create_outfit(
     project_id: int,
     payload: OutfitVariantCreateRequest,
@@ -408,7 +413,7 @@ def create_outfit(
     return outfit_response(item)
 
 
-@router.post("/outfits/{outfit_id}/status")
+@router.post("/outfits/{outfit_id}/status", dependencies=[Depends(require_drawing)])
 def set_outfit_status(
     outfit_id: int,
     payload: ApprovalRequest,
@@ -423,7 +428,7 @@ def set_outfit_status(
     return {"id": item.id, "status": item.status.value}
 
 
-@router.get("/outfits/{outfit_id}/usage")
+@router.get("/outfits/{outfit_id}/usage", dependencies=[Depends(require_drawing)])
 def outfit_usage(
     outfit_id: int,
     request: Request,
@@ -436,7 +441,7 @@ def outfit_usage(
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.delete("/outfits/{outfit_id}")
+@router.delete("/outfits/{outfit_id}", dependencies=[Depends(require_drawing)])
 def delete_outfit_draft(
     outfit_id: int,
     request: Request,
@@ -449,7 +454,7 @@ def delete_outfit_draft(
         raise http_exception(exc, request_locale(request)) from exc
 
 
-@router.put("/section-characters/{section_character_id}/outfit")
+@router.put("/section-characters/{section_character_id}/outfit", dependencies=[Depends(require_drawing)])
 def assign_outfit(
     section_character_id: int,
     payload: AssignOutfitRequest,
@@ -472,7 +477,7 @@ def assign_outfit(
 # ------------------------------------------------------------------
 
 
-@router.get("/projects/{project_id}/assets", response_model=list[VisualAssetResponse])
+@router.get("/projects/{project_id}/assets", response_model=list[VisualAssetResponse], dependencies=[Depends(require_drawing)])
 def list_assets(
     project_id: int,
     request: Request,
@@ -501,8 +506,7 @@ def list_assets(
 @router.post(
     "/projects/{project_id}/assets/upload",
     response_model=VisualAssetResponse,
-    status_code=status.HTTP_201_CREATED,
-)
+    status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_drawing)])
 def upload_asset(
     project_id: int,
     request: Request,
@@ -539,7 +543,7 @@ def upload_asset(
     return asset_response(item)
 
 
-@router.post("/assets/{asset_id}/status", response_model=VisualAssetResponse)
+@router.post("/assets/{asset_id}/status", response_model=VisualAssetResponse, dependencies=[Depends(require_drawing)])
 def set_asset_status(
     asset_id: int,
     payload: ApprovalRequest,
@@ -554,7 +558,7 @@ def set_asset_status(
     return asset_response(item)
 
 
-@router.post("/images/{image_id}/promote", response_model=VisualAssetResponse)
+@router.post("/images/{image_id}/promote", response_model=VisualAssetResponse, dependencies=[Depends(require_drawing)])
 def promote_image(
     image_id: int,
     payload: PromoteImageRequest,
@@ -567,3 +571,16 @@ def promote_image(
     except Exception as exc:
         raise http_exception(exc, request_locale(request)) from exc
     return asset_response(item)
+
+
+class AppearanceRequest(BaseModel, extra="forbid"):
+    appearance: str = Field(min_length=1, max_length=4000)
+    expected_updated_at: AwareDatetime
+
+
+@router.patch("/characters/{character_id}/appearance", dependencies=[Depends(require_drawing)])
+def save_appearance(character_id: int, body: AppearanceRequest, session: Session = Depends(get_session)):
+    from backend.api.serializers.outline import project_character_to_response
+    from backend.repositories.drawing_repository import DrawingRepository
+    character = DrawingRepository(session).update_appearance(character_id, body.expected_updated_at, body.appearance)
+    return project_character_to_response(character)

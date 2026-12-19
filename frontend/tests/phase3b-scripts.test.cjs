@@ -684,7 +684,7 @@ test('ScriptWritingStep 修复待审查筛选为 unreviewed、提供人工页保
     await state.handleWriteSinglePage(pages[0])
     assert.equal(emitted.filter(([e]) => e === 'write-page').length, 0)
 
-    // 长篇剧本分页切片与筛选重置：75 页默认每页 30 张，切换筛选自动回到第 1 页
+    // 长篇剧本分页切片与筛选重置：75 页默认每页 5 条，切换筛选自动回到第 1 页
     props.pages = Array.from({ length: 75 }, (_, idx) => ({
       id: idx + 1,
       section_id: 10,
@@ -699,10 +699,11 @@ test('ScriptWritingStep 修复待审查筛选为 unreviewed、提供人工页保
     state.statusFilter.value = 'all'
     await vue.nextTick()
     assert.equal(state.filteredPages.value.length, 75)
-    assert.equal(state.paginatedPages.value.length, 30)
-    state.currentPage.value = 3
-    assert.equal(state.paginatedPages.value.length, 15)
-    assert.equal(state.paginatedPages.value[0].page_no, 61)
+    assert.equal(state.pageSize.value, 5)
+    assert.equal(state.paginatedPages.value.length, 5)
+    state.currentPage.value = 15
+    assert.equal(state.paginatedPages.value.length, 5)
+    assert.equal(state.paginatedPages.value[0].page_no, 71)
     state.statusFilter.value = 'passed'
     await vue.nextTick()
     assert.equal(state.currentPage.value, 1)
@@ -920,7 +921,7 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
       ElMessageBox: { confirm: async () => {} },
     },
     '@/api/errors': { ...errorsMod, apiErrorMessage: (e, _t, fb) => e?.message || fb },
-    '@/api/imageSpecs': { listImageSpecs: async () => [{ page_id: 1001, page_no: 1, spec_stale: true }] },
+    '@/api/imageSpecs': { listDrawingImpact: async () => [{ page_id: 1001, page_no: 1, spec_stale: true }] },
     '@/api/outline': {
       listOutlineVersions: async () => [
         { version_id: 21, project_id: 1, version_no: 1, confirmed_at: '2026-10-01T00:00:00Z', status: 'active' },
@@ -928,8 +929,8 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
       listProjectCharacters: async () => [{ id: 11, project_id: 1, character_key: 'hero', name: '林夏', status: 'active' }],
     },
     '@/api/visualSettings': {
-      listProjectScenes: async () => [{ id: 301, project_id: 1, scene_key: 'harbor', name: '雾港维修店', status: 'approved' }],
-      createProjectScene: async (_pid, payload) => ({ id: 302, project_id: 1, scene_key: 'dock', status: 'draft', ...payload }),
+      listStoryScenes: async () => [{ id: 301, project_id: 1, scene_key: 'harbor', name: '雾港维修店', status: 'approved' }],
+      createStoryScene: async (_pid, payload) => ({ id: 302, project_id: 1, scene_key: 'dock', status: 'draft', ...payload }),
     },
     '@/api/scripts': {
       listProjectScripts: async () => [script101],
@@ -1088,16 +1089,19 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
     await mountedHook()
     await flush()
 
-    // 1. 已确认规划默认落在 Step 2（write），并记录 script_id 与检测过期规格页
+    // 1. 默认打开分段规划（plan），记录 script_id 并检测过期规格页
     assert.equal(state.selectedScriptId.value, 101)
-    assert.equal(state.activeStep.value, 'write')
+    assert.equal(state.activeStep.value, 'plan')
     assert.deepEqual(state.staleDownstreamPageNos.value, [1])
     assert.deepEqual(state.imageSpecsTo.value, {
       path: '/image-specs',
       query: { project_id: '1', script_id: '101' },
     })
 
-    // 2. 切换步进同步 ?tab=plan，支持解锁规划、快速新建场景并重新确认
+    // 2. 切换步进同步 ?tab=write 与 ?tab=plan，支持解锁规划、快速新建场景并重新确认
+    state.setStep('write')
+    assert.equal(state.activeStep.value, 'write')
+    assert.equal(route.query.tab, 'write')
     state.setStep('plan')
     assert.equal(state.activeStep.value, 'plan')
     assert.equal(route.query.tab, 'plan')
@@ -1118,7 +1122,7 @@ test('ScriptWorkspaceView 支持两步工作流（分段规划确认/解锁 + �
     await state.handleReviewPages([2])
     assert.deepEqual(reviewPayloads[0], {
       scriptId: 101,
-      payload: { page_nos: [2], output_language: null },
+      payload: { expected_pages: { 2: {page_id: 1002, plan_version: 1} }, output_language: null },
     })
 
     // 4. 编辑已有下游规格的 P01：去除硬编码 '无' 哨兵，保存后提示下游过期

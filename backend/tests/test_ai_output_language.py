@@ -19,6 +19,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.tests.job_test_helpers import review_preview
 from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.agents.outline_update_agent import OutlineUpdateAgent
@@ -493,8 +494,9 @@ def test_job_params_freeze_output_language_and_writing_inherits_previous_languag
         session.commit()
 
         _, review_job = writing_service.submit_review_job(
+            expected_pages=review_preview(writing_service, script.id, [1]),
             script_id=script.id,
-            page_nos=[1],
+
             ui_locale="zh",
         )
         assert review_job.params["output_language"] == "en"

@@ -47,6 +47,8 @@
 - 参考图生成任务通过 `backend/jobs`（`render` 通道，`ReferenceGenerationHandler`）后台串行执行：创建与续跑单事务提交返回 `202 { job, task }`（批量返回 `{ items: [{ job, task }, ...] }`），进度订阅与暂停统一走 `/api/jobs/{id}/events` 与 `/api/jobs/{id}/suspend`；暂停等待当前外部请求完成保存后停止提交后续视角，续跑为同一任务新建审计 Job（活跃期重复提交返回 `409 job.already_active`）。`complete_run_artifacts` 对 `comfyui` / `openai_images_compatible` 严格校验返回像素宽高，对仅支持 `imageConfig.aspectRatio` 的 `gemini_generate_content` 跳过精确像素宽高校验（按实际尺寸入库）。
 - 批量生成弹窗阶段 2（`ReferenceBatchGenerator.vue`）的进度条百分比仅按 `completed / total` 计算，与「`{completed} / {total}` 已完成」文案一致；子任务卡片在 `failed > 0` 时单独展示失败数，且长标题不挤压右侧状态徽章。
 
+单项和多项参考词编辑器都以实际用途名绑定活动标签。改变用途集合时保留有效的当前项，否则定位第一项。提示词模板区分长期身份和当前动作，按实际输入顺序描述参考图。
+
 ## 4. 按页选图规则（ShotPlanner & ReferenceSelectionService）
 
 核心文件：`backend/agents/shot_planner_agent.py`、`backend/services/references/selection.py`。
@@ -81,7 +83,7 @@
 - **单页人工创建/微调与覆盖保护（`ImageSpecSource.MANUAL`）**：
   - 支持不依赖 LLM 配置或前置 `ShotPlan`，直接为单页指定 `prompt_type` 从零创建手工规格（`POST /api/image-specs/pages/{page_id}`，返回 `201`，对齐当前页面 `context_hash` 并在页面为 `PLANNED` / `SCRIPT_READY` 时推进至 `SPEC_READY`）。
   - 支持对单页指定格式的 `ImageSpec` 进行人工微调（`PUT /api/image-specs/{spec_id}`）：修改 `positive_prompt` 并从本项目已确认的 `visual_asset` 中增删重排 `reference_asset_ids`，追加保存为 `source=manual` 版本并对齐当前页面 `context_hash`。
-  - 重新编译（`POST /api/image-specs/scripts/{script_id}/compile`）默认 `overwrite_manual=False`，保护已手动微调的规格不被覆盖；显式传入 `overwrite_manual=True` 时允许 AI 重新编译覆盖。
+  - 编译请求必须提供非空 `page_ids`。默认跳过手改页，`propose_manual=true` 可生成独立建议。
   - 调用 `POST /api/image-specs/{spec_id}/reset` 可放弃人工微调，基于同页同类型最近一次 `compiled` 版本恢复为自动编译规格。
 - **输出语言与显式准备边界**：
   - 生图准备通过 `output_language`（`follow_ui` / `zh` / `en`，省略时跟随全局默认）在提交编译时解析并冻结为 `zh` 或 `en`。`ShotPlannerAgent` 直接按冻结语言与目标 `prompt_type` 一次输出选图元数据与 `positive_prompt`（`output_language` 与 `prompt_type` 均纳入 `ShotPlan` 缓存隔离），不再做模板二次拼接或二次翻译调用，也不修改源脚本和设定。
@@ -89,9 +91,15 @@
   - **漫画出图只消费已有且未过期的 ImageSpec**，绝不自动调 LLM 补齐、翻译或重新准备。
 - **逐页来源 Hash 与局部失效**：
   - 脚本文本、绑定角色/场景、本页 `scene_conditions`、素材确认/撤回/版本/归属/造型关联变化均进入逐页来源 Hash（负向词预设变更不会使 `ImageSpec` 失效）。
-  - 变更仅使受影响页的准备过期并取消其旧最终选图，保留既有候选图，且不影响已冻结出图批次；再次准备时，来源 Hash 与目标 `prompt_type` 相同的页面复用已有 ShotPlan 与规格。
+  - 变更仅使受影响页的准备过期，原选图保留为待核对，既有候选图保留，且不影响已冻结出图批次；再次准备时，来源 Hash 与目标 `prompt_type` 相同的页面复用已有 ShotPlan 与规格。
 - **后台执行与并发安全**：
   - ImageSpec 编译通过 `backend/jobs` 的 `llm` 通道执行（`ImageSpecCompileHandler`）：`POST /api/image-specs/scripts/{script_id}/compile` 在单事务内校验脚本审查状态与预设、冻结页面快照与预设快照（严禁写入 API Key）、按 `active_key = "image_spec_compile:script:{script_id}"` 互斥建 Job 并返回 `202 { job, task }`（重复提交返回 `409 job.already_active` 且不残留孤儿编译记录）。
   - 并发镜头规划（`plan_page_from_snapshot`）只操作不可变快照字典，绝不共享 SQLAlchemy `Session`；每页编译落库经 `ctx.db_if_lease_active` 打开独立短会话并检查 `run_token` 租约。
   - 调用 `POST /api/jobs/{id}/suspend` 可在 `<1s` 内取消在途 LLM 规划任务并将编译状态置为 `suspended`，已完成页面保留供后续续跑；租约过期对账转为 `suspended`（`image_spec.compilation_interrupted`），不写入本地化原文。
 - **底模与采样器边界**：底模、LoRA、采样器完全交由 ComfyUI workflow 管理，不进入项目数据模型或资产角色枚举。
+
+## 对照与复用
+
+画风修订只影响本版准备和参考提示词缓存。新建版复制外观、造型、场景及分段绑定，参考图需显式导入或上传。跨版复用按同剧本、对象 key 和造型版本核对归属，新的待确认资产引用原 `object_id`。确认后只替换当前版的同用途绑定。
+
+编译结果按页区分已更新、复用、保护手稿、生成建议、待处理和失败。对照界面显示最近自动稿（若存在）、手稿与建议，文字可合并，参考组需重新确认。`PUT /api/image-specs/{spec_id}` 可带 `proposal_id`。若当前稿或生成建议时的页面输入已变化，拒绝覆盖。重置同样验证原稿 ID。

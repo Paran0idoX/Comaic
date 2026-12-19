@@ -364,10 +364,23 @@ const harness = (query = {}) => {
     '@/components/workspace/InfoTip.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/OutputLanguageSelect.vue': {},
+    '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
     '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/stores/drawingScope': {
+      useDrawingScopeStore: () => ({
+        items: vue.ref([]),
+        current: vue.ref(null),
+        hasMultipleVersions: vue.ref(false),
+        otherVersions: vue.ref([]),
+      }),
+    },
+    '@/api/drawings': {
+      listReusableReferences: async () => [],
+      reuseReferences: async () => ({}),
+    },
     '@/utils/datetime': datetimeMod,
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
@@ -484,8 +497,6 @@ test('固定场景上传与生成提交强外键 scene_id，不附带人物或�
     h.state.selectCategory('scene')
     await h.flush()
     assert.equal(h.state.selectedOwner.value.sceneId, 21)
-    assert.equal(h.state.selectedSceneScope.value, 0)
-    assert.deepEqual(h.state.sceneScopeOptions.value, [])
     h.state.openGenerator('scene_master')
     await h.flush()
     assert.deepEqual({ ...h.state.generateForm.sizes.scene_master }, { width: 1024, height: 1536 })
@@ -507,21 +518,28 @@ test('固定场景上传与生成提交强外键 scene_id，不附带人物或�
   }
 })
 
-test('提示词生成失败保留手改描述并禁止提交，重试成功后可携带自定义负向词提交', async () => {
+test('提示词生成失败保留手改描述且不阻塞手动提交，空提示词禁止提交，重试成功后可携带自定义负向词提交', async () => {
   const h = harness()
   try {
     await h.flush()
     h.state.openGenerator('identity_face')
     await h.flush()
-    h.state.generateForm.prompts.identity_face = '手改内容'
+    // 1. 提示词为空且 AI 刷新失败时禁止提交
+    h.state.generateForm.prompts.identity_face = ''
     const original = h.api.previewReferencePrompts
     h.api.previewReferencePrompts = async () => { throw new Error('reference.profile_extraction_failed') }
     await h.state.refreshPrompts(false, true)
-    assert.equal(h.state.generateForm.prompts.identity_face, '手改内容')
-    assert.equal(h.state.previewReady.value, false)
+    assert.equal(h.state.promptsReady.value, false)
     assert.equal(h.state.canCreate.value, false)
     await h.state.submitGeneration()
     assert.equal(h.calls.created.length, 0)
+    // 2. 已有手改描述时刷新失败保留原描述且允许手动提交
+    h.state.generateForm.prompts.identity_face = '手改内容'
+    await h.state.refreshPrompts(false, true)
+    assert.equal(h.state.generateForm.prompts.identity_face, '手改内容')
+    assert.equal(h.state.promptsReady.value, true)
+    assert.equal(h.state.canCreate.value, true)
+    // 3. 重试成功后按 AI 提示词与自定义负向词提交
     h.api.previewReferencePrompts = original
     await h.state.refreshPrompts(false)
     h.state.generateForm.negative_prompt = '本次临时排除水印'
@@ -689,46 +707,30 @@ test('上传编辑器固定原项目、人物、用途与适用服装，切项�
   }
 })
 
-test('参考库内复用 ProjectSceneDialog 新建与编辑固定场景，以及固定物品 CRUD 并绑定强外键上传', async () => {
+test('支持归档不想要的已保存参考图（草稿直接归档，已启用参考图需二次确认）', async () => {
   const h = harness()
   try {
+    const draftImg = asset(51, { status: 'draft', role: 'identity_face' })
+    const approvedImg = asset(52, { status: 'approved', role: 'identity_face' })
+    h.props.assets = [draftImg, approvedImg]
     await h.flush()
-    h.state.selectCategory('scene')
-    h.state.openSubjectEditor(false)
-    assert.equal(h.state.sceneDialogVisible.value, true)
-    assert.equal(h.state.editingScene.value, null)
-    await h.state.handleSceneDialogSubmit({
-      name: '仓库',
-      location_type: '室内',
-      environment_details: '木墙',
-      color_palette: '暖棕',
-      landmarks: ['木箱'],
-      spatial_relations: { door: 'east' },
-      camera_presets: [{ lens: 35 }],
-    })
-    await h.flush()
-    assert.equal(h.calls.scenesCreated[0].payload.name, '仓库')
-    assert.equal(h.calls.scenesCreated[0].payload.environment_details, '木墙')
-    assert.deepEqual(h.calls.scenesCreated[0].payload.landmarks, ['木箱'])
-    assert.equal(h.state.selectedOwnerKey.value, 'scene:31')
-    h.state.openUpload('scene_master')
-    h.state.selectedFiles.value = [new File(['fixture'], 'scene.png', { type: 'image/png' })]
-    await h.state.saveUpload()
-    assert.equal(h.calls.upload[0].form.get('scene_id'), '31')
-    assert.equal(h.calls.upload[0].form.get('character_id'), null)
 
-    h.state.selectCategory('prop')
-    h.state.openSubjectEditor(false)
-    Object.assign(h.state.subjectForm, { name: '指南针', description: '黄铜指针' })
-    await h.state.saveSubject()
-    await h.flush()
-    assert.equal(h.calls.propsCreated[0].payload.name, '指南针')
-    assert.equal(h.state.selectedOwnerKey.value, 'prop:32')
-    h.state.openUpload('prop_reference')
-    h.state.selectedFiles.value = [new File(['fixture'], 'prop.png', { type: 'image/png' })]
-    await h.state.saveUpload()
-    assert.equal(h.calls.upload[1].form.get('prop_id'), '32')
-    assert.equal(h.calls.upload[1].form.get('scene_id'), null)
+    // 草稿直接归档，不触发二次确认
+    const beforeConfirms = h.confirmations.length
+    await h.state.archiveAsset(draftImg)
+    assert.equal(h.confirmations.length, beforeConfirms)
+    assert.deepEqual(h.calls.assetStatuses.at(-1), { id: 51, status: 'archived' })
+
+    // 已启用参考图归档须二次确认；取消时不提交，确认后提交 archived
+    h.setConfirmationAllow(false)
+    await h.state.archiveAsset(approvedImg)
+    assert.equal(h.confirmations.length, beforeConfirms + 1)
+    assert.equal(h.calls.assetStatuses.length, 1)
+
+    h.setConfirmationAllow(true)
+    await h.state.archiveAsset(approvedImg)
+    assert.equal(h.confirmations.length, beforeConfirms + 2)
+    assert.deepEqual(h.calls.assetStatuses.at(-1), { id: 52, status: 'archived' })
   } finally {
     h.close()
   }
@@ -1209,7 +1211,6 @@ test('快速选图默认最新记录，切历史和重开都不自动选图片',
       referenceTask(998, 23),
     ])
     await prepareQuickPicker(h)
-    assert.equal(h.state.selectedSceneScope.value, 0)
     assert.equal(h.state.selectedTaskId.value, 82)
     assert.equal(h.state.quickSelectedImageKey.value, null)
     assert.deepEqual(h.state.quickCandidates.value.map((item) => item.target.id), [820])

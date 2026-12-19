@@ -955,6 +955,8 @@ def test_reference_generation_job_lifecycle_suspend_continue_and_duplicate_409(
         lease_renew_seconds=2.0,
     )
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(references_router)
     app.include_router(jobs_router)
     app.dependency_overrides[get_session_factory] = lambda: factory
@@ -1274,6 +1276,8 @@ def test_consistency_evaluation_job_duplicate_409_cancel_and_resubmit(
         poll_interval_seconds=0.1,
     )
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(consistency_router)
     app.include_router(jobs_router)
     app.dependency_overrides[get_session_factory] = lambda: factory

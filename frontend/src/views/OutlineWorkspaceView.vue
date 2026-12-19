@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { Setting } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -41,9 +40,7 @@ import CharacterExtractionDiffDrawer from '@/components/outline/CharacterExtract
 import ConversationPanel, {
   type ConversationMessage,
 } from '@/components/outline/ConversationPanel.vue'
-import OutlinePanel, {
-  type SaveOutlineRequestPayload,
-} from '@/components/outline/OutlinePanel.vue'
+import OutlinePanel, { type SaveOutlineRequestPayload } from '@/components/outline/OutlinePanel.vue'
 import ProjectCharacterDialog from '@/components/outline/ProjectCharacterDialog.vue'
 import {
   buildOutlineStageItems,
@@ -105,7 +102,9 @@ const characters = ref<ProjectCharacter[]>([])
 const pendingExtraction = ref<CharacterExtractionProposal | null>(null)
 const messageId = ref(1)
 const activeOutlineTab = ref<OutlinePanelTab>(parseOutlineTab(route.query.tab))
-const mobilePane = ref<'chat' | 'outline'>(activeOutlineTab.value === 'outline' ? 'chat' : 'outline')
+const mobilePane = ref<'chat' | 'outline'>(
+  activeOutlineTab.value === 'outline' ? 'chat' : 'outline',
+)
 let sessionLoadToken = 0
 let chatAbortController: AbortController | null = null
 let streamingAgentMessageId: number | null = null
@@ -128,7 +127,11 @@ const activeCharacterCount = computed(
 const isOutlineConfirmed = computed(() => Boolean(currentOutlineVersion.value?.confirmed_at))
 
 const scriptsHandoffLocation = computed<RouteLocationRaw | null>(() => {
-  if (!isOutlineConfirmed.value || selectedProjectId.value === null || !currentOutlineVersion.value) {
+  if (
+    !isOutlineConfirmed.value ||
+    selectedProjectId.value === null ||
+    !currentOutlineVersion.value
+  ) {
     return null
   }
   return {
@@ -239,7 +242,8 @@ const showExtractionBanner = computed(() => {
 })
 
 const isChatDisabled = computed(
-  () => loading.value || selectedProjectId.value === null || !threadId.value || llmConfigMissing.value,
+  () =>
+    loading.value || selectedProjectId.value === null || !threadId.value || llmConfigMissing.value,
 )
 
 const selectMobilePane = (pane: 'chat' | 'outline', moveFocus = false) => {
@@ -834,7 +838,10 @@ const applyProjectSwitch = (nextProjectId: number | null, previousProjectId: num
   if (nextProjectId === null) return
   const nextQuery: LocationQueryRaw = { ...route.query, project_id: String(nextProjectId) }
   if (isProjectSwitch) delete nextQuery.tab
-  if (routeProjectId.value !== nextProjectId || (isProjectSwitch && route.query.tab !== undefined)) {
+  if (
+    routeProjectId.value !== nextProjectId ||
+    (isProjectSwitch && route.query.tab !== undefined)
+  ) {
     void router.replace({ query: nextQuery })
   }
   void loadOutlineSession()
@@ -924,55 +931,20 @@ watch(routeProjectId, (nextProjectId) => {
               : t('outline.context.noVersion')
           }}
         </span>
-        <el-tag :type="contextStatusTag.type" effect="plain" size="small">
-          {{ contextStatusTag.label }}
-        </el-tag>
-        <span v-if="activeCharacterCount > 0" class="outline-context__meta tabular">
-          {{
-            t(
-              'outline.readiness.characterCount',
-              { count: activeCharacterCount },
-              activeCharacterCount,
-            )
-          }}
-        </span>
-
+        <StageStatusStrip
+          class="outline-page__strip"
+          :ready-label="contextStatusTag.label"
+          :items="outlineStageItems"
+        />
         <template #actions>
-          <el-popover placement="bottom-end" :width="260" trigger="click">
-            <template #reference>
-              <el-button
-                size="small"
-                :plain="outputLanguage !== null"
-                :text="outputLanguage === null"
-                :type="outputLanguage !== null ? 'primary' : undefined"
-                :icon="Setting"
-                :disabled="loading || streaming || extracting"
-                :aria-label="t('aiOutputLanguage.label')"
-                data-testid="outline-output-language-trigger"
-              >
-                <span v-if="outputLanguage !== null">
-                  {{
-                    t('aiOutputLanguage.overrideBadge', {
-                      lang: t(`aiOutputLanguage.names.${outputLanguage}`),
-                    })
-                  }}
-                </span>
-              </el-button>
-            </template>
-            <div class="outline-lang-popover">
-              <strong class="outline-lang-popover__title">{{ t('aiOutputLanguage.label') }}</strong>
-              <OutputLanguageSelect
-                v-model="outputLanguage"
-                variant="form"
-                :disabled="loading || streaming || extracting"
-                test-id="outline-output-language"
-              />
-            </div>
-          </el-popover>
+          <OutputLanguageSelect
+            v-model="outputLanguage"
+            variant="compact"
+            :disabled="loading || streaming || extracting"
+            test-id="outline-output-language"
+          />
         </template>
       </WorkspaceContextBar>
-
-      <StageStatusStrip class="outline-page__strip" :items="outlineStageItems" />
 
       <JobInlineBanner
         v-if="showExtractionBanner && extractionBannerStatus"
@@ -983,7 +955,9 @@ watch(routeProjectId, (nextProjectId) => {
         lane="llm"
         :show-progress="extracting"
         :show-percentage="false"
-        :error-code="currentExtractionJob?.error_code ?? currentExtractionRunState?.errorCode ?? null"
+        :error-code="
+          currentExtractionJob?.error_code ?? currentExtractionRunState?.errorCode ?? null
+        "
         :error-params="
           currentExtractionJob?.error_params ?? currentExtractionRunState?.errorParams ?? null
         "
@@ -1144,7 +1118,8 @@ watch(routeProjectId, (nextProjectId) => {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-height: calc(100dvh - var(--topbar-height) - 40px);
+  height: calc(100dvh - var(--topbar-height) - 44px);
+  min-height: 520px;
   min-width: 0;
 }
 

@@ -37,6 +37,8 @@ export const isTerminalJobStatus = (status: JobStatus | string | null | undefine
   status === 'succeeded' || status === 'failed' || status === 'suspended'
 
 export type BackgroundJob = {
+  drawing_version_id: number | null
+  script_id: number | null
   id: number
   kind: JobKind
   lane: JobLane

@@ -33,6 +33,7 @@ from backend.api.serializers.outline import (
     serialize_outline_version,
 )
 from backend.api.sse import SSE_HEADERS, sse_event
+from backend.repositories.drawing_repository import DrawingRepository
 from backend.db.session import get_session, get_session_factory
 from backend.i18n.errors import http_exception, sse_error_payload
 from backend.i18n.locale import request_locale
@@ -53,6 +54,7 @@ def create_outline_session(
 ) -> OutlineSessionResponse:
     service = OutlineService(ComicRepository(db_session))
     try:
+        DrawingRepository(db_session).authoring_only({"project_id": request.project_id})
         session = service.create_outline_session(project_id=request.project_id)
     except Exception as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
@@ -76,6 +78,7 @@ async def resolve_outline_session(
     try:
         with session_factory() as db_session:
             service = OutlineService(ComicRepository(db_session))
+            DrawingRepository(db_session).authoring_only({"project_id": request.project_id})
             session = service.get_or_create_outline_session(project_id=request.project_id)
             versions = service.list_outline_versions(project_id=request.project_id)
             characters = service.list_project_characters(project_id=request.project_id)
@@ -109,6 +112,7 @@ async def resolve_outline_session(
             messages=[
                 OutlineMessageResponse(
                     role=message["role"],
+                    message_id=message.get("message_id"),
                     content=message["content"],
                 )
                 for message in history_messages
@@ -143,6 +147,7 @@ def stream_outline_chat(
                 session_factory=session_factory,
                 chat_context=chat_context,
                 message=request.message,
+                request_id=request.request_id,
             ):
                 if event_name == "token":
                     yield sse_event("token", payload)

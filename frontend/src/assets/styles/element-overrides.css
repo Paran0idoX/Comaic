@@ -50,6 +50,12 @@
   outline: none;
 }
 
+/* 外层 .el-select__wrapper / .el-input__wrapper 已有圆角聚焦态，去除内部原生 input 的直角双框。 */
+.el-select__input:focus-visible,
+.el-input__inner:focus-visible {
+  outline: none;
+}
+
 /* 核心 AI 生成主按钮（每页至多 1 处）：严禁发光投影，禁用态回退纯灰。 */
 .ai-gradient-button.el-button {
   border: 0;
@@ -135,7 +141,7 @@
 }
 
 /* 对话框、抽屉与下拉浮层统一使用纯白不透明纸面，杜绝透底或层级穿透。 */
-.el-dialog:not(.comic-strip-dialog):not(.unified-quick-dialog),
+.el-dialog,
 .el-drawer,
 .el-popper.is-light,
 .el-select__popper.el-popper,
@@ -243,6 +249,33 @@
   max-width: min(360px, calc(100vw - 32px));
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+
+/* 工作台轻浮层（阶段状态、批量操作、跳页）：统一纸面边框、阴影与滚动隔离。 */
+.workspace-pop.el-popover {
+  max-width: min(440px, calc(100vw - 24px));
+  max-height: 78dvh;
+  padding: 14px;
+  overflow-y: auto;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-lg);
+  background: var(--c-surface);
+  box-shadow: var(--shadow-overlay);
+  overscroll-behavior: contain;
+}
+
+.workspace-status-pop.el-popover {
+  padding: 0;
+}
+
+/* 统一工具栏内 small 控件高度，消除输入框与下拉框基线落差。 */
+.el-input--small .el-input__wrapper,
+.el-select--small .el-select__wrapper {
+  min-height: 30px;
+}
+
+.el-button--small {
+  min-height: 30px;
 }
 
 @media (max-width: 767.98px) {

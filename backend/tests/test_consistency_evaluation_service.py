@@ -526,3 +526,53 @@ def test_failed_snapshot_retry_reuses_the_idempotent_task(evaluation_fixture) ->
     assert retry.id == first.id
     assert retry.status == ConsistencyEvaluationStatus.PENDING
     assert all(track.status == ConsistencyTrackStatus.PENDING for track in retry.tracks)
+
+
+def test_whole_track_cannot_overwrite_manual_selection_or_partially_commit(evaluation_fixture):
+    service = _service(evaluation_fixture)
+    session = evaluation_fixture["session"]
+    task = service.run_task(service.create_task(evaluation_fixture["batch_id"]).id)
+    track = task.tracks[0]
+    first, last = session.query(ComicPage).order_by(ComicPage.id).all()
+    # 模拟预览之后、写入之前作者在另一个窗口完成选图。
+    image_id = track.image_ids[str(last.id)]
+    service.comic_repository.select_image(last.id, image_id, expected_revision=last.selection_revision)
+    for adopt in (service.adopt_track, service.repository.adopt_track):
+        with pytest.raises(AppError) as error:
+            adopt(track.id)
+        assert error.value.code == "consistency.result_stale"
+        session.expire_all()
+        assert first.selected_image_id is None
+        assert not any(image.is_selected for image in first.images)
+        assert last.selected_image_id == image_id
+        assert track.adopted_at is None
+
+
+def test_book_manifest_collects_individual_redraws_and_never_auto_selects(evaluation_fixture):
+    service = _service(evaluation_fixture)
+    session = evaluation_fixture["session"]
+    batch_id = evaluation_fixture["batch_id"]
+    first, last = session.query(ComicPage).order_by(ComicPage.id).all()
+    last.images[0].generation_run.batch_task_id = None
+    session.commit()
+    service.comic_repository.select_image(first.id, first.images[0].id, expected_revision=first.selection_revision)
+    assert not service.batch_readiness(batch_id)["ready"]
+    assert not service.batch_readiness(batch_id, whole_book=True)["ready"]
+    preview = service.batch_readiness(batch_id, whole_book=True, include_previews=True)
+    assert preview["ready"]
+    assert [row["temporary"] for row in preview["book_pages"]] == [False, True]
+    assert [row["batch_task_id"] for row in preview["book_pages"]] == [batch_id, None]
+    assert all("object_key" not in row for row in preview["book_pages"])
+    assert last.selected_image_id is None
+    with pytest.raises(AppError) as stale:
+        service.submit_task(
+            batch_id, whole_book=True, include_previews=True, expected_source_hash="stale",
+        )
+    assert stale.value.code == "consistency.result_stale"
+    task = service.create_task(batch_id, whole_book=True, include_previews=True)
+    evaluated = service.run_task(task.id)
+    assert evaluated.status == ConsistencyEvaluationStatus.SUCCEEDED
+    assert last.selected_image_id is None
+    service.adopt_track(evaluated.tracks[0].id)
+    assert last.selected_image_id == last.images[0].id
+    assert service.batch_readiness(batch_id, whole_book=True)["ready"]

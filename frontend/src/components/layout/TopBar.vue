@@ -1,15 +1,14 @@
 <script setup lang="ts">
-import { Bell, Clock, Expand, FolderOpened, Warning } from '@element-plus/icons-vue'
-import { ElMessage, type SelectInstance } from 'element-plus'
+import { Bell, Clock, Delete, EditPen, Expand, Plus, Warning } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox, type SelectInstance } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
-import type { Project } from '@/api/projects'
+import { createProject, deleteProject, updateProject, type Project } from '@/api/projects'
 import JobActivityDrawer from '@/components/jobs/JobActivityDrawer.vue'
 import { summarizeActivityPill } from '@/components/jobs/jobUi'
-import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import { buildProjectSwitchQuery } from '@/components/layout/shellNavigation'
 import { setLocale, type SupportedLocale } from '@/i18n'
 import { useActivityCenterStore } from '@/stores/activityCenter'
@@ -40,8 +39,13 @@ const projectContext = useProjectContextStore()
 const { projects, selectedProjectId, loadingProjects } = storeToRefs(projectContext)
 
 const activityDrawerVisible = ref(false)
-const projectManagerVisible = ref(false)
 const projectSelect = ref<SelectInstance>()
+const projectDialogVisible = ref(false)
+const projectDialogMode = ref<'create' | 'edit'>('create')
+const editingProject = ref<Project | null>(null)
+const projectTitleInput = ref('')
+const savingProject = ref(false)
+const deletingProjectId = ref<number | null>(null)
 
 let lastFocusRefreshAt = 0
 const FOCUS_REFRESH_THROTTLE_MS = 2000
@@ -66,9 +70,20 @@ const refreshProjects = async (force = false) => {
   }
 }
 
-const openProjectManager = () => {
+const openCreateProjectDialog = () => {
   projectSelect.value?.blur()
-  projectManagerVisible.value = true
+  projectDialogMode.value = 'create'
+  editingProject.value = null
+  projectTitleInput.value = ''
+  projectDialogVisible.value = true
+}
+
+const openEditProjectDialog = (project: Project) => {
+  projectSelect.value?.blur()
+  projectDialogMode.value = 'edit'
+  editingProject.value = project
+  projectTitleInput.value = project.title
+  projectDialogVisible.value = true
 }
 
 const handleProjectCreated = async (project: Project) => {
@@ -84,6 +99,60 @@ const handleProjectDeleted = async (deletedProjectId: number) => {
     (routeProjectId !== null && routeProjectId !== selectedProjectId.value)
   ) {
     await switchProject(selectedProjectId.value)
+  }
+}
+
+const submitProjectDialog = async () => {
+  const title = projectTitleInput.value.trim()
+  if (!title || savingProject.value) return
+  savingProject.value = true
+  try {
+    if (projectDialogMode.value === 'create') {
+      const created = await createProject({ title })
+      await projectContext.refreshProjects({ force: true })
+      projectDialogVisible.value = false
+      ElMessage.success(t('projects.createSuccess'))
+      await handleProjectCreated(created)
+    } else if (editingProject.value) {
+      await updateProject(editingProject.value.id, { title })
+      await projectContext.refreshProjects({ force: true })
+      projectDialogVisible.value = false
+      ElMessage.success(t('projects.updateSuccess'))
+    }
+  } catch {
+    ElMessage.error(t('projects.saveError'))
+  } finally {
+    savingProject.value = false
+  }
+}
+
+const handleDeleteProjectRow = async (project: Project) => {
+  projectSelect.value?.blur()
+  if (deletingProjectId.value !== null) return
+  try {
+    await ElMessageBox.confirm(
+      t('projects.deleteConfirm', { title: project.title }),
+      t('projects.deleteDialogTitle'),
+      {
+        type: 'warning',
+        confirmButtonText: t('projects.delete'),
+        cancelButtonText: t('projects.cancel'),
+      },
+    )
+  } catch {
+    return
+  }
+  deletingProjectId.value = project.id
+  try {
+    await deleteProject(project.id)
+    projectContext.clearLastScriptId(project.id)
+    await projectContext.refreshProjects({ force: true })
+    ElMessage.success(t('projects.deleteSuccess'))
+    await handleProjectDeleted(project.id)
+  } catch {
+    ElMessage.error(t('projects.deleteError'))
+  } finally {
+    deletingProjectId.value = null
   }
 }
 
@@ -125,6 +194,13 @@ const currentLocale = computed({
   set: (value: SupportedLocale) => setLocale(value),
 })
 
+// 避免项目列表尚未返回时在下拉框中短暂显示裸数字 ID。
+const displayedProjectId = computed<number | null>(() => {
+  const id = selectedProjectId.value
+  if (id === null) return null
+  return projects.value.some((project) => project.id === id) ? id : null
+})
+
 // 系统设置为全局配置，顶栏隐藏当前项目选择器并显示全局作用域胶囊，避免误解为仅作用于单个项目。
 const isSettingsRoute = computed(() => route.path === '/settings')
 
@@ -164,133 +240,182 @@ const jobPillCompactCount = computed<number | null>(() => {
 <template>
   <header class="top-bar">
     <div class="top-bar__inner">
-    <div class="top-bar__left">
-      <button
-        v-if="showMenuButton"
-        type="button"
-        class="top-bar__menu-btn"
-        :aria-label="t('shell.openMenu')"
-        @click="emit('open-menu')"
-      >
-        <el-icon aria-hidden="true"><Expand /></el-icon>
-      </button>
-
-      <Transition name="topbar-title" mode="out-in">
-        <h1 :key="title" class="top-bar__title">{{ title }}</h1>
-      </Transition>
-
-      <span
-        v-if="isSettingsRoute"
-        class="top-bar__global-scope"
-        data-testid="topbar-global-scope"
-      >
-        {{ t('shell.globalSettingsScope') }}
-      </span>
-
-      <el-select
-        v-else
-        ref="projectSelect"
-        :model-value="selectedProjectId"
-        :loading="loadingProjects"
-        filterable
-        size="default"
-        class="top-bar__project"
-        :aria-label="t('ux.currentProject')"
-        :placeholder="t('outline.projectPlaceholder')"
-        @change="switchProject"
-        @visible-change="(open: boolean) => open && refreshProjects()"
-      >
-        <el-option
-          v-for="project in projects"
-          :key="project.id"
-          :label="project.title"
-          :value="project.id"
-        />
-        <template #footer>
-          <el-button
-            text
-            class="top-bar__manage-trigger"
-            :icon="FolderOpened"
-            @click="openProjectManager"
-          >
-            {{ t('shell.manageProjects') }}
-          </el-button>
-        </template>
-        <template #empty>
-          <div class="top-bar__empty-select">
-            {{ projects.length === 0 ? t('projects.emptyDescription') : t('projects.noMatches') }}
-          </div>
-        </template>
-      </el-select>
-    </div>
-
-    <div class="top-bar__right">
-      <button
-        type="button"
-        class="job-pill"
-        :class="`job-pill--${pillSummary.mode}`"
-        :aria-label="`${t('activityCenter.title')} · ${jobPillLabel}`"
-        @click="activityDrawerVisible = true"
-      >
-        <span
-          v-if="pillSummary.mode === 'running'"
-          class="job-pill__dot"
-          aria-hidden="true"
-        />
-        <el-icon v-else-if="pillSummary.mode === 'queued'" class="job-pill__icon" aria-hidden="true">
-          <Clock />
-        </el-icon>
-        <el-icon v-else-if="pillSummary.mode === 'attention'" class="job-pill__icon" aria-hidden="true">
-          <Warning />
-        </el-icon>
-        <el-icon v-else class="job-pill__icon" aria-hidden="true">
-          <Bell />
-        </el-icon>
-        <span class="job-pill__text tabular">{{ jobPillLabel }}</span>
-        <span
-          v-if="jobPillCompactCount !== null"
-          class="job-pill__compact-count tabular"
-          aria-hidden="true"
+      <div class="top-bar__left">
+        <button
+          v-if="showMenuButton"
+          type="button"
+          class="top-bar__menu-btn"
+          :aria-label="t('shell.openMenu')"
+          @click="emit('open-menu')"
         >
-          {{ jobPillCompactCount }}
+          <el-icon aria-hidden="true"><Expand /></el-icon>
+        </button>
+
+        <Transition name="topbar-title" mode="out-in">
+          <h1 :key="title" class="top-bar__title">{{ title }}</h1>
+        </Transition>
+
+        <span
+          v-if="isSettingsRoute"
+          class="top-bar__global-scope"
+          data-testid="topbar-global-scope"
+        >
+          {{ t('shell.globalSettingsScope') }}
         </span>
-      </button>
 
-      <div
-        class="locale-switch"
-        role="group"
-        :aria-label="t('shell.languageSwitch')"
-      >
-        <button
-          type="button"
-          class="locale-switch__btn"
-          :class="{ 'is-active': currentLocale === 'zh' }"
-          :aria-pressed="currentLocale === 'zh'"
-          @click="currentLocale = 'zh'"
+        <el-select
+          v-else
+          ref="projectSelect"
+          :model-value="displayedProjectId"
+          :loading="loadingProjects"
+          filterable
+          size="default"
+          class="top-bar__project"
+          :aria-label="t('ux.currentProject')"
+          :placeholder="t('outline.projectPlaceholder')"
+          @change="switchProject"
+          @visible-change="(open: boolean) => open && refreshProjects()"
         >
-          中
-        </button>
-        <button
-          type="button"
-          class="locale-switch__btn"
-          :class="{ 'is-active': currentLocale === 'en' }"
-          :aria-pressed="currentLocale === 'en'"
-          @click="currentLocale = 'en'"
-        >
-          EN
-        </button>
+          <el-option
+            v-for="project in projects"
+            :key="project.id"
+            :label="project.title"
+            :value="project.id"
+          >
+            <div class="select-option-row">
+              <span class="select-option-row__label">{{ project.title }}</span>
+              <span class="select-option-row__actions" @click.stop>
+                <button
+                  type="button"
+                  class="select-option-row__btn"
+                  :disabled="deletingProjectId === project.id"
+                  :title="t('projects.rename')"
+                  :aria-label="`${t('projects.rename')} ${project.title}`"
+                  @click.stop="openEditProjectDialog(project)"
+                >
+                  <el-icon aria-hidden="true"><EditPen /></el-icon>
+                </button>
+                <button
+                  type="button"
+                  class="select-option-row__btn select-option-row__btn--danger"
+                  :disabled="deletingProjectId === project.id"
+                  :title="t('projects.delete')"
+                  :aria-label="`${t('projects.delete')} ${project.title}`"
+                  @click.stop="handleDeleteProjectRow(project)"
+                >
+                  <el-icon aria-hidden="true"><Delete /></el-icon>
+                </button>
+              </span>
+            </div>
+          </el-option>
+          <template #footer>
+            <el-button
+              text
+              type="primary"
+              class="top-bar__manage-trigger"
+              :icon="Plus"
+              @click="openCreateProjectDialog"
+            >
+              {{ t('projects.create') }}
+            </el-button>
+          </template>
+          <template #empty>
+            <div class="top-bar__empty-select">
+              {{ projects.length === 0 ? t('projects.emptyDescription') : t('projects.noMatches') }}
+            </div>
+          </template>
+        </el-select>
       </div>
-    </div>
+
+      <div class="top-bar__right">
+        <button
+          type="button"
+          class="job-pill"
+          :class="`job-pill--${pillSummary.mode}`"
+          :aria-label="`${t('activityCenter.title')} · ${jobPillLabel}`"
+          @click="activityDrawerVisible = true"
+        >
+          <span v-if="pillSummary.mode === 'running'" class="job-pill__dot" aria-hidden="true" />
+          <el-icon
+            v-else-if="pillSummary.mode === 'queued'"
+            class="job-pill__icon"
+            aria-hidden="true"
+          >
+            <Clock />
+          </el-icon>
+          <el-icon
+            v-else-if="pillSummary.mode === 'attention'"
+            class="job-pill__icon"
+            aria-hidden="true"
+          >
+            <Warning />
+          </el-icon>
+          <el-icon v-else class="job-pill__icon" aria-hidden="true">
+            <Bell />
+          </el-icon>
+          <span class="job-pill__text tabular">{{ jobPillLabel }}</span>
+          <span
+            v-if="jobPillCompactCount !== null"
+            class="job-pill__compact-count tabular"
+            aria-hidden="true"
+          >
+            {{ jobPillCompactCount }}
+          </span>
+        </button>
+
+        <div class="locale-switch" role="group" :aria-label="t('shell.languageSwitch')">
+          <button
+            type="button"
+            class="locale-switch__btn"
+            :class="{ 'is-active': currentLocale === 'zh' }"
+            :aria-pressed="currentLocale === 'zh'"
+            @click="currentLocale = 'zh'"
+          >
+            中
+          </button>
+          <button
+            type="button"
+            class="locale-switch__btn"
+            :class="{ 'is-active': currentLocale === 'en' }"
+            :aria-pressed="currentLocale === 'en'"
+            @click="currentLocale = 'en'"
+          >
+            EN
+          </button>
+        </div>
+      </div>
     </div>
 
     <JobActivityDrawer v-model="activityDrawerVisible" />
 
-    <ProjectManagerDialog
-      v-model="projectManagerVisible"
-      @created="handleProjectCreated"
-      @deleted="handleProjectDeleted"
-      @select="switchProject"
-    />
+    <el-dialog
+      v-model="projectDialogVisible"
+      append-to-body
+      destroy-on-close
+      :title="projectDialogMode === 'create' ? t('projects.dialogTitle') : t('projects.editDialogTitle')"
+      width="min(440px, 92vw)"
+    >
+      <el-form label-position="top" @submit.prevent="submitProjectDialog">
+        <el-form-item :label="t('projects.projectName')" required>
+          <el-input
+            v-model="projectTitleInput"
+            :placeholder="t('projects.projectNamePlaceholder')"
+            autofocus
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="projectDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="savingProject"
+          :disabled="!projectTitleInput.trim()"
+          @click="submitProjectDialog"
+        >
+          {{ t('projects.save') }}
+        </el-button>
+      </template>
+    </el-dialog>
   </header>
 </template>
 
@@ -306,20 +431,21 @@ const jobPillCompactCount = computed<number | null>(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   width: 100%;
   max-width: var(--workspace-max-width);
   min-width: 0;
   height: 100%;
   margin: 0 auto;
-  padding: 0 24px;
+  padding: 0 20px;
 }
 
 .top-bar__left {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
+  flex-shrink: 1;
 }
 
 .top-bar__menu-btn {
@@ -383,8 +509,9 @@ const jobPillCompactCount = computed<number | null>(() => {
 }
 
 .top-bar__project {
-  width: clamp(220px, 24vw, 300px);
-  flex-shrink: 0;
+  width: clamp(168px, 18vw, 260px);
+  flex: 0 1 auto;
+  min-width: 132px;
 }
 
 .top-bar__global-scope {
@@ -540,7 +667,9 @@ const jobPillCompactCount = computed<number | null>(() => {
   font-weight: 600;
   line-height: 1;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
 }
 
 .locale-switch__btn:hover {
@@ -553,39 +682,46 @@ const jobPillCompactCount = computed<number | null>(() => {
   box-shadow: var(--shadow-sheet);
 }
 
-@media (max-width: 1023.98px) {
+@media (max-width: 1279.98px) {
   .top-bar__inner {
+    gap: 10px;
     padding: 0 16px;
   }
 
   .top-bar__project {
-    width: 184px;
+    width: clamp(148px, 18vw, 200px);
   }
 }
 
 @media (max-width: 767.98px) {
+  .top-bar {
+    height: auto;
+    min-height: var(--topbar-height);
+  }
+
   .top-bar__inner {
+    flex-wrap: wrap;
     gap: 6px;
-    padding: 0 12px;
+    padding: 8px 12px;
   }
 
   .top-bar__left {
     gap: 6px;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
   }
 
   .top-bar__title {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     font-size: 15px;
   }
 
   .top-bar__project {
     width: auto;
-    flex: 0 1 124px;
-    min-width: 84px;
-    max-width: 132px;
+    flex: 1 1 116px;
+    min-width: 88px;
+    max-width: 160px;
   }
 
   .top-bar__global-scope {
@@ -594,6 +730,7 @@ const jobPillCompactCount = computed<number | null>(() => {
 
   .top-bar__right {
     gap: 6px;
+    margin-left: auto;
   }
 
   .job-pill {

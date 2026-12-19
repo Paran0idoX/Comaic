@@ -93,3 +93,11 @@ alembic downgrade base
 alembic upgrade head
 alembic check
 ```
+
+## 绘制版的存储边界
+
+`drawing_version.script_id` 指向共享剧本。`render_project_id` 和 `render_script_id` 各自唯一，用于隔离角色外观、画面设定、参考资产、编译和生成任务。`version_section` 与 `version_page` 按源主键建立稳定映射。一次脚本事务提交前同步所有相关投影。重排临时让出序号，避免互换页码时违反唯一约束。改变正文会增加来源修订并把已有选择标为待核对。实际选图与 `selection_revision` 位于各版本的绘制页，撤销与评测采用使用条件更新。
+
+`author_decision` 关联会话和可选消息标识。`outline_version` 持久化目标页数、确认时采用的决定和生成请求标识。同一会话内的成稿请求标识唯一。`image_spec_compilation.page_results` 保存按页结果、原稿 ID、对照建议及参考清单。所有表和字段均在唯一建库基线中维护。
+
+绘制版本从空库基线建表。运行时不识别旧结构、不补列，也不为历史剧本回填绘制版本。

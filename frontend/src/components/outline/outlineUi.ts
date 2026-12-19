@@ -97,7 +97,12 @@ export const formatCharacterUsageSummary = (
       if (!script.section_nos || script.section_nos.length === 0) {
         return quoted
       }
-      const sections = script.section_nos.map((no) => `S${no}`).join(separator)
+      const sections = script.section_nos
+        .map((no) => {
+          const formatted = t('workbench.section', { n: no })
+          return formatted === 'workbench.section' ? `S${no}` : formatted
+        })
+        .join(separator)
       return t('outline.characters.usageScriptEntry', {
         title: quoted,
         sections,

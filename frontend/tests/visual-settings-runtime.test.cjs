@@ -282,6 +282,10 @@ const harness = (options = {}) => {
     '@/api/scripts': {
       listProjectScripts: async (projectId) => scripts.filter((s) => s.project_id === projectId).map((s) => ({ ...s })),
       listScriptCharacters: async (scriptId) => (sectionCharactersByScript.get(scriptId) ?? []).map((sc) => ({ ...sc })),
+      listScriptSections: async () => [],
+    },
+    '@/api/drawings': {
+      updateAppearance: async () => ({}),
     },
     '@/api/visualSettings': visualApi,
     '@/components/layout/ProjectManagerDialog.vue': {},
@@ -289,6 +293,7 @@ const harness = (options = {}) => {
     '@/components/referenceLibrary/referenceLibrary': referenceLibraryMod,
     '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
@@ -641,7 +646,7 @@ test('造型批量确认、归档用量确认与恢复、409 绑定冲突保留�
       script_id: 11,
       expected_outfit_variant_id: 10,
     })
-    assert.equal(h.state.outfitApplyContextLabel.value, 'S1 · 角色 100')
+    assert.equal(h.state.outfitApplyContextLabel.value, 'workbench.section · 角色 100')
     h.state.outfitForm.name = '冲突兜底风衣'
     const originalCreate = h.visualApi.createOutfit
     h.visualApi.createOutfit = async (_pid, payload) => {

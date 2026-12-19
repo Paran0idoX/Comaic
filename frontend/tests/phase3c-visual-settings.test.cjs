@@ -340,6 +340,7 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
         return { ...found, status }
       },
     },
+    '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
@@ -351,6 +352,18 @@ test('ReferenceLibrary 支持草稿造型行内确认、4 槽缩略图预计算�
     '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/runs/referenceGeneration': refRunMod,
     '@/stores/jobs': jobsStoreMod,
+    '@/stores/drawingScope': {
+      useDrawingScopeStore: () => ({
+        items: vue.ref([]),
+        current: vue.ref(null),
+        hasMultipleVersions: vue.ref(false),
+        otherVersions: vue.ref([]),
+      }),
+    },
+    '@/api/drawings': {
+      listReusableReferences: async () => [],
+      reuseReferences: async () => ({}),
+    },
     '@/utils/datetime': datetimeMod,
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
@@ -547,6 +560,10 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
       listScriptCharacters: async () => [
         { id: 1001, character_id: 101, name: '林夏', character_key: 'linxia', section_no: 1, outfit_variant_id: null },
       ],
+      listScriptSections: async () => [],
+    },
+    '@/api/drawings': {
+      updateAppearance: async () => ({}),
     },
     '@/api/visualSettings': {
       listProjectScenes: async () => [...scenesData],
@@ -604,6 +621,7 @@ test('VisualSettingsWorkspaceView 管理角色造型、项目固定场景/物品
     '@/components/referenceLibrary/referenceLibrary': refLibHelper,
     '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
@@ -794,7 +812,7 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
   assert.ok(sceneDlgSrc.includes('@submit.prevent='))
   assert.ok(sceneDlgSrc.includes(':before-close='))
 
-  // ReferenceLibrary 特定红线：每个 el-image 均有 :alt 与 lazy，文件选择框有显式 id/label，960px 双栏拆分，复用 ProjectSceneDialog
+  // ReferenceLibrary 特定红线：每个 el-image 均有 :alt 与 lazy，文件选择框有显式 id/label，960px 双栏拆分，不再重复挂载 ProjectSceneDialog
   const libSrc = fs.readFileSync(
     path.join(SRC_ROOT, 'components/referenceLibrary/ReferenceLibrary.vue'),
     'utf8',
@@ -806,7 +824,7 @@ test('Phase 3C 源码静态红线校验：零 el-badge、零 Emoji、零 legacy 
     assert.ok(/\s:?alt=/.test(tag), `el-image missing alt attribute: ${tag}`)
     assert.ok(/\blazy\b/.test(tag), `el-image missing lazy attribute: ${tag}`)
   }
-  assert.ok(libTpl.includes('<ProjectSceneDialog'))
+  assert.equal(libTpl.includes('<ProjectSceneDialog'), false)
   assert.ok(libTpl.includes('target="_blank"'))
   assert.ok(libSrc.includes("hash: '#negative-presets'"))
   for (const linkBlock of libTpl.match(/<RouterLink\b[^>]*>[\s\S]*?<\/RouterLink>/g) || []) {
@@ -1001,6 +1019,7 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
       uploadVisualAsset: async () => ({}),
       setVisualAssetStatus: async () => ({}),
     },
+    '@/components/jobs/JobInlineBanner.vue': {},
     '@/components/jobs/JobProgressBar.vue': {},
     '@/components/jobs/JobStatusBadge.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
@@ -1012,6 +1031,18 @@ test('复审回归：ReferenceLibrary 清空 clearable 校验不绕过且槽位�
     '@/composables/useUnsavedGuard': useUnsavedGuardMod,
     '@/runs/referenceGeneration': refRunMod,
     '@/stores/jobs': jobsStoreMod,
+    '@/stores/drawingScope': {
+      useDrawingScopeStore: () => ({
+        items: vue.ref([]),
+        current: vue.ref(null),
+        hasMultipleVersions: vue.ref(false),
+        otherVersions: vue.ref([]),
+      }),
+    },
+    '@/api/drawings': {
+      listReusableReferences: async () => [],
+      reuseReferences: async () => ({}),
+    },
     '@/utils/datetime': datetimeMod,
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),

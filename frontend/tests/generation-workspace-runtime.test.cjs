@@ -163,7 +163,7 @@ const harness = (kind = 'image', query = {}) => {
         task_kind: 'batch',
         seed_strategy: payload.seed_strategy,
         candidate_count: payload.candidates_per_page,
-        comfy_prompt_id: null,
+        external_request_id: null,
         status: 'pending',
         batch_size: (payload.page_ids?.length ?? 1) * payload.candidates_per_page,
         error_code: null,
@@ -192,7 +192,7 @@ const harness = (kind = 'image', query = {}) => {
         task_kind: 'batch',
         seed_strategy: payload.seed_strategy,
         candidate_count: payload.candidates_per_page,
-        comfy_prompt_id: null,
+        external_request_id: null,
         status: 'pending',
         batch_size: payload.candidates_per_page,
         error_code: null,
@@ -321,7 +321,7 @@ const harness = (kind = 'image', query = {}) => {
     '@/api/outline': { listProjectCharacters: async () => [] },
     '@/api/scripts': {
       listProjectScripts: async (projectId) => tasks.filter((item) => item.project_id === projectId),
-      listScriptPages: async () => [],
+      listScriptPages: async id => [{id:id * 10,page_no:1}],
     },
     '@/api/errors': { ...errorsMod, apiErrorMessage: (error, translate, fallback) => {
       const key = `backendErrors.${error?.code}`
@@ -339,7 +339,7 @@ const harness = (kind = 'image', query = {}) => {
         items: [{ id: 1, provider: 'deepseek', base_url: '', default_model: 'deepseek-chat', api_key_set: true, is_active: true }],
       }),
     },
-    '@/utils/datetime': { formatLocalNowTime: () => '' },
+    '@/utils/datetime': { formatLocalNowTime: () => '', formatLocalDateTime: () => '2026-10-01 09:00' },
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
@@ -362,6 +362,7 @@ const harness = (kind = 'image', query = {}) => {
     '@/components/layout/shellNavigation': shellNavigationMod,
     '@/components/outline/outlineUi': outlineUiMod,
     '@/components/workspace/ComicStripPreviewModal.vue': {},
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/PageFolioBadge.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
@@ -727,7 +728,7 @@ test('生成批次标签使用生成状态，不能复用一致性评测中的�
   } finally { h.close() }
 })
 
-test('历史批次恢复工具，新提示词查询及续跑请求仅按工具类型查询', async () => {
+test('切看历史批次不覆盖当前生成工具与参数，新提示词查询按当前工具类型查询且允许续跑暂停批次', async () => {
   const h = harness('image', { batch_id: '111', tab: 'results' })
   const queries = []
   try {
@@ -738,20 +739,20 @@ test('历史批次恢复工具，新提示词查询及续跑请求仅按工具�
     ]
     h.imageApi.listImageGenerationPages = async (taskId, options) => {
       queries.push(options)
-      return [{ ...h.page(taskId), latest_spec_id: options.promptType === 'hybrid' ? 14 : null }]
+      return [{ ...h.page(taskId), latest_spec_id: options.promptType === 'natural_language' ? 14 : null }]
     }
     await h.lifecycle.mounted(); await h.flush()
     assert.equal(h.state.selectedBatchId.value, 111)
-    assert.equal(h.state.generationForm.seed_strategy, 'shared_candidate')
-    assert.equal(h.state.generationForm.candidates_per_page, 3)
-    assert.equal(h.state.selectedWorkflowId.value, 2)
-    assert.deepEqual(queries.at(-1), { promptType: 'hybrid' })
+    assert.equal(h.state.selectedWorkflowId.value, 1)
+    assert.equal(h.state.generationForm.seed_strategy, 'per_page')
+    assert.equal(h.state.generationForm.candidates_per_page, 1)
+    assert.deepEqual(queries.at(-1), { promptType: 'natural_language' })
     assert.equal(h.state.pages.value[0].latest_spec_id, 14)
     assert.equal(h.state.specReadyPageCount.value, 1)
     h.state.selectedBatch.value.status = 'suspended'
     assert.equal(h.state.canContinueGeneration.value, true)
     await h.state.loadBatches(); await h.flush()
-    assert.equal(h.state.selectedWorkflowId.value, 2)
+    assert.equal(h.state.selectedWorkflowId.value, 1)
   } finally { h.close() }
 })
 
@@ -780,6 +781,7 @@ test('控制降级不阻止生成，缺少提示词的所选页须先准备', as
       spec_warnings: index < 23 ? [{ code: 'shot_plan.control_unavailable', message: 'Dropped unavailable shot controls: depth, pose.' }] : [],
     }))
     assert.equal(h.state.specReadyPageCount.value, 50)
+    h.state.selectMissing()
     assert.equal(h.state.canGenerate.value, true)
     h.state.pageStatusFilter.value = 'ready'
     assert.equal(h.state.filteredPages.value.length, 50)
@@ -820,6 +822,7 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用统一 /api/
   h.translations['imageGeneration.events.queuedText'] = '第 {pageNo} 页任务 ID：{promptId}'
   try {
     await h.lifecycle.mounted(); await h.flush()
+    h.state.selectMissing()
     await h.state.generateBatch(); await h.flush()
     assert.equal(h.state.selectedBatchId.value, 112)
     assert.equal(h.eventSources.length, 1)
@@ -831,7 +834,7 @@ test('跨项目图片 SSE 不串写；返回原批次后暂停使用统一 /api/
     es.emitEvent('progress', { stage: 'queued', task_id: 112, script_id: 11, page_no: 1, external_request_id: 'current-provider-id', comfy_prompt_id: 'legacy-id' }, 3)
     assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：current-provider-id')
     es.emitEvent('progress', { stage: 'queued', task_id: 112, script_id: 11, page_no: 1, comfy_prompt_id: 'legacy-only-id' }, 4)
-    assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：legacy-only-id')
+    assert.equal(h.state.progressEvents.value[0].content, '第 1 页任务 ID：-')
 
     // 切到项目 2：关闭项目 1 的视图订阅，不向项目 2 页面串写图片。
     h.selectedProjectId.value = 2; await h.flush()
@@ -861,6 +864,7 @@ for (const completion of [{ status: 'failed', failed: 1 }, { status: 'failed', f
     const h = harness('image', { batch_id: '111', tab: 'generate' })
     try {
       await h.lifecycle.mounted(); await h.flush()
+      h.state.selectMissing()
       await h.state.generateBatch(); await h.flush()
       const es = h.eventSources[0]
       const job = h.jobList[0]
@@ -1180,22 +1184,13 @@ test('准备页切项目关闭旧编译 SSE，不串写新项目结果且原活�
 })
 
 for (const kind of ['image', 'spec']) {
-  test(`${kind} 旧活动只展示任务列表；同路由旧记录清空精确选项，人工选择后恢复正常`, async () => {
-    const h = harness(kind, { activity_legacy: '1' })
+  test(`${kind} 路由指定剧本与绘制版时保留版本并定位当前批次`, async () => {
+    const h = harness(kind, {script_id:'11', drawing_version_id:'8'})
     try {
       await h.lifecycle.mounted(); await h.flush()
-      assert.ok(h.state.tasks.value.length > 0)
-      assert.equal(h.state.selectedTaskId.value, null)
-      assert.equal(kind === 'image' ? h.state.selectedBatchId.value : h.state.selectedCompilationId.value, null)
-      h.state.selectedTaskId.value = 11; await h.flush()
       assert.equal(h.state.selectedTaskId.value, 11)
-      assert.equal(h.route.query.activity_legacy, undefined)
+      assert.equal(h.route.query.drawing_version_id, '8')
       assert.equal(kind === 'image' ? h.state.selectedBatchId.value : h.state.latestSpecCompilation.value.id, kind === 'image' ? 111 : 112)
-      h.route.query = { project_id: '1', activity_legacy: '1', tab: 'results' }; await h.flush()
-      assert.equal(h.state.selectedTaskId.value, null)
-      assert.equal(kind === 'image' ? h.state.selectedBatchId.value : h.state.selectedCompilationId.value, null)
-      assert.deepEqual(kind === 'image' ? h.state.pages.value : h.state.specs.value, [])
-      assert.equal(h.route.query.activity_legacy, '1')
     } finally { h.close() }
   })
 
@@ -1246,7 +1241,7 @@ for (const kind of ['image', 'spec']) {
 }
 
 
-test('生成漫画默认只补无候选页，未选终稿的已有候选页不会重生成', async () => {
+test('生成漫画须主动选择补缺，未选终稿的已有候选页不会重生成', async () => {
   const h = harness('image')
   try {
     await h.lifecycle.mounted(); await h.flush()
@@ -1255,6 +1250,10 @@ test('生成漫画默认只补无候选页，未选终稿的已有候选页不�
       { ...h.page(11), page_id: 111, page_no: 2, images: [{ id: 800 }], selected_image_id: null },
       { ...h.page(11), page_id: 112, page_no: 3, images: [{ id: 801 }], selected_image_id: 801 },
     ]
+    assert.equal(h.state.canGenerate.value, false)
+    await h.state.generateBatch()
+    assert.equal(h.generated.length, 0)
+    h.state.selectMissing()
     assert.equal(h.state.canGenerate.value, true)
     await h.state.generateBatch(); await h.flush()
     assert.deepEqual(h.generated[0].payload.page_ids, [110])
@@ -1263,6 +1262,7 @@ test('生成漫画默认只补无候选页，未选终稿的已有候选页不�
     h.batches.find((item) => item.id === job.target_id).status = 'succeeded'
     h.eventSources[0].emitEvent('done', { ...job, status: 'succeeded' }, 1); await h.flush()
     h.state.pages.value = [{ ...h.page(11), images: [{ id: 800 }], selected_image_id: null }]
+    h.state.selectMissing()
     assert.equal(h.state.canGenerate.value, false)
   } finally { h.close() }
 })
@@ -1455,6 +1455,7 @@ test('无 Seed 绑定时允许新生成和单页重画，冻结批次仍能续�
     h.batches[0].status = 'suspended'
     await h.lifecycle.mounted(); await h.flush()
     h.state.workflows.value[0].bindings = { schema_version: 1, bindings: [] }
+    h.state.selectMissing()
     await h.state.generateBatch(); await h.flush()
     assert.equal(h.generated.length, 1)
     let job = h.jobList[0]
@@ -1717,6 +1718,7 @@ test('出图提交与流式进行期间触发窗口获焦不会中断订阅或�
   try {
     await h.lifecycle.mounted(); await h.flush()
     const callsBeforeSubmit = listBatchCalls
+    h.state.selectMissing()
     const pendingSubmit = h.state.generateBatch()
     await h.flush()
     // POST 尚未返回时触发 window focus：不得刷掉 batchLoadToken 或触发额外 loadBatches。
@@ -1850,7 +1852,7 @@ test('准备页有其他运行中编译时禁用编译按钮，且失败记录�
   } finally { h.close() }
 })
 
-test('准备页支持手动编辑、重置单页规格，并将 overwrite_manual 传入编译请求', async () => {
+test('准备页支持手动编辑、重置单页规格，并将 propose_manual 传入编译请求', async () => {
   const h = harness('spec', { tab: 'results' })
   try {
     await h.lifecycle.mounted(); await h.flush()
@@ -1873,9 +1875,32 @@ test('准备页支持手动编辑、重置单页规格，并将 overwrite_manual
     assert.equal(h.state.specs.value[0].source, 'compiled')
     assert.equal(h.state.specs.value[0].positive_prompt, '恢复后的编译提示词')
 
-    h.state.overwriteManual.value = true
+    h.state.proposeManual.value = true
     await h.state.compile(); await h.flush()
-    assert.equal(h.compileRequests.at(-1).payload.overwrite_manual, true)
-    assert.equal(h.state.overwriteManual.value, false, '编译提交后 overwriteManual 必须自动复位')
+    assert.equal(h.compileRequests.at(-1).payload.propose_manual, true)
+    assert.equal(h.state.proposeManual.value, false, '编译提交后 proposeManual 必须自动复位')
+  } finally { h.close() }
+})
+
+test('十页试画仅发送第十页，隐藏选择明确计数，空筛选不能回退到整本', async () => {
+  const h = harness('image')
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    h.state.pages.value = Array.from({length: 10}, (_, i) => ({
+      ...h.page(11), page_id: 211+i, page_no: i+1, scope_revision:'preview-'+i,
+    }))
+    h.state.pageSearch.value = '1'
+    assert.deepEqual(h.state.targetPages.value.map(p=>p.page_no), [1])
+    h.state.pageSearch.value = '12'
+    assert.equal(h.state.canGenerate.value, false)
+    h.state.pageSearch.value = '10'
+    h.state.selectedPageIds.value = [211,220]
+    assert.equal(h.state.hiddenSelections.value,1)
+    h.state.selectedPageIds.value = []
+    assert.deepEqual(h.state.targetPages.value.map(p=>p.page_id),[220])
+    h.state.submitScope(); await h.flush()
+    assert.equal(h.generated.length,1)
+    assert.deepEqual(h.generated[0].payload.expected_scope, {220:'preview-9'})
+    assert.deepEqual(h.state.selectedPageIds.value, [])
   } finally { h.close() }
 })

@@ -215,7 +215,9 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
     onDone() {},
     onError() {},
   })
+  assert.match(sseRequests.at(-1).body.request_id, /^[0-9a-f-]{36}$/)
   assert.deepEqual(sseRequests.at(-1).body, {
+    request_id: sseRequests.at(-1).body.request_id,
     thread_id: 't1',
     message: 'hello',
     output_language: 'en',
@@ -229,7 +231,9 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
     onDone() {},
     onError() {},
   })
+  assert.match(sseRequests.at(-1).body.request_id, /^[0-9a-f-]{36}$/)
   assert.deepEqual(sseRequests.at(-1).body, {
+    request_id: sseRequests.at(-1).body.request_id,
     thread_id: 't1',
     message: 'follow global',
   })
@@ -247,10 +251,10 @@ test('各前端 API 统一透传 output_language 字段且不发送旧 prompt_la
   await scriptsApi.writeScriptPages(10, { output_language: 'zh' })
   assert.equal(requests.at(-1).body.output_language, 'zh')
 
-  await scriptsApi.reviewScriptPages(10, { output_language: 'follow_ui' })
+  await scriptsApi.reviewScriptPages(10, { expected_pages:{1:{page_id:1,plan_version:1}}, output_language: 'follow_ui' })
   assert.equal(requests.at(-1).body.output_language, 'follow_ui')
 
-  await imageSpecsApi.compileImageSpecs(10, { output_language: 'en' })
+  await imageSpecsApi.compileImageSpecs(10, { page_ids:[1], output_language: 'en' })
   assert.equal(requests.at(-1).body.output_language, 'en')
   assert.equal(Object.hasOwn(requests.at(-1).body, 'prompt_language'), false)
 

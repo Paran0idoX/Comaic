@@ -206,7 +206,8 @@ def test_persisted_page_plan_reaches_writer_and_supervisor_after_reload(db_sessi
         is_revision=False,
         current_pages=[],
     )
-    supervisor = ScriptSupervisorAgent(llm=object())
+    from backend.decision_clients.models import JevConfigInput
+    supervisor = ScriptSupervisorAgent(llm=object(), jev_config=JevConfigInput())
     facts = build_review_facts(
         outline="Campus story",
         current_section=current_section,

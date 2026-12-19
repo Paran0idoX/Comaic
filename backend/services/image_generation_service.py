@@ -8,11 +8,14 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from backend.repositories.drawing_repository import DrawingRepository
+from backend.services.drawing_service import apply_style, style_snapshot
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.context import JobCancelledError
 from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository, active_job_error_params
+from backend.utils.json_utils import canonical_hash
 from backend.models.comic import (
     ComicImage,
     ComicPage,
@@ -242,15 +245,18 @@ class ImageGenerationService:
         wait_timeout_seconds: float = 600.0,
         candidates_per_page: int = 1,
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
-        page_ids: list[int] | None = None,
+        page_ids: list[int],
         width: int | None = None,
         height: int | None = None,
+        expected_scope: dict[int, str],
         negative_prompt: str | None = None,
         negative_prompt_preset_id: int | None = None,
     ) -> tuple[GenerationTask, BackgroundJob]:
         """单事务完成预校验、冻结批次快照、建批次任务并入队 render 通道后台 Job。"""
 
         script = self._get_script(script_id)
+        if (not page_ids or len(set(page_ids)) != len(page_ids)):
+            raise AppError("image_generation.page_scope_invalid", status_code=422)
         pages = self._requested_pages(script_id, page_ids)
         preset = self._get_tool_preset(tool_preset_id)
         return self._submit_new_batch(
@@ -266,6 +272,7 @@ class ImageGenerationService:
                 if width is not None and height is not None
                 else None
             ),
+            expected_scope=expected_scope,
             negative_prompt=negative_prompt,
             negative_prompt_preset_id=negative_prompt_preset_id,
         )
@@ -281,6 +288,7 @@ class ImageGenerationService:
         seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
         width: int | None = None,
         height: int | None = None,
+        expected_scope: dict[int, str],
         negative_prompt: str | None = None,
         negative_prompt_preset_id: int | None = None,
     ) -> tuple[GenerationTask, BackgroundJob]:
@@ -302,38 +310,9 @@ class ImageGenerationService:
                 if width is not None and height is not None
                 else None
             ),
+            expected_scope=expected_scope,
             negative_prompt=negative_prompt,
             negative_prompt_preset_id=negative_prompt_preset_id,
-        )
-
-    def submit_continue_for_script(
-        self,
-        *,
-        script_id: int,
-        tool_preset_id: int,
-        poll_interval_seconds: float = 2.0,
-        wait_timeout_seconds: float = 600.0,
-        candidates_per_page: int = 1,
-        seed_strategy: SeedStrategy = SeedStrategy.PER_PAGE,
-    ) -> tuple[GenerationTask, BackgroundJob]:
-        """继续该剧本最近批次，不再跨历史运行拼接。"""
-
-        batches = self.repository.list_generation_batches(script_id)
-        if not batches:
-            raise AppError(
-                code="image_generation.no_batch_to_continue",
-                status_code=409,
-                debug_message=(
-                    "No trackable generation batch exists for this script; start a new batch."
-                ),
-            )
-        return self.submit_continue_for_batch(
-            batch_task_id=batches[0].id,
-            tool_preset_id=tool_preset_id,
-            poll_interval_seconds=poll_interval_seconds,
-            wait_timeout_seconds=wait_timeout_seconds,
-            candidates_per_page=candidates_per_page,
-            seed_strategy=seed_strategy,
         )
 
     def submit_continue_for_batch(
@@ -496,42 +475,43 @@ class ImageGenerationService:
                 raise
         raise RuntimeError(f"Failed to submit continue job for generation batch {batch_task_id}")
 
-    def _requested_pages(self, script_id: int, page_ids: list[int] | None) -> list[ComicPage]:
+    @staticmethod
+    def scope_revision(page: ComicPage, spec: ImageSpec | None, images: list[ComicImage]) -> str:
+        """页序、提示词、候选或终稿变化后要求重新核对，不能只比较页数。"""
+        return canonical_hash({
+            "script": page.script_id,
+            "page": [page.id, page.page_no, page.plan_version],
+            "spec": [spec.id, spec.spec_hash, spec.positive_prompt] if spec else None,
+            "images": sorted(image.id for image in images),
+            "selected": [page.selected_image_id, page.status.value, page.selection_revision],
+        })
+
+    def _requested_pages(self, script_id: int, page_ids: list[int]) -> list[ComicPage]:
         """仅允许本剧本的页面，并保持页码顺序，避免勾选顺序影响冻结输入。"""
 
         pages = self.repository.list_script_pages(script_id)
-        if page_ids is not None:
-            requested = set(page_ids)
-            if not requested or not requested.issubset({page.id for page in pages}):
-                raise AppError("image_generation.page_scope_invalid", status_code=422)
-            pages = [page for page in pages if page.id in requested]
+        requested = set(page_ids)
+        if not requested or not requested.issubset({page.id for page in pages}):
+            raise AppError("image_generation.page_scope_invalid", status_code=422)
+        pages = [page for page in pages if page.id in requested]
         if not pages:
             raise AppError("image_generation.page_scope_invalid", status_code=422)
         return sorted(pages, key=lambda page: (page.page_no, page.id))
 
     def _ordered_frozen_pages(self, frozen_batch: dict[str, Any]) -> list[ComicPage]:
-        """按冻结的 page_order 恢复页面顺序，旧快照按页码排序，避免字典键按字符串排序错序。"""
-
-        raw_pages = [
-            self.repository.get_comic_page(int(page_id))
-            for page_id in frozen_batch["pages"]
-        ]
-        if any(page is None for page in raw_pages):
-            raise AppError("image_generation.page_not_found", status_code=404)
-        pages = [page for page in raw_pages if page is not None]
-        page_order = frozen_batch.get("page_order")
-        if page_order:
-            order_indexes = {int(page_id): index for index, page_id in enumerate(page_order)}
-            pages.sort(
-                key=lambda page: (
-                    order_indexes.get(page.id, len(order_indexes)),
-                    page.page_no,
-                    page.id,
-                )
-            )
-        else:
-            pages.sort(key=lambda page: (page.page_no, page.id))
-        return pages
+        """续跑只能使用本批冻结的完整清单。"""
+        if not isinstance(frozen_batch.get("page_order"), list) or not isinstance(frozen_batch.get("pages"), dict):
+            raise AppError("image_generation.page_scope_invalid", status_code=422)
+        order = [int(value) for value in frozen_batch["page_order"]]
+        if not order or len(order) != len(set(order)) or set(order) != {int(key) for key in frozen_batch["pages"]}:
+            raise AppError("image_generation.page_scope_invalid", status_code=422)
+        result: list[ComicPage] = []
+        for page_id in order:
+            page = self.repository.get_comic_page(page_id)
+            if page is None:
+                raise AppError("image_generation.page_not_found", status_code=404)
+            result.append(page)
+        return result
 
     def _validate_and_build_snapshot(
         self,
@@ -544,11 +524,14 @@ class ImageGenerationService:
         continue_existing: bool,
         batch_task_id: int | None,
         render_size: dict[str, int] | None,
+        expected_scope: dict[int, str],
         negative_prompt: str | None = None,
         negative_prompt_preset_id: int | None = None,
     ) -> tuple[dict[str, Any], int]:
         """在首个外部请求与建任务前完成全部校验并冻结输入快照（含统一负向词，绝不包含 API Key）。"""
 
+        if set(expected_scope) != {page.id for page in pages}:
+            raise AppError("image_generation.scope_changed", status_code=409)
         self._ensure_pages_reviewed(pages)
         self._ensure_generation_tool_ready(preset)
         generation_repository = GenerationRepository(self.repository.session)
@@ -570,6 +553,10 @@ class ImageGenerationService:
                 page_id=page.id,
                 prompt_type=preset.prompt_type,
             )
+            if expected_scope[page.id] != self.scope_revision(
+                page, spec, self.repository.list_page_images(page.id)
+            ):
+                raise AppError("image_generation.scope_changed", status_code=409)
             if spec is None:
                 raise ValueError(
                     f"ImageSpec not found for page {page.page_no}, prompt type "
@@ -594,10 +581,15 @@ class ImageGenerationService:
             continue_existing=continue_existing,
             batch_task_id=batch_task_id,
         )
+        version = DrawingRepository(self.repository.session).for_render(script_id=script.id)
         prepared_pages: dict[int, dict[str, Any]] = {}
         for page in pages:
             spec_payload = deepcopy(page_specs[page.id].spec)
             spec_payload.setdefault("prompt", {})["negative"] = resolved_negative_prompt
+            if version:
+                spec_payload["prompt"]["positive"] = apply_style(
+                    spec_payload["prompt"]["positive"], version.style_text,
+                )
             if render_size:
                 if not supports_reference_size(preset):
                     raise AppError(
@@ -618,6 +610,7 @@ class ImageGenerationService:
         batch_size = sum(len(page_seed_pairs[page.id]) for page in pages)
         input_snapshot = {
             "schema_version": 2,
+            "drawing": style_snapshot(version) if version else None,
             "page_order": [page.id for page in pages],
             "negative_prompt": resolved_negative_prompt,
             "pages": {
@@ -642,6 +635,7 @@ class ImageGenerationService:
         wait_timeout_seconds: float,
         seed_strategy: SeedStrategy,
         render_size: dict[str, int] | None,
+        expected_scope: dict[int, str],
         negative_prompt: str | None = None,
         negative_prompt_preset_id: int | None = None,
     ) -> tuple[GenerationTask, BackgroundJob]:
@@ -654,6 +648,7 @@ class ImageGenerationService:
             continue_existing=False,
             batch_task_id=None,
             render_size=render_size,
+            expected_scope=expected_scope,
             negative_prompt=negative_prompt,
             negative_prompt_preset_id=negative_prompt_preset_id,
         )
@@ -714,8 +709,19 @@ class ImageGenerationService:
                 raise
         raise RuntimeError(f"Failed to submit image_generation job for script {script_id}")
 
-    def select_image(self, *, page_id: int, image_id: int) -> ComicPage:
-        return self.repository.select_image(page_id=page_id, image_id=image_id)
+    def restore_selection(
+        self, *, page_id: int, expected_image_id: int, expected_revision: int,
+        previous_image_id: int | None, previous_under_review: bool,
+    ) -> None:
+        if previous_under_review and previous_image_id is None:
+            raise AppError("common.validation_error", status_code=422)
+        self.repository.restore_selection(
+            page_id=page_id, expected_image_id=expected_image_id, expected_revision=expected_revision,
+            previous_image_id=previous_image_id, previous_under_review=previous_under_review,
+        )
+
+    def select_image(self, *, page_id: int, image_id: int, expected_revision: int) -> ComicPage:
+        return self.repository.select_image(page_id=page_id, image_id=image_id, expected_revision=expected_revision)
 
     # Background Job execution helpers --------------------------------
     @staticmethod

@@ -1,3 +1,4 @@
+import { currentDrawing } from '@/api/http'
 import { computed, ref, unref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { ApiError } from '@/api/errors'
@@ -170,8 +171,13 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
   const upsertActivity = (
     activity: Omit<WorkspaceActivity, 'updatedAt'> & { updatedAt?: string },
   ) => {
+    const scope = currentDrawing()
+    const visual = !['scriptWrite', 'scriptPlan', 'characterExtraction'].includes(activity.kind)
+    const source = visual && activity.projectId === scope?.project_id ? scope : null
     const next: WorkspaceActivity = {
       ...activity,
+      drawingVersionId: activity.drawingVersionId ?? source?.id,
+      scriptId: activity.scriptId ?? source?.script_id,
       status: normalizeActivityStatus(activity.status),
       progress:
         activity.progress === null
@@ -255,6 +261,14 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
     compilations: Map<number, ReturnType<typeof listImageSpecCompilations>>,
   ): Promise<RefreshOutcome> => {
     const ids = activityLocator(activity)
+    // 非当前版本只读全局任务，避免借用当前绘制版刷新另一个版本的批次。
+    if (ids.drawingVersionId && ids.drawingVersionId !== currentDrawing()?.id) {
+      if (!activity.jobId) return {kind:'unchanged'}
+      const job = await jobsStore.refreshJob(activity.jobId)
+      if (!job || job.drawing_version_id !== ids.drawingVersionId) return {kind:'missing'}
+      return {kind:'updated', activity:{...activity, status:normalizeActivityStatus(job.status),
+        updatedAt:job.updated_at,refreshFailed:false}}
+    }
     let task: { status: string; updated_at: string } | undefined
     let progress = activity.progress
     let enriched: Partial<WorkspaceActivity> = {}
@@ -427,6 +441,31 @@ export const useActivityCenterStore = defineStore('activityCenter', () => {
       // 后端明确返回 404 说明原任务或所属剧本已不存在（删剧本、重建库或切环境），清理本地残留防止反复刷 404。
       if (isNotFoundError(error)) {
         return { kind: 'missing' }
+      }
+      // 多绘制版改造前遗留的活动未保存 drawingVersionId：
+      // 若接口因缺少 drawing_version_id 返回 422（或跨绘制版返回 409 drawing.scope），优先回退全局 /api/jobs/{id} 回填版本；无 jobId 可恢复的 422 遗留项直接清理，避免每次获焦重复触发 422。
+      const isLegacyMissingScope =
+        error instanceof ApiError &&
+        !ids.drawingVersionId &&
+        (error.status === 422 || (error.status === 409 && error.code === 'drawing.scope'))
+      if (isLegacyMissingScope) {
+        if (activity.jobId !== undefined) {
+          const job = await jobsStore.refreshJob(activity.jobId)
+          if (!job) return { kind: 'missing' }
+          const nextStatus = normalizeActivityStatus(job.status)
+          return {
+            kind: 'updated',
+            activity: {
+              ...activity,
+              drawingVersionId: job.drawing_version_id ?? undefined,
+              status: nextStatus,
+              progress: nextStatus === 'succeeded' ? 100 : progress,
+              updatedAt: job.updated_at,
+              refreshFailed: false,
+            },
+          }
+        }
+        return error.status === 422 ? { kind: 'missing' } : { kind: 'unchanged' }
       }
       throw error
     }

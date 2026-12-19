@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import pytest
 
+from backend.tests.job_test_helpers import review_preview
 from backend.i18n.errors import AppError
 from backend.models.comic import (
     ComicPage,
@@ -244,7 +245,7 @@ async def test_review_existing_pages_updates_each_result_without_rewriting(
         lambda **kwargs: Supervisor(),
     )
 
-    _script, job = service.submit_review_job(script_id=script.id)
+    _script, job = service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
     final_job, events = await run_script_review_job(db_session, job.id)
 
     refreshed = {page.page_no: page for page in repository.list_script_pages(script.id)}
@@ -295,7 +296,7 @@ async def test_existing_page_missing_scene_binding_cannot_pass_supervisor(
         lambda **kwargs: Supervisor(),
     )
 
-    _script, job = service.submit_review_job(script_id=script.id)
+    _script, job = service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
     final_job, events = await run_script_review_job(db_session, job.id)
 
     refreshed = repository.get_page(pages[0].id)
@@ -330,7 +331,7 @@ async def test_review_existing_pages_failure_does_not_leave_reviewing(
         lambda **kwargs: Supervisor(),
     )
 
-    _script, job = service.submit_review_job(script_id=script.id)
+    _script, job = service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
     final_job, _events = await run_script_review_job(db_session, job.id)
 
     refreshed_page = repository.get_page(pages[0].id)
@@ -351,10 +352,10 @@ def test_review_existing_pages_rejects_when_every_page_passed(db_session) -> Non
     service = ScriptWritingService(ComicRepository(db_session))
 
     with pytest.raises(AppError) as exc_info:
-        service.submit_review_job(script_id=script.id)
+        service.submit_review_job(expected_pages=review_preview(service, script.id), script_id=script.id)
 
-    assert exc_info.value.code == "script.pages_review_not_needed"
-    assert exc_info.value.status_code == 409
+    assert exc_info.value.code == "common.validation_error"
+    assert exc_info.value.status_code == 422
 
 
 def test_review_existing_pages_rejects_invalid_page_numbers_before_agent(db_session) -> None:
@@ -365,7 +366,22 @@ def test_review_existing_pages_rejects_invalid_page_numbers_before_agent(db_sess
     service = ScriptWritingService(ComicRepository(db_session))
 
     with pytest.raises(AppError) as exc_info:
-        service.submit_review_job(script_id=script.id, page_nos=[])
+        service.submit_review_job(expected_pages=review_preview(service, script.id, []), script_id=script.id)
 
     assert exc_info.value.code == "common.validation_error"
     assert exc_info.value.status_code == 422
+
+
+def test_review_rejects_changed_page_identity_before_start(db_session) -> None:
+    script, pages = _seed_review_task(
+        db_session, page_specs=[(1, PageScriptReviewStatus.UNREVIEWED, "主角", ["hero"])],
+    )
+    service = ScriptWritingService(ComicRepository(db_session))
+    page = pages[0]
+    for target in [(page.id + 1, page.plan_version), (page.id, page.plan_version + 1)]:
+        with pytest.raises(AppError) as exc:
+            service.submit_review_job(
+                script_id=script.id, expected_pages={1: target},
+            )
+        assert exc.value.code == "script.review_pages_changed"
+        assert exc.value.status_code == 409

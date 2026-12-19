@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, String
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import select, Boolean, ForeignKey, Index, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column, column_property
+
+from backend.models.comic import DrawingVersion, ComicScript
 
 from backend.db.base import Base
 from backend.db.types import AwareUTCDateTime, JSONType, enum_column as db_enum_column
@@ -44,6 +46,17 @@ class BackgroundJob(Base):
         nullable=True,
         index=True,
     )
+    # 只读定位字段随任务一起加载，出队或会话关闭后仍可安全地序列化。
+    drawing_version_id = column_property(select(DrawingVersion.id).where(
+        DrawingVersion.render_project_id == project_id
+    ).correlate_except(DrawingVersion).scalar_subquery())
+    source_script_id = column_property(select(DrawingVersion.script_id).where(
+        DrawingVersion.render_project_id == project_id
+    ).correlate_except(DrawingVersion).scalar_subquery())
+    source_project_id = column_property(select(ComicScript.project_id).join(
+        DrawingVersion, DrawingVersion.script_id == ComicScript.id
+    ).where(DrawingVersion.render_project_id == project_id)
+      .correlate_except(DrawingVersion, ComicScript).scalar_subquery())
     target_type: Mapped[str] = mapped_column(String(64), index=True)
     target_id: Mapped[int] = mapped_column(Integer, index=True)
     # 处于 queued/running 时填 "{target_type}:{target_id}"，终态置 NULL；普通 UNIQUE 约束跨方言通用。

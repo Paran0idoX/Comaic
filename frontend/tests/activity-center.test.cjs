@@ -33,11 +33,11 @@ test('activity deep link restores project A and exact character/task from projec
   assert.equal(result.searchParams.get('reference_task_id'), '7')
   assert.equal(result.searchParams.get('tab'), 'references')
 })
-test('legacy activities open their own project list without silently choosing a batch', () => {
+test('drawing activity carries the chosen version without inventing a batch', () => {
   const result = new URL(helpers.activityRoute(activity({ kind: 'imageGeneration', characterId: undefined,
-    referenceTaskId: undefined, route: '/image-generation?tab=results' })), 'http://local')
+    referenceTaskId: undefined, drawingVersionId: 8, route: '/image-generation?tab=results' })), 'http://local')
   assert.equal(result.searchParams.get('project_id'), '1')
-  assert.equal(result.searchParams.get('activity_legacy'), '1')
+  assert.equal(result.searchParams.get('drawing_version_id'), '8')
   assert.equal(result.searchParams.has('batch_id'), false)
 })
 test('existing query locators are compatible and invalid IDs are rejected', () => {
@@ -71,6 +71,7 @@ function storeWith(queries = {}, stored = [], initialJobs = []) {
     {
       '@/utils/workspaceActivity': helpers,
       '@/api/jobs': jobsApi,
+      '@/api/http': {currentDrawing:()=>null},
       '@/api/scripts': { getScript: queries.getScript ?? fallback },
       '@/api/references': { getReferenceTask: queries.getReferenceTask ?? fallback },
       '@/api/imageGeneration': {
@@ -788,4 +789,92 @@ test('removeScriptActivities clears persisted and job-backed activities for a de
     store.activities.value.map((item) => item.id),
     ['script-write-11', 'character-extraction-1'],
   )
+})
+
+test('refreshActivities cleans legacy unscoped 422 reference activities and backfills job-backed ones', async () => {
+  const counts = { refLegacyNoJob: 0, refLegacyWithJob: 0, refScoped: 0, job8801: 0 }
+  let ApiErrorCtor
+  const unprocessable = () => new ApiErrorCtor('Missing drawing_version_id', { status: 422 })
+
+  const store = storeWith(
+    {
+      listJobs: async () => [],
+      getReferenceTask: async (id) => {
+        if (id === 901) {
+          counts.refLegacyNoJob++
+          throw unprocessable()
+        }
+        if (id === 902) {
+          counts.refLegacyWithJob++
+          throw unprocessable()
+        }
+        if (id === 903) {
+          counts.refScoped++
+          throw unprocessable()
+        }
+        throw new Error(`Unexpected ref ${id}`)
+      },
+      getJob: async (id) => {
+        if (id === 8801) {
+          counts.job8801++
+          return {
+            id: 8801,
+            kind: 'reference_generation',
+            lane: 'render',
+            project_id: 1,
+            drawing_version_id: 42,
+            target_type: 'reference_generation_task',
+            target_id: 902,
+            status: 'succeeded',
+            cancel_requested: false,
+            error_code: null,
+            error_params: {},
+            attempt: 1,
+            started_at: '2026-10-01T00:00:00Z',
+            finished_at: '2026-10-01T00:01:00Z',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:01:00Z',
+          }
+        }
+        throw new Error(`Unexpected job ${id}`)
+      },
+    },
+    [
+      activity({
+        id: 'reference-image-901',
+        kind: 'referenceImage',
+        referenceTaskId: 901,
+        route: '/visual-settings?project_id=1&reference_task_id=901&tab=references',
+      }),
+      activity({
+        id: 'reference-image-902',
+        kind: 'referenceImage',
+        referenceTaskId: 902,
+        jobId: 8801,
+        route: '/visual-settings?project_id=1&reference_task_id=902&tab=references',
+      }),
+    ],
+  )
+  ApiErrorCtor = store.ApiError
+
+  await store.refreshActivities()
+  await vue.nextTick()
+
+  assert.deepEqual(
+    store.activities.value.map((item) => item.id),
+    ['reference-image-902'],
+  )
+  assert.equal(store.activities.value[0].status, 'succeeded')
+  assert.equal(store.activities.value[0].drawingVersionId, 42)
+  assert.equal(store.activities.value[0].refreshFailed, false)
+  assert.deepEqual(
+    store.readPersisted().map((item) => item.id),
+    ['reference-image-902'],
+  )
+
+  // 二次刷新：901 已被清理不再请求，902 已带 drawingVersionId 走全局 job 刷新而不触发 422
+  await store.refreshActivities()
+  assert.equal(counts.refLegacyNoJob, 1)
+  assert.equal(counts.refLegacyWithJob, 1)
+  assert.equal(counts.job8801, 2)
 })

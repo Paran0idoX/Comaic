@@ -473,21 +473,22 @@ def test_planning_writing_and_review_share_active_script_lock_409(db_session, ap
     assert res_write.status_code == 202
     write_job_id = res_write.json()["job"]["id"]
 
+    scope = {"expected_pages": {p.page_no: {"page_id": p.id, "plan_version": p.plan_version} for p in _pages}}
     # 活跃写稿期间：再发起写稿、规划、复审均被 409 script.edit_running 拦下
     for path in (
         f"/api/scripts/{script.id}/write",
         f"/api/scripts/{script.id}/plan/generate",
         f"/api/scripts/{script.id}/review",
     ):
-        resp = client.post(path, json={})
+        resp = client.post(path, json=scope if path.endswith("/review") else {})
         assert resp.status_code == 409, resp.text
         assert resp.json()["detail"]["code"] == "script.edit_running"
 
     # 暂停释放后，允许发起复审；复审活跃期间再发起复审/写稿/规划同样 409
     JobRepository(db_session).request_suspend(write_job_id)
-    res_rev = client.post(f"/api/scripts/{script.id}/review", json={})
+    res_rev = client.post(f"/api/scripts/{script.id}/review", json=scope)
     assert res_rev.status_code == 202
-    assert client.post(f"/api/scripts/{script.id}/review", json={}).status_code == 409
+    assert client.post(f"/api/scripts/{script.id}/review", json=scope).status_code == 409
     assert client.post(f"/api/scripts/{script.id}/write", json={}).status_code == 409
 
 
@@ -517,6 +518,7 @@ def test_active_job_edit_lock_rejects_all_manual_mutations_with_409(
         )
 
     manual_page_body = {
+        "expected_updated_at": pages[0].updated_at.isoformat(),
         "scene_id": scene.id,
         "section_character_ids": [sec_char.id],
         "scene_conditions": {
@@ -603,7 +605,7 @@ async def test_writing_scopes_single_page_selected_sections_and_full_script(
     script = plan_service.create_script(
         project_id=project.id, outline_version_id=outline.id, title="三页两段", total_pages=3
     )
-    script, sections = plan_service.save_manual_plan(
+    script, sections, _impact = plan_service.save_manual_plan_with_impact(
         script_id=script.id,
         total_pages=3,
         sections=[
@@ -1072,7 +1074,7 @@ async def test_http_and_job_event_dto_field_parity_and_frozen_rules_snapshot(
 
     # 复审 Job 同样冻结 rules_snapshot
     rule_repo.save([rule.model_dump(mode="json") for rule in all_enabled])
-    rev_res = client.post(f"/api/scripts/{script.id}/review", json={"page_nos": [1]})
+    rev_res = client.post(f"/api/scripts/{script.id}/review", json={"expected_pages": {1: {"page_id": http_pages[0]["id"], "plan_version": http_pages[0]["plan_version"]}}})
     assert rev_res.status_code == 202
     rule_repo.save([rule.model_dump(mode="json") for rule in all_disabled])
 

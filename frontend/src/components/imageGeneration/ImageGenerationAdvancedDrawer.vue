@@ -7,6 +7,7 @@ import { useRouter, type RouteLocationRaw } from 'vue-router'
 import type { GenerationTask, ImageGenerationTool } from '@/api/imageGeneration'
 import type { ImageGenerationAdvancedTab } from '@/components/imageGeneration/imageGenerationUi'
 import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
+import { formatLocalDateTime } from '@/utils/datetime'
 
 export type GenerationTimelineEvent = {
   id: number
@@ -27,6 +28,7 @@ const props = defineProps<{
   providerLabel: string
   settingsToolsLocation: RouteLocationRaw
   batches: GenerationTask[]
+  workflows?: ImageGenerationTool[]
   selectedBatchId: number | null
   progressEvents: GenerationTimelineEvent[]
   generationRunning: boolean
@@ -42,7 +44,23 @@ const emit = defineEmits<{
 }>()
 
 const router = useRouter()
-const { t } = useI18n()
+const { locale, t } = useI18n()
+
+const workflowNameById = computed(
+  () => new Map((props.workflows ?? []).map((item) => [item.id, item.name])),
+)
+
+const formatBatchTitle = (batch: GenerationTask, index: number): string => {
+  const ordinal = Math.max(1, props.batches.length - index)
+  const toolName =
+    batch.tool_preset_id !== null ? workflowNameById.value.get(batch.tool_preset_id) : undefined
+  const parts = [t('imageGeneration.advancedDrawer.batchOrdinal', { n: ordinal })]
+  if (toolName) parts.push(toolName)
+  return parts.join(' · ')
+}
+
+const formatBatchUpdatedTime = (batch: GenerationTask): string =>
+  formatLocalDateTime(batch.updated_at, locale?.value ?? 'zh')
 
 const drawerVisible = computed({
   get: () => props.visible,
@@ -228,31 +246,31 @@ const handleTabKeydown = (event: KeyboardEvent) => {
           />
           <ul v-else class="generation-advanced-drawer__batch-list">
             <li
-              v-for="batch in batches"
+              v-for="(batch, index) in batches"
               :key="batch.id"
               class="generation-advanced-drawer__batch-item"
               :class="{ 'is-selected': batch.id === selectedBatchId }"
             >
               <div class="generation-advanced-drawer__batch-top">
-                <strong class="tabular">#{{ batch.id }}</strong>
+                <strong class="tabular">{{ formatBatchTitle(batch, index) }}</strong>
                 <JobStatusBadge
                   :status="batch.status === 'pending' ? 'queued' : batch.status"
                   :label="t(`imageGeneration.batchStatuses.${batch.status}`)"
                   size="sm"
                 />
-                <span class="generation-advanced-drawer__batch-meta tabular">
-                  {{
-                    t(
-                      'imageGeneration.consistency.candidateCount',
-                      { count: batch.candidate_count },
-                      batch.candidate_count,
-                    )
-                  }}
-                </span>
               </div>
               <div class="generation-advanced-drawer__batch-bottom">
-                <span v-if="batch.progress" class="generation-advanced-drawer__batch-meta tabular">
-                  {{ batch.progress.completed_candidates }}/{{ batch.batch_size }}
+                <span class="generation-advanced-drawer__batch-meta tabular">
+                  {{
+                    batch.progress
+                      ? `${batch.progress.completed_candidates}/${batch.batch_size}`
+                      : t(
+                          'imageGeneration.consistency.candidateCount',
+                          { count: batch.candidate_count },
+                          batch.candidate_count,
+                        )
+                  }}
+                  · {{ formatBatchUpdatedTime(batch) }}
                 </span>
                 <span v-if="batch.id === selectedBatchId" class="count-pill">
                   {{ t('imageGeneration.advancedDrawer.currentBatch') }}

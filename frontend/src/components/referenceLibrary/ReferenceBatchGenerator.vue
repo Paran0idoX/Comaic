@@ -257,6 +257,24 @@ const selectAllOutfits = (owner: ReferenceOwner) => {
 const roleLabel = (role: ReferenceRole) =>
   t(roleLabelKeyMap.get(role) || `visualSettings.roleLabels.${role}`)
 
+const characterLabelById = computed(
+  () => new Map(props.characters.map((item) => [item.id, item.label])),
+)
+const sceneNameById = computed(() => new Map(props.scenes.map((item) => [item.id, item.name])))
+const propNameById = computed(() => new Map(props.propsList.map((item) => [item.id, item.name])))
+
+const canvasAssetLabel = (asset: VisualAsset) => {
+  const ownerName =
+    asset.entity_type === 'character' && asset.character_id !== null
+      ? characterLabelById.value.get(asset.character_id)
+      : asset.entity_type === 'scene' && asset.scene_id !== null
+        ? sceneNameById.value.get(asset.scene_id)
+        : asset.entity_type === 'prop' && asset.prop_id !== null
+          ? propNameById.value.get(asset.prop_id)
+          : undefined
+  return `${ownerName || t(`referenceLibrary.categories.${asset.entity_type}`)} · ${t(`visualSettings.roleLabels.${asset.role}`)} · v${asset.version}`
+}
+
 const selectedRoles = computed(() => [
   ...new Set(selectedOwners.value.flatMap((owner) => form.roles[owner.category] || [])),
 ])
@@ -1458,7 +1476,7 @@ onBeforeUnmount(() => cleanupSubscription())
               v-for="asset in canvasOptions"
               :key="asset.id"
               :value="asset.id"
-              :label="`#${asset.id} · ${t(`visualSettings.roleLabels.${asset.role}`)} · v${asset.version}`"
+              :label="canvasAssetLabel(asset)"
             />
           </el-select>
         </el-form-item>

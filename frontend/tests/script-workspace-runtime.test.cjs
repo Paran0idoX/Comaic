@@ -400,7 +400,7 @@ const harness = (options = {}) => {
       '@/components/workspace/StageStatusStrip.vue': {},
       '@/components/workspace/WorkspaceContextBar.vue': {},
       '@/api/imageSpecs': {
-        listImageSpecs: async (scriptId) => imageSpecsByScript.get(scriptId) ?? [],
+        listDrawingImpact: async (scriptId) => imageSpecsByScript.get(scriptId) ?? [],
       },
       '@/api/settings': {
         listLLMConfigs: async () => ({
@@ -422,8 +422,8 @@ const harness = (options = {}) => {
         listProjectCharacters: async (projectId) => projectCharactersByProject.get(projectId) ?? [],
       },
       '@/api/visualSettings': {
-        listProjectScenes: async (projectId) => [...(projectScenesByProject.get(projectId) ?? [])],
-        createProjectScene: async (projectId, payload) => {
+        listStoryScenes: async (projectId) => [...(projectScenesByProject.get(projectId) ?? [])],
+        createStoryScene: async (projectId, payload) => {
           createdScenes.push({ projectId, payload })
           const scene = {
             id: nextSceneId++,
@@ -574,7 +574,7 @@ test('挂载加载剧本与记忆选择，新建/编辑剧本切回规划步，�
     await h.lifecycle.mounted()
     await h.flush()
     assert.equal(h.state.currentScript.value.id, 11)
-    assert.equal(h.state.activeStep.value, 'write')
+    assert.equal(h.state.activeStep.value, 'plan')
     assert.equal(h.lastScriptByProject.get(1), 11)
 
     const oldRead = h.holdPages(11)
@@ -728,7 +728,6 @@ test('Step 2 写作与复审使用独立 writingJob，无 KeepAlive 卸载重挂
     )
     await h.flush()
     assert.equal(h.state.mergedPages.value.length, 1)
-    assert.equal(h.state.timelineEvents.value.length, 1)
 
     // 模拟切走再切回 /scripts（无 KeepAlive 卸载重挂载）
     h.route.query = { project_id: '1', script_id: '11', tab: 'write' }
@@ -906,7 +905,10 @@ test('暂停任务横幅支持一键继续与关闭，一键重写过期页提�
   try {
     await h.lifecycle.mounted()
     await h.flush()
-    // 确认规划的剧本自动落 Step 2 并同步 tab=write 到 URL
+    // 默认打开分段规划（plan）；切换到 write 步后同步 tab=write 到 URL
+    assert.equal(h.state.activeStep.value, 'plan')
+    h.state.setStep('write')
+    await h.flush()
     assert.equal(h.state.activeStep.value, 'write')
     assert.equal(h.route.query.tab, 'write')
 

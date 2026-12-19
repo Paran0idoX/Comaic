@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.tests.job_test_helpers import preview_generation
 from backend.db.base import Base
 from backend.db.engine import create_db_engine
 from backend.i18n.errors import AppError, error_payload
@@ -108,6 +109,7 @@ async def test_pause_during_request_rejects_continue_without_resubmission(tmp_pa
 
     monkeypatch.setattr(ComfyUIBackend, "wait", waiting)
     batch, first_job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=task.id),
         script_id=task.id,
         tool_preset_id=preset.id,
         candidates_per_page=1,
@@ -187,6 +189,7 @@ async def test_simultaneous_continues_claim_once_and_cancel_releases(tmp_path, m
     del spec_fixtures
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     batch, initial_job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=task.id),
         script_id=task.id,
         tool_preset_id=preset.id,
     )
@@ -204,6 +207,8 @@ async def test_simultaneous_continues_claim_once_and_cancel_releases(tmp_path, m
     assert client.queued == []
 
     # 并发续跑提交：仅一个拿到 active_key，其余返回 409 job.already_active。
+    # 在线程启动前读取会触发延迟加载的标识，避免四个线程共享主会话上的过期 ORM 实例。
+    batch_id, preset_id = batch.id, preset.id
     barrier = threading.Barrier(4)
 
     def _try_continue(_index: int):
@@ -211,7 +216,7 @@ async def test_simultaneous_continues_claim_once_and_cancel_releases(tmp_path, m
         try:
             local_service = ImageGenerationService(ComicRepository(local_session), comfy_client=client)
             barrier.wait()
-            _b, job = continue_batch_via_service(local_service, batch.id, preset.id)
+            _b, job = continue_batch_via_service(local_service, batch_id, preset_id)
             return job.id
         except AppError as exc:
             return exc
@@ -251,6 +256,7 @@ async def test_simultaneous_continues_claim_once_and_cancel_releases(tmp_path, m
 async def test_preflight_failure_leaves_no_active_job(tmp_path, monkeypatch):
     session, task, _pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     batch, initial_job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=task.id),
         script_id=task.id,
         tool_preset_id=preset.id,
     )
@@ -292,6 +298,7 @@ async def interrupted_batch(tmp_path, monkeypatch, *, after_image: bool = False)
 
     monkeypatch.setattr(ComfyUIBackend, "wait", hanging_wait)
     batch, first_job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=task.id),
         script_id=task.id,
         tool_preset_id=preset.id,
         candidates_per_page=1,

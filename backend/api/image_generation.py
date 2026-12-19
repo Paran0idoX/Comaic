@@ -5,10 +5,14 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session
 
+from backend.api.drawings import require_drawing
 from backend.api.schemas.image_generation import (
     ComfyUICheckRequest,
     ComfyUICheckResponse,
     ComicImageResponse,
+    RestoreSelectionRequest,
+    ContinueBatchRequest,
+    GeneratePageRequest,
     GenerateImagesRequest,
     GenerationBatchListResponse,
     GenerationRunResponse,
@@ -35,7 +39,7 @@ from backend.models.comic import (
     ImageGenerationToolPreset,
     ImageSpec,
 )
-from backend.models.enums import ImagePromptType, ImageSpecSource, JobLane
+from backend.models.enums import ComicPageStatus, ImagePromptType, ImageSpecSource, JobLane
 from backend.repositories.comic_repository import ComicRepository
 from backend.repositories.generation_repository import GenerationRepository
 from backend.repositories.image_spec_repository import ImageSpecRepository
@@ -276,20 +280,29 @@ def page_to_response(
         prompt_type=prompt_type,
     )
     reference_images = _resolve_page_reference_images(latest_run=latest_run, spec=spec)
+    # 保存的原选图和可交付的终稿分开展示，避免逐张挑图和整本连看把待核对页算入定稿。
+    review_id = page.selected_image_id if page.status != ComicPageStatus.IMAGE_SELECTED else None
+    candidates = [image_to_response(image) for image in images]
+    if review_id is not None:
+        for candidate in candidates:
+            candidate.is_selected = False
     return ImageGenerationPageResponse(
         page_id=page.id,
         page_no=page.page_no,
         prompt_type=spec.prompt_type if spec else None,
         positive_prompt=spec.positive_prompt if spec else None,
         status=page.status.value,
-        selected_image_id=page.selected_image_id,
+        selected_image_id=None if review_id is not None else page.selected_image_id,
+        review_image_id=review_id,
+        selection_revision=page.selection_revision,
+        scope_revision=ImageGenerationService.scope_revision(page, spec, images),
         latest_spec_id=spec.id if spec else None,
         spec_source=spec.source if spec else None,
         spec_stale=bool(spec is not None and _is_spec_stale(spec)),
         spec_warnings=list(spec.warnings or []) if spec else [],
         available_prompt_types=available_prompt_types,
         completed_candidates=completed_candidates,
-        images=[image_to_response(image) for image in images],
+        images=candidates,
         script_visual_description=page.visual_description,
         script_composition=page.composition,
         script_dialogue=page.dialogue,
@@ -312,7 +325,7 @@ def task_to_response(
         task_kind=task.task_kind.value,
         seed_strategy=task.seed_strategy.value if task.seed_strategy else None,
         candidate_count=task.candidate_count,
-        comfy_prompt_id=task.comfy_prompt_id,
+        external_request_id=task.comfy_prompt_id,
         status=task.status.value,
         batch_size=task.batch_size,
         error_code=task.error_code,
@@ -449,7 +462,7 @@ def delete_tool(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/scripts/{script_id}/pages", response_model=ImageGenerationPageListResponse)
+@router.get("/scripts/{script_id}/pages", response_model=ImageGenerationPageListResponse, dependencies=[Depends(require_drawing)])
 def list_generation_pages(
     script_id: int,
     http_request: Request,
@@ -496,8 +509,7 @@ def list_generation_pages(
 
 @router.get(
     "/scripts/{script_id}/batches",
-    response_model=GenerationBatchListResponse,
-)
+    response_model=GenerationBatchListResponse, dependencies=[Depends(require_drawing)])
 def list_generation_batches(
     script_id: int,
     http_request: Request,
@@ -520,8 +532,7 @@ def list_generation_batches(
 
 @router.get(
     "/batches/{batch_task_id}",
-    response_model=GenerationTaskResponse,
-)
+    response_model=GenerationTaskResponse, dependencies=[Depends(require_drawing)])
 def get_generation_batch(
     batch_task_id: int,
     http_request: Request,
@@ -541,8 +552,7 @@ def get_generation_batch(
 @router.post(
     "/scripts/{script_id}/generate",
     response_model=GenerationTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def generate_for_script(
     script_id: int,
     request: GenerateImagesRequest,
@@ -556,6 +566,7 @@ def generate_for_script(
     explicit_size = bool({"width", "height"} & request.model_fields_set)
     try:
         batch, job = service.submit_generate_for_script(
+            expected_scope=request.expected_scope,
             script_id=script_id,
             page_ids=request.page_ids,
             width=request.width if explicit_size else None,
@@ -580,48 +591,12 @@ def generate_for_script(
 
 
 @router.post(
-    "/scripts/{script_id}/continue",
-    response_model=GenerationTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
-def continue_for_script(
-    script_id: int,
-    request: GenerateImagesRequest,
-    http_request: Request,
-    db_session: Session = Depends(get_session),
-    runtime: JobRuntime = Depends(get_job_runtime),
-) -> GenerationTaskJobResponse:
-    """继续剧本最近批次的缺失候选，单事务新建 render 通道后台 Job 并返回 202。"""
-
-    service = ImageGenerationService(ComicRepository(db_session))
-    try:
-        batch, job = service.submit_continue_for_script(
-            script_id=script_id,
-            tool_preset_id=request.tool_preset_id,
-            poll_interval_seconds=request.poll_interval_seconds,
-            wait_timeout_seconds=request.wait_timeout_seconds,
-            candidates_per_page=request.candidates_per_page,
-            seed_strategy=request.seed_strategy,
-        )
-        progress = GenerationRepository(db_session).batch_progress([batch.id])[batch.id]
-        result = GenerationTaskJobResponse(
-            job=job_to_response(job),
-            task=task_to_response(batch, progress=progress),
-        )
-    except Exception as exc:
-        raise http_exception(exc, request_locale(http_request)) from exc
-    runtime.wake_lane(JobLane.RENDER)
-    return result
-
-
-@router.post(
     "/batches/{batch_task_id}/continue",
     response_model=GenerationTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def continue_for_batch(
     batch_task_id: int,
-    request: GenerateImagesRequest,
+    request: ContinueBatchRequest,
     http_request: Request,
     db_session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
@@ -652,11 +627,10 @@ def continue_for_batch(
 @router.post(
     "/pages/{page_id}/generate",
     response_model=GenerationTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def generate_for_page(
     page_id: int,
-    request: GenerateImagesRequest,
+    request: GeneratePageRequest,
     http_request: Request,
     db_session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
@@ -667,6 +641,7 @@ def generate_for_page(
     explicit_size = bool({"width", "height"} & request.model_fields_set)
     try:
         batch, job = service.submit_generate_for_page(
+            expected_scope=request.expected_scope,
             page_id=page_id,
             width=request.width if explicit_size else None,
             height=request.height if explicit_size else None,
@@ -689,10 +664,11 @@ def generate_for_page(
     return result
 
 
-@router.post("/pages/{page_id}/images/{image_id}/select", response_model=ImageGenerationPageResponse)
+@router.post("/pages/{page_id}/images/{image_id}/select", response_model=ImageGenerationPageResponse, dependencies=[Depends(require_drawing)])
 def select_image(
     page_id: int,
     image_id: int,
+    expected_revision: int,
     http_request: Request,
     prompt_type: ImagePromptType | None = None,
     db_session: Session = Depends(get_session),
@@ -702,7 +678,7 @@ def select_image(
     repo = ComicRepository(db_session)
     service = ImageGenerationService(repo)
     try:
-        page = service.select_image(page_id=page_id, image_id=image_id)
+        page = service.select_image(page_id=page_id, image_id=image_id, expected_revision=expected_revision)
     except ValueError as exc:
         raise http_exception(exc, request_locale(http_request)) from exc
     resolved_prompt_type = prompt_type
@@ -731,7 +707,28 @@ def select_image(
     )
 
 
-@router.get("/runs/{run_id}", response_model=GenerationRunResponse)
+@router.post("/pages/{page_id}/selection/restore", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_drawing)])
+def restore_selection(
+    page_id: int,
+    request: RestoreSelectionRequest,
+    http_request: Request,
+    db_session: Session = Depends(get_session),
+) -> None:
+    """撤销当前工作区最近一次人工选图，绝不删除候选。"""
+
+    try:
+        ImageGenerationService(ComicRepository(db_session)).restore_selection(
+            page_id=page_id,
+            expected_revision=request.expected_revision,
+            expected_image_id=request.expected_image_id,
+            previous_image_id=request.previous_image_id,
+            previous_under_review=request.previous_under_review,
+        )
+    except Exception as exc:
+        raise http_exception(exc, request_locale(http_request)) from exc
+
+
+@router.get("/runs/{run_id}", response_model=GenerationRunResponse, dependencies=[Depends(require_drawing)])
 def get_generation_run(
     run_id: int,
     http_request: Request,

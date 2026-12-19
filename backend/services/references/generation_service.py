@@ -11,6 +11,8 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from backend.repositories.drawing_repository import DrawingRepository
+from backend.services.drawing_service import apply_style, style_snapshot
 from backend.config import get_settings
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.jobs.models import BackgroundJob
@@ -737,6 +739,9 @@ class ReferenceGenerationService:
             negative_prompt_preset_id=negative_prompt_preset_id,
             tool=tool,
         )
+        version = DrawingRepository(self.repository.session).for_render(project_id=project_id)
+        if version:
+            context["snapshot"]["drawing"] = style_snapshot(version)
         context["snapshot"]["prompt_language"] = resolved_language.value
         context["snapshot"]["negative_prompt"] = resolved_negative
         context["snapshot"]["negative_prompt_preset_id"] = resolved_neg_preset_id
@@ -750,7 +755,11 @@ class ReferenceGenerationService:
             positive = str(prompts[role.value] or "")
             if not positive.strip() or len(positive) > MAX_PROMPT_LENGTH:
                 raise AppError("reference.prompts_invalid", status_code=422)
-            normalized[role.value] = positive.strip()
+            normalized[role.value] = apply_style(
+                positive.strip(), version.style_text if version else None,
+            )
+            if len(normalized[role.value]) > MAX_PROMPT_LENGTH:
+                raise AppError("reference.prompts_invalid", status_code=422)
         capabilities = parse_capabilities(tool.capabilities)
         specs = {}
         actual_ids: list[int] = []

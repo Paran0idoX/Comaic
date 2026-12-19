@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as SqlAlchemySession, defer, selectinload
 
 from backend.i18n.errors import AppError
+from backend.repositories.drawing_repository import DrawingRepository
 from backend.models.comic import (
+    AuthorDecision,
+    DrawingVersion,
+    VersionPage,
     AppSettings,
     CharacterExtractionProposal,
     ComicImage,
@@ -32,6 +37,7 @@ from backend.models.comic import (
     ScriptSectionCharacter,
 )
 from backend.models.enums import (
+    DecisionState,
     AIOutputLanguage,
     CharacterExtractionProposalStatus,
     CharacterVisualType,
@@ -91,7 +97,9 @@ class ComicRepository:
         return self.session.get(ComicProject, project_id)
 
     def list_projects(self) -> list[ComicProject]:
-        statement = select(ComicProject).order_by(ComicProject.updated_at.desc())
+        statement = select(ComicProject).where(
+            ~ComicProject.id.in_(select(DrawingVersion.render_project_id))
+        ).order_by(ComicProject.updated_at.desc())
         return list(self.session.scalars(statement))
 
     def update_project(self, *, project_id: int, title: str) -> ComicProject:
@@ -107,6 +115,9 @@ class ComicRepository:
         project = self.session.get(ComicProject, project_id)
         if project is None:
             raise ValueError(f"ComicProject not found: {project_id}")
+        DrawingRepository(self.session).delete_projections([
+            item.id for item in project.scripts
+        ])
         self.session.delete(project)
         self.session.commit()
 
@@ -392,6 +403,46 @@ class ComicRepository:
         )
         return self.session.scalar(statement)
 
+    def decisions(self, session_id: int) -> list[AuthorDecision]:
+        return list(self.session.scalars(select(AuthorDecision).where(
+            AuthorDecision.session_id == session_id,
+        ).order_by(AuthorDecision.id)))
+
+    def edit_decision(self, *, session_id: int, content: str, state: DecisionState,
+                      message_id: str | None, decision_id: int | None, revision: int | None):
+        if decision_id is None:
+            decision = AuthorDecision(session_id=session_id, content=content, state=state, message_id=message_id)
+            self.session.add(decision)
+        else:
+            stmt = update(AuthorDecision).where(
+                AuthorDecision.id == decision_id, AuthorDecision.session_id == session_id,
+                AuthorDecision.revision == revision,
+            ).values(content=content, state=state, revision=AuthorDecision.revision + 1)
+            if self.session.execute(stmt).rowcount != 1:
+                raise AppError("drawing.conflict", status_code=409)
+            decision = self.session.get(AuthorDecision, decision_id)
+        self.session.commit()
+        self.session.refresh(decision)
+        return decision
+
+    def accepted_decisions(self, session_id: int) -> list[dict[str, Any]]:
+        return [{"id": row.id, "message_id": row.message_id, "revision": row.revision,
+                 "content": row.content} for row in self.decisions(session_id)
+                if row.state == DecisionState.ACCEPTED]
+
+    def save_outline_target(self, version_id: int, pages: int | None) -> OutlineVersion:
+        version = self.get_outline_version(version_id)
+        if not version or version.confirmed_at or version.scripts:
+            raise AppError("drawing.conflict", status_code=409)
+        version.target_pages = pages
+        self.session.commit()
+        return version
+
+    def saved_outline(self, session_id: int, request_id: str):
+        return self.session.scalar(select(OutlineVersion).where(
+            OutlineVersion.session_id == session_id, OutlineVersion.request_id == request_id,
+        ))
+
     def create_outline_version(
         self,
         *,
@@ -399,6 +450,7 @@ class ComicRepository:
         content: str,
         source: EntitySource = EntitySource.AI,
         session_id: int | None = None,
+        request_id: str | None = None,
         keep_unreferenced_archived: int = 10,
         commit: bool = True,
     ) -> OutlineVersion:
@@ -423,7 +475,12 @@ class ComicRepository:
         ):
             active.status = OutlineVersionStatus.ARCHIVED
 
+        previous = self.session.scalar(select(OutlineVersion).where(
+            OutlineVersion.project_id == project_id, OutlineVersion.version_no == current_max,
+        ))
         version = OutlineVersion(
+            request_id=request_id,
+            target_pages=previous.target_pages if previous else None,
             project_id=project_id,
             session_id=session_id,
             version_no=next_version_no,
@@ -559,7 +616,11 @@ class ComicRepository:
         version = self.get_outline_version(outline_version_id)
         if version is None:
             raise ValueError(f"OutlineVersion not found: {outline_version_id}")
-        version.confirmed_at = utc_now()
+        if version.confirmed_at is None:
+            context = self.get_latest_session(project_id=version.project_id, purpose=SessionPurpose.OUTLINE)
+            session_id = version.session_id or (context.id if context else None)
+            version.author_decisions = self.accepted_decisions(session_id) if session_id else []
+            version.confirmed_at = utc_now()
         self.session.commit()
         return self.get_outline_version(version.id)  # type: ignore[return-value]
 
@@ -824,6 +885,10 @@ class ComicRepository:
             plan_status=ScriptPlanStatus.EMPTY,
         )
         self.session.add(script)
+        self.session.flush()
+        DrawingRepository(self.session).create(
+            script.id, name="A", style_text=None, source_id=None, commit=False,
+        )
         if commit:
             self.session.commit()
             self.session.refresh(script)
@@ -871,22 +936,27 @@ class ComicRepository:
         }
         if not script_ids:
             return stats
+        # 删除剧本的确认框需要所有关联版本的影响总数。选图工作台独立读取每版本页清单。
+        owners = {sid: sid for sid in script_ids}
+        owners.update(self.session.execute(select(DrawingVersion.render_script_id, DrawingVersion.script_id)
+                       .where(DrawingVersion.script_id.in_(script_ids))).all())
         for sid, count in self.session.execute(
             select(ComicPage.script_id, func.count(ComicImage.id))
             .join(ComicImage, ComicImage.page_id == ComicPage.id)
-            .where(ComicPage.script_id.in_(script_ids))
+            .where(ComicPage.script_id.in_(list(owners)))
             .group_by(ComicPage.script_id)
         ):
-            stats[int(sid)]["generated_image_count"] = int(count or 0)
+            stats[owners[sid]]["generated_image_count"] += int(count or 0)
         for sid, count in self.session.execute(
             select(ComicPage.script_id, func.count(ComicPage.id))
             .where(
-                ComicPage.script_id.in_(script_ids),
+                ComicPage.script_id.in_(list(owners)),
                 ComicPage.selected_image_id.is_not(None),
+                ComicPage.status == ComicPageStatus.IMAGE_SELECTED,
             )
             .group_by(ComicPage.script_id)
         ):
-            stats[int(sid)]["selected_image_count"] = int(count or 0)
+            stats[owners[sid]]["selected_image_count"] += int(count or 0)
         from backend.jobs.models import BackgroundJob
         from backend.models.enums import JobTargetType
 
@@ -946,6 +1016,7 @@ class ComicRepository:
         script = self.session.get(ComicScript, script_id)
         if script is None:
             raise ValueError(f"ComicScript not found: {script_id}")
+        DrawingRepository(self.session).delete_projections([script.id])
         self.session.delete(script)
         self.session.commit()
 
@@ -1052,6 +1123,29 @@ class ComicRepository:
                 scenes_by_id[scene.id] = scene
         return sorted(scenes_by_id.values(), key=lambda item: (item.scene_key, item.id))
 
+    def pages_with_generation_history(self, script_id: int) -> set[int]:
+        """规划预检只取关联页 ID，不为每一页实例化历史任务及快照。"""
+        ids = self.session.scalars(
+            select(GenerationTask.page_id).where(
+                GenerationTask.script_id == script_id,
+                GenerationTask.page_id.is_not(None),
+            ).distinct()
+        )
+        result = {page_id for page_id in ids if page_id is not None}
+        # 所有绘制版共享剧本页，删除保护必须覆盖每个版本的提示词与生成历史。
+        from backend.models.comic import ImageSpec
+        result.update(self.session.scalars(
+            select(VersionPage.page_id)
+            .join(DrawingVersion, DrawingVersion.id == VersionPage.version_id)
+            .where(
+                DrawingVersion.script_id == script_id,
+                (VersionPage.render_page_id.in_(select(ImageSpec.page_id))
+                 | VersionPage.render_page_id.in_(select(ComicImage.page_id))
+                 | VersionPage.render_page_id.in_(select(GenerationTask.page_id))),
+            )
+        ))
+        return result
+
     def list_script_pages(self, script_id: int) -> list[ComicPage]:
         statement = (
             select(ComicPage)
@@ -1087,6 +1181,15 @@ class ComicRepository:
             )
         )
         return self.session.scalar(statement)
+
+    def claim_page_edit(self, page_id: int, expected_updated_at: datetime) -> None:
+        """在同一个编辑事务中占用核对过的页面修订，冲突时整个修改回滚。"""
+        result = self.session.execute(update(ComicPage).where(
+            ComicPage.id == page_id, ComicPage.updated_at == expected_updated_at,
+        ).values(updated_at=utc_now()))
+        if result.rowcount != 1:
+            self.session.rollback()
+            raise AppError("script.review_pages_changed", status_code=409)
 
     def get_page(self, page_id: int) -> ComicPage | None:
         return self.session.scalar(
@@ -1232,12 +1335,9 @@ class ComicRepository:
         if sync_plan_version:
             page.script_plan_version = page.plan_version
 
-        if script_changed:
-            page.selected_image_id = None
-            for candidate in page.images:
-                candidate.is_selected = False
-
-        page.status = ComicPageStatus.SCRIPT_READY
+        # 内容改变后退回脚本阶段，保留上次选择。只有重新确认才恢复 IMAGE_SELECTED。
+        if script_changed or page.selected_image_id is None:
+            page.status = ComicPageStatus.SCRIPT_READY
         page.script_review_status = script_review_status
         page.script_review_error = script_review_error
         if commit:
@@ -1260,7 +1360,7 @@ class ComicRepository:
             raise ValueError(f"ComicPage not found: {page_id}")
         page.script_review_status = status
         page.script_review_error = error_message
-        if page_status is not None:
+        if page_status is not None and page.status != ComicPageStatus.IMAGE_SELECTED:
             page.status = page_status
         if commit:
             self.session.commit()
@@ -1281,7 +1381,8 @@ class ComicRepository:
             raise ValueError(f"ComicPage not found: {page_id}")
         page.script_review_status = PageScriptReviewStatus.PASSED
         page.script_review_error = None
-        page.status = ComicPageStatus.SCRIPT_READY
+        if page.status != ComicPageStatus.IMAGE_SELECTED:
+            page.status = ComicPageStatus.SCRIPT_READY
         self.session.flush()
         if self.is_section_completed(page.section_id):
             section = self.session.get(ScriptSection, page.section_id)
@@ -1347,9 +1448,7 @@ class ComicRepository:
         page.dialogue = None
         page.scene_id = None
         page.visual_characters = []
-        page.selected_image_id = None
-        for candidate in page.images:
-            candidate.is_selected = False
+        # 清空正文不删除作者选图和生成记录，恢复正文后仍可逐图核对。
         page.status = ComicPageStatus.PLANNED
         page.script_source = PageScriptSource.GENERATED
         page.script_plan_version = None
@@ -1567,17 +1666,63 @@ class ComicRepository:
             self.session.flush()
         return page
 
-    def select_image(self, page_id: int, image_id: int) -> ComicPage:
+    def restore_selection(
+        self, *, page_id: int, expected_image_id: int, expected_revision: int,
+        previous_image_id: int | None, previous_under_review: bool,
+    ) -> None:
+        """有条件地恢复上一次选择，避免另一个窗口刚选好的图被覆盖。"""
+        if previous_image_id is not None:
+            image = self.session.get(ComicImage, previous_image_id)
+            if image is None or image.page_id != page_id:
+                raise AppError("image_generation.page_scope_invalid", status_code=422)
+        status = (
+            ComicPageStatus.IMAGE_SELECTED
+            if previous_image_id is not None and not previous_under_review
+            else ComicPageStatus.IMAGE_READY
+        )
+        result = self.session.execute(
+            update(ComicPage)
+            .where(
+                ComicPage.id == page_id,
+                ComicPage.status == ComicPageStatus.IMAGE_SELECTED,
+                ComicPage.selected_image_id == expected_image_id,
+                ComicPage.selection_revision == expected_revision,
+            )
+            .values(selected_image_id=previous_image_id, status=status, selection_revision=ComicPage.selection_revision + 1)
+        )
+        if result.rowcount != 1:
+            self.session.rollback()
+            raise AppError("image_generation.scope_changed", status_code=409)
+        self.session.execute(update(VersionPage).where(
+            VersionPage.render_page_id == page_id,
+        ).values(needs_review=previous_under_review))
+        self.session.execute(
+            update(ComicImage)
+            .where(ComicImage.page_id == page_id)
+            .values(is_selected=ComicImage.id == previous_image_id)
+        )
+        self.session.commit()
+
+    def select_image(self, page_id: int, image_id: int, *, expected_revision: int) -> ComicPage:
         page = self.session.get(ComicPage, page_id)
         image = self.session.get(ComicImage, image_id)
         if page is None:
             raise ValueError(f"ComicPage not found: {page_id}")
         if image is None or image.page_id != page_id:
             raise ValueError(f"ComicImage not found for page {page_id}: {image_id}")
-        for candidate in page.images:
-            candidate.is_selected = candidate.id == image_id
-        page.selected_image_id = image_id
-        page.status = ComicPageStatus.IMAGE_SELECTED
+        result = self.session.execute(update(ComicPage).where(
+            ComicPage.id == page_id, ComicPage.selection_revision == expected_revision,
+        ).values(selected_image_id=image_id, status=ComicPageStatus.IMAGE_SELECTED,
+                 selection_revision=ComicPage.selection_revision + 1))
+        if result.rowcount != 1:
+            self.session.rollback()
+            raise AppError("image_generation.scope_changed", status_code=409)
+        self.session.execute(update(ComicImage).where(
+            ComicImage.page_id == page_id,
+        ).values(is_selected=ComicImage.id == image_id))
+        self.session.execute(update(VersionPage).where(
+            VersionPage.render_page_id == page_id,
+        ).values(needs_review=False))
         self.session.commit()
         return self.get_page(page.id)  # type: ignore[return-value]
 

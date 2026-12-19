@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from pydantic import AwareDatetime
 from pydantic import BaseModel, Field, model_validator
 
 from backend.api.schemas.jobs import JobResponse
@@ -155,16 +156,22 @@ class WriteScriptPagesRequest(BaseModel):
     output_language: AIOutputLanguage | None = None
 
 
-class ReviewScriptPagesRequest(BaseModel):
-    """复审已落库页面；不传页码时只审查当前未通过页面。"""
+class ReviewPageIdentity(BaseModel):
+    page_id: int = Field(gt=0)
+    plan_version: int = Field(gt=0)
 
-    page_nos: list[int] | None = None
+
+class ReviewScriptPagesRequest(BaseModel, extra="forbid"):
+    """复审仅接受作者确认过的非空页面清单。"""
+
+    expected_pages: dict[int, ReviewPageIdentity] = Field(min_length=1)
     output_language: AIOutputLanguage | None = None
 
 
-class UpdatePageScriptRequest(BaseModel):
+class UpdatePageScriptRequest(BaseModel, extra="forbid"):
     """人工编辑单页结构化脚本与绑定；省略绑定保留原值，空人物列表允许。"""
 
+    expected_updated_at: AwareDatetime
     scene_id: int | None = Field(default=None, gt=0)
     section_character_ids: list[int] | None = None
     scene_conditions: SceneConditions | None = None

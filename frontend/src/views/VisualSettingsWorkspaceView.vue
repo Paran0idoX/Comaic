@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { Check, Delete, EditPen, Picture, Plus, RefreshLeft } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { Check, Delete, EditPen, Picture, Plus, RefreshLeft, Switch } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox, type SelectInstance } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -13,7 +13,9 @@ import type { ReferenceTask } from '@/api/references'
 import {
   listProjectScripts,
   listScriptCharacters,
+  listScriptSections,
   type ComicScript,
+  type ScriptSection,
   type ScriptSectionCharacter,
 } from '@/api/scripts'
 import {
@@ -35,6 +37,7 @@ import {
   setProjectPropStatus,
   setProjectSceneStatus,
   updateCharacterVisualType,
+  saveDrawingAppearance,
   updateProjectProp,
   updateProjectScene,
   type CharacterVisualType,
@@ -73,6 +76,7 @@ import {
   splitCommaValues,
   type VisualSettingsTab,
 } from '@/components/visualSettings/visualSettingsUi'
+import DrawingVersionSelector from '@/components/workspace/DrawingVersionSelector.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
 import StageStatusStrip from '@/components/workspace/StageStatusStrip.vue'
 import type { StageStatusItem } from '@/components/workspace/stageStatus'
@@ -81,13 +85,9 @@ import WorkspaceContextBar from '@/components/workspace/WorkspaceContextBar.vue'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useProjectContextStore } from '@/stores/projectContext'
-import {
-  normalizeActivityStatus,
-  positiveId,
-  taskProgressPercent,
-} from '@/utils/workspaceActivity'
+import { normalizeActivityStatus, positiveId, taskProgressPercent } from '@/utils/workspaceActivity'
 
-type SubSectionKey = 'drafts' | 'characters' | 'bindings' | 'scenes' | 'props'
+type ScrollTargetSection = 'characters' | 'scenes' | 'props'
 
 const { locale, t } = useI18n()
 const route = useRoute()
@@ -96,13 +96,16 @@ const projectContext = useProjectContextStore()
 const activityCenter = useActivityCenterStore()
 const { selectedProjectId, loadingProjects } = storeToRefs(projectContext)
 
-const isZhLocale = computed(() => String(locale?.value ?? 'zh').toLowerCase().startsWith('zh'))
+const isZhLocale = computed(() =>
+  String(locale?.value ?? 'zh')
+    .toLowerCase()
+    .startsWith('zh'),
+)
 const listSeparator = computed(() => (isZhLocale.value ? '、' : ', '))
 
 const loading = ref(false)
 const projectManagerVisible = ref(false)
 const activeTab = ref<VisualSettingsTab>(parseVisualSettingsTab(route.query.tab))
-const activeSubSection = ref<SubSectionKey>('characters')
 
 const characters = ref<ProjectCharacter[]>([])
 const scenes = ref<ProjectScene[]>([])
@@ -112,24 +115,90 @@ const assets = ref<VisualAsset[]>([])
 const tools = ref<ImageGenerationTool[]>([])
 const scripts = ref<ComicScript[]>([])
 const selectedScriptId = ref<number | null>(null)
+const scriptSections = ref<ScriptSection[]>([])
 const sectionCharacters = ref<ScriptSectionCharacter[]>([])
-const sectionBindingsExpanded = ref(false)
+
+// 分段换装独立弹窗与分组检索
+const bindingsDialogVisible = ref(false)
 const sectionBindingFilter = ref('')
-const filteredSectionCharacters = computed(() => {
-  const kw = sectionBindingFilter.value.trim().toLowerCase()
-  if (!kw) return sectionCharacters.value
-  return sectionCharacters.value.filter((sc) =>
-    `s${sc.section_no} ${sc.name} ${sc.current_clothing || ''}`.toLowerCase().includes(kw),
-  )
-})
-watch(
-  () => [selectedScriptId.value, sectionCharacters.value.length] as const,
-  ([, count]) => {
-    // 分段绑定条目较多（如 100 页长篇 20+ 项）时默认收起，避免画面设定页被矩阵淹没。
-    sectionBindingsExpanded.value = count > 0 && count <= 6
-  },
-  { immediate: true },
+const bindingSelectRefs = new Map<number, SelectInstance>()
+const setBindingSelectRef = (id: number, el: unknown) => {
+  if (el && typeof el === 'object' && 'blur' in el) {
+    bindingSelectRefs.set(id, el as SelectInstance)
+  } else {
+    bindingSelectRefs.delete(id)
+  }
+}
+
+const sectionByNo = computed(() => new Map(scriptSections.value.map((s) => [s.section_no, s])))
+const formatSectionLabel = (sectionNo: number, includePages = false): string => {
+  const base = t('workbench.section', { n: sectionNo })
+  const sec = sectionByNo.value.get(sectionNo)
+  const title = sec?.title?.trim()
+  const titled = title ? `${base} · ${title}` : base
+  if (!includePages || !sec) return titled
+  const start = `P${String(sec.page_start).padStart(2, '0')}`
+  const end = `P${String(sec.page_end).padStart(2, '0')}`
+  return `${titled} (${start}-${end})`
+}
+
+const boundSectionCount = computed(
+  () => sectionCharacters.value.filter((item) => item.outfit_variant_id !== null).length,
 )
+const unboundSectionCount = computed(() =>
+  selectedScriptId.value === null
+    ? 0
+    : sectionCharacters.value.filter((sc) => {
+        if (sc.outfit_variant_id === null) return true
+        const variant = outfitLookups.value.outfitById.get(sc.outfit_variant_id)
+        return !variant || variant.status !== 'approved'
+      }).length,
+)
+
+const filteredSectionGroups = computed(() => {
+  const kw = sectionBindingFilter.value.trim().toLowerCase()
+  const grouped = new Map<number, ScriptSectionCharacter[]>()
+  for (const sc of sectionCharacters.value) {
+    const sectionNo = sc.section_no ?? 0
+    if (kw) {
+      const sec = sectionByNo.value.get(sectionNo)
+      const haystack = `${formatSectionLabel(sectionNo, true)} ${sec?.title || ''} ${sc.name} ${sc.current_clothing || ''}`.toLowerCase()
+      if (!haystack.includes(kw)) continue
+    }
+    const list = grouped.get(sectionNo)
+    if (list) list.push(sc)
+    else grouped.set(sectionNo, [sc])
+  }
+  return [...grouped.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([sectionNo, items]) => ({
+      sectionNo,
+      header: formatSectionLabel(sectionNo, true),
+      items,
+    }))
+})
+
+const openBindingsDialog = () => {
+  if (activeTab.value !== 'settings') {
+    setTab('settings')
+  }
+  bindingsDialogVisible.value = true
+}
+
+const triggerCreateOutfitForBinding = (sc: ScriptSectionCharacter) => {
+  bindingSelectRefs.get(sc.id)?.blur()
+  openCreateOutfit(sc.character_id, {
+    section_character_id: sc.id,
+    script_id: selectedScriptId.value!,
+    expected_outfit_variant_id: sc.outfit_variant_id,
+  })
+}
+
+// 角色本版外观编辑弹窗
+const appearanceDialogVisible = ref(false)
+const editingAppearanceChar = ref<ProjectCharacter | null>(null)
+const appearanceFormText = ref('')
+const savingAppearance = ref(false)
 
 const approvingOutfitId = ref<number | null>(null)
 const approvingAllDrafts = ref(false)
@@ -179,9 +248,9 @@ const propForm = reactive({
 // 详情查看抽屉
 const detailDrawerVisible = ref(false)
 const detailTarget = ref<{
-  kind: 'outfit' | 'scene'
+  kind: 'outfit' | 'scene' | 'prop'
   title: string
-  value: OutfitVariant | ProjectScene
+  value: OutfitVariant | ProjectScene | ProjectProp
 } | null>(null)
 
 let loadToken = 0
@@ -204,8 +273,12 @@ const outfitLookups = computed(() =>
 )
 
 const draftOutfits = computed(() => outfits.value.filter((o) => o.status === 'draft'))
-const approvedOutfitsCount = computed(() => outfits.value.filter((o) => o.status === 'approved').length)
-const archivedOutfitsCount = computed(() => outfits.value.filter((o) => o.status === 'archived').length)
+const approvedOutfitsCount = computed(
+  () => outfits.value.filter((o) => o.status === 'approved').length,
+)
+const archivedOutfitsCount = computed(
+  () => outfits.value.filter((o) => o.status === 'archived').length,
+)
 
 // 预计算每个角色的可见服装列表，避免模板 v-for 内重复过滤。
 const outfitsByCharacterId = computed(() => {
@@ -227,7 +300,9 @@ const outfitApplyContextLabel = computed(() => {
   if (!target) return ''
   const sectionChar = sectionCharacters.value.find((sc) => sc.id === target.section_character_id)
   if (sectionChar) {
-    return `S${sectionChar.section_no} · ${sectionChar.name}`
+    return sectionChar.section_no !== null
+      ? `${formatSectionLabel(sectionChar.section_no)} · ${sectionChar.name}`
+      : sectionChar.name
   }
   const fallbackName =
     outfitForm.character_id !== null
@@ -279,42 +354,7 @@ const nextWorkspaceTo = computed<RouteLocationRaw | null>(() => {
   }
 })
 
-const subNavItems = computed<Array<{ id: SubSectionKey; label: string; count?: number }>>(() => {
-  const items: Array<{ id: SubSectionKey; label: string; count?: number }> = []
-  if (draftOutfits.value.length > 0) {
-    items.push({
-      id: 'drafts',
-      label: t('visualSettings.sections.drafts'),
-      count: draftOutfits.value.length,
-    })
-  }
-  items.push({
-    id: 'characters',
-    label: t('visualSettings.sections.characters'),
-    count: activeCharacters.value.length,
-  })
-  if (selectedScriptId.value !== null && sectionCharacters.value.length > 0) {
-    items.push({
-      id: 'bindings',
-      label: t('visualSettings.sections.bindings'),
-      count: sectionCharacters.value.length,
-    })
-  }
-  items.push({
-    id: 'scenes',
-    label: t('visualSettings.sections.scenes'),
-    count: activeScenes.value.length,
-  })
-  items.push({
-    id: 'props',
-    label: t('visualSettings.sections.props'),
-    count: activeProps.value.length,
-  })
-  return items
-})
-
-const jumpToSubSection = (section: SubSectionKey) => {
-  activeSubSection.value = section
+const scrollToSection = (section: ScrollTargetSection) => {
   if (activeTab.value !== 'settings') {
     setTab('settings')
   }
@@ -330,14 +370,7 @@ const jumpToSubSection = (section: SubSectionKey) => {
 
 // 顶部阶段状态条：汇总服装/场景/道具确认状态与参考素材库就绪情况。
 const stageStatusItems = computed<StageStatusItem[]>(() => {
-  const unboundSectionBindings =
-    selectedScriptId.value !== null
-      ? sectionCharacters.value.filter((sc) => {
-          if (sc.outfit_variant_id === null) return true
-          const variant = outfitLookups.value.outfitById.get(sc.outfit_variant_id)
-          return !variant || variant.status !== 'approved'
-        }).length
-      : 0
+  const unboundSectionBindings = unboundSectionCount.value
 
   const draftScenes = activeScenes.value.filter((s) => s.status === 'draft').length
   const approvedScenes = activeScenes.value.filter((s) => s.status === 'approved').length
@@ -357,7 +390,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
   let outfitsDetail = t('visualSettings.readiness.outfitsReady', {
     approved: approvedOutfitsCount.value,
   })
-  let outfitsActionTarget: SubSectionKey = 'characters'
+  let outfitsAction: () => void = () => scrollToSection('characters')
   if (activeCharacters.value.length === 0) {
     outfitsStatus = 'blocked'
     outfitsDetail = t('visualSettings.noCharacters')
@@ -367,7 +400,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
       drafts: draftOutfits.value.length,
       unbound: unboundSectionBindings,
     })
-    outfitsActionTarget = 'drafts'
+    outfitsAction = () => scrollToSection('characters')
   } else if (draftOutfits.value.length > 0) {
     outfitsStatus = 'pending'
     outfitsDetail = t(
@@ -375,7 +408,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
       { count: draftOutfits.value.length },
       draftOutfits.value.length,
     )
-    outfitsActionTarget = 'drafts'
+    outfitsAction = () => scrollToSection('characters')
   } else if (unboundSectionBindings > 0) {
     outfitsStatus = 'pending'
     outfitsDetail = t(
@@ -383,7 +416,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
       { count: unboundSectionBindings },
       unboundSectionBindings,
     )
-    outfitsActionTarget = 'bindings'
+    outfitsAction = () => openBindingsDialog()
   }
 
   const scenesStatus: StageStatusItem['status'] =
@@ -442,7 +475,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
         outfitsStatus === 'pending'
           ? t('visualSettings.readiness.review')
           : t('visualSettings.readiness.open'),
-      onAction: () => jumpToSubSection(outfitsActionTarget),
+      onAction: outfitsAction,
     },
     {
       key: 'scenes',
@@ -453,7 +486,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
         scenesStatus === 'pending'
           ? t('visualSettings.readiness.review')
           : t('visualSettings.readiness.open'),
-      onAction: () => jumpToSubSection('scenes'),
+      onAction: () => scrollToSection('scenes'),
     },
     {
       key: 'props',
@@ -464,7 +497,7 @@ const stageStatusItems = computed<StageStatusItem[]>(() => {
         propsStatus === 'pending'
           ? t('visualSettings.readiness.review')
           : t('visualSettings.readiness.open'),
-      onAction: () => jumpToSubSection('props'),
+      onAction: () => scrollToSection('props'),
     },
     {
       key: 'references',
@@ -505,11 +538,15 @@ const loadScriptBindings = async (scriptId: number | null) => {
   const token = ++scriptBindingsLoadToken
   const projectId = selectedProjectId.value
   if (scriptId === null) {
+    scriptSections.value = []
     sectionCharacters.value = []
     return
   }
   try {
-    const items = await listScriptCharacters(scriptId)
+    const [items, secItems] = await Promise.all([
+      listScriptCharacters(scriptId),
+      listScriptSections(scriptId).catch(() => [] as ScriptSection[]),
+    ])
     if (
       token !== scriptBindingsLoadToken ||
       selectedScriptId.value !== scriptId ||
@@ -518,6 +555,7 @@ const loadScriptBindings = async (scriptId: number | null) => {
       return
     }
     sectionCharacters.value = items
+    scriptSections.value = secItems
   } catch {
     if (
       token !== scriptBindingsLoadToken ||
@@ -526,6 +564,7 @@ const loadScriptBindings = async (scriptId: number | null) => {
     ) {
       return
     }
+    scriptSections.value = []
     sectionCharacters.value = []
   }
 }
@@ -541,6 +580,7 @@ const loadProjectData = async () => {
     assets.value = []
     scripts.value = []
     selectedScriptId.value = null
+    scriptSections.value = []
     sectionCharacters.value = []
     return
   }
@@ -615,7 +655,12 @@ const formatOutfitBindingSummary = (bindings: OutfitUsageBinding[]): string => {
         binding.script_id !== undefined
           ? scriptTitleById.value.get(binding.script_id) || `#${binding.script_id}`
           : ''
-      const sectionLabel = binding.section_no !== undefined ? `S${binding.section_no}` : ''
+      const sectionLabel =
+        binding.section_no !== undefined
+          ? binding.script_id === selectedScriptId.value
+            ? formatSectionLabel(binding.section_no)
+            : t('workbench.section', { n: binding.section_no })
+          : ''
       const charLabel =
         binding.character_id !== undefined
           ? characterNameById.value.get(binding.character_id) || `#${binding.character_id}`
@@ -628,7 +673,9 @@ const formatOutfitBindingSummary = (bindings: OutfitUsageBinding[]): string => {
 const formatSceneUsageScripts = (usageScripts: SceneUsageScript[]): string =>
   usageScripts
     .map((entry) => {
-      const sections = entry.section_nos.map((no) => `S${no}`).join('/')
+      const sections = entry.section_nos
+        .map((no) => t('workbench.section', { n: no }))
+        .join(listSeparator.value)
       return sections ? `${entry.title} (${sections})` : entry.title
     })
     .join(listSeparator.value)
@@ -639,6 +686,28 @@ const confirmDiscardDialog = async (dirty: boolean): Promise<boolean> => {
   return modalUnsavedGuard.confirmDiscard()
 }
 
+const editAppearance = (character: ProjectCharacter) => {
+  editingAppearanceChar.value = character
+  appearanceFormText.value = character.appearance
+  appearanceDialogVisible.value = true
+}
+
+const submitAppearance = async () => {
+  const character = editingAppearanceChar.value
+  const trimmed = appearanceFormText.value.trim()
+  if (!character || !trimmed || trimmed.length > 4000 || savingAppearance.value) return
+  savingAppearance.value = true
+  try {
+    const next = await saveDrawingAppearance(character.id, trimmed, character.updated_at)
+    characters.value = characters.value.map((row) => (row.id === next.id ? next : row))
+    appearanceDialogVisible.value = false
+    ElMessage.success(t('visualSettings.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.save')))
+  } finally {
+    savingAppearance.value = false
+  }
+}
 // 角色视觉类型
 const handleVisualTypeChange = async (characterId: number, visualType: CharacterVisualType) => {
   try {
@@ -703,7 +772,9 @@ const submitOutfit = async (mode?: 'apply' | 'draft') => {
   ) {
     return
   }
-  const shouldApply = mode ? mode === 'apply' && outfitApplyTarget.value !== null : outfitApplyTarget.value !== null
+  const shouldApply = mode
+    ? mode === 'apply' && outfitApplyTarget.value !== null
+    : outfitApplyTarget.value !== null
   savingModal.value = true
   outfitApplyConflict.value = null
   try {
@@ -828,8 +899,7 @@ const handleApproveAllDraftOutfits = async () => {
 
 const handleArchiveOutfit = async (target: OutfitVariant | number) => {
   const outfitId = typeof target === 'number' ? target : target.id
-  const outfit =
-    typeof target === 'number' ? outfits.value.find((o) => o.id === outfitId) : target
+  const outfit = typeof target === 'number' ? outfits.value.find((o) => o.id === outfitId) : target
   const outfitName = outfit?.name ?? `#${outfitId}`
   let impact = t('visualSettings.review.noBindings')
   try {
@@ -1057,7 +1127,10 @@ const handleDeleteScene = async (scene: ProjectScene) => {
     await loadProjectData()
     ElMessage.success(t('visualSettings.deleted'))
   } catch (error) {
-    if (error instanceof ApiError && (error.status === 409 || error.code === 'visual.scene_in_use')) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 409 || error.code === 'visual.scene_in_use')
+    ) {
       try {
         await ElMessageBox.confirm(
           apiErrorMessage(error, t, t('visualSettings.errors.save')),
@@ -1218,7 +1291,10 @@ const handleDeleteProp = async (prop: ProjectProp) => {
     await loadProjectData()
     ElMessage.success(t('visualSettings.deleted'))
   } catch (error) {
-    if (error instanceof ApiError && (error.status === 409 || error.code === 'visual.prop_in_use')) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 409 || error.code === 'visual.prop_in_use')
+    ) {
       try {
         await ElMessageBox.confirm(
           t('visualSettings.props.inUseArchivePrompt'),
@@ -1242,9 +1318,9 @@ const handleDeleteProp = async (prop: ProjectProp) => {
 }
 
 const openDetailDrawer = (
-  kind: 'outfit' | 'scene',
+  kind: 'outfit' | 'scene' | 'prop',
   title: string,
-  value: OutfitVariant | ProjectScene,
+  value: OutfitVariant | ProjectScene | ProjectProp,
 ) => {
   detailTarget.value = { kind, title, value }
   detailDrawerVisible.value = true
@@ -1287,6 +1363,11 @@ watch(
     }
   },
 )
+
+const coverFor = (id: number) =>
+  assets.value.find(
+    (a) => a.entity_type === 'character' && a.character_id === id && a.status === 'approved',
+  )?.object_url
 </script>
 
 <template>
@@ -1320,118 +1401,19 @@ watch(
             :label="`${item.title} (${item.total_pages}P)`"
           />
         </el-select>
-        <span class="visual-page__summary tabular">
-          {{
-            t('visualSettings.summaryBar', {
-              characters: activeCharacters.length,
-              scenes: activeScenes.length,
-              props: activeProps.length,
-            })
-          }}
-        </span>
+        <DrawingVersionSelector />
+        <StageStatusStrip :title="t('visualSettings.readiness.title')" :items="stageStatusItems" />
       </WorkspaceContextBar>
-
-      <StageStatusStrip
-        :title="t('visualSettings.readiness.title')"
-        :items="stageStatusItems"
-      />
 
       <el-tabs
         :model-value="activeTab"
-        class="visual-page__tabs"
+        class="visual-page__tabs workspace-tabs"
         @tab-change="(tab: string | number) => setTab(String(tab) as VisualSettingsTab)"
       >
         <!-- Tab 1: 造型与场景（位于参考素材库左侧） -->
         <el-tab-pane name="settings" :label="t('visualSettings.tabs.bindings')">
-          <nav class="visual-subnav sheet" :aria-label="t('visualSettings.sectionJumpLabel')">
-            <button
-              v-for="item in subNavItems"
-              :key="item.id"
-              type="button"
-              class="visual-subnav__btn"
-              :class="{ 'is-active': activeSubSection === item.id }"
-              :aria-current="activeSubSection === item.id ? 'location' : undefined"
-              @click="jumpToSubSection(item.id)"
-            >
-              <span>{{ item.label }}</span>
-              <span v-if="item.count && item.count > 0" class="count-pill tabular">
-                {{ item.count }}
-              </span>
-            </button>
-          </nav>
-
           <div class="visual-sections">
-            <!-- 1. 待确认造型草稿 -->
-            <section
-              v-if="draftOutfits.length > 0"
-              id="visual-section-drafts"
-              class="visual-card sheet"
-            >
-              <header class="visual-card__header">
-                <div class="visual-card__title-group">
-                  <h2>{{ t('visualSettings.draftOutfitsTitle') }}</h2>
-                  <span class="count-pill tabular">{{ draftOutfits.length }}</span>
-                </div>
-                <div class="visual-card__header-actions">
-                  <el-button
-                    size="small"
-                    type="success"
-                    plain
-                    :icon="Check"
-                    :loading="approvingAllDrafts"
-                    :disabled="approvingOutfitId !== null"
-                    @click="handleApproveAllDraftOutfits"
-                  >
-                    {{ t('visualSettings.review.approveAllCount', { count: draftOutfits.length }) }}
-                  </el-button>
-                </div>
-              </header>
-              <div class="entity-grid">
-                <article v-for="outfit in draftOutfits" :key="outfit.id" class="entity-item">
-                  <div class="entity-item__head">
-                    <strong>{{ outfitLabel(outfit) }}</strong>
-                    <el-tag size="small" type="warning" effect="plain">
-                      {{ t('visualSettings.status.draft') }}
-                    </el-tag>
-                  </div>
-                  <p class="entity-item__meta">
-                    {{ characterNameById.get(outfit.character_id) || `#${outfit.character_id}` }}
-                  </p>
-                  <div class="entity-item__actions">
-                    <el-button
-                      size="small"
-                      text
-                      @click="openDetailDrawer('outfit', outfit.name, outfit)"
-                    >
-                      {{ t('visualSettings.viewDetails') }}
-                    </el-button>
-                    <el-button
-                      size="small"
-                      type="success"
-                      plain
-                      :icon="Check"
-                      :loading="approvingOutfitId === outfit.id"
-                      :disabled="approvingAllDrafts"
-                      @click="handleApproveOutfit(outfit.id)"
-                    >
-                      {{ t('visualSettings.approve') }}
-                    </el-button>
-                    <el-tooltip :content="t('visualSettings.review.delete')" placement="top">
-                      <el-button
-                        size="small"
-                        text
-                        type="danger"
-                        :icon="Delete"
-                        :aria-label="t('visualSettings.deleteNamed', { name: outfit.name })"
-                        @click="handleDeleteOutfit(outfit)"
-                      />
-                    </el-tooltip>
-                  </div>
-                </article>
-              </div>
-            </section>
-
-            <!-- 2. 项目角色与服装造型库 -->
+            <!-- 1. 项目角色与造型 -->
             <section id="visual-section-characters" class="visual-card sheet">
               <header class="visual-card__header">
                 <div class="visual-card__title-group">
@@ -1449,6 +1431,29 @@ watch(
                     }}
                   </el-checkbox>
                   <el-button
+                    v-if="selectedScriptId !== null && sectionCharacters.length > 0"
+                    size="small"
+                    plain
+                    :icon="Switch"
+                    @click="openBindingsDialog"
+                  >
+                    <span class="binding-btn-content">
+                      <span
+                        v-if="unboundSectionCount > 0"
+                        class="binding-btn-dot"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {{
+                          t('visualSettings.sectionBindingsButton', {
+                            bound: boundSectionCount,
+                            total: sectionCharacters.length,
+                          })
+                        }}
+                      </span>
+                    </span>
+                  </el-button>
+                  <el-button
                     size="small"
                     type="primary"
                     plain
@@ -1461,18 +1466,54 @@ watch(
                 </div>
               </header>
 
+              <!-- 轻量待确认造型提示条：直接在角色卡内逐个确认或此处一键确认 -->
+              <div
+                v-if="draftOutfits.length > 0"
+                class="draft-inline-bar"
+                role="status"
+                aria-live="polite"
+              >
+                <span class="draft-inline-bar__text">
+                  {{
+                    t(
+                      'visualSettings.draftOutfitsInlineNotice',
+                      { count: draftOutfits.length },
+                      draftOutfits.length,
+                    )
+                  }}
+                </span>
+                <el-button
+                  size="small"
+                  type="success"
+                  plain
+                  :icon="Check"
+                  :loading="approvingAllDrafts"
+                  :disabled="approvingOutfitId !== null"
+                  @click="handleApproveAllDraftOutfits"
+                >
+                  {{ t('visualSettings.review.approveAll') }}
+                </el-button>
+              </div>
+
               <el-empty
                 v-if="activeCharacters.length === 0"
                 :description="t('visualSettings.noCharacters')"
               />
               <div v-else class="entity-grid">
-                <article
-                  v-for="char in activeCharacters"
-                  :key="char.id"
-                  class="entity-item"
-                >
+                <article v-for="char in activeCharacters" :key="char.id" class="entity-item">
                   <div class="entity-item__head">
-                    <strong>{{ char.name }}</strong>
+                    <button
+                      type="button"
+                      class="workspace-portrait"
+                      :aria-label="char.name + ' ' + t('workbench.references')"
+                      @click="openOwnerInReferences('character', char.id)"
+                    >
+                      <img
+                        v-if="coverFor(char.id)"
+                        :src="coverFor(char.id)"
+                        :alt="char.name"
+                      /><span v-else>{{ char.name.slice(0, 1) }}</span></button
+                    ><strong>{{ char.name }}</strong>
                     <el-select
                       :model-value="char.visual_type"
                       size="small"
@@ -1494,13 +1535,27 @@ watch(
                       />
                     </el-select>
                   </div>
-                  <p class="entity-item__meta">{{ char.appearance }}</p>
+                  <p class="entity-item__meta">
+                    <span>{{ char.appearance }}</span>
+                    <el-button
+                      size="small"
+                      link
+                      type="primary"
+                      class="entity-item__edit-appearance"
+                      @click="editAppearance(char)"
+                    >
+                      {{ t('workbench.editAppearance') }}
+                    </el-button>
+                  </p>
                   <div class="outfit-chips">
                     <div
                       v-for="outfit in outfitsByCharacterId.get(char.id) ?? []"
                       :key="outfit.id"
                       class="outfit-chip"
-                      :class="{ 'is-archived': outfit.status === 'archived' }"
+                      :class="{
+                        'is-archived': outfit.status === 'archived',
+                        'is-draft': outfit.status === 'draft',
+                      }"
                     >
                       <button
                         type="button"
@@ -1527,42 +1582,62 @@ watch(
                         >
                           {{ t(`visualSettings.status.${outfit.status}`) }}
                         </el-tag>
-                        <el-button
-                          size="small"
-                          text
-                          @click="openCreateOutfit(char.id, null, outfit)"
-                        >
-                          {{ t('visualSettings.copyOutfit') }}
-                        </el-button>
-                        <el-button
-                          v-if="outfit.status === 'approved'"
-                          size="small"
-                          text
-                          type="warning"
-                          @click="handleArchiveOutfit(outfit)"
-                        >
-                          {{ t('visualSettings.archive') }}
-                        </el-button>
-                        <el-button
-                          v-else-if="outfit.status === 'archived'"
-                          size="small"
-                          text
-                          type="primary"
-                          :icon="RefreshLeft"
-                          @click="handleRestoreOutfit(outfit)"
-                        >
-                          {{ t('visualSettings.restore') }}
-                        </el-button>
+                        <template v-if="outfit.status === 'draft'">
+                          <el-button
+                            size="small"
+                            type="success"
+                            plain
+                            :icon="Check"
+                            :loading="approvingOutfitId === outfit.id"
+                            :disabled="approvingAllDrafts"
+                            @click="handleApproveOutfit(outfit.id)"
+                          >
+                            {{ t('visualSettings.approve') }}
+                          </el-button>
+                          <el-tooltip :content="t('visualSettings.review.delete')" placement="top">
+                            <el-button
+                              size="small"
+                              text
+                              type="danger"
+                              :icon="Delete"
+                              :aria-label="t('visualSettings.deleteNamed', { name: outfit.name })"
+                              @click="handleDeleteOutfit(outfit)"
+                            />
+                          </el-tooltip>
+                        </template>
+                        <template v-else>
+                          <el-button
+                            size="small"
+                            text
+                            @click="openCreateOutfit(char.id, null, outfit)"
+                          >
+                            {{ t('visualSettings.copyOutfit') }}
+                          </el-button>
+                          <el-button
+                            v-if="outfit.status === 'approved'"
+                            size="small"
+                            text
+                            type="warning"
+                            @click="handleArchiveOutfit(outfit)"
+                          >
+                            {{ t('visualSettings.archive') }}
+                          </el-button>
+                          <el-button
+                            v-else
+                            size="small"
+                            text
+                            type="primary"
+                            :icon="RefreshLeft"
+                            @click="handleRestoreOutfit(outfit)"
+                          >
+                            {{ t('visualSettings.restore') }}
+                          </el-button>
+                        </template>
                       </div>
                     </div>
                   </div>
                   <div class="entity-item__actions">
-                    <el-button
-                      size="small"
-                      text
-                      :icon="Plus"
-                      @click="openCreateOutfit(char.id)"
-                    >
+                    <el-button size="small" text :icon="Plus" @click="openCreateOutfit(char.id)">
                       {{ t('visualSettings.addOutfit') }}
                     </el-button>
                     <el-button
@@ -1579,83 +1654,7 @@ watch(
               </div>
             </section>
 
-            <!-- 3. 当前剧本分段角色造型绑定 -->
-            <section
-              v-if="selectedScriptId !== null && sectionCharacters.length > 0"
-              id="visual-section-bindings"
-              class="visual-card sheet"
-            >
-              <header class="visual-card__header">
-                <div class="visual-card__title-group">
-                  <h2>{{ t('visualSettings.sectionBindingsTitle') }}</h2>
-                  <span class="count-pill tabular">{{ sectionCharacters.length }}</span>
-                </div>
-                <div class="visual-card__header-actions">
-                  <el-input
-                    v-if="sectionBindingsExpanded && sectionCharacters.length > 6"
-                    v-model="sectionBindingFilter"
-                    size="small"
-                    clearable
-                    class="binding-filter-input"
-                    :placeholder="t('visualSettings.filterBindingsPlaceholder')"
-                  />
-                  <el-button
-                    size="small"
-                    plain
-                    @click="sectionBindingsExpanded = !sectionBindingsExpanded"
-                  >
-                    {{
-                      sectionBindingsExpanded
-                        ? t('visualSettings.collapseBindings')
-                        : t('visualSettings.expandBindings', { count: sectionCharacters.length })
-                    }}
-                  </el-button>
-                </div>
-              </header>
-              <div v-if="sectionBindingsExpanded" class="binding-list">
-                <div v-for="sc in filteredSectionCharacters" :key="sc.id" class="binding-row">
-                  <div class="binding-row__info">
-                    <span class="binding-row__sec tabular">S{{ sc.section_no }}</span>
-                    <strong>{{ sc.name }}</strong>
-                    <span class="binding-row__clothing">{{ sc.current_clothing || '-' }}</span>
-                  </div>
-                  <div class="binding-row__controls">
-                    <el-select
-                      :model-value="sc.outfit_variant_id"
-                      clearable
-                      size="small"
-                      class="binding-outfit-select"
-                      :aria-label="`${sc.name} · S${sc.section_no} · ${t('visualSettings.assignments.outfitBindings')}`"
-                      :placeholder="t('referenceLibrary.anyOutfit')"
-                      @change="(val: number | null) => handleAssignOutfit(sc.id, val ?? null)"
-                    >
-                      <el-option
-                        v-for="opt in outfitLookups.characterOutfitOptions.get(sc.id) ?? []"
-                        :key="opt.id"
-                        :value="opt.id"
-                        :label="outfitLabel(opt)"
-                      />
-                    </el-select>
-                    <el-button
-                      size="small"
-                      plain
-                      :icon="Plus"
-                      @click="
-                        openCreateOutfit(sc.character_id, {
-                          section_character_id: sc.id,
-                          script_id: selectedScriptId!,
-                          expected_outfit_variant_id: sc.outfit_variant_id,
-                        })
-                      "
-                    >
-                      {{ t('visualSettings.newAndBindOutfit') }}
-                    </el-button>
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            <!-- 4. 项目固定场景（统一 ProjectScene） -->
+            <!-- 2. 项目固定场景（统一 ProjectScene） -->
             <section id="visual-section-scenes" class="visual-card sheet">
               <header class="visual-card__header">
                 <div class="visual-card__title-group">
@@ -1695,7 +1694,13 @@ watch(
                   :class="{ 'is-archived': scene.status === 'archived' }"
                 >
                   <div class="entity-item__head">
-                    <strong>{{ scene.name }}</strong>
+                    <button
+                      type="button"
+                      class="entity-item__title-btn"
+                      @click="openDetailDrawer('scene', scene.name, scene)"
+                    >
+                      {{ scene.name }}
+                    </button>
                     <el-tag
                       size="small"
                       :type="
@@ -1715,12 +1720,7 @@ watch(
                     {{ scene.environment_details || '-' }}
                   </p>
                   <div class="entity-item__actions">
-                    <el-button
-                      size="small"
-                      text
-                      :icon="EditPen"
-                      @click="openSceneDialog(scene)"
-                    >
+                    <el-button size="small" text :icon="EditPen" @click="openSceneDialog(scene)">
                       {{ t('visualSettings.edit') }}
                     </el-button>
                     <el-button
@@ -1816,7 +1816,13 @@ watch(
                   :class="{ 'is-archived': prop.status === 'archived' }"
                 >
                   <div class="entity-item__head">
-                    <strong>{{ prop.name }}</strong>
+                    <button
+                      type="button"
+                      class="entity-item__title-btn"
+                      @click="openDetailDrawer('prop', prop.name, prop)"
+                    >
+                      {{ prop.name }}
+                    </button>
                     <el-tag
                       size="small"
                       :type="
@@ -1912,10 +1918,124 @@ watch(
       </el-tabs>
     </template>
 
+    <!-- 分段换装独立弹窗 -->
+    <el-dialog
+      v-model="bindingsDialogVisible"
+      :title="t('visualSettings.sectionBindingsModalTitle')"
+      width="min(760px, 94vw)"
+      append-to-body
+    >
+      <div class="bindings-modal__toolbar">
+        <p class="bindings-modal__help">{{ t('visualSettings.sectionBindingsModalHelp') }}</p>
+        <el-input
+          v-model="sectionBindingFilter"
+          size="small"
+          clearable
+          class="binding-filter-input"
+          :placeholder="t('visualSettings.filterBindingsPlaceholder')"
+        />
+      </div>
+      <el-empty
+        v-if="filteredSectionGroups.length === 0"
+        :image-size="56"
+        :description="t('visualSettings.sectionBindingsEmptyMatch')"
+      />
+      <div v-else class="binding-groups">
+        <div v-for="group in filteredSectionGroups" :key="group.sectionNo" class="binding-group">
+          <div class="binding-group__header">
+            <strong class="tabular">{{ group.header }}</strong>
+            <span class="count-pill tabular">{{ group.items.length }}</span>
+          </div>
+          <div class="binding-list">
+            <div v-for="sc in group.items" :key="sc.id" class="binding-row">
+              <div class="binding-row__info">
+                <strong>{{ sc.name }}</strong>
+                <span class="binding-row__clothing">{{ sc.current_clothing || '—' }}</span>
+              </div>
+              <div class="binding-row__controls">
+                <el-select
+                  :ref="(el: unknown) => setBindingSelectRef(sc.id, el)"
+                  :model-value="sc.outfit_variant_id"
+                  clearable
+                  size="small"
+                  class="binding-outfit-select"
+                  :aria-label="`${sc.name} · ${group.header} · ${t('visualSettings.assignments.outfitBindings')}`"
+                  :placeholder="t('visualSettings.defaultOutfitPlaceholder')"
+                  @change="(val: number | null) => handleAssignOutfit(sc.id, val ?? null)"
+                >
+                  <el-option
+                    v-for="opt in outfitLookups.characterOutfitOptions.get(sc.id) ?? []"
+                    :key="opt.id"
+                    :value="opt.id"
+                    :label="outfitLabel(opt)"
+                  />
+                  <template #footer>
+                    <el-button
+                      size="small"
+                      text
+                      type="primary"
+                      class="binding-select-footer-btn"
+                      :icon="Plus"
+                      @click="triggerCreateOutfitForBinding(sc)"
+                    >
+                      {{ t('visualSettings.newAndSelectOutfit') }}
+                    </el-button>
+                  </template>
+                </el-select>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </el-dialog>
+
+    <!-- 角色本版外观编辑弹窗 -->
+    <el-dialog
+      v-model="appearanceDialogVisible"
+      :title="
+        editingAppearanceChar
+          ? `${t('visualSettings.appearanceDialogTitle')} · ${editingAppearanceChar.name}`
+          : t('visualSettings.appearanceDialogTitle')
+      "
+      width="min(560px, 94vw)"
+      :close-on-click-modal="!savingAppearance"
+      :close-on-press-escape="!savingAppearance"
+      :show-close="!savingAppearance"
+      append-to-body
+    >
+      <el-form label-position="top" @submit.prevent="submitAppearance">
+        <el-form-item :label="t('workbench.appearanceHint')">
+          <el-input
+            v-model="appearanceFormText"
+            type="textarea"
+            :rows="5"
+            maxlength="4000"
+            show-word-limit
+          />
+        </el-form-item>
+        <button type="submit" class="dialog-hidden-submit" tabindex="-1" aria-hidden="true" />
+      </el-form>
+      <template #footer>
+        <el-button :disabled="savingAppearance" @click="appearanceDialogVisible = false">
+          {{ t('projects.cancel') }}
+        </el-button>
+        <el-button
+          type="primary"
+          :loading="savingAppearance"
+          :disabled="!appearanceFormText.trim()"
+          @click="submitAppearance"
+        >
+          {{ t('workbench.saveAppearance') }}
+        </el-button>
+      </template>
+    </el-dialog>
+
     <!-- 服装创建/复制弹窗 -->
     <el-dialog
       v-model="outfitDialogVisible"
-      :title="outfitApplyTarget ? t('visualSettings.newAndBindOutfit') : t('visualSettings.addOutfit')"
+      :title="
+        outfitApplyTarget ? t('visualSettings.newAndBindOutfit') : t('visualSettings.addOutfit')
+      "
       width="min(600px, 94vw)"
       :close-on-click-modal="!savingModal"
       :close-on-press-escape="!savingModal"
@@ -2059,7 +2179,11 @@ watch(
     <!-- 固定物品编辑弹窗 -->
     <el-dialog
       v-model="propDialogVisible"
-      :title="editingPropId === null ? t('visualSettings.props.addButton') : t('visualSettings.props.editTitle')"
+      :title="
+        editingPropId === null
+          ? t('visualSettings.props.addButton')
+          : t('visualSettings.props.editTitle')
+      "
       width="min(560px, 94vw)"
       :close-on-click-modal="!savingModal"
       :close-on-press-escape="!savingModal"
@@ -2122,47 +2246,6 @@ watch(
   max-width: 100%;
 }
 
-.visual-page__summary {
-  color: var(--c-ink-secondary);
-  font-size: 12px;
-}
-
-.visual-subnav {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px 12px;
-  margin-bottom: 12px;
-  min-width: 0;
-}
-
-.visual-subnav__btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--c-ink-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.visual-subnav__btn:hover {
-  background: var(--c-surface-subtle);
-  color: var(--c-ink-primary);
-}
-
-.visual-subnav__btn.is-active {
-  border-color: var(--c-accent-border);
-  background: var(--c-accent-soft);
-  color: var(--c-accent-text);
-  font-weight: 600;
-}
-
 .visual-sections {
   display: flex;
   flex-direction: column;
@@ -2177,6 +2260,38 @@ watch(
   min-width: 0;
   padding: 14px 16px;
   scroll-margin-top: calc(var(--topbar-height) + 72px);
+}
+
+.draft-inline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--c-job-suspended-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-job-suspended-bg);
+}
+
+.draft-inline-bar__text {
+  color: var(--c-job-suspended-fg);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.binding-btn-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.binding-btn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c-job-suspended-fg);
+  flex-shrink: 0;
 }
 
 .visual-card__header {
@@ -2241,15 +2356,40 @@ watch(
 .entity-item__head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 10px;
   min-width: 0;
 }
 
 .entity-item__head strong {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.entity-item__title-btn {
+  min-width: 0;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.entity-item__title-btn:hover {
+  color: var(--c-accent-text);
+  background: var(--c-accent-soft);
+}
+
+.entity-item__head > .el-tag,
+.visual-type-select {
+  margin-left: auto;
 }
 
 .visual-type-select {
@@ -2261,9 +2401,15 @@ watch(
   margin: 0;
   color: var(--c-ink-secondary);
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.entity-item__edit-appearance {
+  margin-left: 6px;
+  padding: 0 2px;
+  vertical-align: baseline;
 }
 
 .outfit-chips {
@@ -2273,12 +2419,12 @@ watch(
   min-width: 0;
 }
 
+/* 造型行用 2 列网格固定右侧操作区不换行，避免相邻角色卡按钮参差错位。 */
 .outfit-chip {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: nowrap;
-  gap: 8px;
+  gap: 6px 8px;
   min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--c-border);
@@ -2291,6 +2437,11 @@ watch(
   border-style: dashed;
   border-color: var(--c-border-strong);
   background: var(--c-surface-subtle);
+}
+
+.outfit-chip.is-draft {
+  border-color: var(--c-job-suspended-border);
+  background: var(--c-surface);
 }
 
 .outfit-chip__trigger {
@@ -2330,12 +2481,29 @@ watch(
 .outfit-chip__actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: nowrap;
   flex-shrink: 0;
-  gap: 4px;
+  gap: 2px;
+}
+
+.outfit-chip__actions :deep(.el-button) {
+  min-height: 26px;
+  padding: 4px 6px;
+  white-space: nowrap;
 }
 
 .outfit-chip__actions :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+@media (max-width: 767.98px) {
+  .outfit-chip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .outfit-chip__actions {
+    flex-wrap: wrap;
+  }
 }
 
 .entity-item__actions {
@@ -2351,15 +2519,54 @@ watch(
   margin-left: 0;
 }
 
+.bindings-modal__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.bindings-modal__help {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .binding-filter-input {
-  width: 180px;
+  width: 240px;
   max-width: 100%;
+}
+
+.binding-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(62dvh, 520px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.binding-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.binding-group__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--c-ink-primary);
 }
 
 .binding-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -2370,7 +2577,7 @@ watch(
   flex-wrap: wrap;
   gap: 10px;
   min-width: 0;
-  padding: 10px 12px;
+  padding: 8px 12px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
   background: var(--c-surface-subtle);
@@ -2386,15 +2593,13 @@ watch(
 }
 
 .binding-outfit-select {
-  width: 220px;
+  width: 230px;
   max-width: 100%;
 }
 
-.binding-row__sec {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--c-accent-text);
+.binding-select-footer-btn {
+  width: 100%;
+  justify-content: flex-start;
 }
 
 .binding-row__clothing {

@@ -28,6 +28,7 @@ from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository
 from backend.models.comic import (
     ComicImage,
+    ComicPage,
     ConsistencyEvaluationConfig,
     ConsistencyEvaluationTask,
     ConsistencyEvaluationTrack,
@@ -36,6 +37,7 @@ from backend.models.comic import (
     StoredObject,
 )
 from backend.models.enums import (
+    ComicPageStatus,
     ConsistencyEvaluationStatus,
     ConsistencyTrackStatus,
     GenerationRunStatus,
@@ -121,10 +123,15 @@ class ConsistencyEvaluationService:
         batch_task_id: int,
         *,
         include_runtime: bool = True,
+        whole_book: bool = False,
+        include_previews: bool = False,
     ) -> dict[str, Any]:
         errors: list[dict[str, Any]] = []
         warnings: list[dict[str, Any]] = []
-        manifest = self._build_manifest(batch_task_id, errors=errors, warnings=warnings)
+        manifest = self._build_manifest(
+            batch_task_id, errors=errors, warnings=warnings,
+            whole_book=whole_book, include_previews=include_previews,
+        )
         runtime = self.runtime_probe().to_dict() if include_runtime else None
         if include_runtime and runtime and not runtime["ready"]:
             errors.append(
@@ -149,11 +156,19 @@ class ConsistencyEvaluationService:
             "reference_baseline": (
                 manifest.get("reference_baseline") if manifest else None
             ),
+            "book_pages": [
+                {key: row[key] for key in ("page_id", "page_no", "image_id", "batch_task_id", "temporary")}
+                for row in manifest["tracks"][0]["images"]
+            ] if whole_book and manifest else [],
             "manifest": manifest,
         }
 
-    def create_task(self, batch_task_id: int) -> ConsistencyEvaluationTask:
-        readiness = self.batch_readiness(batch_task_id)
+    def create_task(
+        self, batch_task_id: int, *, whole_book: bool = False, include_previews: bool = False,
+    ) -> ConsistencyEvaluationTask:
+        readiness = self.batch_readiness(
+            batch_task_id, whole_book=whole_book, include_previews=include_previews,
+        )
         if not readiness["ready"]:
             first = readiness["errors"][0]
             raise AppError(
@@ -192,10 +207,18 @@ class ConsistencyEvaluationService:
     def submit_task(
         self,
         batch_task_id: int,
+        *,
+        whole_book: bool = False,
+        include_previews: bool = False,
+        expected_source_hash: str | None = None,
     ) -> tuple[ConsistencyEvaluationTask, BackgroundJob | None, bool]:
         """单事务校验、创建/重置评测任务并提交后台 Job；已有活跃任务返回 409，已成功快照幂等返回。"""
 
-        readiness = self.batch_readiness(batch_task_id)
+        readiness = self.batch_readiness(
+            batch_task_id, whole_book=whole_book, include_previews=include_previews,
+        )
+        if whole_book and (not expected_source_hash or expected_source_hash != readiness["source_hash"]):
+            raise AppError("consistency.result_stale", status_code=409)
         if not readiness["ready"]:
             first = readiness["errors"][0]
             raise AppError(
@@ -548,7 +571,12 @@ class ConsistencyEvaluationService:
                 status_code=409,
                 debug_message=f"Consistency track has not been evaluated: {track_id}",
             )
-        current = self.batch_readiness(track.task.batch_task_id, include_runtime=False)
+        manifest = track.task.manifest
+        current = self.batch_readiness(
+            track.task.batch_task_id, include_runtime=False,
+            whole_book=manifest["whole_book"],
+            include_previews=manifest["include_previews"],
+        )
         if not current["ready"] or current["source_hash"] != track.task.source_hash:
             raise AppError(
                 code="consistency.result_stale",
@@ -557,12 +585,59 @@ class ConsistencyEvaluationService:
             )
         return self.repository.adopt_track(track_id)
 
+    def _book_tracks(
+        self, script_id: int, pages: list[ComicPage], *, include_previews: bool,
+        errors: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """沿用批次作为历史入口，从本剧本各批次逐页取图。预览补位不得改写终稿。"""
+        runs = self.repository.book_run_batches(script_id)
+        images: list[dict[str, Any]] = []
+        missing: list[int] = []
+        for page in pages:
+            final_id = (
+                page.selected_image_id if page.status == ComicPageStatus.IMAGE_SELECTED else None
+            )
+            candidates = [
+                image for image in page.images
+                if (image.generation_run_id, page.id) in runs
+            ]
+            chosen = next((item for item in candidates if item.id == final_id), None)
+            if final_id is None and include_previews:
+                chosen = max(candidates, key=lambda item: (item.created_at, item.id), default=None)
+            if chosen is None or chosen.generation_run_id is None:
+                missing.append(page.page_no)
+                continue
+            verified = self._validate_stored_image(
+                chosen.stored_object, expected_sha=chosen.sha256,
+                issue_prefix="generated", identifier=chosen.id, errors=errors,
+            )
+            if verified is None:
+                missing.append(page.page_no)
+                continue
+            object_key, actual_sha = verified
+            images.append({
+                "page_id": page.id,
+                "page_no": page.page_no,
+                "image_id": chosen.id,
+                "generation_run_id": chosen.generation_run_id,
+                "batch_task_id": runs[(chosen.generation_run_id, page.id)],
+                "temporary": final_id is None,
+                "object_id": chosen.object_id,
+                "object_key": object_key,
+                "sha256": actual_sha,
+            })
+        if missing or not images:
+            return [], [{"candidate_index": 1, "missing_pages": missing}]
+        return [{"candidate_index": 1, "images": images}], []
+
     def _build_manifest(
         self,
         batch_task_id: int,
         *,
         errors: list[dict[str, Any]],
         warnings: list[dict[str, Any]],
+        whole_book: bool = False,
+        include_previews: bool = False,
     ) -> dict[str, Any] | None:
         batch = self.comic_repository.get_generation_batch(batch_task_id)
         if batch is None:
@@ -580,7 +655,7 @@ class ConsistencyEvaluationService:
                 )
             )
             return None
-        if batch.status != GenerationTaskStatus.SUCCEEDED:
+        if not whole_book and batch.status != GenerationTaskStatus.SUCCEEDED:
             errors.append(
                 self._issue(
                     "consistency.batch_not_complete",
@@ -606,53 +681,58 @@ class ConsistencyEvaluationService:
                     missing_pages=sorted(expected_page_nos - actual_page_nos),
                 )
             )
-        runs = [
-            run
-            for run in self.generation_repository.list_batch_runs(batch.id)
-            if run.status == GenerationRunStatus.SUCCEEDED
-        ]
-        latest_runs: dict[tuple[int, int], GenerationRun] = {}
-        for run in runs:
-            latest_runs[(run.candidate_index, run.page_id)] = run
-        tracks: list[dict[str, Any]] = []
-        incomplete_tracks: list[dict[str, Any]] = []
-        for candidate_index in range(1, batch.candidate_count + 1):
-            images: list[dict[str, Any]] = []
-            missing_pages: list[int] = []
-            for page in pages:
-                run = latest_runs.get((candidate_index, page.id))
-                image = self._primary_image(run) if run else None
-                if image is None:
-                    missing_pages.append(page.page_no)
-                    continue
-                verified = self._validate_stored_image(
-                    image.stored_object,
-                    expected_sha=image.sha256,
-                    issue_prefix="generated",
-                    identifier=image.id,
-                    errors=errors,
-                )
-                if verified is None:
-                    missing_pages.append(page.page_no)
-                    continue
-                object_key, actual_sha = verified
-                images.append(
-                    {
-                        "page_id": page.id,
-                        "page_no": page.page_no,
-                        "image_id": image.id,
-                        "generation_run_id": run.id,
-                        "object_id": image.object_id,
-                        "object_key": object_key,
-                        "sha256": actual_sha,
-                    }
-                )
-            if missing_pages:
-                incomplete_tracks.append(
-                    {"candidate_index": candidate_index, "missing_pages": missing_pages}
-                )
-            else:
-                tracks.append({"candidate_index": candidate_index, "images": images})
+        if whole_book:
+            tracks, incomplete_tracks = self._book_tracks(
+                script.id, pages, include_previews=include_previews, errors=errors,
+            )
+        else:
+            runs = [
+                run
+                for run in self.generation_repository.list_batch_runs(batch.id)
+                if run.status == GenerationRunStatus.SUCCEEDED
+            ]
+            latest_runs: dict[tuple[int, int], GenerationRun] = {}
+            for run in runs:
+                latest_runs[(run.candidate_index, run.page_id)] = run
+            tracks: list[dict[str, Any]] = []
+            incomplete_tracks: list[dict[str, Any]] = []
+            for candidate_index in range(1, batch.candidate_count + 1):
+                images: list[dict[str, Any]] = []
+                missing_pages: list[int] = []
+                for page in pages:
+                    run = latest_runs.get((candidate_index, page.id))
+                    image = self._primary_image(run) if run else None
+                    if image is None:
+                        missing_pages.append(page.page_no)
+                        continue
+                    verified = self._validate_stored_image(
+                        image.stored_object,
+                        expected_sha=image.sha256,
+                        issue_prefix="generated",
+                        identifier=image.id,
+                        errors=errors,
+                    )
+                    if verified is None:
+                        missing_pages.append(page.page_no)
+                        continue
+                    object_key, actual_sha = verified
+                    images.append(
+                        {
+                            "page_id": page.id,
+                            "page_no": page.page_no,
+                            "image_id": image.id,
+                            "generation_run_id": run.id,
+                            "object_id": image.object_id,
+                            "object_key": object_key,
+                            "sha256": actual_sha,
+                        }
+                    )
+                if missing_pages:
+                    incomplete_tracks.append(
+                        {"candidate_index": candidate_index, "missing_pages": missing_pages}
+                    )
+                else:
+                    tracks.append({"candidate_index": candidate_index, "images": images})
         if not tracks:
             errors.append(
                 self._issue(
@@ -817,11 +897,23 @@ class ConsistencyEvaluationService:
         }
         return {
             "schema_version": 3,
+            "whole_book": whole_book,
+            "include_previews": whole_book and include_previews,
             "metric_version": METRIC_VERSION,
             "project_id": project_id,
             "script_id": script_id,
             "batch_task_id": resolved_batch_id,
             "thresholds": thresholds,
+            # 即使又换回同一张图，也应保留评测期间发生的人工修改。
+            "selection_snapshot": {
+                str(page.id): {
+                    "selected_image_id": page.selected_image_id,
+                    "status": page.status.value,
+                    "updated_at": page.updated_at.isoformat(),
+                    "selection_revision": page.selection_revision,
+                }
+                for page in pages
+            },
             "pages": page_payloads,
             "characters": characters,
             "reference_baseline": reference_baseline,

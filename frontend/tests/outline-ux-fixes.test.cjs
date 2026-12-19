@@ -608,6 +608,7 @@ test('OutlineWorkspaceView 支持移动端 tablist 键盘切换聚焦、删除/�
     '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/outline/CharacterExtractionDiffDrawer.vue': {},
     '@/components/outline/ConversationPanel.vue': {},
+    '@/components/outline/AuthorRecords.vue': {},
     '@/components/outline/OutlinePanel.vue': {},
     '@/components/outline/ProjectCharacterDialog.vue': {},
     '@/components/outline/outlineUi': outlineUi,

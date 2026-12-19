@@ -608,3 +608,17 @@ msgstr ""
 msgid "visual.prop_in_use"
 msgstr "This prop is referenced by reference assets or generation tasks and cannot be deleted; archive it instead."
 
+msgid "image_generation.scope_changed"
+msgstr "Page order, prompts or images changed. Refresh and review the selected pages."
+
+msgid "script.plan_history_protected"
+msgstr "Pages with prompts, generation tasks or images cannot be removed or replaced. Keep these pages or create a separate script."
+
+msgid "script.review_pages_changed"
+msgstr "Pages or planning have changed. Refresh and select pages again."
+
+msgid "drawing.scope"
+msgstr "The resource does not belong to this drawing version. Select the version again."
+
+msgid "drawing.conflict"
+msgstr "The drawing version, name or note changed. Refresh before trying again."

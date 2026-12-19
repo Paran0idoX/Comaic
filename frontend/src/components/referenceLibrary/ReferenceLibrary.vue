@@ -4,10 +4,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowRight,
   Check,
-  Edit,
+  CopyDocument,
+  Delete,
   MagicStick,
   Picture,
-  Plus,
   Refresh,
   Upload,
   WarningFilled,
@@ -15,6 +15,11 @@ import {
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
+import {
+  listReusableReferences,
+  reuseReferences,
+  type ReusableReferenceCandidate,
+} from '@/api/drawings'
 import { apiErrorMessage } from '@/api/errors'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
 import {
@@ -41,25 +46,17 @@ import {
   type ReferenceTask,
 } from '@/api/references'
 import {
-  createProjectProp,
-  createProjectScene,
   setVisualAssetStatus,
-  updateProjectProp,
-  updateProjectScene,
   uploadVisualAsset,
   type OutfitVariant,
   type ProjectProp,
   type ProjectScene,
   type VisualAsset,
 } from '@/api/visualSettings'
-import JobProgressBar from '@/components/jobs/JobProgressBar.vue'
-import JobStatusBadge from '@/components/jobs/JobStatusBadge.vue'
+import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
 import InfoTip from '@/components/workspace/InfoTip.vue'
 import OutputLanguageSelect from '@/components/workspace/OutputLanguageSelect.vue'
-import ProjectSceneDialog, {
-  type ProjectSceneFormPayload,
-} from '@/components/visualSettings/ProjectSceneDialog.vue'
 import {
   createFocusThrottle,
   FOCUS_REFRESH_COOLDOWN_MS,
@@ -71,6 +68,7 @@ import {
   createReferenceGenerationRunState,
   reduceReferenceGenerationEvent,
 } from '@/runs/referenceGeneration'
+import { useDrawingScopeStore } from '@/stores/drawingScope'
 import { useJobsStore } from '@/stores/jobs'
 import { toolSupportsNegativePrompt } from '@/utils/comfyWorkflowParser'
 import {
@@ -119,16 +117,24 @@ const emit = defineEmits<{
 }>()
 
 const { locale, t } = useI18n()
-const isZhLocale = computed(() => String(locale?.value ?? 'zh').toLowerCase().startsWith('zh'))
+const isZhLocale = computed(() =>
+  String(locale?.value ?? 'zh')
+    .toLowerCase()
+    .startsWith('zh'),
+)
 const listSeparator = computed(() => (isZhLocale.value ? '、' : ', '))
 const colonSeparator = computed(() => (isZhLocale.value ? '：' : ': '))
 
 const route = useRoute()
 const router = useRouter()
 const jobsStore = useJobsStore()
+const drawingScope = useDrawingScopeStore()
 
 const catalog = ref<ReferenceCategoryDefinition[]>([])
 const categories = computed(() => catalog.value.map((item) => item.entity_type))
+const directoryCategories = computed<ReferenceCategory[]>(() =>
+  categories.value.length > 0 ? categories.value : ['character', 'scene', 'prop'],
+)
 const catalogFailed = ref(false)
 const tasks = ref<ReferenceTask[]>([])
 const category = ref<ReferenceCategory>('character')
@@ -137,7 +143,7 @@ const statusFilter = ref<'all' | 'draft' | 'approved'>('all')
 const loading = ref(false)
 const busyIds = ref<string[]>([])
 const selectedTaskId = ref<number | null>(null)
-const selectedSceneScope = ref(0)
+const batchTaskFilter = ref<number | null>(null)
 const selectedOutfitScope = ref(-1)
 const quickDialog = ref(false)
 const quickSelectedImageKey = ref<string | null>(null)
@@ -145,6 +151,17 @@ const quickConfirming = ref(false)
 const quickReachedEnd = ref(false)
 const approvedAssets = ref<Record<number, VisualAsset>>({})
 const downstreamStaleNotice = ref(false)
+
+// 从其他画风版本复制参考图弹窗
+const reuseDialogVisible = ref(false)
+const reuseSourceId = ref<number | null>(null)
+const reuseCandidates = ref<ReusableReferenceCandidate[]>([])
+const reuseSelectedIds = ref<number[]>([])
+const reuseLoading = ref(false)
+const reuseSubmitting = ref(false)
+const otherDrawingVersions = computed(() =>
+  drawingScope.versions.filter((item) => item.id !== drawingScope.current?.id),
+)
 
 let quickSession = 0
 let libraryDisposed = false
@@ -164,10 +181,6 @@ const batchContext = ref<{
   negativePresets: ImageSpecPreset[]
   taskUpdates: ReferenceTask[]
 } | null>(null)
-const subjectDialog = ref(false)
-const sceneDialogVisible = ref(false)
-const editingScene = ref<ProjectScene | null>(null)
-const subjectInitialSnapshot = ref('')
 const advancedGeneratePanels = ref<string[]>([])
 const saving = ref(false)
 const promptLoading = ref(false)
@@ -178,15 +191,12 @@ const editorAssets = ref<VisualAsset[]>([])
 const editorOutfits = ref<OutfitVariant[]>([])
 const editorTools = ref<ImageGenerationTool[]>([])
 const editorCurrentOutfitIds = ref<number[]>([])
-const editorSceneScopeOptions = ref<Array<{ id: number; label: string; status: string }>>([])
 const fileInputKey = ref(0)
 const uploadFileInputId = 'reference-upload-file-input'
 const selectedFiles = ref<File[]>([])
 const promptBaseline = ref('')
-const previewReady = ref(false)
 const negativePresets = ref<ImageSpecPreset[]>([])
 const negativePromptEdited = ref(false)
-const editedSubjectId = ref<number | null>(null)
 const inputContextScriptId = ref<number | null>(null)
 let loadSequence = 0
 let promptSequence = 0
@@ -195,23 +205,9 @@ const knownTasks = new Map<number, ReferenceTask>()
 const taskRefreshSequences = new Map<number, number>()
 const focusRefreshThrottle = createFocusThrottle(FOCUS_REFRESH_COOLDOWN_MS)
 
-const subjectForm = reactive({
-  entity_type: 'prop' as 'scene' | 'prop',
-  name: '',
-  description: '',
-})
-const snapshotSubjectForm = () =>
-  JSON.stringify({
-    name: subjectForm.name,
-    description: subjectForm.description,
-  })
-const subjectDialogDirty = computed(
-  () => subjectDialog.value && snapshotSubjectForm() !== subjectInitialSnapshot.value,
-)
 const uploadForm = reactive({
   role: 'identity_face' as ReferenceRole,
   outfit_variant_id: null as number | null,
-  scene_scope: 0,
 })
 const generateForm = reactive({
   tool_preset_id: null as number | null,
@@ -220,7 +216,6 @@ const generateForm = reactive({
   output_language: null as AIOutputLanguageOverride,
   outfit_variant_id: null as number | null,
   canvas_asset_id: null as number | null,
-  scene_scope: 0,
   sizes: {} as Partial<Record<ReferenceRole, ReferenceSize>>,
   source_mode: 'auto' as 'auto' | 'none' | 'manual',
   source_asset_ids: [] as number[],
@@ -228,6 +223,18 @@ const generateForm = reactive({
   negative_prompt_preset_id: null as number | null,
   negative_prompt: '',
 })
+
+// Element Plus 未提供活动名称时会以序号选中；用途标签的名称是字符串，必须显式对齐。
+const activePromptRole = ref<ReferenceRole>()
+watch(
+  () => [...generateForm.roles],
+  (roles) => {
+    if (!activePromptRole.value || !roles.includes(activePromptRole.value)) {
+      activePromptRole.value = roles[0]
+    }
+  },
+  { immediate: true },
+)
 
 const owners = computed<ReferenceOwner[]>(() => {
   if (category.value === 'character') {
@@ -266,26 +273,21 @@ const owners = computed<ReferenceOwner[]>(() => {
       description: prop.description,
     }))
 })
+const categoryCounts = computed<Record<ReferenceCategory, number>>(() => ({
+  character: props.characters.length,
+  scene: props.scenes.filter((scene) => scene.status !== 'archived').length,
+  prop: props.propsList.filter((prop) => prop.status !== 'archived').length,
+}))
+
 const selectedOwner = computed(
   () => owners.value.find((owner) => owner.key === selectedOwnerKey.value) ?? null,
-)
-const sceneScopeOptions = computed<Array<{ id: number; status: string; label: string }>>(() => [])
-const sceneScopeAvailable = computed(
-  () =>
-    selectedSceneScope.value === 0 ||
-    sceneScopeOptions.value.some((option) => option.id === selectedSceneScope.value),
-)
-const sceneScopeEditable = computed(
-  () =>
-    sceneScopeAvailable.value &&
-    !sceneScopeOptions.value.some(
-      (option) => option.id === selectedSceneScope.value && option.status === 'archived',
-    ),
 )
 
 // 确认接口返回的素材立即用于展示，父页面刷新完成后再交回其素材列表。
 const availableAssets = computed(() => [
-  ...new Map([...props.assets, ...Object.values(approvedAssets.value)].map((asset) => [asset.id, asset])).values(),
+  ...new Map(
+    [...props.assets, ...Object.values(approvedAssets.value)].map((asset) => [asset.id, asset]),
+  ).values(),
 ])
 const currentAssets = computed(() =>
   selectedOwner.value && props.projectId !== null
@@ -302,6 +304,7 @@ const matchesOutfitScope = (role: string, outfitId: number | null | undefined) =
 const filteredAssets = computed(() =>
   currentAssets.value.filter(
     (asset) =>
+      asset.status !== 'archived' &&
       matchesOutfitScope(asset.role, asset.outfit_variant_id) &&
       (statusFilter.value === 'all' || asset.status === statusFilter.value),
   ),
@@ -311,7 +314,10 @@ const currentTasks = computed(() =>
   selectedOwner.value
     ? tasks.value
         .filter((task) => {
-          if (task.project_id !== props.projectId || task.entity_type !== selectedOwner.value!.category) {
+          if (
+            task.project_id !== props.projectId ||
+            task.entity_type !== selectedOwner.value!.category
+          ) {
             return false
           }
           if (selectedOwner.value!.category === 'character') {
@@ -347,8 +353,7 @@ const roleOptions = computed(() => categoryRoles(editorOwner.value?.category ?? 
 const outfitOptions = computed(() =>
   editorOutfits.value.filter(
     (outfit) =>
-      outfit.character_id === editorOwner.value?.characterId &&
-      outfit.status !== 'archived',
+      outfit.character_id === editorOwner.value?.characterId && outfit.status !== 'archived',
   ),
 )
 const ambiguousOutfits = computed(() => editorCurrentOutfitIds.value.length > 1)
@@ -371,7 +376,9 @@ const supportsSize = (tool: ImageGenerationTool) =>
   ['render.width', 'render.height'].every((source) =>
     tool.bindings?.bindings?.some((binding) => binding.source === source),
   )
-const toolSupportsSize = computed(() => Boolean(selectedTool.value && supportsSize(selectedTool.value)))
+const toolSupportsSize = computed(() =>
+  Boolean(selectedTool.value && supportsSize(selectedTool.value)),
+)
 const sizesValid = computed(() =>
   generateForm.roles.every((role) => {
     const size = generateForm.sizes[role]
@@ -445,11 +452,14 @@ const effectiveSourceIds = computed(() =>
       : autoSources.value.map((asset) => asset.id),
 )
 const selectedSourcesAvailable = computed(() =>
-  [...effectiveSourceIds.value, ...(effectiveCanvasId.value ? [effectiveCanvasId.value] : [])].every(
-    (id) => sourceOptions.value.some((asset) => asset.id === id),
-  ),
+  [
+    ...effectiveSourceIds.value,
+    ...(effectiveCanvasId.value ? [effectiveCanvasId.value] : []),
+  ].every((id) => sourceOptions.value.some((asset) => asset.id === id)),
 )
-const editorAssetById = computed(() => new Map(editorAssets.value.map((asset) => [asset.id, asset])))
+const editorAssetById = computed(
+  () => new Map(editorAssets.value.map((asset) => [asset.id, asset])),
+)
 const sourcePreview = (id: number) => {
   const asset = editorAssetById.value.get(id)
   return asset ? assetImageUrl(asset) : null
@@ -478,7 +488,6 @@ const promptsReady = computed(
 )
 const canSubmit = computed(
   () =>
-    previewReady.value &&
     editorOwner.value !== null &&
     generateForm.tool_preset_id !== null &&
     promptsReady.value &&
@@ -494,11 +503,6 @@ const canCreate = computed(
     selectedSourcesAvailable.value &&
     (!requiresCanvas.value || generateForm.canvas_asset_id != null) &&
     withinCapacity.value &&
-    (editorOwner.value?.category !== 'scene' ||
-      generateForm.scene_scope === 0 ||
-      editorSceneScopeOptions.value.some(
-        (option) => option.id === generateForm.scene_scope && option.status !== 'archived',
-      )) &&
     (!ambiguousOutfits.value ||
       generateForm.roles.every((role) => role === 'identity_face') ||
       generateForm.outfit_variant_id != null),
@@ -540,7 +544,8 @@ const settingsNegativePresetsLocation = computed<RouteLocationRaw>(() => ({
   hash: '#negative-presets',
 }))
 
-const isRolePromptReady = (role: ReferenceRole) => Boolean((generateForm.prompts[role] || '').trim())
+const isRolePromptReady = (role: ReferenceRole) =>
+  Boolean((generateForm.prompts[role] || '').trim())
 
 const hasUnsavedGenerateEdits = computed(() => {
   if (!generateDialog.value) return false
@@ -562,25 +567,13 @@ const hasAdvancedGenerateIssue = computed(
 )
 
 const editorUnsavedGuard = useUnsavedGuard({
-  isDirty: () => subjectDialogDirty.value || hasUnsavedGenerateEdits.value,
+  isDirty: () => hasUnsavedGenerateEdits.value,
 })
 
 const confirmDiscardEdit = async (dirty: boolean, busy: boolean): Promise<boolean> => {
   if (busy) return false
   if (!dirty) return true
   return editorUnsavedGuard.confirmDiscard()
-}
-
-const handleSubjectDialogBeforeClose = async (done: () => void) => {
-  if (await confirmDiscardEdit(subjectDialogDirty.value, saving.value)) {
-    done()
-  }
-}
-
-const requestCloseSubjectDialog = async () => {
-  if (await confirmDiscardEdit(subjectDialogDirty.value, saving.value)) {
-    subjectDialog.value = false
-  }
 }
 
 const handleGenerateDialogBeforeClose = async (done: () => void) => {
@@ -617,8 +610,7 @@ const loadNegativePresets = async () => {
 const syncGenerateNegativePromptFromPreset = (force = false) => {
   if (!force && negativePromptEdited.value) return
   const preset =
-    negativePresets.value.find((item) => item.id === generateForm.negative_prompt_preset_id) ??
-    null
+    negativePresets.value.find((item) => item.id === generateForm.negative_prompt_preset_id) ?? null
   generateForm.negative_prompt = renderNegativePresetForPromptType(
     preset,
     selectedTool.value?.prompt_type,
@@ -650,6 +642,225 @@ const approvedCountByOwnerKey = computed(() => {
 
 const approvedCount = (owner: ReferenceOwner) =>
   props.projectId === null ? 0 : (approvedCountByOwnerKey.value.get(owner.key) ?? 0)
+
+/** 左侧目录展示每个对象的视角槽位覆盖进度（例如人物 2/4、场景 1/1）与缩略封面。 */
+const ownerDirectoryMeta = computed(() => {
+  const result = new Map<
+    string,
+    { covered: number; total: number; coverUrl: string | null; ready: boolean }
+  >()
+  if (props.projectId === null) return result
+  const rolesFor = (cat: ReferenceCategory) => {
+    const roles = categoryRoles(cat)
+    return roles.length > 0 ? roles : cat === 'character' ? ['identity_face', 'identity_front', 'identity_side', 'identity_back'] : ['scene_establishing']
+  }
+  const assetsByOwner = new Map<string, VisualAsset[]>()
+  for (const asset of availableAssets.value) {
+    if (asset.project_id !== props.projectId || asset.status !== 'approved') continue
+    const key =
+      asset.entity_type === 'character' && asset.character_id !== null
+        ? `character:${asset.character_id}`
+        : asset.entity_type === 'scene' && asset.scene_id !== null
+          ? `scene:${asset.scene_id}`
+          : asset.entity_type === 'prop' && asset.prop_id !== null
+            ? `prop:${asset.prop_id}`
+            : null
+    if (!key) continue
+    const list = assetsByOwner.get(key)
+    if (list) list.push(asset)
+    else assetsByOwner.set(key, [asset])
+  }
+  for (const owner of owners.value) {
+    const targetRoles = rolesFor(owner.category)
+    const list = assetsByOwner.get(owner.key) ?? []
+    const coveredSet = new Set(list.map((asset) => asset.role).filter((r) => targetRoles.includes(r as ReferenceRole)))
+    const preferredCover =
+      (owner.category === 'character'
+        ? list.find((asset) => asset.role === 'identity_face' && Boolean(assetImageUrl(asset)))
+        : null) ?? list.find((asset) => Boolean(assetImageUrl(asset)))
+    result.set(owner.key, {
+      covered: coveredSet.size,
+      total: targetRoles.length,
+      coverUrl: preferredCover ? assetImageUrl(preferredCover) : null,
+      ready: coveredSet.size >= targetRoles.length,
+    })
+  }
+  return result
+})
+
+const formatTaskOptionLabel = (task: ReferenceTask): string => {
+  const time = formatLocalDateTime(task.updated_at, locale?.value ?? 'zh')
+  const statusText = t(`visualSettings.references.status.${task.status}`)
+  const imageTotal = task.candidates.reduce(
+    (sum, candidate) =>
+      sum +
+      Object.values(candidate.roles).reduce((acc, run) => acc + (run?.images?.length ?? 0), 0),
+    0,
+  )
+  return imageTotal > 0
+    ? `${time} · ${task.tool_name} · ${statusText} (${imageTotal})`
+    : `${time} · ${task.tool_name} · ${statusText}`
+}
+
+const activeOrFailedTask = computed<ReferenceTask | null>(() => {
+  const picked = batchTaskFilter.value
+    ? scopedTasks.value.find((task) => task.id === batchTaskFilter.value) ?? null
+    : null
+  if (picked && ['pending', 'running', 'failed', 'suspended'].includes(picked.status)) {
+    return picked
+  }
+  return (
+    scopedTasks.value.find((task) =>
+      ['pending', 'running', 'failed', 'suspended'].includes(task.status),
+    ) ?? null
+  )
+})
+
+type UnifiedPoolItem =
+  | {
+      key: string
+      kind: 'asset'
+      asset: VisualAsset
+      imageUrl: string | null
+      alt: string
+      title: string
+      applicability: string | null
+      status: 'draft' | 'approved'
+    }
+  | {
+      key: string
+      kind: 'candidate'
+      image: ReferenceImage
+      task: ReferenceTask
+      role: ReferenceRole
+      imageUrl: string
+      alt: string
+      title: string
+      applicability: string | null
+      status: 'draft'
+    }
+
+const unifiedPoolItems = computed<UnifiedPoolItem[]>(() => {
+  const items: UnifiedPoolItem[] = []
+  const ownerName =
+    selectedOwner.value?.name || t(`referenceLibrary.categories.${category.value}`)
+  const currentAssetIdSet = new Set(currentAssets.value.map((asset) => asset.id))
+  const tasksToScan = batchTaskFilter.value
+    ? scopedTasks.value.filter((task) => task.id === batchTaskFilter.value)
+    : scopedTasks.value
+  const promotedAssetIdsInFilter = new Set<number>()
+
+  for (const task of tasksToScan) {
+    const roles = taskRoles(task).filter((role) => matchesOutfitScope(role, task.outfit_variant_id))
+    for (const candidate of task.candidates) {
+      for (const role of roles) {
+        const run = candidate.roles[role]
+        for (const image of run?.images || []) {
+          if (image.promoted_asset_id) {
+            promotedAssetIdsInFilter.add(image.promoted_asset_id)
+            if (currentAssetIdSet.has(image.promoted_asset_id)) continue
+          }
+          if (referenceImageStatus(image) !== 'draft') continue
+          if (statusFilter.value === 'approved') continue
+          items.push({
+            key: `candidate-${image.id}`,
+            kind: 'candidate',
+            image,
+            task,
+            role,
+            imageUrl: image.object_url,
+            alt: `${ownerName} · ${roleLabel(role)}`,
+            title: t('referenceLibrary.quick.candidate', {
+              index: candidate.candidate_index,
+              role: roleLabel(role),
+            }),
+            applicability:
+              category.value === 'character' && role !== 'identity_face'
+                ? task.outfit_variant_id
+                  ? outfitName(task.outfit_variant_id)
+                  : t('referenceLibrary.anyOutfit')
+                : null,
+            status: 'draft',
+          })
+        }
+      }
+    }
+  }
+
+  for (const asset of filteredAssets.value) {
+    if (batchTaskFilter.value !== null && !promotedAssetIdsInFilter.has(asset.id)) {
+      continue
+    }
+    items.push({
+      key: `asset-${asset.id}`,
+      kind: 'asset',
+      asset,
+      imageUrl: assetImageUrl(asset),
+      alt: assetLabel(asset),
+      title: `${roleLabel(asset.role)} · v${asset.version}`,
+      applicability:
+        category.value === 'character' && asset.role !== 'identity_face'
+          ? applicabilityLabel(asset)
+          : null,
+      status: asset.status === 'approved' ? 'approved' : 'draft',
+    })
+  }
+
+  return items
+})
+
+const handleBatchFilterChange = (taskId: number | null) => {
+  const normalized = taskId ?? null
+  batchTaskFilter.value = normalized
+  selectedTaskId.value = normalized ?? latestScopedTask()?.id ?? null
+  void syncLocation(selectedOwner.value, normalized)
+}
+
+const loadReuseCandidates = async (sourceId: number | null) => {
+  const current = drawingScope.current
+  if (!current || !sourceId) {
+    reuseCandidates.value = []
+    reuseSelectedIds.value = []
+    return
+  }
+  reuseLoading.value = true
+  reuseSelectedIds.value = []
+  try {
+    reuseCandidates.value = await listReusableReferences(current.id, sourceId)
+  } catch (error) {
+    reuseCandidates.value = []
+    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.load')))
+  } finally {
+    reuseLoading.value = false
+  }
+}
+
+const openReuseDialog = () => {
+  const firstSource = otherDrawingVersions.value[0]?.id ?? null
+  reuseSourceId.value = firstSource
+  reuseSelectedIds.value = []
+  reuseDialogVisible.value = true
+  void loadReuseCandidates(firstSource)
+}
+
+const submitReuse = async () => {
+  const current = drawingScope.current
+  if (!current || !reuseSourceId.value || reuseSelectedIds.value.length === 0 || reuseSubmitting.value) {
+    return
+  }
+  reuseSubmitting.value = true
+  try {
+    await reuseReferences(current.id, reuseSourceId.value, reuseSelectedIds.value)
+    reuseDialogVisible.value = false
+    ElMessage.success(t('workbench.reuseDone'))
+    emit('changed')
+    await refresh()
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.save')))
+  } finally {
+    reuseSubmitting.value = false
+  }
+}
 
 const taskRoles = (task: ReferenceTask) =>
   task.selected_roles?.length
@@ -715,18 +926,14 @@ const latestScopedTask = () =>
 const roleLabelKeyMap = computed(
   () =>
     new Map(
-      catalog.value.flatMap((item) => item.roles.map((entry) => [entry.role, entry.label_key] as const)),
+      catalog.value.flatMap((item) =>
+        item.roles.map((entry) => [entry.role, entry.label_key] as const),
+      ),
     ),
 )
 const roleLabel = (role: string) =>
   t(roleLabelKeyMap.value.get(role as ReferenceRole) || `visualSettings.roleLabels.${role}`)
 
-const taskErrorText = (code: string | null) => {
-  if (!code) return ''
-  const key = `backendErrors.${code}`
-  const translated = t(key)
-  return translated === key ? t('referenceLibrary.errors.generate') : translated
-}
 const statusType = (status: string) =>
   status === 'succeeded' || status === 'approved'
     ? 'success'
@@ -737,28 +944,18 @@ const taskProgress = (task: ReferenceTask) =>
   task.progress.total
     ? Math.min(
         100,
-        Math.round((((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total) * 100),
+        Math.round(
+          (((task.progress.completed || 0) + (task.progress.failed || 0)) / task.progress.total) *
+            100,
+        ),
       )
     : 0
-const formattedTaskUpdatedAt = computed(() =>
-  displayedTask.value ? formatLocalDateTime(displayedTask.value.updated_at, locale?.value ?? 'zh') : '-',
-)
-
-const displayedTaskRoles = computed(() => {
-  const task = displayedTask.value
-  if (!task) return []
-  return taskRoles(task).filter((role) => matchesOutfitScope(role, task.outfit_variant_id))
-})
 
 const characterLabelById = computed(
   () => new Map(props.characters.map((item) => [item.id, item.label])),
 )
-const sceneNameById = computed(
-  () => new Map(props.scenes.map((item) => [item.id, item.name])),
-)
-const propNameById = computed(
-  () => new Map(props.propsList.map((item) => [item.id, item.name])),
-)
+const sceneNameById = computed(() => new Map(props.scenes.map((item) => [item.id, item.name])))
+const propNameById = computed(() => new Map(props.propsList.map((item) => [item.id, item.name])))
 const assetLabel = (asset: VisualAsset) => {
   const ownerName =
     asset.entity_type === 'character' && asset.character_id !== null
@@ -789,7 +986,9 @@ const availableAssetById = computed(
 )
 // 转存关联不会在撤回时删除；主页面和弹窗都以素材当前状态判断是否已确认。
 const referenceImageStatus = (image: ReferenceImage) =>
-  (image.promoted_asset_id ? availableAssetById.value.get(image.promoted_asset_id)?.status : undefined) ??
+  (image.promoted_asset_id
+    ? availableAssetById.value.get(image.promoted_asset_id)?.status
+    : undefined) ??
   image.promoted_asset_status ??
   (image.promoted_asset_id ? 'approved' : 'draft')
 
@@ -905,11 +1104,14 @@ const applyLocation = () => {
   } else if (!owners.value.some((owner) => owner.key === selectedOwnerKey.value)) {
     selectedOwnerKey.value = owners.value[0]?.key ?? null
   }
-  selectedSceneScope.value = 0
   selectedOutfitScope.value =
     category.value === 'character' && Number.isInteger(requestedOutfitId) && requestedOutfitId >= 0
       ? requestedOutfitId
       : -1
+  batchTaskFilter.value =
+    requestedTaskId > 0 && currentTasks.value.some((task) => task.id === requestedTaskId)
+      ? requestedTaskId
+      : null
   selectedTaskId.value =
     requestedTaskId > 0
       ? currentTasks.value.some((task) => task.id === requestedTaskId)
@@ -1014,7 +1216,9 @@ const refresh = async () => {
     const [nextCatalog, nextTasks] = await Promise.all([
       listReferenceCategories(),
       listReferenceTasks(projectId),
-      jobsStore.fetchActiveJobs({ projectId, targetType: 'reference_generation_task' }).catch(() => []),
+      jobsStore
+        .fetchActiveJobs({ projectId, targetType: 'reference_generation_task' })
+        .catch(() => []),
     ])
     nextTasks.forEach((task) => {
       knownTasks.set(task.id, task)
@@ -1062,8 +1266,8 @@ const refresh = async () => {
 
 const selectCategory = (value: ReferenceCategory) => {
   category.value = value
-  selectedSceneScope.value = 0
   selectedOutfitScope.value = -1
+  batchTaskFilter.value = null
   selectedOwnerKey.value = owners.value[0]?.key ?? null
   selectedTaskId.value = currentTasks.value[0]?.id ?? null
   return syncLocation(selectedOwner.value)
@@ -1071,14 +1275,8 @@ const selectCategory = (value: ReferenceCategory) => {
 
 const selectOwner = (key: string) => {
   selectedOwnerKey.value = key
-  selectedSceneScope.value = 0
   selectedOutfitScope.value = -1
-  selectedTaskId.value = currentTasks.value[0]?.id ?? null
-  return syncLocation(selectedOwner.value)
-}
-
-const selectSceneScope = () => {
-  selectedSceneScope.value = 0
+  batchTaskFilter.value = null
   selectedTaskId.value = currentTasks.value[0]?.id ?? null
   return syncLocation(selectedOwner.value)
 }
@@ -1122,9 +1320,7 @@ const quickChangeOwner = (key: string) => {
     return selectOwner(key)
   }
 }
-const quickChangeScope = (scope: number) => {
-  if (!quickConfirming.value && !loading.value && scope === 0) return selectSceneScope()
-}
+const quickChangeScope = () => undefined
 const quickChangeOutfit = (scope: number) => {
   if (
     quickConfirming.value ||
@@ -1135,6 +1331,7 @@ const quickChangeOutfit = (scope: number) => {
     return
   }
   selectedOutfitScope.value = scope
+  batchTaskFilter.value = null
   selectedTaskId.value = latestScopedTask()?.id ?? null
   return syncLocation(selectedOwner.value, selectedTaskId.value)
 }
@@ -1167,84 +1364,6 @@ const moveQuickOwner = (direction: -1 | 1) => {
   if (next) return selectOwner(next.key)
 }
 
-const openSubjectEditor = (edit = false) => {
-  editorProjectId.value = props.projectId
-  if (category.value === 'scene') {
-    const scene = edit
-      ? (props.scenes.find((item) => item.id === selectedOwner.value?.sceneId) ?? null)
-      : null
-    editingScene.value = scene
-    editedSubjectId.value = scene?.id ?? null
-    sceneDialogVisible.value = true
-    return
-  }
-  const prop = edit
-    ? props.propsList.find((item) => item.id === selectedOwner.value?.propId)
-    : null
-  editedSubjectId.value = prop?.id ?? null
-  Object.assign(subjectForm, {
-    entity_type: 'prop',
-    name: prop?.name ?? '',
-    description: prop?.description ?? '',
-  })
-  subjectInitialSnapshot.value = snapshotSubjectForm()
-  subjectDialog.value = true
-}
-
-const handleSceneDialogSubmit = async (payload: ProjectSceneFormPayload) => {
-  const projectId = editorProjectId.value
-  if (projectId === null || saving.value) return
-  saving.value = true
-  try {
-    const result =
-      editedSubjectId.value === null
-        ? await createProjectScene(projectId, payload)
-        : await updateProjectScene(editedSubjectId.value, payload)
-    sceneDialogVisible.value = false
-    if (projectId === props.projectId) {
-      emit('changed')
-      await refresh()
-      category.value = 'scene'
-      selectOwner(`scene:${result.id}`)
-    }
-    ElMessage.success(t('referenceLibrary.saved'))
-  } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.save')))
-  } finally {
-    saving.value = false
-  }
-}
-
-const saveSubject = async () => {
-  const projectId = editorProjectId.value
-  if (projectId === null || !subjectForm.name.trim() || saving.value) return
-  saving.value = true
-  try {
-    const result =
-      editedSubjectId.value === null
-        ? await createProjectProp(projectId, {
-            name: subjectForm.name.trim(),
-            description: subjectForm.description,
-          })
-        : await updateProjectProp(editedSubjectId.value, {
-            name: subjectForm.name.trim(),
-            description: subjectForm.description,
-          })
-    subjectDialog.value = false
-    if (projectId === props.projectId) {
-      emit('changed')
-      await refresh()
-      category.value = 'prop'
-      selectOwner(`prop:${result.id}`)
-    }
-    ElMessage.success(t('referenceLibrary.saved'))
-  } catch (error) {
-    ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.save')))
-  } finally {
-    saving.value = false
-  }
-}
-
 const openUpload = (role: ReferenceRole) => {
   if (!selectedOwner.value) return
   editorProjectId.value = props.projectId
@@ -1252,8 +1371,6 @@ const openUpload = (role: ReferenceRole) => {
   editorAssets.value = [...props.assets]
   editorOutfits.value = [...props.outfits]
   editorTools.value = [...props.tools]
-  editorSceneScopeOptions.value = [...sceneScopeOptions.value]
-  uploadForm.scene_scope = selectedSceneScope.value
   const outfitId = defaultOutfitId(editorOwner.value)
   uploadForm.role = role
   uploadForm.outfit_variant_id = role === 'identity_face' ? null : outfitId
@@ -1307,17 +1424,7 @@ const defaultOutfitId = (owner: ReferenceOwner) => {
 const saveUpload = async () => {
   const projectId = editorProjectId.value
   const owner = editorOwner.value
-  if (
-    projectId === null ||
-    !owner ||
-    selectedFiles.value.length === 0 ||
-    saving.value ||
-    (owner.category === 'scene' &&
-      uploadForm.scene_scope > 0 &&
-      !editorSceneScopeOptions.value.some(
-        (option) => option.id === uploadForm.scene_scope && option.status !== 'archived',
-      ))
-  ) {
+  if (projectId === null || !owner || selectedFiles.value.length === 0 || saving.value) {
     return
   }
   const selection = { ...uploadForm }
@@ -1361,10 +1468,6 @@ const saveUpload = async () => {
     if (uploaded > 0) {
       fileInputKey.value += 1
       if (projectId === props.projectId) {
-        if (owner.category === 'scene' && selectedOwner.value?.key === owner.key) {
-          selectedSceneScope.value = selection.scene_scope
-          syncLocation(selectedOwner.value)
-        }
         emit('changed')
       }
     }
@@ -1383,7 +1486,9 @@ const requestPayload = (): ReferenceRequest | null => {
     tool_preset_id: generateForm.tool_preset_id,
     roles: [...generateForm.roles],
     sizes: toolSupportsSize.value
-      ? Object.fromEntries(generateForm.roles.map((role) => [role, { ...generateForm.sizes[role]! }]))
+      ? Object.fromEntries(
+          generateForm.roles.map((role) => [role, { ...generateForm.sizes[role]! }]),
+        )
       : {},
     canvas_asset_id: effectiveCanvasId.value,
     source_mode:
@@ -1418,7 +1523,6 @@ const refreshPrompts = async (confirmReplacement = true, force = false) => {
   if (confirmReplacement && !(await confirmPromptReplacement())) return
   const token = ++promptSequence
   promptLoading.value = true
-  previewReady.value = false
   try {
     const result = await previewReferencePrompts(projectId, {
       ...payload,
@@ -1429,7 +1533,6 @@ const refreshPrompts = async (confirmReplacement = true, force = false) => {
     }
     generateForm.prompts = result.prompts
     promptBaseline.value = JSON.stringify(result.prompts)
-    previewReady.value = payload.roles.every((role) => Boolean((result.prompts[role] || '').trim()))
   } catch (error) {
     if (token === promptSequence) {
       ElMessage.error(apiErrorMessage(error, t, t('referenceLibrary.errors.prompt')))
@@ -1447,8 +1550,6 @@ const openGenerator = (role: ReferenceRole) => {
   editorAssets.value = [...props.assets]
   editorOutfits.value = [...props.outfits]
   editorTools.value = [...props.tools]
-  editorSceneScopeOptions.value = [...sceneScopeOptions.value]
-  generateForm.scene_scope = selectedSceneScope.value
   const sizedTools = props.tools.filter(supportsSize)
   const defaultNegative =
     negativePresets.value.find((item) => item.is_default) ?? negativePresets.value[0] ?? null
@@ -1474,7 +1575,6 @@ const openGenerator = (role: ReferenceRole) => {
   const outfitId = defaultOutfitId(editorOwner.value)
   generateForm.outfit_variant_id = role === 'identity_face' ? null : outfitId
   promptBaseline.value = ''
-  previewReady.value = false
   negativePromptEdited.value = false
   syncGenerateNegativePromptFromPreset(true)
   advancedGeneratePanels.value = hasAdvancedGenerateIssue.value ? ['advanced'] : []
@@ -1485,7 +1585,6 @@ const openGenerator = (role: ReferenceRole) => {
 const configurationChanged = () => {
   promptSequence += 1
   promptLoading.value = false
-  previewReady.value = false
   syncGenerateNegativePromptFromPreset(false)
   if (!promptBaseline.value || JSON.stringify(generateForm.prompts) === promptBaseline.value) {
     void refreshPrompts(false)
@@ -1578,7 +1677,8 @@ const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJo
       watchTask(
         task,
         scriptId,
-        jobByTaskId.get(task.id) ?? jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
+        jobByTaskId.get(task.id) ??
+          jobsStore.getActiveJobForTarget('reference_generation_task', task.id),
       )
     }
   }
@@ -1611,11 +1711,7 @@ const batchSubmitted = (createdTasks: ReferenceTask[], createdJobs: BackgroundJo
   }
 }
 
-const runAction = async (
-  key: string,
-  action: () => Promise<unknown>,
-  reportError = () => true,
-) => {
+const runAction = async (key: string, action: () => Promise<unknown>, reportError = () => true) => {
   if (busyIds.value.includes(key)) return false
   busyIds.value.push(key)
   try {
@@ -1647,7 +1743,9 @@ const syncAssetApproval = (approved: VisualAsset) => {
       for (const run of Object.values(candidate.roles)) {
         if (!run) continue
         for (const image of run.images) {
-          const asset = image.promoted_asset_id ? approvedAssets.value[image.promoted_asset_id] : null
+          const asset = image.promoted_asset_id
+            ? approvedAssets.value[image.promoted_asset_id]
+            : null
           if (asset) image.promoted_asset_status = asset.status
         }
         run.review_status = run.images.some((image) => referenceImageStatus(image) === 'approved')
@@ -1699,6 +1797,26 @@ const approveAsset = (asset: VisualAsset) =>
     if (asset.project_id === props.projectId) emit('changed')
   })
 
+const archiveAsset = async (asset: VisualAsset) => {
+  if (asset.status === 'approved') {
+    try {
+      await ElMessageBox.confirm(
+        t('referenceLibrary.archiveApprovedConfirm'),
+        t('visualSettings.archive'),
+        { type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+  await runAction(`archive-asset-${asset.id}`, async () => {
+    const archived = await setVisualAssetStatus(asset.id, 'archived')
+    approvedAssets.value[asset.id] = archived
+    ElMessage.success(t('referenceLibrary.archivedSuccess'))
+    if (asset.project_id === props.projectId) emit('changed')
+  })
+}
+
 const approveImage = (imageId: number, task: ReferenceTask) =>
   runAction(`image-${imageId}`, async () => {
     await persistImageApproval(imageId, task)
@@ -1733,7 +1851,6 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
     scriptId: props.scriptId,
     category: category.value,
     ownerKey: selectedOwnerKey.value,
-    scope: selectedSceneScope.value,
     outfitScope: selectedOutfitScope.value,
     taskId: selectedTaskId.value,
   }
@@ -1747,7 +1864,6 @@ const confirmQuickImage = async (key: string | null = quickSelectedImageKey.valu
     sessionActive() &&
     category.value === context.category &&
     selectedOwnerKey.value === context.ownerKey &&
-    selectedSceneScope.value === context.scope &&
     selectedOutfitScope.value === context.outfitScope &&
     selectedTaskId.value === context.taskId
   quickConfirming.value = true
@@ -1825,7 +1941,7 @@ watch(
   },
 )
 watch(
-  [category, selectedOwnerKey, selectedSceneScope, selectedOutfitScope, selectedTaskId],
+  [category, selectedOwnerKey, selectedOutfitScope, selectedTaskId],
   () => {
     quickSelectedImageKey.value = null
     quickReachedEnd.value = false
@@ -1886,12 +2002,17 @@ onBeforeUnmount(() => {
     <div class="library-heading">
       <div class="title-with-info">
         <h2>{{ t('referenceLibrary.title') }}</h2>
-        <InfoTip :content="t('referenceLibrary.description')" :label="t('referenceLibrary.title')" />
+        <InfoTip
+          :content="t('referenceLibrary.description')"
+          :label="t('referenceLibrary.title')"
+        />
       </div>
       <div class="library-heading__actions">
         <el-button
           type="primary"
-          :class="{ 'ai-gradient-button': canOpenBatch && !generateDialog && !batchContext && !quickDialog }"
+          :class="{
+            'ai-gradient-button': canOpenBatch && !generateDialog && !batchContext && !quickDialog,
+          }"
           :icon="MagicStick"
           :disabled="!canOpenBatch"
           @click="openBatchGenerator"
@@ -1908,6 +2029,14 @@ onBeforeUnmount(() => {
           @click="openQuickPicker"
         >
           {{ t('referenceLibrary.quick.title') }}
+        </el-button>
+        <el-button
+          v-if="drawingScope.hasMultipleVersions"
+          :icon="CopyDocument"
+          :disabled="projectId === null || loading"
+          @click="openReuseDialog"
+        >
+          {{ t('referenceLibrary.copyFromOtherVersion') }}
         </el-button>
         <el-button :icon="Refresh" @click="refreshLibrary">
           {{ t('referenceLibrary.refresh') }}
@@ -1948,81 +2077,6 @@ onBeforeUnmount(() => {
       class="library-tool-guidance"
     />
 
-    <!-- 单行合并筛选工具条：分类、参考对象、人物造型与草稿造型行内确认 -->
-    <div class="library-filter-bar">
-      <el-segmented
-        :model-value="category"
-        :aria-label="t('referenceLibrary.categoriesLabel')"
-        :options="
-          categories.map((value) => ({
-            value,
-            label: t(`referenceLibrary.categories.${value}`),
-          }))
-        "
-        @change="selectCategory($event as ReferenceCategory)"
-      />
-
-      <el-select
-        v-if="owners.length > 0"
-        :model-value="selectedOwnerKey"
-        class="owner-selector"
-        filterable
-        :aria-label="t('referenceLibrary.owner')"
-        @change="selectOwner"
-      >
-        <el-option
-          v-for="owner in owners"
-          :key="owner.key"
-          :value="owner.key"
-          :label="`${owner.name} · ${t('referenceLibrary.confirmedCount', { count: approvedCount(owner) })}`"
-        />
-      </el-select>
-
-      <template v-if="category === 'character' && selectedOwner">
-        <el-select
-          :model-value="selectedOutfitScope"
-          class="outfit-scope-selector"
-          filterable
-          :aria-label="t('referenceLibrary.applicability')"
-          @change="quickChangeOutfit"
-        >
-          <el-option :value="-1" :label="t('referenceLibrary.allOutfits')" />
-          <el-option :value="0" :label="t('referenceLibrary.anyOutfit')" />
-          <el-option
-            v-for="option in outfitScopeOptions"
-            :key="option.id"
-            :value="option.id"
-            :label="option.label"
-          />
-        </el-select>
-
-        <div v-if="isSelectedOutfitDraft && selectedOutfitVariant" class="draft-outfit-inline">
-          <span class="draft-outfit-inline__notice">
-            {{ t('referenceLibrary.draftOutfitNotice') }}
-          </span>
-          <el-button
-            size="small"
-            type="primary"
-            plain
-            :icon="Check"
-            :loading="approvingOutfitId === selectedOutfitVariant.id"
-            @click="confirmSelectedDraftOutfit"
-          >
-            {{ t('referenceLibrary.confirmOutfitNow') }}
-          </el-button>
-        </div>
-      </template>
-
-      <div v-if="category !== 'character'" class="library-filter-bar__subject-actions">
-        <el-button :disabled="projectId === null" :icon="Plus" @click="openSubjectEditor()">
-          {{ t('referenceLibrary.addSubject', { category: t(`referenceLibrary.categories.${category}`) }) }}
-        </el-button>
-        <el-button v-if="selectedOwner" :icon="Edit" @click="openSubjectEditor(true)">
-          {{ t('referenceLibrary.editSubject') }}
-        </el-button>
-      </div>
-    </div>
-
     <el-alert
       v-if="catalogFailed"
       type="warning"
@@ -2035,241 +2089,448 @@ onBeforeUnmount(() => {
       :closable="false"
       :title="t('visualSettings.errors.targetUnavailable')"
     />
-    <el-empty
-      v-if="owners.length === 0"
-      :description="t(category === 'character' ? 'referenceLibrary.noCharacters' : 'referenceLibrary.noSubjects')"
-    />
 
-    <template v-else-if="selectedOwner">
-      <p
-        v-if="category !== 'character' && selectedOwner.description && activeCategoryRoles.length > 1"
-        class="owner-summary"
-      >
-        <span>{{ selectedOwner.description }}</span>
-      </p>
+    <!-- Master-Detail 双栏布局：左对象目录总览 + 右当前槽位与统一候选池 -->
+    <div class="library-shell">
+      <aside class="library-directory" :aria-label="t('referenceLibrary.categoriesLabel')">
+        <div class="category-tabs" role="tablist" :aria-label="t('referenceLibrary.categoriesLabel')">
+          <button
+            v-for="cat in directoryCategories"
+            :key="cat"
+            type="button"
+            role="tab"
+            class="category-tabs__btn"
+            :class="{ 'is-active': category === cat }"
+            :aria-selected="category === cat"
+            @click="selectCategory(cat)"
+          >
+            <span>{{ t(`referenceLibrary.categories.${cat}`) }}</span>
+            <span class="category-tabs__count tabular">{{ categoryCounts[cat] }}</span>
+          </button>
+        </div>
 
-      <!-- 4 视角（或单槽场景/道具左图右文布局）：消除场景/道具 1 槽位套 4 列网格留下的 75% 空白死区 -->
-      <div
-        class="role-grid"
-        :class="{ 'role-grid--single': activeCategoryRoles.length === 1 }"
-      >
-        <article v-for="role in activeCategoryRoles" :key="role" class="role-card">
-          <div class="role-card__header">
-            <strong>{{ roleLabel(role) }}</strong>
-            <span
-              v-if="(approvedSlotMap.get(role)?.length ?? 0) > 0"
-              class="count-pill tabular"
-            >
-              {{ approvedSlotMap.get(role)!.length }}
+        <el-empty
+          v-if="owners.length === 0"
+          :image-size="48"
+          :description="
+            t(
+              category === 'character'
+                ? 'referenceLibrary.noCharacters'
+                : 'referenceLibrary.noSubjects',
+            )
+          "
+        />
+        <div v-else class="directory-list">
+          <button
+            v-for="owner in owners"
+            :key="owner.key"
+            type="button"
+            class="directory-item"
+            :class="{ 'is-active': selectedOwnerKey === owner.key }"
+            @click="selectOwner(owner.key)"
+          >
+            <span class="directory-item__avatar">
+              <img
+                v-if="ownerDirectoryMeta.get(owner.key)?.coverUrl"
+                :src="ownerDirectoryMeta.get(owner.key)!.coverUrl!"
+                :alt="owner.name"
+              />
+              <span v-else>{{ owner.name.slice(0, 1) }}</span>
             </span>
-          </div>
-
-          <div class="role-card__thumb">
-            <el-image
-              v-if="slotPreviewAsset(role)"
-              :src="assetImageUrl(slotPreviewAsset(role)!)!"
-              :preview-src-list="slotPreviewUrls(role)"
-              :alt="slotThumbnailAlt(role, slotPreviewAsset(role)!)"
-              fit="contain"
-              lazy
-              preview-teleported
-            />
-            <div v-else-if="(approvedSlotMap.get(role)?.length ?? 0) > 0" class="role-card__empty">
-              <el-icon aria-hidden="true"><Picture /></el-icon>
-              <span>{{ t('visualSettings.assets.noLocalPreview') }}</span>
-            </div>
-            <div v-else class="role-card__empty">
-              <el-icon aria-hidden="true"><Picture /></el-icon>
-              <span>{{ t('referenceLibrary.slotEmpty') }}</span>
-            </div>
-          </div>
-
-          <div class="role-card__footer">
-            <span class="role-card__count tabular">
-              {{
-                t('referenceLibrary.confirmedCount', {
-                  count: approvedSlotMap.get(role)?.length ?? 0,
-                })
+            <span class="directory-item__name">{{ owner.name }}</span>
+            <span
+              class="directory-item__progress tabular"
+              :class="
+                ownerDirectoryMeta.get(owner.key)?.ready
+                  ? 'is-ready'
+                  : (ownerDirectoryMeta.get(owner.key)?.covered ?? 0) > 0
+                    ? 'is-partial'
+                    : 'is-missing'
+              "
+            >
+              {{ ownerDirectoryMeta.get(owner.key)?.covered ?? 0 }}/{{
+                ownerDirectoryMeta.get(owner.key)?.total ?? 1
               }}
             </span>
-            <div class="role-card__actions">
+          </button>
+        </div>
+      </aside>
+
+      <div class="library-detail">
+        <el-empty
+          v-if="!selectedOwner"
+          :image-size="60"
+          :description="
+            t(
+              category === 'character'
+                ? 'referenceLibrary.noCharacters'
+                : 'referenceLibrary.noSubjects',
+            )
+          "
+        />
+
+        <template v-else>
+          <header class="detail-header">
+            <div class="detail-header__identity">
+              <h3 class="detail-header__title">{{ selectedOwner.name }}</h3>
+              <div
+                v-if="category === 'character'"
+                class="scope-pills"
+                role="group"
+                :aria-label="t('referenceLibrary.applicability')"
+              >
+                <button
+                  type="button"
+                  class="scope-pill"
+                  :class="{ 'is-active': selectedOutfitScope === -1 }"
+                  @click="quickChangeOutfit(-1)"
+                >
+                  {{ t('referenceLibrary.allOutfits') }}
+                </button>
+                <button
+                  type="button"
+                  class="scope-pill"
+                  :class="{ 'is-active': selectedOutfitScope === 0 }"
+                  @click="quickChangeOutfit(0)"
+                >
+                  {{ t('referenceLibrary.anyOutfit') }}
+                </button>
+                <button
+                  v-for="option in outfitScopeOptions"
+                  :key="option.id"
+                  type="button"
+                  class="scope-pill"
+                  :class="{ 'is-active': selectedOutfitScope === option.id }"
+                  @click="quickChangeOutfit(option.id)"
+                >
+                  {{ option.label }}
+                </button>
+              </div>
+              <div v-if="isSelectedOutfitDraft && selectedOutfitVariant" class="draft-outfit-inline">
+                <span class="draft-outfit-inline__notice">
+                  {{ t('referenceLibrary.draftOutfitNotice') }}
+                </span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :icon="Check"
+                  :loading="approvingOutfitId === selectedOutfitVariant.id"
+                  @click="confirmSelectedDraftOutfit"
+                >
+                  {{ t('referenceLibrary.confirmOutfitNow') }}
+                </el-button>
+              </div>
+            </div>
+            <div class="detail-header__actions">
               <el-button
                 size="small"
                 :icon="Upload"
-                :disabled="category === 'scene' && !sceneScopeEditable"
-                @click="openUpload(role)"
+                :disabled="!activeCategoryRoles.length"
+                @click="openUpload(activeCategoryRoles[0]!)"
               >
                 {{ t('referenceLibrary.upload') }}
               </el-button>
               <el-button
                 size="small"
-                :disabled="tools.length === 0 || (category === 'scene' && !sceneScopeEditable)"
-                @click="openGenerator(role)"
+                type="primary"
+                plain
+                :icon="MagicStick"
+                :disabled="tools.length === 0 || !activeCategoryRoles.length"
+                @click="openGenerator(activeCategoryRoles[0]!)"
               >
                 {{ t('referenceLibrary.generate') }}
               </el-button>
             </div>
-          </div>
-        </article>
-        <aside
-          v-if="activeCategoryRoles.length === 1"
-          class="role-single-context"
-        >
-          <div class="role-single-context__header">
-            <strong>{{ selectedOwner.name }}</strong>
-            <span class="role-single-context__kind">
-              {{ t(`referenceLibrary.categories.${category}`) }}
-            </span>
-          </div>
-          <p class="role-single-context__desc">
-            {{ selectedOwner.description || t('referenceLibrary.fixedSceneHelp') }}
-          </p>
-        </aside>
-      </div>
+          </header>
 
-      <div class="assets-heading">
-        <h3>{{ t('referenceLibrary.images') }}</h3>
-        <el-segmented
-          v-model="statusFilter"
-          :aria-label="t('referenceLibrary.statusFilterLabel')"
-          :options="['all', 'draft', 'approved'].map((value) => ({ value, label: t(`visualSettings.review.${value}`) }))"
-        />
-      </div>
-
-      <div class="image-grid">
-        <article v-for="asset in filteredAssets" :key="asset.id" class="asset-card">
-          <el-image
-            v-if="assetImageUrl(asset)"
-            :src="assetImageUrl(asset)!"
-            :preview-src-list="[assetImageUrl(asset)!]"
-            :alt="assetLabel(asset)"
-            fit="contain"
-            lazy
-            preview-teleported
-          />
-          <div v-else class="image-placeholder">{{ t('visualSettings.assets.noLocalPreview') }}</div>
-          <strong class="tabular">{{ roleLabel(asset.role) }} · v{{ asset.version }}</strong>
-          <span v-if="category === 'character' && asset.role !== 'identity_face'">
-            {{ applicabilityLabel(asset) }}
-          </span>
-          <el-button
-            v-if="asset.status === 'draft'"
-            type="success"
-            plain
-            :icon="Check"
-            :loading="busyIds.includes(`asset-${asset.id}`)"
-            @click="approveAsset(asset)"
-          >
-            {{ t('visualSettings.approve') }}
-          </el-button>
-          <el-tag v-else :type="statusType(asset.status)">
-            {{ t(`visualSettings.status.${asset.status}`) }}
-          </el-tag>
-        </article>
-      </div>
-      <el-empty
-        v-if="filteredAssets.length === 0"
-        :image-size="60"
-        :description="t('referenceLibrary.noImages')"
-      />
-
-      <section v-if="scopedTasks.length" class="task-history">
-        <h3>{{ t('referenceLibrary.history') }}</h3>
-        <el-select
-          v-model="selectedTaskId"
-          class="task-history__select"
-          :aria-label="t('referenceLibrary.history')"
-          @change="syncLocation(selectedOwner, $event)"
-        >
-          <el-option
-            v-for="task in scopedTasks"
-            :key="task.id"
-            :value="task.id"
-            :label="`#${task.id} · ${task.tool_name} · ${t(`visualSettings.references.status.${task.status}`)}`"
-          />
-        </el-select>
-        <template v-if="displayedTask">
-          <div class="task-actions">
-            <JobStatusBadge :status="displayedTask.status" size="sm" />
-            <span class="tabular">
-              {{ t('referenceLibrary.updatedAt', { time: formattedTaskUpdatedAt }) }}
-            </span>
-            <el-button
-              v-if="['running', 'pending'].includes(displayedTask.status)"
-              size="small"
-              :loading="busyIds.includes(`task-${displayedTask.id}`)"
-              @click="taskAction(displayedTask, false)"
-            >
-              {{ t('visualSettings.references.suspend') }}
-            </el-button>
-            <el-button
-              v-if="['failed', 'suspended'].includes(displayedTask.status)"
-              size="small"
-              :loading="busyIds.includes(`task-${displayedTask.id}`)"
-              @click="taskAction(displayedTask, true)"
-            >
-              {{ t('visualSettings.references.continue') }}
-            </el-button>
+          <!-- 区域 A：当前已启用参考图槽位 -->
+          <div class="section-subhead">
+            <h4>{{ t('referenceLibrary.activeSlotsTitle') }}</h4>
           </div>
-          <JobProgressBar
-            :percentage="taskProgress(displayedTask)"
-            :status="displayedTask.status"
-            :label="t('referenceLibrary.history')"
-            show-text
-          />
-          <el-alert
-            v-if="displayedTask.error_code"
-            type="warning"
-            :closable="false"
-            :title="taskErrorText(displayedTask.error_code)"
-          />
-          <div
-            v-for="candidate in displayedTask.candidates"
-            :key="candidate.candidate_index"
-            class="candidate"
-          >
-            <strong class="tabular">
-              {{ t('visualSettings.references.candidate', { index: candidate.candidate_index }) }}
-            </strong>
-            <div class="image-grid">
-              <template v-for="role in displayedTaskRoles" :key="role">
-                <article
-                  v-for="image in candidate.roles[role]?.images || []"
-                  :key="image.id"
-                  class="asset-card"
-                >
-                  <el-image
-                    :src="image.object_url"
-                    :preview-src-list="[image.object_url]"
-                    :alt="`${selectedOwner.name} · ${roleLabel(role)}`"
-                    fit="contain"
-                    lazy
-                    preview-teleported
-                  />
-                  <strong>{{ roleLabel(role) }}</strong>
-                  <el-tag v-if="referenceImageStatus(image) === 'approved'" type="success">
-                    {{ t('visualSettings.status.approved') }}
-                  </el-tag>
-                  <el-button
-                    v-else-if="referenceImageStatus(image) === 'draft'"
-                    type="success"
-                    plain
-                    :loading="busyIds.includes(`image-${image.id}`)"
-                    @click="approveImage(image.id, displayedTask)"
-                  >
-                    {{ t('visualSettings.approve') }}
-                  </el-button>
-                </article>
-                <span v-if="!candidate.roles[role]?.images.length" class="candidate-placeholder">
-                  {{ roleLabel(role) }} ·
-                  {{ t(`visualSettings.references.status.${candidate.roles[role]?.status || 'pending'}`) }}
+          <div class="role-grid" :class="{ 'role-grid--single': activeCategoryRoles.length === 1 }">
+            <article v-for="role in activeCategoryRoles" :key="role" class="role-card">
+              <div class="role-card__header">
+                <strong>{{ roleLabel(role) }}</strong>
+                <span v-if="(approvedSlotMap.get(role)?.length ?? 0) > 0" class="count-pill tabular">
+                  {{ approvedSlotMap.get(role)!.length }}
                 </span>
-              </template>
+              </div>
+
+              <div class="role-card__thumb">
+                <el-image
+                  v-if="slotPreviewAsset(role)"
+                  :src="assetImageUrl(slotPreviewAsset(role)!)!"
+                  :preview-src-list="slotPreviewUrls(role)"
+                  :alt="slotThumbnailAlt(role, slotPreviewAsset(role)!)"
+                  fit="contain"
+                  lazy
+                  preview-teleported
+                />
+                <div v-else-if="(approvedSlotMap.get(role)?.length ?? 0) > 0" class="role-card__empty">
+                  <el-icon aria-hidden="true"><Picture /></el-icon>
+                  <span>{{ t('visualSettings.assets.noLocalPreview') }}</span>
+                </div>
+                <div v-else class="role-card__empty">
+                  <el-icon aria-hidden="true"><Picture /></el-icon>
+                  <span>{{ t('referenceLibrary.slotEmpty') }}</span>
+                </div>
+              </div>
+
+              <div class="role-card__footer">
+                <div class="role-card__actions">
+                  <el-button size="small" :icon="Upload" @click="openUpload(role)">
+                    {{
+                      slotPreviewAsset(role)
+                        ? t('referenceLibrary.replace')
+                        : t('referenceLibrary.upload')
+                    }}
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="tools.length === 0"
+                    @click="openGenerator(role)"
+                  >
+                    {{ t('referenceLibrary.generate') }}
+                  </el-button>
+                </div>
+              </div>
+            </article>
+            <aside v-if="activeCategoryRoles.length === 1" class="role-single-context">
+              <div class="role-single-context__header">
+                <strong>{{ selectedOwner.name }}</strong>
+                <span class="role-single-context__kind">
+                  {{ t(`referenceLibrary.categories.${category}`) }}
+                </span>
+              </div>
+              <p class="role-single-context__desc">
+                {{ selectedOwner.description || t('referenceLibrary.fixedSceneHelp') }}
+              </p>
+            </aside>
+          </div>
+
+          <!-- 区域 B：统一候选与历史图片池 -->
+          <div class="assets-heading">
+            <h4>{{ t('referenceLibrary.poolTitle') }}</h4>
+            <div class="assets-heading__controls">
+              <div class="status-pills" role="group" :aria-label="t('referenceLibrary.statusFilterLabel')">
+                <button
+                  v-for="value in (['all', 'draft', 'approved'] as const)"
+                  :key="value"
+                  type="button"
+                  class="scope-pill"
+                  :class="{ 'is-active': statusFilter === value }"
+                  @click="statusFilter = value"
+                >
+                  {{ t(`visualSettings.review.${value}`) }}
+                </button>
+              </div>
+              <el-select
+                v-if="scopedTasks.length > 0"
+                :model-value="batchTaskFilter"
+                size="small"
+                clearable
+                :value-on-clear="null"
+                class="pool-batch-select"
+                :aria-label="t('referenceLibrary.history')"
+                :placeholder="t('referenceLibrary.allBatches')"
+                @change="handleBatchFilterChange"
+              >
+                <el-option
+                  v-for="task in scopedTasks"
+                  :key="task.id"
+                  :value="task.id"
+                  :label="formatTaskOptionLabel(task)"
+                />
+              </el-select>
             </div>
           </div>
+
+          <JobInlineBanner
+            v-if="activeOrFailedTask"
+            class="pool-job-banner"
+            :status="activeOrFailedTask.status"
+            :title="formatTaskOptionLabel(activeOrFailedTask)"
+            lane="render"
+            :percentage="taskProgress(activeOrFailedTask)"
+            :show-progress="['pending', 'running'].includes(activeOrFailedTask.status)"
+            :error-code="activeOrFailedTask.error_code ?? null"
+            :can-pause="['pending', 'running'].includes(activeOrFailedTask.status)"
+            :pausing="busyIds.includes(`task-${activeOrFailedTask.id}`)"
+            @pause="taskAction(activeOrFailedTask, false)"
+          >
+            <template
+              v-if="['failed', 'suspended'].includes(activeOrFailedTask.status)"
+              #actions
+            >
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :loading="busyIds.includes(`task-${activeOrFailedTask.id}`)"
+                @click="taskAction(activeOrFailedTask, true)"
+              >
+                {{ t('visualSettings.references.continue') }}
+              </el-button>
+            </template>
+          </JobInlineBanner>
+
+          <div v-if="unifiedPoolItems.length > 0" class="image-grid">
+            <article v-for="item in unifiedPoolItems" :key="item.key" class="asset-card">
+              <el-image
+                v-if="item.imageUrl"
+                :src="item.imageUrl"
+                :preview-src-list="[item.imageUrl]"
+                :alt="item.alt"
+                fit="contain"
+                lazy
+                preview-teleported
+              />
+              <div v-else class="image-placeholder">
+                {{ t('visualSettings.assets.noLocalPreview') }}
+              </div>
+              <div class="asset-card__meta">
+                <strong class="tabular">{{ item.title }}</strong>
+                <span v-if="item.applicability" class="asset-card__scope">
+                  {{ item.applicability }}
+                </span>
+              </div>
+              <div class="asset-card__actions">
+                <template v-if="item.status === 'draft'">
+                  <el-button
+                    size="small"
+                    type="success"
+                    plain
+                    :icon="Check"
+                    :loading="
+                      item.kind === 'asset'
+                        ? busyIds.includes(`asset-${item.asset.id}`)
+                        : busyIds.includes(`image-${item.image.id}`)
+                    "
+                    @click="
+                      item.kind === 'asset'
+                        ? approveAsset(item.asset)
+                        : approveImage(item.image.id, item.task)
+                    "
+                  >
+                    {{ t('referenceLibrary.setAsCurrentRef') }}
+                  </el-button>
+                  <el-tooltip
+                    v-if="item.kind === 'asset'"
+                    :content="t('visualSettings.archive')"
+                    placement="top"
+                  >
+                    <el-button
+                      size="small"
+                      text
+                      type="danger"
+                      :icon="Delete"
+                      :loading="busyIds.includes(`archive-asset-${item.asset.id}`)"
+                      :aria-label="t('visualSettings.archive')"
+                      @click="archiveAsset(item.asset)"
+                    />
+                  </el-tooltip>
+                </template>
+                <template v-else>
+                  <el-tag size="small" :type="statusType(item.status)" effect="plain">
+                    {{ t(`visualSettings.status.${item.status}`) }}
+                  </el-tag>
+                  <el-tooltip
+                    v-if="item.kind === 'asset'"
+                    :content="t('visualSettings.archive')"
+                    placement="top"
+                  >
+                    <el-button
+                      size="small"
+                      text
+                      type="danger"
+                      :icon="Delete"
+                      :loading="busyIds.includes(`archive-asset-${item.asset.id}`)"
+                      :aria-label="t('visualSettings.archive')"
+                      @click="archiveAsset(item.asset)"
+                    />
+                  </el-tooltip>
+                </template>
+              </div>
+            </article>
+          </div>
+          <el-empty
+            v-else
+            :image-size="60"
+            :description="t('referenceLibrary.noImages')"
+          />
         </template>
-      </section>
-    </template>
+      </div>
+    </div>
+
+    <!-- 从其他画风版本复制参考图弹窗 -->
+    <el-dialog
+      v-model="reuseDialogVisible"
+      append-to-body
+      :title="t('referenceLibrary.copyFromOtherVersion')"
+      width="min(720px, 94vw)"
+    >
+      <div class="reuse-dialog__top">
+        <p class="reuse-dialog__help">
+          {{ t('workbench.reuseHelp', { name: drawingScope.current?.name || '' }) }}
+        </p>
+        <el-select
+          v-model="reuseSourceId"
+          size="small"
+          class="reuse-dialog__select"
+          :aria-label="t('workbench.drawingVersion')"
+          @change="loadReuseCandidates"
+        >
+          <el-option
+            v-for="ver in otherDrawingVersions"
+            :key="ver.id"
+            :value="ver.id"
+            :label="ver.name"
+          />
+        </el-select>
+      </div>
+      <div v-loading="reuseLoading" class="reuse-dialog__body">
+        <el-empty
+          v-if="!reuseLoading && reuseCandidates.length === 0"
+          :image-size="52"
+          :description="t('referenceLibrary.noReusableImages')"
+        />
+        <el-checkbox-group v-else v-model="reuseSelectedIds" class="reuse-grid">
+          <label
+            v-for="cand in reuseCandidates"
+            :key="cand.id"
+            class="reuse-card"
+            :class="{ 'is-selected': reuseSelectedIds.includes(cand.id) }"
+          >
+            <el-image
+              :src="cand.object_url"
+              :alt="`${cand.name} · ${roleLabel(cand.role)}`"
+              fit="contain"
+              lazy
+              preview-teleported
+            />
+            <div class="reuse-card__footer">
+              <el-checkbox :value="cand.id">
+                <span class="reuse-card__label">{{ cand.name }} · {{ roleLabel(cand.role) }}</span>
+              </el-checkbox>
+            </div>
+          </label>
+        </el-checkbox-group>
+      </div>
+      <template #footer>
+        <el-button :disabled="reuseSubmitting" @click="reuseDialogVisible = false">
+          {{ t('projects.cancel') }}
+        </el-button>
+        <el-button
+          type="primary"
+          :loading="reuseSubmitting"
+          :disabled="reuseSelectedIds.length === 0"
+          @click="submitReuse"
+        >
+          {{ t('referenceLibrary.confirmCopySelected', { count: reuseSelectedIds.length }) }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <ReferenceQuickPicker
       v-if="quickDialog"
@@ -2277,8 +2538,8 @@ onBeforeUnmount(() => {
       :category="category"
       :owners="quickOwners"
       :owner-key="selectedOwnerKey"
-      :scene-scope="selectedSceneScope"
-      :scene-scope-options="sceneScopeOptions"
+      :scene-scope="0"
+      :scene-scope-options="[]"
       :tasks="scopedTasks"
       :task-id="selectedTaskId"
       :outfit-scope="selectedOutfitScope"
@@ -2303,49 +2564,6 @@ onBeforeUnmount(() => {
       @confirm="confirmQuickImage"
     />
 
-    <!-- 统一固定场景创建/编辑弹窗 -->
-    <ProjectSceneDialog
-      v-model="sceneDialogVisible"
-      :scene="editingScene"
-      :saving="saving"
-      @submit="handleSceneDialogSubmit"
-    />
-
-    <!-- 固定道具创建/编辑弹窗 -->
-    <el-dialog
-      v-model="subjectDialog"
-      append-to-body
-      :title="t(editedSubjectId === null ? 'visualSettings.props.addButton' : 'visualSettings.props.editTitle')"
-      width="min(560px, 94vw)"
-      :close-on-click-modal="!saving"
-      :close-on-press-escape="!saving"
-      :show-close="!saving"
-      :before-close="handleSubjectDialogBeforeClose"
-    >
-      <el-form label-position="top" @submit.prevent="saveSubject">
-        <el-form-item :label="t('visualSettings.props.name')" required>
-          <el-input v-model="subjectForm.name" />
-        </el-form-item>
-        <el-form-item :label="t('visualSettings.props.description')">
-          <el-input v-model="subjectForm.description" type="textarea" :rows="4" />
-        </el-form-item>
-        <button type="submit" class="dialog-hidden-submit" tabindex="-1" aria-hidden="true" />
-      </el-form>
-      <template #footer>
-        <el-button :disabled="saving" @click="requestCloseSubjectDialog">
-          {{ t('projects.cancel') }}
-        </el-button>
-        <el-button
-          type="primary"
-          :loading="saving"
-          :disabled="!subjectForm.name.trim()"
-          @click="saveSubject"
-        >
-          {{ t('projects.save') }}
-        </el-button>
-      </template>
-    </el-dialog>
-
     <el-dialog
       v-model="uploadDialog"
       append-to-body
@@ -2355,7 +2573,12 @@ onBeforeUnmount(() => {
       <el-form label-position="top">
         <el-form-item :label="t('referenceLibrary.purpose')">
           <el-select v-model="uploadForm.role">
-            <el-option v-for="role in roleOptions" :key="role" :value="role" :label="roleLabel(role)" />
+            <el-option
+              v-for="role in roleOptions"
+              :key="role"
+              :value="role"
+              :label="roleLabel(role)"
+            />
           </el-select>
         </el-form-item>
         <el-form-item
@@ -2366,7 +2589,10 @@ onBeforeUnmount(() => {
           <template #label>
             <span class="field-with-info">
               {{ t('referenceLibrary.applicability') }}
-              <InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" />
+              <InfoTip
+                :content="t('referenceLibrary.outfitHelp')"
+                :label="t('referenceLibrary.applicability')"
+              />
             </span>
           </template>
           <el-select
@@ -2388,7 +2614,10 @@ onBeforeUnmount(() => {
           <template #label>
             <span class="field-with-info">
               {{ t('visualSettings.image') }}
-              <InfoTip :content="t('referenceLibrary.uploadHelp')" :label="t('visualSettings.image')" />
+              <InfoTip
+                :content="t('referenceLibrary.uploadHelp')"
+                :label="t('visualSettings.image')"
+              />
             </span>
           </template>
           <div class="upload-file-box">
@@ -2408,7 +2637,13 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <p v-if="selectedFiles.length" class="help tabular">
-            {{ t('referenceLibrary.pendingUploads', { count: selectedFiles.length }, selectedFiles.length) }}{{ colonSeparator }}{{ selectedFiles.map((file) => file.name).join(listSeparator) }}
+            {{
+              t(
+                'referenceLibrary.pendingUploads',
+                { count: selectedFiles.length },
+                selectedFiles.length,
+              )
+            }}{{ colonSeparator }}{{ selectedFiles.map((file) => file.name).join(listSeparator) }}
           </p>
         </el-form-item>
       </el-form>
@@ -2468,14 +2703,17 @@ onBeforeUnmount(() => {
             <template #label>
               <span class="field-with-info">
                 {{ t('aiOutputLanguage.label') }}
-                <InfoTip :content="t('aiOutputLanguage.runHelp')" :label="t('aiOutputLanguage.label')" />
+                <InfoTip
+                  :content="t('aiOutputLanguage.runHelp')"
+                  :label="t('aiOutputLanguage.label')"
+                />
               </span>
             </template>
             <OutputLanguageSelect
               v-model="generateForm.output_language"
               variant="form"
               :aria-label="t('aiOutputLanguage.label')"
-              :disabled="promptLoading || submitting"
+              :disabled="submitting"
               test-id="reference-single-output-language"
               @change="configurationChanged"
             />
@@ -2500,7 +2738,10 @@ onBeforeUnmount(() => {
             <template #label>
               <span class="field-with-info">
                 {{ t('referenceLibrary.applicability') }}
-                <InfoTip :content="t('referenceLibrary.outfitHelp')" :label="t('referenceLibrary.applicability')" />
+                <InfoTip
+                  :content="t('referenceLibrary.outfitHelp')"
+                  :label="t('referenceLibrary.applicability')"
+                />
               </span>
             </template>
             <el-select
@@ -2508,7 +2749,9 @@ onBeforeUnmount(() => {
               clearable
               :value-on-clear="null"
               :aria-label="t('referenceLibrary.applicability')"
-              :placeholder="t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')"
+              :placeholder="
+                t(ambiguousOutfits ? 'referenceLibrary.chooseOutfit' : 'referenceLibrary.anyOutfit')
+              "
               @change="configurationChanged"
             >
               <el-option
@@ -2541,7 +2784,9 @@ onBeforeUnmount(() => {
                 </template>
                 <div class="size-inline-list">
                   <div v-if="toolSupportsSize" class="size-tier-row">
-                    <span class="size-tier-row__label">{{ t('referenceLibrary.sizeTierLabel') }}</span>
+                    <span class="size-tier-row__label">{{
+                      t('referenceLibrary.sizeTierLabel')
+                    }}</span>
                     <div class="size-tier-row__actions">
                       <el-button
                         v-for="tier in referenceSizeTiers"
@@ -2554,11 +2799,7 @@ onBeforeUnmount(() => {
                       </el-button>
                     </div>
                   </div>
-                  <div
-                    v-for="role in generateForm.roles"
-                    :key="role"
-                    class="size-inline-row"
-                  >
+                  <div v-for="role in generateForm.roles" :key="role" class="size-inline-row">
                     <span class="size-inline-row__role">{{ roleLabel(role) }}</span>
                     <div v-if="generateForm.sizes[role]" class="size-inline-row__inputs">
                       <el-input-number
@@ -2611,7 +2852,12 @@ onBeforeUnmount(() => {
                 <el-segmented
                   v-model="generateForm.source_mode"
                   :aria-label="t('referenceLibrary.inputImages')"
-                  :options="['auto', 'none', 'manual'].map((value) => ({ value, label: t(`referenceLibrary.sourceModes.${value}`) }))"
+                  :options="
+                    ['auto', 'none', 'manual'].map((value) => ({
+                      value,
+                      label: t(`referenceLibrary.sourceModes.${value}`),
+                    }))
+                  "
                   @change="configurationChanged"
                 />
                 <p
@@ -2656,7 +2902,7 @@ onBeforeUnmount(() => {
                       lazy
                     />
                     <span v-else class="help tabular">
-                      #{{ id }} · {{ t('visualSettings.assets.noLocalPreview') }}
+                      {{ sourcePreviewAlt(id) }} · {{ t('visualSettings.assets.noLocalPreview') }}
                     </span>
                   </template>
                 </div>
@@ -2677,11 +2923,19 @@ onBeforeUnmount(() => {
                 :title="t('referenceLibrary.unavailableSources')"
               />
 
-              <el-form-item v-if="requiresCanvas" for="" :label="t('referenceInputs.canvas')" required>
+              <el-form-item
+                v-if="requiresCanvas"
+                for=""
+                :label="t('referenceInputs.canvas')"
+                required
+              >
                 <template #label>
                   <span class="field-with-info">
                     {{ t('referenceInputs.canvas') }}
-                    <InfoTip :content="t('referenceLibrary.canvasHelp')" :label="t('referenceInputs.canvas')" />
+                    <InfoTip
+                      :content="t('referenceLibrary.canvasHelp')"
+                      :label="t('referenceInputs.canvas')"
+                    />
                   </span>
                 </template>
                 <el-select
@@ -2746,7 +3000,7 @@ onBeforeUnmount(() => {
           </div>
 
           <el-alert
-            v-if="!previewReady && !promptLoading"
+            v-if="!promptsReady && !promptLoading"
             class="gen-dialog-alert"
             type="warning"
             :closable="false"
@@ -2754,7 +3008,7 @@ onBeforeUnmount(() => {
           />
 
           <div v-loading="promptLoading" class="gen-dialog-prompt-tabs">
-            <el-tabs>
+            <el-tabs v-model="activePromptRole">
               <el-tab-pane v-for="role in generateForm.roles" :key="role" :name="role">
                 <template #label>
                   <span class="prompt-tab-label">
@@ -2765,7 +3019,13 @@ onBeforeUnmount(() => {
                     >
                       <span class="prompt-tab-dot" aria-hidden="true" />
                       <span>
-                        {{ t(isRolePromptReady(role) ? 'referenceLibrary.promptTabReady' : 'referenceLibrary.promptTabMissing') }}
+                        {{
+                          t(
+                            isRolePromptReady(role)
+                              ? 'referenceLibrary.promptTabReady'
+                              : 'referenceLibrary.promptTabMissing',
+                          )
+                        }}
                       </span>
                     </span>
                   </span>
@@ -2813,7 +3073,11 @@ onBeforeUnmount(() => {
                   v-for="preset in negativePresets"
                   :key="preset.id"
                   :value="preset.id"
-                  :label="preset.is_default ? `${preset.name} (${t('negativePresets.defaultBadge')})` : preset.name"
+                  :label="
+                    preset.is_default
+                      ? `${preset.name} (${t('negativePresets.defaultBadge')})`
+                      : preset.name
+                  "
                 />
               </el-select>
               <el-input
@@ -2974,29 +3238,259 @@ onBeforeUnmount(() => {
   margin-bottom: 14px;
 }
 
-/* 单行合并筛选工具条：分类 + 参考对象 + 人物造型 + 草稿造型行内确认 */
-.library-filter-bar {
+/* Master-Detail 双栏布局：左 232px 对象目录 + 右对象工作台 */
+.library-shell {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  min-width: 0;
+}
+
+.library-directory {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
   gap: 10px;
-  padding: 10px 12px;
-  margin-bottom: 16px;
+  min-width: 0;
+  padding: 10px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface-subtle);
 }
 
-.owner-selector {
-  flex: 1 1 220px;
-  max-width: 300px;
-  min-width: 180px;
+.category-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
 }
 
-.outfit-scope-selector {
-  flex: 1 1 220px;
-  max-width: 300px;
-  min-width: 180px;
+.category-tabs__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.category-tabs__btn:hover {
+  color: var(--c-ink-primary);
+  background: var(--c-surface-subtle);
+}
+
+.category-tabs__btn.is-active {
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-weight: 600;
+}
+
+.category-tabs__count {
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.directory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: min(64dvh, 620px);
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.directory-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.directory-item:hover {
+  background: var(--c-surface);
+  border-color: var(--c-border);
+}
+
+.directory-item.is-active {
+  background: var(--c-surface);
+  border-color: var(--c-accent-border);
+  color: var(--c-accent-text);
+  font-weight: 600;
+}
+
+.directory-item__avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.directory-item__avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.directory-item__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.directory-item__progress {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.directory-item__progress.is-ready {
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
+}
+
+.directory-item__progress.is-partial {
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+}
+
+.directory-item__progress.is-missing {
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+}
+
+.library-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.detail-header__identity {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.detail-header__title {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.detail-header__actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.detail-header__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.scope-pills,
+.status-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scope-pill {
+  padding: 4px 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface);
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.scope-pill:hover {
+  border-color: var(--c-border-strong);
+  color: var(--c-ink-primary);
+}
+
+.scope-pill.is-active {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-weight: 600;
+}
+
+.section-subhead h4,
+.assets-heading h4 {
+  margin: 0;
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.assets-heading__controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.pool-batch-select {
+  width: min(280px, 100%);
+}
+
+.pool-job-banner {
+  margin-bottom: 4px;
 }
 
 .draft-outfit-inline {
@@ -3016,54 +3510,11 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
-.library-filter-bar__subject-actions {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-left: auto;
-}
-
-.library-filter-bar__subject-actions :deep(.el-button + .el-button) {
-  margin-left: 0;
-}
-
-.owner-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-  margin: 0 0 14px;
-  color: var(--c-ink-secondary);
-  font-size: 13px;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-
-.scene-binding {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  margin-bottom: 16px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-md);
-  background: var(--c-surface-subtle);
-  font-size: 13px;
-  color: var(--c-ink-secondary);
-}
-
-.scene-binding .el-select {
-  width: 240px;
-  max-width: 100%;
-}
-
 /* 4 视角槽位卡片：内嵌已确认参考图缩略图；单槽位（场景/道具）采用左图右设定描述布局，消除右侧 75% 空置。 */
 .role-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 22px;
+  gap: 10px;
 }
 
 .role-grid--single {
@@ -3199,11 +3650,10 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--c-border);
 }
 
-.assets-heading h3,
-.task-history h3,
 .gen-dialog-section-title {
   margin: 0;
   color: var(--c-ink-primary);
@@ -3214,14 +3664,14 @@ onBeforeUnmount(() => {
 
 .image-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 184px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 176px), 1fr));
   gap: 12px;
 }
 
 .asset-card {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 8px;
   min-width: 0;
   border: 1px solid var(--c-border);
@@ -3234,7 +3684,7 @@ onBeforeUnmount(() => {
 .asset-card .el-image,
 .image-placeholder {
   width: 100%;
-  height: 200px;
+  height: 184px;
   background: var(--c-surface-subtle);
   border-radius: var(--radius-sm);
 }
@@ -3248,63 +3698,104 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
-.asset-card strong {
+.asset-card__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.asset-card__meta strong {
   color: var(--c-ink-primary);
-  line-height: 1.45;
+  font-size: 13px;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
-.asset-card > span {
+.asset-card__scope {
   color: var(--c-ink-muted);
   font-size: 12px;
 }
 
-.task-history {
-  margin-top: 22px;
-  padding-top: 18px;
-  border-top: 1px solid var(--c-border);
-}
-
-.task-history__select {
-  width: 520px;
-  max-width: 100%;
-  margin: 12px 0;
-}
-
-.task-actions {
+.asset-card__actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
 }
 
-.task-actions > span {
-  color: var(--c-ink-muted);
-  font-size: 12px;
-}
-
-.task-actions :deep(.el-button + .el-button) {
+.asset-card__actions :deep(.el-button + .el-button) {
   margin-left: 0;
 }
 
-.candidate {
-  margin-top: 16px;
+.reuse-dialog__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-bottom: 12px;
 }
 
-.candidate > strong {
-  display: block;
-  margin-bottom: 10px;
-  color: var(--c-ink-primary);
+.reuse-dialog__help {
+  margin: 0;
+  color: var(--c-ink-secondary);
   font-size: 13px;
 }
 
-.candidate-placeholder {
-  padding: 12px;
-  border: 1px dashed var(--c-border);
+.reuse-dialog__select {
+  width: 220px;
+  max-width: 100%;
+}
+
+.reuse-dialog__body {
+  min-height: 140px;
+  max-height: min(56dvh, 460px);
+  overflow-y: auto;
+}
+
+.reuse-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 10px;
+}
+
+.reuse-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  color: var(--c-ink-muted);
+  background: var(--c-surface);
+  cursor: pointer;
+}
+
+.reuse-card.is-selected {
+  border-color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+
+.reuse-card .el-image {
+  width: 100%;
+  height: 132px;
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+}
+
+.reuse-card__footer {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.reuse-card__label {
   font-size: 12px;
+  color: var(--c-ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gen-dialog-negative {
@@ -3583,6 +4074,25 @@ onBeforeUnmount(() => {
   display: none;
 }
 
+@media (max-width: 959.98px) {
+  .library-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .directory-list {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-height: none;
+    padding-bottom: 4px;
+  }
+
+  .directory-item {
+    width: auto;
+    flex: 0 0 auto;
+  }
+}
+
 @media (max-width: 1023.98px) {
   .role-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3606,16 +4116,8 @@ onBeforeUnmount(() => {
     padding: 14px;
   }
 
-  .owner-selector,
-  .outfit-scope-selector,
-  .scene-binding .el-select {
-    max-width: 100%;
+  .pool-batch-select {
     width: 100%;
-  }
-
-  .library-filter-bar__subject-actions {
-    width: 100%;
-    margin-left: 0;
   }
 
   .role-grid,

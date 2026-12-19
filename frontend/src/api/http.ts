@@ -10,7 +10,8 @@ export type RequestOptions = RequestInit & {
 /** 拼接查询参数，自动忽略 undefined 与 null，避免各 API 模块手写字符串拼接。 */
 export const buildRequestUrl = (url: string, query?: QueryParams): string => {
   if (!query) return url
-  const params = query instanceof URLSearchParams ? new URLSearchParams(query) : new URLSearchParams()
+  const params =
+    query instanceof URLSearchParams ? new URLSearchParams(query) : new URLSearchParams()
   if (!(query instanceof URLSearchParams)) {
     for (const [key, value] of Object.entries(query)) {
       if (value === undefined || value === null) continue
@@ -37,16 +38,77 @@ const buildRequestHeaders = (options: RequestInit): Headers => {
   return headers
 }
 
+export type DrawingScope = {
+  id: number
+  project_id: number
+  script_id: number
+  render_project_id: number
+  render_script_id: number
+}
+
+let drawing: DrawingScope | null = null
+let drawingController = new AbortController()
+
+export const currentDrawing = () => drawing
+
+export function setDrawingScope(scope: DrawingScope | null) {
+  drawingController.abort()
+  drawingController = new AbortController()
+  drawing = scope
+}
+
+/** 路由始终使用作者项目和剧本。绘制请求在发送前绑定版本，并单独核对资源归属。 */
+function scopedUrl(url: string, method: string | undefined) {
+  const scope = drawing
+  const visual =
+    /^\/api\/(visual-settings|references|image-specs|image-generation|consistency-evaluations)\//.test(
+      url,
+    ) &&
+    !/^\/api\/(references\/catalog|image-specs\/presets|image-generation\/tools)(\/|$)/.test(url)
+  const reading =
+    (!method || method === 'GET') &&
+    (/^\/api\/scripts\/\d+\/(pages|characters|scenes)$/.test(url) ||
+      /^\/api\/outline\/projects\/\d+\/characters$/.test(url))
+  if (!scope || (!visual && !reading)) return { url, scope: null }
+  const endpoint = url.replace(/\/(projects|scripts)\/(\d+)(?=\/|$)/, (_match, kind, raw) => {
+    const project = kind === 'projects'
+    if (Number(raw) !== (project ? scope.project_id : scope.script_id))
+      throw new DOMException('Scope changed', 'AbortError')
+    return '/' + kind + '/' + (project ? scope.render_project_id : scope.render_script_id)
+  })
+  return { url: buildRequestUrl(endpoint, { drawing_version_id: scope.id }), scope }
+}
+
+/** 仅转换响应中的资源归属。冻结快照、提示词和任务参数始终保留原样。 */
+function restoreOwner<T>(value: T, scope: DrawingScope | null): T {
+  if (!scope || !value || typeof value !== 'object') return value
+  if (Array.isArray(value)) {
+    for (const row of value) restoreOwner(row, scope)
+  } else {
+    const item = value as Record<string, unknown>
+    if (item.project_id === scope.render_project_id) item.project_id = scope.project_id
+    if (item.script_id === scope.render_script_id) item.script_id = scope.script_id
+    for (const key of ['items', 'job', 'task', 'tasks', 'script', 'characters', 'bindings']) {
+      if (key in item) restoreOwner(item[key], scope)
+    }
+  }
+  return value
+}
+
 /**
  * 统一 HTTP 请求封装：自动附加语言头、处理 204/空响应、透传 AbortSignal 并映射后端稳定错误码。
  */
 export const request = async <T>(url: string, options: RequestOptions = {}): Promise<T> => {
   const { query, ...init } = options
-  const response = await fetch(buildRequestUrl(url, query), {
+  const binding = scopedUrl(url, init.method)
+  const active = drawingController
+  const response = await fetch(buildRequestUrl(binding.url, query), {
     ...init,
+    ...(binding.scope && !init.signal ? { signal: active.signal } : {}),
     headers: buildRequestHeaders(init),
   })
 
+  if (binding.scope && active.signal.aborted) throw new DOMException('Scope changed', 'AbortError')
   if (!response.ok) {
     throw await parseApiErrorResponse(response)
   }
@@ -64,8 +126,8 @@ export const request = async <T>(url: string, options: RequestOptions = {}): Pro
     if (!text.trim()) {
       return undefined as T
     }
-    return JSON.parse(text) as T
+    return restoreOwner(JSON.parse(text) as T, binding.scope)
   }
 
-  return (await response.json()) as T
+  return restoreOwner((await response.json()) as T, binding.scope)
 }
