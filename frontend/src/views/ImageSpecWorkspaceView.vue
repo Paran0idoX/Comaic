@@ -2268,6 +2268,18 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+@media (min-width: 1440px) {
+  .spec-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 2100px) {
+  .spec-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .spec-card {
   display: flex;
   flex-direction: column;

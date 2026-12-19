@@ -48,6 +48,20 @@ import {
 import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import ReferenceLibrary from '@/components/referenceLibrary/ReferenceLibrary.vue'
 import { outfitLabel } from '@/components/referenceLibrary/referenceLibrary'
+
+/** 角色卡片内部已标明角色名，自动剥离造型名前缀中重复的角色名，避免冗长换行。 */
+const compactOutfitName = (characterName: string, outfitName: string): string => {
+  const trimmedName = outfitName.trim()
+  const trimmedChar = characterName.trim()
+  if (!trimmedChar) return trimmedName
+  const prefixes = [`${trimmedChar} · `, `${trimmedChar}·`, `${trimmedChar} - `, `${trimmedChar}-`]
+  for (const prefix of prefixes) {
+    if (trimmedName.startsWith(prefix) && trimmedName.length > prefix.length) {
+      return trimmedName.slice(prefix.length).trim()
+    }
+  }
+  return trimmedName
+}
 import ProjectSceneDialog, {
   type ProjectSceneFormPayload,
 } from '@/components/visualSettings/ProjectSceneDialog.vue'
@@ -1491,50 +1505,55 @@ watch(
                       <button
                         type="button"
                         class="outfit-chip__trigger"
+                        :title="outfit.name"
                         @click="openDetailDrawer('outfit', outfit.name, outfit)"
                       >
-                        <span class="outfit-chip__name">{{ outfit.name }}</span>
+                        <span class="outfit-chip__name">
+                          {{ compactOutfitName(char.name, outfit.name) }}
+                        </span>
                         <span class="outfit-chip__version tabular">v{{ outfit.version }}</span>
                       </button>
-                      <el-tag
-                        size="small"
-                        :type="
-                          outfit.status === 'approved'
-                            ? 'success'
-                            : outfit.status === 'draft'
-                              ? 'warning'
-                              : 'info'
-                        "
-                        effect="plain"
-                      >
-                        {{ t(`visualSettings.status.${outfit.status}`) }}
-                      </el-tag>
-                      <el-button
-                        size="small"
-                        text
-                        @click="openCreateOutfit(char.id, null, outfit)"
-                      >
-                        {{ t('visualSettings.copyOutfit') }}
-                      </el-button>
-                      <el-button
-                        v-if="outfit.status === 'approved'"
-                        size="small"
-                        text
-                        type="warning"
-                        @click="handleArchiveOutfit(outfit)"
-                      >
-                        {{ t('visualSettings.archive') }}
-                      </el-button>
-                      <el-button
-                        v-else-if="outfit.status === 'archived'"
-                        size="small"
-                        text
-                        type="primary"
-                        :icon="RefreshLeft"
-                        @click="handleRestoreOutfit(outfit)"
-                      >
-                        {{ t('visualSettings.restore') }}
-                      </el-button>
+                      <div class="outfit-chip__actions">
+                        <el-tag
+                          size="small"
+                          :type="
+                            outfit.status === 'approved'
+                              ? 'success'
+                              : outfit.status === 'draft'
+                                ? 'warning'
+                                : 'info'
+                          "
+                          effect="plain"
+                        >
+                          {{ t(`visualSettings.status.${outfit.status}`) }}
+                        </el-tag>
+                        <el-button
+                          size="small"
+                          text
+                          @click="openCreateOutfit(char.id, null, outfit)"
+                        >
+                          {{ t('visualSettings.copyOutfit') }}
+                        </el-button>
+                        <el-button
+                          v-if="outfit.status === 'approved'"
+                          size="small"
+                          text
+                          type="warning"
+                          @click="handleArchiveOutfit(outfit)"
+                        >
+                          {{ t('visualSettings.archive') }}
+                        </el-button>
+                        <el-button
+                          v-else-if="outfit.status === 'archived'"
+                          size="small"
+                          text
+                          type="primary"
+                          :icon="RefreshLeft"
+                          @click="handleRestoreOutfit(outfit)"
+                        >
+                          {{ t('visualSettings.restore') }}
+                        </el-button>
+                      </div>
                     </div>
                   </div>
                   <div class="entity-item__actions">
@@ -2257,8 +2276,9 @@ watch(
 .outfit-chip {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 8px;
   min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--c-border);
@@ -2276,6 +2296,7 @@ watch(
 .outfit-chip__trigger {
   display: inline-flex;
   align-items: center;
+  flex: 1 1 auto;
   gap: 5px;
   min-width: 0;
   padding: 2px 4px;
@@ -2295,12 +2316,26 @@ watch(
 
 .outfit-chip__name {
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .outfit-chip__version {
+  flex-shrink: 0;
   color: var(--c-ink-secondary);
   font-size: 11px;
+}
+
+.outfit-chip__actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.outfit-chip__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .entity-item__actions {

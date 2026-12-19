@@ -2042,14 +2042,17 @@ onBeforeUnmount(() => {
 
     <template v-else-if="selectedOwner">
       <p
-        v-if="category !== 'character' && selectedOwner.description"
+        v-if="category !== 'character' && selectedOwner.description && activeCategoryRoles.length > 1"
         class="owner-summary"
       >
         <span>{{ selectedOwner.description }}</span>
       </p>
 
-      <!-- 4 视角（或场景/道具）槽位卡片：直接内嵌已确认参考图缩略图 -->
-      <div class="role-grid">
+      <!-- 4 视角（或单槽场景/道具左图右文布局）：消除场景/道具 1 槽位套 4 列网格留下的 75% 空白死区 -->
+      <div
+        class="role-grid"
+        :class="{ 'role-grid--single': activeCategoryRoles.length === 1 }"
+      >
         <article v-for="role in activeCategoryRoles" :key="role" class="role-card">
           <div class="role-card__header">
             <strong>{{ roleLabel(role) }}</strong>
@@ -2108,6 +2111,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </article>
+        <aside
+          v-if="activeCategoryRoles.length === 1"
+          class="role-single-context"
+        >
+          <div class="role-single-context__header">
+            <strong>{{ selectedOwner.name }}</strong>
+            <span class="role-single-context__kind">
+              {{ t(`referenceLibrary.categories.${category}`) }}
+            </span>
+          </div>
+          <p class="role-single-context__desc">
+            {{ selectedOwner.description || t('referenceLibrary.fixedSceneHelp') }}
+          </p>
+        </aside>
       </div>
 
       <div class="assets-heading">
@@ -3041,12 +3058,56 @@ onBeforeUnmount(() => {
   max-width: 100%;
 }
 
-/* 4 视角槽位卡片：内嵌已确认参考图缩略图 */
+/* 4 视角槽位卡片：内嵌已确认参考图缩略图；单槽位（场景/道具）采用左图右设定描述布局，消除右侧 75% 空置。 */
 .role-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 22px;
+}
+
+.role-grid--single {
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.role-single-context {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.role-single-context__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.role-single-context__header strong {
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.role-single-context__kind {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+}
+
+.role-single-context__desc {
+  margin: 0;
+  max-width: 72ch;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .role-card {
@@ -3557,7 +3618,8 @@ onBeforeUnmount(() => {
     margin-left: 0;
   }
 
-  .role-grid {
+  .role-grid,
+  .role-grid--single {
     grid-template-columns: minmax(0, 1fr);
   }
 
