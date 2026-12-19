@@ -4076,7 +4076,7 @@ onBeforeUnmount(() => {
 }
 
 .generation-param-bar__item--tool {
-  width: 248px;
+  width: 220px;
   max-width: 100%;
 }
 
@@ -4459,7 +4459,12 @@ onBeforeUnmount(() => {
 
 .page-result__header {
   justify-content: space-between;
+  flex-wrap: nowrap;
   margin-bottom: 10px;
+}
+
+.page-result__header > .el-button {
+  flex-shrink: 0;
 }
 
 .page-result__title h3 {

@@ -1732,7 +1732,7 @@ export const messages = {
           ultra_4k: '4K · 16MP',
         },
         scopeSummary: '{pages} 页 × {candidates} = {total} 张',
-        selectPagesHint: '请勾选要生成的页，或点击单页“生成本页”',
+        selectPagesHint: '勾选页批量出图，或单页生成',
       },
       advancedDrawer: {
         title: '高级参数与批次记录',
@@ -4602,7 +4602,7 @@ export const messages = {
           ultra_4k: '4K · 16MP',
         },
         scopeSummary: '{pages}p × {candidates} = 1 img | {pages}p × {candidates} = {total} imgs',
-        selectPagesHint: 'Select pages to batch-generate, or click “Generate Page”',
+        selectPagesHint: 'Select pages or generate one',
       },
       advancedDrawer: {
         title: 'Advanced Settings & Batches',

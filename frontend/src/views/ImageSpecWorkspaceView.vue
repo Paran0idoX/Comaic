@@ -1861,16 +1861,6 @@ onBeforeUnmount(() => {
             :aria-label="t('imageSpecs.search')"
           />
           <span class="workspace-toolbar__spacer" />
-          <el-button
-            v-if="staleSpecPageCount > 0"
-            size="small"
-            plain
-            type="warning"
-            :disabled="!canCompile"
-            @click="recompileStalePages"
-          >
-            {{ t('imageSpecs.actions.recompileStale') }}
-          </el-button>
           <span class="spec-result-toolbar__count tabular">
             {{
               t('imageSpecs.resultCount', { count: filteredPageEntries.length }, filteredPageEntries.length)
