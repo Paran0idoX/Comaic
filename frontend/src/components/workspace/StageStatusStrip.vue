@@ -396,13 +396,13 @@ const handlePrimaryAction = async () => {
 
 .stage-strip__list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 1px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 0;
   margin: 0;
   padding: 0;
   list-style: none;
   border-top: 1px solid var(--c-border);
-  background: var(--c-border);
+  background: var(--c-surface);
 }
 
 .stage-strip__item {
@@ -412,6 +412,7 @@ const handlePrimaryAction = async () => {
   min-width: 0;
   padding: 10px 14px;
   background: var(--c-surface);
+  box-shadow: inset -1px -1px 0 var(--c-border);
 }
 
 .stage-strip__item-icon {

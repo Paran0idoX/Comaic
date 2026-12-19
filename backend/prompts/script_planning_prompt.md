@@ -18,7 +18,7 @@
 - 可复用目录不是全部允许地点的白名单。剧情需要校园外景而目录只有教室、走廊时，必须新增校园地点并填写 reference_subject_key=null，不能一面要求画校园，一面只给 Writer 室内场景。不能把新地点留给 Writer 自行补建。
 - 每段必须包含 scenes：该分段会用到的中心化场景设定列表。
 - 每个 scene 必须包含：scene_key、reference_subject_key、name、location_type、environment_details、color_palette。
-- scene 只定义固定地点：建筑、布局、材质、固定陈设和固有颜色。不要在名称、key、环境描述或色彩里固化天气、时段、光照、剧情氛围、门窗开合或临时物件状态，也不要把地面脏鞋印、散落外卖袋、快递纸箱等临时杂物写死进固定场景。
+- scene 只定义固定地点：建筑、布局、材质、固定陈设和固有颜色。不要在名称、key、环境描述或色彩里固化天气、时段、光照、剧情氛围、门窗开合或临时物件状态，也不要把地面脏鞋印、散落外卖袋、快递纸箱等临时杂物或“贴满价目表、告示牌、广告海报”等文字标牌写死进固定场景（临街玻璃门窗与墙面保持简洁通透的素面材质）。
 - scene_key 是固定地点标识；同一地点的白天/夜晚、晴天/雨天必须复用同一个 scene_key，不得拆成不同场景。这些条件由 Writer 在每页 scene_conditions 中表达。
 - 先检查输入中的固定地点目录；复用地点时 reference_subject_key 必须逐字复制目录 key，固定设定沿用目录内容。新地点 reference_subject_key=null；不根据相似名称合并不同地点。
 - 如果用户消息指定只规划一个目标页，只返回一个 section，section_no=1、page_start=page_end=目标页码；不要规划其它页。

@@ -4354,13 +4354,13 @@ onBeforeUnmount(() => {
 }
 
 .result-toolbar :deep(.el-input) {
-  flex: 1 1 180px;
+  flex: 1 1 150px;
   min-width: 0;
-  max-width: 240px;
+  max-width: 200px;
 }
 
 .result-toolbar :deep(.el-select) {
-  width: 140px;
+  width: 124px;
 }
 
 .page-range-popover {
