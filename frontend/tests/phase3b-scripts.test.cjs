@@ -85,11 +85,30 @@ test('scriptUi 正确解析两步页签与筛选、映射逐规则 JSON Pointer�
   assert.equal(scriptUi.matchesScriptPageStatusFilter(samplePages[0], 'pending'), false)
   assert.deepEqual(scriptUi.countScriptPagesByFilter(samplePages), {
     all: 4,
+    unwritten: 0,
     passed: 1,
     pending: 2,
     failed: 1,
     manual: 2,
     outdated: 2,
+  })
+  // 未写作空白页仅归入 unwritten，不混入 pending（待审查），确保与审查待处理按钮计数一致
+  const mixedPages = [
+    { script_review_status: 'unreviewed', script_source: 'generated', plan_outdated: false, visual_description: '' },
+    { script_review_status: 'unreviewed', script_source: 'generated', plan_outdated: false, visual_description: '正文内容' },
+    { script_review_status: 'passed', script_source: 'generated', plan_outdated: false, visual_description: '已通过正文' },
+  ]
+  assert.equal(scriptUi.matchesScriptPageStatusFilter(mixedPages[0], 'unwritten'), true)
+  assert.equal(scriptUi.matchesScriptPageStatusFilter(mixedPages[0], 'pending'), false)
+  assert.equal(scriptUi.matchesScriptPageStatusFilter(mixedPages[1], 'pending'), true)
+  assert.deepEqual(scriptUi.countScriptPagesByFilter(mixedPages), {
+    all: 3,
+    unwritten: 1,
+    passed: 1,
+    pending: 1,
+    failed: 0,
+    manual: 0,
+    outdated: 0,
   })
 
   // 时间线事件格式化与技术详情（F8）

@@ -1687,9 +1687,9 @@ test('Phase 3D 静态红线校验：零 el-badge、零空 el-tab-pane、零 110p
   assert.equal(emojiRe.test(JSON.stringify(exportsObj.messages.en.imageSpecs)), false)
   assert.equal(emojiRe.test(JSON.stringify(exportsObj.messages.zh.imageGeneration)), false)
   assert.equal(emojiRe.test(JSON.stringify(exportsObj.messages.en.imageGeneration)), false)
-  assert.equal(exportsObj.messages.zh.imageSpecs.actions.recompileStale, '仅重编过期页')
+  assert.equal(exportsObj.messages.zh.imageSpecs.actions.recompileStale, '更新过期页')
   assert.equal(exportsObj.messages.zh.imageGeneration.actions.stripPreview, '整本连看')
-  assert.equal(exportsObj.messages.zh.imageGeneration.actions.advancedParams, '展开高级参数')
+  assert.equal(exportsObj.messages.zh.imageGeneration.actions.advancedParams, '高级参数')
 
   // 验证 InfoTip-in-label 统一使用 for="" 模式，不保留死样式与旧省略号
   const configDrawerSrc = fs.readFileSync(

@@ -89,7 +89,7 @@ async function capture(name) {
   })
   const base = `http://127.0.0.1:${server.address().port}`
   await page.goto(`${base}/image-generation?project_id=1&script_id=11&tab=results`)
-  await page.getByRole('button', { name: '快速选图', exact: true }).click()
+  await page.getByRole('button', { name: '逐张挑图', exact: true }).click()
   await card(1000).waitFor()
   await check('桌面及窄屏保持图片独立滚动、底部按钮可见，文案完整', async () => {
     for (const [width, height] of [[1440, 1000], [1280, 900], [390, 844], [360, 640]]) {

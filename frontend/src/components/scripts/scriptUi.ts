@@ -8,7 +8,14 @@ import type { StageStatusItem } from '@/components/workspace/stageStatus'
 import type { ScriptRunEventEntry } from '@/runs/scriptWriting'
 
 export type ScriptWorkspaceStep = 'plan' | 'write'
-export type ScriptPageStatusFilter = 'all' | 'passed' | 'pending' | 'failed' | 'manual' | 'outdated'
+export type ScriptPageStatusFilter =
+  | 'all'
+  | 'unwritten'
+  | 'passed'
+  | 'pending'
+  | 'failed'
+  | 'manual'
+  | 'outdated'
 
 export type ScriptTimelineItem = {
   id: number
@@ -47,6 +54,7 @@ export type ScriptEditorFieldKey =
 
 const VALID_STATUS_FILTERS = new Set<ScriptPageStatusFilter>([
   'all',
+  'unwritten',
   'passed',
   'pending',
   'failed',
@@ -84,17 +92,27 @@ export const parseScriptStatusFilter = (raw: unknown): ScriptPageStatusFilter =>
     : 'all'
 }
 
+/** 判断单页是否已有页面正文（未传 visual_description 字段的精简对象默认视为已写）。 */
+export const isScriptPageWritten = (
+  page: { visual_description?: string | null },
+): boolean => (page.visual_description === undefined ? true : Boolean(page.visual_description?.trim()))
+
 /** 按审查/来源/规划过期状态判断单页是否命中当前筛选胶囊。 */
 export const matchesScriptPageStatusFilter = (
-  page: Pick<ScriptPage, 'script_review_status' | 'script_source' | 'plan_outdated'>,
+  page: Pick<ScriptPage, 'script_review_status' | 'script_source' | 'plan_outdated'> & {
+    visual_description?: string | null
+  },
   statusFilter: ScriptPageStatusFilter,
 ): boolean => {
+  const written = isScriptPageWritten(page)
   if (statusFilter === 'all') return true
+  if (statusFilter === 'unwritten') return !written
   if (statusFilter === 'passed') return page.script_review_status === 'passed'
   if (statusFilter === 'failed') return page.script_review_status === 'failed'
   if (statusFilter === 'pending') {
     return (
-      page.script_review_status === 'unreviewed' || page.script_review_status === 'reviewing'
+      written &&
+      (page.script_review_status === 'unreviewed' || page.script_review_status === 'reviewing')
     )
   }
   if (statusFilter === 'manual') return page.script_source === 'manual'
@@ -102,12 +120,15 @@ export const matchesScriptPageStatusFilter = (
   return true
 }
 
-/** 一次遍历计算 6 个状态筛选胶囊的页数，避免在模板中重复 filter。 */
+/** 一次遍历计算各状态筛选胶囊的页数，使“待审查”仅计已写作页，与顶部审查待处理按钮口径完全一致。 */
 export const countScriptPagesByFilter = (
-  pages: readonly Pick<ScriptPage, 'script_review_status' | 'script_source' | 'plan_outdated'>[],
+  pages: readonly (Pick<ScriptPage, 'script_review_status' | 'script_source' | 'plan_outdated'> & {
+    visual_description?: string | null
+  })[],
 ): Record<ScriptPageStatusFilter, number> => {
   const counts: Record<ScriptPageStatusFilter, number> = {
     all: pages.length,
+    unwritten: 0,
     passed: 0,
     pending: 0,
     failed: 0,
@@ -115,10 +136,12 @@ export const countScriptPagesByFilter = (
     outdated: 0,
   }
   for (const page of pages) {
+    const written = isScriptPageWritten(page)
+    if (!written) counts.unwritten += 1
     if (page.script_review_status === 'passed') counts.passed += 1
     if (
-      page.script_review_status === 'unreviewed' ||
-      page.script_review_status === 'reviewing'
+      written &&
+      (page.script_review_status === 'unreviewed' || page.script_review_status === 'reviewing')
     ) {
       counts.pending += 1
     }
