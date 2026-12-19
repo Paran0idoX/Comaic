@@ -59,3 +59,28 @@ test('references are optional and evaluation benchmarks never gate image selecti
   assert.equal(zh.settings.tabs.imageTools, '生图工具')
   assert.equal(en.settings.tabs.imageTools, 'Image Tools')
 })
+
+test('all zh and en i18n messages compile cleanly under vue-i18n without unescaped braces', () => {
+  const { createI18n } = require('vue-i18n')
+  const i18n = createI18n({ legacy: false, locale: 'zh', messages: exportsObject.messages })
+  const errors = []
+  for (const locale of ['zh', 'en']) {
+    for (const key of flatten(exportsObject.messages[locale])) {
+      try {
+        const rendered = i18n.global.t(key, {}, { locale })
+        assert.equal(typeof rendered, 'string')
+      } catch (error) {
+        errors.push(`${locale}.${key}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  assert.deepEqual(errors, [])
+  assert.equal(
+    i18n.global.t('visualSettings.scenes.spatialRelationsPlaceholder', {}, { locale: 'zh' }),
+    '输入 JSON 对象（键值对格式）',
+  )
+  assert.equal(
+    i18n.global.t('visualSettings.scenes.spatialRelationsPlaceholder', {}, { locale: 'en' }),
+    'Enter a JSON object (key-value pairs)',
+  )
+})
