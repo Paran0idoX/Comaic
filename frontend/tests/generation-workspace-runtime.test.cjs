@@ -340,6 +340,7 @@ const harness = (kind = 'image', query = {}) => {
       }),
     },
     '@/utils/datetime': { formatLocalNowTime: () => '', formatLocalDateTime: () => '2026-10-01 09:00' },
+    '@/utils/imageUrl': createSrcLoader().load('@/utils/imageUrl'),
     '@/utils/comfyWorkflowParser': createSrcLoader().load('@/utils/comfyWorkflowParser'),
     '@/utils/resolutionPresets': createSrcLoader().load('@/utils/resolutionPresets'),
     '@/utils/workspaceActivity': workspaceActivityMod,
@@ -1902,5 +1903,27 @@ test('十页试画仅发送第十页，隐藏选择明确计数，空筛选不�
     assert.equal(h.generated.length,1)
     assert.deepEqual(h.generated[0].payload.expected_scope, {220:'preview-9'})
     assert.deepEqual(h.state.selectedPageIds.value, [])
+  } finally { h.close() }
+})
+
+test('点击开始出图默认选中所有未生成页面，已有勾选时保留原范围', async () => {
+  const h = harness('image')
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    h.state.pages.value = [
+      { ...h.page(11), page_id: 301, page_no: 1, images: [{ id: 1, object_url: '/a.png', status: 'succeeded' }] },
+      { ...h.page(11), page_id: 302, page_no: 2, images: [] },
+      { ...h.page(11), page_id: 303, page_no: 3, images: [] },
+    ]
+    h.state.selectedPageIds.value = []
+    h.state.openStartGenerationScope()
+    assert.equal(h.state.checkScope.value, true)
+    assert.deepEqual(h.state.selectedPageIds.value, [302, 303])
+
+    h.state.checkScope.value = false
+    h.state.selectedPageIds.value = [301]
+    h.state.openStartGenerationScope()
+    assert.equal(h.state.checkScope.value, true)
+    assert.deepEqual(h.state.selectedPageIds.value, [301])
   } finally { h.close() }
 })

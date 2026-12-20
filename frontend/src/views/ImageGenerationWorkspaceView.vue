@@ -2,6 +2,7 @@
 import {
   ArrowDown,
   Close,
+  InfoFilled,
   MoreFilled,
   Picture,
   Reading,
@@ -12,6 +13,7 @@ import {
   Switch,
   VideoPause,
   View,
+  Warning,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
@@ -130,6 +132,7 @@ import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
 import { formatLocalDateTime, formatLocalNowTime } from '@/utils/datetime'
+import { thumbnailUrl } from '@/utils/imageUrl'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 
 type TimelineLevel = 'primary' | 'success' | 'warning' | 'danger' | 'info'
@@ -2688,6 +2691,13 @@ onBeforeUnmount(() => {
 const checkScope = ref(false)
 const showParams = ref(false)
 
+const openStartGenerationScope = () => {
+  if (selectedPageIds.value.length === 0) {
+    selectMissing()
+  }
+  checkScope.value = true
+}
+
 const openScopeForPage = (page: ImageGenerationPage) => {
   selectedPageIds.value = [page.page_id]
   checkScope.value = true
@@ -2786,13 +2796,13 @@ const pageFolioTone = (
         </el-button>
         <el-button
           size="small"
-          :class="{ 'ai-gradient-button': canGenerate }"
+          class="ai-gradient-button"
           type="primary"
           :icon="Picture"
           :loading="visibleGenerationRunning && generating"
           :disabled="generationRunning || !pages.length"
           :title="generateDisabledHint"
-          @click="checkScope = true"
+          @click="openStartGenerationScope"
         >
           {{
             selectedPageIds.length > 0
@@ -2841,80 +2851,68 @@ const pageFolioTone = (
       <el-dialog
         v-model="checkScope"
         :title="t('workbench.checkScope')"
-        width="min(640px,94vw)"
+        width="min(460px, 94vw)"
+        class="scope-confirm-dialog"
         append-to-body
       >
-        <div class="editor-version">
-          <b
-            >{{
-              t(selectedPageIds.length ? 'workbench.selectedPages' : 'workbench.currentMatch')
-            }}　{{
-              t('workbench.count', {
-                n: targetPages.length,
-                k: normalizedCandidatesPerPage,
-                total: targetPages.length * normalizedCandidatesPerPage,
-              })
-            }}</b
-          >
-          <p>
-            {{ selectedWorkflow?.name }} · {{ generationForm.width }} × {{ generationForm.height }}
-          </p>
-          <div class="editor-wrap">
-            {{
-              targetPages.length
-                ? t('workbench.scopePages', {
-                    numbers: targetPages.map((p) => p.page_no).join('、'),
+        <div class="scope-confirm">
+          <div class="scope-confirm__summary">
+            <div class="scope-confirm__headline">
+              <span class="scope-confirm__mode">
+                {{ t(selectedPageIds.length ? 'workbench.selectedPages' : 'workbench.currentMatch') }}
+              </span>
+              <strong class="scope-confirm__count tabular">
+                {{
+                  t('workbench.count', {
+                    n: targetPages.length,
+                    k: normalizedCandidatesPerPage,
+                    total: targetPages.length * normalizedCandidatesPerPage,
                   })
-                : t('workbench.emptyScope')
-            }}
+                }}
+              </strong>
+            </div>
+            <p class="scope-confirm__spec tabular">
+              {{ selectedWorkflow?.name }} · {{ generationForm.width }} × {{ generationForm.height }}
+            </p>
           </div>
-          <p v-if="hiddenSelections" class="diff-removed">
-            {{ t('workbench.hiddenSelected', { n: hiddenSelections }) }}
-          </p>
-          <p>
-            {{
-              t('workbench.existing', {
-                drawn: targetPages.filter((p) => p.images.length).length,
-                chosen: targetPages.filter((p) => p.selected_image_id).length,
-              })
-            }}
-          </p>
-          <div class="editor-row">
-            <el-button
-              size="small"
-              plain
-              :disabled="pages.length === generatedPageCount"
-              @click="selectMissing"
-            >
-              {{ t('workbench.fillMissing') }}
-            </el-button>
-            <el-button
-              size="small"
-              plain
-              :disabled="!filteredPages.length"
-              @click="selectedPageIds = filteredPages.map((p) => p.page_id)"
-            >
-              {{ t('workbench.matched') }}
-            </el-button>
-            <el-button
-              size="small"
-              plain
-              :disabled="!sortedPages.length"
-              @click="selectedPageIds = sortedPages.map((x) => x.page_id)"
-            >
-              {{ t('workbench.book') }}
-            </el-button>
+
+          <div v-if="!targetPages.length" class="scope-confirm__alert scope-confirm__alert--warning">
+            <el-icon :size="14" aria-hidden="true"><Warning /></el-icon>
+            <span>{{ t('workbench.emptyScope') }}</span>
           </div>
-          <p v-if="targetPages.some((p) => !pageSpecificationReady(p))" class="diff-removed">
-            {{ t('workbench.checkSpec') }}
-          </p>
-          <div class="editor-row">
-            <el-button @click="checkScope = false">{{ t('workbench.back') }}</el-button>
-            <el-button type="primary" :disabled="!canGenerate" @click="submitScope">
-              {{ t('workbench.submitPages', { n: targetPages.length }) }}
-            </el-button>
+
+          <div v-if="hiddenSelections" class="scope-confirm__alert scope-confirm__alert--warning">
+            <el-icon :size="14" aria-hidden="true"><Warning /></el-icon>
+            <span>{{ t('workbench.hiddenSelected', { n: hiddenSelections }) }}</span>
           </div>
+
+          <div
+            v-if="targetPages.some((p) => !pageSpecificationReady(p))"
+            class="scope-confirm__alert scope-confirm__alert--danger"
+          >
+            <el-icon :size="14" aria-hidden="true"><Warning /></el-icon>
+            <span>{{ t('workbench.checkSpec') }}</span>
+          </div>
+
+          <p class="scope-confirm__note tabular">
+            <el-icon :size="14" aria-hidden="true"><InfoFilled /></el-icon>
+            <span>
+              {{
+                t('workbench.existing', {
+                  drawn: targetPages.filter((p) => p.images.length).length,
+                  chosen: targetPages.filter((p) => p.selected_image_id).length,
+                })
+              }}
+            </span>
+          </p>
         </div>
+
+        <template #footer>
+          <el-button @click="checkScope = false">{{ t('workbench.back') }}</el-button>
+          <el-button type="primary" :disabled="!canGenerate" @click="submitScope">
+            {{ t('workbench.submitPages', { n: targetPages.length }) }}
+          </el-button>
+        </template>
       </el-dialog>
 
       <EmptyGuidance v-if="!loading && workflows.length === 0" kind="missing-image-tool" compact />
@@ -3616,7 +3614,13 @@ const pageFolioTone = (
               </summary>
               <div>
                 <figure v-for="row in bookSources" :key="row.page_id">
-                  <img v-if="row.url" :src="row.url" loading="lazy" :alt="String(row.page_no)" />
+                  <img
+                    v-if="row.url"
+                    :src="thumbnailUrl(row.url, 160)"
+                    loading="lazy"
+                    decoding="async"
+                    :alt="String(row.page_no)"
+                  />
                   <figcaption>
                     {{
                       row.batch_task_id
@@ -3962,7 +3966,7 @@ const pageFolioTone = (
                 @click="openQuickPickerForPage(page.page_id)"
               >
                 <el-image
-                  :src="getActiveCardImage(page)!.object_url || ''"
+                  :src="thumbnailUrl(getActiveCardImage(page)!.object_url, 480)"
                   :alt="
                     t('imageGeneration.pages.candidateImage', {
                       page: page.page_no,
@@ -3997,7 +4001,12 @@ const pageFolioTone = (
                   :aria-label="`${t('workbench.candidate')} ${idx + 1}`"
                   @click="selectCardPreviewImage(page.page_id, img.id)"
                 >
-                  <img :src="img.object_url || ''" :alt="`${t('workbench.candidate')} ${idx + 1}`" loading="lazy" />
+                  <img
+                    :src="thumbnailUrl(img.object_url, 160)"
+                    :alt="`${t('workbench.candidate')} ${idx + 1}`"
+                    loading="lazy"
+                    decoding="async"
+                  />
                   <span v-if="img.is_selected" class="mini-thumb__final-dot" aria-hidden="true" />
                 </button>
               </div>
@@ -4212,7 +4221,9 @@ const pageFolioTone = (
     >
       <el-image
         v-if="detailImage?.object_url"
-        :src="detailImage.object_url"
+        :src="thumbnailUrl(detailImage.object_url, 960)"
+        :preview-src-list="[detailImage.object_url]"
+        preview-teleported
         :alt="t('imageGeneration.detail.title')"
         fit="contain"
         class="detail-image"
@@ -5594,5 +5605,118 @@ const pageFolioTone = (
   .page-prompt summary span {
     display: none;
   }
+}
+
+:global(.scope-confirm-dialog .el-dialog__header) {
+  margin-right: 0;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--c-border-subtle);
+}
+
+:global(.scope-confirm-dialog .el-dialog__title) {
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+:global(.scope-confirm-dialog .el-dialog__body) {
+  padding: 16px 20px;
+}
+
+:global(.scope-confirm-dialog .el-dialog__footer) {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--c-border-subtle);
+}
+
+.scope-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.scope-confirm__summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.scope-confirm__headline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.scope-confirm__mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.scope-confirm__count {
+  color: var(--c-ink-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.scope-confirm__spec {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.scope-confirm__alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.scope-confirm__alert .el-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.scope-confirm__alert--warning {
+  border-color: var(--c-job-suspended-border);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+}
+
+.scope-confirm__alert--danger {
+  border-color: var(--c-job-failed-border);
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
+}
+
+.scope-confirm__note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--c-ink-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.scope-confirm__note .el-icon {
+  flex-shrink: 0;
+  margin-top: 3px;
 }
 </style>

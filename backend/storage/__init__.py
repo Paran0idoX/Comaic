@@ -18,8 +18,17 @@ from backend.storage.factory import (
 )
 from backend.storage.local import LocalObjectStore
 from backend.storage.memory import InMemoryObjectStore
+from backend.storage.variants import (
+    ALLOWED_THUMBNAIL_WIDTHS,
+    VARIANT_PREFIX,
+    delete_image_variants,
+    image_variant_key,
+    normalize_thumbnail_width,
+    resolve_image_variant,
+)
 
 __all__ = [
+    "ALLOWED_THUMBNAIL_WIDTHS",
     "InMemoryObjectStore",
     "InvalidObjectKeyError",
     "LocalObjectStore",
@@ -27,11 +36,16 @@ __all__ = [
     "ObjectNotFoundError",
     "ObjectStorageError",
     "ObjectStore",
+    "VARIANT_PREFIX",
     "configure_object_store",
     "create_object_store",
+    "delete_image_variants",
     "get_object_store",
+    "image_variant_key",
+    "normalize_thumbnail_width",
     "object_url",
     "reset_object_store",
+    "resolve_image_variant",
     "validate_object_key",
     "validate_object_prefix",
 ]

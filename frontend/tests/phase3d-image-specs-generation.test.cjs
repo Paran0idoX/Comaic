@@ -31,6 +31,7 @@ function compileSfcSetup(relPath, stubs = {}) {
   runtime.paths = module.paths
   runtime.require = (id) => {
     if (Object.hasOwn(stubs, id)) return stubs[id]
+    if (id === '@/utils/imageUrl') return createSrcLoader().load('@/utils/imageUrl')
     if (id === 'vue') {
       return (
         stubs.vue ?? {

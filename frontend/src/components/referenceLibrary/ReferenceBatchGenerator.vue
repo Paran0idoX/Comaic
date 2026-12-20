@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute, type RouteLocationRaw } from 'vue-router'
 
 import { ApiError, apiErrorMessage } from '@/api/errors'
+import { currentDrawing } from '@/api/http'
 import type { ImageGenerationTool } from '@/api/imageGeneration'
 import {
   listImageSpecPresets,
@@ -527,6 +528,7 @@ let disposed = false
 type ActivePromptBatch = {
   token: number
   jobId: number
+  targetProjectId: number
   rows: PreparedRow[]
   rolesList: ReferenceRole[][]
   finished: Set<number>
@@ -800,7 +802,7 @@ const handlePromptBatchEvent = (event: JobStreamEvent, currentJob: BackgroundJob
   const projectId = event.data.project_id
   const index = event.data.index
   if (
-    projectId !== props.projectId ||
+    projectId !== activeBatch.targetProjectId ||
     typeof index !== 'number' ||
     !Number.isInteger(index) ||
     activeBatch.finished.has(index)
@@ -854,13 +856,19 @@ const handlePromptBatchError = (error: ApiError, currentJob: BackgroundJob | nul
   batch.resolve()
 }
 
+// 绘制版本模式下批量准备请求会被重写到 render_project_id，Job 的 target_id 与事件 project_id 均以此为准。
+const promptBatchTargetId = computed(() => {
+  const scope = currentDrawing()
+  return scope && scope.project_id === props.projectId ? scope.render_project_id : props.projectId
+})
+
 const promptBatchJob = useJob<ReferencePromptBatchRunState>(
   'comic_project',
-  () => props.projectId,
+  () => promptBatchTargetId.value,
   {
     kind: 'reference_prompt_batch',
     reducer: reduceReferencePromptBatchEvent,
-    initialState: () => createReferencePromptBatchRunState(props.projectId),
+    initialState: () => createReferencePromptBatchRunState(promptBatchTargetId.value),
     autoDiscover: true,
     discoverActiveOnly: true,
     onEvent: (event, currentJob) => handlePromptBatchEvent(event, currentJob),
@@ -934,6 +942,7 @@ const runPromptBatch = async (
       activeBatch = {
         token,
         jobId: job.id,
+        targetProjectId: job.target_id,
         rows: batchRows,
         rolesList: resolvedRolesList,
         finished: new Set<number>(),

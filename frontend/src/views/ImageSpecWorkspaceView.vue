@@ -88,6 +88,7 @@ import {
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
+import { thumbnailUrl } from '@/utils/imageUrl'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 
 type ReadinessItem = {
@@ -2107,7 +2108,9 @@ onBeforeUnmount(() => {
                         .slice(0, 4)"
                       :key="index"
                       :alt="it.label"
-                      :src="it.object_url || `/api/objects/${it.object_id}/content`"
+                      :src="thumbnailUrl(it.object_url || `/api/objects/${it.object_id}/content`, 160)"
+                      loading="lazy"
+                      decoding="async"
                       :title="it.label"
                     />
                   </span>
@@ -2381,8 +2384,9 @@ onBeforeUnmount(() => {
                 <el-image
                   v-if="asset"
                   fit="contain"
+                  lazy
                   :alt="assetOwnerLabel(asset)"
-                  :src="asset.object_url"
+                  :src="thumbnailUrl(asset.object_url, 480)"
                   :preview-src-list="[asset.object_url]"
                   preview-teleported
                 />

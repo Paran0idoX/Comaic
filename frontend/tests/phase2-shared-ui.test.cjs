@@ -29,6 +29,7 @@ function compileSfcSetup(relPath, stubs = {}) {
   runtime.paths = module.paths
   runtime.require = (id) => {
     if (Object.hasOwn(stubs, id)) return stubs[id]
+    if (id === '@/utils/imageUrl') return createSrcLoader().load('@/utils/imageUrl')
     if (id === 'vue') {
       return (
         stubs.vue ?? {
@@ -931,6 +932,10 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
   assert.match(unifiedSource, /var\(--c-canvas\)/)
   assert.match(unifiedSource, /unified-quick-select-popper/)
   assert.match(unifiedSource, /class="quick-image-trigger"/)
+  assert.ok(
+    unifiedSource.indexOf('class="quick-grid"') < unifiedSource.indexOf('class="quick-context"'),
+    '候选图网格应始终渲染在本页脚本与参考图上下文条上方',
+  )
   assert.match(comicSource, /<UnifiedQuickPicker/)
   assert.match(comicSource, /popper-class="unified-quick-select-popper"/)
   assert.match(refSource, /<UnifiedQuickPicker/)

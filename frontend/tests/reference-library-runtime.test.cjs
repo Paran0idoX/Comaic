@@ -426,6 +426,7 @@ const harness = (query = {}) => {
     '@/api/jobs': jobsApi,
     '@/api/references': api,
     '@/api/visualSettings': visualApi,
+    '@/utils/imageUrl': createSrcLoader().load('@/utils/imageUrl'),
     '@/stores/jobs': jobsStoreMod,
     '@/composables/useJob': useJobMod,
     '@/composables/useUnsavedGuard': useUnsavedGuardMod,

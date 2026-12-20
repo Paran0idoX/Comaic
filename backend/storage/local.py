@@ -182,8 +182,14 @@ class LocalObjectStore:
         for item in sorted(keys):
             yield item
 
-    def url_for(self, key: str, *, expires_in: int = 3600) -> str | None:
-        del expires_in
+    def url_for(
+        self,
+        key: str,
+        *,
+        expires_in: int = 3600,
+        width: int | None = None,
+    ) -> str | None:
+        del expires_in, width
         validate_object_key(key)
         return None
 

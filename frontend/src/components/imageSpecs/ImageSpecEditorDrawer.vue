@@ -9,6 +9,7 @@ import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import type { ReferencePlanData } from '@/components/workspace/referencePlan'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import { formatReferenceSlotLabel } from '@/utils/comfyWorkflowParser'
+import { thumbnailUrl } from '@/utils/imageUrl'
 
 export type ManualSpecCreateTarget = {
   page_id: number
@@ -529,11 +530,12 @@ defineExpose({
                 >
                   <div class="spec-editor-refs__option">
                     <img
-                      :src="asset.object_url"
+                      :src="thumbnailUrl(asset.object_url, 160)"
                       :alt="assetOptionLabel(asset)"
                       width="28"
                       height="28"
                       loading="lazy"
+                      decoding="async"
                       class="spec-editor-refs__option-thumb"
                     />
                     <span class="spec-editor-refs__option-label">{{ assetOptionLabel(asset) }}</span>
@@ -551,7 +553,7 @@ defineExpose({
                 <span class="spec-editor-refs__order tabular">#{{ index + 1 }}</span>
                 <span class="spec-editor-refs__slot-tag">{{ referenceSlotLabel(index) }}</span>
                 <el-image
-                  :src="asset.object_url"
+                  :src="thumbnailUrl(asset.object_url, 160)"
                   :alt="assetOptionLabel(asset)"
                   fit="contain"
                   lazy

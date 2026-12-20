@@ -61,10 +61,13 @@ def validate_object_prefix(prefix: str) -> str:
     return prefix
 
 
-def object_url(object_id: int | None) -> str | None:
-    """把存储对象 ID 映射为统一的内容访问路径。"""
+def object_url(object_id: int | None, *, width: int | None = None) -> str | None:
+    """把存储对象 ID 映射为统一的内容访问路径，可选附带缩略图宽度参数。"""
 
-    return f"/api/objects/{object_id}/content" if object_id is not None else None
+    if object_id is None:
+        return None
+    base = f"/api/objects/{object_id}/content"
+    return f"{base}?w={width}" if width is not None else base
 
 
 class ObjectStore(Protocol):
@@ -91,8 +94,14 @@ class ObjectStore(Protocol):
     def iter_keys(self, prefix: str = "") -> Iterator[str]:
         """按字典序遍历匹配前缀的对象键。"""
 
-    def url_for(self, key: str, *, expires_in: int = 3600) -> str | None:
-        """若后端支持预签名或直链 URL 则返回地址，否则返回 None。"""
+    def url_for(
+        self,
+        key: str,
+        *,
+        expires_in: int = 3600,
+        width: int | None = None,
+    ) -> str | None:
+        """若后端支持预签名或直链/CDN 缩放 URL 则返回地址，否则返回 None。"""
 
     def materialize(self, keys: Iterable[str]) -> AbstractContextManager[dict[str, Path]]:
         """把所需对象物化为本地可读路径映射，供评测子进程等外部工具消费。"""

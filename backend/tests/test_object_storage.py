@@ -987,3 +987,165 @@ def test_delete_tool_in_use_returns_409_and_unused_returns_204(
         removed = client.delete(f"/api/image-generation/tools/{unused_tool.id}")
         assert removed.status_code == 204
         assert db_session.get(ImageGenerationToolPreset, unused_tool.id) is None
+
+
+# ----------------------------------------------------------------------
+# 6. 缩略图按需衍生缓存、云端 307 宽度透传与 GC 联动测试
+# ----------------------------------------------------------------------
+
+
+def test_object_content_thumbnail_variants_cache_validation_and_singleflight(
+    db_session: Session,
+    isolated_object_store: LocalObjectStore,
+    monkeypatch,
+) -> None:
+    import backend.storage.variants as variants_module
+
+    large_png = _encode_image("PNG", color=(30, 120, 210), size=(1200, 1800))
+    small_png = _encode_image("PNG", color=(200, 80, 60), size=(120, 90))
+    ingest = ImageIngestService(db_session, isolated_object_store)
+    large_item = ingest.ingest(large_png)
+    small_item = ingest.ingest(small_png)
+    db_session.commit()
+
+    with _build_api_client(db_session) as client:
+        # 1. 非白名单宽度统一返回 422
+        for bad_w in (0, -1, 333, 2000):
+            invalid_res = client.get(f"/api/objects/{large_item.stored_object.id}/content?w={bad_w}")
+            assert invalid_res.status_code == 422
+            assert invalid_res.json()["detail"]["code"] == "common.validation_error"
+
+        # 2. 并发首次请求同一缩略图：单飞锁保证仅解码缩放一次并全部返回有效 WebP
+        render_calls = 0
+        render_lock = threading.Lock()
+        real_render = variants_module.render_thumbnail_webp
+
+        def _counting_render(raw: bytes, *, width: int) -> bytes:
+            nonlocal render_calls
+            with render_lock:
+                render_calls += 1
+            return real_render(raw, width=width)
+
+        monkeypatch.setattr(variants_module, "render_thumbnail_webp", _counting_render)
+        barrier = threading.Barrier(6)
+
+        def _fetch_thumb() -> tuple[int, str, bytes]:
+            barrier.wait()
+            res = client.get(f"/api/objects/{large_item.stored_object.id}/content?w=480")
+            return res.status_code, res.headers["content-type"], res.content
+
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            outcomes = [future.result() for future in [executor.submit(_fetch_thumb) for _ in range(6)]]
+
+        assert render_calls == 1
+        for status_code, content_type, body in outcomes:
+            assert status_code == 200
+            assert content_type == "image/webp"
+            with Image.open(io.BytesIO(body)) as decoded:
+                assert decoded.format == "WEBP"
+                assert decoded.size == (480, 720)
+
+        # 3. 已落盘缓存后，二次请求零解码直接命中
+        def _fail_if_rerendered(raw: bytes, *, width: int) -> bytes:
+            raise AssertionError("cached thumbnail should not trigger re-rendering")
+
+        monkeypatch.setattr(variants_module, "render_thumbnail_webp", _fail_if_rerendered)
+        cached_res = client.get(f"/api/objects/{large_item.stored_object.id}/content?w=480")
+        assert cached_res.status_code == 200
+        assert cached_res.headers["content-type"] == "image/webp"
+        assert cached_res.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert cached_res.headers["x-content-type-options"] == "nosniff"
+        monkeypatch.undo()
+
+        # 4. 原图小于请求宽度时不得放大，仅转码 WebP
+        small_res = client.get(f"/api/objects/{small_item.stored_object.id}/content?w=480")
+        assert small_res.status_code == 200
+        assert small_res.headers["content-type"] == "image/webp"
+        with Image.open(io.BytesIO(small_res.content)) as decoded_small:
+            assert decoded_small.size == (120, 90)
+
+
+def test_object_content_thumbnail_redirects_width_for_cloud_url_builder(
+    db_session: Session,
+) -> None:
+    store = InMemoryObjectStore(
+        url_builder=lambda key, expires, width=None: (
+            f"https://cdn.example.invalid/{key}?exp={expires}"
+            + (f"&x-oss-process=image/resize,w_{width}/format,webp" if width is not None else "")
+        )
+    )
+    configure_object_store(store)
+    ingested = ImageIngestService(db_session, store).ingest(_encode_image("PNG", size=(800, 600)))
+    db_session.commit()
+
+    with _build_api_client(db_session) as client:
+        thumb_res = client.get(
+            f"/api/objects/{ingested.stored_object.id}/content?w=480",
+            follow_redirects=False,
+        )
+        assert thumb_res.status_code == 307
+        assert "x-oss-process=image/resize,w_480/format,webp" in thumb_res.headers["location"]
+
+        orig_res = client.get(
+            f"/api/objects/{ingested.stored_object.id}/content",
+            follow_redirects=False,
+        )
+        assert orig_res.status_code == 307
+        assert "x-oss-process" not in orig_res.headers["location"]
+
+
+def test_gc_ignores_live_thumbnail_variants_and_cleans_orphan_variants(
+    db_session: Session,
+    isolated_object_store: LocalObjectStore,
+) -> None:
+    from backend.storage.variants import image_variant_key
+
+    project = ComicProject(title="Variant GC Test")
+    prop = ProjectProp(project=project, prop_key="watch-gc", name="Watch")
+    db_session.add_all([project, prop])
+    db_session.flush()
+
+    ingest = ImageIngestService(db_session, isolated_object_store)
+    live_img = ingest.ingest(_encode_image("PNG", color=(10, 20, 30), size=(640, 640)))
+    orphan_img = ingest.ingest(_encode_image("PNG", color=(40, 50, 60), size=(640, 640)))
+    db_session.add(
+        VisualAsset(
+            project_id=project.id,
+            entity_type=VisualEntityType.PROP,
+            prop_id=prop.id,
+            role=VisualAssetRole.PROP_REFERENCE,
+            object_id=live_img.stored_object.id,
+            sha256=live_img.sha256,
+            status=ApprovalStatus.APPROVED,
+            source=VisualAssetSource.UPLOAD,
+        )
+    )
+    old_ts = utc_now() - timedelta(hours=48)
+    live_img.stored_object.created_at = old_ts
+    orphan_img.stored_object.created_at = old_ts
+    db_session.commit()
+
+    # 为存活对象和待回收对象各生成一份缩略图，再放入一份已无原图的残留缩略图
+    with _build_api_client(db_session) as client:
+        assert client.get(f"/api/objects/{live_img.stored_object.id}/content?w=160").status_code == 200
+        assert client.get(f"/api/objects/{orphan_img.stored_object.id}/content?w=480").status_code == 200
+
+    live_variant = image_variant_key(live_img.sha256, 160)
+    orphan_variant = image_variant_key(orphan_img.sha256, 480)
+    dangling_variant = image_variant_key("a" * 64, 160)
+    isolated_object_store.put(dangling_variant, b"stale-webp", content_type="image/webp")
+
+    # dry_run：存活对象的缩略图不误报孤儿，无主衍生图报告在 orphan_blobs 中
+    dry = collect_unreferenced_objects(db_session, isolated_object_store, min_age_hours=24.0, dry_run=True)
+    assert live_variant not in dry.orphan_blobs
+    assert orphan_variant not in dry.orphan_blobs
+    assert dangling_variant in dry.orphan_blobs
+
+    # 正式回收：删过期原图时连带清理 orphan_variant，同时清理 dangling_variant，保留 live_variant
+    result = collect_unreferenced_objects(db_session, isolated_object_store, min_age_hours=24.0, dry_run=False)
+    assert result.deleted_objects == [orphan_img.stored_object.key]
+    assert live_variant not in result.orphan_blobs
+    assert dangling_variant not in result.orphan_blobs
+    assert isolated_object_store.exists(live_variant) is True
+    assert isolated_object_store.exists(orphan_variant) is False
+    assert isolated_object_store.exists(dangling_variant) is False

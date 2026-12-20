@@ -85,6 +85,7 @@ import WorkspaceContextBar from '@/components/workspace/WorkspaceContextBar.vue'
 import { useUnsavedGuard } from '@/composables/useUnsavedGuard'
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useProjectContextStore } from '@/stores/projectContext'
+import { thumbnailUrl } from '@/utils/imageUrl'
 import { normalizeActivityStatus, positiveId, taskProgressPercent } from '@/utils/workspaceActivity'
 
 type ScrollTargetSection = 'characters' | 'scenes' | 'props'
@@ -1590,7 +1591,9 @@ const coverFor = (id: number) =>
                     >
                       <img
                         v-if="coverFor(char.id)"
-                        :src="coverFor(char.id)"
+                        :src="thumbnailUrl(coverFor(char.id), 160)"
+                        loading="lazy"
+                        decoding="async"
                         :alt="char.name"
                       /><span v-else>{{ char.name.slice(0, 1) }}</span></button
                     ><strong>{{ char.name }}</strong>

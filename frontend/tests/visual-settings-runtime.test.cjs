@@ -314,6 +314,7 @@ const harness = (options = {}) => {
       useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }),
     },
     '@/utils/workspaceActivity': workspaceActivityMod,
+    '@/utils/imageUrl': createSrcLoader().load('@/utils/imageUrl'),
   }
 
   const runtime = new Module(sourcePath, module)

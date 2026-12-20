@@ -19,7 +19,8 @@ const promptBatchRun = srcLoader.load('runs/referencePromptBatch.ts')
 const activityUtils = srcLoader.load('utils/workspaceActivity.ts')
 const jobsApiHelpers = srcLoader.load('api/jobs.ts')
 const roles = { character: ['identity_face', 'identity_full_body', 'identity_side', 'identity_back'], scene: ['scene_master'], prop: ['prop_reference'] }
-const harness = (overrides = {}) => {
+const harness = (overrides = {}, options = {}) => {
+  const drawingScope = options.drawingScope ?? null
   const events = [], previews = [], batches = [], promptBatches = [], activities = [], lifecycle = {}, confirmation = { allow: true, calls: [] }
   const props = vue.reactive({
     projectId: 1, characters: [{ id: 11, label: '林' }, { id: 12, label: '陈' }],
@@ -66,7 +67,7 @@ const harness = (overrides = {}) => {
           emitToSubscriber(job.id, {
             type: 'progress',
             seq: ++run.seq,
-            data: { kind: 'item', project_id: job.project_id, index, status: 'running', completed, failed, total: items.length },
+            data: { kind: 'item', project_id: job.target_id, index, status: 'running', completed, failed, total: items.length },
           }, job)
           try {
             const preview = await api.previewReferencePrompts(job.project_id, request)
@@ -74,7 +75,7 @@ const harness = (overrides = {}) => {
             emitToSubscriber(job.id, {
               type: 'progress',
               seq: ++run.seq,
-              data: { kind: 'item', project_id: job.project_id, index, status: 'succeeded', preview, completed, failed, total: items.length },
+              data: { kind: 'item', project_id: job.target_id, index, status: 'succeeded', preview, completed, failed, total: items.length },
             }, job)
           } catch (error) {
             failed += 1
@@ -83,7 +84,7 @@ const harness = (overrides = {}) => {
             emitToSubscriber(job.id, {
               type: 'progress',
               seq: ++run.seq,
-              data: { kind: 'item', project_id: job.project_id, index, status: 'failed', error_code: errorCode, error_params: {}, completed, failed, total: items.length },
+              data: { kind: 'item', project_id: job.target_id, index, status: 'failed', error_code: errorCode, error_params: {}, completed, failed, total: items.length },
             }, job)
           }
         }
@@ -107,13 +108,19 @@ const harness = (overrides = {}) => {
     },
     submitReferencePromptBatch: async (projectId, items) => {
       promptBatches.push({ projectId, items })
+      const targetProjectId =
+        drawingScope && drawingScope.project_id === projectId
+          ? drawingScope.render_project_id
+          : projectId
       const job = {
         id: ++nextJobId,
         kind: 'reference_prompt_batch',
         lane: 'llm',
         project_id: projectId,
+        drawing_version_id: drawingScope?.id ?? null,
+        script_id: drawingScope?.script_id ?? null,
         target_type: 'comic_project',
-        target_id: projectId,
+        target_id: targetProjectId,
         status: 'queued',
         cancel_requested: false,
         error_code: null,
@@ -154,6 +161,7 @@ const harness = (overrides = {}) => {
     'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: key => key }) },
     'element-plus': { ElMessage: { success() {}, error() {} }, ElMessageBox: { confirm: async (...args) => { confirmation.calls.push(args); if (!confirmation.allow) throw new Error('cancel') } } },
     '@/api/errors': { ApiError: TestApiError, apiErrorMessage: (error, _t, fallback) => error?.code || error?.message || fallback },
+    '@/api/http': { currentDrawing: () => drawingScope },
     '@/api/imageSpecs': {
       listImageSpecPresets: async () => [],
       renderNegativePresetForPromptType: (preset, promptType) => {
@@ -190,9 +198,11 @@ const harness = (overrides = {}) => {
       'vue-router': { onBeforeRouteLeave: () => {} },
     }).load('composables/useUnsavedGuard.ts'),
     '@/composables/useJob': {
-      useJob: (targetType, _targetId, options) => {
+      useJob: (targetType, targetId, options) => {
+        const resolveTargetId = () => (typeof targetId === 'function' ? targetId() : vue.unref(targetId))
         activeJobHandle = {
           targetType,
+          get targetId() { return resolveTargetId() },
           kind: options.kind,
           subscribedJobId: null,
           onEvent: options.onEvent,
@@ -201,6 +211,7 @@ const harness = (overrides = {}) => {
           job: currentJobRef,
           attach: (job) => {
             currentJobRef.value = { ...job }
+            if (job.target_type !== targetType || job.target_id !== resolveTargetId()) return
             activeJobHandle.subscribedJobId = job.id
             const run = jobRuns.get(job.id)
             if (run) run.kickoff()
@@ -230,7 +241,7 @@ const harness = (overrides = {}) => {
   const state = scope.run(() => runtime.exports.default.setup(props, { emit: (...event) => events.push(event), expose() {} }))
   return {
     props, state, api, previews, batches, promptBatches, activities, events, confirmation, jobRuns, currentJobRef, emitToSubscriber,
-    get jobScope() { return activeJobHandle ? { targetType: activeJobHandle.targetType, kind: activeJobHandle.kind } : null },
+    get jobScope() { return activeJobHandle ? { targetType: activeJobHandle.targetType, targetId: activeJobHandle.targetId, kind: activeJobHandle.kind } : null },
     triggerStreamError(error, job) { activeJobHandle?.onError?.(error, job) },
     close() { lifecycle.unmounted?.(); scope.stop() },
   }
@@ -239,7 +250,7 @@ const harness = (overrides = {}) => {
 test('固定场景批量生成提交强外键 scene_id，useJob 限定 reference_prompt_batch', async () => {
   const h = harness({ scenes: [{ id: 21, project_id: 1, name: '储物间', environment_details: '', negative_constraints: '', status: 'approved' }] })
   try {
-    assert.deepEqual(h.jobScope, { targetType: 'comic_project', kind: 'reference_prompt_batch' })
+    assert.deepEqual(h.jobScope, { targetType: 'comic_project', targetId: 1, kind: 'reference_prompt_batch' })
     h.state.form.keys.scene = ['scene:21']
     await h.state.prepare(); await h.state.submit()
     assert.equal(h.batches[0].items[0].character_id, null)
@@ -1029,5 +1040,54 @@ test('勾选仅补齐尚未确认用途时跳过已有确认图的脸部或造�
     h.state.form.keys.character = []
     assert.equal(h.state.plannedTasks.value.length, 0)
     assert.equal(h.state.selectionValid.value, false)
+  } finally { h.close() }
+})
+
+test('绘制版本模式下 useJob 按 render_project_id 对齐订阅与进度事件，避免批量准备提示词卡在 0%', async () => {
+  const h = harness(
+    {
+      projectId: 26,
+      scenes: [
+        {
+          id: 21,
+          project_id: 26,
+          name: '公寓客厅',
+          location_type: '',
+          environment_details: '客厅',
+          color_palette: '',
+          landmarks: [],
+          spatial_relations: {},
+          camera_presets: [],
+          negative_constraints: '',
+          status: 'approved',
+        },
+      ],
+      assets: [],
+    },
+    {
+      drawingScope: {
+        id: 14,
+        project_id: 26,
+        script_id: 26,
+        render_project_id: 27,
+        render_script_id: 27,
+      },
+    },
+  )
+  try {
+    assert.deepEqual(h.jobScope, {
+      targetType: 'comic_project',
+      targetId: 27,
+      kind: 'reference_prompt_batch',
+    })
+    h.state.form.keys.scene = ['scene:21']
+    await h.state.prepare()
+    assert.equal(h.state.preparing.value, false)
+    assert.equal(h.state.progress.value.completed, 1)
+    assert.equal(h.state.progress.value.failed, 0)
+    assert.equal(h.state.rows.value[0].ready, true)
+    assert.equal(h.state.rows.value[0].request.prompts.scene_master, 'scene-scene_master')
+    assert.equal(h.activities[0].id, 'reference-prompt-batch-27')
+    assert.equal(h.activities[0].projectId, 26)
   } finally { h.close() }
 })

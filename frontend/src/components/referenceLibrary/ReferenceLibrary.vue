@@ -81,6 +81,7 @@ import {
   type ReferenceSizeTierKey,
 } from '@/utils/resolutionPresets'
 import { formatLocalDateTime } from '@/utils/datetime'
+import { thumbnailUrl } from '@/utils/imageUrl'
 import {
   assetImageUrl,
   autoFaceAsset,
@@ -2132,7 +2133,9 @@ onBeforeUnmount(() => {
             <span class="directory-item__avatar">
               <img
                 v-if="ownerDirectoryMeta.get(owner.key)?.coverUrl"
-                :src="ownerDirectoryMeta.get(owner.key)!.coverUrl!"
+                :src="thumbnailUrl(ownerDirectoryMeta.get(owner.key)!.coverUrl!, 160)"
+                loading="lazy"
+                decoding="async"
                 :alt="owner.name"
               />
               <span v-else>{{ owner.name.slice(0, 1) }}</span>
@@ -2260,7 +2263,7 @@ onBeforeUnmount(() => {
               <div class="role-card__thumb">
                 <el-image
                   v-if="slotPreviewAsset(role)"
-                  :src="assetImageUrl(slotPreviewAsset(role)!)!"
+                  :src="thumbnailUrl(assetImageUrl(slotPreviewAsset(role)!)!, 480)"
                   :preview-src-list="slotPreviewUrls(role)"
                   :alt="slotThumbnailAlt(role, slotPreviewAsset(role)!)"
                   fit="contain"
@@ -2379,7 +2382,7 @@ onBeforeUnmount(() => {
             <article v-for="item in unifiedPoolItems" :key="item.key" class="asset-card">
               <el-image
                 v-if="item.imageUrl"
-                :src="item.imageUrl"
+                :src="thumbnailUrl(item.imageUrl, 480)"
                 :preview-src-list="[item.imageUrl]"
                 :alt="item.alt"
                 fit="contain"
@@ -2503,7 +2506,7 @@ onBeforeUnmount(() => {
             :class="{ 'is-selected': reuseSelectedIds.includes(cand.id) }"
           >
             <el-image
-              :src="cand.object_url"
+              :src="thumbnailUrl(cand.object_url, 480)"
               :alt="`${cand.name} · ${roleLabel(cand.role)}`"
               fit="contain"
               lazy
@@ -2896,7 +2899,7 @@ onBeforeUnmount(() => {
                   <template v-for="id in effectiveSourceIds" :key="id">
                     <el-image
                       v-if="sourcePreview(id)"
-                      :src="sourcePreview(id)!"
+                      :src="thumbnailUrl(sourcePreview(id)!, 160)"
                       :alt="sourcePreviewAlt(id)"
                       fit="contain"
                       lazy

@@ -17,6 +17,7 @@ import {
   type QuickPickerItem,
   type QuickPickerSection,
 } from '@/components/workspace/quickPicker'
+import { thumbnailUrl } from '@/utils/imageUrl'
 
 // 统一浅色快速选图弹窗：承载漫画选图与参考图选图的共享视图、键盘快捷键、无障碍卡片与折叠脚本/参考上下文条。
 const props = withDefaults(
@@ -262,74 +263,6 @@ onBeforeUnmount(() => {
       :aria-busy="locked"
       :style="{ '--quick-media-height': `${mediaHeight}px` }"
     >
-      <section v-if="showContextPanel" class="quick-context">
-        <button
-          type="button"
-          class="quick-context__toggle"
-          :aria-expanded="contextExpanded"
-          @click="contextExpanded = !contextExpanded"
-        >
-          <span class="quick-context__title">
-            {{ contextLabel || t('quickPicker.contextTitle') }}
-          </span>
-          <span class="quick-context__state">
-            <span>
-              {{
-                contextExpanded
-                  ? t('quickPicker.contextToggleHide')
-                  : t('quickPicker.contextToggleShow')
-              }}
-            </span>
-            <el-icon aria-hidden="true">
-              <component :is="contextExpanded ? ArrowUp : ArrowDown" />
-            </el-icon>
-          </span>
-        </button>
-
-        <div v-if="contextExpanded" class="quick-context__body">
-          <slot name="context">
-            <div v-if="contextSummary" class="quick-context__grid">
-              <div
-                v-if="contextSummary.summary || contextSummary.characterAction || contextSummary.dialogue"
-                class="quick-context__script"
-              >
-                <p v-if="contextSummary.summary" class="quick-context__line">
-                  <strong>{{ t('quickPicker.contextSummary') }}</strong>
-                  <span>{{ contextSummary.summary }}</span>
-                </p>
-                <p v-if="contextSummary.characterAction" class="quick-context__line">
-                  <strong>{{ t('quickPicker.contextAction') }}</strong>
-                  <span>{{ contextSummary.characterAction }}</span>
-                </p>
-                <p v-if="contextSummary.dialogue" class="quick-context__line">
-                  <strong>{{ t('quickPicker.contextDialogue') }}</strong>
-                  <span>{{ contextSummary.dialogue }}</span>
-                </p>
-              </div>
-
-              <div v-if="contextSummary.references?.length" class="quick-context__refs">
-                <span class="quick-context__refs-label">
-                  {{ t('quickPicker.contextReferences') }}
-                </span>
-                <div class="quick-context__ref-strip">
-                  <button
-                    v-for="refItem in contextSummary.references"
-                    :key="refItem.key"
-                    type="button"
-                    class="quick-context__ref-thumb"
-                    :aria-label="refItem.label"
-                    @click="openReferencePreview(refItem.key, refItem.url)"
-                  >
-                    <el-image :src="refItem.url" :alt="refItem.label" fit="cover" lazy />
-                    <span>{{ refItem.label }}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </slot>
-        </div>
-      </section>
-
       <el-alert v-if="alertTitle" type="warning" :closable="false" :title="alertTitle" />
 
       <slot v-else-if="flatItems.length === 0" name="empty">
@@ -367,7 +300,7 @@ onBeforeUnmount(() => {
                 >
                   <el-image
                     v-if="item.imageUrl"
-                    :src="item.imageUrl"
+                    :src="thumbnailUrl(item.imageUrl, 960)"
                     :alt="item.ariaLabel"
                     fit="contain"
                     lazy
@@ -427,6 +360,74 @@ onBeforeUnmount(() => {
           </div>
         </section>
       </template>
+
+      <section v-if="showContextPanel" class="quick-context">
+        <button
+          type="button"
+          class="quick-context__toggle"
+          :aria-expanded="contextExpanded"
+          @click="contextExpanded = !contextExpanded"
+        >
+          <span class="quick-context__title">
+            {{ contextLabel || t('quickPicker.contextTitle') }}
+          </span>
+          <span class="quick-context__state">
+            <span>
+              {{
+                contextExpanded
+                  ? t('quickPicker.contextToggleHide')
+                  : t('quickPicker.contextToggleShow')
+              }}
+            </span>
+            <el-icon aria-hidden="true">
+              <component :is="contextExpanded ? ArrowUp : ArrowDown" />
+            </el-icon>
+          </span>
+        </button>
+
+        <div v-if="contextExpanded" class="quick-context__body">
+          <slot name="context">
+            <div v-if="contextSummary" class="quick-context__grid">
+              <div
+                v-if="contextSummary.summary || contextSummary.characterAction || contextSummary.dialogue"
+                class="quick-context__script"
+              >
+                <p v-if="contextSummary.summary" class="quick-context__line">
+                  <strong>{{ t('quickPicker.contextSummary') }}</strong>
+                  <span>{{ contextSummary.summary }}</span>
+                </p>
+                <p v-if="contextSummary.characterAction" class="quick-context__line">
+                  <strong>{{ t('quickPicker.contextAction') }}</strong>
+                  <span>{{ contextSummary.characterAction }}</span>
+                </p>
+                <p v-if="contextSummary.dialogue" class="quick-context__line">
+                  <strong>{{ t('quickPicker.contextDialogue') }}</strong>
+                  <span>{{ contextSummary.dialogue }}</span>
+                </p>
+              </div>
+
+              <div v-if="contextSummary.references?.length" class="quick-context__refs">
+                <span class="quick-context__refs-label">
+                  {{ t('quickPicker.contextReferences') }}
+                </span>
+                <div class="quick-context__ref-strip">
+                  <button
+                    v-for="refItem in contextSummary.references"
+                    :key="refItem.key"
+                    type="button"
+                    class="quick-context__ref-thumb"
+                    :aria-label="refItem.label"
+                    @click="openReferencePreview(refItem.key, refItem.url)"
+                  >
+                    <el-image :src="thumbnailUrl(refItem.url, 160)" :alt="refItem.label" fit="cover" lazy />
+                    <span>{{ refItem.label }}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </slot>
+        </div>
+      </section>
     </div>
 
     <template #footer>

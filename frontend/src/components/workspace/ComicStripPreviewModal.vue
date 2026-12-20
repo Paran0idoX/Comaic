@@ -10,6 +10,7 @@ import {
   type ComicStripEntry,
   type ComicStripPage,
 } from '@/components/workspace/comicStrip'
+import { thumbnailUrl } from '@/utils/imageUrl'
 
 // 整本终稿浅色连看弹窗：按 P01→Pn 连续排布终稿画面，显式标注未选终稿与尚未生图的空缺页并支持直跳选图。
 const props = withDefaults(
@@ -428,7 +429,7 @@ onBeforeUnmount(() => {
             @click="openZoom(entry)"
           >
             <el-image
-              :src="entry.imageUrl"
+              :src="thumbnailUrl(entry.imageUrl, 960)"
               :alt="t('imageGeneration.pages.pageLabel', { page: entry.pageNo })"
               fit="contain"
               lazy
@@ -439,7 +440,8 @@ onBeforeUnmount(() => {
             <strong>{{ t('workbench.temporaryArt') }}</strong>
             <img
               loading="lazy"
-              :src="temporaryImages.get(entry.pageId) || undefined"
+              decoding="async"
+              :src="thumbnailUrl(temporaryImages.get(entry.pageId), 960) || undefined"
               :alt="t('workbench.page', { n: entry.pageNo })"
             />
           </div>
