@@ -2,13 +2,12 @@
 import {
   ArrowDown,
   ArrowRight,
-  ArrowUp,
   CircleCheck,
   Clock,
   InfoFilled,
   Warning,
 } from '@element-plus/icons-vue'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, type RouteLocationRaw } from 'vue-router'
 
@@ -22,6 +21,7 @@ import {
 const props = withDefaults(
   defineProps<{
     title?: string
+    readyLabel?: string
     items: StageStatusItem[]
     primaryActionLabel?: string
     primaryActionTo?: RouteLocationRaw | null
@@ -29,6 +29,7 @@ const props = withDefaults(
   }>(),
   {
     title: undefined,
+    readyLabel: undefined,
     primaryActionLabel: undefined,
     primaryActionTo: null,
     primaryActionDisabled: false,
@@ -45,6 +46,29 @@ const { t } = useI18n()
 
 const summary = computed(() => summarizeStageItems(props.items))
 const expanded = ref(summary.value.blockedCount > 0)
+const popoverVisible = ref(false)
+
+const handlePopoverKeydown = (event: KeyboardEvent) => {
+  if (event.key === 'Escape' && popoverVisible.value) {
+    popoverVisible.value = false
+  }
+}
+
+watch(popoverVisible, (open) => {
+  if (typeof window === 'undefined') return
+  if (open) {
+    expanded.value = true
+    window.addEventListener('keydown', handlePopoverKeydown)
+  } else {
+    window.removeEventListener('keydown', handlePopoverKeydown)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handlePopoverKeydown)
+  }
+})
 
 // 仅在出现硬阻塞（blocked）时自动展开明细；全部就绪或无阻塞切换时保持轻盈单行收折，避免每个页面首屏都被 4 张状态卡压低。
 watch(
@@ -75,13 +99,15 @@ const ATTENTION_PRIORITY: Record<StageStatusTone, number> = {
 }
 
 const primaryAttentionItem = computed<StageStatusItem | null>(() => {
-  const candidates = props.items.filter((item) =>
-    item.status === 'blocked' || item.status === 'stale' || item.status === 'pending',
+  const candidates = props.items.filter(
+    (item) => item.status === 'blocked' || item.status === 'stale' || item.status === 'pending',
   )
   if (candidates.length === 0) return null
-  return [...candidates].sort(
-    (a, b) => ATTENTION_PRIORITY[a.status] - ATTENTION_PRIORITY[b.status],
-  )[0] ?? null
+  return (
+    [...candidates].sort(
+      (a, b) => ATTENTION_PRIORITY[a.status] - ATTENTION_PRIORITY[b.status],
+    )[0] ?? null
+  )
 })
 
 const summaryHeadline = computed(() => {
@@ -125,9 +151,11 @@ const collapsedActionItem = computed<StageStatusItem | null>(() => {
       Boolean(item.actionLabel?.trim()),
   )
   if (candidates.length === 0) return null
-  return [...candidates].sort(
-    (a, b) => ATTENTION_PRIORITY[a.status] - ATTENTION_PRIORITY[b.status],
-  )[0] ?? null
+  return (
+    [...candidates].sort(
+      (a, b) => ATTENTION_PRIORITY[a.status] - ATTENTION_PRIORITY[b.status],
+    )[0] ?? null
+  )
 })
 
 const toneIcon = (tone: StageStatusTone) => {
@@ -184,13 +212,9 @@ const showReadyNote = computed(() => summary.value.allReady && Boolean(customTit
 const itemDetailText = (item: StageStatusItem) =>
   item.detail?.trim() || t(`stageStatus.statuses.${item.status}`)
 
-const toggleExpanded = () => {
-  if (props.items.length === 0) return
-  expanded.value = !expanded.value
-}
-
 const handleItemAction = async (item: StageStatusItem) => {
   if (item.actionDisabled) return
+  popoverVisible.value = false
   item.onAction?.()
   emit('action', item)
   if (item.to) {
@@ -200,6 +224,7 @@ const handleItemAction = async (item: StageStatusItem) => {
 
 const handlePrimaryAction = async () => {
   if (props.primaryActionDisabled) return
+  popoverVisible.value = false
   emit('primaryAction')
   if (props.primaryActionTo) {
     await router.push(props.primaryActionTo)
@@ -208,107 +233,188 @@ const handlePrimaryAction = async () => {
 </script>
 
 <template>
-  <section
-    class="stage-strip sheet"
-    :class="`stage-strip--${summary.overallTone}`"
+  <el-popover
+    v-model:visible="popoverVisible"
+    trigger="click"
+    placement="bottom-start"
+    :width="400"
+    popper-class="workspace-status-pop workspace-pop"
+    @show="expanded = true"
   >
-    <div class="stage-strip__bar">
+    <template #reference>
       <button
         type="button"
-        class="stage-strip__toggle"
-        :aria-expanded="expanded"
-        :disabled="items.length === 0"
-        @click="toggleExpanded"
+        class="workspace-status"
+        :class="{
+          clear: summary.allReady,
+          'is-blocked': summary.blockedCount > 0,
+        }"
+        :aria-expanded="popoverVisible"
+        :title="t('workbench.statusHint')"
       >
-        <el-icon class="stage-strip__lead-icon" aria-hidden="true">
-          <component :is="toneIcon(summary.overallTone)" />
+        <i class="workspace-status__dot" aria-hidden="true" />
+        <span class="workspace-status__label tabular">{{
+          summary.allReady
+            ? readyLabel || t('workbench.ready')
+            : summary.blockedCount && primaryAttentionItem
+              ? primaryAttentionItem.label + ' · ' + t('stageStatus.statuses.blocked')
+              : summary.attentionCount
+                ? t('workbench.attention', { n: summary.attentionCount })
+                : t('workbench.status')
+        }}</span>
+        <el-icon class="workspace-status__chevron" aria-hidden="true">
+          <ArrowDown />
         </el-icon>
-        <span class="stage-strip__headline" aria-live="polite">{{ summaryHeadline }}</span>
-        <span
-          v-for="badge in attentionBadges"
-          :key="badge.key"
-          class="stage-strip__pill tabular"
-          :class="`stage-strip__pill--${badge.tone}`"
-        >
-          {{ badge.text }}
-        </span>
-        <span v-if="showReadyNote" class="stage-strip__ready-note">
-          {{ t('stageStatus.statuses.ready') }}
-        </span>
-        <span v-if="collapsedInlineDetail" class="stage-strip__inline-detail tabular">
-          {{ collapsedInlineDetail }}
-        </span>
-        <el-icon v-if="items.length > 0" class="stage-strip__chevron" aria-hidden="true">
-          <component :is="expanded ? ArrowUp : ArrowDown" />
-        </el-icon>
-        <span v-if="items.length > 0" class="stage-strip__toggle-hint">
-          {{ expanded ? t('stageStatus.collapse') : t('stageStatus.expand') }}
-        </span>
       </button>
-
-      <div
-        v-if="$slots.actions || primaryActionLabel || collapsedActionItem"
-        class="stage-strip__bar-actions"
-      >
-        <slot name="actions" />
-        <el-button
-          v-if="!$slots.actions && collapsedActionItem"
-          link
-          type="primary"
-          size="small"
-          :disabled="collapsedActionItem.actionDisabled"
-          @click="handleItemAction(collapsedActionItem)"
-        >
-          <span>{{ collapsedActionItem.actionLabel }}</span>
-          <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
-        </el-button>
-        <el-button
-          v-if="primaryActionLabel"
-          size="small"
-          plain
-          :disabled="primaryActionDisabled"
-          @click="handlePrimaryAction"
-        >
-          <span>{{ primaryActionLabel }}</span>
-          <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
-        </el-button>
-      </div>
-    </div>
-
-    <ul v-if="expanded && items.length > 0" class="stage-strip__list">
-      <li
-        v-for="item in items"
-        :key="item.key"
-        class="stage-strip__item"
-        :class="`stage-strip__item--${item.status}`"
-      >
-        <el-icon class="stage-strip__item-icon" aria-hidden="true">
-          <component :is="toneIcon(item.status)" />
-        </el-icon>
-        <div class="stage-strip__item-copy">
-          <strong class="stage-strip__item-label">{{ item.label }}</strong>
-          <span class="stage-strip__item-detail tabular">{{ itemDetailText(item) }}</span>
+    </template>
+    <section class="stage-strip" :class="`stage-strip--${summary.overallTone}`">
+      <div class="stage-strip__bar">
+        <div class="stage-strip__toggle">
+          <el-icon class="stage-strip__lead-icon" aria-hidden="true">
+            <component :is="toneIcon(summary.overallTone)" />
+          </el-icon>
+          <span class="stage-strip__headline" aria-live="polite">{{ summaryHeadline }}</span>
+          <span
+            v-for="badge in attentionBadges"
+            :key="badge.key"
+            class="stage-strip__pill tabular"
+            :class="`stage-strip__pill--${badge.tone}`"
+          >
+            {{ badge.text }}
+          </span>
+          <span v-if="showReadyNote" class="stage-strip__ready-note">
+            {{ t('stageStatus.statuses.ready') }}
+          </span>
+          <span v-if="collapsedInlineDetail" class="stage-strip__inline-detail tabular">
+            {{ collapsedInlineDetail }}
+          </span>
         </div>
-        <el-button
-          v-if="item.actionLabel"
-          link
-          type="primary"
-          size="small"
-          :disabled="item.actionDisabled"
-          @click="handleItemAction(item)"
+
+        <div
+          v-if="$slots.actions || primaryActionLabel || collapsedActionItem"
+          class="stage-strip__bar-actions"
         >
-          <span>{{ item.actionLabel }}</span>
-          <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
-        </el-button>
-      </li>
-    </ul>
-  </section>
+          <slot name="actions" />
+          <el-button
+            v-if="!$slots.actions && collapsedActionItem"
+            link
+            type="primary"
+            size="small"
+            :disabled="collapsedActionItem.actionDisabled"
+            @click="handleItemAction(collapsedActionItem)"
+          >
+            <span>{{ collapsedActionItem.actionLabel }}</span>
+            <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
+          </el-button>
+          <el-button
+            v-if="primaryActionLabel"
+            size="small"
+            plain
+            :disabled="primaryActionDisabled"
+            @click="handlePrimaryAction"
+          >
+            <span>{{ primaryActionLabel }}</span>
+            <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
+          </el-button>
+        </div>
+      </div>
+
+      <ul v-if="items.length > 0" class="stage-strip__list">
+        <li
+          v-for="item in items"
+          :key="item.key"
+          class="stage-strip__item"
+          :class="`stage-strip__item--${item.status}`"
+        >
+          <el-icon class="stage-strip__item-icon" aria-hidden="true">
+            <component :is="toneIcon(item.status)" />
+          </el-icon>
+          <div class="stage-strip__item-copy">
+            <strong class="stage-strip__item-label">{{ item.label }}</strong>
+            <span class="stage-strip__item-detail tabular">{{ itemDetailText(item) }}</span>
+          </div>
+          <el-button
+            v-if="item.actionLabel"
+            link
+            type="primary"
+            size="small"
+            :disabled="item.actionDisabled"
+            @click="handleItemAction(item)"
+          >
+            <span>{{ item.actionLabel }}</span>
+            <el-icon class="stage-strip__action-icon" aria-hidden="true"><ArrowRight /></el-icon>
+          </el-button>
+        </li>
+      </ul>
+    </section>
+  </el-popover>
 </template>
 
 <style scoped>
+.workspace-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--c-job-suspended-border);
+  border-radius: var(--radius-pill);
+  background: var(--c-job-suspended-bg);
+  color: var(--c-job-suspended-fg);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.workspace-status:hover {
+  border-color: var(--c-job-suspended-fg);
+}
+
+.workspace-status.is-blocked {
+  border-color: var(--c-job-failed-border);
+  background: var(--c-job-failed-bg);
+  color: var(--c-job-failed-fg);
+}
+
+.workspace-status.is-blocked:hover {
+  border-color: var(--c-job-failed-fg);
+}
+
+.workspace-status.clear {
+  border-color: var(--c-job-succeeded-border);
+  background: var(--c-job-succeeded-bg);
+  color: var(--c-job-succeeded-fg);
+}
+
+.workspace-status.clear:hover {
+  border-color: var(--c-job-succeeded-fg);
+}
+
+.workspace-status__dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.workspace-status__chevron {
+  flex: 0 0 auto;
+  font-size: 12px;
+  opacity: 0.85;
+}
+
 .stage-strip {
   overflow: hidden;
   min-width: 0;
+  border-radius: var(--radius-lg);
 }
 
 .stage-strip--blocked {
@@ -360,16 +466,8 @@ const handlePrimaryAction = async () => {
   min-width: 0;
   min-height: 30px;
   padding: 2px 4px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
   color: var(--c-ink-primary);
   text-align: left;
-  cursor: pointer;
-}
-
-.stage-strip__toggle:disabled {
-  cursor: default;
 }
 
 .stage-strip__lead-icon {
@@ -476,7 +574,7 @@ const handlePrimaryAction = async () => {
 
 .stage-strip__list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  grid-template-columns: 1fr;
   gap: 0;
   margin: 0;
   padding: 0;
@@ -492,7 +590,11 @@ const handlePrimaryAction = async () => {
   min-width: 0;
   padding: 10px 14px;
   background: var(--c-surface);
-  box-shadow: inset -1px -1px 0 var(--c-border);
+  border-bottom: 1px solid var(--c-border-subtle);
+}
+
+.stage-strip__item:last-child {
+  border-bottom: 0;
 }
 
 .stage-strip__item-icon {

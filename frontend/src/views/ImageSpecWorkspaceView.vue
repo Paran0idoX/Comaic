@@ -1,5 +1,16 @@
 <script setup lang="ts">
-import { EditPen, MagicStick, Refresh, RefreshLeft, Search, Setting, View } from '@element-plus/icons-vue'
+import type { ReferencePlanData } from '@/components/workspace/referencePlan'
+import {
+  ArrowDown,
+  EditPen,
+  MagicStick,
+  MoreFilled,
+  Refresh,
+  RefreshLeft,
+  Search,
+  Setting,
+  View,
+} from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -7,6 +18,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import { apiErrorMessage, extractActiveJobConflict } from '@/api/errors'
+import { isAbortError, isOutsideDrawingScope } from '@/api/http'
 import { listImageGenerationTools } from '@/api/imageGeneration'
 import {
   compileImageSpecs,
@@ -23,12 +35,18 @@ import {
   type ImagePromptType,
   type ImageSpec,
   type ImageSpecCompilation,
+  type PreparationResult,
   type ImageSpecPreset,
   type ImageSpecPresetKind,
 } from '@/api/imageSpecs'
 import { isTerminalJobStatus, type JobStatus } from '@/api/jobs'
 import { listProjectCharacters, type ProjectCharacter } from '@/api/outline'
-import { listProjectScripts, listScriptPages, type ComicScript, type ScriptPage } from '@/api/scripts'
+import {
+  listProjectScripts,
+  listScriptPages,
+  type ComicScript,
+  type ScriptPage,
+} from '@/api/scripts'
 import { listLLMConfigs } from '@/api/settings'
 import {
   listProjectProps,
@@ -47,14 +65,15 @@ import {
   IMAGE_SPEC_PROMPT_TYPE_ORDER,
   parsePromptType,
   resolvePageSpecForType,
-  shouldAutoOpenSpecConfigDrawer,
   type ImageSpecDrawerSection,
 } from '@/components/imageSpecs/imageSpecUi'
 import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import { buildSettingsTabLocation } from '@/components/layout/shellNavigation'
 import { isActiveLlmConfigReady } from '@/components/outline/outlineUi'
+import DrawingVersionSelector from '@/components/workspace/DrawingVersionSelector.vue'
 import EmptyGuidance from '@/components/workspace/EmptyGuidance.vue'
+import InfoTip from '@/components/workspace/InfoTip.vue'
 import PageFolioBadge from '@/components/workspace/PageFolioBadge.vue'
 import ReferenceImagePlan from '@/components/workspace/ReferenceImagePlan.vue'
 import type { StageStatusItem } from '@/components/workspace/stageStatus'
@@ -70,9 +89,10 @@ import {
 import { useActivityCenterStore } from '@/stores/activityCenter'
 import { useJobsStore } from '@/stores/jobs'
 import { useProjectContextStore } from '@/stores/projectContext'
+import { thumbnailUrl } from '@/utils/imageUrl'
 import { normalizeActivityStatus } from '@/utils/workspaceActivity'
 
-type LegacyReadinessItem = {
+type ReadinessItem = {
   key: string
   label: string
   detail: string
@@ -102,7 +122,7 @@ const selectedTaskId = ref<number | null>(null)
 const shotPresetId = ref<number | null>(null)
 const promptLanguage = usePromptLanguage(selectedTaskId)
 const concurrency = ref(8)
-const overwriteManual = ref(false)
+const proposeManual = ref(false)
 const compileSubmitting = ref(false)
 const compileSuspending = ref(false)
 const selectedCompilationId = ref<number | null>(null)
@@ -111,8 +131,6 @@ const llmConfigMissing = ref(false)
 const projectManagerVisible = ref(false)
 const configDrawerVisible = ref(false)
 const configDrawerSection = ref<ImageSpecDrawerSection>('config')
-const drawerOpenedAutomatically = ref(false)
-const dismissedAutoDrawerTaskId = ref<number | null>(null)
 const parseOptionalPromptType = (value: unknown): ImagePromptType | null => {
   const candidate = Array.isArray(value) ? value[0] : value
   if (candidate === 'tag' || candidate === 'natural_language' || candidate === 'hybrid') {
@@ -186,7 +204,6 @@ const queryId = (value: unknown) => {
   const id = Number(value)
   return Number.isInteger(id) && id > 0 ? id : null
 }
-const legacyActivityLocation = computed(() => route.query.activity_legacy === '1')
 
 const specPageSearch = ref('')
 const specListPage = ref(1)
@@ -237,9 +254,9 @@ const primaryCompileLabel = computed(() =>
 const latestSpecCompilation = computed(() =>
   compilationLocationUnavailable.value
     ? null
-    : specCompilations.value.find((item) => item.id === selectedCompilationId.value) ??
+    : (specCompilations.value.find((item) => item.id === selectedCompilationId.value) ??
       specCompilations.value[0] ??
-      null,
+      null),
 )
 const activeTaskCompilation = computed(
   () => specCompilations.value.find((item) => ['pending', 'running'].includes(item.status)) ?? null,
@@ -310,7 +327,8 @@ const compileJob = useJob(
           completed_pages: Math.max(current.completed_pages, runState.completedPages),
           total_specs: runState.totalSpecs > 0 ? runState.totalSpecs : current.total_specs,
           completed_specs: Math.max(current.completed_specs, runState.completedSpecs),
-          failed_pages: runState.failedPages.length > 0 ? runState.failedPages : current.failed_pages,
+          failed_pages:
+            runState.failedPages.length > 0 ? runState.failedPages : current.failed_pages,
         })
         return
       }
@@ -332,14 +350,23 @@ const compileJob = useJob(
         let refreshed: ImageSpecCompilation | null = null
         try {
           refreshed = await getImageSpecCompilation(targetId)
-          syncCompilationActivity(refreshed, doneJob.project_id ?? selectedProjectId.value, doneJob.id)
+          syncCompilationActivity(
+            refreshed,
+            doneJob.project_id ?? selectedProjectId.value,
+            doneJob.id,
+          )
         } catch (error) {
-          if (viewMounted && token === taskLoadToken && latestSpecCompilation.value?.id === targetId) {
+          if (
+            viewMounted &&
+            token === taskLoadToken &&
+            latestSpecCompilation.value?.id === targetId
+          ) {
             ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
           }
         }
         if (!viewMounted || token !== taskLoadToken) return
-        const finalComp = refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
+        const finalComp =
+          refreshed ?? specCompilations.value.find((item) => item.id === targetId) ?? null
         if (finalComp === null || finalComp.script_id !== selectedTaskId.value) return
         replaceCompilation(finalComp, { updateBaseline: true })
         try {
@@ -347,7 +374,11 @@ const compileJob = useJob(
             listImageSpecs(finalComp.script_id),
             listImageSpecCompilations(finalComp.script_id),
           ])
-          if (viewMounted && token === taskLoadToken && selectedTaskId.value === finalComp.script_id) {
+          if (
+            viewMounted &&
+            token === taskLoadToken &&
+            selectedTaskId.value === finalComp.script_id
+          ) {
             specs.value = specItems
             specCompilations.value = compilationItems
             syncCompileBaseline(compilationItems, selectedCompilationId.value)
@@ -357,7 +388,8 @@ const compileJob = useJob(
             ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
           }
         }
-        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.script_id) return
+        if (!viewMounted || token !== taskLoadToken || selectedTaskId.value !== finalComp.script_id)
+          return
         if (doneJob.status === 'suspended' || finalComp.status === 'suspended') {
           compileFailure.value = null
           if (lastNotifiedTerminalJobId !== doneJob.id) {
@@ -489,11 +521,11 @@ const historicalCompileBanner = computed<{
           ? t('imageSpecs.compilationStatus.statuses.failed')
           : t('imageSpecs.errors.compile'),
       summary:
-        failure.completedSpecs > 0
-          ? t('imageSpecs.messages.compiledWithFailures')
-          : undefined,
+        failure.completedSpecs > 0 ? t('imageSpecs.messages.compiledWithFailures') : undefined,
       percentage:
-        totalSpecs > 0 ? Math.min(100, Math.round((failure.completedSpecs * 100) / totalSpecs)) : null,
+        totalSpecs > 0
+          ? Math.min(100, Math.round((failure.completedSpecs * 100) / totalSpecs))
+          : null,
       errorCode: failure.code,
       errorMessage: compileFailureMessage.value,
       failedPages: failure.failedPages,
@@ -502,7 +534,9 @@ const historicalCompileBanner = computed<{
   const comp = latestSpecCompilation.value
   if (!comp || (comp.status === 'succeeded' && comp.failed_pages.length === 0)) return null
   const percentage =
-    comp.total_specs > 0 ? Math.min(100, Math.round((comp.completed_specs * 100) / comp.total_specs)) : null
+    comp.total_specs > 0
+      ? Math.min(100, Math.round((comp.completed_specs * 100) / comp.total_specs))
+      : null
   const summary = t('imageSpecs.compilationStatus.summary', {
     pages: t(
       'imageSpecs.compilationStatus.pageProgress',
@@ -548,14 +582,14 @@ const canCompile = computed(
     activeTaskCompilation.value === null,
 )
 const expectedSpecCount = computed(() => selectedTask.value?.total_pages ?? 0)
-const canSavePreset = computed(() =>
-  Boolean(presetForm.name.trim() && presetForm.content.trim()),
-)
+const canSavePreset = computed(() => Boolean(presetForm.name.trim() && presetForm.content.trim()))
 const presetNameError = computed(() =>
   presetTouched.name && !presetForm.name.trim() ? t('imageSpecs.presets.nameRequired') : '',
 )
 const presetContentError = computed(() =>
-  presetTouched.content && !presetForm.content.trim() ? t('imageSpecs.presets.contentRequired') : '',
+  presetTouched.content && !presetForm.content.trim()
+    ? t('imageSpecs.presets.contentRequired')
+    : '',
 )
 const presetFormDirty = computed(
   () =>
@@ -581,7 +615,8 @@ const specsByPage = computed(() => {
           pageNo,
           [...values].sort(
             (left, right) =>
-              promptTypeOrder.indexOf(left.prompt_type) - promptTypeOrder.indexOf(right.prompt_type),
+              promptTypeOrder.indexOf(left.prompt_type) -
+              promptTypeOrder.indexOf(right.prompt_type),
           ),
         ] as const,
     )
@@ -605,9 +640,7 @@ const scriptPageByIdMap = computed(() => {
 
 // 当前所选格式有效即计入准备完成，过期结果仍保留供用户查看。
 const pageSpecsReady = (values: readonly ImageSpec[]) =>
-  values.some(
-    (spec) => spec.prompt_type === selectedPromptType.value && spec.spec_stale === false,
-  )
+  values.some((spec) => spec.prompt_type === selectedPromptType.value && spec.spec_stale === false)
 const validSpecPageCount = computed(
   () => specsByPage.value.filter(([, values]) => pageSpecsReady(values)).length,
 )
@@ -652,15 +685,60 @@ const allPageEntries = computed(() => {
         isStale,
         isReady,
         staleReasons: isStale ? staleReasonsForPage(pageSpecs) : [],
+        thumbs:
+          (
+            (activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan) as
+              | ReferencePlanData
+              | undefined
+          )?.items ?? [],
         referencePlan: activeSpec?.spec?.reference_plan ?? pageSpecs[0]?.spec?.reference_plan,
       }
     })
 })
 
+const quickSpec = ref('all')
+const expandedRefPageNo = ref<number | null>(null)
+
+const toggleRefExpand = (pageNo: number) => {
+  expandedRefPageNo.value = expandedRefPageNo.value === pageNo ? null : pageNo
+}
+
+const handleSpecEscape = (event: KeyboardEvent) => {
+  if (event.key === 'Escape') {
+    expandedRefPageNo.value = null
+  }
+}
+const specCondition = (entry: (typeof allPageEntries.value)[number], k: string) =>
+  k === 'all' ||
+  (k === 'manual'
+    ? entry.activeSpec?.source === 'manual'
+    : k === 'stale'
+      ? entry.isStale
+      : !entry.activeSpec)
+const specModes = computed(
+  () =>
+    [
+      ['all', t('workbench.all')],
+      ['stale', t('workbench.stale')],
+      ['manual', t('workbench.edited')],
+      ['none', t('workbench.noSpec')],
+    ] as const,
+)
+const visibleSpecs = computed(() =>
+  allPageEntries.value.filter((e) => specCondition(e, quickSpec.value)),
+)
+function filterSpecs(k: string) {
+  quickSpec.value = k
+  specListPage.value = 1
+  specPageSearch.value = ''
+}
+
 const filteredPageEntries = computed(() => {
   const query = specPageSearch.value.trim().toLowerCase()
-  if (!query) return allPageEntries.value
-  return allPageEntries.value.filter((entry) =>
+  if (!query) return visibleSpecs.value
+  if (/^\d+$/.test(query))
+    return visibleSpecs.value.filter((entry) => entry.pageNo === Number(query))
+  return visibleSpecs.value.filter((entry) =>
     [
       entry.pageNo,
       entry.scriptPage?.plan_beat ?? null,
@@ -676,8 +754,156 @@ const paginatedPageEntries = computed(() => {
   return filteredPageEntries.value.slice(start, start + specListPageSize.value)
 })
 
+type CompileScopeMode = 'pending' | 'filtered' | 'range' | 'sections' | 'all'
+const compileScopeDialogVisible = ref(false)
+const compileScopeMode = ref<CompileScopeMode>('pending')
+const compileScopeStartPage = ref<number | null>(1)
+const compileScopeEndPage = ref<number | null>(1)
+const compileScopeSectionIds = ref<number[]>([])
+const compileScopeSkipReady = ref(true)
+
+const sortedScriptPages = computed(() =>
+  [...scriptPages.value].sort((left, right) => left.page_no - right.page_no),
+)
+const maxScriptPageNo = computed(() =>
+  sortedScriptPages.value.length > 0
+    ? sortedScriptPages.value[sortedScriptPages.value.length - 1]!.page_no
+    : 0,
+)
+const readyPageIdSet = computed(() => {
+  const readyIds = new Set<number>()
+  for (const entry of allPageEntries.value) {
+    if (entry.isReady && entry.pageId !== null) readyIds.add(entry.pageId)
+  }
+  return readyIds
+})
+const pendingScopePageIds = computed(() =>
+  allPageEntries.value
+    .filter((entry) => !entry.isReady && entry.pageId !== null)
+    .map((entry) => entry.pageId as number),
+)
+const hasActiveSpecFilter = computed(
+  () => quickSpec.value !== 'all' || Boolean(specPageSearch.value.trim()),
+)
+const filteredScopePageIds = computed(() =>
+  filteredPageEntries.value
+    .map((entry) => entry.pageId)
+    .filter((id): id is number => id !== null),
+)
+const showFilteredScopeOption = computed(
+  () =>
+    hasActiveSpecFilter.value &&
+    filteredScopePageIds.value.length > 0 &&
+    filteredScopePageIds.value.length < scriptPages.value.length,
+)
+const compileScopeSections = computed(() => {
+  const grouped = new Map<
+    number,
+    { sectionId: number; sectionNo: number; pageNos: number[]; pageIds: number[] }
+  >()
+  for (const page of sortedScriptPages.value) {
+    if (page.section_no === null || page.section_no === undefined) continue
+    let bucket = grouped.get(page.section_id)
+    if (!bucket) {
+      bucket = {
+        sectionId: page.section_id,
+        sectionNo: page.section_no,
+        pageNos: [],
+        pageIds: [],
+      }
+      grouped.set(page.section_id, bucket)
+    }
+    bucket.pageNos.push(page.page_no)
+    bucket.pageIds.push(page.id)
+  }
+  return [...grouped.values()]
+    .sort((left, right) => left.sectionNo - right.sectionNo || left.sectionId - right.sectionId)
+    .map((item) => ({
+      sectionId: item.sectionId,
+      sectionNo: item.sectionNo,
+      pageStart: item.pageNos[0]!,
+      pageEnd: item.pageNos[item.pageNos.length - 1]!,
+      pageIds: item.pageIds,
+    }))
+})
+const compileRangeValid = computed(() => {
+  const start = compileScopeStartPage.value
+  const end = compileScopeEndPage.value
+  const max = maxScriptPageNo.value
+  return (
+    max > 0 &&
+    start !== null &&
+    end !== null &&
+    Number.isInteger(start) &&
+    Number.isInteger(end) &&
+    start >= 1 &&
+    end >= start &&
+    end <= max
+  )
+})
+const rangeScopePageIds = computed(() => {
+  if (!compileRangeValid.value) return []
+  const start = compileScopeStartPage.value!
+  const end = compileScopeEndPage.value!
+  return sortedScriptPages.value
+    .filter((page) => page.page_no >= start && page.page_no <= end)
+    .map((page) => page.id)
+})
+const sectionScopePageIds = computed(() => {
+  if (!compileScopeSectionIds.value.length) return []
+  const selected = new Set(compileScopeSectionIds.value)
+  return sortedScriptPages.value
+    .filter((page) => selected.has(page.section_id))
+    .map((page) => page.id)
+})
+const compileScopeSelectedPageIds = computed(() => {
+  if (compileScopeMode.value === 'pending') return pendingScopePageIds.value
+  if (compileScopeMode.value === 'filtered') return filteredScopePageIds.value
+  if (compileScopeMode.value === 'range') return rangeScopePageIds.value
+  if (compileScopeMode.value === 'sections') return sectionScopePageIds.value
+  return sortedScriptPages.value.map((page) => page.id)
+})
+const compileScopeReadyCountInSelection = computed(
+  () =>
+    compileScopeSelectedPageIds.value.filter((pageId) => readyPageIdSet.value.has(pageId)).length,
+)
+const compileScopeEffectiveResumeExisting = computed(() =>
+  compileScopeMode.value === 'pending' ? true : compileScopeSkipReady.value,
+)
+const canConfirmCompileScope = computed(
+  () => canCompile.value && compileScopeSelectedPageIds.value.length > 0,
+)
+
+const openCompileScopeDialog = () => {
+  if (!canCompile.value) return
+  if (!sortedScriptPages.value.length) {
+    void compile()
+    return
+  }
+  compileScopeStartPage.value = sortedScriptPages.value[0]?.page_no ?? 1
+  compileScopeEndPage.value = maxScriptPageNo.value || 1
+  compileScopeSectionIds.value = []
+  compileScopeSkipReady.value = true
+  if (showFilteredScopeOption.value) {
+    compileScopeMode.value = 'filtered'
+  } else if (pendingScopePageIds.value.length > 0) {
+    compileScopeMode.value = 'pending'
+  } else {
+    compileScopeMode.value = 'range'
+  }
+  compileScopeDialogVisible.value = true
+}
+
+const submitCompileScope = async () => {
+  if (!canConfirmCompileScope.value) return
+  const pageIds = [...compileScopeSelectedPageIds.value]
+  const resumeExisting = compileScopeEffectiveResumeExisting.value
+  compileScopeDialogVisible.value = false
+  await compile({ pageIds, resumeExisting })
+}
+
 const taskOptionLabel = (task: ComicScript) =>
-  `${task.title || `#${task.id}`} (#${task.id}) · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
+  `${task.title || `#${task.id}`} · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
 
 const scriptsLocation = computed<RouteLocationRaw>(() => ({
   path: '/scripts',
@@ -701,22 +927,15 @@ const canHandoffToGeneration = computed(
 )
 
 const openConfigDrawer = (section: ImageSpecDrawerSection = 'config') => {
-  drawerOpenedAutomatically.value = false
   configDrawerSection.value = section
   configDrawerVisible.value = true
 }
 
 const handleConfigDrawerVisibleChange = (visible: boolean) => {
   configDrawerVisible.value = visible
-  if (!visible) {
-    drawerOpenedAutomatically.value = false
-    if (selectedTaskId.value !== null) {
-      dismissedAutoDrawerTaskId.value = selectedTaskId.value
-    }
-  }
 }
 
-const imageSpecReadinessItems = computed<LegacyReadinessItem[]>(() => [
+const imageSpecReadinessItems = computed<ReadinessItem[]>(() => [
   {
     key: 'task',
     label: t('imageSpecs.readiness.task'),
@@ -917,6 +1136,9 @@ const loadProject = async () => {
     selectedTaskId.value = null
     return
   }
+  if (isOutsideDrawingScope(projectId)) {
+    return
+  }
   loadingTasks.value = true
   void loadProjectVisualReferences(projectId, token)
   try {
@@ -929,15 +1151,14 @@ const loadProject = async () => {
         ? queryId(route.query.script_id)
         : null
     taskLocationUnavailable.value =
-      !legacyActivityLocation.value &&
-      requestedTaskId !== null &&
-      !tasks.value.some((item) => item.id === requestedTaskId)
+      requestedTaskId !== null && !tasks.value.some((item) => item.id === requestedTaskId)
     if (taskLocationUnavailable.value) {
       projectContext.clearLastScriptId?.(projectId)
       selectedTaskId.value = null
-    } else if (legacyActivityLocation.value) {
-      selectedTaskId.value = null
-    } else if (requestedTaskId !== null && tasks.value.some((item) => item.id === requestedTaskId)) {
+    } else if (
+      requestedTaskId !== null &&
+      tasks.value.some((item) => item.id === requestedTaskId)
+    ) {
       selectedTaskId.value = requestedTaskId
     } else {
       const cachedTaskId = projectContext.getLastScriptId?.(projectId) ?? null
@@ -952,19 +1173,22 @@ const loadProject = async () => {
         }
       }
     }
-    if (selectedTaskId.value !== null && tasks.value.some((item) => item.id === selectedTaskId.value)) {
+    if (
+      selectedTaskId.value !== null &&
+      tasks.value.some((item) => item.id === selectedTaskId.value)
+    ) {
       projectContext.setLastScriptId?.(projectId, selectedTaskId.value)
     }
     await loadTask()
   } catch (error) {
-    if (token === projectLoadToken) ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+    if (token === projectLoadToken && !isAbortError(error))
+      ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   } finally {
     if (token === projectLoadToken) loadingTasks.value = false
   }
 }
 
 const loadScriptPagesSafe = async (scriptId: number): Promise<ScriptPage[]> => {
-  if (typeof listScriptPages !== 'function') return []
   try {
     return await listScriptPages(scriptId)
   } catch {
@@ -982,6 +1206,9 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
     scriptPages.value = []
     specs.value = []
     specCompilations.value = []
+    return
+  }
+  if (isOutsideDrawingScope(projectId, taskId)) {
     return
   }
   try {
@@ -1007,7 +1234,7 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
     scriptPages.value = pageItems
     const requested = queryId(route.query.compilation_id)
     const activeItem = options.preferActive
-      ? compilationItems.find((item) => ['pending', 'running'].includes(item.status)) ?? null
+      ? (compilationItems.find((item) => ['pending', 'running'].includes(item.status)) ?? null)
       : null
     compilationLocationUnavailable.value =
       activeItem === null &&
@@ -1019,30 +1246,11 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
         ? null
         : compilationItems.some((item) => item.id === requested)
           ? requested
-          : compilationItems[0]?.id ?? null
+          : (compilationItems[0]?.id ?? null)
     syncCompileBaseline(compilationItems, selectedCompilationId.value)
     if (compilationLocationUnavailable.value) {
       specs.value = []
       scriptPages.value = []
-    }
-    if (
-      shouldAutoOpenSpecConfigDrawer({
-        specsCount: specs.value.length,
-        compilationActive: compilationActive.value,
-        submitting: compileSubmitting.value,
-        hasValidTask: selectedTask.value !== null,
-        targetUnavailable: targetUnavailable.value,
-        legacyLocation: legacyActivityLocation.value,
-        dismissedForTask: dismissedAutoDrawerTaskId.value === taskId,
-        llmConfigMissing: llmConfigMissing.value,
-      })
-    ) {
-      drawerOpenedAutomatically.value = true
-      configDrawerSection.value = 'config'
-      configDrawerVisible.value = true
-    } else if (specs.value.length > 0 && drawerOpenedAutomatically.value) {
-      drawerOpenedAutomatically.value = false
-      configDrawerVisible.value = false
     }
     syncContextQuery()
     for (const compilation of compilationItems) {
@@ -1050,7 +1258,8 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
       syncCompilationActivity(compilation, projectId, activeJob?.id)
     }
   } catch (error) {
-    if (token === taskLoadToken) ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
+    if (token === taskLoadToken && !isAbortError(error))
+      ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   }
 }
 
@@ -1058,16 +1267,17 @@ const compile = async (
   options: {
     pageIds?: number[]
     resumeExisting?: boolean
-    forceOverwriteManual?: boolean
+    forceProposeManual?: boolean
   } = {},
 ) => {
   if (!canCompile.value || selectedTaskId.value === null || selectedProjectId.value === null) return
-  const targetPageIds =
-    options.pageIds && options.pageIds.length > 0 ? [...new Set(options.pageIds)] : null
+  // 明确传入空集合表示没有合格页，不得省略 page_ids 后提交整本。
+  const targetPageIds = [...new Set(options.pageIds ?? scriptPages.value.map((p) => p.id))]
+  if (!targetPageIds.length) return
   const resumeExisting = options.resumeExisting ?? true
-  const shouldOverwriteManual = options.forceOverwriteManual ?? overwriteManual.value
-  if (shouldOverwriteManual) {
-    const targetIdSet = targetPageIds ? new Set(targetPageIds) : null
+  const shouldProposeManual = options.forceProposeManual ?? proposeManual.value
+  if (shouldProposeManual) {
+    const targetIdSet = new Set(targetPageIds)
     const manualPageNos = [
       ...new Set(
         specs.value
@@ -1075,7 +1285,7 @@ const compile = async (
             (spec) =>
               spec.prompt_type === selectedPromptType.value &&
               spec.source === 'manual' &&
-              (targetIdSet === null || targetIdSet.has(spec.page_id)),
+              targetIdSet.has(spec.page_id),
           )
           .map((spec) => spec.page_no),
       ),
@@ -1083,13 +1293,13 @@ const compile = async (
     if (manualPageNos.length > 0) {
       try {
         await ElMessageBox.confirm(
-          t('imageSpecs.overwriteConfirm.message', {
+          t('imageSpecs.proposalConfirm.message', {
             pages: manualPageNos.map((no) => `P${String(no).padStart(2, '0')}`).join(', '),
           }),
-          t('imageSpecs.overwriteConfirm.title'),
+          t('imageSpecs.proposalConfirm.title'),
           {
             type: 'warning',
-            confirmButtonText: t('imageSpecs.overwriteConfirm.confirm'),
+            confirmButtonText: t('imageSpecs.proposalConfirm.confirm'),
             cancelButtonText: t('projects.cancel'),
           },
         )
@@ -1110,11 +1320,11 @@ const compile = async (
       ...(promptLanguage.value ? { output_language: promptLanguage.value } : {}),
       concurrency: concurrency.value,
       resume_existing: resumeExisting,
-      overwrite_manual: shouldOverwriteManual,
-      ...(targetPageIds ? { page_ids: targetPageIds } : {}),
+      propose_manual: shouldProposeManual,
+      page_ids: targetPageIds,
     })
-    // 危险开关仅对本次提交生效，提交成功后立即复位，避免后续操作误覆盖人工微调。
-    overwriteManual.value = false
+    // 建议仅针对本次清单，避免后续重复处理作者手稿。
+    proposeManual.value = false
     jobsStore.upsertJob(job)
     syncCompilationActivity(compilation, projectId, job.id)
     if (
@@ -1128,7 +1338,6 @@ const compile = async (
     compilationLocationUnavailable.value = false
     selectedCompilationId.value = compilation.id
     replaceCompilation(compilation, { updateBaseline: true })
-    drawerOpenedAutomatically.value = false
     configDrawerVisible.value = false
     syncContextQuery()
     compileJob.attach(job)
@@ -1170,7 +1379,7 @@ const recompileStalePages = async () => {
   await compile()
 }
 
-/** 按页触发单页重编：显式关闭 resume_existing 以避免复用当前页旧规格；若本页为人工版本则弹窗确认后覆盖。 */
+/** 按页触发单页重编：显式关闭 resume_existing 以避免复用当前页旧规格；若本页为人工版本则只生成独立建议。 */
 const compileSinglePage = async (pageId: number | null) => {
   if (pageId === null) return
   const hasManualSpec = specs.value.some(
@@ -1182,7 +1391,7 @@ const compileSinglePage = async (pageId: number | null) => {
   await compile({
     pageIds: [pageId],
     resumeExisting: false,
-    forceOverwriteManual: hasManualSpec || overwriteManual.value,
+    forceProposeManual: hasManualSpec || proposeManual.value,
   })
 }
 
@@ -1299,6 +1508,59 @@ const openManualSpecCreator = (entry: {
   editorVisible.value = true
 }
 
+const suggested = (manual: ImageSpec) =>
+  specCompilations.value.find(
+    (task) => task.page_results?.[manual.page_id]?.manual_id === manual.id,
+  )
+const comparison = ref<{
+  manual: ImageSpec
+  proposal: PreparationResult
+  compilation: number
+} | null>(null)
+const mergedPrompt = ref('')
+const referenceChoice = ref<'manual' | 'proposal' | null>(null)
+const showComparison = (manual: ImageSpec) => {
+  const task = suggested(manual)
+  const proposal = task?.page_results[manual.page_id]
+  if (!task || !proposal) return
+  comparison.value = { manual, proposal, compilation: task.id }
+  mergedPrompt.value = manual.positive_prompt
+  referenceChoice.value = null
+}
+const alternatives = computed(() => {
+  const row = comparison.value
+  if (!row) return []
+  const plan = row.manual.spec.reference_plan as { items?: { asset_id: number }[] } | undefined
+  return (['manual', 'proposal'] as const).map((key) => {
+    const refs = key === 'manual' ? plan?.items : row.proposal.references
+    return {
+      key,
+      text: key === 'manual' ? row.manual.positive_prompt : row.proposal.positive_prompt,
+      ids: (refs ?? []).map((x) => x.asset_id),
+      assets: (refs ?? []).map((x) => approvedAssets.value.find((a) => a.id === x.asset_id)),
+    }
+  })
+})
+async function saveComparison() {
+  const row = comparison.value
+  const selected = alternatives.value.find((x) => x.key === referenceChoice.value)
+  if (!row || !selected || specSaving.value || !mergedPrompt.value.trim()) return
+  specSaving.value = true
+  try {
+    const next = await updateImageSpec(row.manual.id, {
+      positive_prompt: mergedPrompt.value,
+      reference_asset_ids: selected.ids,
+      proposal_id: row.compilation,
+    })
+    replacePageSpecInList(next)
+    comparison.value = null
+    ElMessage.success(t('imageSpecs.editor.saved'))
+  } catch (error) {
+    ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.editor.saveFailed')))
+  } finally {
+    specSaving.value = false
+  }
+}
 const saveEditedSpec = async (
   specId: number,
   payload: { positive_prompt: string; reference_asset_ids: number[] },
@@ -1478,10 +1740,15 @@ const syncCompilationActivity = (
 ) => {
   if (projectId === null) return
   const total = Math.max(1, compilation.total_specs)
+  const scriptTitle =
+    tasks.value.find((item) => item.id === compilation.script_id)?.title ||
+    selectedTask.value?.title
   activityCenter.upsertActivity({
     id: `image-spec-${compilation.id}`,
     kind: 'imageSpec',
-    label: `#${compilation.id} · ${compilation.completed_specs}/${compilation.total_specs}`,
+    label: scriptTitle
+      ? `${scriptTitle} · ${compilation.completed_specs}/${compilation.total_specs}`
+      : `${compilation.completed_specs}/${compilation.total_specs}`,
     status:
       compilation.status === 'succeeded' && compilation.failed_pages.length > 0
         ? 'failed'
@@ -1490,7 +1757,8 @@ const syncCompilationActivity = (
     route: `/image-specs?project_id=${projectId}&script_id=${compilation.script_id}&compilation_id=${compilation.id}`,
     projectId,
     jobId:
-      jobId ?? (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
+      jobId ??
+      (compileJob.job.value?.target_id === compilation.id ? compileJob.job.value.id : undefined),
     scriptId: compilation.script_id,
     compilationId: compilation.id,
     updatedAt: compilation.updated_at,
@@ -1511,7 +1779,6 @@ const syncContextQuery = () => {
         : selectedCompilationId.value?.toString(),
     ...(route.query.prompt_type !== undefined ? { prompt_type: selectedPromptType.value } : {}),
     tab: undefined,
-    activity_legacy: selectedTaskId.value === null ? route.query.activity_legacy : undefined,
   }
   if (Object.entries(query).some(([key, value]) => route.query[key] !== value)) {
     void router.replace({ query })
@@ -1530,16 +1797,6 @@ const applyRouteContext = async () => {
     return
   }
   const taskId = queryId(route.query.script_id)
-  if (legacyActivityLocation.value) {
-    taskLocationUnavailable.value = false
-    compilationLocationUnavailable.value = false
-    selectedTaskId.value = null
-    selectedCompilationId.value = null
-    scriptPages.value = []
-    specs.value = []
-    specCompilations.value = []
-    return
-  }
   if (taskId !== null && !loadingTasks.value && !tasks.value.some((item) => item.id === taskId)) {
     taskLocationUnavailable.value = true
     if (selectedProjectId.value !== null) {
@@ -1585,7 +1842,6 @@ watch(selectedProjectId, () => {
   taskLocationUnavailable.value = false
   compilationLocationUnavailable.value = false
   selectedCompilationId.value = null
-  dismissedAutoDrawerTaskId.value = null
   if (queryId(route.query.project_id) !== selectedProjectId.value) {
     void router.replace({
       query: {
@@ -1600,9 +1856,9 @@ watch(selectedProjectId, () => {
 })
 
 watch(selectedTaskId, () => {
+  compileScopeDialogVisible.value = false
   compileFailure.value = null
   compileRunBaseline = null
-  dismissedAutoDrawerTaskId.value = null
   if (selectedTaskId.value !== null && queryId(route.query.script_id) !== selectedTaskId.value) {
     taskLocationUnavailable.value = false
   }
@@ -1686,7 +1942,10 @@ onMounted(async () => {
   } catch (error) {
     ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   }
-  if (typeof window !== 'undefined') window.addEventListener('focus', refreshOnFocus)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', refreshOnFocus)
+    window.addEventListener('keydown', handleSpecEscape)
+  }
 })
 
 watch(
@@ -1704,7 +1963,10 @@ watch(
 
 onBeforeUnmount(() => {
   viewMounted = false
-  if (typeof window !== 'undefined') window.removeEventListener('focus', refreshOnFocus)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', refreshOnFocus)
+    window.removeEventListener('keydown', handleSpecEscape)
+  }
   stopCompileClock()
   compileJob.stop()
   ++projectLoadToken
@@ -1714,12 +1976,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="image-spec-page">
-    <el-alert
-      v-if="legacyActivityLocation"
-      type="info"
-      :closable="false"
-      :title="t('activityCenter.legacyLocation')"
-    />
     <el-alert
       v-if="targetUnavailable"
       type="warning"
@@ -1749,6 +2005,8 @@ onBeforeUnmount(() => {
         />
       </el-select>
 
+      <DrawingVersionSelector />
+
       <span v-if="selectedTask" class="count-pill tabular context-page-count">
         {{
           t(
@@ -1776,12 +2034,13 @@ onBeforeUnmount(() => {
           :icon="MagicStick"
           :loading="compiling"
           :disabled="!canCompile"
-          @click="() => compile()"
+          @click="openCompileScopeDialog"
         >
           {{ primaryCompileLabel }}
         </el-button>
       </template>
-    </WorkspaceContextBar>
+      <StageStatusStrip v-if="selectedProjectId" :items="stageStatusItems"
+    /></WorkspaceContextBar>
 
     <EmptyGuidance
       v-if="projects.length === 0 || selectedProjectId === null"
@@ -1790,14 +2049,10 @@ onBeforeUnmount(() => {
     />
 
     <template v-else>
-      <StageStatusStrip :items="stageStatusItems" />
-
       <EmptyGuidance v-if="llmConfigMissing" kind="missing-llm" compact />
 
       <EmptyGuidance
-        v-else-if="
-          !loadingTasks && tasks.length === 0 && !legacyActivityLocation && !taskLocationUnavailable
-        "
+        v-else-if="!loadingTasks && tasks.length === 0 && !taskLocationUnavailable"
         kind="missing-script"
       />
 
@@ -1837,7 +2092,10 @@ onBeforeUnmount(() => {
             {{ t('imageSpecs.actions.retryCompile') }}
           </el-button>
         </template>
-        <p v-if="historicalCompileBanner.failedPages.length > 0" class="compile-banner-failed-pages tabular">
+        <p
+          v-if="historicalCompileBanner.failedPages.length > 0"
+          class="compile-banner-failed-pages tabular"
+        >
           {{
             t('imageSpecs.compilationStatus.failedPages', {
               pages: historicalCompileBanner.failedPages.join(', '),
@@ -1850,11 +2108,27 @@ onBeforeUnmount(() => {
         <div class="spec-result-toolbar sheet workspace-toolbar">
           <el-segmented
             v-model="selectedPromptType"
+            size="small"
             :options="promptTypeSegmentOptions"
             :aria-label="t('imageSpecs.promptTypeSwitchLabel')"
           />
+          <el-select
+            :model-value="quickSpec"
+            size="small"
+            class="spec-result-toolbar__filter"
+            :aria-label="t('workbench.specFilter')"
+            @change="(val: string) => filterSpecs(val)"
+          >
+            <el-option
+              v-for="[k, label] in specModes"
+              :key="k"
+              :value="k"
+              :label="`${label} (${allPageEntries.filter((e) => specCondition(e, k)).length})`"
+            />
+          </el-select>
           <el-input
             v-model="specPageSearch"
+            size="small"
             clearable
             :prefix-icon="Search"
             :placeholder="t('imageSpecs.search')"
@@ -1863,81 +2137,166 @@ onBeforeUnmount(() => {
           <span class="workspace-toolbar__spacer" />
           <span class="spec-result-toolbar__count tabular">
             {{
-              t('imageSpecs.resultCount', { count: filteredPageEntries.length }, filteredPageEntries.length)
+              t(
+                'imageSpecs.resultCount',
+                { count: filteredPageEntries.length },
+                filteredPageEntries.length,
+              )
             }}
           </span>
         </div>
 
-        <section v-if="paginatedPageEntries.length > 0" class="spec-list">
+        <section v-if="paginatedPageEntries.length > 0" class="spec-list sheet">
           <article
             v-for="entry in paginatedPageEntries"
             :key="entry.pageNo"
-            class="sheet spec-card"
+            class="spec-card"
+            :class="{ 'spec-card--stale': entry.isStale }"
           >
-            <header class="spec-card__header">
-              <div class="spec-card__title-group">
-                <PageFolioBadge
-                  :page-no="entry.pageNo"
-                  :tone="entry.isStale ? 'warning' : entry.isReady ? 'success' : 'default'"
-                />
-                <h2>{{ t('imageSpecs.page', { page: entry.pageNo }) }}</h2>
-                <el-tag
-                  size="small"
-                  :type="entry.isStale ? 'warning' : entry.isReady ? 'success' : 'info'"
+            <div class="spec-card__row">
+              <header class="spec-card__header">
+                <div class="spec-card__title-group">
+                  <h2>
+                    <PageFolioBadge
+                      :page-no="entry.pageNo"
+                      :tone="entry.isStale ? 'warning' : entry.isReady ? 'success' : 'default'"
+                    />
+                  </h2>
+                  <el-tag
+                    size="small"
+                    :type="entry.isStale ? 'warning' : entry.isReady ? 'success' : 'info'"
+                    effect="light"
+                  >
+                    {{
+                      t(
+                        entry.isStale
+                          ? 'imageSpecs.freshness.stale'
+                          : entry.isReady
+                            ? 'imageSpecs.freshness.ready'
+                            : 'imageSpecs.freshness.incomplete',
+                      )
+                    }}
+                  </el-tag>
+                </div>
+                <div
+                  v-if="entry.activeSpec?.source === 'manual' || entry.activeSpec?.warnings.length"
+                  class="spec-card__submeta"
                 >
-                  {{
-                    t(
-                      entry.isStale
-                        ? 'imageSpecs.freshness.stale'
-                        : entry.isReady
-                          ? 'imageSpecs.freshness.ready'
-                          : 'imageSpecs.freshness.incomplete',
-                    )
-                  }}
-                </el-tag>
-                <el-tag v-if="entry.activeSpec" size="small" effect="plain">
-                  {{
-                    t(
-                      `ux.promptLanguages.${entry.activeSpec.spec?.prompt_language === 'en' ? 'en' : 'zh'}`,
-                    )
-                  }}
-                </el-tag>
-                <el-tag
-                  v-if="entry.activeSpec?.source === 'manual'"
-                  size="small"
-                  type="primary"
-                  effect="plain"
+                  <span v-if="entry.activeSpec?.source === 'manual'" class="spec-card__manual-note">
+                    {{ t('imageSpecs.source.manual') }}
+                  </span>
+                  <el-tag
+                    v-if="entry.activeSpec?.warnings.length"
+                    size="small"
+                    type="warning"
+                    effect="plain"
+                    class="tabular"
+                  >
+                    {{
+                      t(
+                        'imageSpecs.warningCount',
+                        { count: entry.activeSpec.warnings.length },
+                        entry.activeSpec.warnings.length,
+                      )
+                    }}
+                  </el-tag>
+                </div>
+              </header>
+
+              <div class="spec-card__body">
+                <div v-if="entry.isStale" class="spec-card__stale-line">
+                  <span class="spec-card__stale-summary">
+                    {{
+                      entry.staleReasons.length > 0
+                        ? staleReasonText(entry.staleReasons[0]!)
+                        : t('imageSpecs.freshness.staleHelp')
+                    }}
+                  </span>
+                  <InfoTip
+                    v-if="entry.staleReasons.length > 1"
+                    :content="entry.staleReasons.map((r) => staleReasonText(r)).join(' / ')"
+                    :label="t('imageSpecs.freshness.stale')"
+                  />
+                </div>
+                <button
+                  v-if="entry.activeSpec"
+                  type="button"
+                  class="spec-card__prompt-btn"
+                  @click="openSpecEditor(entry.activeSpec, entry.scriptPage)"
                 >
-                  {{ t('imageSpecs.source.manual') }}
-                </el-tag>
-                <el-tag
-                  v-if="entry.activeSpec?.warnings.length"
-                  size="small"
-                  type="warning"
-                  class="tabular"
+                  <span class="spec-card__prompt-text">
+                    {{ entry.activeSpec.positive_prompt }}
+                  </span>
+                </button>
+                <div v-else class="spec-card__missing-block">
+                  <p
+                    v-if="entry.scriptPage?.visual_description || entry.scriptPage?.plan_beat"
+                    class="spec-card__script-preview"
+                  >
+                    {{ entry.scriptPage.visual_description || entry.scriptPage.plan_beat }}
+                  </p>
+                  <p class="spec-card__missing-format">
+                    {{
+                      entry.pageId !== null
+                        ? t('imageSpecs.missingPageHint', {
+                            type: t(`imageSpecs.promptTypes.${selectedPromptType}`),
+                          })
+                        : t('imageSpecs.missingFormat')
+                    }}
+                  </p>
+                </div>
+              </div>
+
+              <div class="spec-card__refs-cell">
+                <button
+                  v-if="entry.referencePlan"
+                  type="button"
+                  class="spec-card__refs-toggle"
+                  :class="{ 'is-open': expandedRefPageNo === entry.pageNo }"
+                  :aria-expanded="expandedRefPageNo === entry.pageNo"
+                  @click="toggleRefExpand(entry.pageNo)"
                 >
-                  {{
-                    t(
-                      'imageSpecs.warningCount',
-                      { count: entry.activeSpec.warnings.length },
-                      entry.activeSpec.warnings.length,
-                    )
-                  }}
-                </el-tag>
+                  <span class="tabular">{{ t('workbench.references') }} {{ entry.thumbs.length }}</span>
+                  <span v-if="entry.thumbs.length > 0" class="workspace-thumbs">
+                    <img
+                      v-for="(it, index) in entry.thumbs
+                        .filter((x) => x.object_url || x.object_id)
+                        .slice(0, 4)"
+                      :key="index"
+                      :alt="it.label"
+                      :src="thumbnailUrl(it.object_url || `/api/objects/${it.object_id}/content`, 160)"
+                      loading="lazy"
+                      decoding="async"
+                      :title="it.label"
+                    />
+                  </span>
+                  <el-icon class="spec-card__refs-chevron" aria-hidden="true"><ArrowDown /></el-icon>
+                </button>
               </div>
 
               <div class="spec-card__actions">
                 <el-button
+                  v-if="entry.activeSpec && suggested(entry.activeSpec)"
+                  size="small"
+                  type="primary"
+                  plain
+                  @click="showComparison(entry.activeSpec)"
+                >
+                  {{ t('workbench.reviewProposal') }}
+                </el-button>
+                <el-button
                   v-if="entry.activeSpec"
+                  size="small"
                   link
                   type="primary"
                   :icon="EditPen"
                   @click="openSpecEditor(entry.activeSpec, entry.scriptPage)"
                 >
-                  {{ t('imageSpecs.actions.editSpec') }}
+                  {{ t('workbench.edit') }}
                 </el-button>
                 <el-button
                   v-else-if="entry.pageId !== null"
+                  size="small"
                   link
                   type="primary"
                   :icon="EditPen"
@@ -1947,77 +2306,44 @@ onBeforeUnmount(() => {
                 </el-button>
                 <el-button
                   v-if="entry.pageId !== null"
+                  size="small"
                   link
                   type="primary"
                   :icon="MagicStick"
                   :disabled="!canCompile"
-                  @click="compileSinglePage(entry.pageId)"
+                  @click="void compileSinglePage(entry.pageId!)"
                 >
                   {{ t('imageSpecs.actions.recompilePage') }}
                 </el-button>
-                <el-button
-                  v-if="entry.activeSpec?.source === 'manual'"
-                  link
-                  type="warning"
-                  :icon="RefreshLeft"
-                  @click="resetEditedSpec(entry.activeSpec)"
-                >
-                  {{ t('imageSpecs.actions.resetSpec') }}
-                </el-button>
-                <el-button
-                  v-if="entry.activeSpec"
-                  link
-                  type="primary"
-                  :icon="View"
-                  @click="openDetail(entry.activeSpec)"
-                >
-                  {{ t('imageSpecs.detail') }}
-                </el-button>
-              </div>
-            </header>
-
-            <el-alert
-              v-if="entry.isStale"
-              class="spec-card__stale-alert"
-              type="warning"
-              :closable="false"
-              :title="t('imageSpecs.freshness.staleHelp')"
-            >
-              <p
-                v-for="reason in entry.staleReasons"
-                :key="reason"
-                class="spec-card__stale-reason"
-              >
-                {{ staleReasonText(reason) }}
-              </p>
-            </el-alert>
-
-            <div class="spec-card__body">
-              <div v-if="entry.activeSpec" class="spec-card__prompt-block">
-                <p class="spec-card__prompt-text">
-                  {{ entry.activeSpec.positive_prompt }}
-                </p>
-              </div>
-              <div v-else class="spec-card__missing-block">
-                <p
-                  v-if="entry.scriptPage?.visual_description || entry.scriptPage?.plan_beat"
-                  class="spec-card__script-preview"
-                >
-                  {{ entry.scriptPage.visual_description || entry.scriptPage.plan_beat }}
-                </p>
-                <p class="spec-card__missing-format">
-                  {{
-                    entry.pageId !== null
-                      ? t('imageSpecs.missingPageHint', {
-                          type: t(`imageSpecs.promptTypes.${selectedPromptType}`),
-                        })
-                      : t('imageSpecs.missingFormat')
-                  }}
-                </p>
+                <el-dropdown v-if="entry.activeSpec" trigger="click" placement="bottom-end">
+                  <el-button
+                    size="small"
+                    link
+                    :icon="MoreFilled"
+                    :aria-label="t('workbench.more')"
+                  />
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item :icon="View" @click="openDetail(entry.activeSpec!)">
+                        {{ t('imageSpecs.detail') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        v-if="entry.activeSpec?.source === 'manual'"
+                        :icon="RefreshLeft"
+                        @click="void resetEditedSpec(entry.activeSpec!)"
+                      >
+                        {{ t('imageSpecs.actions.resetSpec') }}
+                      </el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </div>
             </div>
 
-            <div v-if="entry.referencePlan" class="spec-card__references">
+            <div
+              v-if="entry.referencePlan && expandedRefPageNo === entry.pageNo"
+              class="spec-card__references"
+            >
               <ReferenceImagePlan :plan="entry.referencePlan" />
             </div>
           </article>
@@ -2053,37 +2379,255 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
+    <el-dialog
+      v-model="compileScopeDialogVisible"
+      :title="t('imageSpecs.scopeDialog.title')"
+      width="min(520px, 94vw)"
+      class="compile-scope-dialog"
+      append-to-body
+    >
+      <div class="compile-scope">
+        <div class="compile-scope__summary">
+          <span class="compile-scope__format">
+            {{ t(`imageSpecs.promptTypes.${selectedPromptType}`) }}
+          </span>
+          <strong class="compile-scope__count tabular">
+            {{
+              t(
+                'imageSpecs.scopeDialog.selectedCount',
+                { count: compileScopeSelectedPageIds.length },
+                compileScopeSelectedPageIds.length,
+              )
+            }}
+          </strong>
+        </div>
+
+        <div class="compile-scope__options">
+          <label
+            class="compile-scope-option"
+            :class="{
+              'is-selected': compileScopeMode === 'pending',
+              'is-disabled': pendingScopePageIds.length === 0,
+            }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="pending"
+              :disabled="pendingScopePageIds.length === 0"
+            />
+            <div class="compile-scope-option__copy">
+              <strong class="tabular">
+                {{ t('imageSpecs.scopeDialog.pendingTitle', { count: pendingScopePageIds.length }) }}
+              </strong>
+              <span>
+                {{
+                  pendingScopePageIds.length > 0
+                    ? t('imageSpecs.scopeDialog.pendingHint')
+                    : t('imageSpecs.scopeDialog.pendingEmptyHint')
+                }}
+              </span>
+            </div>
+          </label>
+
+          <label
+            v-if="showFilteredScopeOption"
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'filtered' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="filtered"
+            />
+            <div class="compile-scope-option__copy">
+              <strong class="tabular">
+                {{
+                  t('imageSpecs.scopeDialog.filteredTitle', { count: filteredScopePageIds.length })
+                }}
+              </strong>
+              <span>{{ t('imageSpecs.scopeDialog.filteredHint') }}</span>
+            </div>
+          </label>
+
+          <label
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'range' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="range"
+            />
+            <div class="compile-scope-option__copy">
+              <strong>{{ t('imageSpecs.scopeDialog.rangeTitle') }}</strong>
+              <span>{{ t('imageSpecs.scopeDialog.rangeHint') }}</span>
+            </div>
+          </label>
+
+          <div v-if="compileScopeMode === 'range'" class="compile-scope__subpanel">
+            <div class="compile-scope__range-row">
+              <el-input-number
+                v-model="compileScopeStartPage"
+                size="small"
+                class="tabular"
+                :min="1"
+                :max="maxScriptPageNo || 1"
+                :step="1"
+                step-strictly
+                :controls="false"
+                :placeholder="t('imageSpecs.scopeDialog.rangeStart')"
+                :aria-label="t('imageSpecs.scopeDialog.rangeStart')"
+              />
+              <span class="compile-scope__range-sep">
+                {{ t('imageSpecs.scopeDialog.rangeTo') }}
+              </span>
+              <el-input-number
+                v-model="compileScopeEndPage"
+                size="small"
+                class="tabular"
+                :min="1"
+                :max="maxScriptPageNo || 1"
+                :step="1"
+                step-strictly
+                :controls="false"
+                :placeholder="t('imageSpecs.scopeDialog.rangeEnd')"
+                :aria-label="t('imageSpecs.scopeDialog.rangeEnd')"
+              />
+            </div>
+            <p
+              v-if="
+                compileScopeStartPage !== null &&
+                compileScopeEndPage !== null &&
+                !compileRangeValid
+              "
+              class="compile-scope__error tabular"
+              role="alert"
+            >
+              {{ t('imageSpecs.scopeDialog.rangeInvalid', { max: maxScriptPageNo }) }}
+            </p>
+          </div>
+
+          <label
+            v-if="compileScopeSections.length > 0"
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'sections' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="sections"
+            />
+            <div class="compile-scope-option__copy">
+              <strong>{{ t('imageSpecs.scopeDialog.sectionsTitle') }}</strong>
+              <span>{{ t('imageSpecs.scopeDialog.sectionsHint') }}</span>
+            </div>
+          </label>
+
+          <div
+            v-if="compileScopeMode === 'sections' && compileScopeSections.length > 0"
+            class="compile-scope__subpanel"
+          >
+            <el-select
+              v-model="compileScopeSectionIds"
+              multiple
+              filterable
+              collapse-tags
+              collapse-tags-tooltip
+              class="compile-scope__sections-select"
+              :aria-label="t('imageSpecs.scopeDialog.sectionsPlaceholder')"
+              :placeholder="t('imageSpecs.scopeDialog.sectionsPlaceholder')"
+            >
+              <el-option
+                v-for="sec in compileScopeSections"
+                :key="sec.sectionId"
+                :value="sec.sectionId"
+                :label="
+                  t('imageSpecs.scopeDialog.sectionOption', {
+                    no: sec.sectionNo,
+                    start: String(sec.pageStart).padStart(2, '0'),
+                    end: String(sec.pageEnd).padStart(2, '0'),
+                    count: sec.pageIds.length,
+                  })
+                "
+              />
+            </el-select>
+          </div>
+
+          <label
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'all' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="all"
+            />
+            <div class="compile-scope-option__copy">
+              <strong class="tabular">
+                {{ t('imageSpecs.scopeDialog.allTitle', { count: sortedScriptPages.length }) }}
+              </strong>
+              <span>{{ t('imageSpecs.scopeDialog.allHint') }}</span>
+            </div>
+          </label>
+        </div>
+
+        <el-checkbox
+          v-if="compileScopeMode !== 'pending' && compileScopeReadyCountInSelection > 0"
+          v-model="compileScopeSkipReady"
+          class="compile-scope__skip-ready"
+        >
+          {{
+            t('imageSpecs.scopeDialog.skipReadyLabel', {
+              count: compileScopeReadyCountInSelection,
+            })
+          }}
+        </el-checkbox>
+      </div>
+
+      <template #footer>
+        <el-button @click="compileScopeDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="compiling"
+          :disabled="!canConfirmCompileScope"
+          @click="submitCompileScope"
+        >
+          {{
+            t('imageSpecs.scopeDialog.submit', { count: compileScopeSelectedPageIds.length })
+          }}
+        </el-button>
+      </template>
+    </el-dialog>
+
     <ImageSpecConfigDrawer
       :visible="configDrawerVisible"
       :section="configDrawerSection"
-      :prompt-type="selectedPromptType"
       :prompt-language="promptLanguage"
       :shot-preset-id="shotPresetId"
       :concurrency="concurrency"
-      :overwrite-manual="overwriteManual"
+      :propose-manual="proposeManual"
       :shot-presets="shotPresets"
       :total-pages="selectedTask?.total_pages ?? 0"
       :expected-spec-count="expectedSpecCount"
       :compiling="compiling"
-      :can-compile="canCompile"
       @update:visible="handleConfigDrawerVisibleChange"
       @update:section="configDrawerSection = $event"
-      @update:prompt-type="selectedPromptType = $event"
       @update:prompt-language="promptLanguage = $event"
       @update:shot-preset-id="shotPresetId = $event"
       @update:concurrency="concurrency = $event"
-      @update:overwrite-manual="overwriteManual = $event"
-      @compile="() => compile()"
+      @update:propose-manual="proposeManual = $event"
       @create-preset="openCreatePreset"
       @edit-preset="openEditPreset"
       @remove-preset="removePreset"
     />
 
-    <el-drawer
-      v-model="detailVisible"
-      size="min(860px, 94vw)"
-      append-to-body
-    >
+    <el-drawer v-model="detailVisible" size="min(860px, 94vw)" append-to-body>
       <template #header>
         <h2 class="spec-detail__drawer-title">{{ t('imageSpecs.detail') }}</h2>
       </template>
@@ -2091,11 +2635,20 @@ onBeforeUnmount(() => {
         <div class="spec-detail">
           <div class="spec-detail__meta">
             <PageFolioBadge :page-no="detailSpec.page_no" />
-            <el-tag size="small">{{ t(`imageSpecs.promptTypes.${detailSpec.prompt_type}`) }}</el-tag>
+            <el-tag size="small">{{
+              t(`imageSpecs.promptTypes.${detailSpec.prompt_type}`)
+            }}</el-tag>
             <el-tag size="small" effect="plain">
-              {{ t(`ux.promptLanguages.${detailSpec.spec?.prompt_language === 'en' ? 'en' : 'zh'}`) }}
+              {{
+                t(`ux.promptLanguages.${detailSpec.spec?.prompt_language === 'en' ? 'en' : 'zh'}`)
+              }}
             </el-tag>
-            <el-tag v-if="detailSpec.source === 'manual'" size="small" type="primary" effect="plain">
+            <el-tag
+              v-if="detailSpec.source === 'manual'"
+              size="small"
+              type="primary"
+              effect="plain"
+            >
               {{ t('imageSpecs.source.manual') }}
             </el-tag>
             <el-button
@@ -2129,7 +2682,10 @@ onBeforeUnmount(() => {
           <h3>{{ t('imageSpecs.positivePrompt') }}</h3>
           <pre class="spec-detail__code">{{ detailSpec.positive_prompt }}</pre>
           <el-collapse>
-            <el-collapse-item :title="`${t('ux.advancedSettings')} · ${t('imageSpecs.specJson')}`" name="json">
+            <el-collapse-item
+              :title="`${t('ux.advancedSettings')} · ${t('imageSpecs.specJson')}`"
+              name="json"
+            >
               <pre class="spec-detail__code">{{ JSON.stringify(detailSpec.spec, null, 2) }}</pre>
             </el-collapse-item>
           </el-collapse>
@@ -2185,6 +2741,61 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
+    <el-drawer
+      :model-value="!!comparison"
+      append-to-body
+      :close-on-click-modal="false"
+      size="min(840px,96vw)"
+      :title="t('workbench.reviewProposal')"
+      @close="comparison = null"
+    >
+      <template v-if="comparison">
+        <details v-if="comparison.proposal.baseline" class="preparation-summary">
+          <summary>{{ t('workbench.priorPrompt') }}</summary>
+          <p>{{ comparison.proposal.baseline }}</p>
+        </details>
+        <div class="proposal-columns">
+          <section v-for="item in alternatives" :key="item.key">
+            <strong>{{ t('workbench.side_' + item.key) }}</strong>
+            <p>{{ item.text }}</p>
+            <el-button size="small" @click="mergedPrompt = item.text ?? ''">{{
+              t('workbench.useText')
+            }}</el-button>
+            <div class="proposal-refs">
+              <template v-for="(asset, idx) in item.assets" :key="idx">
+                <el-image
+                  v-if="asset"
+                  fit="contain"
+                  lazy
+                  :alt="assetOwnerLabel(asset)"
+                  :src="thumbnailUrl(asset.object_url, 480)"
+                  :preview-src-list="[asset.object_url]"
+                  preview-teleported
+                />
+                <span v-else>{{ t('workbench.unavailableRef') }}</span>
+              </template>
+              <span v-if="!item.assets.length">{{ t('workbench.zeroRefs') }}</span>
+            </div>
+            <el-radio
+              v-model="referenceChoice"
+              :value="item.key"
+              :disabled="item.assets.some((x) => !x)"
+              >{{ t('workbench.confirmRefs') }}</el-radio
+            >
+          </section>
+        </div>
+        <strong>{{ t('workbench.mergedPrompt') }}</strong>
+        <el-input v-model="mergedPrompt" type="textarea" :rows="6" />
+        <el-button
+          class="proposal-save"
+          type="primary"
+          :disabled="!referenceChoice || !mergedPrompt.trim()"
+          :loading="specSaving"
+          @click="saveComparison"
+          >{{ t('workbench.saveMerge') }}</el-button
+        >
+      </template>
+    </el-drawer>
     <ImageSpecEditorDrawer
       :visible="editorVisible"
       :spec="editingSpec"
@@ -2230,6 +2841,42 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 
+.preparation-summary {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  margin-block: 8px;
+  cursor: pointer;
+}
+.proposal-columns {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  margin: 16px 0;
+}
+.proposal-columns section {
+  padding: 16px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 10px;
+}
+.proposal-columns p,
+.preparation-summary p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+.proposal-refs {
+  margin: 12px 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.proposal-refs .el-image {
+  width: 68px;
+  height: 78px;
+}
+.proposal-save {
+  margin-top: 12px;
+}
 .spec-results-section {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -2241,8 +2888,14 @@ onBeforeUnmount(() => {
   padding: 10px 14px;
 }
 
+.spec-result-toolbar__filter {
+  width: 144px;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+
 .spec-result-toolbar :deep(.el-input) {
-  width: 280px;
+  width: 260px;
   max-width: 100%;
 }
 
@@ -2252,92 +2905,180 @@ onBeforeUnmount(() => {
 }
 
 .spec-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
-  min-width: 0;
-}
-
-@media (min-width: 1440px) {
-  .spec-list {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 2100px) {
-  .spec-list {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-.spec-card {
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: hidden;
 }
 
-.spec-card__header {
+/* 单层白卡片内每页由固定 4 列主行 + 可选全宽参考图展开子行组成，展开时绝不挤压操作列。 */
+.spec-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 14px;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
   padding: 12px 18px;
   border-bottom: 1px solid var(--c-border);
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.spec-card__row {
+  display: grid;
+  grid-template-columns: 140px minmax(220px, 1fr) minmax(160px, 224px) auto;
+  align-items: center;
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+.spec-card:last-child {
+  border-bottom: 0;
+}
+
+.spec-card:hover {
   background: var(--c-surface-subtle);
+}
+
+.spec-card--stale {
+  background: color-mix(in srgb, var(--c-job-suspended-bg) 55%, var(--c-surface));
+}
+
+.spec-card--stale:hover {
+  background: var(--c-job-suspended-bg);
+}
+
+.spec-card__header {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
 }
 
 .spec-card__title-group {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
 .spec-card__title-group h2 {
   margin: 0;
-  color: var(--c-ink-primary);
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.4;
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
+
+.spec-card__submeta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spec-card__manual-note {
+  color: var(--c-accent-text);
+  font-size: 11px;
+  font-weight: 500;
 }
 
 .spec-card__actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
-.spec-card__stale-alert {
-  border-radius: 0;
-  border-left: 0;
-  border-right: 0;
+.spec-card__actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
-.spec-card__stale-reason {
-  margin: 2px 0 0;
+.spec-card__stale-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.spec-card__stale-summary {
+  color: var(--c-job-suspended-fg);
   font-size: 12px;
-  line-height: 1.5;
+  font-weight: 500;
+  line-height: 1.4;
 }
 
 .spec-card__body {
-  padding: 16px 18px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   min-width: 0;
 }
 
-.spec-card__prompt-block {
+.spec-card__refs-cell {
   min-width: 0;
+}
+
+.spec-card__refs-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.spec-card__refs-toggle:hover,
+.spec-card__refs-toggle.is-open {
+  border-color: var(--c-accent-border);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+}
+
+.spec-card__refs-chevron {
+  font-size: 12px;
+  transition: transform 140ms ease;
+}
+
+.spec-card__refs-toggle.is-open .spec-card__refs-chevron {
+  transform: rotate(180deg);
+}
+
+.spec-card__prompt-btn {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.spec-card__prompt-btn:hover {
+  background: var(--c-surface);
 }
 
 .spec-card__prompt-text {
-  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   color: var(--c-ink-primary);
-  font-size: 14px;
-  line-height: 1.65;
-  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.55;
   overflow-wrap: anywhere;
 }
 
@@ -2379,7 +3120,8 @@ onBeforeUnmount(() => {
 
 .spec-card__references {
   min-width: 0;
-  padding-bottom: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--c-border);
 }
 
 .spec-list__empty {
@@ -2424,10 +3166,10 @@ onBeforeUnmount(() => {
   margin: 0;
   overflow: auto;
   padding: 14px;
-  border: 1px solid var(--c-lightbox-border);
+  border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
-  background: var(--c-lightbox-surface);
-  color: var(--c-ink-inverse);
+  background: var(--c-surface-subtle);
+  color: var(--c-ink-primary);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.55;
@@ -2441,13 +3183,29 @@ onBeforeUnmount(() => {
   gap: 14px;
 }
 
-@media (max-width: 1439.98px) {
-  .spec-card__header {
+@media (max-width: 1119.98px) {
+  .spec-card {
     padding: 12px 16px;
   }
 
-  .spec-card__body {
-    padding: 14px 16px 8px;
+  .spec-card__row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+  }
+
+  .spec-card__header {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .spec-card__actions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .spec-card__body,
+  .spec-card__refs-cell {
+    grid-column: 1 / -1;
   }
 }
 
@@ -2459,7 +3217,8 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 767.98px) {
-  .context-task-select {
+  .context-task-select,
+  .spec-result-toolbar__filter {
     width: 100%;
   }
 
@@ -2476,6 +3235,21 @@ onBeforeUnmount(() => {
     display: none;
   }
 
+  .spec-card {
+    padding: 12px 14px;
+  }
+
+  .spec-card__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .spec-card__actions {
+    grid-column: 1;
+    grid-row: auto;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
   .spec-pagination {
     justify-content: flex-start;
     overflow-x: auto;
@@ -2484,5 +3258,155 @@ onBeforeUnmount(() => {
   .dialog-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+:global(.compile-scope-dialog .el-dialog__header) {
+  margin-right: 0;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--c-border-subtle);
+}
+
+:global(.compile-scope-dialog .el-dialog__title) {
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+:global(.compile-scope-dialog .el-dialog__body) {
+  padding: 16px 20px;
+}
+
+:global(.compile-scope-dialog .el-dialog__footer) {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--c-border-subtle);
+}
+
+.compile-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compile-scope__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.compile-scope__format {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.compile-scope__count {
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.compile-scope__options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compile-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.compile-scope-option.is-selected {
+  border-color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+
+.compile-scope-option.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.compile-scope-option input {
+  margin-top: 3px;
+  accent-color: var(--c-accent);
+}
+
+.compile-scope-option__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compile-scope-option__copy strong {
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.compile-scope-option__copy span {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.compile-scope__subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0 4px 26px;
+}
+
+.compile-scope__range-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compile-scope__range-row :deep(.el-input-number) {
+  width: 112px;
+}
+
+.compile-scope__range-sep {
+  color: var(--c-ink-muted);
+  font-size: 12.5px;
+}
+
+.compile-scope__error {
+  margin: 0;
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.compile-scope__sections-select {
+  width: 100%;
+}
+
+.compile-scope__skip-ready {
+  height: auto;
+  align-items: flex-start;
+  white-space: normal;
+  line-height: 1.45;
 }
 </style>

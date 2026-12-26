@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session
 
+from backend.api.drawings import require_drawing
 from backend.api.schemas.image_spec import (
     CompileImageSpecsRequest,
     CreateManualImageSpecRequest,
@@ -106,8 +107,7 @@ def delete_preset(
 
 @router.get(
     "/scripts/{script_id}",
-    response_model=list[ImageSpecResponse],
-)
+    response_model=list[ImageSpecResponse], dependencies=[Depends(require_drawing)])
 def list_script_specs(
     script_id: int,
     request: Request,
@@ -127,8 +127,7 @@ def list_script_specs(
 
 @router.get(
     "/scripts/{script_id}/compilations",
-    response_model=list[ImageSpecCompilationResponse],
-)
+    response_model=list[ImageSpecCompilationResponse], dependencies=[Depends(require_drawing)])
 def list_image_spec_compilations(
     script_id: int,
     request: Request,
@@ -144,8 +143,7 @@ def list_image_spec_compilations(
 
 @router.get(
     "/compilations/{compilation_id}",
-    response_model=ImageSpecCompilationResponse,
-)
+    response_model=ImageSpecCompilationResponse, dependencies=[Depends(require_drawing)])
 def get_image_spec_compilation(
     compilation_id: int,
     request: Request,
@@ -162,8 +160,7 @@ def get_image_spec_compilation(
 @router.post(
     "/scripts/{script_id}/compile",
     response_model=ImageSpecCompilationJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def compile_script(
     script_id: int,
     payload: CompileImageSpecsRequest,
@@ -196,8 +193,7 @@ def compile_script(
 @router.post(
     "/pages/{page_id}",
     response_model=ImageSpecResponse,
-    status_code=status.HTTP_201_CREATED,
-)
+    status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_drawing)])
 def create_manual_image_spec(
     page_id: int,
     payload: CreateManualImageSpecRequest,
@@ -214,7 +210,7 @@ def create_manual_image_spec(
     return ImageSpecResponse.model_validate(item)
 
 
-@router.put("/{spec_id}", response_model=ImageSpecResponse)
+@router.put("/{spec_id}", response_model=ImageSpecResponse, dependencies=[Depends(require_drawing)])
 def update_image_spec(
     spec_id: int,
     payload: UpdateImageSpecRequest,
@@ -231,7 +227,7 @@ def update_image_spec(
     return ImageSpecResponse.model_validate(item)
 
 
-@router.post("/{spec_id}/reset", response_model=ImageSpecResponse)
+@router.post("/{spec_id}/reset", response_model=ImageSpecResponse, dependencies=[Depends(require_drawing)])
 def reset_image_spec(
     spec_id: int,
     request: Request,

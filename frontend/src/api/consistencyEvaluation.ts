@@ -67,6 +67,13 @@ export type ConsistencyReferenceBaseline = {
 }
 
 export type ConsistencyReadiness = {
+  book_pages?: Array<{
+    page_id: number
+    page_no: number
+    image_id: number
+    batch_task_id: number | null
+    temporary: boolean
+  }>
   ready: boolean
   batch_task_id: number
   metric_version: string
@@ -100,6 +107,8 @@ export type ConsistencyTrack = {
 }
 
 export type ConsistencyEvaluationTask = {
+  whole_book?: boolean
+  include_previews?: boolean
   id: number
   batch_task_id: number
   script_id: number
@@ -132,15 +141,34 @@ export const updateConsistencySettings = (
     body: JSON.stringify(payload),
   })
 
-export const getConsistencyReadiness = (batchTaskId: number): Promise<ConsistencyReadiness> =>
-  request<ConsistencyReadiness>(`/api/consistency-evaluations/batches/${batchTaskId}/readiness`)
+const bookQuery = (wholeBook: boolean, previews: boolean, sourceHash?: string | null) => {
+  if (!wholeBook) return ''
+  const params = new URLSearchParams({ whole_book: 'true', include_previews: String(previews) })
+  if (sourceHash) params.set('expected_source_hash', sourceHash)
+  return `?${params.toString()}`
+}
+
+export const getConsistencyReadiness = (
+  batchTaskId: number,
+  wholeBook = false,
+  previews = false,
+): Promise<ConsistencyReadiness> =>
+  request<ConsistencyReadiness>(
+    `/api/consistency-evaluations/batches/${batchTaskId}/readiness${bookQuery(wholeBook, previews)}`,
+  )
 
 export const createConsistencyEvaluation = (
   batchTaskId: number,
+  wholeBook = false,
+  previews = false,
+  sourceHash?: string | null,
 ): Promise<ConsistencyEvaluationSubmission> =>
-  request<ConsistencyEvaluationSubmission>(`/api/consistency-evaluations/batches/${batchTaskId}`, {
-    method: 'POST',
-  })
+  request<ConsistencyEvaluationSubmission>(
+    `/api/consistency-evaluations/batches/${batchTaskId}${bookQuery(wholeBook, previews, sourceHash)}`,
+    {
+      method: 'POST',
+    },
+  )
 
 export const listConsistencyEvaluations = async (
   batchTaskId: number,

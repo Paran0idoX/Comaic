@@ -273,6 +273,7 @@ const harness = (options = {}) => {
     },
     '@/api/errors': errorsMod,
     '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
+    '@/api/http': createSrcLoader().load('@/api/http'),
     '@/api/outline': {
       listProjectCharacters: async (projectId) => {
         if (pendingCharactersLoad?.projectId === projectId) return pendingCharactersLoad.promise
@@ -282,6 +283,10 @@ const harness = (options = {}) => {
     '@/api/scripts': {
       listProjectScripts: async (projectId) => scripts.filter((s) => s.project_id === projectId).map((s) => ({ ...s })),
       listScriptCharacters: async (scriptId) => (sectionCharactersByScript.get(scriptId) ?? []).map((sc) => ({ ...sc })),
+      listScriptSections: async () => [],
+    },
+    '@/api/drawings': {
+      updateAppearance: async () => ({}),
     },
     '@/api/visualSettings': visualApi,
     '@/components/layout/ProjectManagerDialog.vue': {},
@@ -289,6 +294,7 @@ const harness = (options = {}) => {
     '@/components/referenceLibrary/referenceLibrary': referenceLibraryMod,
     '@/components/visualSettings/ProjectSceneDialog.vue': {},
     '@/components/visualSettings/visualSettingsUi': visualSettingsUiMod,
+    '@/components/workspace/DrawingVersionSelector.vue': {},
     '@/components/workspace/EmptyGuidance.vue': {},
     '@/components/workspace/StageStatusStrip.vue': {},
     '@/components/workspace/VisualSettingDetails.vue': {},
@@ -309,6 +315,7 @@ const harness = (options = {}) => {
       useActivityCenterStore: () => ({ upsertActivity: (activity) => activities.set(activity.id, activity) }),
     },
     '@/utils/workspaceActivity': workspaceActivityMod,
+    '@/utils/imageUrl': createSrcLoader().load('@/utils/imageUrl'),
   }
 
   const runtime = new Module(sourcePath, module)
@@ -641,7 +648,7 @@ test('造型批量确认、归档用量确认与恢复、409 绑定冲突保留�
       script_id: 11,
       expected_outfit_variant_id: 10,
     })
-    assert.equal(h.state.outfitApplyContextLabel.value, 'S1 · 角色 100')
+    assert.equal(h.state.outfitApplyContextLabel.value, 'workbench.section · 角色 100')
     h.state.outfitForm.name = '冲突兜底风衣'
     const originalCreate = h.visualApi.createOutfit
     h.visualApi.createOutfit = async (_pid, payload) => {
@@ -738,6 +745,43 @@ test('固定物品 ProjectProp CRUD、详情抽屉及强外键跳转参考图库
     h.route.query = { ...h.route.query, tab: 'settings' }
     await h.flush()
     assert.equal(h.state.activeTab.value, 'settings')
+  } finally {
+    h.close()
+  }
+})
+
+test('项目固定场景与项目固定道具支持批量确认可用', async () => {
+  const h = harness()
+  try {
+    h.scenes.push(
+      { ...h.scenes[0], id: 202, scene_key: 'scene_202', name: '草稿场景一', status: 'draft' },
+      { ...h.scenes[0], id: 203, scene_key: 'scene_203', name: '草稿场景二', status: 'draft' },
+    )
+    h.propsList.push(
+      { ...h.propsList[0], id: 302, prop_key: 'prop_302', name: '草稿道具一', status: 'draft' },
+      { ...h.propsList[0], id: 303, prop_key: 'prop_303', name: '草稿道具二', status: 'draft' },
+    )
+    await h.lifecycle.mounted()
+    await h.flush()
+
+    assert.equal(h.state.draftScenes.value.length, 2)
+    assert.equal(h.state.draftProps.value.length, 2)
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'scenes').status, 'pending')
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'props').status, 'pending')
+
+    await h.state.handleApproveAllDraftScenes()
+    await h.flush()
+    assert.equal(h.state.draftScenes.value.length, 0)
+    assert.ok(h.saved.sceneStatuses.some((s) => s.sceneId === 202 && s.status === 'approved'))
+    assert.ok(h.saved.sceneStatuses.some((s) => s.sceneId === 203 && s.status === 'approved'))
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'scenes').status, 'ready')
+
+    await h.state.handleApproveAllDraftProps()
+    await h.flush()
+    assert.equal(h.state.draftProps.value.length, 0)
+    assert.ok(h.saved.propStatuses.some((s) => s.propId === 302 && s.status === 'approved'))
+    assert.ok(h.saved.propStatuses.some((s) => s.propId === 303 && s.status === 'approved'))
+    assert.equal(h.state.stageStatusItems.value.find((i) => i.key === 'props').status, 'ready')
   } finally {
     h.close()
   }

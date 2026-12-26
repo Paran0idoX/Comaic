@@ -21,7 +21,16 @@ export type ImageSpecPreset = {
 
 export type ImageSpecPresetPayload = Omit<ImageSpecPreset, 'id' | 'created_at' | 'updated_at'>
 
+export type PreparationResult = {
+  page_no: number
+  outcome: 'protected'|'reused'|'updated'|'failed'|'proposal'|'pending'
+  manual_id?: number
+  baseline?: string | null
+  positive_prompt?: string
+  references?: {asset_id:number}[]
+}
 export type ImageSpecCompilation = {
+  page_results: Record<string, PreparationResult>
   id: number
   script_id: number
   prompt_type: ImagePromptType
@@ -81,11 +90,12 @@ export type CompileImageSpecsPayload = {
   shot_planner_preset_id: number | null
   concurrency: number
   resume_existing: boolean
-  overwrite_manual?: boolean
-  page_ids?: number[] | null
+  propose_manual?: boolean
+  page_ids: number[]
 }
 
 export type UpdateImageSpecPayload = {
+  proposal_id?: number
   positive_prompt: string
   reference_asset_ids?: number[] | null
 }
@@ -179,3 +189,11 @@ export const renderNegativePresetForPromptType = (
   if (promptType === 'natural_language') return naturalText
   return [naturalText, tagText].filter(Boolean).join('\n')
 }
+
+export type DrawingImpact = Pick<ImageSpec, 'page_id'|'page_no'|'spec_stale'> & {
+  drawing_version_id: number
+  name: string
+  needs_review: boolean
+}
+export const listDrawingImpact = (scriptId: number) =>
+  request<DrawingImpact[]>('/api/scripts/'+scriptId+'/drawing-impact')

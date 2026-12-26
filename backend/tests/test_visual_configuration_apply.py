@@ -174,6 +174,8 @@ def test_create_api_exposes_atomic_apply_and_detects_stale_binding(context):
         yield session
 
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(visual_settings.router)
     app.dependency_overrides[get_session] = override_session
     section_char = session.scalar(select(ScriptSectionCharacter))

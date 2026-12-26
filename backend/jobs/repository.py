@@ -91,7 +91,7 @@ class JobRepository:
     ) -> list[BackgroundJob]:
         statement = select(BackgroundJob)
         if project_id is not None:
-            statement = statement.where(BackgroundJob.project_id == project_id)
+            statement = statement.where((BackgroundJob.project_id == project_id) | (BackgroundJob.source_project_id == project_id))
         if target_type is not None:
             statement = statement.where(BackgroundJob.target_type == target_type)
         if target_id is not None:

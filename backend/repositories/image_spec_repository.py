@@ -360,6 +360,17 @@ class ImageSpecRepository:
             latest.setdefault((item.page_id, item.prompt_type), item)
         return list(latest.values())
 
+    def current_spec(self, page_id: int, prompt_type: ImagePromptType) -> ImageSpec | None:
+        """串行化同页编译、改稿与重置，在持有页锁后确认被编辑的仍是当前稿。"""
+        self.session.execute(select(ComicPage.id).where(ComicPage.id == page_id).with_for_update())
+        return self.session.scalar(select(ImageSpec).where(
+            ImageSpec.page_id == page_id, ImageSpec.prompt_type == prompt_type
+        ).order_by(ImageSpec.id.desc()).limit(1))
+
+    def record_page_results(self, compilation: ImageSpecCompilation, rows: dict) -> None:
+        compilation.page_results = {**(compilation.page_results or {}), **rows}
+        self.session.flush()
+
     def get_latest_compiled_spec(
         self,
         *,

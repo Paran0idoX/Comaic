@@ -42,6 +42,20 @@ const confirmedVersions = computed(() =>
   props.outlineVersions.filter((item) => Boolean(item.confirmed_at)),
 )
 
+// 仅接受大纲中唯一、明确的总页数。范围、多个备选值和章节编号不替用户做决定。
+const suggestedPages = (version?: OutlineVersion | null) => {
+  if (version?.target_pages) return version.target_pages
+  const text = version?.outline || ''
+  if (/\d+\s*(?:[-~—–至或到])\s*\d+\s*(页|pages?\b)/i.test(text)) return null
+  const values = new Set(
+    [...text.matchAll(/(?<![第\d.])(\d{1,3})\s*(?:页(?!码)|pages?\b)/gi)].map((m) => Number(m[1])),
+  )
+  const n = Array.from(values)[0]
+  return values.size === 1 && n && n <= 500 ? n : null
+}
+const outlineSuggestion = computed(() =>
+  suggestedPages(confirmedVersions.value.find((v) => v.version_id === form.outline_version_id)),
+)
 type ScriptDialogForm = {
   title: string
   total_pages: number
@@ -93,7 +107,7 @@ watch(
     } else {
       const latestConfirmed = confirmedVersions.value[0] ?? null
       form.title = ''
-      form.total_pages = 12
+      form.total_pages = suggestedPages(latestConfirmed) ?? 12
       form.outline_version_id = latestConfirmed?.version_id ?? null
       form.user_requirement = ''
     }
@@ -102,6 +116,12 @@ watch(
   { immediate: true },
 )
 
+const useSuggestedPages = () => {
+  if (!touched.total_pages && form.total_pages === baseline.value.total_pages) {
+    form.total_pages = outlineSuggestion.value ?? 12
+    baseline.value.total_pages = form.total_pages
+  }
+}
 const isDirty = computed(
   () =>
     props.visible &&
@@ -136,7 +156,10 @@ const totalPagesError = computed(() =>
 
 const canSubmit = computed(() => {
   if (props.saving) return false
-  if (!totalPagesLocked.value && (!Number.isInteger(form.total_pages) || form.total_pages < 1 || form.total_pages > 500)) {
+  if (
+    !totalPagesLocked.value &&
+    (!Number.isInteger(form.total_pages) || form.total_pages < 1 || form.total_pages > 500)
+  ) {
     return false
   }
   if (isEdit.value) return form.title.trim().length > 0
@@ -244,11 +267,7 @@ defineExpose({
     </el-alert>
 
     <el-form label-position="top" @submit.prevent="submit">
-      <el-form-item
-        :label="t('scripts.dialog.titleLabel')"
-        :required="isEdit"
-        :error="titleError"
-      >
+      <el-form-item :label="t('scripts.dialog.titleLabel')" :required="isEdit" :error="titleError">
         <el-input
           v-model="form.title"
           maxlength="255"
@@ -263,6 +282,7 @@ defineExpose({
       >
         <el-select
           v-model="form.outline_version_id"
+          @change="useSuggestedPages"
           :aria-label="t('scripts.config.outlineVersion')"
           style="width: 100%"
         >
@@ -275,11 +295,7 @@ defineExpose({
         </el-select>
       </el-form-item>
 
-      <el-form-item
-        :label="t('scripts.config.totalPages')"
-        required
-        :error="totalPagesError"
-      >
+      <el-form-item :label="t('scripts.config.totalPages')" required :error="totalPagesError">
         <div class="script-create-dialog__pages-wrap">
           <el-input-number
             v-model="form.total_pages"
@@ -290,6 +306,12 @@ defineExpose({
             class="tabular"
             @blur="touched.total_pages = true"
           />
+          <small
+            v-if="!isEdit && outlineSuggestion && form.total_pages === outlineSuggestion"
+            class="muted"
+          >
+            {{ t('workbench.plannedPages', { n: outlineSuggestion }) }}
+          </small>
           <p v-if="totalPagesLocked" class="script-create-dialog__field-hint">
             {{ t('scripts.dialog.totalPagesLockedHint') }}
           </p>

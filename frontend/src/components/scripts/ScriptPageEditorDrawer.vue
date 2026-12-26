@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Lock, WarningFilled } from '@element-plus/icons-vue'
+import { Delete, Lock, WarningFilled } from '@element-plus/icons-vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
@@ -26,6 +26,7 @@ const props = withDefaults(
   defineProps<{
     visible: boolean
     page: ScriptPage | null
+    affectedVersions?: string[]
     form: ScriptEditorFormState
     scenes: ScriptSectionSceneItem[]
     characters: ScriptSectionCharacter[]
@@ -33,10 +34,12 @@ const props = withDefaults(
     canSave: boolean
     saving: boolean
     isReadOnlyLocked?: boolean
+    llmConfigMissing?: boolean
   }>(),
   {
     loadingVisualSettings: false,
     isReadOnlyLocked: false,
+    llmConfigMissing: false,
   },
 )
 
@@ -45,6 +48,9 @@ const emit = defineEmits<{
   updateField: [field: Exclude<keyof ScriptEditorFormState, 'scene_conditions'>, value: unknown]
   updateCondition: [field: keyof SceneConditions, value: string]
   save: []
+  'save-approve': []
+  'save-review': []
+  clear: []
 }>()
 
 const { t } = useI18n()
@@ -195,19 +201,39 @@ const compositionError = computed(() =>
     : '',
 )
 
-const handleSave = () => {
-  if (props.saving || props.isReadOnlyLocked) return
+const validateBeforeSave = (): boolean => {
+  if (props.saving || props.isReadOnlyLocked) return false
   attemptedSave.value = true
-  if (
+  return !(
     !props.canSave ||
     props.form.scene_id === null ||
     !props.form.visual_description.trim() ||
     !props.form.composition.trim()
-  ) {
-    return
-  }
+  )
+}
+
+const handleSave = () => {
+  if (!validateBeforeSave()) return
   emit('save')
 }
+
+const handleSaveAndApprove = () => {
+  if (!validateBeforeSave()) return
+  emit('save-approve')
+}
+
+const handleSaveAndReview = () => {
+  if (!validateBeforeSave()) return
+  emit('save-review')
+}
+
+const selectedSceneDetails = computed(
+  () => props.scenes.find((scene) => scene.id === props.form.scene_id) ?? null,
+)
+
+const selectedCharacterDetails = computed(() =>
+  props.characters.filter((char) => props.form.section_character_ids.includes(char.id)),
+)
 
 const handleKeydown = (event: KeyboardEvent) => {
   if (!props.visible) return
@@ -276,6 +302,9 @@ defineExpose({
             {{ t('scripts.annotations.countBadge', { count: pageAnnotations.length }, pageAnnotations.length) }}
           </span>
         </div>
+        <p v-if="affectedVersions?.length" class="script-editor-drawer__affected">
+          {{ t('workbench.affectedDrawings', { names: affectedVersions.join('、') }) }}
+        </p>
       </div>
     </template>
 
@@ -383,6 +412,36 @@ defineExpose({
               />
             </el-form-item>
           </div>
+
+          <!-- 原只读详情抽屉的角色与场景设定参考合并至此，按需展开 -->
+          <details
+            v-if="selectedSceneDetails || selectedCharacterDetails.length > 0"
+            class="script-editor-drawer__ref-details"
+          >
+            <summary>{{ t('scripts.editor.referenceDetailsSummary') }}</summary>
+            <div class="script-editor-drawer__ref-body">
+              <div v-if="selectedSceneDetails" class="script-editor-drawer__ref-block">
+                <strong>{{ selectedSceneDetails.name }}</strong>
+                <p>
+                  {{ selectedSceneDetails.environment_details || t('scripts.bindings.unspecified') }}
+                </p>
+              </div>
+              <div
+                v-for="char in selectedCharacterDetails"
+                :key="char.id"
+                class="script-editor-drawer__ref-block"
+              >
+                <strong>{{ char.name }}</strong>
+                <p>
+                  {{
+                    [char.section_role, char.current_clothing, char.current_hairstyle, char.temporary_changes]
+                      .filter(Boolean)
+                      .join(' · ') || t('scripts.bindings.unspecified')
+                  }}
+                </p>
+              </div>
+            </div>
+          </details>
         </section>
 
         <!-- 右栏 64%：页面脚本正文与字段级阻断批注 -->
@@ -467,18 +526,49 @@ defineExpose({
 
     <template #footer>
       <div class="script-editor-drawer__footer">
-        <span class="script-editor-drawer__shortcut">{{ t('scripts.editor.shortcutHint') }}</span>
+        <div class="script-editor-drawer__footer-left">
+          <el-button
+            v-if="page?.visual_description && !isReadOnlyLocked"
+            size="small"
+            text
+            type="danger"
+            :icon="Delete"
+            :disabled="saving"
+            @click="emit('clear')"
+          >
+            {{ t('scripts.actions.clearScript') }}
+          </el-button>
+          <span v-else class="script-editor-drawer__shortcut">{{
+            t('scripts.editor.shortcutHint')
+          }}</span>
+        </div>
         <div class="script-editor-drawer__footer-actions">
           <el-button :disabled="saving" @click="requestClose">
             {{ t('projects.cancel') }}
           </el-button>
           <el-button
-            type="primary"
+            v-if="!llmConfigMissing"
+            :loading="saving"
+            :disabled="saving || isReadOnlyLocked"
+            @click="handleSaveAndReview"
+          >
+            {{ t('scripts.editor.saveAndReview') }}
+          </el-button>
+          <el-button
+            v-else
             :loading="saving"
             :disabled="saving || isReadOnlyLocked"
             @click="handleSave"
           >
             {{ t('projects.save') }}
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="saving"
+            :disabled="saving || isReadOnlyLocked"
+            @click="handleSaveAndApprove"
+          >
+            {{ t('scripts.editor.saveAndApprove') }}
           </el-button>
         </div>
       </div>
@@ -489,8 +579,17 @@ defineExpose({
 <style scoped>
 .script-editor-drawer__header {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
   min-width: 0;
+}
+
+.script-editor-drawer__affected {
+  margin: 0;
+  color: var(--c-job-suspended-fg);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .script-editor-drawer__title-row {
@@ -648,8 +747,49 @@ defineExpose({
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   width: 100%;
+}
+
+.script-editor-drawer__footer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.script-editor-drawer__ref-details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--c-border);
+  font-size: 12px;
+  color: var(--c-ink-secondary);
+}
+
+.script-editor-drawer__ref-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--c-ink-primary);
+}
+
+.script-editor-drawer__ref-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.script-editor-drawer__ref-block strong {
+  display: block;
+  color: var(--c-ink-primary);
+  font-size: 12px;
+}
+
+.script-editor-drawer__ref-block p {
+  margin: 2px 0 0;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .script-editor-drawer__shortcut {

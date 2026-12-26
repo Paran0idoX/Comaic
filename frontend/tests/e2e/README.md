@@ -1,7 +1,7 @@
 # 工作台简化 E2E
 
 `simplicity.cjs` 启动无头浏览器、真实前端和 FastAPI，使用独立 SQLite。
-测试只替换 ShotPlanner、ComfyUI 和一致性指标运行时，不调用真实收费服务；所有 HTTP 请求、SSE、编译、审批、绑定、评测入库、人工采用和冻结校验仍走业务代码。
+测试只替换 ShotPlanner、ComfyUI 和一致性指标运行时，不调用真实收费服务；所有 HTTP 请求、SSE、编译、审批、绑定、评测入库、人工采用和冻结校验仍走业务代码。套组采用后再手动换图，检查旧评测无法覆盖新选择，整本清单可以跨批次读取逐页定稿。
 测试服务器禁止外部 HTTP 调用，会话记忆、原图、候选、数据库、截图及 trace 都写入新的 `.codex-artifacts/simplicity-e2e-*` 目录。
 
 先构建页面（额外的 `--` 用于现有 npm-run-all 参数转发）：
@@ -15,6 +15,7 @@ node frontend/tests/e2e/simplicity.cjs
 
 运行环境需要 Python 后端依赖和 Playwright。仓库不为此新增 npm 依赖；可以通过环境变量指定已有运行时：
 
+- `COMAIC_TEST_FRONTEND_BUILD` 可指定已构建前端的绝对目录，简化流程和工作区布局测试默认使用 `.codex-artifacts/simplicity-frontend-build`。
 - `COMAIC_TEST_PYTHON`：Python 可执行文件，默认 `python`。
 - `PLAYWRIGHT_MODULE_PATH`：已有 `playwright` 模块目录，默认使用 Node 模块查找。
 - `COMAIC_BROWSER_EXECUTABLE`：可选浏览器可执行文件，例如已安装的 Edge；默认使用 Playwright Chromium。
@@ -101,3 +102,5 @@ python -m backend.tests.run_script_supervision_optimization --variant optimized 
 使用原八十例作为回归集，另有四十例独立验收集（每项规则五例，合法/违规/依据不足为 2/2/1），期望和证据在改动前固定。每例交替执行纯 LLM 与完整 Jev 路由，包含正常结构化重试；九个重点边界各重复三次，其中八个合法、一个违规。报告区分预置期望、模型失败、Jev 自动放行、LLM 最终放行及依据不足，记录返回的用量、逻辑调用数和墙钟 P50/P95。SDK 重试的 HTTP 次数和失败请求未返回的用量不伪造为实测值。
 
 三组对照必须冻结两份不含 `.env`、数据库和个人配置的源码：改动前的副本运行 `--variant baseline` 和 `--variant isolated`；改动后的副本运行 `--variant optimized`。`isolated` 只移除旧模型的全局提示词。将 `PYTHONPATH` 指向对应副本，`DATABASE_URL` 指向本机已保存配置的 SQLite，并从该副本运行模块；输出使用 `.codex-artifacts/` 下的绝对路径，避免当前工作目录误加载另一组源码。报告保存模型名、阈值、规则及提示词哈希，重复同一输出路径仅在配置哈希一致时续跑。当前源码中的 Supervisor 已主动隔离全局提示词，不能将当前源码标成旧基线。
+
+`simplicity.cjs` 使用真实共享剧本和独立绘制版，按版本读取页面修订后核对请求路径、范围和结果。`workspace-layout.cjs` 使用独立模拟服务检查六页布局和窄屏入口。两者共用测试端口，串行运行，测试数据库、浏览器目录和报告均写入 `.codex-artifacts/`。

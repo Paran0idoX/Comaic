@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { Delete, EditPen, Plus, VideoPause } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type SelectInstance } from 'element-plus'
 import { storeToRefs } from 'pinia'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, type LocationQueryRaw, type RouteLocationRaw } from 'vue-router'
 
 import { ApiError, apiErrorMessage } from '@/api/errors'
-import { listImageSpecs, type ImageSpec } from '@/api/imageSpecs'
+import { listDrawingImpact, type DrawingImpact } from '@/api/imageSpecs'
 import type { BackgroundJob, JobStatus } from '@/api/jobs'
 import {
   listOutlineVersions,
@@ -45,8 +45,8 @@ import {
 } from '@/api/scripts'
 import { listLLMConfigs, type AIOutputLanguageOverride } from '@/api/settings'
 import {
-  createProjectScene,
-  listProjectScenes,
+  createStoryScene as createProjectScene,
+  listStoryScenes as listProjectScenes,
   type ProjectScene,
   type ProjectSceneCreatePayload,
 } from '@/api/visualSettings'
@@ -54,18 +54,13 @@ import JobInlineBanner from '@/components/jobs/JobInlineBanner.vue'
 import ProjectManagerDialog from '@/components/layout/ProjectManagerDialog.vue'
 import { isActiveLlmConfigReady } from '@/components/outline/outlineUi'
 import ScriptCreateDialog from '@/components/scripts/ScriptCreateDialog.vue'
-import ScriptPageDetailDrawer from '@/components/scripts/ScriptPageDetailDrawer.vue'
 import ScriptPageEditorDrawer from '@/components/scripts/ScriptPageEditorDrawer.vue'
 import ScriptPlanStep from '@/components/scripts/ScriptPlanStep.vue'
-import ScriptProgressDrawer, {
-  type ScriptTimelineEvent,
-} from '@/components/scripts/ScriptProgressDrawer.vue'
 import ScriptWritingStep from '@/components/scripts/ScriptWritingStep.vue'
 import {
   buildScriptStageItems,
   extractScriptActiveJobConflict,
   formatFolioList,
-  formatScriptTimelineEvent,
   isPageDownstreamAffected,
   normalizeDialogueForEditor,
   parsePositiveQueryInt,
@@ -134,7 +129,7 @@ const sections = ref<ScriptSection[]>([])
 const pages = ref<ScriptPage[]>([])
 const scriptScenes = ref<ScriptSectionSceneItem[]>([])
 const scriptCharacters = ref<ScriptSectionCharacter[]>([])
-const imageSpecs = ref<ImageSpec[]>([])
+const imageSpecs = ref<DrawingImpact[]>([])
 
 // 子组件与页签焦点引用
 const planStepRef = ref<InstanceType<typeof ScriptPlanStep> | null>(null)
@@ -146,13 +141,10 @@ const dismissedBannerKey = ref<string | null>(null)
 const blockingJobConflict = ref<ActiveJobConflictInfo | null>(null)
 const pausingConflictJob = ref(false)
 
-// 详情 / 编辑 / 进度抽屉
-const detailDrawerVisible = ref(false)
-const detailPage = ref<ScriptPage | null>(null)
+// 编辑抽屉
 const editorDrawerVisible = ref(false)
 const editorPage = ref<ScriptPage | null>(null)
 const savingPage = ref(false)
-const progressDrawerVisible = ref(false)
 
 const emptyConditions = (): SceneConditions => ({
   time_of_day: '',
@@ -184,7 +176,8 @@ const activeConfirmedOutline = computed(() => confirmedOutlines.value[0] ?? null
 
 const outlineTo = computed<RouteLocationRaw>(() => ({
   path: '/outline',
-  query: selectedProjectId.value !== null ? { project_id: String(selectedProjectId.value) } : undefined,
+  query:
+    selectedProjectId.value !== null ? { project_id: String(selectedProjectId.value) } : undefined,
 }))
 
 const formatScriptOptionLabel = (item: ComicScript): string => {
@@ -286,6 +279,9 @@ const mergedPages = computed(() =>
     : pages.value,
 )
 
+const writtenPageCount = computed(
+  () => mergedPages.value.filter((page) => page.visual_description?.trim()).length,
+)
 const passedPageCount = computed(
   () => mergedPages.value.filter((p) => p.script_review_status === 'passed').length,
 )
@@ -293,9 +289,20 @@ const failedPageCount = computed(
   () => mergedPages.value.filter((p) => p.script_review_status === 'failed').length,
 )
 const outdatedPageCount = computed(() => mergedPages.value.filter((p) => p.plan_outdated).length)
-const staleDownstreamPageNos = computed(() =>
-  imageSpecs.value.filter((spec) => spec.spec_stale).map((spec) => spec.page_no),
-)
+const staleDownstreamPageNos = computed(() => {
+  const reviewed = new Set(
+    mergedPages.value
+      .filter((p) => p.script_review_status === 'passed' && !p.plan_outdated)
+      .map((p) => p.id),
+  )
+  return [
+    ...new Set(
+      imageSpecs.value
+        .filter((spec) => spec.spec_stale && reviewed.has(spec.page_id))
+        .map((spec) => spec.page_no),
+    ),
+  ]
+})
 
 const visualSettingsTo = computed<RouteLocationRaw>(() => ({
   path: '/visual-settings',
@@ -342,8 +349,11 @@ const stageItems = computed(() =>
   }),
 )
 
-const bannerKeyFor = (kind: 'plan' | 'write', job: BackgroundJob | null, status: JobStatus | null) =>
-  `${kind}:${job?.id ?? 0}:${status ?? ''}`
+const bannerKeyFor = (
+  kind: 'plan' | 'write',
+  job: BackgroundJob | null,
+  status: JobStatus | null,
+) => `${kind}:${job?.id ?? 0}:${status ?? ''}`
 
 const activeJobBanner = computed<{
   key: string
@@ -355,11 +365,7 @@ const activeJobBanner = computed<{
 } | null>(() => {
   const planJob = planningJob.job.value
   const planStatus = planningJob.status.value
-  if (
-    planningActive.value ||
-    planJob?.status === 'failed' ||
-    planJob?.status === 'suspended'
-  ) {
+  if (planningActive.value || planJob?.status === 'failed' || planJob?.status === 'suspended') {
     const key = bannerKeyFor('plan', planJob, planStatus)
     if (!planningActive.value && dismissedBannerKey.value === key) return null
     const title =
@@ -380,11 +386,7 @@ const activeJobBanner = computed<{
 
   const writeJob = writingJob.job.value
   const writeStatus = writingJob.status.value
-  if (
-    writingActive.value ||
-    writeJob?.status === 'failed' ||
-    writeJob?.status === 'suspended'
-  ) {
+  if (writingActive.value || writeJob?.status === 'failed' || writeJob?.status === 'suspended') {
     const key = bannerKeyFor('write', writeJob, writeStatus)
     if (!writingActive.value && dismissedBannerKey.value === key) return null
     const isReview = writeJob?.kind === 'script_review'
@@ -417,16 +419,6 @@ const handleDismissBanner = () => {
     dismissedBannerKey.value = activeJobBanner.value.key
   }
 }
-
-const EMPTY_TIMELINE_EVENTS: ScriptTimelineEvent[] = []
-const timelineCount = computed(() => writingJob.state.value.timeline.length)
-
-// 模板仅在抽屉展开时消费 timelineEvents，且延迟到展开单条“技术详情”再序列化 JSON，避免高频 SSE 阻塞主线程。
-const timelineEvents = computed<ScriptTimelineEvent[]>(() =>
-  writingJob.state.value.timeline.map((entry, idx) =>
-    formatScriptTimelineEvent(entry, idx, t, { includeRawJson: false }),
-  ),
-)
 
 const applyStep = (step: ScriptWorkspaceStep) => {
   activeStep.value = step
@@ -571,7 +563,7 @@ const loadScriptDetails = async (scriptId: number) => {
       listScriptPages(scriptId),
       listScriptScenes(scriptId),
       listScriptCharacters(scriptId),
-      listImageSpecs(scriptId).catch(() => [] as ImageSpec[]),
+      listDrawingImpact(scriptId),
     ])
     if (token !== scriptLoadToken || scriptId !== selectedScriptId.value) return
     sections.value = secItems
@@ -624,13 +616,7 @@ const loadProjectData = async () => {
       null
     selectedScriptId.value = targetId
     if (targetId !== null) {
-      const matched = projectScripts.find((s) => s.id === targetId)
-      if (!route.query.tab && matched?.plan_status === 'confirmed') {
-        activeStep.value = 'write'
-        syncScriptQuery(targetId, 'write')
-      } else {
-        syncScriptQuery(targetId)
-      }
+      syncScriptQuery(targetId)
       await loadScriptDetails(targetId)
     } else {
       sections.value = []
@@ -663,9 +649,10 @@ const openCreateScriptDialog = () => {
   scriptDialogVisible.value = true
 }
 
-const openEditScriptDialog = () => {
-  if (!currentScript.value) return
-  editingScriptMeta.value = currentScript.value
+const openEditScriptDialog = (target?: ComicScript | null) => {
+  const script = target ?? currentScript.value
+  if (!script) return
+  editingScriptMeta.value = script
   scriptDialogVisible.value = true
 }
 
@@ -704,8 +691,8 @@ const handleUpdateScriptMeta = async (scriptId: number, payload: UpdateComicScri
   }
 }
 
-const handleDeleteScript = async () => {
-  const script = currentScript.value
+const handleDeleteScript = async (target?: ComicScript | null) => {
+  const script = target ?? currentScript.value
   if (!script || anyJobActive.value) return
   const writtenCount = Math.max(
     script.ready_page_count ?? 0,
@@ -889,9 +876,7 @@ const attachWritingJob = (job: BackgroundJob, script: ComicScript) => {
 
 const notifySkippedManualPages = (skipped?: number[]) => {
   if (skipped && skipped.length > 0) {
-    ElMessage.warning(
-      t('scripts.write.skippedManualNotice', { pages: formatFolioList(skipped) }),
-    )
+    ElMessage.warning(t('scripts.write.skippedManualNotice', { pages: formatFolioList(skipped) }))
   }
 }
 
@@ -908,7 +893,11 @@ const handleWriteAll = async (overwritePassed: boolean) => {
   if (!script || anyJobActive.value) return
   lastWriteScope.value = { mode: 'all' }
   try {
-    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
+    const {
+      job,
+      script: updated,
+      skipped_manual_page_nos,
+    } = await writeScriptPages(script.id, {
       overwrite_passed: overwritePassed,
       output_language: outputLanguage.value,
     })
@@ -925,7 +914,11 @@ const handleWriteOutdated = async () => {
   if (!script || anyJobActive.value) return
   lastWriteScope.value = { mode: 'outdated' }
   try {
-    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
+    const {
+      job,
+      script: updated,
+      skipped_manual_page_nos,
+    } = await writeScriptPages(script.id, {
       outdated_only: true,
       output_language: outputLanguage.value,
     })
@@ -942,7 +935,11 @@ const handleWriteSections = async (sectionIds: number[], overwritePassed: boolea
   if (!script || anyJobActive.value || sectionIds.length === 0) return
   lastWriteScope.value = { mode: 'sections', sectionIds: [...sectionIds] }
   try {
-    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
+    const {
+      job,
+      script: updated,
+      skipped_manual_page_nos,
+    } = await writeScriptPages(script.id, {
       section_ids: sectionIds,
       overwrite_passed: overwritePassed,
       output_language: outputLanguage.value,
@@ -960,7 +957,11 @@ const handleWriteSinglePage = async (pageNo: number) => {
   if (!script || anyJobActive.value) return
   lastWriteScope.value = { mode: 'page', pageNo }
   try {
-    const { job, script: updated, skipped_manual_page_nos } = await writeScriptPages(script.id, {
+    const {
+      job,
+      script: updated,
+      skipped_manual_page_nos,
+    } = await writeScriptPages(script.id, {
       page_nos: [pageNo],
       overwrite_passed: true,
       output_language: outputLanguage.value,
@@ -977,8 +978,16 @@ const handleReviewPages = async (pageNos?: number[]) => {
   const script = currentScript.value
   if (!script || anyJobActive.value) return
   try {
+    const targets = pages.value.filter((p) =>
+      pageNos
+        ? pageNos.includes(p.page_no)
+        : p.visual_description?.trim() && p.script_review_status !== 'passed',
+    )
+    if (!targets.length || (pageNos && targets.length !== new Set(pageNos).size)) return
     const { job, script: updated } = await reviewScriptPages(script.id, {
-      page_nos: pageNos,
+      expected_pages: Object.fromEntries(
+        targets.map((p) => [p.page_no, { page_id: p.id, plan_version: p.plan_version }]),
+      ),
       output_language: outputLanguage.value,
     })
     attachWritingJob(job, updated)
@@ -1055,13 +1064,7 @@ const sectionCharactersForPage = (page: ScriptPage | null): ScriptSectionCharact
   return sec ? sec.characters : scriptCharacters.value
 }
 
-const openViewPage = (page: ScriptPage) => {
-  detailPage.value = page
-  detailDrawerVisible.value = true
-}
-
 const openEditPage = (page: ScriptPage) => {
-  detailDrawerVisible.value = false
   editorPage.value = page
   editorForm.scene_id = page.scene_id ?? page.planned_scene_id
   editorForm.section_character_ids = page.character_bindings.map((b) => b.id)
@@ -1085,13 +1088,14 @@ const canSavePageEditor = computed(
     editorForm.composition.trim().length > 0,
 )
 
-const handleSavePageScript = async () => {
+const handleSavePageScript = async (mode: 'save' | 'approve' | 'review' = 'save') => {
   const page = editorPage.value
   if (!page || !canSavePageEditor.value || savingPage.value || anyJobActive.value) return
   savingPage.value = true
   try {
     const affected = isPageDownstreamAffected(page, imageSpecs.value)
     await updatePageScript(page.id, {
+      expected_updated_at: page.updated_at,
       scene_id: editorForm.scene_id!,
       section_character_ids: editorForm.section_character_ids,
       scene_conditions: { ...editorForm.scene_conditions },
@@ -1100,14 +1104,23 @@ const handleSavePageScript = async () => {
       temporary_state: editorForm.temporary_state.trim(),
       dialogue: editorForm.dialogue.trim(),
     })
+    if (mode === 'approve') {
+      await approvePageScriptManual(page.id)
+    }
     blockingJobConflict.value = null
     editorDrawerVisible.value = false
     if (selectedScriptId.value !== null) {
-      await loadScriptDetails(selectedScriptId.value)
+      await Promise.all([loadScriptDetails(selectedScriptId.value), refreshProjectScriptsList()])
     }
-    ElMessage.success(
-      affected ? t('scripts.editor.savedWithDownstreamHint') : t('scripts.editor.saveSuccess'),
-    )
+    if (mode === 'approve') {
+      ElMessage.success(t('scripts.actions.approveManualSuccess', { pageNo: page.page_no }))
+    } else if (mode === 'review') {
+      await handleReviewPages([page.page_no])
+    } else {
+      ElMessage.success(
+        affected ? t('scripts.editor.savedWithDownstreamHint') : t('scripts.editor.saveSuccess'),
+      )
+    }
   } catch (error) {
     handleScriptApiError(error, t('scripts.editor.saveError'))
   } finally {
@@ -1115,7 +1128,7 @@ const handleSavePageScript = async () => {
   }
 }
 
-const handleClearPage = async (page: ScriptPage) => {
+const handleClearPage = async (page: ScriptPage): Promise<boolean> => {
   try {
     await ElMessageBox.confirm(
       t('scripts.actions.clearPageConfirm', { pageNo: page.page_no }),
@@ -1123,25 +1136,30 @@ const handleClearPage = async (page: ScriptPage) => {
       { type: 'warning' },
     )
   } catch {
-    return
+    return false
   }
   try {
     await clearPageScript(page.id)
     blockingJobConflict.value = null
     if (selectedScriptId.value !== null) {
-      await loadScriptDetails(selectedScriptId.value)
+      await Promise.all([loadScriptDetails(selectedScriptId.value), refreshProjectScriptsList()])
     }
     ElMessage.success(t('scripts.actions.clearPageSuccess'))
+    return true
   } catch (error) {
     handleScriptApiError(error, t('scripts.editor.saveError'))
+    return false
   }
 }
 
-const detailSceneObj = computed(() =>
-  detailPage.value?.scene_id
-    ? scriptScenes.value.find((s) => s.id === detailPage.value?.scene_id) ?? null
-    : null,
-)
+const handleClearEditorPage = async () => {
+  const page = editorPage.value
+  if (!page || anyJobActive.value) return
+  const cleared = await handleClearPage(page)
+  if (cleared) {
+    editorDrawerVisible.value = false
+  }
+}
 
 onMounted(async () => {
   await Promise.all([projectContext.refreshProjects().catch(() => undefined), checkLlmConfig()])
@@ -1187,6 +1205,33 @@ watch(
     }
   },
 )
+
+const scriptSelectRef = ref<SelectInstance>()
+const needsReview = computed(() =>
+  pages.value.filter(
+    (p) =>
+      p.plan_outdated ||
+      (Boolean(p.visual_description) && ['unreviewed', 'failed'].includes(p.script_review_status)),
+  ),
+)
+const focusNeedsReviewPages = () => {
+  const hasFailed = pages.value.some(
+    (p) => Boolean(p.visual_description) && p.script_review_status === 'failed',
+  )
+  const hasPending = pages.value.some(
+    (p) => Boolean(p.visual_description) && p.script_review_status === 'unreviewed',
+  )
+  statusFilter.value = hasFailed ? 'failed' : hasPending ? 'pending' : 'outdated'
+  sectionFilter.value = null
+  searchQuery.value = ''
+  setStep('write')
+}
+const triggerScriptMenuAction = (action: 'create' | 'edit' | 'delete', target?: ComicScript) => {
+  scriptSelectRef.value?.blur()
+  if (action === 'create') openCreateScriptDialog()
+  else if (action === 'edit') openEditScriptDialog(target)
+  else void handleDeleteScript(target)
+}
 </script>
 
 <template>
@@ -1205,6 +1250,7 @@ watch(
       >
         <el-select
           v-if="scripts.length > 0"
+          ref="scriptSelectRef"
           :model-value="selectedScriptId"
           size="small"
           class="scripts-page__selector"
@@ -1216,46 +1262,50 @@ watch(
             :key="item.id"
             :value="item.id"
             :label="formatScriptOptionLabel(item)"
-          />
+          >
+            <div class="select-option-row">
+              <span class="select-option-row__label">{{ formatScriptOptionLabel(item) }}</span>
+              <span class="select-option-row__actions" @click.stop>
+                <button
+                  type="button"
+                  class="select-option-row__btn"
+                  :disabled="anyJobActive"
+                  :title="t('scripts.actions.editScriptMeta')"
+                  :aria-label="`${t('scripts.actions.editScriptMeta')} ${item.title}`"
+                  @click.stop="triggerScriptMenuAction('edit', item)"
+                >
+                  <el-icon aria-hidden="true"><EditPen /></el-icon>
+                </button>
+                <button
+                  type="button"
+                  class="select-option-row__btn select-option-row__btn--danger"
+                  :disabled="anyJobActive"
+                  :title="t('scripts.actions.deleteScript')"
+                  :aria-label="`${t('scripts.actions.deleteScript')} ${item.title}`"
+                  @click.stop="triggerScriptMenuAction('delete', item)"
+                >
+                  <el-icon aria-hidden="true"><Delete /></el-icon>
+                </button>
+              </span>
+            </div>
+          </el-option>
+          <template #footer>
+            <div class="scripts-page__select-footer">
+              <el-button
+                size="small"
+                text
+                type="primary"
+                :icon="Plus"
+                :disabled="anyJobActive"
+                @click="triggerScriptMenuAction('create')"
+              >
+                {{ t('scripts.actions.createScript') }}
+              </el-button>
+            </div>
+          </template>
         </el-select>
-        <el-button
-          size="small"
-          type="primary"
-          plain
-          :icon="Plus"
-          :disabled="anyJobActive"
-          @click="openCreateScriptDialog"
-        >
-          {{ t('scripts.actions.createScript') }}
-        </el-button>
-        <el-button
-          v-if="currentScript"
-          size="small"
-          text
-          :icon="EditPen"
-          :disabled="anyJobActive"
-          @click="openEditScriptDialog"
-        >
-          {{ t('scripts.actions.editScriptMeta') }}
-        </el-button>
-        <el-tooltip
-          v-if="currentScript"
-          :content="t('scripts.actions.deleteScript')"
-          placement="top"
-        >
-          <el-button
-            size="small"
-            text
-            type="danger"
-            :icon="Delete"
-            :aria-label="t('scripts.actions.deleteScript')"
-            :disabled="anyJobActive"
-            @click="handleDeleteScript"
-          />
-        </el-tooltip>
+        <StageStatusStrip :items="stageItems" />
       </WorkspaceContextBar>
-
-      <StageStatusStrip :items="stageItems" />
 
       <JobInlineBanner
         v-if="activeJobBanner && activeJobBanner.status"
@@ -1311,9 +1361,6 @@ watch(
             >
               {{ t('scripts.banner.conflictSuspend') }}
             </el-button>
-            <el-button size="small" text @click="progressDrawerVisible = true">
-              {{ t('scripts.banner.conflictViewLog') }}
-            </el-button>
           </div>
         </template>
       </el-alert>
@@ -1345,11 +1392,7 @@ watch(
       <template v-else>
         <!-- 显式两步切换栏：nav 包裹内层 role="tablist"，支持键盘方向键切换 -->
         <nav class="step-switcher sheet" :aria-label="t('scripts.steps.tablistLabel')">
-          <div
-            class="step-switcher__list"
-            role="tablist"
-            @keydown="handleStepTabKeydown"
-          >
+          <div class="step-switcher__list" role="tablist" @keydown="handleStepTabKeydown">
             <button
               id="script-tab-plan"
               ref="planTabRef"
@@ -1363,7 +1406,7 @@ watch(
               @click="setStep('plan')"
             >
               <span class="step-switcher__num tabular">01</span>
-              <span>{{ t('scripts.steps.planTitle') }}</span>
+              <span>{{ t('workbench.planning') }}</span>
               <el-tag
                 size="small"
                 :type="currentScript.plan_status === 'confirmed' ? 'success' : 'warning'"
@@ -1385,11 +1428,27 @@ watch(
               @click="setStep('write')"
             >
               <span class="step-switcher__num tabular">02</span>
-              <span>{{ t('scripts.steps.writeTitle') }}</span>
+              <span>{{ t('workbench.writing') }}</span>
               <span class="count-pill tabular">
-                {{ passedPageCount }}/{{ currentScript.total_pages }}
+                {{
+                  t('workbench.progress', {
+                    written: writtenPageCount,
+                    passed: passedPageCount,
+                    total: currentScript.total_pages,
+                  })
+                }}
               </span>
             </button>
+          </div>
+          <div v-if="needsReview.length > 0" class="workspace-nav-end">
+            <el-button
+              size="small"
+              text
+              type="warning"
+              @click="focusNeedsReviewPages"
+            >
+              {{ t('workbench.review', { n: needsReview.length }) }}
+            </el-button>
           </div>
         </nav>
 
@@ -1444,7 +1503,6 @@ watch(
             :pages="mergedPages"
             :writing-active="writingActive"
             :llm-config-missing="llmConfigMissing"
-            :timeline-count="timelineCount"
             :approving-page-id="approvingPageId"
             @go-plan="setStep('plan')"
             @write-all="handleWriteAll"
@@ -1453,10 +1511,7 @@ watch(
             @write-page="handleWriteSinglePage"
             @review-pages="handleReviewPages"
             @approve-manual="handleApproveManualPage"
-            @open-progress="progressDrawerVisible = true"
-            @view-page="openViewPage"
             @edit-page="openEditPage"
-            @clear-page="handleClearPage"
           />
         </div>
       </template>
@@ -1472,30 +1527,11 @@ watch(
       @update="handleUpdateScriptMeta"
     />
 
-    <ScriptPageDetailDrawer
-      v-model:visible="detailDrawerVisible"
-      :page="detailPage"
-      :character-bindings="detailPage?.character_bindings ?? []"
-      :character-details="sectionCharactersForPage(detailPage)"
-      :scene-name="detailPage?.scene_name || detailPage?.planned_scene_name || '-'"
-      :scene-details="detailSceneObj"
-      :conditions="detailPage?.scene_conditions ?? emptyConditions()"
-      :can-edit="!anyJobActive"
-      :review-status-label="
-        detailPage ? t(`scripts.reviewStatus.${detailPage.script_review_status}`) : ''
-      "
-      :review-status-tag-type="
-        detailPage?.script_review_status === 'passed'
-          ? 'success'
-          : detailPage?.script_review_status === 'failed'
-            ? 'danger'
-            : 'info'
-      "
-      @edit="openEditPage"
-    />
-
     <ScriptPageEditorDrawer
       v-model:visible="editorDrawerVisible"
+      :affected-versions="[
+        ...new Set(imageSpecs.filter((s) => s.page_id === editorPage?.id).map((s) => s.name)),
+      ]"
       :page="editorPage"
       :form="editorForm"
       :scenes="sectionScenesForPage(editorPage)"
@@ -1503,22 +1539,13 @@ watch(
       :can-save="canSavePageEditor"
       :saving="savingPage"
       :is-read-only-locked="anyJobActive"
+      :llm-config-missing="llmConfigMissing"
       @update-field="(field, val) => ((editorForm as Record<string, unknown>)[field] = val)"
       @update-condition="(field, val) => (editorForm.scene_conditions[field] = val)"
-      @save="handleSavePageScript"
-    />
-
-    <ScriptProgressDrawer
-      v-model:visible="progressDrawerVisible"
-      :events="progressDrawerVisible ? timelineEvents : EMPTY_TIMELINE_EVENTS"
-      :job-status="writingJob.status.value"
-      :is-active="writingActive"
-      :percentage="writingJob.state.value.percentage"
-      :progress-summary="`${writingJob.state.value.completed}/${writingJob.state.value.total}`"
-      :can-suspend="writingActive"
-      :suspending="pausingJob"
-      :cancel-requested="Boolean(writingJob.job.value?.cancel_requested)"
-      @suspend="handlePauseActiveJob"
+      @save="handleSavePageScript('save')"
+      @save-approve="handleSavePageScript('approve')"
+      @save-review="handleSavePageScript('review')"
+      @clear="handleClearEditorPage"
     />
 
     <ProjectManagerDialog v-model="projectManagerVisible" />
@@ -1534,7 +1561,20 @@ watch(
 }
 
 .scripts-page__selector {
-  width: min(260px, 62vw);
+  width: min(280px, 64vw);
+}
+
+.scripts-page__select-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0;
+}
+
+.scripts-page__select-footer :deep(.el-button) {
+  width: 100%;
+  margin-left: 0;
+  justify-content: flex-start;
 }
 
 .scripts-page__empty {
@@ -1577,13 +1617,20 @@ watch(
 }
 
 .step-switcher {
-  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 10px;
 }
 
 .step-switcher__list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
 .step-switcher__btn {
@@ -1592,8 +1639,8 @@ watch(
   justify-content: center;
   flex-wrap: wrap;
   gap: 6px 8px;
-  min-height: 40px;
-  padding: 8px 14px;
+  min-height: 36px;
+  padding: 6px 14px;
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   background: transparent;
@@ -1601,7 +1648,10 @@ watch(
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
 }
 
 .step-switcher__btn:hover {
@@ -1653,7 +1703,13 @@ watch(
   }
 
   .step-switcher {
-    padding: 4px;
+    padding: 6px 8px;
+  }
+
+  .step-switcher__list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
   }
 
   .step-switcher__btn {
@@ -1661,6 +1717,10 @@ watch(
     padding: 6px 8px;
     font-size: 12px;
     gap: 4px 6px;
+  }
+
+  .scripts-page :deep(.workspace-nav-end) {
+    margin-left: 0;
   }
 }
 </style>

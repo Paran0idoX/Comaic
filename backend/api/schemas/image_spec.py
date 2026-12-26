@@ -17,16 +17,14 @@ from backend.models.enums import (
 )
 
 
-class CompileImageSpecsRequest(BaseModel):
+class CompileImageSpecsRequest(BaseModel, extra="forbid"):
     prompt_type: ImagePromptType = ImagePromptType.NATURAL_LANGUAGE
     shot_planner_preset_id: int | None = Field(default=None, gt=0)
     output_language: AIOutputLanguage | None = None
     concurrency: int = Field(default=8, ge=1, le=20)
     resume_existing: bool = True
-    overwrite_manual: bool = False
-    page_ids: list[Annotated[int, Field(gt=0)]] | None = Field(
-        default=None, min_length=1
-    )
+    propose_manual: bool = False
+    page_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1)
 
 
 class CreateManualImageSpecRequest(BaseModel):
@@ -37,8 +35,10 @@ class CreateManualImageSpecRequest(BaseModel):
     reference_asset_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list)
 
 
-class UpdateImageSpecRequest(BaseModel):
-    """单页 ImageSpec 人工编辑请求：支持微调正向提示词与自定义参考图顺序。"""
+class UpdateImageSpecRequest(BaseModel, extra="forbid"):
+    """单页 ImageSpec 人工编辑请求，支持对照建议与自定义参考图顺序。"""
+
+    proposal_id: int | None = Field(default=None, gt=0)
 
     positive_prompt: str = Field(min_length=1)
     reference_asset_ids: list[Annotated[int, Field(gt=0)]] | None = None
@@ -70,6 +70,7 @@ class ImageSpecCompilationResponse(BaseModel):
     completed_pages: int
     total_specs: int
     completed_specs: int
+    page_results: dict[str, Any]
     failed_pages: list[dict[str, Any]]
     error_code: str | None
     error_message: str | None

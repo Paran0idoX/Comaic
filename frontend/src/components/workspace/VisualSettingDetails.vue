@@ -2,11 +2,11 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type { OutfitVariant, ProjectScene } from '@/api/visualSettings'
+import type { OutfitVariant, ProjectProp, ProjectScene } from '@/api/visualSettings'
 
 const props = defineProps<{
-  kind: 'outfit' | 'scene'
-  value: OutfitVariant | ProjectScene
+  kind: 'outfit' | 'scene' | 'prop'
+  value: OutfitVariant | ProjectScene | ProjectProp
 }>()
 const { t } = useI18n()
 
@@ -22,6 +22,10 @@ const fields = computed(() => {
       ['accessories', item.accessories],
       ['triggerTokens', item.trigger_tokens],
     ]
+  }
+  if (props.kind === 'prop') {
+    const item = props.value as ProjectProp
+    return [['description', item.description]]
   }
   const item = props.value as ProjectScene
   return [

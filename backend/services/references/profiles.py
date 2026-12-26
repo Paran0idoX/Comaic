@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from backend.repositories.drawing_repository import DrawingRepository
 from backend.i18n.errors import AppError
 from backend.models.comic import (
     OutfitVariant,
@@ -24,7 +25,7 @@ from backend.repositories.reference_prompt_cache_repository import (
     build_reference_prompt_cache_key,
 )
 from backend.utils.json_utils import canonical_json
-from backend.utils.output_language import coerce_resolved_output_language
+from backend.utils.output_language import build_output_language_protocol, coerce_resolved_output_language
 
 
 PROMPT_CACHE_FORMAT_VERSION = 1
@@ -56,6 +57,8 @@ def compute_source_hash(
         "output_language": resolved_language.value,
         "source": source_fields,
     }
+    if prompt_type in (ImagePromptType.TAG, ImagePromptType.HYBRID):
+        payload["tag_protocol"] = build_output_language_protocol(resolved_language, scope="reference_prompt")
     if system_prompt_hash is not None:
         payload["system_prompt_hash"] = system_prompt_hash
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
@@ -226,8 +229,9 @@ class ReferencePromptCacheService:
             prop_id=prop_id,
             outfit_variant_id=outfit_variant_id,
         )
+        version = DrawingRepository(self.session).for_render(project_id=project_id)
         expected_hash = compute_source_hash(
-            source_fields,
+            {**source_fields, "style_revision": version.style_revision} if version else source_fields,
             prompt_type=prompt_type,
             output_language=resolved_language,
             system_prompt_hash=system_prompt_hash,
@@ -347,8 +351,9 @@ class ReferencePromptCacheService:
                 prop_id=plan.get("prop_id"),
                 outfit_variant_id=plan.get("outfit_variant_id"),
             )
+            version = DrawingRepository(self.session).for_render(project_id=project_id)
             current_hash = compute_source_hash(
-                current_source,
+                {**current_source, "style_revision": version.style_revision} if version else current_source,
                 prompt_type=prompt_type,
                 output_language=resolved_language,
                 system_prompt_hash=current_prompt_hash,

@@ -78,6 +78,8 @@ def _png_bytes(color: tuple[int, int, int] = (20, 90, 180)) -> bytes:
 
 def _make_client(session_factory: sessionmaker[Session]) -> TestClient:
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(projects_api.router)
     app.include_router(outline_api.router)
     app.include_router(scripts_api.router)
@@ -245,6 +247,7 @@ def test_manual_first_flow_without_llm_approve_review_and_manual_spec(
         edit_res = client.put(
             f"/api/scripts/pages/{pid}",
             json={
+                "expected_updated_at": next(p["updated_at"] for p in client.get(f"/api/scripts/{script_id}/pages").json()["items"] if p["id"] == pid),
                 "scene_id": scene_a_id,
                 "section_character_ids": [sec_char_id],
                 "scene_conditions": {
@@ -280,7 +283,7 @@ def test_manual_first_flow_without_llm_approve_review_and_manual_spec(
     assert put_rules.status_code == 200, put_rules.text
 
     review_res = client.post(
-        f"/api/scripts/{script_id}/review", json={"page_nos": [2]}
+        f"/api/scripts/{script_id}/review", json={"expected_pages": {2: {"page_id": page2_id, "plan_version": pages[1]["plan_version"]}}}
     )
     assert review_res.status_code == 202, review_res.text
     review_job_id = review_res.json()["job"]["id"]
@@ -512,6 +515,7 @@ def test_plan_draft_relaxation_strict_confirm_page_id_preservation_and_impact_pr
             client.put(
                 f"/api/scripts/pages/{pid}",
                 json={
+                    "expected_updated_at": next(p["updated_at"] for p in client.get(f"/api/scripts/{script_id}/pages").json()["items"] if p["id"] == pid),
                     "scene_id": scene_id,
                     "section_character_ids": [sec_char_id],
                     "scene_conditions": {"time_of_day": "night"},
@@ -552,6 +556,7 @@ def test_plan_draft_relaxation_strict_confirm_page_id_preservation_and_impact_pr
         p2_obj = session.get(ComicPage, p2_id)
         assert p2_obj is not None
         p2_obj.selected_image_id = img.id
+        p2_obj.status = ComicPageStatus.IMAGE_SELECTED
         session.commit()
         img_id = img.id
 
@@ -635,6 +640,12 @@ def test_plan_draft_relaxation_strict_confirm_page_id_preservation_and_impact_pr
     assert impact["dropped_character_bindings"] == [
         {"page_no": 1, "character_id": char_id, "character_name": "林默"}
     ]
+    blocked = client.put(f"/api/scripts/{script_id}/plan", json=preview_payload)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "script.plan_history_protected"
+    with db_session_factory() as session:
+        assert session.get(ComicPage, p2_id).selected_image_id == img_id
+        assert session.get(ComicImage, img_id) is not None
     # preview-impact 不修改数据库
     assert len(client.get(f"/api/scripts/{script_id}/pages").json()["items"]) == 3
 
@@ -975,6 +986,7 @@ def test_active_job_409_params_across_services_and_preflight_params(
         client.put(
             f"/api/scripts/pages/{page1_id}",
             json={
+                "expected_updated_at": next(p["updated_at"] for p in client.get(f"/api/scripts/{script_id}/pages").json()["items"] if p["id"] == page1_id),
                 "scene_id": scene_a_id,
                 "scene_conditions": {"time_of_day": "night"},
                 "visual_description": "正文",
@@ -1046,7 +1058,7 @@ def test_active_job_409_params_across_services_and_preflight_params(
 
     dup_compile = client.post(
         f"/api/image-specs/scripts/{script_id}/compile",
-        json={"prompt_type": ImagePromptType.NATURAL_LANGUAGE.value},
+        json={"prompt_type": ImagePromptType.NATURAL_LANGUAGE.value, "page_ids": [page1_id]},
     )
     assert dup_compile.status_code == 409
     assert dup_compile.json()["detail"]["code"] == "job.already_active"
@@ -1133,7 +1145,7 @@ def test_active_job_409_params_across_services_and_preflight_params(
     # 5) 出图前置校验错误返回 tool_preset_id / asset_id
     missing_tool = client.post(
         f"/api/image-generation/pages/{page1_id}/generate",
-        json={"tool_preset_id": 999999},
+        json={"tool_preset_id": 999999, "expected_scope": {page1_id: "unknown"}},
     )
     assert missing_tool.status_code == 404
     assert missing_tool.json()["detail"]["params"]["tool_preset_id"] == 999999
@@ -1173,9 +1185,10 @@ def test_active_job_409_params_across_services_and_preflight_params(
         session.commit()
     get_object_store().delete(broken_key)
 
+    from backend.tests.job_test_helpers import generation_input
     broken_gen = client.post(
         f"/api/image-generation/pages/{page1_id}/generate",
-        json={"tool_preset_id": tool_id},
+        json=generation_input(client, script_id, tool_id, page1_id),
     )
     assert broken_gen.status_code == 400
     assert broken_gen.json()["detail"]["code"] == "reference.input.file_unavailable"

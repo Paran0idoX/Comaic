@@ -340,6 +340,9 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('project_id', sa.Integer(), nullable=False),
     sa.Column('session_id', sa.Integer(), nullable=True),
+    sa.Column('request_id', sa.String(length=64), nullable=True),
+    sa.Column('target_pages', sa.Integer(), nullable=True),
+    sa.Column('author_decisions', backend.db.types.JSONType, server_default='[]', nullable=False),
     sa.Column('version_no', sa.Integer(), nullable=False),
     sa.Column('content', sa.Text(), nullable=False),
     sa.Column('source', sa.Enum('ai', 'manual', name='entitysource', native_enum=False), nullable=False),
@@ -350,6 +353,7 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['project_id'], ['comic_project.id'], name=op.f('fk_outline_version_project_id_comic_project'), ondelete='CASCADE'),
     sa.ForeignKeyConstraint(['session_id'], ['conversation_session.id'], name=op.f('fk_outline_version_session_id_conversation_session'), ondelete='SET NULL'),
     sa.PrimaryKeyConstraint('id', name=op.f('pk_outline_version')),
+    sa.UniqueConstraint('session_id', 'request_id', name='uq_outline_session_request'),
     sa.UniqueConstraint('project_id', 'version_no', name='uq_outline_version_project_no')
     )
     with op.batch_alter_table('outline_version', schema=None) as batch_op:
@@ -493,6 +497,7 @@ def upgrade() -> None:
     sa.Column('total_specs', sa.Integer(), nullable=False),
     sa.Column('completed_specs', sa.Integer(), nullable=False),
     sa.Column('failed_pages', backend.db.types.JSONType, nullable=False),
+    sa.Column('page_results', backend.db.types.JSONType, server_default='{}', nullable=False),
     sa.Column('error_code', sa.String(length=255), nullable=True),
     sa.Column('error_message', sa.Text(), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -582,6 +587,7 @@ def upgrade() -> None:
     sa.Column('script_plan_version', sa.Integer(), nullable=True),
     sa.Column('script_review_status', sa.Enum('unreviewed', 'reviewing', 'passed', 'failed', name='pagescriptreviewstatus', native_enum=False), nullable=False),
     sa.Column('script_review_error', sa.Text(), nullable=True),
+    sa.Column('selection_revision', sa.Integer(), server_default='0', nullable=False),
     sa.Column('selected_image_id', sa.Integer(), nullable=True),
     sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
     sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
@@ -884,10 +890,79 @@ def upgrade() -> None:
             ondelete='SET NULL',
         )
 
+    op.create_table('drawing_version',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('script_id', sa.Integer(), nullable=False),
+    sa.Column('render_project_id', sa.Integer(), nullable=False),
+    sa.Column('render_script_id', sa.Integer(), nullable=False),
+    sa.Column('name', sa.String(length=100), nullable=False),
+    sa.Column('style_text', sa.Text(), nullable=True),
+    sa.Column('revision', sa.Integer(), nullable=False),
+    sa.Column('style_revision', sa.Integer(), nullable=False),
+    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.ForeignKeyConstraint(['render_project_id'], ['comic_project.id'], name=op.f('fk_drawing_version_render_project_id_comic_project'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['render_script_id'], ['comic_script.id'], name=op.f('fk_drawing_version_render_script_id_comic_script'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['script_id'], ['comic_script.id'], name=op.f('fk_drawing_version_script_id_comic_script'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_drawing_version')),
+    sa.UniqueConstraint('render_project_id', name=op.f('uq_drawing_version_render_project_id')),
+    sa.UniqueConstraint('render_script_id', name=op.f('uq_drawing_version_render_script_id')),
+    sa.UniqueConstraint('script_id', 'name', name='uq_drawing_version_name')
+    )
+    op.create_index(op.f('ix_drawing_version_script_id'), 'drawing_version', ['script_id'], unique=False)
+    op.create_table('version_page',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('version_id', sa.Integer(), nullable=False),
+    sa.Column('page_id', sa.Integer(), nullable=False),
+    sa.Column('render_page_id', sa.Integer(), nullable=False),
+    sa.Column('source_hash', sa.String(length=64), nullable=False),
+    sa.Column('source_revision', sa.Integer(), nullable=False),
+    sa.Column('needs_review', sa.Boolean(), nullable=False),
+    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.ForeignKeyConstraint(['page_id'], ['comic_page.id'], name=op.f('fk_version_page_page_id_comic_page'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['render_page_id'], ['comic_page.id'], name=op.f('fk_version_page_render_page_id_comic_page'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['version_id'], ['drawing_version.id'], name=op.f('fk_version_page_version_id_drawing_version'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_version_page')),
+    sa.UniqueConstraint('render_page_id', name=op.f('uq_version_page_render_page_id')),
+    sa.UniqueConstraint('version_id', 'page_id', name='uq_version_page_source')
+    )
+    op.create_index(op.f('ix_version_page_page_id'), 'version_page', ['page_id'], unique=False)
+    op.create_index(op.f('ix_version_page_version_id'), 'version_page', ['version_id'], unique=False)
+    op.create_table('version_section',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('version_id', sa.Integer(), nullable=False),
+    sa.Column('section_id', sa.Integer(), nullable=False),
+    sa.Column('render_section_id', sa.Integer(), nullable=False),
+    sa.ForeignKeyConstraint(['render_section_id'], ['script_section.id'], name=op.f('fk_version_section_render_section_id_script_section'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['section_id'], ['script_section.id'], name=op.f('fk_version_section_section_id_script_section'), ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['version_id'], ['drawing_version.id'], name=op.f('fk_version_section_version_id_drawing_version'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_version_section')),
+    sa.UniqueConstraint('render_section_id', name=op.f('uq_version_section_render_section_id')),
+    sa.UniqueConstraint('version_id', 'section_id', name='uq_version_section_source')
+    )
+    op.create_index(op.f('ix_version_section_version_id'), 'version_section', ['version_id'], unique=False)
+    op.create_table('author_decision',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('session_id', sa.Integer(), nullable=False),
+    sa.Column('message_id', sa.String(length=255), nullable=True),
+    sa.Column('content', sa.Text(), nullable=False),
+    sa.Column('state', sa.Enum('pending', 'accepted', 'discarded', name='decisionstate', native_enum=False), nullable=False),
+    sa.Column('revision', sa.Integer(), nullable=False),
+    sa.Column('created_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.Column('updated_at', backend.db.types.AwareUTCDateTime(length=40), nullable=False),
+    sa.ForeignKeyConstraint(['session_id'], ['conversation_session.id'], name=op.f('fk_author_decision_session_id_conversation_session'), ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id', name=op.f('pk_author_decision'))
+    )
+    op.create_index(op.f('ix_author_decision_session_id'), 'author_decision', ['session_id'], unique=False)
     # ### end Alembic commands ###
 
 
 def downgrade() -> None:
+    op.drop_table('author_decision')
+    op.drop_table('version_section')
+    op.drop_table('version_page')
+    op.drop_table('drawing_version')
     # ### commands auto generated by Alembic - please adjust! ###
     with op.batch_alter_table('comic_page', schema=None) as batch_op:
         batch_op.drop_constraint('fk_comic_page_selected_image_id', type_='foreignkey')

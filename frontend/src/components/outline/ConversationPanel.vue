@@ -234,6 +234,7 @@ onBeforeUnmount(() => {
     <header class="conversation-panel__header">
       <div class="conversation-panel__heading">
         <h2>{{ t('outline.conversation.title') }}</h2>
+        <span class="editor-count tabular">{{ t('workbench.messages', { n: messages.length }) }}</span>
       </div>
       <el-tag v-if="loading" type="info" effect="plain" size="small" aria-live="polite">
         {{ t('outline.conversation.loadingSession') }}
@@ -265,6 +266,9 @@ onBeforeUnmount(() => {
             :class="`conversation-panel__message--${message.role}`"
           >
             <div class="conversation-panel__bubble">
+              <b v-if="message.role === 'agent'" class="editor-author">{{
+                t('workbench.assistant')
+              }}</b>
               <div
                 v-if="message.role === 'agent' && message.content"
                 class="conversation-panel__markdown"
@@ -327,7 +331,11 @@ onBeforeUnmount(() => {
           :role="streaming ? 'status' : undefined"
           :aria-live="streaming ? 'polite' : undefined"
         >
-          {{ streaming ? t('outline.conversation.streamingHint') : t('outline.conversation.readyHint') }}
+          {{
+            streaming
+              ? t('outline.conversation.streamingHint')
+              : t('outline.conversation.readyHint')
+          }}
         </span>
         <div class="conversation-panel__buttons">
           <el-button v-if="streaming" plain :icon="VideoPause" @click="cancelStreaming">

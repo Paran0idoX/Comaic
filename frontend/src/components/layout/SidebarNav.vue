@@ -15,10 +15,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 
 import logoUrl from '@/assets/logo/logo.svg'
-import {
-  buildSettingsLocation,
-  buildWorkflowLocation,
-} from '@/components/layout/shellNavigation'
+import { buildSettingsLocation, buildWorkflowLocation } from '@/components/layout/shellNavigation'
 import { useProjectContextStore } from '@/stores/projectContext'
 
 const props = withDefaults(
@@ -68,9 +65,7 @@ const settingsLocation = computed(() => buildSettingsLocation(route.path, route.
 
 // 工作流 01–05 共用左侧 3px 渐变指示条：仅在工作流步骤之间切换时滑移，从设置页切回时原地渐显。
 const stepItemRefs = ref<(HTMLElement | null)[]>([])
-const activeStepIndex = computed(() =>
-  workflowSteps.findIndex((step) => isActivePath(step.path)),
-)
+const activeStepIndex = computed(() => workflowSteps.findIndex((step) => isActivePath(step.path)))
 const indicatorTop = ref(11)
 const indicatorHeight = ref(26)
 const indicatorReady = ref(false)
@@ -154,11 +149,7 @@ onBeforeUnmount(() => {
   >
     <div class="sidebar-nav__brand">
       <div class="sidebar-nav__identity">
-        <img
-          class="sidebar-nav__mark"
-          :src="logoUrl"
-          :alt="t('app.productName')"
-        />
+        <img class="sidebar-nav__mark" :src="logoUrl" :alt="t('app.productName')" />
         <div v-if="!isCollapsed" class="sidebar-nav__brand-text">
           <strong class="sidebar-nav__name">{{ t('app.productName') }}</strong>
           <span class="sidebar-nav__subtitle">{{ t('app.productSubtitle') }}</span>
@@ -217,7 +208,12 @@ onBeforeUnmount(() => {
               :class="{ 'is-active': isActivePath(step.path) }"
               :aria-current="isActivePath(step.path) ? 'page' : undefined"
               :aria-label="isCollapsed ? `${step.code} ${t(step.labelKey)}` : undefined"
-              @click="(event: MouseEvent) => { (event.currentTarget as HTMLElement | null)?.blur?.(); emit('navigate') }"
+              @click="
+                (event: MouseEvent) => {
+                  ;(event.currentTarget as HTMLElement | null)?.blur?.()
+                  emit('navigate')
+                }
+              "
             >
               <el-icon class="sidebar-nav__icon" aria-hidden="true">
                 <component :is="step.icon" />

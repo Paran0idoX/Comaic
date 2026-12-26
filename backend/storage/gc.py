@@ -17,6 +17,11 @@ from backend.models.comic import ComicImage, ReferenceImage, StoredObject, Visua
 from backend.models.time import utc_now
 from backend.storage.base import ObjectStore
 from backend.storage.factory import get_object_store
+from backend.storage.variants import (
+    delete_image_variants,
+    is_variant_key,
+    parse_variant_sha256,
+)
 
 # 集中登记所有引用 stored_object.id 的业务表列，新增引用方时必须同步维护此表。
 OBJECT_REFERENCE_COLUMNS: tuple[tuple[type[Any], Any], ...] = (
@@ -73,11 +78,12 @@ def collect_unreferenced_objects(
     referenced = referenced_object_ids(session)
 
     all_objects = list(session.scalars(select(StoredObject).order_by(StoredObject.id)).all())
-    snapshots = [(int(obj.id), obj.key, obj.created_at) for obj in all_objects]
-    known_keys = {key for _, key, _ in snapshots}
+    snapshots = [(int(obj.id), obj.key, obj.sha256, obj.created_at) for obj in all_objects]
+    known_keys = {key for _, key, _, _ in snapshots}
+    live_sha256s = {sha256.lower() for _, _, sha256, _ in snapshots if sha256}
     result = GCResult(scanned=len(snapshots), dry_run=dry_run)
 
-    for obj_id, obj_key, created_at in snapshots:
+    for obj_id, obj_key, obj_sha256, created_at in snapshots:
         if obj_id in referenced:
             continue
         if created_at > cutoff:
@@ -101,13 +107,26 @@ def collect_unreferenced_objects(
         except Exception:
             session.rollback()
             raise
+        if obj_sha256:
+            live_sha256s.discard(obj_sha256.lower())
+            # 原图已删除后顺手回收其衍生缩略图缓存；缩略图可按需重建，回收不阻塞主事务。
+            delete_image_variants(store, obj_sha256)
         result.deleted_objects.append(obj_key)
         result.deleted_rows += 1
 
     # 额外报告存储中未被 DB 登记的孤儿对象键（例如事务回滚后残留）。
+    # 属于存活原图的 variants/ 衍生缩略图属于正常缓存；已无对应原图的孤儿衍生缓存仅在非 dry_run 时顺手清理。
     for key in store.iter_keys():
-        if key not in known_keys:
-            result.orphan_blobs.append(key)
+        if key in known_keys:
+            continue
+        if is_variant_key(key):
+            variant_sha = parse_variant_sha256(key)
+            if variant_sha is not None and variant_sha in live_sha256s:
+                continue
+            if not dry_run and variant_sha is not None:
+                store.delete(key)
+                continue
+        result.orphan_blobs.append(key)
 
     return result
 

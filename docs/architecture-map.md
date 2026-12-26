@@ -72,3 +72,10 @@ Comaic/
 
 - **禁止跨线程或跨并发协程共享 SQLAlchemy `Session`**：API 层使用 `Depends(get_session)` / `Depends(get_session_factory)`，后台 handler 与并发 worker 一律经 `ctx.db()` / `ctx.db_if_lease_active()` 或 `session_scope()` 在工作线程中打开短会话，并在外部 LLM / 生图调用前释放连接。
 - 长任务在提交事务中冻结所需的配置、规则或输入快照（严禁写入 API Key），避免运行期间受设置页变更影响。
+
+## 共享剧本与绘制版本
+
+- `api/author_decisions.py` 处理会话决定、原话定位和大纲目标页数。`OutlineService` 在模型调用前读取采用记录。
+- `api/drawings.py` 校验作者资源和绘制版资源，`services/drawing_service.py` 处理版本、画风和最终提示词组合。`repositories/drawing_repository.py` 负责创建与同步。作者项目的剧本是剧情、对白、页序和复审的唯一编辑入口。
+- `DrawingPicker.vue` 作为无头协调器同步 `stores/drawingScope.ts`，并由 03/04/05 工作台上下文栏中的 `DrawingVersionSelector.vue` 提供一致的画风版本下拉菜单。`api/http.ts` 根据选定版本绑定资源，切换时取消旧请求。`AppShell` 等版本可用再挂载绘制页。
+- 项目列表只展示作者项目。绘制版使用独立的内部项目和剧本承载原有外键，数据库内保留稳定页映射。任务 DTO 提供作者项目、剧本及绘制版定位，后台执行仍使用冻结资源。

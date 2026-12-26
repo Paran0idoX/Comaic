@@ -75,9 +75,9 @@ const handleReturn = async () => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
-  min-height: 44px;
-  padding: 6px 14px;
+  gap: 6px 10px;
+  min-height: 38px;
+  padding: 5px 12px;
   background: var(--c-accent-soft);
   border-color: var(--c-accent-border);
 }

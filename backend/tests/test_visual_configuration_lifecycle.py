@@ -138,6 +138,8 @@ def test_outfit_scene_and_prop_lifecycle_apis(context):
         yield session
 
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(visual_settings.router)
     app.dependency_overrides[get_session] = override_session
 

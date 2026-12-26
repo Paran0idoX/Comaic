@@ -32,7 +32,8 @@ from backend.db.session import init_db, session_scope
 from backend.i18n.errors import AppError
 from backend.main import app
 from backend.models.comic import ComicImage, ComicPage, ConsistencyEvaluationTask, GenerationTask, ImageSpec, ImageSpecCompilation, VisualAsset
-from backend.models.enums import ApprovalStatus, ComicPageStatus, GenerationTaskKind, GenerationTaskStatus, VisualEntityType
+from backend.models.comic import LLMConfig
+from backend.models.enums import LLMProvider, ApprovalStatus, ComicPageStatus, GenerationTaskKind, GenerationTaskStatus, VisualEntityType
 from backend.repositories.comic_repository import ComicRepository
 from backend.services.image_generation_service import ImageGenerationService
 import backend.api.image_generation as generation_api
@@ -154,8 +155,26 @@ settings_api.ConsistencyEvaluationService = E2EEvaluationService
 init_db()
 get_job_runtime().start()
 with session_scope() as db:
+    # 预检也走真实模型配置读取。使用不要求密钥的离线占位模型，实际编译走 E2EPlanner。
+    for config in db.scalars(select(LLMConfig)):
+        config.is_active = False
+    db.add(LLMConfig(name="Offline test", provider=LLMProvider.OLLAMA,
+                     base_url="http://example.invalid", model_names=["fixture"],
+                     default_model="fixture", is_active=True))
     script, pages = _seed_project(db)
     script.outline_version.confirmed_at = script.created_at
+    from backend.repositories.drawing_repository import DrawingRepository
+    from backend.models.comic import ProjectCharacter, ProjectProp, OutfitVariant, ProjectScene
+
+    version = DrawingRepository(db).create(script.id, name="A", style_text=None, source_id=None)
+    pages = ComicRepository(db).list_script_pages(version.render_script_id)
+    for asset in db.scalars(select(VisualAsset)):
+        asset.project_id = version.render_project_id
+        for key, model in (("character_id", ProjectCharacter), ("scene_id", ProjectScene),
+                           ("prop_id", ProjectProp), ("outfit_variant_id", OutfitVariant)):
+            if getattr(asset, key) is not None:
+                setattr(asset, key, db.scalar(select(model.id).where(model.project_id == version.render_project_id)))
+    db.commit()
     ingest = ImageIngestService(db, get_object_store())
     for index, asset in enumerate(db.scalars(select(VisualAsset)), 1):
         content = _png((index * 20, 60, 90))
@@ -186,7 +205,9 @@ with session_scope() as db:
     pages[0].selected_image_id = old.id
     pages[0].status = ComicPageStatus.IMAGE_SELECTED
     db.commit()
-    FIXTURE = {"project_id": script.project_id, "script_id": script.id, "task_id": script.id,
+    FIXTURE = {"project_id": script.project_id, "script_id": script.id,
+               "drawing_version_id": version.id, "render_script_id": version.render_script_id,
+               "render_project_id": version.render_project_id,
                "page_ids": [page.id for page in pages], "old_image_id": old.id,
                "tool_id": tool.id, "character_id": pages[0].visual_characters[0].id,
                "scene_id": pages[0].scene_id}
@@ -205,7 +226,7 @@ def state():
                 "upload_count": len(CLIENT.uploads),
                 "pages": [{"id": page.id, "selected_image_id": page.selected_image_id,
                            "images": [{"id": image.id, "selected": image.is_selected} for image in page.images]}
-                          for page in repo.list_script_pages(FIXTURE["script_id"])],
+                          for page in repo.list_script_pages(FIXTURE["render_script_id"])],
                 "specs": [{"id": spec.id, "page_id": spec.page_id, "type": spec.prompt_type.value,
                            "shot_plan_id": spec.shot_plan_id,
                            "language": (spec.spec or {}).get("prompt_language", "zh")}
@@ -229,7 +250,7 @@ def control(values: dict):
         CONTROL["pause_next"] = bool(values["pause_next"])
     with session_scope() as db:
         if "stale_page_no" in values:
-            page = db.scalar(select(ComicPage).where(ComicPage.page_no == values["stale_page_no"]))
+            page = db.scalar(select(ComicPage).where(ComicPage.script_id == FIXTURE["script_id"], ComicPage.page_no == values["stale_page_no"]))
             page.visual_description = (page.visual_description or "") + " Visible E2E revision."
         if values.get("change_tool"):
             preset = ComicRepository(db).get_image_generation_tool_preset(FIXTURE["tool_id"])

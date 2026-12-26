@@ -286,6 +286,8 @@ def test_reference_size_preview_create_and_reload_api(catalog_fixture, monkeypat
     runtime = get_job_runtime()
     monkeypatch.setattr(runtime, "wake_lane", woken.append)
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(reference_api.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
     app.dependency_overrides[get_session] = _override_session(session_factory)
@@ -714,6 +716,8 @@ def test_api_catalog_history_and_old_route_share_task_ids(catalog_fixture, monke
     runtime = get_job_runtime()
     monkeypatch.setattr(runtime, "wake_lane", woken.append)
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(reference_api.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
     app.dependency_overrides[get_session] = _override_session(session_factory)
@@ -892,7 +896,9 @@ def test_reference_batch_api_queues_after_commit_and_rejects_duplicate_subjects(
         woken.append(lane)
 
     monkeypatch.setattr(runtime, "wake_lane", wake)
-    app = FastAPI(); app.include_router(reference_api.router)
+    app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app); app.include_router(reference_api.router)
     app.dependency_overrides[get_session_factory] = lambda: factory
     app.dependency_overrides[get_session] = _override_session(factory)
     app.dependency_overrides[get_job_runtime] = lambda: runtime

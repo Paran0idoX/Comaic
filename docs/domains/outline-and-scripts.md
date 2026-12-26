@@ -1,6 +1,6 @@
 # 业务域规范：故事大纲与分页脚本
 
-本文档汇集大纲阶段与分页脚本阶段的业务不变量、Agent 边界、并发/监督/规则协议及兼容约定。
+本文档汇集大纲阶段与分页脚本阶段的业务不变量、Agent 边界、并发和监督规则协议。
 
 ## 1. 大纲阶段（OutlineAgent、人工编辑与显式角色提取 Diff）
 
@@ -18,6 +18,8 @@
 - **输出语言控制与冻结**：
   - `POST /api/outline/chat/stream` 与 `POST /api/outline/projects/{id}/characters/extract` 均接收可选 `output_language`，解析为 `zh` 或 `en` 后通过 [`backend/prompts/output_language_protocol.json`](../../backend/prompts/output_language_protocol.json) 注入输出语言协议（严禁翻译 `character_key` 与枚举值）。
 - **Prompt 文件**：`outline_conversation_prompt.md`、`outline_update_prompt.md`、`outline_character_prompt.md`、`output_language_protocol.json`（不得硬编码在 Python 中）。
+
+讨论与假设本身不成稿。大纲对话和更新模板提醒模型区分被放弃与被采纳的方案，不以确定画风为成稿前提。人物提取区分有独立意志的主体和普通道具。用户已有的自定义系统提示词优先。
 
 ## 2. 两步分页脚本编排（Planning → Confirm → Writing / Supervisor）
 
@@ -37,6 +39,11 @@
   - 逐页输出 4 个核心正文结构化字段（`visual_description`、`composition`、`temporary_state`、`dialogue`，其中 `temporary_state` 允许空字符串）与 `scene_conditions`（`{time_of_day, weather, lighting, atmosphere}`）；完成后置为 `ComicPageStatus.SCRIPT_READY`。
 - **结构校验与逐页事件同步**：
   - 单页初稿结构校验通过后，经短会话落库并写入 `job_event`（`kind=page`）；逐页审查完成即时落库并写入 `kind=review` / `kind=page` 事件；退回时仅把 AI 负责页的修改意见反馈给 Writer 重试当前 section。
+
+### 修改与返工
+
+- 分页规划按稳定页 ID 保存。带提示词、候选或出图任务的页必须显式保留，不能靠同号回填。原地删除这类页前端可以先预览影响，服务端在真正改写前再次校验。需要删减有历史的页时另建剧本。
+- 编辑已有画面、对白、临时状态、构图、绑定或场景条件后，保留候选与原选图指针。页面重新进入脚本阶段。已通过且准备过期的页才提示重编。明确提交本页复审时，后端在入队前核对预期页面身份和规划版本。规划、写作、监督模板根据当前已有输入核对人物手部、随身物件和转场。
 
 ## 3. 角色一致性与固定场景约定
 
@@ -62,7 +69,7 @@
 - **Jev 决策服务与回退**：
   - 使用独立 SQLite 配置（`jev_config`，官方 `langchain-typesafe` `TypeSafeClassifier`），支持 Choice/Noul/Score 协议、严格答案校验、10 秒总超时与最多 1 次重试；清空 Key 同时禁用初筛。
   - 每页按启用的每条规则发起独立 Jev 请求（默认 8 条）；仅当全部返回 `pass` 且各条通过概率均达到阈值（默认 `0.98`，范围 `0–1`）时跳过 LLM。
-  - 未通过、服务不可用、上下文缺失、超过 32,000 UTF-8 字节保护阈值（不截断）或响应非法，立即逐页回退 LLM 复审；LLM 保留完整大纲、规划和视觉设定，但**只审当前页、不输入其它页脚本**。
+  - 未通过、服务不可用、上下文缺失、超过 32,000 UTF-8 字节保护阈值（不截断）或响应非法，立即逐页回退 LLM 复审；LLM 保留完整大纲、规划和视觉设定，但仅对当前目标页返回结论。指定复审时可读取真实相邻页作为只读上下文。
   - 取消操作必须关闭运行中与排队中的调用。
 - **运行内缓存与落库**：
   - 通过结论按“规范化业务输入 + 规则 + 提示词指纹”仅在本次运行内存缓存，修订时仅复审未通过页或输入变化的通过页；结果逐页即时落库，暂停/失败保留已通过页，**不把缓存或指纹写入数据库**。
@@ -75,3 +82,7 @@
 - **LangSmith Tracing（可选）**：
   - 仅由本地 `.env` 开启（`LANGSMITH_TRACING=true`），与 SQLite 中的 Jev Key 独立；链路结构为 `script_supervisor.review_section → script_supervisor.review_page → jev.evaluate → TypeSafeClassifier`，严禁把 Agent 对象、DB 回调或凭据写入 trace 输入。
 - **Prompt 文件**：`script_planning_prompt.md`、`script_writer_prompt.md`、`script_supervisor_prompt.md` 及 `script_review_*.md / .json`、`jev_*.md / .json`。
+
+## 作者确认与跨页交接
+
+讨论和备选结局保留在完整会话中。作者采用、待定、放弃的记录分别保存，备选不作为约束注入。正文成稿按会话与请求标识去重，确认时冻结当时的决定和目标页数。分段写作读取前段摘要、近期完整页及下一段开场。定向复审以 `expected_pages` 对照页号、稳定页 ID 和规划修订。相邻页可跨段，只用于判断物件去向、手部动作和转场。手稿冲突时重新读取当前修订，保留本地内容。

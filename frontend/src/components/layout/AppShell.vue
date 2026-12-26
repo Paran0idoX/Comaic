@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
+import DrawingPicker from '@/components/layout/DrawingPicker.vue'
 import SidebarNav from '@/components/layout/SidebarNav.vue'
 import TopBar from '@/components/layout/TopBar.vue'
 import { isScriptRoute } from '@/components/layout/shellNavigation'
@@ -112,9 +113,12 @@ onScopeDispose(() => {
 })
 
 // 路由 meta 中的标题用于顶部栏渲染页面唯一 <h1>。
+const drawingKey = ref<string | null>(
+  ['/image-specs', '/visual-settings', '/image-generation'].includes(route.path) ? null : 'story',
+)
 const pageTitle = computed(() => t(String(route.meta.titleKey ?? 'routeTitles.outline')))
 
-// 4 档断点响应：<768px 走顶栏抽屉；768-1279px（含 1024-1279px）默认折叠至 64px；>=1280px 默认展开 236px。
+// 4 档断点响应：<768px 走顶栏抽屉；768-1279px（含 1024-1279px）默认折叠至 64px；>=1280px 默认展开 208px。
 const isMobile = ref(false)
 const isCompactRail = ref(false)
 const manualCollapsed = ref<boolean | null>(null)
@@ -157,11 +161,15 @@ onMounted(() => {
   syncViewportMedia()
   mobileMedia.addEventListener('change', syncViewportMedia)
   compactMedia.addEventListener('change', syncViewportMedia)
+  window.addEventListener('resize', syncViewportMedia)
 })
 
 onBeforeUnmount(() => {
   mobileMedia?.removeEventListener('change', syncViewportMedia)
   compactMedia?.removeEventListener('change', syncViewportMedia)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', syncViewportMedia)
+  }
 })
 
 // 同步 <html lang="zh-CN|en">，确保屏幕阅读器与浏览器排版语言一致。
@@ -184,15 +192,9 @@ watch(
 
 // 仅在路由显式携带 project_id 与 script_id 时记录上下文，避免切换 selectedProjectId 时串写旧项目剧本。
 watch(
-  () => [
-    route.path,
-    route.query.project_id,
-    route.query.script_id,
-    route.query.activity_legacy,
-  ],
-  ([path, rawProjectId, rawScriptId, legacyFlag]) => {
+  () => [route.path, route.query.project_id, route.query.script_id],
+  ([path, rawProjectId, rawScriptId]) => {
     if (typeof path !== 'string' || !isScriptRoute(path)) return
-    if (legacyFlag === '1') return
     const projectId = positiveId(rawProjectId)
     const scriptId = positiveId(rawScriptId)
     if (projectId !== null && scriptId !== null) {
@@ -207,15 +209,8 @@ watch(
   <div class="app-shell">
     <a href="#main-content" class="skip-link">{{ t('shell.skipToContent') }}</a>
 
-    <aside
-      v-if="!isMobile"
-      class="app-shell__aside"
-      :style="{ width: asideWidth }"
-    >
-      <SidebarNav
-        :collapsed="railCollapsed"
-        @toggle-collapse="toggleRailCollapse"
-      />
+    <aside v-if="!isMobile" class="app-shell__aside" :style="{ width: asideWidth }">
+      <SidebarNav :collapsed="railCollapsed" @toggle-collapse="toggleRailCollapse" />
     </aside>
 
     <div class="app-shell__main">
@@ -225,6 +220,7 @@ watch(
           :show-menu-button="isMobile"
           @open-menu="mobileDrawerOpen = true"
         />
+        <DrawingPicker @ready="(key) => (drawingKey = key)" />
         <div
           class="app-shell__route-bar"
           :class="{
@@ -244,7 +240,33 @@ watch(
       <main id="main-content" tabindex="-1" class="app-shell__content">
         <RouterView v-slot="{ Component, route: currentRoute }">
           <Transition name="workspace-route" mode="out-in">
-            <component :is="Component" v-if="Component" :key="currentRoute.path" />
+            <component
+              :is="Component"
+              v-if="
+                Component &&
+                drawingKey &&
+                (['/image-generation', '/image-specs', '/visual-settings'].includes(
+                  currentRoute.path,
+                )
+                  ? drawingKey !== 'story'
+                  : drawingKey === 'story')
+              "
+              :key="currentRoute.path + drawingKey"
+            />
+            <div
+              v-else-if="
+                Component &&
+                ['/image-generation', '/image-specs', '/visual-settings'].includes(
+                  currentRoute.path,
+                ) &&
+                !drawingKey
+              "
+              key="drawing-loading"
+              class="app-shell__loading sheet"
+              aria-busy="true"
+            >
+              <el-skeleton :rows="6" animated />
+            </div>
           </Transition>
         </RouterView>
       </main>
@@ -261,11 +283,7 @@ watch(
       class="app-shell__mobile-drawer"
       :aria-label="t('shell.primaryNav')"
     >
-      <SidebarNav
-        :collapsed="false"
-        in-drawer
-        @navigate="mobileDrawerOpen = false"
-      />
+      <SidebarNav :collapsed="false" in-drawer @navigate="mobileDrawerOpen = false" />
     </el-drawer>
   </div>
 </template>
@@ -369,7 +387,11 @@ watch(
   max-width: var(--workspace-max-width);
   min-width: 0;
   margin: 0 auto;
-  padding: 20px 24px;
+  padding: 16px 20px 28px;
+}
+
+.app-shell__loading {
+  padding: 24px;
 }
 
 .app-shell__content:focus {
@@ -383,6 +405,15 @@ watch(
 }
 
 @media (max-width: 767.98px) {
+  .app-shell__aside {
+    display: none;
+  }
+
+  .app-shell__header {
+    height: auto;
+    min-height: var(--topbar-height);
+  }
+
   .app-shell__content {
     padding: 12px;
   }

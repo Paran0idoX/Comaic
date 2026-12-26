@@ -453,3 +453,11 @@ ACTIVE_JOB_STATUSES = frozenset({JobStatus.QUEUED, JobStatus.RUNNING})
 TERMINAL_JOB_STATUSES = frozenset(
     {JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.SUSPENDED}
 )
+
+
+class DecisionState(str, Enum):
+    """作者决定的生命周期。"""
+
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    DISCARDED = "discarded"

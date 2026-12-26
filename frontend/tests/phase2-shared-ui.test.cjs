@@ -29,6 +29,7 @@ function compileSfcSetup(relPath, stubs = {}) {
   runtime.paths = module.paths
   runtime.require = (id) => {
     if (Object.hasOwn(stubs, id)) return stubs[id]
+    if (id === '@/utils/imageUrl') return createSrcLoader().load('@/utils/imageUrl')
     if (id === 'vue') {
       return (
         stubs.vue ?? {
@@ -497,15 +498,15 @@ test('StageStatusStrip 默认保持 40px 单行收折，仅硬阻塞自动展开
     }),
   )
   try {
-    // 全部就绪默认收折
+    // 全部就绪默认收折；打开浮层时直接展开详情（不再二次折叠）
     assert.equal(state.summary.value.allReady, true)
     assert.equal(state.expanded.value, false)
+    assert.equal(state.popoverVisible.value, false)
 
-    // 允许手动展开/收折
-    state.toggleExpanded()
-    assert.equal(state.expanded.value, true)
-    state.toggleExpanded()
-    assert.equal(state.expanded.value, false)
+    state.popoverVisible.value = true
+    assert.equal(state.popoverVisible.value, true)
+    state.popoverVisible.value = false
+    assert.equal(state.popoverVisible.value, false)
 
     // 出现非阻塞过期页时默认保持单行收折，并通过行内摘要和直达操作减少首屏占位
     const staleItem = {
@@ -918,7 +919,7 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
     else globalThis.window = originalWindow
   }
 
-  // 源码结构红线检查：绝无 <article role="button"> 嵌套交互元素；使用暗室 --c-lightbox-bg；包装组件复用 UnifiedQuickPicker
+  // 源码结构红线检查：绝无 <article role="button"> 嵌套交互元素；统一浅色纸面样式（无暗室 --c-lightbox-bg）；包装组件复用 UnifiedQuickPicker
   const unifiedSource = fs.readFileSync(path.join(SRC_ROOT, 'components/workspace/UnifiedQuickPicker.vue'), 'utf8')
   const comicSource = fs.readFileSync(path.join(SRC_ROOT, 'components/workspace/ComicQuickPicker.vue'), 'utf8')
   const refSource = fs.readFileSync(path.join(SRC_ROOT, 'components/referenceLibrary/ReferenceQuickPicker.vue'), 'utf8')
@@ -926,9 +927,15 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
   assert.doesNotMatch(unifiedSource, /<article[^>]*role="button"/)
   assert.doesNotMatch(comicSource, /<article[^>]*role="button"/)
   assert.doesNotMatch(refSource, /<article[^>]*role="button"/)
-  assert.match(unifiedSource, /--c-lightbox-bg/)
+  assert.doesNotMatch(unifiedSource, /--c-lightbox-bg/)
+  assert.match(unifiedSource, /var\(--c-surface\)/)
+  assert.match(unifiedSource, /var\(--c-canvas\)/)
   assert.match(unifiedSource, /unified-quick-select-popper/)
   assert.match(unifiedSource, /class="quick-image-trigger"/)
+  assert.ok(
+    unifiedSource.indexOf('class="quick-grid"') < unifiedSource.indexOf('class="quick-context"'),
+    '候选图网格应始终渲染在本页脚本与参考图上下文条上方',
+  )
   assert.match(comicSource, /<UnifiedQuickPicker/)
   assert.match(comicSource, /popper-class="unified-quick-select-popper"/)
   assert.match(refSource, /<UnifiedQuickPicker/)
@@ -988,8 +995,9 @@ test('UnifiedQuickPicker 键盘快捷键、暗室灯箱、脚本/参考折叠条
 
   const refComp = compileSfcSetup('components/referenceLibrary/ReferenceQuickPicker.vue', {
     '@element-plus/icons-vue': {},
-    'vue-i18n': { useI18n: () => ({ t: (key) => key }) },
+    'vue-i18n': { useI18n: () => ({ locale: vue.ref('zh'), t: (key) => key }) },
     '@/components/workspace/UnifiedQuickPicker.vue': {},
+    '@/utils/datetime': { formatLocalDateTime: () => '2026-10-01 09:00' },
   })
   const refScope = vue.effectScope()
   const refState = refScope.run(() =>
@@ -1383,7 +1391,7 @@ test('messages.ts 复数管道在 vue-i18n 运行时对 0/1/2 全量正确，且
     ['backendEvents.script.review_existing.started', (n) => [{ count: n }], /1 existing page$/, /2 existing pages with concurrent sections$/],
     ['backendEvents.script.section.validated', (n) => [{ sectionNo: 1, count: n }], /Saving 1 page$/, /Saving 2 pages$/],
     ['stageStatus.attentionSummary', (n) => [{ count: n }], /^1 item needs attention$/, /^2 items need attention$/],
-    ['stageStatus.blockedSummary', (n) => [{ count: n }], /^1 blocker$/, /^2 blockers$/],
+    ['stageStatus.blockedSummary', (n) => [{ count: n }], /^1 item pending$/, /^2 items pending$/],
     ['stageStatus.staleSummary', (n) => [{ count: n }], /^1 outdated item$/, /^2 outdated items$/],
     ['stageStatus.pendingSummary', (n) => [{ count: n }], /^1 pending item$/, /^2 pending items$/],
     ['scripts.config.pagesCount', (n) => [{ count: n }], /^1 page$/, /^2 pages$/],

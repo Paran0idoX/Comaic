@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 import hashlib
+import inspect
 import io
 from pathlib import Path
 import tempfile
@@ -25,7 +26,7 @@ class InMemoryObjectStore:
     def __init__(
         self,
         *,
-        url_builder: Callable[[str, int], str | None] | None = None,
+        url_builder: Callable[..., str | None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._objects: dict[str, tuple[bytes, ObjectMeta]] = {}
@@ -86,10 +87,27 @@ class InMemoryObjectStore:
             )
         yield from keys
 
-    def url_for(self, key: str, *, expires_in: int = 3600) -> str | None:
+    def url_for(
+        self,
+        key: str,
+        *,
+        expires_in: int = 3600,
+        width: int | None = None,
+    ) -> str | None:
         normalized = validate_object_key(key)
         if self._url_builder is None:
             return None
+        params = inspect.signature(self._url_builder).parameters
+        if "width" in params:
+            return self._url_builder(normalized, expires_in, width=width)
+        positional_count = sum(
+            1
+            for param in params.values()
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params.values())
+        if positional_count >= 3 or has_varargs:
+            return self._url_builder(normalized, expires_in, width)
         return self._url_builder(normalized, expires_in)
 
     @contextmanager

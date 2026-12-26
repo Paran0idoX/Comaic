@@ -420,6 +420,7 @@ test('OutlineWorkspaceView 支持 ?tab= 双向同步、切项目重置、缺失 
     '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/outline/CharacterExtractionDiffDrawer.vue': {},
     '@/components/outline/ConversationPanel.vue': {},
+    '@/components/outline/AuthorRecords.vue': {},
     '@/components/outline/OutlinePanel.vue': {},
     '@/components/outline/ProjectCharacterDialog.vue': {},
     '@/components/outline/outlineUi': outlineUi,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.orm import Session
 
+from backend.api.drawings import require_drawing
 from backend.api.schemas.consistency_evaluation import (
     ConsistencyReadinessResponse,
     ConsistencyTaskJobResponse,
@@ -53,6 +54,8 @@ def task_to_response(task: ConsistencyEvaluationTask) -> ConsistencyTaskResponse
         script_id=task.script_id,
         status=task.status.value,
         source_hash=task.source_hash,
+        whole_book=task.manifest["whole_book"],
+        include_previews=task.manifest["include_previews"],
         thresholds=dict(task.thresholds or {}),
         metric_version=task.metric_version,
         progress=dict(task.progress or {}),
@@ -67,17 +70,18 @@ def task_to_response(task: ConsistencyEvaluationTask) -> ConsistencyTaskResponse
 
 @router.get(
     "/batches/{batch_task_id}/readiness",
-    response_model=ConsistencyReadinessResponse,
-)
+    response_model=ConsistencyReadinessResponse, dependencies=[Depends(require_drawing)])
 def get_batch_readiness(
     batch_task_id: int,
+    whole_book: bool = False,
+    include_previews: bool = False,
     session: Session = Depends(get_session),
 ) -> ConsistencyReadinessResponse:
     """只检查评测需要的批次、基准图和环境，不影响出图或选图。"""
 
     result = ConsistencyEvaluationService(
         ConsistencyEvaluationRepository(session)
-    ).batch_readiness(batch_task_id)
+    ).batch_readiness(batch_task_id, whole_book=whole_book, include_previews=include_previews)
     result.pop("manifest", None)
     return ConsistencyReadinessResponse(**result)
 
@@ -85,11 +89,13 @@ def get_batch_readiness(
 @router.post(
     "/batches/{batch_task_id}",
     response_model=ConsistencyTaskJobResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
+    status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_drawing)])
 def create_evaluation(
     batch_task_id: int,
     http_request: Request,
+    whole_book: bool = False,
+    include_previews: bool = False,
+    expected_source_hash: str | None = None,
     session: Session = Depends(get_session),
     runtime: JobRuntime = Depends(get_job_runtime),
 ) -> ConsistencyTaskJobResponse:
@@ -98,7 +104,10 @@ def create_evaluation(
     try:
         task, job, created_new_job = ConsistencyEvaluationService(
             ConsistencyEvaluationRepository(session)
-        ).submit_task(batch_task_id)
+        ).submit_task(
+            batch_task_id, whole_book=whole_book, include_previews=include_previews,
+            expected_source_hash=expected_source_hash,
+        )
         response = ConsistencyTaskJobResponse(
             job=job_to_response(job) if job is not None else None,
             task=task_to_response(task),
@@ -110,7 +119,7 @@ def create_evaluation(
     return response
 
 
-@router.get("/batches/{batch_task_id}/tasks", response_model=ConsistencyTaskListResponse)
+@router.get("/batches/{batch_task_id}/tasks", response_model=ConsistencyTaskListResponse, dependencies=[Depends(require_drawing)])
 def list_batch_evaluations(
     batch_task_id: int,
     session: Session = Depends(get_session),
@@ -124,7 +133,7 @@ def list_batch_evaluations(
     )
 
 
-@router.get("/tasks/{task_id}", response_model=ConsistencyTaskResponse)
+@router.get("/tasks/{task_id}", response_model=ConsistencyTaskResponse, dependencies=[Depends(require_drawing)])
 def get_evaluation(
     task_id: int,
     http_request: Request,
@@ -139,7 +148,7 @@ def get_evaluation(
     return task_to_response(task)
 
 
-@router.post("/tracks/{track_id}/adopt", response_model=ConsistencyTrackResponse)
+@router.post("/tracks/{track_id}/adopt", response_model=ConsistencyTrackResponse, dependencies=[Depends(require_drawing)])
 def adopt_track(
     track_id: int,
     http_request: Request,

@@ -250,3 +250,52 @@ async def run_script_review_job(
         ScriptReviewHandler(),
         cancel_token=cancel_token,
     )
+
+
+def preview_generation(service, preset_id, *, script_id=None, page_id=None, page_ids=None):
+    """测试与客户端一样先读取目标页面修订，保留无效 ID 以验证拒绝路径。"""
+    from backend.api.image_generation import page_to_response
+    repo = service.repository
+    tool = repo.get_image_generation_tool_preset(preset_id)
+    if page_id is not None:
+        ids = [page_id]
+    elif page_ids is not None:
+        ids = page_ids
+    else:
+        ids = [page.id for page in repo.list_script_pages(script_id)]
+    expected = {}
+    for identity in ids:
+        page = repo.get_page(identity)
+        expected[identity] = (
+            page_to_response(page, repo, prompt_type=tool.prompt_type).scope_revision
+            if page and tool else "unavailable"
+        )
+    return {"expected_scope": expected, **({"page_ids": ids} if page_id is None else {})}
+
+
+def review_preview(service, script_id, numbers=None):
+    """按当前可复审清单回传 ID 与规划修订。"""
+    return {
+        p.page_no: (p.id, p.plan_version)
+        for p in service.repository.list_script_pages(script_id)
+        if (p.page_no in numbers if numbers is not None else
+            (p.visual_description or "").strip() and p.script_review_status.value != "passed")
+    }
+
+
+def isolated_resource_router(app):
+    """仅供单路由的资源单测使用。版本依赖本身由完整应用及绘制版集成测试覆盖。"""
+    from backend.api.drawings import require_drawing
+
+    app.dependency_overrides[require_drawing] = lambda: None
+
+
+def generation_input(client, script_id, preset_id, page_id=None):
+    """集成测试必须先取真实页面修订，再按同一范围提交。"""
+    resp = client.get(f"/api/image-generation/scripts/{script_id}/pages")
+    assert resp.status_code == 200, resp.text
+    revisions = {p["page_id"]: p["scope_revision"] for p in resp.json()["items"]
+                 if page_id is None or p["page_id"] == page_id}
+    assert revisions
+    return {"tool_preset_id": preset_id, "candidates_per_page": 1, "expected_scope": revisions,
+            **({"page_ids": list(revisions)} if page_id is None else {})}

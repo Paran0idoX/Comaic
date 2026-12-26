@@ -414,8 +414,10 @@ def review_script_pages(
     locale = request_locale(http_request)
     try:
         script, job = service.submit_review_job(
+            expected_pages={
+                n: (target.page_id, target.plan_version) for n, target in request.expected_pages.items()
+            },
             script_id=script_id,
-            page_nos=request.page_nos,
             output_language=request.output_language,
             ui_locale=locale,
         )
@@ -439,7 +441,7 @@ def update_page_script(
     service = ScriptWritingService(ComicRepository(db_session))
     try:
         page = service.update_manual_page_script(
-            page_id=page_id,
+            page_id=page_id, expected_updated_at=request.expected_updated_at,
             visual_description=request.visual_description,
             composition=request.composition,
             temporary_state=request.temporary_state,

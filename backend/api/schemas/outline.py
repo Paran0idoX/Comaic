@@ -95,6 +95,8 @@ class OutlineVersionResponse(BaseModel):
 
     version_id: int
     project_id: int
+    target_pages: int | None = None
+    author_decisions: list[dict] = Field(default_factory=list)
     version_no: int
     outline: str
     source: str
@@ -116,6 +118,7 @@ class UpdateOutlineVersionRequest(BaseModel):
 
 
 class OutlineMessageResponse(BaseModel):
+    message_id: str | None = None
     role: str
     content: str
 
@@ -200,7 +203,8 @@ class ResolveOutlineSessionResponse(OutlineSessionResponse):
     messages: list[OutlineMessageResponse] = Field(default_factory=list)
 
 
-class OutlineChatStreamRequest(BaseModel):
+class OutlineChatStreamRequest(BaseModel, extra="forbid"):
+    request_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     thread_id: str = Field(min_length=1)
     message: str = Field(min_length=1)
     output_language: AIOutputLanguage | None = None

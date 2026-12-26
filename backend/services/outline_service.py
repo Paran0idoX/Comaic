@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+import json
 import logging
 import re
 from typing import Any
@@ -12,6 +13,7 @@ from uuid import uuid4
 import anyio
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.utils.prompt_loader import PromptLoader
 from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
@@ -105,6 +107,12 @@ class OutlineService:
             raise AppError("outline.session_invalid", status_code=400)
 
         current_outline = self.get_current_outline(project_id=session.project_id)
+        accepted = self.repository.accepted_decisions(session.id)
+        if accepted:
+            constraints = PromptLoader.load("author_decisions.md").format(
+                decisions=json.dumps([item["content"] for item in accepted], ensure_ascii=False),
+            )
+            current_outline = (current_outline + "\n\n" + constraints).strip()
         characters = [
             self.character_to_payload(item)
             for item in self.repository.list_project_characters(session.project_id)
@@ -132,15 +140,24 @@ class OutlineService:
         project_id: int,
         session_id: int,
         content: str,
+        request_id: str,
     ) -> OutlineVersion:
         with session_factory() as db_session:
             repo = ComicRepository(db_session)
-            version = repo.create_outline_version(
-                project_id=project_id,
-                session_id=session_id,
-                content=content,
-                source=EntitySource.AI,
-            )
+            from sqlalchemy.exc import IntegrityError
+            # 响应中断、清理重入及客户端重试共用同一请求标识。
+            version = repo.saved_outline(session_id, request_id)
+            if version is None:
+                try:
+                    version = repo.create_outline_version(
+                        project_id=project_id, session_id=session_id, request_id=request_id,
+                        content=content, source=EntitySource.AI,
+                    )
+                except IntegrityError:
+                    repo.rollback()
+                    version = repo.saved_outline(session_id, request_id)
+                    if version is None:
+                        raise
             db_session.refresh(version)
             db_session.expunge(version)
             return version
@@ -152,6 +169,7 @@ class OutlineService:
         session_factory: sessionmaker[Session],
         chat_context: dict[str, Any],
         message: str,
+        request_id: str,
     ) -> AsyncIterator[tuple[str, Any]]:
         """逐 token 流式对话；若大纲更新则直接落库新版本，不自动修改角色基准表。"""
 
@@ -162,6 +180,19 @@ class OutlineService:
         current_characters = list(chat_context.get("current_characters") or [])
         llm_config: LLMConfigInput = chat_context["llm_config"]
         output_language = coerce_resolved_output_language(chat_context.get("output_language"))
+
+        def _previous_result():
+            with session_factory() as db:
+                previous = ComicRepository(db).saved_outline(session_id, request_id)
+                if previous is not None:
+                    db.expunge(previous)
+                return previous
+
+        previous = await asyncio.to_thread(_previous_result)
+        if previous is not None:
+            yield ("outline_saved", previous)
+            yield ("done", {"thread_id": thread_id, "outline": previous})
+            return
 
         saved = False
         pending_outline: str | None = None
@@ -176,6 +207,7 @@ class OutlineService:
                     project_id=project_id,
                     session_id=session_id,
                     content=outline_text,
+                    request_id=request_id,
                 )
                 saved = True
                 return version

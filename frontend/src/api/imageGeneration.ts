@@ -102,6 +102,9 @@ export type ImageGenerationPage = {
   positive_prompt: string | null
   status: string
   selected_image_id: number | null
+  review_image_id?: number | null
+  scope_revision: string
+  selection_revision: number
   latest_spec_id: number | null
   spec_source?: ImageSpecSource | null
   spec_stale?: boolean
@@ -117,7 +120,7 @@ export type ImageGenerationPage = {
 export type GenerateImagesPayload = {
   width?: number
   height?: number
-  page_ids?: number[]
+  expected_scope: Record<number, string>
   tool_preset_id: number
   poll_interval_seconds: number
   wait_timeout_seconds: number
@@ -165,7 +168,7 @@ export type GenerationTask = {
   task_kind: 'batch' | 'page'
   seed_strategy: 'per_page' | 'shared_candidate' | null
   candidate_count: number
-  comfy_prompt_id: string | null
+  external_request_id: string | null
   status: string
   batch_size: number
   error_code?: string | null
@@ -256,38 +259,37 @@ export const selectGeneratedImage = (
   pageId: number,
   imageId: number,
   options: {
+    expectedRevision: number
     promptType?: 'tag' | 'natural_language' | 'hybrid'
-  } = {},
+  },
 ): Promise<ImageGenerationPage> =>
   request<ImageGenerationPage>(`/api/image-generation/pages/${pageId}/images/${imageId}/select`, {
     method: 'POST',
-    query: options.promptType ? { prompt_type: options.promptType } : undefined,
+    query: { expected_revision: options.expectedRevision, prompt_type: options.promptType },
   })
+
+export const restoreImageSelection = (
+  pageId: number,
+  previous: {expected_revision: number; expected_image_id: number; previous_image_id: number | null; previous_under_review: boolean},
+) => request<void>('/api/image-generation/pages/'+pageId+'/selection/restore', {
+  method:'POST', body: JSON.stringify(previous),
+})
 
 export const getGenerationRun = (runId: number): Promise<GenerationRun> =>
   request<GenerationRun>(`/api/image-generation/runs/${runId}`)
 
 export const generateImagesForScript = (
   scriptId: number,
-  payload: GenerateImagesPayload,
+  payload: GenerateImagesPayload & { page_ids: number[] },
 ): Promise<GenerationTaskJobResponse> =>
   request<GenerationTaskJobResponse>(`/api/image-generation/scripts/${scriptId}/generate`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
-export const continueImagesForScript = (
-  scriptId: number,
-  payload: GenerateImagesPayload,
-): Promise<GenerationTaskJobResponse> =>
-  request<GenerationTaskJobResponse>(`/api/image-generation/scripts/${scriptId}/continue`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  })
-
 export const continueImagesForBatch = (
   batchTaskId: number,
-  payload: GenerateImagesPayload,
+  payload: Omit<GenerateImagesPayload, 'expected_scope' | 'width' | 'height' | 'negative_prompt' | 'negative_prompt_preset_id'>,
 ): Promise<GenerationTaskJobResponse> =>
   request<GenerationTaskJobResponse>(`/api/image-generation/batches/${batchTaskId}/continue`, {
     method: 'POST',

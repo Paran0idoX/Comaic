@@ -1,6 +1,5 @@
 """只在创建决策调用时读本地配置，不缓存全局客户端。"""
 
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.db.session import session_scope
@@ -23,13 +22,7 @@ def get_jev_config_snapshot(session: Session | None = None) -> JevConfigInput:
             pass_threshold=config.pass_threshold,
         )
 
-    try:
-        if session is not None:
-            return _read(session)
-        with session_scope() as scoped_session:
-            return _read(scoped_session)
-    except OperationalError as exc:
-        # 离线 Agent 单测和尚未迁移的库兼容关闭状态；其它数据库错误不能吞掉。
-        if "no such table: jev_config" not in str(exc.orig):
-            raise
-        return JevConfigInput()
+    if session is not None:
+        return _read(session)
+    with session_scope() as scoped_session:
+        return _read(scoped_session)

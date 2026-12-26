@@ -114,7 +114,7 @@ class ScriptSupervisorAgent:
         pages: list[dict],
         on_page_review: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
-        """审查当前分段页面脚本；只关注本段内部内容质量。"""
+        """逐页审查。作者指定复审时只有目标页能产生结论。"""
 
         logger.info(
             "ScriptSupervisorAgent review started section_no=%s page_count=%s",
@@ -201,7 +201,9 @@ class ScriptSupervisorAgent:
                 async with self._llm_slots:
                     started = time.monotonic()
                     llm_reviews = (await self._review_with_llm(
-                        pages=[page], readonly_pages=[], **context,
+                        pages=[page],
+                        readonly_pages=context["current_section"].get("adjacent", {}).get(page_no, []),
+                        **context,
                     ))["reviews"]
                     self._validate_response(ScriptSupervisorResponse.model_validate({"reviews": llm_reviews}),
                                             expected_page_nos={page_no})

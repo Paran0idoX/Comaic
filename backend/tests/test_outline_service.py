@@ -433,17 +433,21 @@ def test_chat_stream_saves_outline_directly_without_touching_characters(
         with TestClient(app) as client:
             missing = client.post(
                 "/api/outline/chat/stream",
-                json={"thread_id": "non-existent", "message": "hi"},
+                json={"request_id": "missing", "thread_id": "non-existent", "message": "hi"},
             )
             assert missing.status_code == 404
             assert missing.json()["detail"]["code"] == "session.not_found"
 
             response = client.post(
                 "/api/outline/chat/stream",
-                json={"thread_id": thread_id, "message": "更新故事"},
+                json={"request_id": "request-1", "thread_id": thread_id, "message": "更新故事"},
             )
             assert response.status_code == 200
             frames = _parse_sse_frames(response.text)
+            replay = client.post("/api/outline/chat/stream", json={
+                "request_id": "request-1", "thread_id": thread_id, "message": "更新故事",
+            })
+            assert _parse_sse_frames(replay.text) == frames[1:]
 
         assert [name for name, _ in frames] == ["token", "outline_saved", "done"]
         assert frames[0][1] == {"text": "大纲更新完成"}
@@ -545,7 +549,7 @@ async def test_outline_chat_disconnect_and_asgi_sse_disconnect_still_persist_out
     app.include_router(outline_router)
     app.dependency_overrides[get_session_factory] = lambda: tracked_factory
 
-    request_body = json.dumps({"thread_id": thread_id, "message": "更新故事"}).encode("utf-8")
+    request_body = json.dumps({"request_id": "request-1", "thread_id": thread_id, "message": "更新故事"}).encode("utf-8")
     body_sent = False
     disconnect_ready = asyncio.Event()
     received_chunks: list[bytes] = []

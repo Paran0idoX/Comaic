@@ -18,6 +18,8 @@ class JobResponse(BaseModel):
     kind: JobKind
     lane: JobLane
     project_id: int | None
+    drawing_version_id: int | None
+    script_id: int | None
     target_type: str
     target_id: int
     status: JobStatus
@@ -42,7 +44,9 @@ def job_to_response(job: BackgroundJob) -> JobResponse:
         id=job.id,
         kind=job.kind,
         lane=job.lane,
-        project_id=job.project_id,
+        project_id=job.source_project_id or job.project_id,
+        drawing_version_id=job.drawing_version_id,
+        script_id=job.source_script_id,
         target_type=job.target_type,
         target_id=job.target_id,
         status=job.status,

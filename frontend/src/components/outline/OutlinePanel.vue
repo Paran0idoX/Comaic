@@ -14,11 +14,7 @@ import MarkdownIt from 'markdown-it'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import type {
-  CharacterExtractionProposal,
-  OutlineVersion,
-  ProjectCharacter,
-} from '@/api/outline'
+import type { CharacterExtractionProposal, OutlineVersion, ProjectCharacter } from '@/api/outline'
 import {
   formatReferencedScriptTitles,
   getNextOutlineVersionNo,
@@ -247,17 +243,66 @@ defineExpose({
   confirmDiscardOutlineEdit,
   closeOutlineEditor,
 })
+
+const appearanceFields = [
+  'default_hairstyle',
+  'default_clothing',
+  'default_accessories',
+  'default_color_palette',
+] as const
+const diffOpen = ref(false),
+  diffId = ref<number | null>(null),
+  onlyChanges = ref(false)
+const others = computed(() =>
+  props.versions.filter((x) => x.version_id !== currentVersion.value?.version_id),
+)
+const diffBase = computed(
+  () => others.value.find((x) => x.version_id === diffId.value) || others.value[0],
+)
+const parts = computed(() => {
+  const a = (diffBase.value?.outline || '').split(/\n\s*\n/),
+    b = props.outline.split(/\n\s*\n/)
+  const rows = [],
+    n = a.length,
+    m = b.length
+  if (n * m > 500000) return [{ a: a.join('\n\n'), b: b.join('\n\n'), changed: true }]
+  const lcs = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1))
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      lcs[i]![j] =
+        a[i] === b[j] ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!)
+  let i = 0,
+    j = 0
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      rows.push({ a: a[i++], b: b[j++], changed: false })
+      continue
+    }
+    const left: string[] = [],
+      right: string[] = []
+    while ((i < n || j < m) && !(i < n && j < m && a[i] === b[j])) {
+      if (j === m || (i < n && lcs[i + 1]![j]! >= lcs[i]![j + 1]!)) left.push(a[i++]!)
+      else right.push(b[j++]!)
+    }
+    rows.push({ a: left.join('\n\n'), b: right.join('\n\n'), changed: true })
+  }
+  return rows
+})
+function compareWith(x: OutlineVersion | null) {
+  diffId.value = x?.version_id ?? others.value[0]?.version_id ?? null
+  onlyChanges.value = true
+  diffOpen.value = true
+}
+
+const filledAppearanceFields = (character: ProjectCharacter) =>
+  appearanceFields.filter((field) => Boolean(character[field]?.trim()))
 </script>
 
 <template>
   <section v-loading="loading" class="outline-panel sheet" :aria-busy="loading">
     <header class="outline-panel__header">
       <div class="outline-panel__header-tabs">
-        <div
-          class="outline-panel__tablist"
-          role="tablist"
-          :aria-label="t('outline.panel.title')"
-        >
+        <div class="outline-panel__tablist" role="tablist" :aria-label="t('outline.panel.title')">
           <button
             id="outline-tab-outline"
             type="button"
@@ -268,7 +313,7 @@ defineExpose({
             aria-controls="outline-tabpanel-outline"
             @click="currentTab = 'outline'"
           >
-            <span>{{ t('outline.panel.title') }}</span>
+            <span>{{ t('workbench.fullText') }}</span>
           </button>
           <button
             id="outline-tab-characters"
@@ -280,7 +325,7 @@ defineExpose({
             aria-controls="outline-tabpanel-characters"
             @click="currentTab = 'characters'"
           >
-            <span>{{ t('outline.characters.title') }}</span>
+            <span>{{ t('workbench.characters') }}</span>
             <span v-if="activeCharacters.length > 0" class="count-pill tabular">
               {{ activeCharacters.length }}
             </span>
@@ -320,6 +365,7 @@ defineExpose({
           size="small"
           plain
           :icon="MagicStick"
+          v-if="currentTab === 'characters'"
           :loading="extracting"
           :disabled="!outline || extracting || llmConfigMissing"
           @click="emit('extract-characters')"
@@ -330,6 +376,7 @@ defineExpose({
           size="small"
           type="success"
           :icon="Check"
+          v-if="!isConfirmed && currentTab === 'outline'"
           :loading="confirming"
           :disabled="!outline || isConfirmed || editingOutline"
           @click="emit('confirm')"
@@ -357,380 +404,407 @@ defineExpose({
       </el-button>
     </div>
 
+    <el-dialog
+      v-model="diffOpen"
+      :title="t('workbench.versionComparison')"
+      width="min(980px,94vw)"
+      top="7vh"
+      append-to-body
+    >
+      <div class="editor-row editor-difftools">
+        <el-select
+          v-model="diffId"
+          size="small"
+          class="outline-panel__diff-select"
+          :aria-label="t('workbench.baseline')"
+        >
+          <el-option
+            v-for="i in others"
+            :key="i.version_id"
+            :value="i.version_id"
+            :label="`v${i.version_no} · ${i.source === 'ai' ? 'AI' : t('workbench.manual')}`"
+          />
+        </el-select>
+        <span>{{ t('workbench.compareCurrent') }}{{ currentVersion?.version_no }}</span>
+        <el-checkbox v-model="onlyChanges">{{ t('workbench.changesOnly') }}</el-checkbox
+        ><span class="editor-count">{{
+          t('workbench.changes', { n: parts.filter((x) => x.changed).length })
+        }}</span>
+      </div>
+      <div class="editor-diff">
+        <b>{{ t('workbench.baselineText') }}{{ diffBase?.version_no }}</b
+        ><b>{{ t('workbench.currentText') }}{{ currentVersion?.version_no }}</b>
+        <template v-for="(line, i) in parts" :key="i"
+          ><template v-if="!onlyChanges || line.changed"
+            ><div :class="{ 'diff-removed': line.changed }">{{ line.a }}</div>
+            <div :class="{ 'diff-added': line.changed }">{{ line.b }}</div></template
+          ></template
+        >
+      </div>
+      <p v-if="onlyChanges && !parts.some((x) => x.changed)">{{ t('workbench.same') }}</p>
+    </el-dialog>
     <div class="outline-panel__content">
       <div
-        v-if="currentTab === 'outline'"
+        v-show="currentTab === 'outline'"
         id="outline-tabpanel-outline"
         role="tabpanel"
         aria-labelledby="outline-tab-outline"
         class="outline-panel__pane"
       >
-          <div v-if="editingOutline" class="outline-panel__editor">
-            <div
-              v-if="incomingVersionNotice"
-              class="outline-panel__editor-notice outline-panel__editor-notice--warning"
-              role="status"
-              aria-live="polite"
-            >
-              <span>
+        <div v-if="editingOutline" class="outline-panel__editor">
+          <div
+            v-if="incomingVersionNotice"
+            class="outline-panel__editor-notice outline-panel__editor-notice--warning"
+            role="status"
+            aria-live="polite"
+          >
+            <span>
+              {{
+                t('outline.panel.incomingVersionNotice', {
+                  version: incomingVersionNotice.version_no,
+                })
+              }}
+            </span>
+            <div class="outline-panel__editor-notice-actions">
+              <el-button size="small" text @click="dismissIncomingVersionNotice">
+                {{ t('outline.panel.keepEditingDraft') }}
+              </el-button>
+              <el-button size="small" plain type="warning" @click="discardDraftAndViewIncoming">
                 {{
-                  t('outline.panel.incomingVersionNotice', {
+                  t('outline.panel.switchToIncomingVersion', {
                     version: incomingVersionNotice.version_no,
                   })
                 }}
-              </span>
-              <div class="outline-panel__editor-notice-actions">
-                <el-button size="small" text @click="dismissIncomingVersionNotice">
-                  {{ t('outline.panel.keepEditingDraft') }}
-                </el-button>
-                <el-button
-                  size="small"
-                  plain
-                  type="warning"
-                  @click="discardDraftAndViewIncoming"
-                >
-                  {{
-                    t('outline.panel.switchToIncomingVersion', {
-                      version: incomingVersionNotice.version_no,
-                    })
-                  }}
-                </el-button>
-              </div>
-            </div>
-
-            <div
-              v-if="shouldForceNewOutlineVersion(currentVersion)"
-              class="outline-panel__editor-notice outline-panel__editor-notice--info"
-              role="status"
-            >
-              <span>
-                {{
-                  referencedScripts.length > 0
-                    ? t('outline.panel.referencedVersionNotice', {
-                        scripts: formatReferencedScriptTitles(referencedScripts, t),
-                        nextVersion: nextVersionNo,
-                      })
-                    : t('outline.panel.confirmedVersionNotice', {
-                        nextVersion: nextVersionNo,
-                      })
-                }}
-              </span>
-            </div>
-
-            <el-input
-              v-model="outlineDraft"
-              type="textarea"
-              class="outline-panel__editor-input"
-              :rows="16"
-              :placeholder="t('outline.panel.editorPlaceholder')"
-              :aria-label="t('outline.panel.editorAriaLabel')"
-            />
-            <div class="outline-panel__editor-actions">
-              <el-button size="small" :disabled="savingOutline" @click="cancelEditingOutline">
-                {{ t('projects.cancel') }}
               </el-button>
-              <template v-if="forceSaveAsNew">
-                <el-button
-                  size="small"
-                  type="primary"
-                  :loading="savingOutline"
-                  :disabled="!outlineDraft.trim()"
-                  @click="submitOutline(true)"
-                >
-                  {{ t('outline.panel.saveAsNewVersionWithNo', { version: nextVersionNo }) }}
-                </el-button>
-              </template>
-              <template v-else>
-                <el-button
-                  v-if="currentVersion"
-                  size="small"
-                  plain
-                  :loading="savingOutline"
-                  :disabled="!outlineDraft.trim()"
-                  @click="submitOutline(true)"
-                >
-                  {{ t('outline.panel.saveAsNewVersion') }}
-                </el-button>
-                <el-button
-                  size="small"
-                  type="primary"
-                  :loading="savingOutline"
-                  :disabled="!outlineDraft.trim()"
-                  @click="submitOutline(false)"
-                >
-                  {{ t('outline.panel.saveChanges') }}
-                </el-button>
-              </template>
             </div>
           </div>
-          <div v-else class="outline-panel__tab-scroll">
-            <div v-if="!outline" class="outline-panel__empty-wrap">
-              <el-empty :description="t('outline.panel.empty')">
-                <el-button type="primary" plain :icon="EditPen" @click="startEditingOutline">
-                  {{ t('outline.panel.writeManually') }}
-                </el-button>
-              </el-empty>
-            </div>
-            <article
-              v-else
-              class="outline-panel__outline markdown-body prose-measure"
-              v-html="renderedOutline"
-            />
+
+          <div
+            v-if="shouldForceNewOutlineVersion(currentVersion)"
+            class="outline-panel__editor-notice outline-panel__editor-notice--info"
+            role="status"
+          >
+            <span>
+              {{
+                referencedScripts.length > 0
+                  ? t('outline.panel.referencedVersionNotice', {
+                      scripts: formatReferencedScriptTitles(referencedScripts, t),
+                      nextVersion: nextVersionNo,
+                    })
+                  : t('outline.panel.confirmedVersionNotice', {
+                      nextVersion: nextVersionNo,
+                    })
+              }}
+            </span>
           </div>
+
+          <el-input
+            v-model="outlineDraft"
+            type="textarea"
+            class="outline-panel__editor-input"
+            :rows="16"
+            :placeholder="t('outline.panel.editorPlaceholder')"
+            :aria-label="t('outline.panel.editorAriaLabel')"
+          />
+          <div class="outline-panel__editor-actions">
+            <el-button size="small" :disabled="savingOutline" @click="cancelEditingOutline">
+              {{ t('projects.cancel') }}
+            </el-button>
+            <template v-if="forceSaveAsNew">
+              <el-button
+                size="small"
+                type="primary"
+                :loading="savingOutline"
+                :disabled="!outlineDraft.trim()"
+                @click="submitOutline(true)"
+              >
+                {{ t('outline.panel.saveAsNewVersionWithNo', { version: nextVersionNo }) }}
+              </el-button>
+            </template>
+            <template v-else>
+              <el-button
+                v-if="currentVersion"
+                size="small"
+                plain
+                :loading="savingOutline"
+                :disabled="!outlineDraft.trim()"
+                @click="submitOutline(true)"
+              >
+                {{ t('outline.panel.saveAsNewVersion') }}
+              </el-button>
+              <el-button
+                size="small"
+                type="primary"
+                :loading="savingOutline"
+                :disabled="!outlineDraft.trim()"
+                @click="submitOutline(false)"
+              >
+                {{ t('outline.panel.saveChanges') }}
+              </el-button>
+            </template>
+          </div>
+        </div>
+        <div v-else class="outline-panel__tab-scroll">
+          <div v-if="!outline" class="outline-panel__empty-wrap">
+            <el-empty :description="t('outline.panel.empty')">
+              <el-button type="primary" plain :icon="EditPen" @click="startEditingOutline">
+                {{ t('outline.panel.writeManually') }}
+              </el-button>
+            </el-empty>
+          </div>
+          <article
+            v-else
+            class="outline-panel__outline markdown-body prose-measure"
+            v-html="renderedOutline"
+          />
+        </div>
       </div>
 
       <div
-        v-else-if="currentTab === 'characters'"
+        v-if="currentTab === 'characters'"
         id="outline-tabpanel-characters"
         role="tabpanel"
         aria-labelledby="outline-tab-characters"
         class="outline-panel__pane"
       >
+        <div class="outline-panel__char-toolbar">
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :icon="Plus"
+            @click="emit('create-character')"
+          >
+            {{ t('outline.characters.addButton') }}
+          </el-button>
+          <el-checkbox
+            v-if="archivedCharacterCount > 0"
+            v-model="showArchivedCharacters"
+            size="small"
+          >
+            {{ t('outline.characters.showArchived', { count: archivedCharacterCount }) }}
+          </el-checkbox>
+        </div>
 
-          <div class="outline-panel__char-toolbar">
-            <el-button
-              size="small"
-              type="primary"
-              plain
-              :icon="Plus"
-              @click="emit('create-character')"
-            >
-              {{ t('outline.characters.addButton') }}
-            </el-button>
-            <el-checkbox
-              v-if="archivedCharacterCount > 0"
-              v-model="showArchivedCharacters"
-              size="small"
-            >
-              {{ t('outline.characters.showArchived', { count: archivedCharacterCount }) }}
-            </el-checkbox>
-          </div>
-
-          <div class="outline-panel__tab-scroll">
-            <el-empty
-              v-if="visibleCharacters.length === 0"
-              :description="
-                archivedCharacterCount > 0 && !showArchivedCharacters
-                  ? t('outline.characters.onlyArchivedEmpty')
-                  : t('outline.characters.empty')
-              "
-            >
-              <div class="outline-panel__empty-actions">
-                <el-button
-                  v-if="archivedCharacterCount > 0 && !showArchivedCharacters"
-                  size="small"
-                  plain
-                  @click="showArchivedCharacters = true"
-                >
-                  {{ t('outline.characters.showArchived', { count: archivedCharacterCount }) }}
-                </el-button>
-                <el-button
-                  v-if="outline"
-                  size="small"
-                  type="primary"
-                  plain
-                  :icon="MagicStick"
-                  :loading="extracting"
-                  :disabled="extracting || llmConfigMissing"
-                  @click="emit('extract-characters')"
-                >
-                  {{ t('outline.extraction.triggerButton') }}
-                </el-button>
-                <el-button
-                  size="small"
-                  :type="outline ? undefined : 'primary'"
-                  plain
-                  :icon="Plus"
-                  @click="emit('create-character')"
-                >
-                  {{ t('outline.characters.addButton') }}
-                </el-button>
-              </div>
-            </el-empty>
-            <div v-else class="outline-panel__character-grid">
-              <article
-                v-for="character in visibleCharacters"
-                :key="character.id"
-                class="outline-panel__character"
-                :class="{ 'is-archived': character.status === 'archived' }"
+        <div class="outline-panel__tab-scroll">
+          <el-empty
+            v-if="visibleCharacters.length === 0"
+            :description="
+              archivedCharacterCount > 0 && !showArchivedCharacters
+                ? t('outline.characters.onlyArchivedEmpty')
+                : t('outline.characters.empty')
+            "
+          >
+            <div class="outline-panel__empty-actions">
+              <el-button
+                v-if="archivedCharacterCount > 0 && !showArchivedCharacters"
+                size="small"
+                plain
+                @click="showArchivedCharacters = true"
               >
-                <header>
-                  <div class="outline-panel__character-title">
-                    <strong>{{ character.name }}</strong>
-                    <el-tag size="small" effect="plain" type="info">
-                      {{ t(`visualSettings.visualType.${character.visual_type}`) }}
-                    </el-tag>
-                    <el-tag
-                      v-if="character.status === 'archived'"
-                      size="small"
-                      effect="plain"
-                      type="warning"
-                    >
-                      {{ t('outline.characters.archivedBadge') }}
-                    </el-tag>
-                  </div>
-                  <div class="outline-panel__character-actions">
-                    <el-button
-                      size="small"
-                      text
-                      :icon="EditPen"
-                      @click="emit('edit-character', character)"
-                    >
-                      {{ t('outline.characters.editButton') }}
-                    </el-button>
-                    <el-button
-                      size="small"
-                      text
-                      @click="emit('toggle-character-status', character)"
-                    >
-                      {{
-                        character.status === 'archived'
-                          ? t('outline.characters.restoreButton')
-                          : t('outline.characters.archiveButton')
-                      }}
-                    </el-button>
-                    <el-tooltip :content="t('outline.characters.deleteButton')" placement="top">
-                      <el-button
-                        size="small"
-                        text
-                        type="danger"
-                        :icon="Delete"
-                        :aria-label="
-                          t('outline.characters.deleteCharacterAria', { name: character.name })
-                        "
-                        @click="emit('delete-character', character)"
-                      />
-                    </el-tooltip>
-                  </div>
-                </header>
-                <p>
-                  <span>{{ t('outline.characters.role') }}</span>{{ character.role || '-' }}
-                </p>
-                <p>
-                  <span>{{ t('outline.characters.background') }}</span
-                  >{{ character.background || '-' }}
-                </p>
-                <p>
-                  <span>{{ t('outline.characters.appearance') }}</span
-                  >{{ character.appearance || '-' }}
-                </p>
-                <p>
-                  <span>{{ t('outline.characters.defaults') }}</span>
-                  {{
-                    [
-                      character.default_hairstyle,
-                      character.default_clothing,
-                      character.default_accessories,
-                      character.default_color_palette,
-                    ]
-                      .filter(Boolean)
-                      .join(' / ') || '-'
-                  }}
-                </p>
-              </article>
+                {{ t('outline.characters.showArchived', { count: archivedCharacterCount }) }}
+              </el-button>
+              <el-button
+                v-if="outline"
+                size="small"
+                type="primary"
+                plain
+                :icon="MagicStick"
+                :loading="extracting"
+                :disabled="extracting || llmConfigMissing"
+                @click="emit('extract-characters')"
+              >
+                {{ t('outline.extraction.triggerButton') }}
+              </el-button>
+              <el-button
+                size="small"
+                :type="outline ? undefined : 'primary'"
+                plain
+                :icon="Plus"
+                @click="emit('create-character')"
+              >
+                {{ t('outline.characters.addButton') }}
+              </el-button>
             </div>
+          </el-empty>
+          <div v-else class="outline-panel__character-grid">
+            <article
+              v-for="character in visibleCharacters"
+              :key="character.id"
+              class="outline-panel__character"
+              :data-character="character.id"
+              :class="{ 'is-archived': character.status === 'archived' }"
+            >
+              <header>
+                <div class="outline-panel__character-title">
+                  <strong>{{ character.name }}</strong>
+                  <el-tag size="small" effect="plain" type="info">
+                    {{ t(`visualSettings.visualType.${character.visual_type}`) }}
+                  </el-tag>
+                  <el-tag
+                    v-if="character.status === 'archived'"
+                    size="small"
+                    effect="plain"
+                    type="warning"
+                  >
+                    {{ t('outline.characters.archivedBadge') }}
+                  </el-tag>
+                </div>
+                <div class="outline-panel__character-actions">
+                  <el-button
+                    size="small"
+                    text
+                    :icon="EditPen"
+                    @click="emit('edit-character', character)"
+                  >
+                    {{ t('outline.characters.editButton') }}
+                  </el-button>
+                  <el-button size="small" text @click="emit('toggle-character-status', character)">
+                    {{
+                      character.status === 'archived'
+                        ? t('outline.characters.restoreButton')
+                        : t('outline.characters.archiveButton')
+                    }}
+                  </el-button>
+                  <el-tooltip :content="t('outline.characters.deleteButton')" placement="top">
+                    <el-button
+                      size="small"
+                      text
+                      type="danger"
+                      :icon="Delete"
+                      :aria-label="
+                        t('outline.characters.deleteCharacterAria', { name: character.name })
+                      "
+                      @click="emit('delete-character', character)"
+                    />
+                  </el-tooltip>
+                </div>
+              </header>
+              <p>
+                <span>{{ t('outline.characters.role') }}</span
+                >{{ character.role || '—' }}
+              </p>
+              <p>
+                <span>{{ t('outline.characters.background') }}</span
+                >{{ character.background || '—' }}
+              </p>
+              <p>
+                <span>{{ t('outline.characters.appearance') }}</span
+                >{{ character.appearance || '—' }}
+              </p>
+              <div v-if="filledAppearanceFields(character).length > 0" class="editor-fields">
+                <p v-for="f in filledAppearanceFields(character)" :key="f">
+                  <span>{{ t('workbench.' + f) }}</span
+                  >{{ character[f] }}
+                </p>
+              </div>
+            </article>
           </div>
+        </div>
       </div>
 
       <div
-        v-else
+        v-else-if="currentTab === 'versions'"
         id="outline-tabpanel-versions"
         role="tabpanel"
         aria-labelledby="outline-tab-versions"
         class="outline-panel__pane"
       >
-          <div class="outline-panel__tab-scroll">
-            <el-empty
-              v-if="versions.length === 0"
-              :description="t('outline.panel.emptyVersions')"
-            />
-            <div v-else class="outline-panel__versions">
-              <div
-                v-for="item in versions"
-                :key="item.version_id"
-                class="outline-panel__version-card"
-              >
-                <div class="outline-panel__version">
-                  <span class="outline-panel__version-no tabular">v{{ item.version_no }}</span>
-                  <div class="outline-panel__version-tags">
-                    <el-tag
-                      :type="item.status === 'active' ? 'success' : 'info'"
-                      effect="plain"
-                      size="small"
-                    >
-                      {{ t(`outline.versionStatus.${item.status}`) }}
-                    </el-tag>
-                    <el-tag v-if="item.confirmed_at" type="success" effect="plain" size="small">
-                      {{ t('outline.panel.confirmed') }}
-                    </el-tag>
-                    <el-tag effect="plain" size="small" type="info">
-                      {{ t(`outline.sources.${item.source === 'manual' ? 'manual' : 'ai'}`) }}
-                    </el-tag>
-                    <el-tag
-                      v-if="(item.referenced_scripts?.length ?? 0) > 0"
-                      effect="plain"
-                      size="small"
-                      type="warning"
-                      class="tabular"
-                    >
+        <div class="outline-panel__tab-scroll">
+          <el-empty v-if="versions.length === 0" :description="t('outline.panel.emptyVersions')" />
+          <div v-else class="outline-panel__versions">
+            <div
+              v-for="item in versions"
+              :key="item.version_id"
+              class="outline-panel__version-card"
+            >
+              <div class="outline-panel__version">
+                <span class="outline-panel__version-no tabular">v{{ item.version_no }}</span>
+                <div class="outline-panel__version-tags">
+                  <el-tag
+                    :type="item.status === 'active' ? 'success' : 'info'"
+                    effect="plain"
+                    size="small"
+                  >
+                    {{ t(`outline.versionStatus.${item.status}`) }}
+                  </el-tag>
+                  <el-tag v-if="item.confirmed_at" type="success" effect="plain" size="small">
+                    {{ t('outline.panel.confirmed') }}
+                  </el-tag>
+                  <el-tag effect="plain" size="small" type="info">
+                    {{ t(`outline.sources.${item.source === 'manual' ? 'manual' : 'ai'}`) }}
+                  </el-tag>
+                  <el-tag
+                    v-if="(item.referenced_scripts?.length ?? 0) > 0"
+                    effect="plain"
+                    size="small"
+                    type="warning"
+                    class="tabular"
+                  >
+                    {{
+                      t('outline.panel.referencedCount', {
+                        count: item.referenced_scripts?.length ?? 0,
+                      })
+                    }}
+                  </el-tag>
+                </div>
+                <small class="tabular">
+                  <el-icon class="outline-panel__version-icon" aria-hidden="true">
+                    <Clock />
+                  </el-icon>
+                  <span>{{ formatDate(item.created_at) }}</span>
+                </small>
+                <div class="outline-panel__version-actions">
+                  <el-button
+                    size="small"
+                    v-if="item.version_id !== currentVersion?.version_id"
+                    @click="compareWith(item)"
+                    >{{ t('workbench.compareDraft') }}</el-button
+                  >
+                  <el-button
+                    size="small"
+                    text
+                    :aria-expanded="isVersionExpanded(item.version_id)"
+                    :aria-controls="`outline-version-preview-${item.version_id}`"
+                    @click="toggleVersionPreview(item.version_id)"
+                  >
+                    <span>
                       {{
-                        t('outline.panel.referencedCount', {
-                          count: item.referenced_scripts?.length ?? 0,
-                        })
+                        isVersionExpanded(item.version_id)
+                          ? t('outline.panel.collapsePreview')
+                          : t('outline.panel.previewVersion')
                       }}
-                    </el-tag>
-                  </div>
-                  <small class="tabular">
-                    <el-icon class="outline-panel__version-icon" aria-hidden="true">
-                      <Clock />
+                    </span>
+                    <el-icon class="outline-panel__version-toggle-icon" aria-hidden="true">
+                      <ArrowUp v-if="isVersionExpanded(item.version_id)" />
+                      <ArrowDown v-else />
                     </el-icon>
-                    <span>{{ formatDate(item.created_at) }}</span>
-                  </small>
-                  <div class="outline-panel__version-actions">
-                    <el-button
-                      size="small"
-                      text
-                      :aria-expanded="isVersionExpanded(item.version_id)"
-                      :aria-controls="`outline-version-preview-${item.version_id}`"
-                      @click="toggleVersionPreview(item.version_id)"
-                    >
-                      <span>
-                        {{
-                          isVersionExpanded(item.version_id)
-                            ? t('outline.panel.collapsePreview')
-                            : t('outline.panel.previewVersion')
-                        }}
-                      </span>
-                      <el-icon class="outline-panel__version-toggle-icon" aria-hidden="true">
-                        <ArrowUp v-if="isVersionExpanded(item.version_id)" />
-                        <ArrowDown v-else />
-                      </el-icon>
-                    </el-button>
-                    <el-button
-                      v-if="item.status !== 'active'"
-                      size="small"
-                      plain
-                      :icon="RefreshRight"
-                      :loading="activatingVersionId === item.version_id"
-                      @click="handleActivateVersion(item.version_id)"
-                    >
-                      {{ t('outline.panel.restoreVersion') }}
-                    </el-button>
-                  </div>
+                  </el-button>
+                  <el-button
+                    v-if="item.status !== 'active'"
+                    size="small"
+                    plain
+                    :icon="RefreshRight"
+                    :loading="activatingVersionId === item.version_id"
+                    @click="handleActivateVersion(item.version_id)"
+                  >
+                    {{ t('outline.panel.restoreVersion') }}
+                  </el-button>
                 </div>
-                <div
-                  v-if="isVersionExpanded(item.version_id)"
-                  :id="`outline-version-preview-${item.version_id}`"
-                  class="outline-panel__version-preview"
-                >
-                  <article
-                    class="outline-panel__outline markdown-body prose-measure"
-                    v-html="renderMarkdown(item.outline)"
-                  />
-                </div>
+              </div>
+              <div
+                v-if="isVersionExpanded(item.version_id)"
+                :id="`outline-version-preview-${item.version_id}`"
+                class="outline-panel__version-preview"
+              >
+                <article
+                  class="outline-panel__outline markdown-body prose-measure"
+                  v-html="renderMarkdown(item.outline)"
+                />
               </div>
             </div>
           </div>
+        </div>
       </div>
     </div>
   </section>
@@ -788,7 +862,9 @@ defineExpose({
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
 }
 
 .outline-panel__tab-btn:hover {
@@ -967,34 +1043,41 @@ defineExpose({
   margin-left: 0;
 }
 
+.outline-panel__diff-select {
+  width: 176px;
+}
+
 .outline-panel__outline {
-  margin: 0;
-  max-width: 76ch;
+  margin: 0 auto;
+  max-width: 68ch;
   color: var(--c-ink-primary);
-  font-size: 14px;
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.85;
   overflow-wrap: anywhere;
 }
 
 .markdown-body :deep(h2),
 .markdown-body :deep(h3),
 .markdown-body :deep(h4) {
-  margin: 0 0 10px;
+  margin: 0 0 12px;
   color: var(--c-ink-primary);
   font-weight: 600;
   line-height: 1.35;
 }
 
 .markdown-body :deep(h2) {
-  font-size: 17px;
+  margin-top: 4px;
+  font-size: 20px;
 }
 
 .markdown-body :deep(h3) {
-  margin-top: 16px;
-  font-size: 15px;
+  margin-top: 22px;
+  font-size: 16px;
 }
 
 .markdown-body :deep(h4) {
-  margin-top: 14px;
+  margin-top: 16px;
   font-size: 14px;
 }
 
@@ -1044,14 +1127,21 @@ defineExpose({
 }
 
 .outline-panel__character {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   min-width: 0;
   gap: 8px;
-  padding: 12px;
+  padding: 14px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-md);
   background: var(--c-surface);
+}
+
+@container (max-width: 390px) {
+  .outline-panel__character :deep(.editor-fields) {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* 归档卡片改用浅底+虚线边框区分，禁止降低 opacity 损害文字对比度。 */

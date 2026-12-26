@@ -135,7 +135,8 @@ const openActivity = async (activity: WorkspaceActivity) => {
   }
   drawerVisible.value = false
   if (!hasExactActivityLocation(activity)) {
-    ElMessage.info(t('activityCenter.legacyLocation'))
+    ElMessage.info(t('activityCenter.unknownLocation'))
+    return
   }
   await router.push(activityRoute(activity))
 }
@@ -210,17 +211,20 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
 
         <div class="job-drawer__toolbar-actions">
           <el-button
-            link
+            size="small"
+            plain
             :icon="Refresh"
             :loading="activityCenter.refreshing"
             @click="activityCenter.refreshActivities"
           >
             {{ t('activityCenter.refresh') }}
           </el-button>
+          <span v-if="hasCompleted" class="job-drawer__toolbar-sep" aria-hidden="true" />
           <el-button
             v-if="hasCompleted"
-            link
-            type="danger"
+            size="small"
+            text
+            class="job-drawer__clear-btn"
             :icon="Delete"
             @click="handleClearFinished"
           >
@@ -370,6 +374,21 @@ const shouldShowProgress = (activity: WorkspaceActivity) =>
 
 .job-drawer__toolbar-actions :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+.job-drawer__toolbar-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--c-border);
+}
+
+.job-drawer__clear-btn {
+  color: var(--c-ink-muted);
+}
+
+.job-drawer__clear-btn:hover {
+  color: var(--c-job-failed-fg);
 }
 
 .scope-filter {

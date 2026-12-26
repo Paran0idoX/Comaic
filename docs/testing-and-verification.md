@@ -77,11 +77,11 @@ python -B frontend/tests/mock_workspace_api.py --port 8000
 
 ## 5. 离线 E2E 回归脚本
 
-完整参数、环境变量（`COMAIC_TEST_PYTHON`、`PLAYWRIGHT_MODULE_PATH`、`COMAIC_BROWSER_EXECUTABLE`、`COMAIC_TEST_FRONTEND_BUILD`）与端口占用说明见 [`frontend/tests/e2e/README.md`](../frontend/tests/e2e/README.md)。各脚本均离线运行，不消费真实付费服务：
+简化流程及布局脚本可通过 `COMAIC_TEST_FRONTEND_BUILD` 指向本轮构建目录，防止误用旧构建。完整参数、环境变量（`COMAIC_TEST_PYTHON`、`PLAYWRIGHT_MODULE_PATH`、`COMAIC_BROWSER_EXECUTABLE`、`COMAIC_TEST_FRONTEND_BUILD`）与端口占用说明见 [`frontend/tests/e2e/README.md`](../frontend/tests/e2e/README.md)。各脚本均离线运行，不消费真实付费服务：
 
 | 脚本 (`frontend/tests/e2e/`) | 覆盖范围 |
 | --- | --- |
-| `simplicity.cjs` | 生图准备、禁止未准备/过期出图、按需单轨 Prompt 编译、保存并应用/仅存草稿、冻结快照续跑、工具校验、旁路评测与人工采用 |
+| `simplicity.cjs` | 明确选页与提交前核对、单页试画和全书补缺、生图准备、禁止未准备/过期出图、按需单轨 Prompt 编译、保存并应用/仅存草稿、冻结快照续跑、工具校验、旁路评测与人工采用 |
 | `jev.cjs` | Jev 设置、可配置脚本审查规则、只读试审（概率/用量/证据路径/依据不足）、批量混合复审、角色卡片与提示词语言切换 |
 | `workspace-layout.cjs` | 全工作台及主要弹窗在 1440/1280/390 宽度的溢出、滚动与英文界面布局 |
 | `reference-quick-picker.cjs` | 参考图快速选图、多造型批量生成、同用途互斥退回草稿、键盘操作与手机短视口 |
@@ -99,3 +99,7 @@ python -B frontend/tests/mock_workspace_api.py --port 8000
 - `python -m backend.tests.run_script_supervision_optimization`
 
 执行上述实测时，所有输出报告必须写入 `.codex-artifacts/`，且报告中不得写入真实用户故事或密钥。
+
+### 绘制版本专项
+
+`pytest backend/tests/test_drawing_versions.py --basetemp=.codex-artifacts/drawing-tests` 使用全新测试库、合成场景、两版独立候选和完整 API 依赖，验证版本隔离、跨版复用、改写、清空、重排、选图冲突、任务定位、旧请求拒绝及大纲决定冻结。编译建议与过期稿冲突另见 `test_image_spec_service.py`。

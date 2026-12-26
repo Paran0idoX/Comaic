@@ -94,10 +94,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'update:outputLanguage': [value: AIOutputLanguageOverride]
   'generate-plan': [requirement: string]
-  'save-plan': [
-    payload: SaveScriptPlanPayload,
-    options?: { onDone?: (ok: boolean) => void },
-  ]
+  'save-plan': [payload: SaveScriptPlanPayload, options?: { onDone?: (ok: boolean) => void }]
   'confirm-plan': []
   'unlock-plan': []
   'create-scene': [
@@ -118,11 +115,11 @@ const isConfirmed = computed(() => props.script.plan_status === 'confirmed')
 const isLocked = computed(() => isConfirmed.value || props.planningActive)
 
 let draftKeySeq = 0
-const nextDraftKey = (id: number | null) =>
-  id !== null ? `sec-${id}` : `draft-${++draftKeySeq}`
+const nextDraftKey = (id: number | null) => (id !== null ? `sec-${id}` : `draft-${++draftKeySeq}`)
 
 const draftTotalPages = ref(props.script.total_pages)
 const draftSections = ref<EditableSection[]>([])
+
 const planDirty = ref(false)
 const planRequirement = ref(props.script.user_requirement ?? '')
 const configExpanded = ref(props.sections.length === 0)
@@ -225,14 +222,12 @@ const syncFromProps = () => {
   planRequirement.value = props.script.user_requirement ?? ''
   const nextSections = props.sections.map(mapSectionToDraft)
   draftSections.value = nextSections
-  // 长篇规划（≥4 个分段）默认仅展开首段，其余折叠，降低 100 页场景的瞬间心智负担。
-  if (nextSections.length >= 4) {
-    nextSections.forEach((sec, idx) => {
-      if (collapsedByKey[sec._key] === undefined) {
-        collapsedByKey[sec._key] = idx > 0
-      }
-    })
-  }
+  // 所有分段默认全部收起，避免进入规划页即被大量情节点与角色表单淹没；用户按需点击任意段或“展开全部”。
+  nextSections.forEach((sec) => {
+    if (collapsedByKey[sec._key] === undefined) {
+      collapsedByKey[sec._key] = true
+    }
+  })
   planDirty.value = false
   if (props.sections.length === 0) {
     configExpanded.value = true
@@ -825,18 +820,24 @@ defineExpose({
 </script>
 
 <template>
-  <div class="plan-step">
+  <div class="plan-step" :class="{ 'workspace-confirmed': isConfirmed }">
     <!-- 顶部规划主操作栏：收敛至 <=4 个核心按钮，避免顶部过度拥挤 -->
     <div class="plan-step__toolbar sheet">
       <div class="plan-step__toolbar-left">
         <el-tag
-          :type="isConfirmed ? 'success' : script.plan_status === 'draft' ? 'warning' : 'info'"
+          v-if="!isConfirmed"
+          :type="script.plan_status === 'draft' ? 'warning' : 'info'"
           effect="plain"
         >
           {{ t(`scripts.plan.status.${script.plan_status}`) }}
         </el-tag>
         <span class="plan-step__summary tabular">
-          {{ t('scripts.plan.summaryMeta', { pages: draftTotalPages, sections: draftSections.length }) }}
+          {{
+            t('scripts.plan.summaryMeta', {
+              pages: draftTotalPages,
+              sections: draftSections.length,
+            })
+          }}
         </span>
         <span v-if="planDirty && !isConfirmed" class="plan-step__dirty-pill">
           {{ t('scripts.plan.unsavedHint') }}
@@ -851,12 +852,7 @@ defineExpose({
         >
           {{ t('scripts.plan.configToggle') }}
         </el-button>
-        <el-button
-          v-if="draftSections.length > 1"
-          size="small"
-          text
-          @click="toggleAllSections"
-        >
+        <el-button v-if="draftSections.length > 1" size="small" text @click="toggleAllSections">
           {{ allCollapsed ? t('scripts.plan.expandAll') : t('scripts.plan.collapseAll') }}
         </el-button>
       </div>
@@ -876,13 +872,7 @@ defineExpose({
           >
             {{ t('scripts.plan.regenerateAi') }}
           </el-button>
-          <el-button
-            size="small"
-            plain
-            :icon="Plus"
-            :disabled="isLocked"
-            @click="addSection"
-          >
+          <el-button size="small" plain :icon="Plus" :disabled="isLocked" @click="addSection">
             {{ t('scripts.plan.addSection') }}
           </el-button>
           <el-button
@@ -1027,9 +1017,11 @@ defineExpose({
                 <ArrowDown v-else />
               </el-icon>
             </button>
-            <span class="plan-section__no tabular">S{{ section.section_no }}</span>
+            <span class="plan-section__no tabular">{{
+              t('workbench.section', { n: section.section_no })
+            }}</span>
             <el-input
-              v-if="!collapsedByKey[section._key]"
+              v-if="!isConfirmed && !collapsedByKey[section._key]"
               v-model="section.title"
               size="small"
               class="plan-section__title-input"
@@ -1039,9 +1031,21 @@ defineExpose({
               @input="markDirty"
             />
             <h3 v-else class="plan-section__collapsed-title">
-              {{ section.title || t('scripts.sections.sectionNo', { sectionNo: section.section_no }) }}
+              <button
+                type="button"
+                class="workspace-title-jump"
+                @click="toggleSectionCollapsed(section._key)"
+              >
+                {{
+                  section.title ||
+                  t('scripts.sections.sectionNo', { sectionNo: section.section_no })
+                }}
+              </button>
             </h3>
-            <div v-if="!collapsedByKey[section._key]" class="plan-section__range tabular">
+            <div
+              v-if="!isConfirmed && !collapsedByKey[section._key]"
+              class="plan-section__range tabular"
+            >
               <span>P</span>
               <el-input-number
                 v-model="section.page_start"
@@ -1135,8 +1139,13 @@ defineExpose({
           </div>
         </header>
 
+        <p class="workspace-brief" v-if="collapsedByKey[section._key] && section.description">
+          {{ section.description }}
+        </p>
         <div v-if="!collapsedByKey[section._key]" class="plan-section__body">
-          <el-input
+          <span v-if="isConfirmed" class="workspace-print">{{ section.description || '—' }}</span
+          ><el-input
+            v-else
             v-model="section.description"
             type="textarea"
             :rows="2"
@@ -1154,7 +1163,11 @@ defineExpose({
                 {{ t('scripts.plan.boundScenes') }}
               </label>
             </div>
-            <el-select
+            <span v-if="isConfirmed" class="workspace-print">{{
+              section.scene_ids.map(sceneName).join('、') || '—'
+            }}</span
+            ><el-select
+              v-else
               :id="`section-scenes-${section._key}`"
               v-model="section.scene_ids"
               multiple
@@ -1187,148 +1200,183 @@ defineExpose({
             </el-select>
           </div>
 
-          <!-- 分段出场人物与造型状态 -->
-          <div class="plan-section__block">
-            <div class="plan-section__block-head">
-              <strong class="plan-section__block-label">{{ t('scripts.plan.sectionCharacters') }}</strong>
-              <el-select
-                v-if="!isLocked && (sectionMetaByKey.get(section._key)?.availableCharacters.length ?? 0) > 0"
-                :model-value="null"
-                size="small"
-                :aria-label="t('scripts.plan.addCharacterPlaceholder')"
-                :placeholder="t('scripts.plan.addCharacterPlaceholder')"
-                class="plan-section__add-char-select"
-                @change="(id: number) => addCharacterToSection(section, id)"
-              >
-                <el-option
-                  v-for="char in sectionMetaByKey.get(section._key)?.availableCharacters ?? []"
-                  :key="char.id"
-                  :value="char.id"
-                  :label="char.name"
-                />
-              </el-select>
-            </div>
+          <!-- 分段出场人物与造型状态（草稿态直接展开方便添加角色，已确认态默认收起保持轻盈） -->
+          <component
+            :is="isConfirmed ? 'details' : 'div'"
+            class="workspace-facts workspace-bindings"
+          >
+            <component :is="isConfirmed ? 'summary' : 'div'" class="plan-section__cast-head">
+              {{ t('workbench.cast') }} ·
+              {{
+                section.characters.map((x) => characterName(x.character_id)).join(', ') ||
+                t('workbench.unbound')
+              }}
+            </component>
+            <div class="plan-section__block">
+              <div class="plan-section__block-head">
+                <el-select
+                  v-if="
+                    !isLocked &&
+                    (sectionMetaByKey.get(section._key)?.availableCharacters.length ?? 0) > 0
+                  "
+                  :model-value="null"
+                  size="small"
+                  :aria-label="t('scripts.plan.addCharacterPlaceholder')"
+                  :placeholder="t('scripts.plan.addCharacterPlaceholder')"
+                  class="plan-section__add-char-select"
+                  @change="(id: number) => addCharacterToSection(section, id)"
+                >
+                  <el-option
+                    v-for="char in sectionMetaByKey.get(section._key)?.availableCharacters ?? []"
+                    :key="char.id"
+                    :value="char.id"
+                    :label="char.name"
+                  />
+                </el-select>
+              </div>
 
-            <div v-if="section.characters.length === 0" class="plan-section__muted">
-              {{ t('scripts.plan.noSectionCharacters') }}
-            </div>
-            <div v-else class="plan-char-list">
-              <div
-                v-for="(char, cIdx) in section.characters"
-                :key="`${section._key}-${char.character_id}`"
-                class="plan-char-card"
-              >
-                <div class="plan-char-card__top">
-                  <strong>{{ characterName(char.character_id) }}</strong>
-                  <el-tooltip
-                    v-if="!isLocked"
-                    :content="t('scripts.plan.removeCharacter')"
-                    placement="top"
-                  >
-                    <el-button
-                      size="small"
-                      text
-                      type="danger"
-                      :icon="Delete"
-                      :aria-label="
-                        t('scripts.plan.removeCharacterAria', {
-                          name: characterName(char.character_id),
-                        })
-                      "
-                      @click="removeCharacterFromSection(section, cIdx)"
-                    />
-                  </el-tooltip>
-                </div>
-                <div class="plan-char-card__grid">
-                  <div class="plan-char-field">
-                    <label
-                      class="plan-char-field__label"
-                      :for="`char-${section._key}-${char.character_id}-role`"
+              <div v-if="section.characters.length === 0" class="plan-section__muted">
+                {{ t('scripts.plan.noSectionCharacters') }}
+              </div>
+              <div v-else class="plan-char-list">
+                <div
+                  v-for="(char, cIdx) in section.characters"
+                  :key="`${section._key}-${char.character_id}`"
+                  class="plan-char-card"
+                >
+                  <div class="plan-char-card__top">
+                    <strong>{{ characterName(char.character_id) }}</strong>
+                    <el-tooltip
+                      v-if="!isLocked"
+                      :content="t('scripts.plan.removeCharacter')"
+                      placement="top"
                     >
-                      {{ t('scripts.bindings.attributes.section_role') }}
-                    </label>
-                    <el-input
-                      :id="`char-${section._key}-${char.character_id}-role`"
-                      v-model="char.section_role"
-                      size="small"
-                      :disabled="isLocked"
-                      :placeholder="t('scripts.bindings.attributes.section_role')"
-                      @input="markDirty"
-                    />
+                      <el-button
+                        size="small"
+                        text
+                        type="danger"
+                        :icon="Delete"
+                        :aria-label="
+                          t('scripts.plan.removeCharacterAria', {
+                            name: characterName(char.character_id),
+                          })
+                        "
+                        @click="removeCharacterFromSection(section, cIdx)"
+                      />
+                    </el-tooltip>
                   </div>
-                  <div class="plan-char-field">
-                    <label
-                      class="plan-char-field__label"
-                      :for="`char-${section._key}-${char.character_id}-hair`"
-                    >
-                      {{ t('scripts.bindings.attributes.current_hairstyle') }}
-                    </label>
-                    <el-input
-                      :id="`char-${section._key}-${char.character_id}-hair`"
-                      v-model="char.current_hairstyle"
-                      size="small"
-                      :disabled="isLocked"
-                      :placeholder="t('scripts.bindings.attributes.current_hairstyle')"
-                      @input="markDirty"
-                    />
-                  </div>
-                  <div class="plan-char-field">
-                    <label
-                      class="plan-char-field__label"
-                      :for="`char-${section._key}-${char.character_id}-cloth`"
-                    >
-                      {{ t('scripts.bindings.attributes.current_clothing') }}
-                    </label>
-                    <el-input
-                      :id="`char-${section._key}-${char.character_id}-cloth`"
-                      v-model="char.current_clothing"
-                      size="small"
-                      :disabled="isLocked"
-                      :placeholder="t('scripts.bindings.attributes.current_clothing')"
-                      @input="markDirty"
-                    />
-                  </div>
-                  <div class="plan-char-field">
-                    <label
-                      class="plan-char-field__label"
-                      :for="`char-${section._key}-${char.character_id}-acc`"
-                    >
-                      {{ t('scripts.bindings.attributes.current_accessories') }}
-                    </label>
-                    <el-input
-                      :id="`char-${section._key}-${char.character_id}-acc`"
-                      v-model="char.current_accessories"
-                      size="small"
-                      :disabled="isLocked"
-                      :placeholder="t('scripts.bindings.attributes.current_accessories')"
-                      @input="markDirty"
-                    />
-                  </div>
-                  <div class="plan-char-field plan-char-field--full">
-                    <label
-                      class="plan-char-field__label"
-                      :for="`char-${section._key}-${char.character_id}-temp`"
-                    >
-                      {{ t('scripts.bindings.attributes.temporary_changes') }}
-                    </label>
-                    <el-input
-                      :id="`char-${section._key}-${char.character_id}-temp`"
-                      v-model="char.temporary_changes"
-                      size="small"
-                      :disabled="isLocked"
-                      :placeholder="t('scripts.bindings.attributes.temporary_changes')"
-                      @input="markDirty"
-                    />
+                  <div class="plan-char-card__grid">
+                    <div class="plan-char-field">
+                      <label
+                        class="plan-char-field__label"
+                        :for="`char-${section._key}-${char.character_id}-role`"
+                      >
+                        {{ t('scripts.bindings.attributes.section_role') }}
+                      </label>
+                      <span v-if="isConfirmed" class="workspace-print">{{
+                        char.section_role || '—'
+                      }}</span
+                      ><el-input
+                        v-else
+                        :id="`char-${section._key}-${char.character_id}-role`"
+                        v-model="char.section_role"
+                        size="small"
+                        :disabled="isLocked"
+                        :placeholder="t('scripts.bindings.attributes.section_role')"
+                        @input="markDirty"
+                      />
+                    </div>
+                    <div class="plan-char-field">
+                      <label
+                        class="plan-char-field__label"
+                        :for="`char-${section._key}-${char.character_id}-hair`"
+                      >
+                        {{ t('scripts.bindings.attributes.current_hairstyle') }}
+                      </label>
+                      <span v-if="isConfirmed" class="workspace-print">{{
+                        char.current_hairstyle || '—'
+                      }}</span
+                      ><el-input
+                        v-else
+                        :id="`char-${section._key}-${char.character_id}-hair`"
+                        v-model="char.current_hairstyle"
+                        size="small"
+                        :disabled="isLocked"
+                        :placeholder="t('scripts.bindings.attributes.current_hairstyle')"
+                        @input="markDirty"
+                      />
+                    </div>
+                    <div class="plan-char-field">
+                      <label
+                        class="plan-char-field__label"
+                        :for="`char-${section._key}-${char.character_id}-cloth`"
+                      >
+                        {{ t('scripts.bindings.attributes.current_clothing') }}
+                      </label>
+                      <span v-if="isConfirmed" class="workspace-print">{{
+                        char.current_clothing || '—'
+                      }}</span
+                      ><el-input
+                        v-else
+                        :id="`char-${section._key}-${char.character_id}-cloth`"
+                        v-model="char.current_clothing"
+                        size="small"
+                        :disabled="isLocked"
+                        :placeholder="t('scripts.bindings.attributes.current_clothing')"
+                        @input="markDirty"
+                      />
+                    </div>
+                    <div class="plan-char-field">
+                      <label
+                        class="plan-char-field__label"
+                        :for="`char-${section._key}-${char.character_id}-acc`"
+                      >
+                        {{ t('scripts.bindings.attributes.current_accessories') }}
+                      </label>
+                      <span v-if="isConfirmed" class="workspace-print">{{
+                        char.current_accessories || '—'
+                      }}</span
+                      ><el-input
+                        v-else
+                        :id="`char-${section._key}-${char.character_id}-acc`"
+                        v-model="char.current_accessories"
+                        size="small"
+                        :disabled="isLocked"
+                        :placeholder="t('scripts.bindings.attributes.current_accessories')"
+                        @input="markDirty"
+                      />
+                    </div>
+                    <div class="plan-char-field plan-char-field--full">
+                      <label
+                        class="plan-char-field__label"
+                        :for="`char-${section._key}-${char.character_id}-temp`"
+                      >
+                        {{ t('scripts.bindings.attributes.temporary_changes') }}
+                      </label>
+                      <span v-if="isConfirmed" class="workspace-print">{{
+                        char.temporary_changes || '—'
+                      }}</span
+                      ><el-input
+                        v-else
+                        :id="`char-${section._key}-${char.character_id}-temp`"
+                        v-model="char.temporary_changes"
+                        size="small"
+                        :disabled="isLocked"
+                        :placeholder="t('scripts.bindings.attributes.temporary_changes')"
+                        @input="markDirty"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <!-- 逐页情节点与固定场景规划 -->
+          </component>
           <div class="plan-section__block">
             <div class="plan-section__block-head">
-              <strong class="plan-section__block-label">{{ t('scripts.plan.pagePlansTitle') }}</strong>
+              <strong class="plan-section__block-label">{{
+                t('scripts.plan.pagePlansTitle')
+              }}</strong>
             </div>
             <div class="plan-pages-table">
               <div
@@ -1356,7 +1404,9 @@ defineExpose({
                 <span v-else class="plan-page-row__scene-readonly">
                   {{ sceneName(page.planned_scene_id) }}
                 </span>
-                <el-input
+                <span v-if="isConfirmed" class="workspace-print">{{ page.plan_beat || '—' }}</span
+                ><el-input
+                  v-else
                   v-model="page.plan_beat"
                   size="small"
                   class="plan-page-row__beat"
@@ -1401,11 +1451,7 @@ defineExpose({
         <el-button :disabled="creatingScene" @click="quickSceneVisible = false">
           {{ t('projects.cancel') }}
         </el-button>
-        <el-button
-          type="primary"
-          :loading="creatingScene"
-          @click="submitQuickScene"
-        >
+        <el-button type="primary" :loading="creatingScene" @click="submitQuickScene">
           {{ t('visualSettings.scenes.addButton') }}
         </el-button>
       </template>
@@ -1621,7 +1667,25 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--c-border);
   min-width: 0;
+}
+
+.plan-section :deep(.workspace-bindings) {
+  margin-top: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-surface-subtle);
+}
+
+.plan-section :deep(.workspace-bindings[open]) {
+  padding-bottom: 12px;
+}
+
+.plan-section :deep(.workspace-bindings .plan-section__block) {
+  margin-top: 10px;
 }
 
 .plan-section__block {
@@ -1674,7 +1738,7 @@ defineExpose({
   padding: 10px 12px;
   border: 1px solid var(--c-border);
   border-radius: var(--radius-sm);
-  background: var(--c-surface-subtle);
+  background: var(--c-surface);
   min-width: 0;
 }
 
@@ -1719,10 +1783,20 @@ defineExpose({
   display: grid;
   grid-template-columns: auto 180px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: 8px 12px;
   min-width: 0;
   content-visibility: auto;
   contain-intrinsic-size: auto 44px;
+}
+
+.plan-step.workspace-confirmed .plan-page-row {
+  align-items: baseline;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.plan-step.workspace-confirmed .plan-page-row:last-child {
+  border-bottom: 0;
 }
 
 .plan-page-row__scene-readonly {

@@ -31,7 +31,6 @@ export type AutoOpenSpecDrawerParams = {
   submitting: boolean
   hasValidTask: boolean
   targetUnavailable: boolean
-  legacyLocation: boolean
   dismissedForTask: boolean
   llmConfigMissing?: boolean
 }
@@ -40,7 +39,6 @@ export type AutoOpenSpecDrawerParams = {
 export const shouldAutoOpenSpecConfigDrawer = (params: AutoOpenSpecDrawerParams): boolean =>
   params.hasValidTask &&
   !params.targetUnavailable &&
-  !params.legacyLocation &&
   !params.compilationActive &&
   !params.submitting &&
   !params.dismissedForTask &&

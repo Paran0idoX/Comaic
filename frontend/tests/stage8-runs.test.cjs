@@ -417,6 +417,7 @@ test('OutlineWorkspaceView saves outline synchronously from chat and runs explic
       'vue-router': { useRoute: () => ({ query: { project_id: '1' } }), useRouter: () => ({ replace: async () => {} }) },
       '@/components/outline/CharacterExtractionDiffDrawer.vue': {},
       '@/components/outline/ConversationPanel.vue': {},
+      '@/components/outline/AuthorRecords.vue': {},
       '@/components/outline/OutlinePanel.vue': {},
       '@/components/outline/ProjectCharacterDialog.vue': {},
       '@/components/outline/outlineUi': loader.load('components/outline/outlineUi.ts'),

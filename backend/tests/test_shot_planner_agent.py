@@ -34,6 +34,27 @@ def _prop_plan(*, subject_keys=(), scene_keys=(), positive_prompt="Medium shot o
 
 
 @pytest.mark.asyncio
+async def test_english_hybrid_request_repeats_language_after_chinese_script(monkeypatch) -> None:
+    """自定义预设和中文脚本下，单页请求仍明确两段的目标语言。"""
+    class FakeAgent:
+        async def ainvoke(self, state, config=None):
+            request = state["messages"][0].content
+            assert "目标 prompt_type：`hybrid`" in request
+            assert "本次输出语言：`en`" in request
+            assert "第一段自然语言描述和第二段标签都必须用英文" in request
+            return {"structured_response": _prop_plan()}
+
+    monkeypatch.setattr("backend.agents.shot_planner_agent.create_structured_agent", lambda **_: FakeAgent())
+    planner = ShotPlannerAgent(llm=object(), system_prompt="test", output_language="en")
+    await planner.plan(
+        page={"page_no": 1, "visual_description": "人物站在工作台旁。"},
+        snapshot={"characters": [{"character_key": "alice"}]},
+        available_controls=[],
+        prompt_type=ImagePromptType.HYBRID,
+    )
+
+
+@pytest.mark.asyncio
 async def test_unavailable_controls_are_dropped_with_warning(monkeypatch) -> None:
     response = ShotPlanResponse.model_validate(
         {

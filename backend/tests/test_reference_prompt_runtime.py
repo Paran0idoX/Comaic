@@ -85,6 +85,8 @@ def test_preview_route_uses_isolated_short_sessions_and_caches_profiles(catalog_
         return session
 
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(references_api.router)
     app.dependency_overrides[get_session_factory] = lambda: session_factory
 
@@ -126,6 +128,8 @@ def test_batch_preview_api_validates_synchronously_returns_202_and_rejects_activ
             yield session
 
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(references_api.router)
     app.dependency_overrides[get_session] = _override_session
     app.dependency_overrides[get_job_runtime] = lambda: StubRuntime()

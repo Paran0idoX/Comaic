@@ -19,6 +19,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.tests.job_test_helpers import review_preview
 from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.agents.outline_update_agent import OutlineUpdateAgent
@@ -67,6 +68,7 @@ from backend.repositories.image_spec_repository import ImageSpecRepository
 from backend.repositories.reference_generation_repository import ReferenceGenerationRepository
 from backend.services.image_spec_compilers import compiler_for_prompt_type
 from backend.services.image_spec_service import ImageSpecService
+from backend.services.references.profiles import compute_source_hash
 from backend.services.outline_service import OutlineService
 from backend.services.reference_prompt_service import apply_reference_prompt
 from backend.services.references.generation_service import ReferenceGenerationService
@@ -325,6 +327,43 @@ def test_all_eight_agents_append_output_language_protocol_even_with_custom_promp
     assert planner.prompt.startswith("CUSTOM_OVERRIDE::shot_planner")
     assert expected_marker in planner.prompt
 
+    # 即使覆盖系统提示词，两个生成入口也必须保留标签行的英文名要求。
+    for prompt in (ref_agent.prompt, planner.prompt):
+        assert "`tag`" in prompt and "`hybrid`" in prompt
+        if language == ResolvedOutputLanguage.CHINESE:
+            assert "已有动漫角色" in prompt and "英文名作为独立标签" in prompt
+            assert "第二段标签行" in prompt and "原创或身份不明" in prompt
+        else:
+            assert "existing anime or manga character" in prompt
+            assert "English name as a standalone tag" in prompt
+            assert "second paragraph's tag line" in prompt and "original or ambiguous" in prompt
+
+
+@pytest.mark.parametrize("prompt_type", list(ImagePromptType))
+def test_tag_protocol_cache_invalidation(monkeypatch, prompt_type: ImagePromptType) -> None:
+    """只让含标签格式的旧参考词和镜头计划失效。"""
+    from unittest.mock import Mock
+
+    service = ImageSpecService(Mock())
+
+    def hashes():
+        return (
+            compute_source_hash({}, prompt_type=prompt_type, output_language="zh"),
+            service._shot_plan_source_hash(
+                plan={}, prompt_type=prompt_type, planner_preset=None,
+                planner_model=None, global_system_prompt_hash="fixed",
+            ),
+        )
+
+    before = hashes()
+    for module in ("references.profiles", "image_spec_service"):
+        monkeypatch.setattr(
+            f"backend.services.{module}.build_output_language_protocol",
+            lambda language, scope: "updated",
+        )
+    for old, new in zip(before, hashes()):
+        assert (old != new) == (prompt_type != ImagePromptType.NATURAL_LANGUAGE)
+
 
 @pytest.mark.asyncio
 async def test_script_supervisor_respects_output_language_for_fallback_summaries_and_separators() -> None:
@@ -493,8 +532,9 @@ def test_job_params_freeze_output_language_and_writing_inherits_previous_languag
         session.commit()
 
         _, review_job = writing_service.submit_review_job(
+            expected_pages=review_preview(writing_service, script.id, [1]),
             script_id=script.id,
-            page_nos=[1],
+
             ui_locale="zh",
         )
         assert review_job.params["output_language"] == "en"

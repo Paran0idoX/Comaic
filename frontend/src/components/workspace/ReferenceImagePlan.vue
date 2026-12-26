@@ -8,6 +8,7 @@ import {
   type ReferencePlanData,
   type ReferencePlanItem,
 } from '@/components/workspace/referencePlan'
+import { thumbnailUrl } from '@/utils/imageUrl'
 
 const props = defineProps<{ plan: unknown; actual?: boolean }>()
 const { t, te } = useI18n()
@@ -65,9 +66,10 @@ const imageAlt = (item: ReferencePlanItem, orderNumber: number) =>
         <article v-for="entry in keyedItems" :key="entry.key" class="reference-item">
           <el-image
             v-if="source(entry.item)"
-            :src="source(entry.item)"
+            :src="thumbnailUrl(source(entry.item), 480)"
             :alt="imageAlt(entry.item, entry.orderNumber)"
             :preview-src-list="[source(entry.item)]"
+            lazy
             preview-teleported
             fit="contain"
           >

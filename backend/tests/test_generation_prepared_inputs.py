@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete, select
 
+from backend.tests.job_test_helpers import preview_generation
 from backend.api.schemas.image_generation import GenerateImagesRequest
 from backend.i18n.errors import AppError, app_error_from_exception
 from backend.models.comic import GenerationRun, GenerationTask, ImageSpec, ImagePromptPreset
@@ -35,9 +36,9 @@ async def test_missing_or_stale_prompts_fail_before_upload_without_model_calls(t
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
     with pytest.raises(ValueError) as exc:
         if single_page:
-            service.submit_generate_for_page(page_id=pages[1].id, tool_preset_id=preset.id)
+            service.submit_generate_for_page(**preview_generation(service, preset.id, page_id=pages[1].id), page_id=pages[1].id, tool_preset_id=preset.id)
         else:
-            service.submit_generate_for_script(script_id=script.id, tool_preset_id=preset.id)
+            service.submit_generate_for_script(**preview_generation(service, preset.id, script_id=script.id), script_id=script.id, tool_preset_id=preset.id)
     assert app_error_from_exception(exc.value).code == ("image_spec.not_found" if missing else "image_spec.stale")
     assert client.queued == client.uploads == []
     assert session.scalars(select(ImageSpec.id)).all() == before
@@ -52,8 +53,9 @@ async def test_prepared_subset_generates_without_modifying_any_prompt(tmp_path, 
     before = {spec.id: deepcopy(spec.spec) for spec in session.scalars(select(ImageSpec))}
     monkeypatch.setattr(BatchShotPlanner, "plan", deny_planning)
     _batch, job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=script.id, page_ids=[pages[1].id]),
         script_id=script.id, tool_preset_id=preset.id,
-        page_ids=[pages[1].id],
+
     )
     final_job, events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
     assert final_job.status == JobStatus.SUCCEEDED
@@ -101,9 +103,10 @@ async def test_manual_spec_exposes_manual_spec_source_and_generates_cleanly(tmp_
     assert manual_resp.spec_source == ImageSpecSource.MANUAL
     assert manual_resp.spec_stale is False
     _batch, job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=script.id, page_ids=[pages[0].id]),
         script_id=script.id,
         tool_preset_id=preset.id,
-        page_ids=[pages[0].id],
+
     )
     final_job, _ = await run_submitted_job(session, job.id, make_image_generation_handler(client))
     assert final_job.status == JobStatus.SUCCEEDED
@@ -130,7 +133,7 @@ async def test_comic_generation_unified_negative_prompt_override_and_clear_witho
     original_nl = neg_preset.natural_language_content
 
     # 1) 未传 negative_prompt：自动注入全局默认负向预设（匹配工具 natural_language）
-    b1, j1 = service.submit_generate_for_page(page_id=pages[0].id, tool_preset_id=preset.id)
+    b1, j1 = service.submit_generate_for_page(**preview_generation(service, preset.id, page_id=pages[0].id), page_id=pages[0].id, tool_preset_id=preset.id)
     fj1, _ = await run_submitted_job(session, j1.id, make_image_generation_handler(client))
     assert fj1.status == JobStatus.SUCCEEDED
     assert client.queued[-1]["6"]["inputs"]["text"] == original_nl
@@ -138,6 +141,7 @@ async def test_comic_generation_unified_negative_prompt_override_and_clear_witho
 
     # 2) 本次显式覆盖负向词：仅影响本次任务，不修改全局预设
     b2, j2 = service.submit_generate_for_page(
+        **preview_generation(service, preset.id, page_id=pages[0].id),
         page_id=pages[0].id,
         tool_preset_id=preset.id,
         negative_prompt="Custom per-run negative override",
@@ -149,8 +153,9 @@ async def test_comic_generation_unified_negative_prompt_override_and_clear_witho
 
     # 3) 本次显式清空负向词（""）：本次传空串，不回退到全局预设
     b3, j3 = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=script.id, page_ids=[pages[0].id]),
         script_id=script.id,
-        page_ids=[pages[0].id],
+
         tool_preset_id=preset.id,
         negative_prompt="",
     )
@@ -170,7 +175,8 @@ async def test_invalid_page_scope_rejected(tmp_path, monkeypatch, page_ids):
     session, script, _, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     with pytest.raises(AppError) as exc:
         service.submit_generate_for_script(
-            script_id=script.id, tool_preset_id=preset.id, page_ids=page_ids,
+            **preview_generation(service, preset.id, script_id=script.id, page_ids=page_ids),
+            script_id=script.id, tool_preset_id=preset.id,
         )
     assert exc.value.code == "image_generation.page_scope_invalid"
     assert client.queued == client.uploads == []
@@ -184,20 +190,20 @@ def test_request_rejects_invalid_page_ids(page_ids):
 
 
 def test_comic_size_request_defaults_and_validation():
-    request = GenerateImagesRequest(tool_preset_id=1)
+    request = GenerateImagesRequest(tool_preset_id=1, page_ids=[1], expected_scope={1: 'preview'})
     assert (request.width, request.height) == (1024, 1536)
-    assert GenerateImagesRequest(tool_preset_id=1, width=768, height=1024).width == 768
+    assert GenerateImagesRequest(tool_preset_id=1, page_ids=[1], expected_scope={1: 'preview'}, width=768, height=1024).width == 768
     # 支持 2K(4MP)、3K(8MP, 如 9:16 2112x3776) 与 4K(16MP, 如 3008x5344 / 4096x4096) 高分辨率模型。
     for valid_w, valid_h in [(1632, 2464), (2112, 3776), (2304, 3456), (3008, 5344), (4096, 4096)]:
-        high_res = GenerateImagesRequest(tool_preset_id=1, width=valid_w, height=valid_h)
+        high_res = GenerateImagesRequest(tool_preset_id=1, page_ids=[1], expected_scope={1: 'preview'}, width=valid_w, height=valid_h)
         assert (high_res.width, high_res.height) == (valid_w, valid_h)
     for invalid in [0, 255, 1025, 6176, True, "1024"]:
         with pytest.raises(ValidationError):
-            GenerateImagesRequest(tool_preset_id=1, width=invalid)
+            GenerateImagesRequest(tool_preset_id=1, page_ids=[1], expected_scope={1: 'preview'}, width=invalid)
         with pytest.raises(ValidationError):
-            GenerateImagesRequest(tool_preset_id=1, height=invalid)
+            GenerateImagesRequest(tool_preset_id=1, page_ids=[1], expected_scope={1: 'preview'}, height=invalid)
     with pytest.raises(ValidationError):
-        GenerateImagesRequest(tool_preset_id=1, width=6144, height=6144)
+        GenerateImagesRequest(tool_preset_id=1, page_ids=[1], expected_scope={1: 'preview'}, width=6144, height=6144)
 
 
 @pytest.mark.asyncio
@@ -216,9 +222,9 @@ async def test_requested_comic_size_is_applied_and_frozen(tmp_path, monkeypatch,
     session.commit()
     kwargs = dict(tool_preset_id=preset.id, width=768, height=1024)
     batch, job = (
-        service.submit_generate_for_page(page_id=pages[1].id, **kwargs)
+        service.submit_generate_for_page(**preview_generation(service, preset.id, page_id=pages[1].id), page_id=pages[1].id, **kwargs)
         if single_page
-        else service.submit_generate_for_script(script_id=script.id, page_ids=[pages[1].id], **kwargs)
+        else service.submit_generate_for_script(**preview_generation(service, preset.id, script_id=script.id, page_ids=[pages[1].id]), script_id=script.id,  **kwargs)
     )
     final_job, _events = await run_submitted_job(session, job.id, make_image_generation_handler(client))
     assert final_job.status == JobStatus.SUCCEEDED
@@ -228,3 +234,26 @@ async def test_requested_comic_size_is_applied_and_frozen(tmp_path, monkeypatch,
     assert frozen["render"] == {"width": 768, "height": 1024}
     assert {spec.id: spec.spec for spec in session.scalars(select(ImageSpec))} == before
     session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["reorder", "wrong_ids", "prompt", "missing_ids"])
+async def test_preview_revision_guard_before_enqueue(tmp_path, monkeypatch, change):
+    session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
+    page = pages[1]
+    preview = page_to_response(page, service.repository, prompt_type=preset.prompt_type)
+    expected = {page.id: preview.scope_revision}
+    if change == "reorder":
+        page.page_no += 10
+    elif change == "wrong_ids":
+        expected = {pages[0].id: preview.scope_revision}
+    elif change == "prompt":
+        session.get(ImageSpec, preview.latest_spec_id).positive_prompt += " changed"
+    session.commit()
+    with pytest.raises(AppError) as exc:
+        service.submit_generate_for_script(
+            script_id=script.id, tool_preset_id=preset.id,
+            page_ids=None if change == "missing_ids" else [page.id], expected_scope=expected,
+        )
+    assert exc.value.status_code == (422 if change == "missing_ids" else 409)
+    assert session.scalar(select(GenerationTask.id)) is None

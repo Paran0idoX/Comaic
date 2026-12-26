@@ -10,6 +10,7 @@ from PIL import Image
 import pytest
 from sqlalchemy import select
 
+from backend.tests.job_test_helpers import preview_generation
 from backend.i18n.errors import AppError
 from backend.models.comic import ComicPage, GenerationRun, GenerationTask, ImageSpec, VisualAsset
 from backend.models.enums import (
@@ -139,7 +140,7 @@ async def test_second_page_preflight_failure_has_zero_uploads_and_submissions(tm
         prop = session.scalar(select(VisualAsset).where(VisualAsset.role == VisualAssetRole.PROP_REFERENCE))
         get_object_store().delete(prop.stored_object.key)
     with pytest.raises((AppError, ValueError)):
-        service.submit_generate_for_script(script_id=script.id, tool_preset_id=preset.id, candidates_per_page=1)
+        service.submit_generate_for_script(**preview_generation(service, preset.id, script_id=script.id), script_id=script.id, tool_preset_id=preset.id, candidates_per_page=1)
     assert client.uploads == client.queued == []
     assert session.scalars(select(GenerationRun)).all() == []
     assert session.scalars(select(GenerationTask).where(GenerationTask.task_kind == GenerationTaskKind.BATCH)).all() == []
@@ -154,6 +155,7 @@ async def test_stale_context_hash_fails_before_any_submission(tmp_path, monkeypa
     session.commit()
     with pytest.raises(ValueError, match="ImageSpec is stale"):
         service.submit_generate_for_script(
+            **preview_generation(service, preset.id, script_id=script.id),
             script_id=script.id,
             tool_preset_id=preset.id,
             candidates_per_page=1,
@@ -178,7 +180,7 @@ async def test_continue_uses_frozen_page_ids_tool_images_prompt_and_seeds(tmp_pa
         return result
 
     monkeypatch.setattr(client, "queue_prompt", queue_then_cancel)
-    batch, job = service.submit_generate_for_script(script_id=script.id, tool_preset_id=preset.id, candidates_per_page=1)
+    batch, job = service.submit_generate_for_script(**preview_generation(service, preset.id, script_id=script.id), script_id=script.id, tool_preset_id=preset.id, candidates_per_page=1)
     batch_id = batch.id
     final_job, _events = await run_submitted_job(
         session,
@@ -270,6 +272,7 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
 
     monkeypatch.setattr(client, "queue_prompt", fail_second_submission_once)
     batch, job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=script.id),
         script_id=script.id, tool_preset_id=preset.id,
         candidates_per_page=1,
     )
@@ -299,8 +302,8 @@ async def test_partial_failure_keeps_batch_retryable_and_only_retries_missing_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_snapshot", [False, True])
-async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypatch, legacy_snapshot):
+@pytest.mark.parametrize("missing_order", [False, True])
+async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypatch, missing_order):
     """两位数页 ID 经规范 JSON 排序后，续跑仍必须按冻结的页序提交。"""
     session, script, pages, preset, client, service = await _setup_batch(tmp_path, monkeypatch)
     template = session.scalar(select(ImageSpec).where(
@@ -342,6 +345,7 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
 
     monkeypatch.setattr(client, "queue_prompt", queue_three_then_cancel)
     batch, job = service.submit_generate_for_script(
+        **preview_generation(service, preset.id, script_id=script.id),
         script_id=script.id, tool_preset_id=preset.id,
         candidates_per_page=1,
     )
@@ -361,11 +365,15 @@ async def test_fifty_page_resume_preserves_numeric_page_order(tmp_path, monkeypa
     batch = session.get(GenerationTask, batch_id)
     snapshot = deepcopy(batch.input_snapshot)
     assert snapshot["page_order"] == [page.id for page in pages]
-    # 模拟 JSONB 等字典键按字符串排序重排，确保续跑始终按 page_order 或 page_no 顺序执行。
+    # 模拟 JSONB 等字典键按字符串排序重排，确保续跑始终按 page_order 顺序执行。
     snapshot["pages"] = dict(sorted(snapshot["pages"].items()))
     assert list(snapshot["pages"]) != [str(page.id) for page in pages]
-    if legacy_snapshot:
+    if missing_order:
         snapshot.pop("page_order")
+        with pytest.raises(AppError, match=".*") as exc:
+            service._ordered_frozen_pages(snapshot)
+        assert exc.value.code == "image_generation.page_scope_invalid"
+        return
     batch.input_snapshot = snapshot
     session.commit()
     before_snapshot = deepcopy(batch.input_snapshot)

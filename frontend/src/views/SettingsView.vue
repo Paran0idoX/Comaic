@@ -139,6 +139,10 @@ const onSettingsPanelAfterEnter = () => {
   }
 }
 
+watch(activeSettingsTab, () => {
+  void nextTick().then(onSettingsPanelAfterEnter)
+})
+
 const syncNarrowViewport = () => {
   if (!narrowViewportMedia) return
   isNarrowViewport.value = narrowViewportMedia.matches
@@ -836,6 +840,10 @@ onBeforeUnmount(() => {
     highlightNegativePresetsTimer = null
   }
 })
+const adviceOpen = ref(false)
+const advice = computed(() =>
+  Array.from({ length: 8 }, (_, i) => [t('workbench.topic' + i), t('workbench.guide' + i)]),
+)
 </script>
 
 <template>
@@ -876,16 +884,32 @@ onBeforeUnmount(() => {
       </div>
     </nav>
 
+    <el-dialog
+      v-model="adviceOpen"
+      :title="t('workbench.guidance')"
+      width="min(820px, calc(100vw - 32px))"
+      top="6vh"
+      class="settings-advice-dialog"
+      append-to-body
+    >
+      <div class="editor-advice">
+        <small>{{ t('workbench.guidanceIntro') }}</small>
+        <section v-for="[k, text] in advice" :key="k">
+          <b>{{ k }}</b>
+          <p>{{ text }}</p>
+        </section>
+      </div>
+    </el-dialog>
+
     <div class="settings-content">
-      <Transition name="settings-panel" mode="out-in" @after-enter="onSettingsPanelAfterEnter">
-        <div
-          v-if="activeSettingsTab === 'api'"
-          id="settings-panel-api"
-          key="api"
-          role="tabpanel"
-          aria-labelledby="settings-tab-api"
-          class="settings-panel-group"
-        >
+      <div
+        v-if="activeSettingsTab === 'api'"
+        id="settings-panel-api"
+        key="api"
+        role="tabpanel"
+        aria-labelledby="settings-tab-api"
+        class="settings-panel-group"
+      >
         <section
           class="sheet api-workspace"
           :class="{ 'api-workspace--single': configs.length === 0 }"
@@ -924,10 +948,18 @@ onBeforeUnmount(() => {
                   </el-tag>
                 </span>
                 <span v-if="config.base_url" class="config-item__url">{{ config.base_url }}</span>
-                <small class="tabular">
-                  {{ providerLabel(config.provider) }} ·
-                  {{ t('settings.llm.modelCount', { count: config.model_names.length }, config.model_names.length) }}
-                  · {{ config.default_model }}
+                <small class="config-item__meta tabular">
+                  <span>
+                    {{ providerLabel(config.provider) }} ·
+                    {{ t('settings.llm.modelCount', { count: config.model_names.length }, config.model_names.length) }}
+                  </span>
+                  <span
+                    v-if="config.default_model"
+                    class="config-item__model"
+                    :title="config.default_model"
+                  >
+                    {{ config.default_model }}
+                  </span>
                 </small>
                 <span class="config-item__tags">
                   <el-tag
@@ -1201,6 +1233,11 @@ onBeforeUnmount(() => {
           aria-labelledby="settings-tab-prompts"
           class="settings-panel-group"
         >
+          <div class="prompts-tab-actions">
+            <el-button size="small" plain @click="adviceOpen = true">
+              {{ t('workbench.guidance') }}
+            </el-button>
+          </div>
           <SystemPromptManager
             ref="systemPromptManagerRef"
             @dirty-change="onSystemPromptsDirtyChange"
@@ -1215,62 +1252,59 @@ onBeforeUnmount(() => {
           aria-labelledby="settings-tab-review-rules"
           class="settings-panel-group"
         >
-        <!-- 合并脚本并发数与 Jev 监督开关至一张单纸面双区面板，消除孤立稀疏大卡与嵌套边框。 -->
-        <section class="sheet scripts-runtime-panel">
-          <div class="scripts-runtime-panel__concurrency">
-            <header class="runtime-pane-header">
-              <h2>{{ t('settings.generation.title') }}</h2>
-            </header>
-            <el-form
-              label-position="top"
-              class="runtime-pane-form"
-              @submit.prevent="saveAppSettings"
-            >
-              <el-form-item for="" :label="t('settings.generation.scriptSectionMaxConcurrency')">
-                <template #label>
-                  <span class="field-with-info">
-                    {{ t('settings.generation.scriptSectionMaxConcurrency') }}
-                    <InfoTip
-                      :content="t('settings.generation.scriptSectionMaxConcurrencyHint')"
-                      :label="t('settings.generation.scriptSectionMaxConcurrency')"
-                    />
-                  </span>
-                </template>
-                <el-input-number
-                  v-model="appSettings.script_section_max_concurrency"
-                  class="tabular"
-                  :min="1"
-                  :max="20"
-                  :aria-label="t('settings.generation.scriptSectionMaxConcurrency')"
-                />
-              </el-form-item>
-            </el-form>
-            <footer class="runtime-pane-footer">
-              <el-button
-                type="primary"
-                :icon="Select"
-                :loading="savingAppSettings"
-                @click="saveAppSettings"
+          <!-- 拆分为两张独立边界的纸面卡片，配合下方审查规则卡片形成清晰的三卡层级。 -->
+          <div class="scripts-runtime-grid">
+            <section class="sheet scripts-runtime-card">
+              <header class="runtime-pane-header">
+                <h2>{{ t('settings.generation.title') }}</h2>
+              </header>
+              <el-form
+                label-position="top"
+                class="runtime-pane-form"
+                @submit.prevent="saveAppSettings"
               >
-                {{ t('settings.actions.saveGeneration') }}
-              </el-button>
-            </footer>
-          </div>
+                <el-form-item for="" :label="t('settings.generation.scriptSectionMaxConcurrency')">
+                  <template #label>
+                    <span class="field-with-info">
+                      {{ t('settings.generation.scriptSectionMaxConcurrency') }}
+                      <InfoTip
+                        :content="t('settings.generation.scriptSectionMaxConcurrencyHint')"
+                        :label="t('settings.generation.scriptSectionMaxConcurrency')"
+                      />
+                    </span>
+                  </template>
+                  <el-input-number
+                    v-model="appSettings.script_section_max_concurrency"
+                    class="tabular"
+                    :min="1"
+                    :max="20"
+                    :aria-label="t('settings.generation.scriptSectionMaxConcurrency')"
+                  />
+                </el-form-item>
+              </el-form>
+              <footer class="runtime-pane-footer">
+                <el-button
+                  type="primary"
+                  :icon="Select"
+                  :loading="savingAppSettings"
+                  @click="saveAppSettings"
+                >
+                  {{ t('settings.actions.saveGeneration') }}
+                </el-button>
+              </footer>
+            </section>
 
-          <div class="scripts-runtime-panel__jev">
             <JevSettingsCard
               ref="jevSupervisionRef"
               mode="supervision"
-              embedded
               @dirty-change="jevSupervisionDirty = $event"
             />
           </div>
-        </section>
 
-        <ScriptReviewRuleManager
-          ref="reviewRuleManagerRef"
-          @dirty-change="reviewRulesDirty = $event"
-        />
+          <ScriptReviewRuleManager
+            ref="reviewRuleManagerRef"
+            @dirty-change="reviewRulesDirty = $event"
+          />
         </div>
 
         <div
@@ -1566,8 +1600,7 @@ onBeforeUnmount(() => {
             </div>
           </footer>
         </section>
-        </div>
-      </Transition>
+      </div>
     </div>
   </section>
 </template>
@@ -1575,7 +1608,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .settings-page {
   display: grid;
-  gap: 16px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -1583,18 +1616,67 @@ onBeforeUnmount(() => {
   position: sticky;
   top: var(--topbar-height);
   z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   min-height: 44px;
+  padding-right: 10px;
   overflow: hidden;
 }
 
 .settings-tabs__list {
   display: flex;
   align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
   gap: 4px;
   min-height: 44px;
   padding: 0 12px;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.workspace-advice {
+  flex-shrink: 0;
+}
+
+.editor-advice {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 68vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
+.editor-advice small {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.editor-advice section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--c-border);
+}
+
+.editor-advice b {
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.editor-advice p {
+  margin: 0;
+  color: var(--c-ink-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
 }
 
 .settings-tabs__list::-webkit-scrollbar {
@@ -1666,18 +1748,23 @@ onBeforeUnmount(() => {
     0 0 0 6px var(--c-accent-ring);
 }
 
-/* 设置页二级页签切换，纯透明度轻淡过渡，零位移、零渐变。 */
-.settings-panel-leave-active {
-  transition: opacity 70ms ease-in;
+/* 设置页二级页签切换，使用非阻塞入场轻淡过渡，规避 Transition mode="out-in" 在重组件切换时的竞态卡滞。 */
+@keyframes settings-panel-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
-.settings-panel-enter-active {
-  transition: opacity 110ms ease-out;
+.settings-panel-group {
+  animation: settings-panel-enter 110ms ease-out;
 }
 
-.settings-panel-enter-from,
-.settings-panel-leave-to {
-  opacity: 0;
+.prompts-tab-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .settings-card {
@@ -1753,7 +1840,7 @@ onBeforeUnmount(() => {
 
 .panel-header {
   flex-wrap: wrap;
-  padding: 18px 24px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--c-border);
 }
 
@@ -1858,6 +1945,24 @@ onBeforeUnmount(() => {
   line-height: 1.45;
 }
 
+.config-item__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.config-item__model {
+  display: block;
+  min-width: 0;
+  color: var(--c-ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .config-item__url {
   font-family: var(--font-mono);
   overflow: hidden;
@@ -1872,7 +1977,7 @@ onBeforeUnmount(() => {
 }
 
 .settings-form {
-  padding: 18px 24px 8px;
+  padding: 14px 20px 6px;
 }
 
 .api-form-grid {
@@ -1928,7 +2033,7 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   margin-top: auto;
-  padding: 12px 24px 18px;
+  padding: 10px 20px 14px;
   border-top: 1px solid var(--c-border);
 }
 
@@ -1978,24 +2083,20 @@ onBeforeUnmount(() => {
   align-items: center;
 }
 
-/* 脚本与监督顶部双区合并面板 */
-.scripts-runtime-panel {
+/* 脚本与监督顶部双独立卡片网格，各卡保留独立边界与底栏保存按钮 */
+.scripts-runtime-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  overflow: hidden;
+  gap: 16px;
+  align-items: stretch;
   min-width: 0;
 }
 
-.scripts-runtime-panel__concurrency {
+.scripts-runtime-card {
   display: flex;
   flex-direction: column;
   min-width: 0;
   padding: 18px 22px;
-  border-right: 1px solid var(--c-border);
-}
-
-.scripts-runtime-panel__jev {
-  min-width: 0;
 }
 
 .runtime-pane-header {
@@ -2105,13 +2206,8 @@ onBeforeUnmount(() => {
     border-bottom: 1px solid var(--c-border);
   }
 
-  .settings-content .scripts-runtime-panel {
+  .settings-content .scripts-runtime-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .settings-content .scripts-runtime-panel__concurrency {
-    border-right: 0;
-    border-bottom: 1px solid var(--c-border);
   }
 
   .settings-content .consistency-threshold-grid {
@@ -2127,12 +2223,31 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 767.98px) {
+  .settings-tabs {
+    flex-wrap: wrap;
+    gap: 0;
+    padding-right: 0;
+  }
+
+  .settings-tabs__list {
+    width: 100%;
+  }
+
+  .workspace-advice {
+    width: 100%;
+    justify-content: flex-end;
+    min-height: 32px;
+    padding: 4px 12px;
+    border-top: 1px solid var(--c-border);
+    border-radius: 0;
+  }
+
   .settings-tabs--can-scroll-right::after {
     content: '';
     position: absolute;
     top: 0;
     right: 0;
-    bottom: 0;
+    height: 44px;
     width: 32px;
     pointer-events: none;
     box-shadow: var(--shadow-scroll-fade-right);
@@ -2146,7 +2261,7 @@ onBeforeUnmount(() => {
     padding-left: 16px;
   }
 
-  .scripts-runtime-panel__concurrency {
+  .scripts-runtime-card {
     padding: 16px;
   }
 

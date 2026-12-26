@@ -8,6 +8,7 @@ from pydantic import ValidationError
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from backend.tests.job_test_helpers import review_preview
 from backend.api.schemas.script import UpdatePageScriptRequest
 from backend.api.serializers.scripts import page_to_response
 from backend.i18n.errors import AppError
@@ -163,7 +164,8 @@ def test_manual_edit_updates_one_page_and_preserves_omitted_bindings(context_ser
         **text_payload(pages[0]),
     )
     assert saved.script_review_status == PageScriptReviewStatus.UNREVIEWED
-    assert saved.selected_image_id is None and not candidates[0].is_selected
+    assert saved.selected_image_id == candidates[0].id and candidates[0].is_selected
+    assert saved.status.value == "script_ready"
     assert pages[1].selected_image_id == candidates[1].id and candidates[1].is_selected
     assert len(saved.images) == 1
     assert [item.id for item in saved.visual_characters] == original_character_ids
@@ -296,9 +298,9 @@ def test_api_forbids_explicit_null_but_accepts_empty_cast():
     }
     for name in ("scene_id", "section_character_ids", "scene_conditions"):
         with pytest.raises(ValidationError):
-            UpdatePageScriptRequest(**payload, **{name: None})
+            UpdatePageScriptRequest(expected_updated_at="2026-01-01T00:00:00Z", **payload, **{name: None})
     assert (
-        UpdatePageScriptRequest(**payload, section_character_ids=[]).section_character_ids
+        UpdatePageScriptRequest(expected_updated_at="2026-01-01T00:00:00Z", **payload, section_character_ids=[]).section_character_ids
         == []
     )
 
@@ -344,7 +346,7 @@ async def test_reviewer_reads_actual_rebinding_and_job_events(
     )
     from backend.tests.job_test_helpers import run_script_review_job
 
-    _script, job = writer.submit_review_job(script_id=script.id, page_nos=[1])
+    _script, job = writer.submit_review_job(expected_pages=review_preview(writer, script.id, [1]), script_id=script.id)
     final_job, events = await run_script_review_job(service.repository.session, job.id)
     assert final_job.status == JobStatus.SUCCEEDED
     updated = [
@@ -481,13 +483,15 @@ def test_http_queries_and_edits_share_names_and_preserve_omitted_fields(
             yield session
 
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(scripts_api.router)
     app.include_router(generation_api.router)
     app.dependency_overrides[get_session] = override_session
     with TestClient(app) as client:
         url = f"/api/scripts/pages/{pages[0].id}"
         result = client.put(
-            url, json={**text_payload(pages[0]), "scene_conditions": NIGHT}
+            url, json={"expected_updated_at": pages[0].updated_at.isoformat(), **text_payload(pages[0]), "scene_conditions": NIGHT}
         )
         assert result.status_code == 200
         page = result.json()
@@ -496,12 +500,14 @@ def test_http_queries_and_edits_share_names_and_preserve_omitted_fields(
         assert page["character_bindings"][0]["name"] == "Alice"
         assert page["scene_name"] == "Old workshop"
 
-        saved = client.put(url, json=text_payload(pages[0]))
+        stale = client.put(url, json={"expected_updated_at": pages[0].updated_at.isoformat(), **text_payload(pages[0])})
+        assert stale.status_code == 409
+        saved = client.put(url, json={"expected_updated_at": page["updated_at"], **text_payload(pages[0])})
         assert saved.status_code == 200 and saved.json()["scene_conditions"] == NIGHT
         assert saved.json()["character_bindings"] == page["character_bindings"]
 
         rejected = client.put(
-            url, json={**text_payload(pages[0]), "scene_id": 999999}
+            url, json={"expected_updated_at": saved.json()["updated_at"], **text_payload(pages[0]), "scene_id": 999999}
         )
         assert (
             rejected.status_code == 422

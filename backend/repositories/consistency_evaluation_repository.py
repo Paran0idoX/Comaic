@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 import time
 from typing import Any
 
@@ -10,19 +11,24 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, selectinload
 
+from backend.i18n.errors import AppError
 from backend.models.comic import (
     ComicImage,
     ComicPage,
     ConsistencyEvaluationConfig,
     ConsistencyEvaluationTask,
     ConsistencyEvaluationTrack,
+    GenerationRun,
+    GenerationTask,
     VisualAsset,
+    VersionPage,
 )
 from backend.models.enums import (
     ApprovalStatus,
     ComicPageStatus,
     ConsistencyEvaluationStatus,
     ConsistencyTrackStatus,
+    GenerationRunStatus,
     VisualAssetRole,
     VisualEntityType,
 )
@@ -358,6 +364,18 @@ class ConsistencyEvaluationRepository:
             self.session.flush()
         return track
 
+    def book_run_batches(self, script_id: int) -> dict[tuple[int, int], int | None]:
+        """整本评测只允许使用本剧本对应页的成功记录，包括独立重画。"""
+        rows = self.session.execute(
+            select(GenerationRun.id, GenerationRun.page_id, GenerationRun.batch_task_id)
+            .join(GenerationTask, GenerationRun.generation_task_id == GenerationTask.id)
+            .where(
+                GenerationTask.script_id == script_id,
+                GenerationRun.status == GenerationRunStatus.SUCCEEDED,
+            )
+        )
+        return {(run_id, page_id): batch_id for run_id, page_id, batch_id in rows}
+
     def adopt_track(self, track_id: int) -> ConsistencyEvaluationTrack:
         track = self.get_track(track_id)
         if track is None:
@@ -368,24 +386,48 @@ class ConsistencyEvaluationRepository:
         }:
             raise ValueError(f"Consistency track has not been evaluated: {track_id}")
         image_ids = dict(track.image_ids or {})
+        snapshot = track.task.manifest["selection_snapshot"]
+        if not image_ids or set(snapshot) != set(image_ids):
+            raise AppError("consistency.result_stale", status_code=409)
         try:
-            for raw_page_id, image_id in image_ids.items():
-                page_id = int(raw_page_id)
-                page = self.session.get(ComicPage, page_id)
-                image = self.session.get(ComicImage, int(image_id))
-                if page is None or image is None or image.page_id != page_id:
-                    raise ValueError(
-                        f"Consistency track image does not belong to page {page_id}: {image_id}"
+            # 服务层核对快照后仍可能有其他窗口换图。逐行条件写，任意冲突整套回滚。
+            for key in sorted(image_ids, key=int):
+                page_id, image_id = int(key), int(image_ids[key])
+                previous = snapshot[key]
+                image = self.session.get(ComicImage, image_id)
+                if image is None or image.page_id != page_id:
+                    raise AppError("consistency.result_stale", status_code=409)
+                result = self.session.execute(
+                    update(ComicPage)
+                    .where(
+                        ComicPage.id == page_id,
+                        ComicPage.script_id == track.task.script_id,
+                        ComicPage.selected_image_id == previous["selected_image_id"],
+                        ComicPage.status == ComicPageStatus(previous["status"]),
+                        ComicPage.selection_revision == previous["selection_revision"],
+                        ComicPage.updated_at == datetime.fromisoformat(previous["updated_at"]),
                     )
-                for candidate in page.images:
-                    candidate.is_selected = candidate.id == image.id
-                page.selected_image_id = image.id
-                page.status = ComicPageStatus.IMAGE_SELECTED
+                    .values(selected_image_id=image_id, status=ComicPageStatus.IMAGE_SELECTED,
+                            selection_revision=ComicPage.selection_revision + 1)
+                    .execution_options(synchronize_session=False)
+                )
+                if result.rowcount != 1:
+                    raise AppError("consistency.result_stale", status_code=409)
+                self.session.execute(update(VersionPage).where(
+                    VersionPage.render_page_id == page_id,
+                ).values(needs_review=False))
+                self.session.execute(
+                    update(ComicImage)
+                    .where(ComicImage.page_id == page_id)
+                    .values(is_selected=ComicImage.id == image_id)
+                    .execution_options(synchronize_session=False)
+                )
             track.adopted_at = utc_now()
             self.session.commit()
         except Exception:
             self.session.rollback()
             raise
+        self.session.expire_all()
         self.session.refresh(track)
         return track
 

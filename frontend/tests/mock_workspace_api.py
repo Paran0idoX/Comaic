@@ -1151,6 +1151,15 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self.send({"detail": {"code": "common.validation_error"}}, 422)
             return self.stream_job_events(int(match[1]), last_seq)
+        if match := re.fullmatch(r"/api/scripts/(\d+)/drawing-versions", path):
+            sid = int(match[1])
+            return self.send([{"id": sid, "script_id": sid, "render_project_id": 1,
+                               "render_script_id": sid, "style_text": None, "name": "A",
+                               "revision": 1, "style_revision": 1}])
+        if re.fullmatch(r"/api/drawing-versions/\d+/pages", path):
+            return self.send([])
+        if re.fullmatch(r"/api/scripts/(\d+)/drawing-impact", path):
+            return self.send([])
         if path == "/api/projects":
             return self.send({"items": [serialize_project(p) for p in PROJECTS]})
         if match := re.fullmatch(r"/api/outline/projects/(\d+)/versions", path):
@@ -1205,7 +1214,7 @@ class Handler(BaseHTTPRequestHandler):
                 "scenes": [dict(SCRIPT_SECTION_SCENE)] if sid == 101 else [],
             }
             return self.send({"items": data[match[2]]})
-        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/(scenes|props|outfits|assets)", path):
+        if match := re.fullmatch(r"/api/(?:visual-settings|story-settings)/projects/(\d+)/(scenes|props|outfits|assets)", path):
             pid = int(match[1])
             bucket = {
                 "scenes": [s for s in PROJECT_SCENES if s["project_id"] == pid],
@@ -1449,7 +1458,7 @@ class Handler(BaseHTTPRequestHandler):
                 script["last_output_language"] = data["output_language"]
             job = create_mock_job(kind=kind, lane="llm", project_id=script["project_id"], target_type="comic_script", target_id=sid, status="succeeded")
             return self.send({"job": dict(job), "script": serialize_script(script), "skipped_manual_page_nos": []}, 202)
-        if match := re.fullmatch(r"/api/visual-settings/projects/(\d+)/scenes", path):
+        if match := re.fullmatch(r"/api/(?:visual-settings|story-settings)/projects/(\d+)/scenes", path):
             scene = dict(id=100 + len(PROJECT_SCENES), project_id=int(match[1]), scene_key=data.get("scene_key") or f"scene-{len(PROJECT_SCENES)}", name=data["name"], location_type=data.get("location_type", ""), environment_details=data.get("environment_details", ""), color_palette=data.get("color_palette", ""), landmarks=data.get("landmarks", []), spatial_relations=data.get("spatial_relations", {}), camera_presets=data.get("camera_presets", []), source="manual", status=data.get("status", "approved"), approved_at=NOW, **STAMP)
             PROJECT_SCENES.append(scene)
             return self.send(scene)

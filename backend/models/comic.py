@@ -29,6 +29,7 @@ from backend.models.enums import (
     CharacterVisualType,
     ComicPageStatus,
     CompilationStatus,
+    DecisionState,
     ConsistencyEvaluationStatus,
     ConsistencyTrackStatus,
     EntityLifecycleStatus,
@@ -343,6 +344,7 @@ class OutlineVersion(TimestampMixin, Base):
     __tablename__ = "outline_version"
     __table_args__ = (
         UniqueConstraint("project_id", "version_no", name="uq_outline_version_project_no"),
+        UniqueConstraint("session_id", "request_id", name="uq_outline_session_request"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -355,6 +357,9 @@ class OutlineVersion(TimestampMixin, Base):
         nullable=True,
         index=True,
     )
+    request_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    target_pages: Mapped[Optional[int]] = mapped_column(Integer)
+    author_decisions: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, default=list, server_default="[]")
     version_no: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
     source: Mapped[EntitySource] = enum_column(
@@ -1113,6 +1118,7 @@ class ComicPage(TimestampMixin, Base):
     )
     script_review_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+    selection_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # selected_image_id 指向用户最终选择的候选图；use_alter 打破与 comic_image 的循环外键依赖。
     selected_image_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey(
@@ -1180,6 +1186,7 @@ class ImageSpecCompilation(TimestampMixin, Base):
     total_specs: Mapped[int] = mapped_column(Integer, default=0)
     completed_specs: Mapped[int] = mapped_column(Integer, default=0)
     failed_pages: Mapped[list[Any]] = mapped_column(JSONType, default=list)
+    page_results: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, server_default="{}")
     error_code: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
@@ -1536,3 +1543,61 @@ class ConsistencyEvaluationTrack(TimestampMixin, Base):
     )
 
     task: Mapped["ConsistencyEvaluationTask"] = relationship(back_populates="tracks")
+
+
+class DrawingVersion(TimestampMixin, Base):
+    """一份共享剧本的绘制版本。每版有独立的视觉实体和只读的逐页绘制输入。"""
+
+    __tablename__ = "drawing_version"
+    __table_args__ = (
+        UniqueConstraint("script_id", "name", name="uq_drawing_version_name"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    script_id: Mapped[int] = mapped_column(ForeignKey("comic_script.id", ondelete="CASCADE"), index=True)
+    render_project_id: Mapped[int] = mapped_column(ForeignKey("comic_project.id", ondelete="CASCADE"), unique=True)
+    render_script_id: Mapped[int] = mapped_column(ForeignKey("comic_script.id", ondelete="CASCADE"), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+    style_text: Mapped[Optional[str]] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    style_revision: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class VersionPage(TimestampMixin, Base):
+    """不依赖页码的版本页。选图与脚本变更复核状态独立于后台任务。"""
+
+    __tablename__ = "version_page"
+    __table_args__ = (
+        UniqueConstraint("version_id", "page_id", name="uq_version_page_source"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    version_id: Mapped[int] = mapped_column(ForeignKey("drawing_version.id", ondelete="CASCADE"), index=True)
+    page_id: Mapped[int] = mapped_column(ForeignKey("comic_page.id", ondelete="CASCADE"), index=True)
+    render_page_id: Mapped[int] = mapped_column(ForeignKey("comic_page.id", ondelete="CASCADE"), unique=True)
+    source_hash: Mapped[str] = mapped_column(String(64))
+    source_revision: Mapped[int] = mapped_column(Integer, default=1)
+    needs_review: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class VersionSection(Base):
+    """分段交接按段身份跟随重排，保留版本内衣着绑定。"""
+
+    __tablename__ = "version_section"
+    __table_args__ = (
+        UniqueConstraint("version_id", "section_id", name="uq_version_section_source"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    version_id: Mapped[int] = mapped_column(ForeignKey("drawing_version.id", ondelete="CASCADE"), index=True)
+    section_id: Mapped[int] = mapped_column(ForeignKey("script_section.id", ondelete="CASCADE"))
+    render_section_id: Mapped[int] = mapped_column(ForeignKey("script_section.id", ondelete="CASCADE"), unique=True)
+
+
+class AuthorDecision(TimestampMixin, Base):
+    """作者在会话中确认的创作约束。私人笔记不进入本表。"""
+
+    __tablename__ = "author_decision"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("conversation_session.id", ondelete="CASCADE"), index=True)
+    message_id: Mapped[Optional[str]] = mapped_column(String(255))
+    content: Mapped[str] = mapped_column(Text)
+    state: Mapped[DecisionState] = enum_column(DecisionState, default=DecisionState.PENDING)
+    revision: Mapped[int] = mapped_column(Integer, default=1)

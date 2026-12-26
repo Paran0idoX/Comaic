@@ -48,6 +48,8 @@ from backend.tests.test_reference_batch_snapshot import _png
 
 def _build_client(session: Session) -> TestClient:
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(image_generation_router)
 
     def _override_session():
@@ -360,7 +362,7 @@ def test_select_image_returns_consistent_readonly_script_and_reference_context(t
         listed_page1 = list_resp.json()["items"][0]
 
         select_resp = client.post(
-            f"/api/image-generation/pages/{ctx['page1'].id}/images/{ctx['image1'].id}/select"
+            f"/api/image-generation/pages/{ctx['page1'].id}/images/{ctx['image1'].id}/select?expected_revision=0"
         )
         assert select_resp.status_code == 200
         assert "local_path" not in select_resp.text
@@ -482,7 +484,7 @@ def test_select_image_preserves_non_default_prompt_type_context_and_filters_unsa
         session.commit()
 
         client = _build_client(session)
-        resp = client.post(f"/api/image-generation/pages/{page2.id}/images/{img2.id}/select")
+        resp = client.post(f"/api/image-generation/pages/{page2.id}/images/{img2.id}/select?expected_revision=0")
         assert resp.status_code == 200
         assert "local_path" not in resp.text
         assert "file://" not in resp.text
@@ -568,7 +570,7 @@ def test_select_image_honors_explicit_prompt_type_query_and_preserves_fresh_stal
         # image1 来自 natural_language run，但当前工作台选中 hybrid 工具，应保留 hybrid 上下文且 spec_stale=False
         resp = client.post(
             f"/api/image-generation/pages/{page1.id}/images/{ctx['image1'].id}/select",
-            params={"prompt_type": ImagePromptType.HYBRID.value},
+            params={"expected_revision": 0, "prompt_type": ImagePromptType.HYBRID.value},
         )
         assert resp.status_code == 200
         body = resp.json()

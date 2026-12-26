@@ -133,11 +133,12 @@ export type WriteScriptPagesPayload = {
 }
 
 export type ReviewScriptPagesPayload = {
-  page_nos?: number[] | null
+  expected_pages: Record<number, { page_id: number; plan_version: number }>
   output_language?: AIOutputLanguage | null
 }
 
 export type UpdatePageScriptPayload = {
+  expected_updated_at: string
   scene_id?: number
   section_character_ids?: number[]
   scene_conditions?: SceneConditions
@@ -367,7 +368,7 @@ export const writeScriptPages = (
 
 export const reviewScriptPages = (
   scriptId: number,
-  payload: ReviewScriptPagesPayload = {},
+  payload: ReviewScriptPagesPayload,
 ): Promise<ComicScriptJobResponse> =>
   request<ComicScriptJobResponse>(`/api/scripts/${scriptId}/review`, {
     method: 'POST',

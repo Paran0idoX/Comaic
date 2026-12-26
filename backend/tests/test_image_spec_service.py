@@ -324,7 +324,7 @@ def test_manual_page_edit_preserves_scene_and_character_bindings() -> None:
     assert updated.script_review_status == PageScriptReviewStatus.UNREVIEWED
 
 
-def test_manual_page_edit_clears_stale_selection_but_preserves_candidate() -> None:
+def test_manual_page_edit_retains_prior_selection_for_explicit_review() -> None:
     session = _session()
     _script, pages = _seed_project(session)
     original = pages[0]
@@ -355,9 +355,33 @@ def test_manual_page_edit_clears_stale_selection_but_preserves_candidate() -> No
         dialogue=original.dialogue,
     )
 
-    assert updated.selected_image_id is None
+    from backend.api.image_generation import page_to_response
+    repo = ComicRepository(session)
+    assert updated.selected_image_id == candidate.id
     assert session.get(ComicImage, candidate.id) is candidate
-    assert candidate.is_selected is False
+    assert candidate.is_selected
+    preview = page_to_response(updated, repo)
+    assert preview.selected_image_id is None and preview.review_image_id == candidate.id
+    assert not preview.images[0].is_selected
+    confirmed = page_to_response(repo.select_image(original.id, candidate.id, expected_revision=original.selection_revision), repo)
+    assert confirmed.selected_image_id == candidate.id and confirmed.review_image_id is None
+    from backend.i18n.errors import AppError
+    with pytest.raises(AppError) as conflict:
+        repo.restore_selection(
+            page_id=original.id, expected_revision=confirmed.selection_revision, expected_image_id=candidate.id + 1,
+            previous_image_id=None, previous_under_review=False,
+        )
+    assert conflict.value.status_code == 409
+    assert session.get(ComicImage, candidate.id).is_selected
+    repo.restore_selection(
+        page_id=original.id, expected_revision=confirmed.selection_revision, expected_image_id=candidate.id,
+        previous_image_id=None, previous_under_review=False,
+    )
+    assert repo.get_page(original.id).selected_image_id is None
+    assert not session.get(ComicImage, candidate.id).is_selected
+    repo.select_image(original.id, candidate.id, expected_revision=original.selection_revision)
+    held = page_to_response(repo.clear_page_script_by_id(original.id), repo)
+    assert held.selected_image_id is None and held.review_image_id == candidate.id
 
 
 def test_image_spec_compile_rejects_manually_edited_unreviewed_page() -> None:
@@ -809,7 +833,7 @@ async def test_manual_image_spec_edit_saves_manual_source_and_validates_referenc
 
 
 @pytest.mark.asyncio
-async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
+async def test_recompile_keeps_manual_specs_and_generates_separate_proposals(
     monkeypatch,
 ) -> None:
     planned_pages: list[int] = []
@@ -852,13 +876,13 @@ async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
     session.commit()
     planned_pages.clear()
 
-    # 默认 overwrite_manual=False：第 2 页整页跳过，第 1 页重编
+    # 默认 propose_manual=False：第 2 页整页跳过，第 1 页重编
     _comp2, job2, _ = await compile_specs_via_job(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-        overwrite_manual=False,
+        propose_manual=False,
     )
     assert job2.status == JobStatus.SUCCEEDED
     assert planned_pages == [1]
@@ -869,24 +893,21 @@ async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
     assert by_page[2]["id"] == p2_manual["id"]
     assert by_page[2]["source"] == ImageSpecSource.MANUAL.value
 
-    # 显式 overwrite_manual=True：强制覆盖全部手工规格为 compiled；
-    # 第 1 页已在上一轮更新过 ShotPlan 因此直接复用镜头计划，第 2 页重新规划并覆盖。
+    # 第 1 页复用，第 2 页保留原稿并生成待核对的建议。
     planned_pages.clear()
     _comp3, job3, _ = await compile_specs_via_job(
         service,
         script_id=script.id,
         shot_planner_preset_id=None,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
-        overwrite_manual=True,
+        propose_manual=True,
     )
     assert job3.status == JobStatus.SUCCEEDED
     assert planned_pages == [2]
     after_overwrite = service.list_script_specs(script_id=script.id)
-    assert all(
-        item["source"] == ImageSpecSource.COMPILED.value for item in after_overwrite
-    )
+    assert next(row for row in after_overwrite if row["page_no"] == 2)["id"] == p2_manual["id"]
+    assert _comp3.page_results[str(p2_manual["page_id"])]["outcome"] == "proposal"
 
-    # 页面脚本未变但人工改过某页规格时，overwrite_manual=True 仍必须覆盖该手工规格（不能被 resume_existing 跳过）
     p1_fresh = next(
         s
         for s in after_overwrite
@@ -903,14 +924,20 @@ async def test_recompile_protects_manual_specs_unless_overwrite_manual_is_true(
         shot_planner_preset_id=None,
         prompt_type=ImagePromptType.NATURAL_LANGUAGE,
         resume_existing=True,
-        overwrite_manual=True,
+        propose_manual=True,
     )
     assert job4.status == JobStatus.SUCCEEDED
     after_unchanged_overwrite = service.list_script_specs(script_id=script.id)
-    assert all(
-        item["source"] == ImageSpecSource.COMPILED.value
-        for item in after_unchanged_overwrite
-    )
+    assert all(item["source"] == ImageSpecSource.MANUAL.value for item in after_unchanged_overwrite)
+    assert {row["outcome"] for row in _comp4.page_results.values()} == {"proposal"}
+    manual = next(row for row in after_unchanged_overwrite if row["page_no"] == 1)
+    merged = service.update_image_spec(spec_id=manual["id"], proposal_id=_comp4.id,
+                                       positive_prompt="Merged", reference_asset_ids=[])
+    assert merged["positive_prompt"] == "Merged"
+    from backend.i18n.errors import AppError
+    with pytest.raises(AppError) as exc:
+        service.update_image_spec(spec_id=manual["id"], positive_prompt="Too late")
+    assert exc.value.status_code == 409
 
 
 @pytest.mark.asyncio
@@ -938,6 +965,8 @@ async def test_reset_image_spec_restores_latest_compiled_version_via_api(
         yield session
 
     app = FastAPI()
+    from backend.tests.job_test_helpers import isolated_resource_router
+    isolated_resource_router(app)
     app.include_router(image_specs_api.router)
     app.dependency_overrides[get_session] = override_session
 

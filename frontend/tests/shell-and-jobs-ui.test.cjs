@@ -581,7 +581,10 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
 
   const comp = compileSfcSetup('components/layout/TopBar.vue', {
     '@element-plus/icons-vue': {},
-    'element-plus': { ElMessage: { error: () => {} } },
+    'element-plus': {
+      ElMessage: { error: () => {}, success: () => {} },
+      ElMessageBox: { confirm: async () => {} },
+    },
     'vue-i18n': {
       useI18n: () => ({
         locale: vue.ref('zh'),
@@ -589,9 +592,13 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
       }),
     },
     'vue-router': { useRoute: () => route, useRouter: () => router },
+    '@/api/projects': {
+      createProject: async ({ title }) => ({ id: 3, title }),
+      updateProject: async (id, { title }) => ({ id, title }),
+      deleteProject: async () => undefined,
+    },
     '@/components/jobs/JobActivityDrawer.vue': {},
     '@/components/jobs/jobUi': jobUi,
-    '@/components/layout/ProjectManagerDialog.vue': {},
     '@/components/layout/shellNavigation': shellNavigation,
     '@/i18n': { setLocale: () => {} },
     '@/stores/activityCenter': {
@@ -609,6 +616,7 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
         selectedProjectId,
         loadingProjects,
         refreshProjects: async () => {},
+        clearLastScriptId: () => {},
         getLastScriptId: (id) => (id === 2 ? 22 : 11),
       }),
     },
@@ -651,7 +659,7 @@ test('TopBar 删除非当前项目保留原路由参数，删除当前项目才�
   }
 })
 
-test('AppShell 同步 html lang 并在脚本下游页记录 script_id（忽略 activity_legacy）', async () => {
+test('AppShell 同步 html lang 并在脚本下游页记录 script_id', async () => {
   const loader = createSrcLoader()
   const shellNavigation = loader.load('components/layout/shellNavigation.ts')
   const workspaceActivity = loader.load('utils/workspaceActivity.ts')
@@ -682,6 +690,7 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_id（忽略 a
     },
     '@/components/layout/SidebarNav.vue': {},
     '@/components/layout/TopBar.vue': {},
+    '@/components/layout/DrawingPicker.vue': {},
     '@/components/layout/shellNavigation': shellNavigation,
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
@@ -702,8 +711,8 @@ test('AppShell 同步 html lang 并在脚本下游页记录 script_id（忽略 a
     await flush()
     assert.equal(fakeDoc.documentElement.lang, 'en')
 
-    // activity_legacy=1 不应污染 script_id 记忆
-    route.query = { project_id: '1', script_id: '99', activity_legacy: '1' }
+    // 未指定剧本时保留原记忆
+    route.query = { project_id: '1', drawing_version_id: '8' }
     await flush()
     assert.deepEqual(recorded, [[1, 15]])
 
@@ -797,6 +806,7 @@ test('AppShell 懒加载路由顶栏进度条仅在跨路径慢切换（>120ms�
     },
     '@/components/layout/SidebarNav.vue': {},
     '@/components/layout/TopBar.vue': {},
+    '@/components/layout/DrawingPicker.vue': {},
     '@/components/layout/shellNavigation': shellNavigation,
     '@/stores/projectContext': {
       useProjectContextStore: () => ({
@@ -980,7 +990,7 @@ test('Phase 1 外壳与视觉红线结构自检：无 KeepAlive、无 legacy CSS
   assert.match(appShellSource, /document\.documentElement\.lang/)
   assert.match(appShellSource, /<el-drawer[\s\S]*?v-if="isMobile"/)
   assert.match(appShellSource, /<Transition\s+name="workspace-route"\s+mode="out-in"/)
-  assert.match(appShellSource, /:key="currentRoute\.path"/)
+  assert.match(appShellSource, /:key="currentRoute\.path \+ drawingKey"/)
   assert.match(appShellSource, /app-shell__route-bar/)
 
   // element-overrides.css 不破坏全屏对话窗且仅对左右抽屉设置 100dvh
@@ -999,15 +1009,17 @@ test('Phase 1 外壳与视觉红线结构自检：无 KeepAlive、无 legacy CSS
   assert.match(topBarSource, /<h1\b/)
   assert.doesNotMatch(topBarSource, /app\.env/)
   assert.doesNotMatch(topBarSource, /router\.push\('\/settings'\)/)
-  assert.equal((topBarSource.match(/openProjectManager/g) ?? []).length, 2)
+  assert.equal((topBarSource.match(/openCreateProjectDialog/g) ?? []).length, 2)
 
   // JobProgressBar 使用整轨定锚 clip-path 与 ARIA progressbar
   assert.match(progressSource, /role="progressbar"/)
   assert.match(progressSource, /aria-valuenow/)
   assert.match(progressSource, /clip-path:\s*inset\(0 calc\(100% - var\(--progress, 0%\)\) 0 0 round 9999px\)/)
 
-  // 三层样式按序引入且已移除 global.css
+  // 三层样式按序引入且已移除 global.css 与 workspace.css 全局覆盖表
   assert.equal(fs.existsSync(path.join(SRC_ROOT, 'assets/styles/global.css')), false)
+  assert.equal(fs.existsSync(path.join(SRC_ROOT, 'assets/styles/workspace.css')), false)
+  assert.equal(mainSource.includes('workspace.css'), false)
   const tokensIdx = mainSource.indexOf('@/assets/styles/tokens.css')
   const overridesIdx = mainSource.indexOf('@/assets/styles/element-overrides.css')
   const surfacesIdx = mainSource.indexOf('@/assets/styles/surfaces.css')

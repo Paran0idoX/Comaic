@@ -6,7 +6,7 @@ import type { ImageGenerationPage } from '@/api/imageGeneration'
 import UnifiedQuickPicker from '@/components/workspace/UnifiedQuickPicker.vue'
 import type { QuickPickerContext, QuickPickerSection } from '@/components/workspace/quickPicker'
 
-// 工作台负责保存终稿与切换页面；弹窗委托 UnifiedQuickPicker 提供暗室灯箱、快捷键与脚本/参考上下文条。
+// 工作台负责保存终稿与切换页面；弹窗委托 UnifiedQuickPicker 提供统一浅色挑图工作台、快捷键与脚本/参考上下文条。
 const props = defineProps<{
   pages: ImageGenerationPage[]
   pageId: number | null
@@ -14,6 +14,8 @@ const props = defineProps<{
   loading: boolean
   reachedEnd: boolean
   pageContext?: QuickPickerContext | null
+  canRegenerate?: boolean
+  regenerating?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -21,6 +23,7 @@ const emit = defineEmits<{
   page: [id: number]
   move: [direction: -1 | 1]
   confirm: [imageId: number]
+  regenerate: [page: ImageGenerationPage]
 }>()
 
 const { t } = useI18n()
@@ -104,24 +107,38 @@ const handleConfirm = (key: string) => {
     @confirm="handleConfirm"
   >
     <template #controls>
-      <label class="quick-field">
-        <span>{{ t('imageGeneration.quick.page') }}</span>
-        <el-select
-          :model-value="pageId"
-          filterable
-          popper-class="unified-quick-select-popper"
-          :disabled="locked"
-          :aria-label="t('imageGeneration.quick.page')"
-          @change="emit('page', $event)"
+      <div class="comic-quick-controls">
+        <label class="quick-field">
+          <span>{{ t('imageGeneration.quick.page') }}</span>
+          <el-select
+            :model-value="pageId"
+            filterable
+            popper-class="unified-quick-select-popper"
+            :disabled="locked"
+            :aria-label="t('imageGeneration.quick.page')"
+            @change="emit('page', $event)"
+          >
+            <el-option
+              v-for="page in pages"
+              :key="page.page_id"
+              :value="page.page_id"
+              :label="`${t('imageGeneration.pages.pageLabel', { page: page.page_no })} · ${t(page.selected_image_id !== null ? 'imageGeneration.pages.selected' : 'imageGeneration.quick.unselected')} · ${t('imageGeneration.quick.candidateCount', { count: page.images.length }, page.images.length)}`"
+            />
+          </el-select>
+        </label>
+        <el-button
+          v-if="currentPage && canRegenerate"
+          size="small"
+          plain
+          type="primary"
+          class="comic-quick-controls__regen"
+          :loading="Boolean(regenerating)"
+          :disabled="locked || Boolean(regenerating)"
+          @click="emit('regenerate', currentPage)"
         >
-          <el-option
-            v-for="page in pages"
-            :key="page.page_id"
-            :value="page.page_id"
-            :label="`${t('imageGeneration.pages.pageLabel', { page: page.page_no })} · ${t(page.selected_image_id !== null ? 'imageGeneration.pages.selected' : 'imageGeneration.quick.unselected')} · ${t('imageGeneration.quick.candidateCount', { count: page.images.length }, page.images.length)}`"
-          />
-        </el-select>
-      </label>
+          {{ t('imageGeneration.actions.generatePage') }}
+        </el-button>
+      </div>
     </template>
 
     <template v-if="$slots.context" #context>
@@ -131,14 +148,27 @@ const handleConfirm = (key: string) => {
 </template>
 
 <style scoped>
+.comic-quick-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .quick-field {
   display: grid;
+  flex: 1 1 280px;
+  min-width: 0;
   gap: 4px;
-  color: #cbd5e1;
+  color: var(--c-ink-secondary);
   font-size: 12px;
 }
 
 .quick-field .el-select {
   width: 100%;
+}
+
+.comic-quick-controls__regen {
+  flex: 0 0 auto;
 }
 </style>

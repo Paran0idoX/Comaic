@@ -1,4 +1,4 @@
-import { request } from './http'
+import { currentDrawing, request } from './http'
 
 export type ApprovalStatus = 'draft' | 'approved' | 'archived'
 export type CharacterVisualType = 'realistic_human' | 'stylized_human' | 'non_human'
@@ -127,6 +127,25 @@ export const updateCharacterVisualType = (
   request(`/api/visual-settings/characters/${characterId}/visual-type`, {
     method: 'PUT',
     body: JSON.stringify({ visual_type: visualType }),
+  })
+
+export const listStoryScenes = (
+  projectId: number,
+  options: { includeArchived?: boolean } = {},
+): Promise<ProjectScene[]> =>
+  request(`/api/story-settings/projects/${projectId}/scenes`, {
+    query: {
+      include_archived: options.includeArchived ? true : undefined,
+    },
+  })
+
+export const createStoryScene = (
+  projectId: number,
+  payload: ProjectSceneCreatePayload,
+): Promise<ProjectScene> =>
+  request(`/api/story-settings/projects/${projectId}/scenes`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   })
 
 export const listProjectScenes = (
@@ -271,11 +290,16 @@ export const createOutfit = (
       expected_outfit_variant_id: number | null
     }
   },
-): Promise<OutfitVariant> =>
-  request(`/api/visual-settings/projects/${projectId}/outfits`, {
+): Promise<OutfitVariant> => {
+  const scope = currentDrawing()
+  if(payload.apply_to && scope?.script_id !== payload.apply_to.script_id) throw new Error('drawing.scope')
+  return request(`/api/visual-settings/projects/${projectId}/outfits`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify(payload.apply_to ? {
+      ...payload, apply_to: {...payload.apply_to, script_id: scope!.render_script_id},
+    }:payload),
   })
+}
 
 export const setOutfitStatus = (
   outfitId: number,
@@ -351,4 +375,9 @@ export const promoteGeneratedImage = (
   request(`/api/visual-settings/images/${imageId}/promote`, {
     method: 'POST',
     body: JSON.stringify(payload),
+  })
+
+export const saveDrawingAppearance = (id:number, appearance:string, expected_updated_at:string) =>
+  request<import('./outline').ProjectCharacter>('/api/visual-settings/characters/'+id+'/appearance',{
+    method:'PATCH',body:JSON.stringify({appearance,expected_updated_at}),
   })
