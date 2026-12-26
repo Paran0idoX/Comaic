@@ -14,6 +14,10 @@ from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
 from backend.jobs.repository import JobRepository
+from backend.llm_clients.concurrency import concurrency_controller_scope
+from backend.llm_clients.prompt_cache import PrefixCacheWarmupGate, warmup_gate_scope
+from backend.llm_clients.resilience import cancel_token_scope
+from backend.llm_clients.usage import LLMUsageTracker, llm_usage_scope
 from backend.models.enums import (
     JobKind,
     JobLane,
@@ -92,6 +96,7 @@ class ScriptWritingHandler:
         project_id = ctx.project_id
         expected_total = 0
         passed_page_ids: set[int] = set()
+        usage_tracker = LLMUsageTracker()
 
         def _progress_fields() -> dict[str, Any]:
             return {
@@ -103,6 +108,7 @@ class ScriptWritingHandler:
             }
 
         def _result_summary() -> dict[str, Any]:
+            usage_summary = usage_tracker.to_summary()
             return {
                 "script_id": script_id,
                 "project_id": project_id,
@@ -111,6 +117,7 @@ class ScriptWritingHandler:
                     "failed": 0,
                     "total": expected_total,
                 },
+                **({"llm_usage": usage_summary} if usage_summary["calls"] > 0 else {}),
             }
 
         try:
@@ -182,6 +189,7 @@ class ScriptWritingHandler:
                             decision_slots=slots.decision,
                             llm_slots=slots.llm,
                             output_language=output_language,
+                            prefix_cache_warmup=True,
                         ),
                     )
                     for _ in works
@@ -191,26 +199,33 @@ class ScriptWritingHandler:
             ctx.raise_if_cancelled()
 
             event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            workers = [
-                asyncio.create_task(
-                    ScriptWritingService.run_section_writing_worker(
-                        worker_no=worker_no,
-                        work=work,
-                        event_queue=event_queue,
-                        cancel_token=ctx.cancel_token,
-                        outline=outline_content,
-                        total_pages=total_pages,
-                        project_characters=project_characters,
-                        user_requirement=user_requirement,
-                        writer_agent=writer_agent,
-                        supervisor_agent=supervisor_agent,
-                        slots=slots,
+            writer_warmup_gate = PrefixCacheWarmupGate() if len(works) > 1 else None
+            with (
+                llm_usage_scope(usage_tracker),
+                concurrency_controller_scope(slots.llm),
+                cancel_token_scope(ctx.cancel_token),
+                warmup_gate_scope(writer_warmup_gate),
+            ):
+                workers = [
+                    asyncio.create_task(
+                        ScriptWritingService.run_section_writing_worker(
+                            worker_no=worker_no,
+                            work=work,
+                            event_queue=event_queue,
+                            cancel_token=ctx.cancel_token,
+                            outline=outline_content,
+                            total_pages=total_pages,
+                            project_characters=project_characters,
+                            user_requirement=user_requirement,
+                            writer_agent=writer_agent,
+                            supervisor_agent=supervisor_agent,
+                            slots=slots,
+                        )
                     )
-                )
-                for worker_no, (work, (writer_agent, supervisor_agent)) in enumerate(
-                    zip(works, agents), start=1
-                )
-            ]
+                    for worker_no, (work, (writer_agent, supervisor_agent)) in enumerate(
+                        zip(works, agents), start=1
+                    )
+                ]
 
             cancel_watcher = asyncio.create_task(ctx.cancel_token.wait())
             get_task: asyncio.Task[dict[str, Any]] | None = None

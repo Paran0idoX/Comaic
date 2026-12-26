@@ -82,7 +82,8 @@ class Probe:
 
 def facts_from_request(payload):
     content = payload["messages"][0].content
-    return json.loads(content[content.index("{\n") :])
+    facts, _ = json.JSONDecoder().raw_decode(content, content.index("{\n"))
+    return facts
 
 
 class PageModel:

@@ -6,6 +6,8 @@ from langchain_core.messages import HumanMessage
 from backend.agents.agent_factory import create_structured_agent
 from backend.agents.structured_output import ainvoke_structured_with_retries
 from backend.agents.visual_agent_models import ShotPlanResponse
+from backend.llm_clients.prompt_cache import active_warmup_gate
+from backend.llm_clients.resilience import current_cancel_token
 from backend.models.enums import ImagePromptType, ResolvedOutputLanguage
 from backend.utils.json_utils import canonical_json
 from backend.utils.output_language import (
@@ -123,31 +125,40 @@ class ShotPlannerAgent:
                     + canonical_json(duplicate_locations)
                 )
 
-        response = await ainvoke_structured_with_retries(
-            self._agent,
-            messages=[
-                HumanMessage(
-                    content="\n\n".join(
-                        [
-                            "本页结构化脚本：\n" + canonical_json(page),
-                            "本页只读角色基准、当前造型和场景设定：\n"
-                            + canonical_json(self._visual_snapshot_for_planner(snapshot)),
-                            "可用结构控制：\n" + canonical_json(available_controls),
-                            self.reference_protocol.format(
-                                allowed_visible_prop_keys=canonical_json(sorted(known_prop_keys)),
-                                target_prompt_type=resolved_prompt_type.value,
-                                target_language=self.output_language.value,
-                                prompt_type_guidance=_PROMPT_TYPE_GUIDANCE[resolved_prompt_type],
-                            ),
-                        ]
+        # 按稳定性排序：全剧本共享协议与可用控制放最前，其次视觉快照，每页变化的脚本文本放末尾。
+        async def _invoke_plan():
+            return await ainvoke_structured_with_retries(
+                self._agent,
+                messages=[
+                    HumanMessage(
+                        content="\n\n".join(
+                            [
+                                self.reference_protocol.format(
+                                    allowed_visible_prop_keys=canonical_json(sorted(known_prop_keys)),
+                                    target_prompt_type=resolved_prompt_type.value,
+                                    target_language=self.output_language.value,
+                                    prompt_type_guidance=_PROMPT_TYPE_GUIDANCE[resolved_prompt_type],
+                                ),
+                                "可用结构控制：\n" + canonical_json(available_controls),
+                                "本页只读角色基准、当前造型和场景设定：\n"
+                                + canonical_json(self._visual_snapshot_for_planner(snapshot)),
+                                "本页结构化脚本：\n" + canonical_json(page),
+                            ]
+                        )
                     )
-                )
-            ],
-            response_model=ShotPlanResponse,
-            operation=f"shot_plan_page_{page.get('page_no')}",
-            max_retries=self.max_structured_retries,
-            validator=validate,
-        )
+                ],
+                response_model=ShotPlanResponse,
+                operation=f"shot_plan_page_{page.get('page_no')}",
+                max_retries=self.max_structured_retries,
+                validator=validate,
+            )
+
+        warmup_gate = active_warmup_gate()
+        if warmup_gate is not None:
+            async with warmup_gate.enter(current_cancel_token()):
+                response = await _invoke_plan()
+        else:
+            response = await _invoke_plan()
         plan = response.model_dump(mode="json")
         plan["positive_prompt"] = plan["positive_prompt"].strip()
         available = {str(value).strip() for value in available_controls if str(value).strip()}

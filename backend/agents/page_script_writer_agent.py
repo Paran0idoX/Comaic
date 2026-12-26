@@ -14,6 +14,8 @@ from backend.agents.script_prompt_formatters import (
     format_section_characters,
 )
 from backend.agents.structured_output import ainvoke_structured_with_retries
+from backend.llm_clients.prompt_cache import active_warmup_gate
+from backend.llm_clients.resilience import current_cancel_token
 from backend.models.enums import ResolvedOutputLanguage
 from backend.utils.output_language import (
     build_output_language_protocol,
@@ -85,33 +87,41 @@ class PageScriptWriterAgent:
             is_revision,
             len(feedback),
         )
-        response = await ainvoke_structured_with_retries(
-            self._agent,
-            messages=[
-                HumanMessage(
-                    content=self._build_section_input(
-                        outline=outline,
-                        total_pages=total_pages,
-                        current_section=current_section,
-                        target_page_no=target_page_no,
-                        section_scenes=section_scenes,
-                        section_characters=section_characters,
-                        previous_context=previous_context,
-                        outline_characters=outline_characters,
-                        user_requirement=user_requirement,
-                        feedback=feedback,
-                        is_revision=is_revision,
-                        current_pages=current_pages or [],
+        async def _invoke_page():
+            return await ainvoke_structured_with_retries(
+                self._agent,
+                messages=[
+                    HumanMessage(
+                        content=self._build_section_input(
+                            outline=outline,
+                            total_pages=total_pages,
+                            current_section=current_section,
+                            target_page_no=target_page_no,
+                            section_scenes=section_scenes,
+                            section_characters=section_characters,
+                            previous_context=previous_context,
+                            outline_characters=outline_characters,
+                            user_requirement=user_requirement,
+                            feedback=feedback,
+                            is_revision=is_revision,
+                            current_pages=current_pages or [],
+                        )
                     )
-                )
-            ],
-            response_model=PageScriptWriterResponse,
-            operation=f"page_script_writer_section_{current_section.get('section_no')}",
-            max_retries=self.max_structured_retries,
-            validator=lambda value: self._validate_response(
-                value, require_conditions=bool(section_scenes)
-            ),
-        )
+                ],
+                response_model=PageScriptWriterResponse,
+                operation=f"page_script_writer_section_{current_section.get('section_no')}",
+                max_retries=self.max_structured_retries,
+                validator=lambda value: self._validate_response(
+                    value, require_conditions=bool(section_scenes)
+                ),
+            )
+
+        warmup_gate = active_warmup_gate()
+        if warmup_gate is not None:
+            async with warmup_gate.enter(current_cancel_token()):
+                response = await _invoke_page()
+        else:
+            response = await _invoke_page()
         pages = [page.model_dump() for page in response.pages]
         logger.info(
             "PageScriptWriterAgent page generation completed section_no=%s page_no=%s page_count=%s",
@@ -175,32 +185,33 @@ class PageScriptWriterAgent:
                 else "当前分段还没有已生成的前序页面。"
             )
 
+        # 按稳定性从高到低排布：全剧本共享前缀 -> 段内共享设定 -> 逐页变动字段，最大化服务端前缀缓存命中。
         return "\n\n".join(
             [
                 "任务模式：batch_single_page",
-                f"当前模式：{mode_text}",
-                f"本次唯一允许输出页码：{target_page_no}",
                 f"总页数：{total_pages}",
-                "本页 scene_key 允许值（只能逐字复制其中一个）："
-                + ("、".join(allowed_scene_keys) or "无"),
-                "本页 character_keys 允许值（只能逐字复制，或无角色时返回空数组）："
-                + ("、".join(allowed_character_keys) or "无"),
+                "用户补充要求：",
+                user_requirement or "无",
+                "漫画大纲：",
+                outline,
+                "大纲阶段已确认的角色基准设定：",
+                format_outline_characters(outline_characters),
+                "先前已完成分段上下文：",
+                format_previous_context(previous_context),
                 "当前需要生成的已锁定分段：",
                 format_section(current_section),
                 "当前分段可引用的中心化场景设定：",
                 format_scenes(section_scenes),
                 "当前分段可引用的角色细化设定：",
                 format_section_characters(section_characters),
-                "大纲阶段已确认的角色基准设定：",
-                format_outline_characters(outline_characters),
-                "先前已完成分段上下文：",
-                format_previous_context(previous_context),
-                "漫画大纲：",
-                outline,
+                "本页 scene_key 允许值（只能逐字复制其中一个）："
+                + ("、".join(allowed_scene_keys) or "无"),
+                "本页 character_keys 允许值（只能逐字复制，或无角色时返回空数组）："
+                + ("、".join(allowed_character_keys) or "无"),
                 "当前分段最近页面上下文（最多 5 页，用于当前页衔接参考，禁止重复输出这些页面）：",
                 current_pages_text,
-                "用户补充要求：",
-                user_requirement or "无",
+                f"当前模式：{mode_text}",
+                f"本次唯一允许输出页码：{target_page_no}",
                 "上一次校验或监督反馈：",
                 feedback or "无",
             ]

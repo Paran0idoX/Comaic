@@ -18,7 +18,7 @@ Comaic/
 │   ├── repositories/         # 数据库 CRUD（不调 LLM / ComfyUI）
 │   ├── models/               # SQLAlchemy ORM、枚举、时间工具与结构化 Schema
 │   ├── migrations/           # Alembic 环境、启动自动升级 bootstrap 与单一干净建库基线 versions/0001_initial.py
-│   ├── llm_clients/          # LangChain Chat 模型工厂与全局提示词注入
+│   ├── llm_clients/          # LangChain Chat 模型工厂、全局提示词与 Anthropic 缓存断点注入、用量/预热、错误分级退避与自适应并发
 │   ├── decision_clients/     # 决策模型客户端（Jev / TypeSafe）
 │   ├── tools/                # 外部系统封装（如 ComfyUI HTTP API）
 │   ├── evaluation/           # ViStoryBench 旁路一致性评测运行时、子进程探测与指标

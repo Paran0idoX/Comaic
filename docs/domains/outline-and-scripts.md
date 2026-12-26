@@ -65,7 +65,7 @@
 - **并发与配额**：
   - 批量脚本生成按已锁定分段并发调度，段内 Writer 按页码串行；Agent 不能自行切换或回退到其他分段。
   - 生成与审查各自使用独立的分段并发名额（默认 10，范围 1–20）；阶段切换释放原名额，修订重新领取生成名额。已有脚本复审同样按分段并发，不调用 Writer。
-  - 同次运行全部分段共享 **Jev 50** 与 **LLM 150** 个请求名额；每页 Jev 初筛完成后按需逐页并发调用 LLM。
+  - 同次运行全部分段共享 **Jev 50** 与 **LLM 150** 个请求名额（LLM 通道使用滑动窗口 `AdaptiveConcurrencyController`，遇连续限流或高瞬态错误率自动降并发，冷却恢复）；每页 Jev 初筛完成后按需逐页并发调用 LLM。Writer 与 Supervisor 输入按“共享大纲与设定在前、逐页变动字段在后”排布，后台写稿/复审任务对多段或多页并发首请求启用 `PrefixCacheWarmupGate` 预热前缀缓存，并在 Job `result.llm_usage` 汇总缓存命中率。
 - **Jev 决策服务与回退**：
   - 使用独立 SQLite 配置（`jev_config`，官方 `langchain-typesafe` `TypeSafeClassifier`），支持 Choice/Noul/Score 协议、严格答案校验、10 秒总超时与最多 1 次重试；清空 Key 同时禁用初筛。
   - 每页按启用的每条规则发起独立 Jev 请求（默认 8 条）；仅当全部返回 `pass` 且各条通过概率均达到阈值（默认 `0.98`，范围 `0–1`）时跳过 LLM。

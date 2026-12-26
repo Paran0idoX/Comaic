@@ -15,6 +15,9 @@ from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
 from backend.jobs.repository import JobRepository
+from backend.llm_clients.concurrency import concurrency_controller_scope
+from backend.llm_clients.resilience import cancel_token_scope
+from backend.llm_clients.usage import LLMUsageTracker, llm_usage_scope
 from backend.models.enums import (
     JobKind,
     JobLane,
@@ -89,6 +92,7 @@ class ScriptReviewHandler:
         passed_count = 0
         failed_count = 0
         failed_page_nos: list[int] = []
+        usage_tracker = LLMUsageTracker()
 
         def _progress_fields() -> dict[str, Any]:
             return {
@@ -100,6 +104,7 @@ class ScriptReviewHandler:
             }
 
         def _result_summary() -> dict[str, Any]:
+            usage_summary = usage_tracker.to_summary()
             return {
                 "script_id": script_id,
                 "project_id": project_id,
@@ -112,6 +117,7 @@ class ScriptReviewHandler:
                     "failed": failed_count,
                     "total": total,
                 },
+                **({"llm_usage": usage_summary} if usage_summary["calls"] > 0 else {}),
             }
 
         try:
@@ -176,6 +182,7 @@ class ScriptReviewHandler:
                         decision_slots=slots.decision,
                         llm_slots=slots.llm,
                         output_language=output_language,
+                        prefix_cache_warmup=True,
                     )
                     for _ in works
                 ]
@@ -184,20 +191,25 @@ class ScriptReviewHandler:
             ctx.raise_if_cancelled()
 
             event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            workers = [
-                asyncio.create_task(
-                    ScriptWritingService.run_section_review_worker(
-                        work=work,
-                        event_queue=event_queue,
-                        cancel_token=ctx.cancel_token,
-                        outline=outline_content,
-                        project_characters=project_characters,
-                        supervisor_agent=supervisor,
-                        slots=slots,
+            with (
+                llm_usage_scope(usage_tracker),
+                concurrency_controller_scope(slots.llm),
+                cancel_token_scope(ctx.cancel_token),
+            ):
+                workers = [
+                    asyncio.create_task(
+                        ScriptWritingService.run_section_review_worker(
+                            work=work,
+                            event_queue=event_queue,
+                            cancel_token=ctx.cancel_token,
+                            outline=outline_content,
+                            project_characters=project_characters,
+                            supervisor_agent=supervisor,
+                            slots=slots,
+                        )
                     )
-                )
-                for work, supervisor in zip(works, supervisors)
-            ]
+                    for work, supervisor in zip(works, supervisors)
+                ]
 
             cancel_watcher = asyncio.create_task(ctx.cancel_token.wait())
             get_task: asyncio.Task[dict[str, Any]] | None = None

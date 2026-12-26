@@ -17,6 +17,7 @@ from langchain_openai import ChatOpenAI
 from langchain_xai import ChatXAI
 
 from backend.config import get_settings
+from backend.llm_clients.prompt_cache import anthropic_prompt_cache_model_class
 from backend.llm_clients.system_prompt import system_prompt_model_class
 from backend.models.comic import LLMConfig
 from backend.models.enums import LLMProvider
@@ -136,7 +137,9 @@ def create_chat_model(config: LLMConfigInput) -> BaseChatModel:
             **_deepseek_thinking_kwargs(config.thinking_enabled),
         )
     if config.provider == LLMProvider.ANTHROPIC:
-        return system_prompt_model_class(ChatAnthropic)(
+        return anthropic_prompt_cache_model_class(
+            system_prompt_model_class(ChatAnthropic)
+        )(
             global_system_prompt=config.global_system_prompt,
             model_name=model,
             api_key=_required_api_key(api_key),
