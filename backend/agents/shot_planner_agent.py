@@ -136,6 +136,7 @@ class ShotPlannerAgent:
                             self.reference_protocol.format(
                                 allowed_visible_prop_keys=canonical_json(sorted(known_prop_keys)),
                                 target_prompt_type=resolved_prompt_type.value,
+                                target_language=self.output_language.value,
                                 prompt_type_guidance=_PROMPT_TYPE_GUIDANCE[resolved_prompt_type],
                             ),
                         ]

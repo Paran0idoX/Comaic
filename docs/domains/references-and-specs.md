@@ -32,6 +32,8 @@
 
 ## 3. 参考图正向提示词流水线（Direct Prompt Cache）
 
+人物参考图各视角和单页 ShotPlanner 共用英文名要求。脚本或设定明确指向已有动漫角色时，每个入镜角色的官方或通用英文名必须作为独立标签写入 `tag` 列表或 `hybrid` 第二段标签行，中文输出也保留英文名。原创、身份不明或未入镜的人物不补名，纯自然语言模式不受影响。两种含标签格式的参考词缓存和镜头计划来源 Hash 纳入各自的输出语言协议。
+
 核心文件：`backend/agents/reference_prompt_agent.py`、`backend/models/reference_prompt.py`、`backend/services/references/profiles.py`、`backend/repositories/reference_prompt_cache_repository.py`、`backend/services/negative_prompt_resolver.py`、`backend/services/reference_prompt_service.py`、`backend/jobs/handlers/reference_prompt_batch.py`。
 
 - **流水线**：`source settings → direct per-view positive prompt cache → manual review → frozen generation (+ unified global negative prompt)`。
@@ -86,6 +88,7 @@
   - 编译请求必须提供非空 `page_ids`。默认跳过手改页，`propose_manual=true` 可生成独立建议。
   - 调用 `POST /api/image-specs/{spec_id}/reset` 可放弃人工微调，基于同页同类型最近一次 `compiled` 版本恢复为自动编译规格。
 - **输出语言与显式准备边界**：
+  - 单页请求在脚本和设定之后明确本次输出语言。选择英文时，描述式正文、标签式标签及混合式的正文和标签均要求使用英文，结构化 key 保留原值。
   - 生图准备通过 `output_language`（`follow_ui` / `zh` / `en`，省略时跟随全局默认）在提交编译时解析并冻结为 `zh` 或 `en`。`ShotPlannerAgent` 直接按冻结语言与目标 `prompt_type` 一次输出选图元数据与 `positive_prompt`（`output_language` 与 `prompt_type` 均纳入 `ShotPlan` 缓存隔离），不再做模板二次拼接或二次翻译调用，也不修改源脚本和设定。
   - 目标 `prompt_type` 的 `ImageSpec` 编译成功后，页面状态更新为 `ComicPageStatus.SPEC_READY`。
   - **漫画出图只消费已有且未过期的 ImageSpec**，绝不自动调 LLM 补齐、翻译或重新准备。

@@ -51,6 +51,25 @@ let drawingController = new AbortController()
 
 export const currentDrawing = () => drawing
 
+/** 判断错误是否为主动取消或切换绘制作用域引发的 AbortError，不应弹为业务加载失败。 */
+export const isAbortError = (error: unknown): boolean =>
+  error !== null &&
+  typeof error === 'object' &&
+  'name' in error &&
+  (error as { name?: unknown }).name === 'AbortError'
+
+/** 判断指定作者项目或剧本是否已脱离当前激活的绘制作用域（通常在等待 DrawingPicker 切换并重挂视图）。 */
+export const isOutsideDrawingScope = (
+  projectId?: number | null,
+  scriptId?: number | null,
+): boolean => {
+  const scope = drawing
+  if (!scope) return false
+  if (projectId != null && scope.project_id !== projectId) return true
+  if (scriptId != null && scope.script_id !== scriptId) return true
+  return false
+}
+
 export function setDrawingScope(scope: DrawingScope | null) {
   drawingController.abort()
   drawingController = new AbortController()

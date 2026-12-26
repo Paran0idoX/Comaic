@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, type LocationQueryRaw, type RouteLocationRaw } from 'vue-router'
 
 import { ApiError, apiErrorMessage } from '@/api/errors'
+import { isAbortError, isOutsideDrawingScope } from '@/api/http'
 import { listImageGenerationTools, type ImageGenerationTool } from '@/api/imageGeneration'
 import { listProjectCharacters, type ProjectCharacter } from '@/api/outline'
 import type { ReferenceTask } from '@/api/references'
@@ -547,6 +548,9 @@ const loadScriptBindings = async (scriptId: number | null) => {
     sectionCharacters.value = []
     return
   }
+  if (isOutsideDrawingScope(projectId, scriptId)) {
+    return
+  }
   try {
     const [items, secItems] = await Promise.all([
       listScriptCharacters(scriptId),
@@ -589,6 +593,9 @@ const loadProjectData = async () => {
     sectionCharacters.value = []
     return
   }
+  if (isOutsideDrawingScope(projectId)) {
+    return
+  }
 
   loading.value = true
   try {
@@ -624,7 +631,7 @@ const loadProjectData = async () => {
     }
     await loadScriptBindings(targetScriptId)
   } catch (error) {
-    if (token === loadToken) {
+    if (token === loadToken && !isAbortError(error)) {
       ElMessage.error(apiErrorMessage(error, t, t('visualSettings.errors.load')))
     }
   } finally {

@@ -2,6 +2,7 @@
 
 1. 目标正向 Prompt 格式：
 - 目标 prompt_type：`{target_prompt_type}`
+- 本次输出语言：`{target_language}`。脚本和设定只提供画面内容，不决定输出语言。选择 `en` 时，`positive_prompt` 全文使用英文，人物名使用英文名或罗马字。`hybrid` 的第一段自然语言描述和第二段标签都必须用英文。结构化 key 保留原值。
 - 格式要求：{prompt_type_guidance}
 - `positive_prompt` 必须为非空正向视觉描述，不得包含负向词、对白文字、气泡、分镜格线、协议说明或模型操作指令。
 

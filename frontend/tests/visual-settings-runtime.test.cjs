@@ -273,6 +273,7 @@ const harness = (options = {}) => {
     },
     '@/api/errors': errorsMod,
     '@/api/imageGeneration': { listImageGenerationTools: async () => [] },
+    '@/api/http': createSrcLoader().load('@/api/http'),
     '@/api/outline': {
       listProjectCharacters: async (projectId) => {
         if (pendingCharactersLoad?.projectId === projectId) return pendingCharactersLoad.promise

@@ -52,6 +52,7 @@ from backend.storage.base import object_url
 from backend.utils.json_utils import canonical_hash
 from backend.models.scene_conditions import page_scene_conditions
 from backend.utils.output_language import (
+    build_output_language_protocol,
     coerce_resolved_output_language,
     resolve_app_output_language,
 )
@@ -1641,8 +1642,13 @@ class ImageSpecService:
             }
         else:
             planner_preset_payload = None
+        # 标签协议独立于用户预设，变更时仅更新含标签的镜头计划。
+        protocol = {}
+        if prompt_type in (ImagePromptType.TAG, ImagePromptType.HYBRID):
+            protocol["tag_protocol"] = build_output_language_protocol(resolved_language, scope="shot_planner")
         return canonical_hash(
             {
+                **protocol,
                 "plan": plan,
                 "prompt_type": prompt_type.value,
                 "output_language": resolved_language.value,

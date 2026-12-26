@@ -307,6 +307,7 @@ const harness = (kind = 'image', query = {}) => {
   const modeModule = new Module(modePath, module)
   modeModule.paths = module.paths
   modeModule._compile(ts.transpileModule(fs.readFileSync(modePath, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, modePath)
+  const httpMod = createSrcLoader().load('@/api/http')
   const stubs = {
     '@/composables/usePromptLanguage': modeModule.exports,
     vue: { ...vue, onMounted: (fn) => { lifecycle.mounted = fn }, onBeforeUnmount: (fn) => { lifecycle.unmounted = fn } },
@@ -327,6 +328,7 @@ const harness = (kind = 'image', query = {}) => {
       const key = `backendErrors.${error?.code}`
       return error?.code && translate(key) !== key ? translate(key) : fallback
     } },
+    '@/api/http': httpMod,
     '@/api/jobs': jobsApi,
     '@/api/imageGeneration': imageApi,
     '@/api/imageSpecs': specApi,
@@ -380,7 +382,7 @@ const harness = (kind = 'image', query = {}) => {
   const scope = vue.effectScope()
   const state = scope.run(() => runtime.exports.default.setup({}, { expose() {} }))
   const flush = async () => { for (let i = 0; i < 12; i++) { await vue.nextTick(); await new Promise(setImmediate) } }
-  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, suspendedJobs, continued, generated, modeModule, compileRequests, specEdits, specResets, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi, jobsApi, jobsStore, jobList, eventSources, makeJobRecord,
+  return { state, route, selectedProjectId, projects, activities, notifications, translations, suspended, suspendedJobs, continued, generated, modeModule, compileRequests, specEdits, specResets, lifecycle, batches, presets, page, compilation, compilationItems, flush, imageApi, specApi, consistencyApi, jobsApi, jobsStore, jobList, eventSources, makeJobRecord, httpMod,
     get stream() { return stream },
     get callbacks() { return callbacks },
     resetStream() { stream = deferred() },
@@ -1926,4 +1928,140 @@ test('点击开始出图默认选中所有未生成页面，已有勾选时保�
     assert.equal(h.state.checkScope.value, true)
     assert.deepEqual(h.state.selectedPageIds.value, [301])
   } finally { h.close() }
+})
+
+test('生图准备支持弹窗选择准备范围：仅缺失与过期、页码区间、剧本分段、筛选结果与强制重编开关', async () => {
+  const h = harness('spec')
+  try {
+    await h.lifecycle.mounted(); await h.flush()
+    const basePage = h.state.scriptPages.value[0]
+    h.state.scriptPages.value = [
+      { ...basePage, id: 501, page_no: 1, section_id: 10, section_no: 1 },
+      { ...basePage, id: 502, page_no: 2, section_id: 10, section_no: 1 },
+      { ...basePage, id: 503, page_no: 3, section_id: 20, section_no: 2 },
+      { ...basePage, id: 504, page_no: 4, section_id: 20, section_no: 2 },
+    ]
+    const baseSpec = h.state.specs.value[0]
+    h.state.specs.value = [
+      { ...baseSpec, id: 601, page_id: 501, page_no: 1, prompt_type: h.state.selectedPromptType.value, spec_stale: false },
+      { ...baseSpec, id: 602, page_id: 502, page_no: 2, prompt_type: h.state.selectedPromptType.value, spec_stale: true },
+    ]
+    await h.flush()
+
+    // 1. 默认打开选中「仅缺失与过期页」（P02 过期 + P03/P04 缺失），跳过有效的 P01
+    h.state.openCompileScopeDialog()
+    assert.equal(h.state.compileScopeDialogVisible.value, true)
+    assert.equal(h.state.compileScopeMode.value, 'pending')
+    assert.deepEqual(h.state.compileScopeSelectedPageIds.value, [502, 503, 504])
+    await h.state.submitCompileScope(); await h.flush()
+    assert.equal(h.state.compileScopeDialogVisible.value, false)
+    assert.deepEqual(h.compileRequests.at(-1).payload.page_ids, [502, 503, 504])
+    assert.equal(h.compileRequests.at(-1).payload.resume_existing, true)
+
+    // 2. 切到「按页码范围」：非法区间拦截，合法区间 1-3 取消跳过已有页后提交 resume_existing=false
+    h.state.specCompilations.value = h.state.specCompilations.value.map((c) => ({ ...c, status: 'succeeded' }))
+    await h.flush()
+    h.state.openCompileScopeDialog()
+    h.state.compileScopeMode.value = 'range'
+    h.state.compileScopeStartPage.value = 3
+    h.state.compileScopeEndPage.value = 2
+    assert.equal(h.state.compileRangeValid.value, false)
+    assert.equal(h.state.canConfirmCompileScope.value, false)
+
+    h.state.compileScopeStartPage.value = 1
+    h.state.compileScopeEndPage.value = 3
+    assert.equal(h.state.compileRangeValid.value, true)
+    assert.equal(h.state.compileScopeReadyCountInSelection.value, 1)
+    assert.deepEqual(h.state.compileScopeSelectedPageIds.value, [501, 502, 503])
+    h.state.compileScopeSkipReady.value = false
+    await h.state.submitCompileScope(); await h.flush()
+    assert.deepEqual(h.compileRequests.at(-1).payload.page_ids, [501, 502, 503])
+    assert.equal(h.compileRequests.at(-1).payload.resume_existing, false)
+
+    // 3. 切到「按剧本分段」：仅提交所选分段 2 的页码（P03-P04）
+    h.state.specCompilations.value = h.state.specCompilations.value.map((c) => ({ ...c, status: 'succeeded' }))
+    await h.flush()
+    h.state.openCompileScopeDialog()
+    h.state.compileScopeMode.value = 'sections'
+    assert.equal(h.state.compileScopeSections.value.length, 2)
+    h.state.compileScopeSectionIds.value = [20]
+    assert.deepEqual(h.state.compileScopeSelectedPageIds.value, [503, 504])
+    await h.state.submitCompileScope(); await h.flush()
+    assert.deepEqual(h.compileRequests.at(-1).payload.page_ids, [503, 504])
+    assert.equal(h.compileRequests.at(-1).payload.resume_existing, true)
+
+    // 4. 列表筛选「仅过期」时默认展示并选中「当前筛选结果」；切剧本时自动关闭弹窗
+    h.state.specCompilations.value = h.state.specCompilations.value.map((c) => ({ ...c, status: 'succeeded' }))
+    h.state.filterSpecs('stale')
+    await h.flush()
+    h.state.openCompileScopeDialog()
+    assert.equal(h.state.showFilteredScopeOption.value, true)
+    assert.equal(h.state.compileScopeMode.value, 'filtered')
+    assert.deepEqual(h.state.compileScopeSelectedPageIds.value, [502])
+
+    h.state.selectedTaskId.value = null
+    await h.flush()
+    assert.equal(h.state.compileScopeDialogVisible.value, false)
+  } finally { h.close() }
+})
+
+test('绘制作用域激活时切换剧本，不抢跑旧作用域请求也不弹出 Scope changed 错误', async () => {
+  const h = harness('image')
+  try {
+    h.httpMod.setDrawingScope({
+      id: 14,
+      project_id: 1,
+      script_id: 11,
+      render_project_id: 101,
+      render_script_id: 111,
+    })
+    await h.lifecycle.mounted(); await h.flush()
+    h.notifications.length = 0
+
+    let staleCallCount = 0
+    const origListPages = h.imageApi.listImageGenerationPages
+    const origListBatches = h.imageApi.listGenerationBatches
+    h.imageApi.listImageGenerationPages = async (scriptId, opts) => {
+      if (scriptId !== 11) {
+        staleCallCount += 1
+        throw new DOMException('Scope changed', 'AbortError')
+      }
+      return origListPages(scriptId, opts)
+    }
+    h.imageApi.listGenerationBatches = async (scriptId) => {
+      if (scriptId !== 11) {
+        staleCallCount += 1
+        throw new DOMException('Scope changed', 'AbortError')
+      }
+      return origListBatches(scriptId)
+    }
+
+    // 从剧本 11 切到剧本 12：只更新路由等待 DrawingPicker 切换作用域，不发必败请求，零错误 Toast
+    h.state.selectedTaskId.value = 12
+    await h.flush()
+    assert.equal(h.route.query.script_id, '12')
+    assert.equal(staleCallCount, 0)
+    assert.deepEqual(
+      h.notifications.filter((n) => n.level === 'error'),
+      [],
+    )
+
+    // 即使在途请求因切换作用域被取消抛出 AbortError，也不得弹业务失败提示
+    h.httpMod.setDrawingScope(null)
+    h.imageApi.listImageGenerationPages = async () => {
+      throw new DOMException('Scope changed', 'AbortError')
+    }
+    h.imageApi.listGenerationBatches = async () => {
+      throw new DOMException('Scope changed', 'AbortError')
+    }
+    await h.state.loadPages()
+    await h.state.loadBatches()
+    assert.deepEqual(
+      h.notifications.filter((n) => n.level === 'error'),
+      [],
+    )
+  } finally {
+    h.httpMod.setDrawingScope(null)
+    h.close()
+  }
 })

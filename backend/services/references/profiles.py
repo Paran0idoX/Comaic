@@ -25,7 +25,7 @@ from backend.repositories.reference_prompt_cache_repository import (
     build_reference_prompt_cache_key,
 )
 from backend.utils.json_utils import canonical_json
-from backend.utils.output_language import coerce_resolved_output_language
+from backend.utils.output_language import build_output_language_protocol, coerce_resolved_output_language
 
 
 PROMPT_CACHE_FORMAT_VERSION = 1
@@ -57,6 +57,8 @@ def compute_source_hash(
         "output_language": resolved_language.value,
         "source": source_fields,
     }
+    if prompt_type in (ImagePromptType.TAG, ImagePromptType.HYBRID):
+        payload["tag_protocol"] = build_output_language_protocol(resolved_language, scope="reference_prompt")
     if system_prompt_hash is not None:
         payload["system_prompt_hash"] = system_prompt_hash
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()

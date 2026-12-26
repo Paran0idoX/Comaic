@@ -33,6 +33,7 @@ import {
   type ConsistencyTrack,
 } from '@/api/consistencyEvaluation'
 import { apiErrorMessage, extractActiveJobConflict, extractApiErrorParams } from '@/api/errors'
+import { isAbortError, isOutsideDrawingScope } from '@/api/http'
 import {
   continueImagesForBatch,
   generateImagesForPage,
@@ -1537,6 +1538,9 @@ const loadPages = async ({
     pages.value = []
     return false
   }
+  if (isOutsideDrawingScope(projectId, taskId)) {
+    return false
+  }
   if (!silent) loadingPages.value = true
   try {
     const items = await listImageGenerationPages(taskId, {
@@ -1555,7 +1559,8 @@ const loadPages = async ({
       pages.value.some((page) => page.page_id === id),
     )
     return true
-  } catch {
+  } catch (error) {
+    if (isAbortError(error)) return false
     if (token === pageLoadToken && isCurrent() && !silent) {
       pages.value = []
       ElMessage.error(t('imageGeneration.errors.loadPagesFailed'))
@@ -1727,6 +1732,7 @@ const loadConsistencyState = async (followTask: boolean | Event = true) => {
         null,
     )
   } catch (error) {
+    if (isAbortError(error)) return
     if (token === consistencyLoadToken) {
       consistencyReadiness.value = null
       setConsistencyTask(null)
@@ -1747,6 +1753,9 @@ const loadBatches = async () => {
     batches.value = []
     selectedBatchId.value = null
     clearConsistencyState()
+    return
+  }
+  if (isOutsideDrawingScope(projectId, taskId)) {
     return
   }
   const previous = selectedBatchId.value
@@ -1785,7 +1794,7 @@ const loadBatches = async () => {
     }
     if (next === previous) await loadConsistencyState()
   } catch (error) {
-    if (token !== batchLoadToken) return
+    if (isAbortError(error) || token !== batchLoadToken) return
     generationRunBaseline = null
     batches.value = []
     selectedBatchId.value = null
@@ -1800,8 +1809,10 @@ const refreshAll = async () => {
     await Promise.all([loadProjects(), loadWorkflows(), loadNegativePresets()])
     await loadTasks()
     await Promise.all([loadPages(), loadBatches()])
-  } catch {
-    ElMessage.error(t('imageGeneration.errors.loadFailed'))
+  } catch (error) {
+    if (!isAbortError(error)) {
+      ElMessage.error(t('imageGeneration.errors.loadFailed'))
+    }
   } finally {
     loading.value = false
   }
@@ -2545,6 +2556,10 @@ watch(selectedProjectId, () => {
     })
   }
   clearConsistencyState()
+  if (isOutsideDrawingScope(selectedProjectId.value)) {
+    restoringProject = false
+    return
+  }
   void loadTasks()
 })
 

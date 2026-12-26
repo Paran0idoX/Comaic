@@ -18,6 +18,7 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 
 import { apiErrorMessage, extractActiveJobConflict } from '@/api/errors'
+import { isAbortError, isOutsideDrawingScope } from '@/api/http'
 import { listImageGenerationTools } from '@/api/imageGeneration'
 import {
   compileImageSpecs,
@@ -753,6 +754,154 @@ const paginatedPageEntries = computed(() => {
   return filteredPageEntries.value.slice(start, start + specListPageSize.value)
 })
 
+type CompileScopeMode = 'pending' | 'filtered' | 'range' | 'sections' | 'all'
+const compileScopeDialogVisible = ref(false)
+const compileScopeMode = ref<CompileScopeMode>('pending')
+const compileScopeStartPage = ref<number | null>(1)
+const compileScopeEndPage = ref<number | null>(1)
+const compileScopeSectionIds = ref<number[]>([])
+const compileScopeSkipReady = ref(true)
+
+const sortedScriptPages = computed(() =>
+  [...scriptPages.value].sort((left, right) => left.page_no - right.page_no),
+)
+const maxScriptPageNo = computed(() =>
+  sortedScriptPages.value.length > 0
+    ? sortedScriptPages.value[sortedScriptPages.value.length - 1]!.page_no
+    : 0,
+)
+const readyPageIdSet = computed(() => {
+  const readyIds = new Set<number>()
+  for (const entry of allPageEntries.value) {
+    if (entry.isReady && entry.pageId !== null) readyIds.add(entry.pageId)
+  }
+  return readyIds
+})
+const pendingScopePageIds = computed(() =>
+  allPageEntries.value
+    .filter((entry) => !entry.isReady && entry.pageId !== null)
+    .map((entry) => entry.pageId as number),
+)
+const hasActiveSpecFilter = computed(
+  () => quickSpec.value !== 'all' || Boolean(specPageSearch.value.trim()),
+)
+const filteredScopePageIds = computed(() =>
+  filteredPageEntries.value
+    .map((entry) => entry.pageId)
+    .filter((id): id is number => id !== null),
+)
+const showFilteredScopeOption = computed(
+  () =>
+    hasActiveSpecFilter.value &&
+    filteredScopePageIds.value.length > 0 &&
+    filteredScopePageIds.value.length < scriptPages.value.length,
+)
+const compileScopeSections = computed(() => {
+  const grouped = new Map<
+    number,
+    { sectionId: number; sectionNo: number; pageNos: number[]; pageIds: number[] }
+  >()
+  for (const page of sortedScriptPages.value) {
+    if (page.section_no === null || page.section_no === undefined) continue
+    let bucket = grouped.get(page.section_id)
+    if (!bucket) {
+      bucket = {
+        sectionId: page.section_id,
+        sectionNo: page.section_no,
+        pageNos: [],
+        pageIds: [],
+      }
+      grouped.set(page.section_id, bucket)
+    }
+    bucket.pageNos.push(page.page_no)
+    bucket.pageIds.push(page.id)
+  }
+  return [...grouped.values()]
+    .sort((left, right) => left.sectionNo - right.sectionNo || left.sectionId - right.sectionId)
+    .map((item) => ({
+      sectionId: item.sectionId,
+      sectionNo: item.sectionNo,
+      pageStart: item.pageNos[0]!,
+      pageEnd: item.pageNos[item.pageNos.length - 1]!,
+      pageIds: item.pageIds,
+    }))
+})
+const compileRangeValid = computed(() => {
+  const start = compileScopeStartPage.value
+  const end = compileScopeEndPage.value
+  const max = maxScriptPageNo.value
+  return (
+    max > 0 &&
+    start !== null &&
+    end !== null &&
+    Number.isInteger(start) &&
+    Number.isInteger(end) &&
+    start >= 1 &&
+    end >= start &&
+    end <= max
+  )
+})
+const rangeScopePageIds = computed(() => {
+  if (!compileRangeValid.value) return []
+  const start = compileScopeStartPage.value!
+  const end = compileScopeEndPage.value!
+  return sortedScriptPages.value
+    .filter((page) => page.page_no >= start && page.page_no <= end)
+    .map((page) => page.id)
+})
+const sectionScopePageIds = computed(() => {
+  if (!compileScopeSectionIds.value.length) return []
+  const selected = new Set(compileScopeSectionIds.value)
+  return sortedScriptPages.value
+    .filter((page) => selected.has(page.section_id))
+    .map((page) => page.id)
+})
+const compileScopeSelectedPageIds = computed(() => {
+  if (compileScopeMode.value === 'pending') return pendingScopePageIds.value
+  if (compileScopeMode.value === 'filtered') return filteredScopePageIds.value
+  if (compileScopeMode.value === 'range') return rangeScopePageIds.value
+  if (compileScopeMode.value === 'sections') return sectionScopePageIds.value
+  return sortedScriptPages.value.map((page) => page.id)
+})
+const compileScopeReadyCountInSelection = computed(
+  () =>
+    compileScopeSelectedPageIds.value.filter((pageId) => readyPageIdSet.value.has(pageId)).length,
+)
+const compileScopeEffectiveResumeExisting = computed(() =>
+  compileScopeMode.value === 'pending' ? true : compileScopeSkipReady.value,
+)
+const canConfirmCompileScope = computed(
+  () => canCompile.value && compileScopeSelectedPageIds.value.length > 0,
+)
+
+const openCompileScopeDialog = () => {
+  if (!canCompile.value) return
+  if (!sortedScriptPages.value.length) {
+    void compile()
+    return
+  }
+  compileScopeStartPage.value = sortedScriptPages.value[0]?.page_no ?? 1
+  compileScopeEndPage.value = maxScriptPageNo.value || 1
+  compileScopeSectionIds.value = []
+  compileScopeSkipReady.value = true
+  if (showFilteredScopeOption.value) {
+    compileScopeMode.value = 'filtered'
+  } else if (pendingScopePageIds.value.length > 0) {
+    compileScopeMode.value = 'pending'
+  } else {
+    compileScopeMode.value = 'range'
+  }
+  compileScopeDialogVisible.value = true
+}
+
+const submitCompileScope = async () => {
+  if (!canConfirmCompileScope.value) return
+  const pageIds = [...compileScopeSelectedPageIds.value]
+  const resumeExisting = compileScopeEffectiveResumeExisting.value
+  compileScopeDialogVisible.value = false
+  await compile({ pageIds, resumeExisting })
+}
+
 const taskOptionLabel = (task: ComicScript) =>
   `${task.title || `#${task.id}`} · ${t('scripts.config.pagesCount', { count: task.total_pages }, task.total_pages)}`
 
@@ -987,6 +1136,9 @@ const loadProject = async () => {
     selectedTaskId.value = null
     return
   }
+  if (isOutsideDrawingScope(projectId)) {
+    return
+  }
   loadingTasks.value = true
   void loadProjectVisualReferences(projectId, token)
   try {
@@ -1029,7 +1181,7 @@ const loadProject = async () => {
     }
     await loadTask()
   } catch (error) {
-    if (token === projectLoadToken)
+    if (token === projectLoadToken && !isAbortError(error))
       ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   } finally {
     if (token === projectLoadToken) loadingTasks.value = false
@@ -1054,6 +1206,9 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
     scriptPages.value = []
     specs.value = []
     specCompilations.value = []
+    return
+  }
+  if (isOutsideDrawingScope(projectId, taskId)) {
     return
   }
   try {
@@ -1103,7 +1258,7 @@ const loadTask = async (options: { preferActive?: boolean } = {}) => {
       syncCompilationActivity(compilation, projectId, activeJob?.id)
     }
   } catch (error) {
-    if (token === taskLoadToken)
+    if (token === taskLoadToken && !isAbortError(error))
       ElMessage.error(apiErrorMessage(error, t, t('imageSpecs.errors.load')))
   }
 }
@@ -1701,6 +1856,7 @@ watch(selectedProjectId, () => {
 })
 
 watch(selectedTaskId, () => {
+  compileScopeDialogVisible.value = false
   compileFailure.value = null
   compileRunBaseline = null
   if (selectedTaskId.value !== null && queryId(route.query.script_id) !== selectedTaskId.value) {
@@ -1878,7 +2034,7 @@ onBeforeUnmount(() => {
           :icon="MagicStick"
           :loading="compiling"
           :disabled="!canCompile"
-          @click="() => compile()"
+          @click="openCompileScopeDialog"
         >
           {{ primaryCompileLabel }}
         </el-button>
@@ -2222,6 +2378,232 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </template>
+
+    <el-dialog
+      v-model="compileScopeDialogVisible"
+      :title="t('imageSpecs.scopeDialog.title')"
+      width="min(520px, 94vw)"
+      class="compile-scope-dialog"
+      append-to-body
+    >
+      <div class="compile-scope">
+        <div class="compile-scope__summary">
+          <span class="compile-scope__format">
+            {{ t(`imageSpecs.promptTypes.${selectedPromptType}`) }}
+          </span>
+          <strong class="compile-scope__count tabular">
+            {{
+              t(
+                'imageSpecs.scopeDialog.selectedCount',
+                { count: compileScopeSelectedPageIds.length },
+                compileScopeSelectedPageIds.length,
+              )
+            }}
+          </strong>
+        </div>
+
+        <div class="compile-scope__options">
+          <label
+            class="compile-scope-option"
+            :class="{
+              'is-selected': compileScopeMode === 'pending',
+              'is-disabled': pendingScopePageIds.length === 0,
+            }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="pending"
+              :disabled="pendingScopePageIds.length === 0"
+            />
+            <div class="compile-scope-option__copy">
+              <strong class="tabular">
+                {{ t('imageSpecs.scopeDialog.pendingTitle', { count: pendingScopePageIds.length }) }}
+              </strong>
+              <span>
+                {{
+                  pendingScopePageIds.length > 0
+                    ? t('imageSpecs.scopeDialog.pendingHint')
+                    : t('imageSpecs.scopeDialog.pendingEmptyHint')
+                }}
+              </span>
+            </div>
+          </label>
+
+          <label
+            v-if="showFilteredScopeOption"
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'filtered' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="filtered"
+            />
+            <div class="compile-scope-option__copy">
+              <strong class="tabular">
+                {{
+                  t('imageSpecs.scopeDialog.filteredTitle', { count: filteredScopePageIds.length })
+                }}
+              </strong>
+              <span>{{ t('imageSpecs.scopeDialog.filteredHint') }}</span>
+            </div>
+          </label>
+
+          <label
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'range' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="range"
+            />
+            <div class="compile-scope-option__copy">
+              <strong>{{ t('imageSpecs.scopeDialog.rangeTitle') }}</strong>
+              <span>{{ t('imageSpecs.scopeDialog.rangeHint') }}</span>
+            </div>
+          </label>
+
+          <div v-if="compileScopeMode === 'range'" class="compile-scope__subpanel">
+            <div class="compile-scope__range-row">
+              <el-input-number
+                v-model="compileScopeStartPage"
+                size="small"
+                class="tabular"
+                :min="1"
+                :max="maxScriptPageNo || 1"
+                :step="1"
+                step-strictly
+                :controls="false"
+                :placeholder="t('imageSpecs.scopeDialog.rangeStart')"
+                :aria-label="t('imageSpecs.scopeDialog.rangeStart')"
+              />
+              <span class="compile-scope__range-sep">
+                {{ t('imageSpecs.scopeDialog.rangeTo') }}
+              </span>
+              <el-input-number
+                v-model="compileScopeEndPage"
+                size="small"
+                class="tabular"
+                :min="1"
+                :max="maxScriptPageNo || 1"
+                :step="1"
+                step-strictly
+                :controls="false"
+                :placeholder="t('imageSpecs.scopeDialog.rangeEnd')"
+                :aria-label="t('imageSpecs.scopeDialog.rangeEnd')"
+              />
+            </div>
+            <p
+              v-if="
+                compileScopeStartPage !== null &&
+                compileScopeEndPage !== null &&
+                !compileRangeValid
+              "
+              class="compile-scope__error tabular"
+              role="alert"
+            >
+              {{ t('imageSpecs.scopeDialog.rangeInvalid', { max: maxScriptPageNo }) }}
+            </p>
+          </div>
+
+          <label
+            v-if="compileScopeSections.length > 0"
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'sections' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="sections"
+            />
+            <div class="compile-scope-option__copy">
+              <strong>{{ t('imageSpecs.scopeDialog.sectionsTitle') }}</strong>
+              <span>{{ t('imageSpecs.scopeDialog.sectionsHint') }}</span>
+            </div>
+          </label>
+
+          <div
+            v-if="compileScopeMode === 'sections' && compileScopeSections.length > 0"
+            class="compile-scope__subpanel"
+          >
+            <el-select
+              v-model="compileScopeSectionIds"
+              multiple
+              filterable
+              collapse-tags
+              collapse-tags-tooltip
+              class="compile-scope__sections-select"
+              :aria-label="t('imageSpecs.scopeDialog.sectionsPlaceholder')"
+              :placeholder="t('imageSpecs.scopeDialog.sectionsPlaceholder')"
+            >
+              <el-option
+                v-for="sec in compileScopeSections"
+                :key="sec.sectionId"
+                :value="sec.sectionId"
+                :label="
+                  t('imageSpecs.scopeDialog.sectionOption', {
+                    no: sec.sectionNo,
+                    start: String(sec.pageStart).padStart(2, '0'),
+                    end: String(sec.pageEnd).padStart(2, '0'),
+                    count: sec.pageIds.length,
+                  })
+                "
+              />
+            </el-select>
+          </div>
+
+          <label
+            class="compile-scope-option"
+            :class="{ 'is-selected': compileScopeMode === 'all' }"
+          >
+            <input
+              v-model="compileScopeMode"
+              type="radio"
+              name="image-spec-compile-scope"
+              value="all"
+            />
+            <div class="compile-scope-option__copy">
+              <strong class="tabular">
+                {{ t('imageSpecs.scopeDialog.allTitle', { count: sortedScriptPages.length }) }}
+              </strong>
+              <span>{{ t('imageSpecs.scopeDialog.allHint') }}</span>
+            </div>
+          </label>
+        </div>
+
+        <el-checkbox
+          v-if="compileScopeMode !== 'pending' && compileScopeReadyCountInSelection > 0"
+          v-model="compileScopeSkipReady"
+          class="compile-scope__skip-ready"
+        >
+          {{
+            t('imageSpecs.scopeDialog.skipReadyLabel', {
+              count: compileScopeReadyCountInSelection,
+            })
+          }}
+        </el-checkbox>
+      </div>
+
+      <template #footer>
+        <el-button @click="compileScopeDialogVisible = false">{{ t('projects.cancel') }}</el-button>
+        <el-button
+          type="primary"
+          :loading="compiling"
+          :disabled="!canConfirmCompileScope"
+          @click="submitCompileScope"
+        >
+          {{
+            t('imageSpecs.scopeDialog.submit', { count: compileScopeSelectedPageIds.length })
+          }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <ImageSpecConfigDrawer
       :visible="configDrawerVisible"
@@ -2876,5 +3258,155 @@ onBeforeUnmount(() => {
   .dialog-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+:global(.compile-scope-dialog .el-dialog__header) {
+  margin-right: 0;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--c-border-subtle);
+}
+
+:global(.compile-scope-dialog .el-dialog__title) {
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+:global(.compile-scope-dialog .el-dialog__body) {
+  padding: 16px 20px;
+}
+
+:global(.compile-scope-dialog .el-dialog__footer) {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--c-border-subtle);
+}
+
+.compile-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.compile-scope__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface-subtle);
+}
+
+.compile-scope__format {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--c-accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--c-accent-soft);
+  color: var(--c-accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.compile-scope__count {
+  color: var(--c-ink-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.compile-scope__options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compile-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-surface);
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.compile-scope-option.is-selected {
+  border-color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+
+.compile-scope-option.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.compile-scope-option input {
+  margin-top: 3px;
+  accent-color: var(--c-accent);
+}
+
+.compile-scope-option__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compile-scope-option__copy strong {
+  color: var(--c-ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.compile-scope-option__copy span {
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.compile-scope__subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0 4px 26px;
+}
+
+.compile-scope__range-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compile-scope__range-row :deep(.el-input-number) {
+  width: 112px;
+}
+
+.compile-scope__range-sep {
+  color: var(--c-ink-muted);
+  font-size: 12.5px;
+}
+
+.compile-scope__error {
+  margin: 0;
+  color: var(--c-job-failed-fg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.compile-scope__sections-select {
+  width: 100%;
+}
+
+.compile-scope__skip-ready {
+  height: auto;
+  align-items: flex-start;
+  white-space: normal;
+  line-height: 1.45;
 }
 </style>
