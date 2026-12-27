@@ -16,6 +16,7 @@ from backend.api.schemas.outline import (
     CreateProjectCharacterRequest,
     ExtractCharactersJobResponse,
     ExtractCharactersRequest,
+    OutlineAskCardSchema,
     OutlineChatStreamRequest,
     OutlineMessageResponse,
     OutlineSessionResponse,
@@ -100,6 +101,9 @@ async def resolve_outline_session(
         history_messages = await OutlineService.load_conversation_messages(
             thread_id=thread_id,
         )
+        pending_ask_payload = await OutlineService.load_pending_ask_user(
+            thread_id=thread_id,
+        )
 
         return ResolveOutlineSessionResponse(
             session_id=session_id,
@@ -109,6 +113,11 @@ async def resolve_outline_session(
             outline_versions=outline_versions,
             characters=character_items,
             pending_extraction=pending_response,
+            pending_ask=(
+                OutlineAskCardSchema.model_validate(pending_ask_payload)
+                if pending_ask_payload is not None
+                else None
+            ),
             messages=[
                 OutlineMessageResponse(
                     role=message["role"],
@@ -137,6 +146,12 @@ def stream_outline_chat(
                 thread_id=request.thread_id,
                 output_language=request.output_language,
                 ui_locale=locale,
+                message=request.message,
+                ask_answers=(
+                    request.ask_answers.model_dump(mode="json")
+                    if request.ask_answers is not None
+                    else None
+                ),
             )
     except Exception as exc:
         raise http_exception(exc, locale) from exc
@@ -146,13 +161,15 @@ def stream_outline_chat(
             async for event_name, payload in OutlineService.stream_chat(
                 session_factory=session_factory,
                 chat_context=chat_context,
-                message=request.message,
+                message=chat_context.get("effective_message", request.message),
                 request_id=request.request_id,
             ):
                 if event_name == "token":
                     yield sse_event("token", payload)
                 elif event_name == "outline_saved":
                     yield sse_event("outline_saved", {"outline": serialize_outline_version(payload)})
+                elif event_name == "ask_user":
+                    yield sse_event("ask_user", {"ask": payload})
                 elif event_name == "done":
                     saved_version = payload.get("outline")
                     yield sse_event(
@@ -164,6 +181,7 @@ def stream_outline_chat(
                                 if saved_version is not None
                                 else None
                             ),
+                            "ask_user": payload.get("ask_user"),
                         },
                     )
         except Exception as exc:  # noqa: BLE001

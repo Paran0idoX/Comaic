@@ -24,6 +24,7 @@ from backend.decision_clients.factory import JevConfigInput, get_jev_config_snap
 from backend.i18n.errors import AppError, translate
 from backend.jobs.models import BackgroundJob
 from backend.jobs.repository import JobRepository, active_job_error_params
+from backend.llm_clients.concurrency import AdaptiveConcurrencyController
 from backend.llm_clients.factory import (
     LLMConfigInput,
     build_llm_config_input,
@@ -129,7 +130,7 @@ class ScriptConcurrency:
     generation: asyncio.Semaphore
     review: asyncio.Semaphore
     decision: asyncio.Semaphore
-    llm: asyncio.Semaphore
+    llm: AdaptiveConcurrencyController
 
     @classmethod
     def create(cls, section_limit: int) -> "ScriptConcurrency":
@@ -138,7 +139,7 @@ class ScriptConcurrency:
             generation=asyncio.Semaphore(limit),
             review=asyncio.Semaphore(limit),
             decision=asyncio.Semaphore(JEV_MAX_CONCURRENCY),
-            llm=asyncio.Semaphore(LLM_MAX_CONCURRENCY),
+            llm=AdaptiveConcurrencyController(LLM_MAX_CONCURRENCY),
         )
 
 

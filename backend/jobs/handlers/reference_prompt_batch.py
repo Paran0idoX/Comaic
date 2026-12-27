@@ -13,6 +13,17 @@ from backend.i18n.errors import app_error_from_exception
 from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
+from backend.llm_clients.concurrency import (
+    AdaptiveConcurrencyController,
+    concurrency_controller_scope,
+)
+from backend.llm_clients.prompt_cache import (
+    PrefixCacheWarmupGate,
+    active_warmup_gate,
+    warmup_gate_scope,
+)
+from backend.llm_clients.resilience import cancel_token_scope
+from backend.llm_clients.usage import LLMUsageTracker, llm_usage_scope
 from backend.models.enums import (
     CompilationStatus,
     JobKind,
@@ -125,11 +136,20 @@ class ReferencePromptBatchHandler:
 
         ctx.raise_if_cancelled()
         plan = planned["plan"]
-        generated_prompts = await _await_cancellable(
-            ReferencePromptCacheService.generate_prompts(plan),
-            ctx.cancel_token,
-            ctx.job_id,
-        )
+        warmup_gate = active_warmup_gate()
+        if warmup_gate is not None:
+            async with warmup_gate.enter(ctx.cancel_token):
+                generated_prompts = await _await_cancellable(
+                    ReferencePromptCacheService.generate_prompts(plan),
+                    ctx.cancel_token,
+                    ctx.job_id,
+                )
+        else:
+            generated_prompts = await _await_cancellable(
+                ReferencePromptCacheService.generate_prompts(plan),
+                ctx.cancel_token,
+                ctx.job_id,
+            )
         ctx.raise_if_cancelled()
 
         finalize_kwargs = {
@@ -153,6 +173,7 @@ class ReferencePromptBatchHandler:
         total: int,
         completed: int,
         failed: int,
+        llm_usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return {
             "project_id": project_id,
@@ -164,6 +185,11 @@ class ReferencePromptBatchHandler:
                 "failed": failed,
                 "total": total,
             },
+            **(
+                {"llm_usage": llm_usage}
+                if isinstance(llm_usage, dict) and llm_usage.get("calls", 0) > 0
+                else {}
+            ),
         }
 
     async def run(self, ctx: JobContext) -> JobRunOutcome:
@@ -201,7 +227,9 @@ class ReferencePromptBatchHandler:
                 ),
             )
 
-        semaphore = asyncio.Semaphore(concurrency)
+        usage_tracker = LLMUsageTracker()
+        concurrency_controller = AdaptiveConcurrencyController(concurrency)
+        warmup_gate = PrefixCacheWarmupGate() if total > 1 else None
         owner_locks: dict[tuple[str, int | None], asyncio.Lock] = {}
         for item in items:
             owner_locks.setdefault(_owner_lock_key(item), asyncio.Lock())
@@ -217,7 +245,7 @@ class ReferencePromptBatchHandler:
             # 先按主体加锁再占并发槽，避免同人物多个造型把其它主体的并发槽位占满。
             async with owner_lock:
                 ctx.raise_if_cancelled()
-                async with semaphore:
+                async with concurrency_controller:
                     ctx.raise_if_cancelled()
                     await ctx.progress(
                         {
@@ -237,6 +265,8 @@ class ReferencePromptBatchHandler:
                             item=item,
                         )
                     except (JobCancelledError, asyncio.CancelledError):
+                        if ctx.is_cancelled:
+                            raise JobCancelledError(f"Job {ctx.job_id} was cancelled") from None
                         raise
                     except Exception as exc:  # noqa: BLE001 - 单项失败隔离，不阻断同批其余对象
                         error = app_error_from_exception(exc)
@@ -273,10 +303,16 @@ class ReferencePromptBatchHandler:
                         }
                     )
 
-        item_tasks: set[asyncio.Task[None]] = {
-            asyncio.create_task(_run_item(index, item))
-            for index, item in enumerate(items)
-        }
+        with (
+            llm_usage_scope(usage_tracker),
+            concurrency_controller_scope(concurrency_controller),
+            cancel_token_scope(ctx.cancel_token),
+            warmup_gate_scope(warmup_gate),
+        ):
+            item_tasks: set[asyncio.Task[None]] = {
+                asyncio.create_task(_run_item(index, item))
+                for index, item in enumerate(items)
+            }
         cancel_watcher = asyncio.create_task(ctx.cancel_token.wait())
 
         try:
@@ -345,6 +381,7 @@ class ReferencePromptBatchHandler:
             total=total,
             completed=completed,
             failed=failed,
+            llm_usage=usage_tracker.to_summary(),
         )
         if failed > 0:
             return JobRunOutcome(

@@ -27,6 +27,8 @@ import {
   type ApplyCharacterExtractionPayload,
   type CharacterExtractionProposal,
   type CreateProjectCharacterPayload,
+  type OutlineAskAnswersPayload,
+  type OutlineAskCard,
   type OutlineVersion,
   type ProjectCharacter,
   type ProjectCharacterUsage,
@@ -40,6 +42,7 @@ import CharacterExtractionDiffDrawer from '@/components/outline/CharacterExtract
 import ConversationPanel, {
   type ConversationMessage,
 } from '@/components/outline/ConversationPanel.vue'
+import type { AskCardSubmission } from '@/components/outline/askCard'
 import OutlinePanel, { type SaveOutlineRequestPayload } from '@/components/outline/OutlinePanel.vue'
 import ProjectCharacterDialog from '@/components/outline/ProjectCharacterDialog.vue'
 import {
@@ -100,6 +103,7 @@ const messages = ref<ConversationMessage[]>([])
 const versions = ref<OutlineVersion[]>([])
 const characters = ref<ProjectCharacter[]>([])
 const pendingExtraction = ref<CharacterExtractionProposal | null>(null)
+const pendingAsk = ref<OutlineAskCard | null>(null)
 const messageId = ref(1)
 const activeOutlineTab = ref<OutlinePanelTab>(parseOutlineTab(route.query.tab))
 const mobilePane = ref<'chat' | 'outline'>(
@@ -660,6 +664,7 @@ const resetSessionState = () => {
   versions.value = []
   characters.value = []
   pendingExtraction.value = null
+  pendingAsk.value = null
 }
 
 const checkLlmConfig = async () => {
@@ -690,6 +695,7 @@ const loadOutlineSession = async () => {
     versions.value = session.outline_versions
     characters.value = allCharacters ?? session.characters
     pendingExtraction.value = session.pending_extraction
+    pendingAsk.value = session.pending_ask ?? null
     messages.value = session.messages.map((message) => ({
       id: messageId.value++,
       role: message.role,
@@ -734,9 +740,13 @@ const handleProjectSelected = async (projectId: number) => {
   await router.replace({ query: { project_id: String(projectId) } })
 }
 
-const sendMessage = async (content: string) => {
+const sendMessage = async (
+  content: string,
+  askAnswers: OutlineAskAnswersPayload | null = null,
+) => {
   if (!threadId.value || streaming.value || llmConfigMissing.value) return
 
+  pendingAsk.value = null
   const userMessage: ConversationMessage = {
     id: messageId.value++,
     role: 'user',
@@ -770,10 +780,13 @@ const sendMessage = async (content: string) => {
     ]
   }
 
+  let receivedAsk: OutlineAskCard | null = null
+
   try {
     await streamOutlineChat({
       threadId: conversationThread,
       message: content,
+      askAnswers,
       outputLanguage: outputLanguage.value,
       signal: controller.signal,
       onToken: (text) => {
@@ -787,11 +800,26 @@ const sendMessage = async (content: string) => {
         if (!isCurrentConversation()) return
         mergeSavedVersion(saved)
       },
-      onDone: (_doneThreadId, saved) => {
+      onAskUser: (ask) => {
+        if (!isCurrentConversation() || controller.signal.aborted) return
+        receivedAsk = ask
+        pendingAsk.value = ask
+      },
+      onDone: (_doneThreadId, saved, doneAsk) => {
         if (!isCurrentConversation()) return
         if (saved) mergeSavedVersion(saved)
+        const finalAsk = doneAsk ?? receivedAsk
+        if (finalAsk) {
+          pendingAsk.value = finalAsk
+        }
         updateMessage(agentMessageId, (message) => ({
           ...message,
+          content:
+            message.content.trim().length > 0
+              ? message.content
+              : finalAsk
+                ? t('outline.conversation.askCard.promptFallback')
+                : message.content,
           streaming: false,
         }))
       },
@@ -826,6 +854,10 @@ const sendMessage = async (content: string) => {
       }))
     }
   }
+}
+
+const handleSubmitAsk = (submission: AskCardSubmission) => {
+  void sendMessage(submission.displayMessage, submission.payload)
 }
 
 const applyProjectSwitch = (nextProjectId: number | null, previousProjectId: number | null) => {
@@ -1049,7 +1081,9 @@ watch(routeProjectId, (nextProjectId) => {
             :loading="loading"
             :streaming="streaming"
             :disabled="isChatDisabled"
+            :pending-ask="pendingAsk"
             @send="sendMessage"
+            @submit-ask="handleSubmitAsk"
             @cancel="abortActiveChat(true)"
           />
         </div>

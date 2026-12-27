@@ -1,12 +1,28 @@
-import logging
 import asyncio
+import logging
 import re
+import time
 from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
+
+from backend.llm_clients.concurrency import active_concurrency_controller
+from backend.llm_clients.resilience import (
+    LLMErrorCategory,
+    classify_llm_error,
+    compute_backoff_seconds,
+    current_cancel_token,
+    extract_http_status_code,
+    extract_retry_after_seconds,
+    sleep_with_cancel,
+)
+from backend.llm_clients.usage import (
+    LLMUsageCallbackHandler,
+    active_usage_tracker,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -18,6 +34,27 @@ class StructuredOutputError(ValueError):
     """结构化输出调用失败，通常表示模型没有按 response_format 返回结果。"""
 
 
+def _attach_usage_callback(
+    config: RunnableConfig | None,
+) -> RunnableConfig | None:
+    """若当前协程作用域挂载了 LLMUsageTracker，则无侵入注入统计回调。"""
+
+    tracker = active_usage_tracker()
+    if tracker is None:
+        return config
+    handler = LLMUsageCallbackHandler(tracker)
+    merged: dict[str, Any] = dict(config or {})
+    existing = merged.get("callbacks")
+    if existing is None:
+        merged["callbacks"] = [handler]
+    elif isinstance(existing, list):
+        merged["callbacks"] = [*existing, handler]
+    else:
+        # 兼容 CallbackManager 等非 list 形态：不破坏调用方自定义回调。
+        return config
+    return merged  # type: ignore[return-value]
+
+
 async def ainvoke_structured_with_retries(
     agent: Any,
     *,
@@ -25,41 +62,64 @@ async def ainvoke_structured_with_retries(
     response_model: type[ResponseT],
     operation: str,
     max_retries: int = 3,
+    max_transient_retries: int = 4,
+    backoff_base_seconds: float = 1.0,
+    backoff_max_seconds: float = 30.0,
     config: RunnableConfig | None = None,
     validator: Callable[[ResponseT], None] | None = None,
     input_mode: str = "agent_state",
     safe_errors: bool = False,
+    cancel_token: asyncio.Event | None = None,
 ) -> ResponseT:
-    """调用使用 response_format 的 Agent，并在结构化结果不可用时自动重试。
+    """调用使用 response_format 的 Agent，分离瞬态传输退避与结构化校验重试。
 
-    这里是 Agent 层的通用封装，只负责读取和校验 structured_response；
-    不解析自然语言、Markdown 代码块或文件输出，也不处理数据库落库。
+    - 永久错误（400/401/403/404/422）：立即中止，避免无意义空转。
+    - 限流/瞬态故障（429/5xx/超时/断流）：按可中断 Full-Jitter 退避重试，
+      不消耗结构化校验次数也不污染消息上下文，并上报给自适应并发控制器。
+    - 结构化解析/业务校验失败：附加错误指引重试（最多 max_retries 次）。
     """
 
+    validation_limit = max(1, int(max_retries))
+    transient_limit = max(0, int(max_transient_retries))
+    effective_cancel = cancel_token if cancel_token is not None else current_cancel_token()
+
+    validation_attempt = 1
+    transient_failures = 0
+    last_validation_error: Exception | None = None
     last_error: Exception | None = None
-    for attempt in range(1, max_retries + 1):
+
+    while validation_attempt <= validation_limit:
         attempt_messages = _messages_for_attempt(
             messages=messages,
-            attempt=attempt,
-            last_error=last_error,
+            attempt=validation_attempt,
+            last_error=last_validation_error,
             response_model=response_model,
         )
+        invoke_config = _attach_usage_callback(config)
         logger.info(
-            "Structured output invoking operation=%s model=%s attempt=%s/%s",
+            "Structured output invoking operation=%s model=%s attempt=%s/%s transient_retries=%s/%s",
             operation,
             response_model.__name__,
-            attempt,
-            max_retries,
+            validation_attempt,
+            validation_limit,
+            transient_failures,
+            transient_limit,
         )
 
+        started = time.monotonic()
+        controller = active_concurrency_controller()
         try:
             if input_mode == "messages":
-                result_state = await agent.ainvoke(attempt_messages, config=config)
+                result_state = await agent.ainvoke(attempt_messages, config=invoke_config)
             else:
                 result_state = await agent.ainvoke(
                     {"messages": attempt_messages},
-                    config=config,
+                    config=invoke_config,
                 )
+            elapsed = time.monotonic() - started
+            if controller is not None:
+                controller.record_outcome(elapsed)
+
             response = _parse_structured_response(
                 result_state=result_state,
                 response_model=response_model,
@@ -67,39 +127,89 @@ async def ainvoke_structured_with_retries(
             if validator is not None:
                 validator(response)
             logger.info(
-                "Structured output completed operation=%s model=%s attempt=%s/%s",
+                "Structured output completed operation=%s model=%s attempt=%s/%s elapsed_ms=%s",
                 operation,
                 response_model.__name__,
-                attempt,
-                max_retries,
+                validation_attempt,
+                validation_limit,
+                round(elapsed * 1000),
             )
             return response
         except asyncio.CancelledError:
             raise
-        except (StructuredOutputError, ValidationError, ValueError, TypeError) as exc:
-            last_error = _safe_exception(exc) if safe_errors else exc
-            logger.warning(
-                "Structured output failed operation=%s model=%s attempt=%s/%s error=%s",
-                operation,
-                response_model.__name__,
-                attempt,
-                max_retries,
-                last_error,
-            )
         except Exception as exc:
-            last_error = _safe_exception(exc) if safe_errors else exc
+            elapsed = time.monotonic() - started
+            category = classify_llm_error(
+                exc, validation_error_types=(StructuredOutputError,)
+            )
+            if category == LLMErrorCategory.CANCELLED:
+                raise
+
+            safe_exc = _safe_exception(exc) if safe_errors else exc
+            status_code = extract_http_status_code(exc)
+
+            if category == LLMErrorCategory.PERMANENT:
+                logger.warning(
+                    "Structured output failed permanently operation=%s model=%s status=%s error=%s",
+                    operation,
+                    response_model.__name__,
+                    status_code,
+                    safe_exc,
+                )
+                raise StructuredOutputError(
+                    f"{operation} failed permanently for {response_model.__name__}: {safe_exc}"
+                ) from exc
+
+            if category in (LLMErrorCategory.RATE_LIMITED, LLMErrorCategory.TRANSIENT):
+                is_rate_limited = category == LLMErrorCategory.RATE_LIMITED
+                if controller is not None:
+                    controller.record_outcome(
+                        elapsed,
+                        rate_limited=is_rate_limited,
+                        transient_error=not is_rate_limited,
+                    )
+                last_error = safe_exc
+                transient_failures += 1
+                logger.warning(
+                    "Structured output transient failure operation=%s model=%s category=%s status=%s retry=%s/%s error=%s",
+                    operation,
+                    response_model.__name__,
+                    category.value,
+                    status_code,
+                    transient_failures,
+                    transient_limit,
+                    safe_exc,
+                )
+                if transient_failures > transient_limit:
+                    break
+                retry_after = extract_retry_after_seconds(
+                    exc, max_delay=backoff_max_seconds
+                )
+                delay = compute_backoff_seconds(
+                    transient_failures,
+                    base_delay=backoff_base_seconds,
+                    max_delay=backoff_max_seconds,
+                    retry_after=retry_after,
+                )
+                await sleep_with_cancel(delay, effective_cancel)
+                continue
+
+            # VALIDATION 类别：走结构化反馈纠偏，不计入传输故障。
+            last_validation_error = safe_exc
+            last_error = safe_exc
             logger.warning(
-                "Structured output invocation failed operation=%s model=%s attempt=%s/%s error=%s",
+                "Structured output validation failed operation=%s model=%s attempt=%s/%s error=%s",
                 operation,
                 response_model.__name__,
-                attempt,
-                max_retries,
-                last_error,
+                validation_attempt,
+                validation_limit,
+                safe_exc,
             )
+            validation_attempt += 1
 
     raise StructuredOutputError(
         f"{operation} failed to return valid {response_model.__name__} "
-        f"after {max_retries} attempts: {last_error}"
+        f"after {validation_limit} validation attempts and {transient_failures} transient retries: {last_error}"
     )
 
 

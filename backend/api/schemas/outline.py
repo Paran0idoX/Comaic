@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from backend.api.schemas.jobs import JobResponse
 from backend.models.enums import (
@@ -123,6 +123,37 @@ class OutlineMessageResponse(BaseModel):
     content: str
 
 
+class OutlineAskQuestionSchema(BaseModel):
+    """结构化澄清问答卡片中的单个问题。"""
+
+    id: str = Field(min_length=1, max_length=32)
+    question: str = Field(min_length=1, max_length=300)
+    options: list[str] = Field(min_length=2, max_length=6)
+    multi_select: bool = False
+    recommended: str | None = None
+
+
+class OutlineAskCardSchema(BaseModel):
+    """大纲共创交互式问答卡片载荷。"""
+
+    ask_id: str = Field(min_length=1, max_length=64)
+    questions: list[OutlineAskQuestionSchema] = Field(min_length=1, max_length=4)
+
+
+class OutlineAskAnswerItemRequest(BaseModel, extra="forbid"):
+    question_id: str = Field(min_length=1, max_length=32)
+    question: str = Field(min_length=1, max_length=300)
+    selected_options: list[str] = Field(default_factory=list, max_length=6)
+    custom_text: str = Field(default="", max_length=1000)
+    skipped: bool = False
+
+
+class OutlineAskAnswersRequest(BaseModel, extra="forbid"):
+    ask_id: str = Field(min_length=1, max_length=64)
+    answers: list[OutlineAskAnswerItemRequest] = Field(default_factory=list, max_length=4)
+    skipped_all: bool = False
+
+
 class ExtractedCharacterPayload(BaseModel):
     character_key: str = Field(min_length=1, max_length=120)
     name: str = Field(min_length=1, max_length=255)
@@ -200,11 +231,19 @@ class ResolveOutlineSessionResponse(OutlineSessionResponse):
     outline_versions: list[OutlineVersionResponse] = Field(default_factory=list)
     characters: list[ProjectCharacterResponse] = Field(default_factory=list)
     pending_extraction: CharacterExtractionProposalResponse | None = None
+    pending_ask: OutlineAskCardSchema | None = None
     messages: list[OutlineMessageResponse] = Field(default_factory=list)
 
 
 class OutlineChatStreamRequest(BaseModel, extra="forbid"):
     request_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     thread_id: str = Field(min_length=1)
-    message: str = Field(min_length=1)
+    message: str = Field(default="")
+    ask_answers: OutlineAskAnswersRequest | None = None
     output_language: AIOutputLanguage | None = None
+
+    @model_validator(mode="after")
+    def _validate_message_or_answers(self) -> "OutlineChatStreamRequest":
+        if not self.message.strip() and self.ask_answers is None:
+            raise ValueError("Either message or ask_answers must be provided.")
+        return self

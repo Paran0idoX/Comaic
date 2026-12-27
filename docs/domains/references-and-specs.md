@@ -97,7 +97,7 @@
   - 变更仅使受影响页的准备过期，原选图保留为待核对，既有候选图保留，且不影响已冻结出图批次；再次准备时，来源 Hash 与目标 `prompt_type` 相同的页面复用已有 ShotPlan 与规格。
 - **后台执行与并发安全**：
   - ImageSpec 编译通过 `backend/jobs` 的 `llm` 通道执行（`ImageSpecCompileHandler`）：`POST /api/image-specs/scripts/{script_id}/compile` 在单事务内校验脚本审查状态与预设、冻结页面快照与预设快照（严禁写入 API Key）、按 `active_key = "image_spec_compile:script:{script_id}"` 互斥建 Job 并返回 `202 { job, task }`（重复提交返回 `409 job.already_active` 且不残留孤儿编译记录）。
-  - 并发镜头规划（`plan_page_from_snapshot`）只操作不可变快照字典，绝不共享 SQLAlchemy `Session`；每页编译落库经 `ctx.db_if_lease_active` 打开独立短会话并检查 `run_token` 租约。
+  - 并发镜头规划（`plan_page_from_snapshot`）只操作不可变快照字典，绝不共享 SQLAlchemy `Session`；`ShotPlannerAgent` 输入按“共享协议与控制在前、单页脚本在后”排布，后台批量编译使用 `AdaptiveConcurrencyController` 自适应限流并启用 `PrefixCacheWarmupGate` 预热前缀缓存，在 Job `result.llm_usage` 汇总缓存命中率；每页编译落库经 `ctx.db_if_lease_active` 打开独立短会话并检查 `run_token` 租约。
   - 调用 `POST /api/jobs/{id}/suspend` 可在 `<1s` 内取消在途 LLM 规划任务并将编译状态置为 `suspended`，已完成页面保留供后续续跑；租约过期对账转为 `suspended`（`image_spec.compilation_interrupted`），不写入本地化原文。
 - **底模与采样器边界**：底模、LoRA、采样器完全交由 ComfyUI workflow 管理，不进入项目数据模型或资产角色枚举。
 

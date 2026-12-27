@@ -30,6 +30,9 @@ from backend.utils.output_language import (
 )
 from backend.utils.script_review_rule_loader import get_script_review_rule_snapshot, render_script_review_rules
 from backend.agents.structured_output import ainvoke_structured_with_retries, StructuredOutputError
+from backend.llm_clients.prompt_cache import PrefixCacheWarmupGate
+from backend.llm_clients.resilience import current_cancel_token
+from backend.llm_clients.usage import LLMUsageTracker, active_usage_tracker, llm_usage_scope
 from backend.utils.prompt_loader import PromptLoader
 
 
@@ -63,11 +66,13 @@ class ScriptSupervisorAgent:
         decision_slots: asyncio.Semaphore | None = None,
         llm_slots: asyncio.Semaphore | None = None,
         output_language: ResolvedOutputLanguage | str = ResolvedOutputLanguage.CHINESE,
+        prefix_cache_warmup: bool = False,
     ):
         """初始化监督 Agent；输出由 response_format 约束为 passed/reviews。"""
 
         del read_only
         self.output_language = coerce_resolved_output_language(output_language)
+        self.prefix_cache_warmup = bool(prefix_cache_warmup)
         self.llm = llm
         if llm is not None and getattr(llm, "global_system_prompt", None):
             # 外部注入的原生模型同样复制隔离，不能修改 Writer 正在共享的实例。
@@ -149,9 +154,15 @@ class ScriptSupervisorAgent:
         context = dict(outline=outline, current_section=current_section,
                        section_scenes=section_scenes, section_characters=section_characters,
                        outline_characters=outline_characters)
+        # 多页并发走 LLM 复审且启用预热时，首请求先预热本分段共享前缀缓存再放行其余页。
+        section_warmup_gate = (
+            PrefixCacheWarmupGate()
+            if (self.prefix_cache_warmup and len(pages) > 1)
+            else None
+        )
         # 一页完成初筛就可以回退，不等待整段 Jev；异常/取消必须收尾所有兄弟请求。
         tasks = [asyncio.create_task(self._review_page(page=page, context=context,
-                  on_page_review=on_page_review)) for page in pages]
+                  on_page_review=on_page_review, warmup_gate=section_warmup_gate)) for page in pages]
         try:
             reviews = await asyncio.gather(*tasks)
         finally:
@@ -179,7 +190,8 @@ class ScriptSupervisorAgent:
 
     @traceable(name="script_supervisor.review_page", process_inputs=_trace_review_inputs)
     async def _review_page(self, *, page: dict, context: dict,
-                           on_page_review: Callable[[dict], Awaitable[None]] | None) -> dict:
+                           on_page_review: Callable[[dict], Awaitable[None]] | None,
+                           warmup_gate: PrefixCacheWarmupGate | None = None) -> dict:
         """逐页独立路由；所有分段共用请求名额，只返回当前目标页的结论。"""
         page_no = int(page["page_no"])
         passed = (await self._precheck_page(page=page, **context)
@@ -197,16 +209,27 @@ class ScriptSupervisorAgent:
                         "jev_not_cleared" if self.jev_config.script_supervisor_enabled else "jev_disabled")
             queued = time.monotonic()
             started = None
+            page_usage_tracker = LLMUsageTracker(parent=active_usage_tracker())
             try:
-                async with self._llm_slots:
-                    started = time.monotonic()
-                    llm_reviews = (await self._review_with_llm(
-                        pages=[page],
-                        readonly_pages=context["current_section"].get("adjacent", {}).get(page_no, []),
-                        **context,
-                    ))["reviews"]
-                    self._validate_response(ScriptSupervisorResponse.model_validate({"reviews": llm_reviews}),
-                                            expected_page_nos={page_no})
+                async def _invoke_llm_review():
+                    nonlocal started
+                    async with self._llm_slots:
+                        started = time.monotonic()
+                        with llm_usage_scope(page_usage_tracker):
+                            llm_reviews = (await self._review_with_llm(
+                                pages=[page],
+                                readonly_pages=context["current_section"].get("adjacent", {}).get(page_no, []),
+                                **context,
+                            ))["reviews"]
+                        self._validate_response(ScriptSupervisorResponse.model_validate({"reviews": llm_reviews}),
+                                                expected_page_nos={page_no})
+                        return llm_reviews
+
+                if warmup_gate is not None:
+                    async with warmup_gate.enter(current_cancel_token()):
+                        llm_reviews = await _invoke_llm_review()
+                else:
+                    llm_reviews = await _invoke_llm_review()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -224,10 +247,17 @@ class ScriptSupervisorAgent:
                             for check in review.get("rule_results", []))
             review["summary_code"] = ("script.review.llm_uncertain" if review["passed"] and uncertain else
                                       "script.review.llm_passed" if review["passed"] else "script.review.llm_blocked")
+            page_summary = page_usage_tracker.to_summary()
             self.diagnostics[page_no]["llm"] = {
                 "status": ScriptReviewStageStatus.COMPLETED.value,
                 "queue_ms": round((started - queued) * 1000),
                 "elapsed_ms": round((time.monotonic() - started) * 1000),
+                **({"usage": {
+                    "input_tokens": page_summary["input_tokens"],
+                    "output_tokens": page_summary["output_tokens"],
+                    "cached_input_tokens": page_summary["cached_input_tokens"],
+                    "cache_hit_rate": page_summary["cache_hit_rate"],
+                }} if page_summary["calls"] > 0 else {}),
                 "rule_results": review.get("rule_results", []),
             }
         if on_page_review is not None:

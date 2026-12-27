@@ -9,6 +9,7 @@
 - **主子 Agent 分工与人工编辑**：
   - `OutlineAgent` 负责自然对话、引导用户与判断是否需要更新大纲，**不负责落库**；短期记忆由 `backend/db/checkpointer.py` 工厂注入，调用必传 `thread_id`。当前大纲作为本轮临时 system context 传给主 Agent，**不作为用户消息写入 checkpoint**。
   - 主 Agent 通过本地 tool 调用子 Agent `OutlineUpdateAgent` 产出新大纲文本；`POST /api/outline/chat/stream` 保持请求内逐 token 交互流式输出，产出新大纲时直接保存为新 `outline_version`（`source=ai`）并推送 `outline_saved` 事件，**默认不动 `project_character` 角色表**。
+  - 信息不足需要确认 1–3 个关键创作方向时，主 Agent 可调用回合终结式 `ask_user` 工具（`backend/agents/ask_user.py`）生成结构化问答卡片（支持 2–6 个选项、单/多选、推荐项、自定义填写与跳过），通过 `ask_user` SSE 事件与 `done.ask_user` 透出，并编码在 checkpoint `ToolMessage` 中；`POST /api/outline/sessions/resolve` 刷新时自动恢复尚未回答的 `pending_ask`。用户提交 `ask_answers` 时，非跳过选项自动幂等沉淀为 `author_decision`（`state=accepted`）并立即注入本轮上下文，发送任意后续消息或跳过后 `pending_ask` 自动清空。
   - 支持完全人工编写/编辑/恢复/确认大纲版本（`POST/PUT /api/outline/projects/{id}/versions`、`POST /api/outline/versions/{id}/restore`、`POST /api/outline/versions/{id}/confirm`），人工保存记录 `source=manual`。
 - **项目级角色基准与显式提取 Diff（`character_extraction` Job）**：
   - `project_character` 提升为项目级实体，与大纲版本解耦，支持完整人工 CRUD、归档与恢复启用；已被剧本分段引用的角色不允许硬删除（返回 `409 outline.character_in_use`），引导改为归档。
@@ -65,7 +66,7 @@
 - **并发与配额**：
   - 批量脚本生成按已锁定分段并发调度，段内 Writer 按页码串行；Agent 不能自行切换或回退到其他分段。
   - 生成与审查各自使用独立的分段并发名额（默认 10，范围 1–20）；阶段切换释放原名额，修订重新领取生成名额。已有脚本复审同样按分段并发，不调用 Writer。
-  - 同次运行全部分段共享 **Jev 50** 与 **LLM 150** 个请求名额；每页 Jev 初筛完成后按需逐页并发调用 LLM。
+  - 同次运行全部分段共享 **Jev 50** 与 **LLM 150** 个请求名额（LLM 通道使用滑动窗口 `AdaptiveConcurrencyController`，遇连续限流或高瞬态错误率自动降并发，冷却恢复）；每页 Jev 初筛完成后按需逐页并发调用 LLM。Writer 与 Supervisor 输入按“共享大纲与设定在前、逐页变动字段在后”排布，后台写稿/复审任务对多段或多页并发首请求启用 `PrefixCacheWarmupGate` 预热前缀缓存，并在 Job `result.llm_usage` 汇总缓存命中率。
 - **Jev 决策服务与回退**：
   - 使用独立 SQLite 配置（`jev_config`，官方 `langchain-typesafe` `TypeSafeClassifier`），支持 Choice/Noul/Score 协议、严格答案校验、10 秒总超时与最多 1 次重试；清空 Key 同时禁用初筛。
   - 每页按启用的每条规则发起独立 Jev 请求（默认 8 条）；仅当全部返回 `pass` 且各条通过概率均达到阈值（默认 `0.98`，范围 `0–1`）时跳过 LLM。

@@ -4,6 +4,9 @@ import MarkdownIt from 'markdown-it'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import type { OutlineAskCard } from '@/api/outline'
+import OutlineAskCardView from '@/components/outline/OutlineAskCard.vue'
+import type { AskCardSubmission } from '@/components/outline/askCard'
 import {
   FOLLOW_BOTTOM_THRESHOLD_PX,
   isScrolledAwayFromBottom,
@@ -31,10 +34,12 @@ const props = defineProps<{
   loading: boolean
   streaming: boolean
   disabled: boolean
+  pendingAsk?: OutlineAskCard | null
 }>()
 
 const emit = defineEmits<{
   send: [message: string]
+  submitAsk: [submission: AskCardSubmission]
   cancel: []
 }>()
 
@@ -63,12 +68,13 @@ const prefersReducedMotion = (): boolean =>
 const canSend = computed(() => draft.value.trim().length > 0 && !props.disabled && !props.streaming)
 
 const messageScrollKey = computed(() =>
-  props.messages
-    .map(
+  [
+    ...props.messages.map(
       (message) =>
         `${message.id}:${message.content.length}:${message.streaming ? '1' : '0'}:${message.cancelled ? '1' : '0'}`,
-    )
-    .join('|'),
+    ),
+    `ask:${props.pendingAsk?.ask_id ?? ''}`,
+  ].join('|'),
 )
 
 const finishJumpToBottom = () => {
@@ -198,6 +204,15 @@ const cancelStreaming = () => {
   emit('cancel')
 }
 
+const handleAskSubmit = (submission: AskCardSubmission) => {
+  if (props.disabled || props.streaming) return
+  isJumpingToBottom = false
+  clearJumpTimer()
+  autoFollow.value = true
+  showScrollToBottom.value = false
+  emit('submitAsk', submission)
+}
+
 watch(messageScrollKey, () => {
   if (autoFollow.value) {
     if (isJumpingToBottom) {
@@ -314,6 +329,13 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <OutlineAskCardView
+      v-if="pendingAsk && !streaming"
+      :ask="pendingAsk"
+      :disabled="disabled || streaming"
+      @submit="handleAskSubmit"
+    />
+
     <footer class="conversation-panel__composer">
       <el-input
         v-model="draft"
@@ -407,7 +429,7 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   flex: 1;
-  min-height: 0;
+  min-height: 110px;
   flex-direction: column;
 }
 

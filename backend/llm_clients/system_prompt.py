@@ -20,15 +20,32 @@ class GlobalSystemPromptMixin:
         if not prefix:
             return converted
         messages = list(converted.to_messages())
-        system_index = next((index for index, message in enumerate(messages)
-            if isinstance(message, SystemMessage) and isinstance(message.content, str)), None)
+        system_index = next(
+            (index for index, message in enumerate(messages) if isinstance(message, SystemMessage)),
+            None,
+        )
         if system_index is None:
             messages.insert(0, SystemMessage(content=prefix))
         else:
             system = messages[system_index]
-            # LangChain invoke/generate/请求转换可能经过多次入口，只添加一次。
-            if system.content != prefix and not system.content.startswith(prefix + "\n\n"):
-                messages[system_index] = system.model_copy(update={"content": prefix + "\n\n" + system.content})
+            if isinstance(system.content, str):
+                # LangChain invoke/generate/请求转换可能经过多次入口，只添加一次。
+                if system.content != prefix and not system.content.startswith(prefix + "\n\n"):
+                    messages[system_index] = system.model_copy(
+                        update={"content": prefix + "\n\n" + system.content}
+                    )
+            elif isinstance(system.content, list) and system.content:
+                first_block = system.content[0]
+                first_text = (
+                    first_block.get("text", "")
+                    if isinstance(first_block, dict)
+                    else str(first_block)
+                )
+                if first_text != prefix and not first_text.startswith(prefix + "\n\n"):
+                    blocks = [dict(item) if isinstance(item, dict) else item for item in system.content]
+                    if isinstance(blocks[0], dict) and "text" in blocks[0]:
+                        blocks[0]["text"] = prefix + "\n\n" + str(blocks[0]["text"])
+                        messages[system_index] = system.model_copy(update={"content": blocks})
         return ChatPromptValue(messages=messages)
 
     def generate(self, messages: list[list[BaseMessage]], *args: Any, **kwargs: Any):

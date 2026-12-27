@@ -7,6 +7,14 @@ from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 
+from backend.agents.ask_user import (
+    ASK_USER_TOOL_NAME,
+    AskUserQuestionInput,
+    AskUserToolInput,
+    build_ask_user_payload,
+    encode_ask_user_tool_message,
+    extract_pending_ask_from_messages,
+)
 from backend.agents.outline_update_agent import OutlineUpdateAgent
 from backend.db.checkpointer import open_checkpointer, repair_dangling_tool_calls
 from backend.llm_clients.factory import LLMConfigInput, create_chat_model
@@ -56,6 +64,7 @@ class OutlineAgent:
         self._current_characters: list[dict[str, Any]] = []
         self._current_user_prompt = ""
         self._last_updated_outline: str | None = None
+        self._last_ask_user: dict[str, Any] | None = None
         self._inside_update_tool = False
 
     async def __aenter__(self) -> "OutlineAgent":
@@ -74,7 +83,17 @@ class OutlineAgent:
                     "当用户提供新设定、修改、确认或纠偏，会改变漫画大纲时调用。"
                     "输入 update_reason，说明为什么需要更新以及本轮要改什么。"
                 ),
-            )
+            ),
+            StructuredTool.from_function(
+                coroutine=self._ask_user_tool,
+                name=ASK_USER_TOOL_NAME,
+                args_schema=AskUserToolInput,
+                description=(
+                    "当信息不足、需要向用户确认 1 到 3 个关键创作方向（题材基调、主角动机、核心冲突、预期篇幅或结局方向）时调用。"
+                    "为每个问题提供 2 到 5 个具体且有区分度的选项，可标注 recommended 推荐项或开启 multi_select 多选。"
+                    "用户会看到交互式问答卡片并点选作答，因此调用后只需用一句简短自然的话引导用户作答，不要重复罗列选项。"
+                ),
+            ),
         ]
         self._agent = self._create_agent()
         logger.info("OutlineAgent ready tools=%s", [tool.name for tool in self._tools])
@@ -108,6 +127,7 @@ class OutlineAgent:
             else self.output_language
         )
         self._last_updated_outline = None
+        self._last_ask_user = None
         logger.info(
             "OutlineAgent chat started thread_id=%s user_message_chars=%s current_outline_chars=%s character_count=%s output_language=%s",
             thread_id,
@@ -141,6 +161,14 @@ class OutlineAgent:
         self._last_updated_outline = None
         logger.info("OutlineAgent consumed updated outline present=%s", updated_outline is not None)
         return updated_outline
+
+    def consume_ask_user(self) -> dict[str, Any] | None:
+        """取出本轮向用户展示的结构化问答卡片；取出后清空，避免跨轮误用。"""
+
+        pending_ask = self._last_ask_user
+        self._last_ask_user = None
+        logger.info("OutlineAgent consumed ask_user card present=%s", pending_ask is not None)
+        return pending_ask
 
     def _create_agent(
         self,
@@ -232,6 +260,26 @@ class OutlineAgent:
         return conversation_messages
 
     @classmethod
+    async def load_pending_ask_user(
+        cls,
+        *,
+        thread_id: str,
+        checkpoint_database_url: str | None = None,
+        checkpointer_factory: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """从 checkpoint 恢复尚未回答的结构化问答卡片；若之后已有新用户消息则返回 None。"""
+
+        factory = checkpointer_factory or (lambda: open_checkpointer(checkpoint_database_url))
+        async with factory() as checkpointer:
+            checkpoint = await checkpointer.aget(
+                {"configurable": {"thread_id": thread_id}},
+            )
+        channel_values = checkpoint.get("channel_values", {}) if checkpoint else {}
+        raw_messages = channel_values.get("messages", []) if isinstance(channel_values, dict) else []
+        messages = [message for message in raw_messages if isinstance(message, BaseMessage)]
+        return extract_pending_ask_from_messages(messages)
+
+    @classmethod
     def _conversation_messages(cls, messages: list[BaseMessage]) -> list[dict[str, str]]:
         """把 checkpoint 消息过滤为前端需要的 user/agent 文本。"""
 
@@ -290,6 +338,24 @@ class OutlineAgent:
                 "updated the outline based on this turn without repeating the full outline."
             )
         return "大纲已更新。请用简短自然的话告诉用户你已经根据本轮信息整理了大纲，不要复述完整大纲。"
+
+    async def _ask_user_tool(
+        self,
+        questions: list[AskUserQuestionInput],
+    ) -> str:
+        """主 Agent 调用的本地工具：生成结构化问答卡片并指示模型简短结束本轮。"""
+
+        ask_payload = build_ask_user_payload(questions)
+        self._last_ask_user = ask_payload
+        logger.info(
+            "OutlineAgent ask_user tool called ask_id=%s question_count=%s",
+            ask_payload["ask_id"],
+            len(ask_payload["questions"]),
+        )
+        return encode_ask_user_tool_message(
+            ask_payload,
+            language=self._current_output_language,
+        )
 
     async def clear_thread(self, *, thread_id: str) -> None:
         """清空指定会话的短期记忆，通常用于重新开始大纲讨论。"""

@@ -14,6 +14,10 @@ import anyio
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.utils.prompt_loader import PromptLoader
+from backend.agents.ask_user import (
+    extract_accepted_decision_texts,
+    format_ask_answers_message,
+)
 from backend.agents.outline_agent import OutlineAgent
 from backend.agents.outline_character_agent import OutlineCharacterAgent
 from backend.i18n.errors import AppError
@@ -35,6 +39,7 @@ from backend.models.enums import (
     AIOutputLanguage,
     CharacterExtractionProposalStatus,
     CharacterVisualType,
+    DecisionState,
     EntityLifecycleStatus,
     EntitySource,
     JobKind,
@@ -91,12 +96,49 @@ class OutlineService:
     async def load_conversation_messages(*, thread_id: str) -> list[dict[str, str]]:
         return await OutlineAgent.load_conversation_messages(thread_id=thread_id)
 
+    @staticmethod
+    async def load_pending_ask_user(*, thread_id: str) -> dict[str, Any] | None:
+        return await OutlineAgent.load_pending_ask_user(thread_id=thread_id)
+
+    def _record_ask_decisions(
+        self,
+        *,
+        session_id: int,
+        ask_answers: dict[str, Any],
+    ) -> int:
+        """将问答卡片中作者明确作答（非跳过）的条目幂等沉淀为已采纳创作决定。"""
+
+        decision_texts = extract_accepted_decision_texts(ask_answers)
+        if not decision_texts:
+            return 0
+        existing_accepted = {
+            str(item.get("content", "")).strip()
+            for item in self.repository.accepted_decisions(session_id)
+        }
+        added = 0
+        for content in decision_texts:
+            if content in existing_accepted:
+                continue
+            self.repository.edit_decision(
+                session_id=session_id,
+                content=content,
+                state=DecisionState.ACCEPTED,
+                message_id=None,
+                decision_id=None,
+                revision=None,
+            )
+            existing_accepted.add(content)
+            added += 1
+        return added
+
     def prepare_chat_context(
         self,
         *,
         thread_id: str,
         output_language: AIOutputLanguage | str | None = None,
         ui_locale: str | None = None,
+        message: str = "",
+        ask_answers: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """同步校验会话并冻结本轮对话上下文（大纲 + 项目角色基准 + 模型配置），不长持 Session。"""
 
@@ -105,6 +147,20 @@ class OutlineService:
             raise AppError("session.not_found", status_code=404)
         if session.purpose != SessionPurpose.OUTLINE:
             raise AppError("outline.session_invalid", status_code=400)
+
+        resolved_language = resolve_app_output_language(
+            self.repository,
+            requested=output_language,
+            ui_locale=ui_locale,
+        )
+        if ask_answers is not None:
+            self._record_ask_decisions(session_id=session.id, ask_answers=ask_answers)
+        effective_message = message.strip()
+        if not effective_message and ask_answers is not None:
+            effective_message = format_ask_answers_message(
+                ask_answers,
+                language=resolved_language,
+            )
 
         current_outline = self.get_current_outline(project_id=session.project_id)
         accepted = self.repository.accepted_decisions(session.id)
@@ -118,11 +174,6 @@ class OutlineService:
             for item in self.repository.list_project_characters(session.project_id)
         ]
         llm_config = get_active_chat_config_snapshot(self.repository, thinking_enabled=True)
-        resolved_language = resolve_app_output_language(
-            self.repository,
-            requested=output_language,
-            ui_locale=ui_locale,
-        )
         return {
             "session_id": session.id,
             "project_id": session.project_id,
@@ -131,6 +182,7 @@ class OutlineService:
             "current_characters": characters,
             "llm_config": llm_config,
             "output_language": resolved_language.value,
+            "effective_message": effective_message,
         }
 
     @staticmethod
@@ -196,7 +248,9 @@ class OutlineService:
 
         saved = False
         pending_outline: str | None = None
+        pending_ask: dict[str, Any] | None = None
         agent_ref: Any = None
+        effective_message = str(chat_context.get("effective_message") or message)
 
         async def _persist_outline(outline_text: str) -> OutlineVersion:
             nonlocal saved
@@ -220,20 +274,31 @@ class OutlineService:
                 agent_ref = agent
                 async for token in agent.chat(
                     thread_id=thread_id,
-                    user_message=message,
+                    user_message=effective_message,
                     current_outline=current_outline,
                     current_characters=current_characters,
                     output_language=output_language,
                 ):
                     yield ("token", {"text": token})
                 pending_outline = agent.consume_updated_outline()
+                consume_ask = getattr(agent, "consume_ask_user", None)
+                pending_ask = consume_ask() if callable(consume_ask) else None
 
             saved_version: OutlineVersion | None = None
             if pending_outline and pending_outline.strip():
                 saved_version = await _persist_outline(pending_outline.strip())
                 yield ("outline_saved", saved_version)
+            if pending_ask is not None:
+                yield ("ask_user", pending_ask)
 
-            yield ("done", {"thread_id": thread_id, "outline": saved_version})
+            yield (
+                "done",
+                {
+                    "thread_id": thread_id,
+                    "outline": saved_version,
+                    "ask_user": pending_ask,
+                },
+            )
         finally:
             if not saved:
                 if pending_outline is None and agent_ref is not None:

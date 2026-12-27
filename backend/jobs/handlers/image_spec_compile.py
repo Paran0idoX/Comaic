@@ -13,6 +13,13 @@ from backend.jobs.context import JobCancelledError, JobContext
 from backend.jobs.models import BackgroundJob
 from backend.jobs.registry import JobRunOutcome
 from backend.jobs.repository import JobRepository
+from backend.llm_clients.concurrency import (
+    AdaptiveConcurrencyController,
+    concurrency_controller_scope,
+)
+from backend.llm_clients.prompt_cache import PrefixCacheWarmupGate, warmup_gate_scope
+from backend.llm_clients.resilience import cancel_token_scope
+from backend.llm_clients.usage import LLMUsageTracker, llm_usage_scope
 from backend.models.enums import (
     CompilationStatus,
     ImagePromptType,
@@ -181,7 +188,14 @@ class ImageSpecCompileHandler:
 
         ctx.raise_if_cancelled()
 
-        semaphore = asyncio.Semaphore(concurrency)
+        usage_tracker = LLMUsageTracker()
+        concurrency_controller = AdaptiveConcurrencyController(concurrency)
+        llm_pending_count = sum(
+            1
+            for page_snapshot in pending_pages
+            if page_snapshot.get("reusable_shot_plan") is None
+        )
+        warmup_gate = PrefixCacheWarmupGate() if llm_pending_count > 1 else None
 
         async def _plan_one(
             page_snapshot: dict[str, Any],
@@ -192,10 +206,10 @@ class ImageSpecCompileHandler:
             Exception | None,
         ]:
             # 并发 worker 只接触不可变页面快照，绝不访问 SQLAlchemy Session 或 ORM 实例。
-            async with semaphore:
-                if ctx.is_cancelled:
-                    raise JobCancelledError(f"Job {ctx.job_id} was cancelled")
-                try:
+            try:
+                async with concurrency_controller:
+                    if ctx.is_cancelled:
+                        raise JobCancelledError(f"Job {ctx.job_id} was cancelled")
                     plan_data, reusable_plan = (
                         await image_spec_service_module.ImageSpecService.plan_page_from_snapshot(
                             page_snapshot,
@@ -203,16 +217,26 @@ class ImageSpecCompileHandler:
                             prompt_type=prompt_type,
                         )
                     )
-                    return page_snapshot, plan_data, reusable_plan, None
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - 单页模型失败不取消其余页面
-                    return page_snapshot, None, None, exc
+                return page_snapshot, plan_data, reusable_plan, None
+            except asyncio.CancelledError:
+                if ctx.is_cancelled:
+                    raise JobCancelledError(f"Job {ctx.job_id} was cancelled") from None
+                raise
+            except JobCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 单页模型失败不取消其余页面
+                return page_snapshot, None, None, exc
 
-        planning_tasks: set[asyncio.Task[Any]] = {
-            asyncio.create_task(_plan_one(page_snapshot))
-            for page_snapshot in pending_pages
-        }
+        with (
+            llm_usage_scope(usage_tracker),
+            concurrency_controller_scope(concurrency_controller),
+            cancel_token_scope(ctx.cancel_token),
+            warmup_gate_scope(warmup_gate),
+        ):
+            planning_tasks: set[asyncio.Task[Any]] = {
+                asyncio.create_task(_plan_one(page_snapshot))
+                for page_snapshot in pending_pages
+            }
         cancel_watcher = asyncio.create_task(ctx.cancel_token.wait())
 
         try:
@@ -444,6 +468,7 @@ class ImageSpecCompileHandler:
                 completed_specs=total_specs,
                 total_specs=total_specs,
                 failed_pages=[],
+                llm_usage=usage_tracker.to_summary(),
             ),
         )
 
@@ -542,6 +567,7 @@ class ImageSpecCompileHandler:
         completed_specs: int,
         total_specs: int,
         failed_pages: list[dict[str, Any]],
+        llm_usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return {
             "compilation_id": compilation_id,
@@ -555,4 +581,9 @@ class ImageSpecCompileHandler:
                 "total_pages": total_pages,
                 "failed_pages": list(failed_pages),
             },
+            **(
+                {"llm_usage": llm_usage}
+                if isinstance(llm_usage, dict) and llm_usage.get("calls", 0) > 0
+                else {}
+            ),
         }
