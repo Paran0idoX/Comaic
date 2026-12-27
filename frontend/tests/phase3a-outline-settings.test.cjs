@@ -166,6 +166,7 @@ test('ConversationPanel 距底超过 80px 暂停自动跟底并显示回到底�
     },
     'vue-i18n': { useI18n: () => ({ t: (k) => k }) },
     '@/components/outline/outlineUi': outlineUi,
+    '@/components/outline/OutlineAskCard.vue': {},
     '@/components/workspace/OutputLanguageSelect.vue': {},
   })
 

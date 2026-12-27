@@ -9,6 +9,7 @@
 - **主子 Agent 分工与人工编辑**：
   - `OutlineAgent` 负责自然对话、引导用户与判断是否需要更新大纲，**不负责落库**；短期记忆由 `backend/db/checkpointer.py` 工厂注入，调用必传 `thread_id`。当前大纲作为本轮临时 system context 传给主 Agent，**不作为用户消息写入 checkpoint**。
   - 主 Agent 通过本地 tool 调用子 Agent `OutlineUpdateAgent` 产出新大纲文本；`POST /api/outline/chat/stream` 保持请求内逐 token 交互流式输出，产出新大纲时直接保存为新 `outline_version`（`source=ai`）并推送 `outline_saved` 事件，**默认不动 `project_character` 角色表**。
+  - 信息不足需要确认 1–3 个关键创作方向时，主 Agent 可调用回合终结式 `ask_user` 工具（`backend/agents/ask_user.py`）生成结构化问答卡片（支持 2–6 个选项、单/多选、推荐项、自定义填写与跳过），通过 `ask_user` SSE 事件与 `done.ask_user` 透出，并编码在 checkpoint `ToolMessage` 中；`POST /api/outline/sessions/resolve` 刷新时自动恢复尚未回答的 `pending_ask`。用户提交 `ask_answers` 时，非跳过选项自动幂等沉淀为 `author_decision`（`state=accepted`）并立即注入本轮上下文，发送任意后续消息或跳过后 `pending_ask` 自动清空。
   - 支持完全人工编写/编辑/恢复/确认大纲版本（`POST/PUT /api/outline/projects/{id}/versions`、`POST /api/outline/versions/{id}/restore`、`POST /api/outline/versions/{id}/confirm`），人工保存记录 `source=manual`。
 - **项目级角色基准与显式提取 Diff（`character_extraction` Job）**：
   - `project_character` 提升为项目级实体，与大纲版本解耦，支持完整人工 CRUD、归档与恢复启用；已被剧本分段引用的角色不允许硬删除（返回 `409 outline.character_in_use`），引导改为归档。

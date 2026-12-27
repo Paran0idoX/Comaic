@@ -98,7 +98,7 @@ frontend/src/
   - 前端 `api/jobs.ts` 将事件流建模为 `status` / `progress` / `error` / `done` 可辨识联合类型；所有工作台及 `ReferenceBatchGenerator.vue` 均通过 `stores/jobs.ts`、`composables/useJob.ts` 及 `runs/*.ts` 纯函数 reducer 订阅进度并统一通过 `POST /api/jobs/{id}/suspend` 暂停。
   - 分页脚本与大纲版本 HTTP 响应及 `job_event` 进度载荷分别共用 [`backend/api/serializers/scripts.py`](../backend/api/serializers/scripts.py) 与 [`backend/api/serializers/outline.py`](../backend/api/serializers/outline.py) 的统一序列化器，确保实时事件与刷新回读字段一致。
 - **交互式流式对话与显式角色提取解耦**：
-  - `POST /api/outline/chat/stream` 保持请求内流式逐 token 推送（前端经 `api/sse.ts` 消费）；对话产出新大纲时直接落库新 `OutlineVersion` 并返回 `outline_saved` 事件，**绝不自动改写 `project_character`**。角色提取由用户点击显式按钮提交 `character_extraction` Job（`llm` 通道，`target_type="comic_project"`），生成待审 Diff 草案供人工核对后应用或丢弃。
+  - `POST /api/outline/chat/stream` 保持请求内流式逐 token 推送（前端经 `api/sse.ts` 消费）；对话产出新大纲时直接落库新 `OutlineVersion` 并返回 `outline_saved` 事件，**绝不自动改写 `project_character`**。对话调用 `ask_user` 时推送 `ask_user` 事件并在 `done.ask_user` 返回问答卡片载荷（刷新由 `/api/outline/sessions/resolve` 的 `pending_ask` 恢复），前端通过 `OutlineAskCard.vue` + `askCard.ts` 展示并支持以 `ask_answers` 提交回答（非跳过项自动沉淀为已采纳创作决定）。角色提取由用户点击显式按钮提交 `character_extraction` Job（`llm` 通道，`target_type="comic_project"`），生成待审 Diff 草案供人工核对后应用或丢弃。
   - 单项参考图提示词预览（`POST /api/references/projects/{id}/prompt-preview`）为短请求，保持同步返回 `200`（内部两阶段短会话 + 异步模型调用，不占用长会话也不嵌套 `asyncio.run`）。
 
 ## 版本、改稿与任务定位

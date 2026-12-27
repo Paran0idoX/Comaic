@@ -152,6 +152,33 @@ export type OutlineMessage = {
   content: string
 }
 
+export type OutlineAskQuestion = {
+  id: string
+  question: string
+  options: string[]
+  multi_select: boolean
+  recommended: string | null
+}
+
+export type OutlineAskCard = {
+  ask_id: string
+  questions: OutlineAskQuestion[]
+}
+
+export type OutlineAskAnswerItem = {
+  question_id: string
+  question: string
+  selected_options: string[]
+  custom_text: string
+  skipped: boolean
+}
+
+export type OutlineAskAnswersPayload = {
+  ask_id: string
+  answers: OutlineAskAnswerItem[]
+  skipped_all: boolean
+}
+
 export type OutlineSession = {
   session_id: number
   project_id: number
@@ -160,17 +187,24 @@ export type OutlineSession = {
   outline_versions: OutlineVersion[]
   characters: ProjectCharacter[]
   pending_extraction: CharacterExtractionProposal | null
+  pending_ask?: OutlineAskCard | null
   messages: OutlineMessage[]
 }
 
 export type StreamOutlineChatOptions = {
   threadId: string
   message: string
+  askAnswers?: OutlineAskAnswersPayload | null
   outputLanguage?: AIOutputLanguage | null
   signal?: AbortSignal
   onToken: (text: string) => void
   onOutlineSaved?: (outline: OutlineVersion) => void
-  onDone: (threadId: string, outline?: OutlineVersion | null) => void
+  onAskUser?: (ask: OutlineAskCard) => void
+  onDone: (
+    threadId: string,
+    outline?: OutlineVersion | null,
+    askUser?: OutlineAskCard | null,
+  ) => void
   onError: (error: ApiError) => void
 }
 
@@ -293,10 +327,12 @@ export const discardCharacterExtraction = (
 export const streamOutlineChat = async ({
   threadId,
   message,
+  askAnswers,
   outputLanguage,
   signal,
   onToken,
   onOutlineSaved,
+  onAskUser,
   onDone,
   onError,
 }: StreamOutlineChatOptions): Promise<void> => {
@@ -304,6 +340,9 @@ export const streamOutlineChat = async ({
     thread_id: threadId,
     request_id: crypto.randomUUID(),
     message,
+  }
+  if (askAnswers) {
+    body.ask_answers = askAnswers
   }
   if (outputLanguage) {
     body.output_language = outputLanguage
@@ -322,9 +361,15 @@ export const streamOutlineChat = async ({
         if (outline) {
           onOutlineSaved?.(outline)
         }
+      } else if (frame.event === 'ask_user') {
+        const ask = (payload.ask ?? payload) as OutlineAskCard | undefined
+        if (ask && Array.isArray(ask.questions) && ask.questions.length > 0) {
+          onAskUser?.(ask)
+        }
       } else if (frame.event === 'done') {
         const outline = (payload.outline as OutlineVersion | null | undefined) ?? null
-        onDone(String(payload.thread_id ?? threadId), outline)
+        const askUser = (payload.ask_user as OutlineAskCard | null | undefined) ?? null
+        onDone(String(payload.thread_id ?? threadId), outline, askUser)
       } else if (frame.event === 'error') {
         onError(ssePayloadToApiError(payload, 'Stream error'))
       }
